@@ -3,6 +3,8 @@
 #include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "main.h"
+#include "mesh/MeshTransportBase.h"
+#include "mesh/NodeDB.h"
 #include "mesh/Router.h"
 #include "mesh/udp/UdpRxQueue.h"
 
@@ -35,10 +37,15 @@ static constexpr size_t UDP_RX_SLOTS = 8;
 #endif
 static constexpr int32_t UDP_RX_POLL_MS = 20;
 
-class UdpMulticastHandler final : private concurrency::OSThread
+class UdpMulticastHandler final : public MeshTransportBase, private concurrency::OSThread
 {
   public:
     UdpMulticastHandler() : concurrency::OSThread("UdpMulticast"), isRunning(false) { udpIpAddress = IPAddress(239, 0, 0, 69); }
+
+    bool isEnabled() const override
+    {
+        return config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+    }
 
     void start()
     {
@@ -143,7 +150,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
         }
     }
 
-    bool onSend(const meshtastic_MeshPacket *mp)
+    bool onSend(const meshtastic_MeshPacket *mp) override
     {
         if (!isRunning || !mp || !udp) {
             return false;
