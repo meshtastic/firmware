@@ -186,7 +186,7 @@ class AccelerometerThread : public concurrency::OSThread
             sensor.reset(new LSM6DSOXSensor(device));
             break;
 #endif
-#if defined(MESHTASTIC_INCLUDE_INKHUD) && __has_include(<Adafruit_ISM330DHCX.h>)
+#if __has_include(<Adafruit_ISM330DHCX.h>)
         case ScanI2C::DeviceType::ISM330DHCX:
             sensor.reset(new ISM330DHCXSensor(device));
             break;
