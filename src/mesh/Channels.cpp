@@ -38,7 +38,9 @@ uint8_t xorHash(const uint8_t *p, size_t len)
  */
 int16_t Channels::generateHash(ChannelIndex channelNum)
 {
-    return hashFor(channelNum, getName(channelNum));
+    // A blank name is the preset's: resolve it against the reported config, so a rebuild mid-borrow keeps our own hash.
+    const meshtastic_Config_LoRaConfig lora = RadioInterface::loraConfigToReport();
+    return hashFor(channelNum, getNameForPreset(channelNum, lora.modem_preset, lora.use_preset));
 }
 
 int16_t Channels::hashFor(ChannelIndex channelNum, const char *name)
