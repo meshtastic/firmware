@@ -23,6 +23,12 @@ class STM32WLE5JCInterface : public SX126xInterface
         return chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useRegulatorLDO);
     }
 
+    int16_t beginChipFsk(bool useRegulatorLDO) override
+    {
+        return chip.beginFSK(getFreq(), fastModem.bitrateKbps, fastModem.freqDevKHz, fastModem.rxBwKHz, power, GFSK_PREAMBLE_BITS,
+                             tcxoVoltage, useRegulatorLDO);
+    }
+
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     int16_t setOutputPowerFixedPa(int8_t txPower) override { return chip.setOutputPower(txPower, false); }
 #endif

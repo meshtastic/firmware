@@ -50,6 +50,9 @@ class SX126xInterface : public RadioLibInterface
     /** lora.begin() with the current settings. SX126x::begin() is not virtual: each chip type has its own */
     virtual int16_t beginChip(bool useRegulatorLDO) = 0;
 
+    /** lora.beginFSK() with the current GFSK preset, the same way: each chip type has its own */
+    virtual int16_t beginChipFsk(bool useRegulatorLDO) = 0;
+
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     /** setOutputPower(power, false): the overload that skips the optimization table exists only per chip type */
     virtual int16_t setOutputPowerFixedPa(int8_t txPower) = 0;
@@ -94,7 +97,15 @@ class SX126xInterface : public RadioLibInterface
 
     virtual void setStandby() override;
 
-    uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
+    uint32_t getPacketTime(uint32_t pl, bool received) override
+    {
+        return isFastModem() ? gfskPacketTimeMsec(pl) : computePacketTime(lora, pl, received);
+    }
+
+    /// The GFSK presets (sub-GHz); FLRC is an SX128x modulation
+    bool supportsModulation(RadioModulation m) override { return m != MODULATION_FLRC; }
+
+    float getRxSNR() override;
 
     bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
     {
@@ -164,6 +175,19 @@ class SX126xInterface : public RadioLibInterface
 
     /** Program all modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
     int16_t programModemParams();
+
+    // GFSK presets: the SX128x ones' sync word (2D 4B D4 93), 2-byte CRC and variable length, but a 32-bit preamble
+    // (24 there) and an 8-bit length field (9 there), so the airtime formulas differ
+    static const uint8_t GFSK_PREAMBLE_BITS = 32;
+    /** Packet type currently programmed in the chip */
+    RadioModulation activeModulation = MODULATION_LORA;
+    /** programModemParams() for the GFSK preset in fastModem: reinitChip() on the GFSK path */
+    int16_t programGfsk();
+    /** beginChip() or beginChipFsk(), for the modulation of the current preset */
+    int16_t beginModem(bool useRegulatorLDO);
+    /** Sync word, CRC and length mode of the GFSK presets, which beginChipFsk() does not set */
+    int16_t setGfskFrame();
+    uint32_t gfskPacketTimeMsec(uint32_t pl);
 
     /** begin() and chip-side setup, shared by init() and by reconfigure()'s recovery of a chip that lost its state */
     bool reinitChip();
