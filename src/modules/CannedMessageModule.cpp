@@ -144,6 +144,21 @@ void CannedMessageModule::LaunchWithDestination(NodeNum newDest, uint8_t newChan
     LOG_TRACE("[CannedMessage] LaunchWithDestination dest=0x%08x ch=%d", dest, channel);
 }
 
+bool CannedMessageModule::insertFreetext(const String &text)
+{
+    if (this->freetext.length() + text.length() > maxFreetextBytes())
+        return false;
+    if (this->cursor > this->freetext.length())
+        this->cursor = this->freetext.length();
+    if (this->cursor == this->freetext.length()) {
+        this->freetext += text;
+    } else {
+        this->freetext = this->freetext.substring(0, this->cursor) + text + this->freetext.substring(this->cursor);
+    }
+    this->cursor += text.length();
+    return true;
+}
+
 // Compose through the on-screen keyboard used by devices without a physical one
 // (rotary encoder, trackball, joystick). Returns false when no such keyboard exists,
 // so callers can fall back to the plain freetext screen.
@@ -1137,15 +1152,7 @@ int CannedMessageModule::handleEmotePickerInput(const InputEvent *event)
     if (isSelect) {
         String label = graphics::emotes[emotePickerIndex].label;
         String emoteInsert = label; // Just the text label, e.g., ":thumbsup:"
-        // Whole or not at all: the editor's limit applies, and half a label would be garbage
-        if (freetext.length() + emoteInsert.length() <= maxFreetextBytes()) {
-            if (cursor == freetext.length()) {
-                freetext += emoteInsert;
-            } else {
-                freetext = freetext.substring(0, cursor) + emoteInsert + freetext.substring(cursor);
-            }
-            cursor += emoteInsert.length();
-        }
+        insertFreetext(emoteInsert);
         updateState(CANNED_MESSAGE_RUN_STATE_FREETEXT, true);
         screen->forceDisplay();
         return 1;
@@ -1531,18 +1538,7 @@ int32_t CannedMessageModule::runOnce()
                 // Only insert ASCII printable characters (32-126)
                 if (this->payload >= 32 && this->payload <= 126) {
                     requestFocus();
-                    if (this->cursor == this->freetext.length()) {
-                        this->freetext += (char)this->payload;
-                    } else {
-                        this->freetext = this->freetext.substring(0, this->cursor) + (char)this->payload +
-                                         this->freetext.substring(this->cursor);
-                    }
-                    this->cursor++;
-                    const unsigned int maxChars = maxFreetextBytes();
-                    if (this->freetext.length() > maxChars) {
-                        this->cursor = maxChars;
-                        this->freetext = this->freetext.substring(0, maxChars);
-                    }
+                    insertFreetext(String((char)this->payload));
                 }
                 break;
             }
