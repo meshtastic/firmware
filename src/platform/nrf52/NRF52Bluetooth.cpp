@@ -339,6 +339,16 @@ void setupMeshService(void)
 // False if Bluefruit.begin() failed: Bluefruit is then unusable, and Advertising.start() faults on a timer that
 // was never created. nrf52Bluetooth is set all the same, so PowerFSM keeps calling in here.
 static bool bleStarted = false;
+static bool passkeyConfigured;
+
+bool NRF52Bluetooth::getPasskey(uint32_t *pin)
+{
+    if (!passkeyConfigured)
+        return false;
+    *pin = configuredPasskey;
+    return true;
+}
+
 void NRF52Bluetooth::shutdown()
 {
     if (!bleStarted)
@@ -423,6 +433,7 @@ void NRF52Bluetooth::setup()
         Bluefruit.Security.setSecuredCallback(NRF52Bluetooth::onConnectionSecured);
         meshBleService.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM);
     } else {
+        passkeyConfigured = false;
         Bluefruit.Security.setIOCaps(false, false, false);
         meshBleService.setPermission(SECMODE_OPEN, SECMODE_OPEN);
     }
