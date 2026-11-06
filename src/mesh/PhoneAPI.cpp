@@ -900,6 +900,14 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
         case meshtastic_Config_device_ui_tag: // NOOP!
             fromRadioScratch.config.which_payload_variant = meshtastic_Config_device_ui_tag;
             break;
+        case meshtastic_Config_transport_tag:
+            LOG_DEBUG("Send config: transport");
+            fromRadioScratch.config.which_payload_variant = meshtastic_Config_transport_tag;
+            fromRadioScratch.config.payload_variant.transport = config.transport;
+            break;
+        case meshtastic_Config_ax25_tag: // Not implemented: always the empty, inactive section
+            fromRadioScratch.config.which_payload_variant = meshtastic_Config_ax25_tag;
+            break;
         default:
             LOG_ERROR("Unknown config type %d", config_state);
         }
