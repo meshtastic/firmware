@@ -1904,6 +1904,86 @@ typedef struct _meshtastic_LoRaRegionPresetMap {
     meshtastic_LoRaRegionPresets region_groups[38];
 } meshtastic_LoRaRegionPresetMap;
 
+/* A heartbeat message is sent to the node from the client to keep the connection alive.
+ This is currently only needed to keep serial connections alive, but can be used by any PhoneAPI. */
+typedef struct _meshtastic_Heartbeat {
+    /* The nonce of the heartbeat message */
+    uint32_t nonce;
+} meshtastic_Heartbeat;
+
+/* RemoteHardwarePins associated with a node */
+typedef struct _meshtastic_NodeRemoteHardwarePin {
+    /* The node_num exposing the available gpio pin */
+    uint32_t node_num;
+    /* The the available gpio pin for usage with RemoteHardware module */
+    bool has_pin;
+    meshtastic_RemoteHardwarePin pin;
+} meshtastic_NodeRemoteHardwarePin;
+
+typedef PB_BYTES_ARRAY_T(228) meshtastic_ChunkedPayload_payload_chunk_t;
+typedef struct _meshtastic_ChunkedPayload {
+    /* The ID of the entire payload */
+    uint32_t payload_id;
+    /* The total number of chunks in the payload */
+    uint16_t chunk_count;
+    /* The current chunk index in the total */
+    uint16_t chunk_index;
+    /* The binary data of the current chunk */
+    meshtastic_ChunkedPayload_payload_chunk_t payload_chunk;
+} meshtastic_ChunkedPayload;
+
+typedef PB_BYTES_ARRAY_T(228) meshtastic_ClientApiChunkedPayload_payload_chunk_t;
+/* One frame of a chunked client API transfer: a serialized ToRadio or
+ FromRadio split across several small BLE reads or writes.
+
+ This exists for BLE clients that cannot move a whole ToRadio/FromRadio in
+ one operation and have no ATT long read/write to fall back on. Garmin
+ Connect IQ is the motivating case: its public BLE API caps a write at 20
+ bytes. Clients that can read and write full-size messages should not use it.
+
+ Transfer rules, identical in both directions:
+ - A transfer is one serialized message, sent as consecutive frames in
+   order. The first frame carries payload_size and the first bytes of the
+   payload; later frames carry payload_chunk only. The transfer is complete
+   when exactly payload_size bytes have arrived. A transfer may be a single
+   frame.
+ - The link must be ordered and reliable. There is no transfer id, chunk
+   index or checksum, so a lost or duplicated frame cannot be detected.
+   Consecutive frames may be byte-identical and must not be deduplicated.
+ - Reassembly state belongs to one connection and one direction, with at
+   most one transfer in progress per direction. A sender must not place
+   any other message between the frames of a transfer.
+ - payload_chunk is never empty and is at most 228 bytes, the limit the
+   device enforces when decoding a frame. payload_size is at least the
+   length of the first frame's payload_chunk and at most 512, the client
+   API limit on a serialized ToRadio or FromRadio.
+ - A frame with a non-zero payload_size abandons any transfer in progress.
+   If it is valid it starts a new one. A frame that breaks the rules above,
+   or whose payload_chunk would take the transfer past payload_size, is
+   dropped and the transfer in progress is discarded. A frame without
+   payload_size is ignored when no transfer is in progress.
+ - The reassembled message must not itself be a chunked_payload.
+ - There is no acknowledgement or error reply. After a discard the sender
+   starts again from a first frame.
+
+ Device behaviour:
+ - Supported on the BLE client API only. Serial, TCP and HTTP drop these
+   frames silently, as does firmware built without the feature. There is no
+   capability flag, so a client that gets no reply to its first chunked
+   request should assume the device does not support it.
+ - The device discards a partial ToRadio transfer if more than 30 seconds
+   pass between two of its frames.
+ - Every chunked FromRadio frame the device sends is at most 20 bytes when
+   encoded, so it fits one read at the default ATT_MTU of 23. Receivers
+   must accept any payload_chunk length up to the maximum regardless. */
+typedef struct _meshtastic_ClientApiChunkedPayload {
+    /* Total size in bytes of the reassembled message. Non-zero on the first
+ frame of a transfer and omitted (zero) on every later frame. */
+    uint16_t payload_size;
+    /* The next bytes of the serialized message. Never empty. */
+    meshtastic_ClientApiChunkedPayload_payload_chunk_t payload_chunk;
+} meshtastic_ClientApiChunkedPayload;
+
 /* Packets from the radio to the phone will appear on the fromRadio characteristic.
  It will support READ and NOTIFY. When a new packet arrives the device will BLE notify?
  It will sit in that descriptor until consumed by the phone,
@@ -1966,6 +2046,21 @@ typedef struct _meshtastic_FromRadio {
      illegal region+preset combination. A region that does not appear in
      any group carries no constraint info and should not be restricted. */
         meshtastic_LoRaRegionPresetMap region_presets;
+        /* One frame of a chunked FromRadio. The reassembled payload is a
+     serialized FromRadio. See ClientApiChunkedPayload for the transfer rules.
+    
+     Only sent to a client that has opted in. A client opts in by completing
+     one chunked ToRadio transfer, and the opt-in takes effect before that
+     message is handled, so its reply is already chunked. A ToRadio
+     want_config_id sent unchunked revokes the opt-in and drops any transfer
+     in progress in either direction; one sent chunked keeps it. The opt-in
+     ends with the connection.
+    
+     For an opted-in client, a FromRadio whose encoding is 20 bytes or less
+     is still sent as it is; only larger ones are chunked. If an unchunked
+     FromRadio arrives while a transfer is incomplete, the transfer was
+     abandoned and the partial data must be discarded. */
+        meshtastic_ClientApiChunkedPayload chunked_payload;
         /* One chunk of the device's display framebuffer, sent while display
      mirroring is active (see AdminMessage.set_display_mirror and
      AdminMessage.get_display_frame_request). */
@@ -1975,13 +2070,6 @@ typedef struct _meshtastic_FromRadio {
         meshtastic_DisplayPalette display_palette;
     };
 } meshtastic_FromRadio;
-
-/* A heartbeat message is sent to the node from the client to keep the connection alive.
- This is currently only needed to keep serial connections alive, but can be used by any PhoneAPI. */
-typedef struct _meshtastic_Heartbeat {
-    /* The nonce of the heartbeat message */
-    uint32_t nonce;
-} meshtastic_Heartbeat;
 
 /* Packets/commands to the radio will be written (reliably) to the toRadio characteristic.
  Once the write completes the phone can assume it is handled. */
@@ -2008,29 +2096,13 @@ typedef struct _meshtastic_ToRadio {
         meshtastic_MqttClientProxyMessage mqttClientProxyMessage;
         /* Heartbeat message (used to keep the device connection awake on serial) */
         meshtastic_Heartbeat heartbeat;
+        /* One frame of a chunked ToRadio. The reassembled payload is a serialized
+     ToRadio, handled exactly as if it had arrived whole. Completing one
+     transfer opts the client in to chunked FromRadio; see
+     FromRadio.chunked_payload and ClientApiChunkedPayload. */
+        meshtastic_ClientApiChunkedPayload chunked_payload;
     };
 } meshtastic_ToRadio;
-
-/* RemoteHardwarePins associated with a node */
-typedef struct _meshtastic_NodeRemoteHardwarePin {
-    /* The node_num exposing the available gpio pin */
-    uint32_t node_num;
-    /* The the available gpio pin for usage with RemoteHardware module */
-    bool has_pin;
-    meshtastic_RemoteHardwarePin pin;
-} meshtastic_NodeRemoteHardwarePin;
-
-typedef PB_BYTES_ARRAY_T(228) meshtastic_ChunkedPayload_payload_chunk_t;
-typedef struct _meshtastic_ChunkedPayload {
-    /* The ID of the entire payload */
-    uint32_t payload_id;
-    /* The total number of chunks in the payload */
-    uint16_t chunk_count;
-    /* The current chunk index in the total */
-    uint16_t chunk_index;
-    /* The binary data of the current chunk */
-    meshtastic_ChunkedPayload_payload_chunk_t payload_chunk;
-} meshtastic_ChunkedPayload;
 
 /* Wrapper message for broken repeated oneof support */
 typedef struct _meshtastic_resend_chunks {
@@ -2209,6 +2281,7 @@ extern "C" {
 
 
 
+
 /* Initializer values for message structs */
 #define meshtastic_Position_init_default         {false, 0, false, 0, false, 0, 0, _meshtastic_Position_LocSource_MIN, _meshtastic_Position_AltSource_MIN, 0, 0, false, 0, false, 0, 0, 0, 0, 0, false, 0, false, 0, 0, 0, 0, 0, 0, 0, 0}
 #define meshtastic_User_init_default             {"", "", "", {0}, _meshtastic_HardwareModel_MIN, 0, _meshtastic_Config_DeviceConfig_Role_MIN, {0, {0}}, false, 0}
@@ -2251,6 +2324,7 @@ extern "C" {
 #define meshtastic_Heartbeat_init_default        {0}
 #define meshtastic_NodeRemoteHardwarePin_init_default {0, false, meshtastic_RemoteHardwarePin_init_default}
 #define meshtastic_ChunkedPayload_init_default   {0, 0, 0, {0, {0}}}
+#define meshtastic_ClientApiChunkedPayload_init_default {0, {0, {0}}}
 #define meshtastic_resend_chunks_init_default    {{{NULL}, NULL}}
 #define meshtastic_ChunkedPayloadResponse_init_default {0, 0, {0}}
 #define meshtastic_Position_init_zero            {false, 0, false, 0, false, 0, 0, _meshtastic_Position_LocSource_MIN, _meshtastic_Position_AltSource_MIN, 0, 0, false, 0, false, 0, 0, 0, 0, 0, false, 0, false, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -2294,6 +2368,7 @@ extern "C" {
 #define meshtastic_Heartbeat_init_zero           {0}
 #define meshtastic_NodeRemoteHardwarePin_init_zero {0, false, meshtastic_RemoteHardwarePin_init_zero}
 #define meshtastic_ChunkedPayload_init_zero      {0, 0, 0, {0, {0}}}
+#define meshtastic_ClientApiChunkedPayload_init_zero {0, {0, {0}}}
 #define meshtastic_resend_chunks_init_zero       {{{NULL}, NULL}}
 #define meshtastic_ChunkedPayloadResponse_init_zero {0, 0, {0}}
 
@@ -2537,6 +2612,15 @@ extern "C" {
 #define meshtastic_LoRaRegionPresets_group_index_tag 2
 #define meshtastic_LoRaRegionPresetMap_groups_tag 1
 #define meshtastic_LoRaRegionPresetMap_region_groups_tag 2
+#define meshtastic_Heartbeat_nonce_tag           1
+#define meshtastic_NodeRemoteHardwarePin_node_num_tag 1
+#define meshtastic_NodeRemoteHardwarePin_pin_tag 2
+#define meshtastic_ChunkedPayload_payload_id_tag 1
+#define meshtastic_ChunkedPayload_chunk_count_tag 2
+#define meshtastic_ChunkedPayload_chunk_index_tag 3
+#define meshtastic_ChunkedPayload_payload_chunk_tag 4
+#define meshtastic_ClientApiChunkedPayload_payload_size_tag 1
+#define meshtastic_ClientApiChunkedPayload_payload_chunk_tag 2
 #define meshtastic_FromRadio_id_tag              1
 #define meshtastic_FromRadio_packet_tag          2
 #define meshtastic_FromRadio_my_info_tag         3
@@ -2556,21 +2640,16 @@ extern "C" {
 #define meshtastic_FromRadio_deviceuiConfig_tag  17
 #define meshtastic_FromRadio_lockdown_status_tag 18
 #define meshtastic_FromRadio_region_presets_tag  19
+#define meshtastic_FromRadio_chunked_payload_tag 20
 #define meshtastic_FromRadio_display_frame_tag   21
 #define meshtastic_FromRadio_display_palette_tag 22
-#define meshtastic_Heartbeat_nonce_tag           1
 #define meshtastic_ToRadio_packet_tag            1
 #define meshtastic_ToRadio_want_config_id_tag    3
 #define meshtastic_ToRadio_disconnect_tag        4
 #define meshtastic_ToRadio_xmodemPacket_tag      5
 #define meshtastic_ToRadio_mqttClientProxyMessage_tag 6
 #define meshtastic_ToRadio_heartbeat_tag         7
-#define meshtastic_NodeRemoteHardwarePin_node_num_tag 1
-#define meshtastic_NodeRemoteHardwarePin_pin_tag 2
-#define meshtastic_ChunkedPayload_payload_id_tag 1
-#define meshtastic_ChunkedPayload_chunk_count_tag 2
-#define meshtastic_ChunkedPayload_chunk_index_tag 3
-#define meshtastic_ChunkedPayload_payload_chunk_tag 4
+#define meshtastic_ToRadio_chunked_payload_tag   8
 #define meshtastic_resend_chunks_chunks_tag      1
 #define meshtastic_ChunkedPayloadResponse_payload_id_tag 1
 #define meshtastic_ChunkedPayloadResponse_request_transfer_tag 2
@@ -2824,6 +2903,7 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,clientNotification,clientNot
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,deviceuiConfig,deviceuiConfig),  17) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,lockdown_status,lockdown_status),  18) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,region_presets,region_presets),  19) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,chunked_payload,chunked_payload),  20) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_frame,display_frame),  21) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_palette,display_palette),  22)
 #define meshtastic_FromRadio_CALLBACK NULL
@@ -2844,6 +2924,7 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_palette,display_pale
 #define meshtastic_FromRadio_payload_variant_deviceuiConfig_MSGTYPE meshtastic_DeviceUIConfig
 #define meshtastic_FromRadio_payload_variant_lockdown_status_MSGTYPE meshtastic_LockdownStatus
 #define meshtastic_FromRadio_payload_variant_region_presets_MSGTYPE meshtastic_LoRaRegionPresetMap
+#define meshtastic_FromRadio_payload_variant_chunked_payload_MSGTYPE meshtastic_ClientApiChunkedPayload
 #define meshtastic_FromRadio_payload_variant_display_frame_MSGTYPE meshtastic_DisplayFrame
 #define meshtastic_FromRadio_payload_variant_display_palette_MSGTYPE meshtastic_DisplayPalette
 
@@ -2955,13 +3036,15 @@ X(a, STATIC,   ONEOF,    UINT32,   (payload_variant,want_config_id,want_config_i
 X(a, STATIC,   ONEOF,    BOOL,     (payload_variant,disconnect,disconnect),   4) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,xmodemPacket,xmodemPacket),   5) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,mqttClientProxyMessage,mqttClientProxyMessage),   6) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,chunked_payload,chunked_payload),   8)
 #define meshtastic_ToRadio_CALLBACK NULL
 #define meshtastic_ToRadio_DEFAULT NULL
 #define meshtastic_ToRadio_payload_variant_packet_MSGTYPE meshtastic_MeshPacket
 #define meshtastic_ToRadio_payload_variant_xmodemPacket_MSGTYPE meshtastic_XModem
 #define meshtastic_ToRadio_payload_variant_mqttClientProxyMessage_MSGTYPE meshtastic_MqttClientProxyMessage
 #define meshtastic_ToRadio_payload_variant_heartbeat_MSGTYPE meshtastic_Heartbeat
+#define meshtastic_ToRadio_payload_variant_chunked_payload_MSGTYPE meshtastic_ClientApiChunkedPayload
 
 #define meshtastic_Compressed_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UENUM,    portnum,           1) \
@@ -3057,6 +3140,12 @@ X(a, STATIC,   SINGULAR, BYTES,    payload_chunk,     4)
 #define meshtastic_ChunkedPayload_CALLBACK NULL
 #define meshtastic_ChunkedPayload_DEFAULT NULL
 
+#define meshtastic_ClientApiChunkedPayload_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   payload_size,      1) \
+X(a, STATIC,   SINGULAR, BYTES,    payload_chunk,     2)
+#define meshtastic_ClientApiChunkedPayload_CALLBACK NULL
+#define meshtastic_ClientApiChunkedPayload_DEFAULT NULL
+
 #define meshtastic_resend_chunks_FIELDLIST(X, a) \
 X(a, CALLBACK, REPEATED, UINT32,   chunks,            1)
 #define meshtastic_resend_chunks_CALLBACK pb_default_field_callback
@@ -3112,6 +3201,7 @@ extern const pb_msgdesc_t meshtastic_LoRaRegionPresetMap_msg;
 extern const pb_msgdesc_t meshtastic_Heartbeat_msg;
 extern const pb_msgdesc_t meshtastic_NodeRemoteHardwarePin_msg;
 extern const pb_msgdesc_t meshtastic_ChunkedPayload_msg;
+extern const pb_msgdesc_t meshtastic_ClientApiChunkedPayload_msg;
 extern const pb_msgdesc_t meshtastic_resend_chunks_msg;
 extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 
@@ -3157,6 +3247,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_Heartbeat_fields &meshtastic_Heartbeat_msg
 #define meshtastic_NodeRemoteHardwarePin_fields &meshtastic_NodeRemoteHardwarePin_msg
 #define meshtastic_ChunkedPayload_fields &meshtastic_ChunkedPayload_msg
+#define meshtastic_ClientApiChunkedPayload_fields &meshtastic_ClientApiChunkedPayload_msg
 #define meshtastic_resend_chunks_fields &meshtastic_resend_chunks_msg
 #define meshtastic_ChunkedPayloadResponse_fields &meshtastic_ChunkedPayloadResponse_msg
 
@@ -3166,6 +3257,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define MESHTASTIC_MESHTASTIC_MESH_PB_H_MAX_SIZE meshtastic_FromRadio_size
 #define meshtastic_BoundingBox_size              20
 #define meshtastic_ChunkedPayload_size           245
+#define meshtastic_ClientApiChunkedPayload_size  235
 #define meshtastic_ClientNotification_size       484
 #define meshtastic_Compressed_size               239
 #define meshtastic_Data_size                     335
