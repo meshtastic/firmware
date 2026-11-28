@@ -34,6 +34,7 @@
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
 #include "modules/Native/SfppFrame.h"
+#include "modules/Native/SfppHoleLedger.h"
 #include "modules/Native/SketchIndex.h"
 #include "modules/Native/SketchWire.h"
 #include "modules/Native/StoreForwardPlusPlus.h"
@@ -2953,6 +2954,100 @@ void test_oldRootIsNotServedAfterAPrimaryKeyChange()
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
 }
 
+// --- hole ledger model ---
+
+const uint8_t kLedgerRoot[SFPP_HASH_SIZE] = {0xA1, 0xB2, 0xC3, 0xD4};
+
+// A hole is kept through any number of failed attempts and dropped only once the object has aged
+// past the window.
+void test_hole_survives_attempts_until_its_window()
+{
+    sfppledger::HoleLedger ledger;
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 0x1234, FOLLOWER_NODE, 3600, 0));
+    uint32_t now = 0;
+    for (int i = 0; i < 20; i++) {
+        sfppledger::DueRequest due;
+        now += sfppledger::HoleLedger::kMaxBackoffMs;
+        TEST_ASSERT_TRUE(ledger.nextDue(now, due));
+        ledger.failed(kLedgerRoot, 0x1234, now);
+    }
+    ledger.expire(now, 24 * 60 * 60 + 3600 + now / 1000);
+    TEST_ASSERT_EQUAL_UINT(1, ledger.size());
+    ledger.expire(now, now / 1000 + 3600 - 1);
+    TEST_ASSERT_EQUAL_UINT(0, ledger.size());
+}
+
+// Each failure doubles the delay before the next request, up to the cap.
+void test_backoff_doubles_to_the_cap()
+{
+    sfppledger::HoleLedger ledger(8, 1000, 8000);
+    ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
+    uint32_t now = 0;
+    const uint32_t expected[] = {1000, 2000, 4000, 8000, 8000};
+    for (uint32_t delay : expected) {
+        sfppledger::DueRequest due;
+        TEST_ASSERT_TRUE(ledger.nextDue(now, due));
+        ledger.failed(kLedgerRoot, 7, now);
+        TEST_ASSERT_FALSE(ledger.nextDue(now + delay - 1, due));
+        now += delay;
+    }
+}
+
+// A new source is added without touching the backoff; noting a hole never sends anything.
+void test_advert_adds_a_source_without_resetting_backoff()
+{
+    sfppledger::HoleLedger ledger(8, 1000, 8000);
+    ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+    ledger.failed(kLedgerRoot, 7, 0);
+    ledger.nextDue(1000, due);
+    ledger.failed(kLedgerRoot, 7, 1000); // next retry at 3000
+
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 7, FOLLOWER2_NODE, 0, 1500));
+    TEST_ASSERT_EQUAL_UINT(2, ledger.find(kLedgerRoot, 7)->sources.size());
+    TEST_ASSERT_FALSE(ledger.nextDue(2999, due));
+    TEST_ASSERT_TRUE(ledger.nextDue(3000, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer); // the source asked least so far
+}
+
+// A hole in flight is not handed out again until it fails or fills.
+void test_one_request_in_flight_per_hole()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 9, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 9, FOLLOWER2_NODE, 0, 0);
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_FALSE(ledger.nextDue(10 * 60 * 1000, due));
+    ledger.filled(kLedgerRoot, 9);
+    TEST_ASSERT_EQUAL_UINT(0, ledger.size());
+}
+
+// Full: a quarantined hole is evicted before an open one; once every source is struck the hole is
+// quarantined, and a new source reopens it once.
+void test_ledger_bounds_evict_quarantined_first()
+{
+    sfppledger::HoleLedger ledger(2, 1000, 8000);
+    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 100, 0);
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 500, 0); // older, but stays open
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 1));
+
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_NULL(ledger.find(kLedgerRoot, 1));
+    TEST_ASSERT_NOT_NULL(ledger.find(kLedgerRoot, 2));
+
+    ledger.strike(kLedgerRoot, 3, FOLLOWER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 3));
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
+    TEST_ASSERT_FALSE(ledger.quarantined(kLedgerRoot, 3)); // revived once for the new source
+    ledger.strike(kLedgerRoot, 3, FOLLOWER2_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 3, UNKNOWN_NODE, 0, 0);
+    TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 3)); // only once
+}
+
 // --- storm controls ---
 
 // Serve-once: an object served to one requester is not served to another inside the cooldown (its
@@ -3692,6 +3787,11 @@ void setup()
     RUN_TEST(test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered);
     RUN_TEST(test_itemRequestOnAnotherChannelIsNotAnswered);
     RUN_TEST(test_objectEncryptedUnderAnotherKeyIsRefused);
+    RUN_TEST(test_hole_survives_attempts_until_its_window);
+    RUN_TEST(test_backoff_doubles_to_the_cap);
+    RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
+    RUN_TEST(test_one_request_in_flight_per_hole);
+    RUN_TEST(test_ledger_bounds_evict_quarantined_first);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);
     RUN_TEST(test_quietArchiveAdvertisesASketchSizedToItsWindow);
