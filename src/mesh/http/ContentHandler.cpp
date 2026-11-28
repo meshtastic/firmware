@@ -16,11 +16,13 @@
 #include <HTTPBodyParser.hpp>
 #include <HTTPMultipartBodyParser.hpp>
 #include <HTTPURLEncodedBodyParser.hpp>
+#include <cctype>
 #include <cmath>
 #include <sstream>
 
 #ifdef ARCH_ESP32
 #include "esp_task_wdt.h"
+#include "esp_random.h"
 #endif
 
 /*
@@ -132,6 +134,7 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonFsBrowseStatic);
     insecureServer->registerNode(nodeJsonDelete);
     insecureServer->registerNode(nodeJsonReport);
+    insecureServer->registerNode(nodeJsonNodes);
     insecureServer->registerNode(nodeJsonConfigOptions);
     insecureServer->registerNode(nodeJsonConfigGet);
     insecureServer->registerNode(nodeJsonConfigPost);
@@ -909,6 +912,23 @@ void handleRestart(HTTPRequest *req, HTTPResponse *res)
     webServerThread->requestRestart = (millis() / 1000) + 5;
 }
 
+static std::string b64Enc(const uint8_t *d, size_t n)
+{
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((n + 2) / 3) * 4);
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)d[i] << 16;
+        if (i + 1 < n) v |= (uint32_t)d[i + 1] << 8;
+        if (i + 2 < n) v |= (uint32_t)d[i + 2];
+        out += tbl[(v >> 18) & 0x3f];
+        out += tbl[(v >> 12) & 0x3f];
+        out += (i + 1 < n) ? tbl[(v >> 6) & 0x3f] : '=';
+        out += (i + 2 < n) ? tbl[v & 0x3f] : '=';
+    }
+    return out;
+}
+
 void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
 {
     if (webServerThread)
@@ -1011,10 +1031,22 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
     out += moduleConfig.store_forward.enabled ? "true" : "false";
     out += ",\"is_server\":";
     out += moduleConfig.store_forward.is_server ? "true" : "false";
+    out += ",\"heartbeat\":";
+    out += moduleConfig.store_forward.heartbeat ? "true" : "false";
     out += ",\"records\":";
     out += jsonNum((int)moduleConfig.store_forward.records);
     out += ",\"history_return_max\":";
     out += jsonNum((int)moduleConfig.store_forward.history_return_max);
+    out += ",\"history_return_window\":";
+    out += jsonNum((int)moduleConfig.store_forward.history_return_window);
+    out += "}";
+    // map_report
+    out += ",\"map_report\":{\"publish_telemetry_over_mqtt\":";
+    out += moduleConfig.mqtt.map_report_settings.should_report_location ? "true" : "false";
+    out += ",\"publish_interval_secs\":";
+    out += jsonNum((int)moduleConfig.mqtt.map_report_settings.publish_interval_secs);
+    out += ",\"position_precision\":";
+    out += jsonNum((int)moduleConfig.mqtt.map_report_settings.position_precision);
     out += "}";
     // range_test
     out += ",\"range_test\":{\"enabled\":";
@@ -1044,13 +1076,16 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
             out += ch.settings.uplink_enabled ? "true" : "false";
             out += ",\"downlink_enabled\":";
             out += ch.settings.downlink_enabled ? "true" : "false";
-            out += ",\"psk_hex\":\"";
-            for (pb_size_t b = 0; b < ch.settings.psk.size; b++) {
-                char hex[3];
-                snprintf(hex, sizeof(hex), "%02x", ch.settings.psk.bytes[b]);
-                out += hex;
-            }
+            out += ",\"psk_b64\":\"";
+            out += b64Enc(ch.settings.psk.bytes, ch.settings.psk.size);
             out += "\"";
+            // psk as byte array for JS _pskLabel()
+            out += ",\"psk\":[";
+            for (pb_size_t b = 0; b < ch.settings.psk.size; b++) {
+                if (b > 0) out += ",";
+                out += jsonNum((int)ch.settings.psk.bytes[b]);
+            }
+            out += "]";
         }
         out += "}";
     }
@@ -1071,6 +1106,7 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
     bool ownerChanged = false;
     bool configChanged = false;
     bool moduleConfigChanged = false;
+    bool channelsChanged = false;
 
     while (parser.nextField()) {
         std::string name = parser.getFieldName();
@@ -1216,8 +1252,17 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         } else if (name == "sf_is_server") {
             moduleConfig.store_forward.is_server = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
             moduleConfigChanged = true;
+        } else if (name == "sf_heartbeat") {
+            moduleConfig.store_forward.heartbeat = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
         } else if (name == "sf_records") {
             moduleConfig.store_forward.records = (uint32_t)atol(val);
+            moduleConfigChanged = true;
+        } else if (name == "sf_history_return_max") {
+            moduleConfig.store_forward.history_return_max = (uint32_t)atol(val);
+            moduleConfigChanged = true;
+        } else if (name == "sf_history_return_window") {
+            moduleConfig.store_forward.history_return_window = (uint32_t)atol(val);
             moduleConfigChanged = true;
         } else if (name == "rt_enabled") {
             moduleConfig.range_test.enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
@@ -1228,6 +1273,89 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         } else if (name == "rt_save") {
             moduleConfig.range_test.save = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
             moduleConfigChanged = true;
+        } else if (name == "map_report_location") {
+            moduleConfig.mqtt.map_report_settings.should_report_location = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfig.mqtt.has_map_report_settings = true;
+            moduleConfigChanged = true;
+        } else if (name == "map_report_interval") {
+            moduleConfig.mqtt.map_report_settings.publish_interval_secs = (uint32_t)atol(val);
+            moduleConfig.mqtt.has_map_report_settings = true;
+            moduleConfigChanged = true;
+        } else if (name == "map_report_precision") {
+            moduleConfig.mqtt.map_report_settings.position_precision = (uint32_t)atol(val);
+            moduleConfig.mqtt.has_map_report_settings = true;
+            moduleConfigChanged = true;
+        } else if (name.size() > 3 && name[0] == 'c' && name[1] == 'h' && isdigit(name[2])) {
+            // ch{idx}_name / ch{idx}_role / ch{idx}_uplink / ch{idx}_downlink / ch{idx}_psk
+            int idx = name[2] - '0';
+            if (idx >= 0 && idx < 8) {
+                std::string field = name.substr(4); // skip "ch0_"
+                auto &ch = channelFile.channels[idx];
+                ch.has_settings = true;
+                if (field == "name") {
+                    strncpy(ch.settings.name, val, sizeof(ch.settings.name) - 1);
+                    ch.settings.name[sizeof(ch.settings.name) - 1] = 0;
+                    channelsChanged = true;
+                } else if (field == "role") {
+                    ch.role = (meshtastic_Channel_Role)atoi(val);
+                    channelsChanged = true;
+                } else if (field == "uplink") {
+                    ch.settings.uplink_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+                    channelsChanged = true;
+                } else if (field == "downlink") {
+                    ch.settings.downlink_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+                    channelsChanged = true;
+                } else if (field == "psk") {
+                    if (strcmp(val, "default") == 0) {
+                        ch.settings.psk.bytes[0] = 1;
+                        ch.settings.psk.size = 1;
+                        channelsChanged = true;
+                    } else if (strcmp(val, "none") == 0) {
+                        ch.settings.psk.size = 0;
+                        channelsChanged = true;
+                    } else if (strcmp(val, "random") == 0) {
+                        esp_fill_random(ch.settings.psk.bytes, 32);
+                        ch.settings.psk.size = 32;
+                        channelsChanged = true;
+                    } else if (strlen(val) > 0) {
+                        // base64 custom PSK
+                        static const int8_t dtbl[256] = {
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+                            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+                            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+                            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+                            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+                            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+                        };
+                        size_t vlen = strlen(val);
+                        pb_size_t out_sz = 0;
+                        uint8_t psk_buf[32];
+                        for (size_t bi = 0; bi + 3 < vlen && out_sz < 32; bi += 4) {
+                            int8_t a=dtbl[(uint8_t)val[bi]], b=dtbl[(uint8_t)val[bi+1]];
+                            int8_t c=dtbl[(uint8_t)val[bi+2]], d=dtbl[(uint8_t)val[bi+3]];
+                            if (a<0||b<0) break;
+                            psk_buf[out_sz++] = (uint8_t)((a<<2)|(b>>4));
+                            if (c>=0 && out_sz<32) psk_buf[out_sz++] = (uint8_t)((b<<4)|(c>>2));
+                            if (d>=0 && out_sz<32) psk_buf[out_sz++] = (uint8_t)((c<<6)|d);
+                        }
+                        if (out_sz > 0) {
+                            memcpy(ch.settings.psk.bytes, psk_buf, out_sz);
+                            ch.settings.psk.size = out_sz;
+                            channelsChanged = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1242,6 +1370,10 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
     }
     if (moduleConfigChanged) {
         nodeDB->saveToDisk(SEGMENT_MODULECONFIG);
+        saved++;
+    }
+    if (channelsChanged) {
+        nodeDB->saveToDisk(SEGMENT_CHANNELS);
         saved++;
     }
 
