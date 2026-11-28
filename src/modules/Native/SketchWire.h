@@ -10,12 +10,11 @@
 /**
  * The set-reconciliation message types, on and off the wire.
  *
- * These share one protobuf with the item protocol, and three of its fields carry a second meaning
- * here: root_hash is the reconciliation scope, bucket is the content-bucket index, and an advert's
- * sketch rides in message. Each pairing is the same quantity named differently rather than a
- * borrowed slot, but the overloading has to be policed in both directions - a set-reconciliation
- * message must not populate the item's hash fields, and an item message must not carry these.
- * Otherwise one packet can be read two ways by two handlers.
+ * These share one protobuf with the item protocol, and two of its fields carry a second meaning
+ * here: root_hash is the reconciliation scope, and an advert's sketch rides in message. The bucket
+ * field is no longer sent and a message carrying one is refused. Each pairing is the same quantity named differently rather than
+ * a borrowed slot, but the overloading has to be policed in both directions - a set-reconciliation message must not populate the
+ * item's hash fields, and an item message must not carry these. Otherwise one packet can be read two ways by two handlers.
  *
  * Every parse here is a rejection point, not a convenience. A malformed sketch, a short ID of zero
  * or a fragment index past its total all produce a confident wrong answer downstream rather than an
@@ -27,7 +26,7 @@ namespace sfppsr
 // Which derivation produced the fields: hash, short-ID width, checksum domain and content-bucket
 // derivation. A receiver that does not implement the stated version discards the message rather
 // than parsing it under its own rules. Zero is invalid, not a default.
-constexpr uint32_t kDerivationVersion = 1;
+constexpr uint32_t kDerivationVersion = 2; // 2: requests and listings carry no bucket
 
 // The largest sketch an advert may carry: a whole window in one frame.
 constexpr size_t kMaxSketchCapacity = 48;
@@ -52,8 +51,8 @@ struct AdvertScope {
 // retention (0 = all), 13-18 store size as a 3+3-bit minifloat.
 constexpr uint32_t kAdvertScopeMask = (1u << 19) - 1;
 
-// The whole-window set has no bucket index; it is named by this reserved value on requests,
-// listings and item frames until the bucket leaves the wire.
+// The whole-window set has no bucket index. Requests, listings and item frames carry none on the
+// wire; this reserved value names the whole window in memory only.
 constexpr uint32_t kWholeSetBucket = 0xFFFFFFFFu;
 
 uint32_t packAdvertScope(const AdvertScope &scope);

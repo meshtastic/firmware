@@ -86,7 +86,6 @@ void writeScope(const Scope &scope, meshtastic_StoreForwardPlusPlus &out)
     out.sr_version = kDerivationVersion;
     out.root_hash.size = scope.rootPrefixLen;
     memcpy(out.root_hash.bytes, scope.rootPrefix, scope.rootPrefixLen);
-    out.bucket = scope.bucket;
 }
 
 uint32_t packFrame(uint8_t index, uint8_t total)
@@ -121,10 +120,12 @@ bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
         return false;
     if (in.root_hash.size < kRootPrefixBytes || in.root_hash.size > sizeof(scope.rootPrefix))
         return false;
+    if (in.bucket != 0)
+        return false; // the bucket left the wire with version 2
 
     scope.rootPrefixLen = in.root_hash.size;
     memcpy(scope.rootPrefix, in.root_hash.bytes, in.root_hash.size);
-    scope.bucket = in.bucket;
+    scope.bucket = kWholeSetBucket;
     return true;
 }
 
@@ -212,7 +213,7 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
         return false;
     if (in.root_hash.size < kRootPrefixBytes || in.root_hash.size > sizeof(out.scope.rootPrefix))
         return false;
-    if (in.sr_short_ids_count != 0 || in.sr_signature.size != 0)
+    if (in.bucket != 0 || in.sr_short_ids_count != 0 || in.sr_signature.size != 0)
         return false;
 
     AdvertScope storeScope;

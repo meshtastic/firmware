@@ -124,17 +124,44 @@ void test_aSingleFrameSpendsNoFrameField()
     TEST_ASSERT_EQUAL_UINT32(1, page.frameTotal);
 }
 
-void test_anEnumRequestIsScopeAndBucketOnly()
+// A listing request carries the scope only: no bucket on the wire, the whole window in memory.
+void test_anEnumRequestIsScopeOnly()
 {
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(aScope(41), msg));
-    TEST_ASSERT_EQUAL_UINT32(41, msg.bucket);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.bucket);
     TEST_ASSERT_EQUAL_UINT(0, msg.message.size);
     TEST_ASSERT_EQUAL_UINT(0, msg.sr_short_ids_count);
 
     Scope scope;
     TEST_ASSERT_TRUE(sfppsr::parseScope(msg, scope));
-    TEST_ASSERT_EQUAL_UINT32(41, scope.bucket);
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, scope.bucket);
+}
+
+// Requests and listings carry no bucket, and one that still does is refused.
+void test_requests_and_listings_carry_no_bucket()
+{
+    const std::vector<pinsketch::Element> ids = {11, 22};
+    meshtastic_StoreForwardPlusPlus request, listing;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(aScope(), ids, request));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(aScope(), ids, 0, 1, listing));
+    TEST_ASSERT_EQUAL_UINT32(0, request.bucket);
+    TEST_ASSERT_EQUAL_UINT32(0, listing.bucket);
+
+    ShortIdList heard;
+    TEST_ASSERT_TRUE(sfppsr::parseShortIds(request, heard));
+    request.bucket = 7;
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(request, heard));
+}
+
+// A version 1 request (the bucketed layout) is refused even without a bucket.
+void test_version_one_request_is_refused()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(aScope(), msg));
+    msg.sr_version = 1;
+    Scope scope;
+    TEST_ASSERT_FALSE(sfppsr::parseScope(msg, scope));
 }
 
 // --- The overloading guard, both directions ---
@@ -157,12 +184,10 @@ void test_anItemProvideMayCarryTheChainsOwnFields()
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_PROVIDE;
     msg.sr_version = sfppsr::kDerivationVersion;
     msg.root_hash.size = 4;
-    msg.bucket = 5;
     msg.message_hash.size = 16;
 
     Scope scope;
     TEST_ASSERT_TRUE(sfppsr::parseScope(msg, scope));
-    TEST_ASSERT_EQUAL_UINT32(5, scope.bucket);
 }
 
 void test_aChainMessageCarryingSetFieldsIsRecognisable()
@@ -451,7 +476,9 @@ void setup()
     RUN_TEST(test_anAdvertResolvesADifferenceAfterTheRoundTrip);
     RUN_TEST(test_anEnumProvideCarriesItsFramePosition);
     RUN_TEST(test_aSingleFrameSpendsNoFrameField);
-    RUN_TEST(test_anEnumRequestIsScopeAndBucketOnly);
+    RUN_TEST(test_anEnumRequestIsScopeOnly);
+    RUN_TEST(test_requests_and_listings_carry_no_bucket);
+    RUN_TEST(test_version_one_request_is_refused);
 
     // Overloading guard
     RUN_TEST(test_aSetReconciliationMessageMayNotCarryAnObjectHash);

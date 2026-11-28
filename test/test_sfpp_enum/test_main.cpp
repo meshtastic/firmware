@@ -1337,7 +1337,6 @@ void test_unknownShortIdRequestServesNothing()
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     memcpy(msg.root_hash.bytes, root, 4);
-    msg.bucket = kBucket; // the populated bucket, so only the ID is unknown
     msg.sr_short_ids[0] = 0xDEADBEEF;
     msg.sr_short_ids_count = 1;
 
@@ -1896,7 +1895,6 @@ void test_fourRequestersShareTheServingWindow()
         msg.sr_version = sfppsr::kDerivationVersion;
         msg.root_hash.size = 4;
         memcpy(msg.root_hash.bytes, root, 4);
-        msg.bucket = kBucket;
         for (pb_size_t i = 0; i < 8; i++)
             msg.sr_short_ids[i] = ids[p * 8 + i];
         msg.sr_short_ids_count = 8;
@@ -1931,7 +1929,6 @@ void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id
     msg.sr_version = sfppsr::kDerivationVersion;
     msg.root_hash.size = 4;
     memcpy(msg.root_hash.bytes, root, 4);
-    msg.bucket = kBucket;
     msg.sr_short_ids[0] = id;
     msg.sr_short_ids_count = 1;
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
@@ -2366,8 +2363,7 @@ void test_writer_missed_object_is_found_by_advert()
 
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advert));
     std::vector<meshtastic_MeshPacket> request = takeSent();
-    TEST_ASSERT_EQUAL_UINT32(
-        1, countType(request, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, sfppsr::kWholeSetBucket));
+    TEST_ASSERT_EQUAL_UINT32(1, countType(request, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, 0));
     TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, decodeSfpp(request[0]).encapsulated_to);
 
     // A third archive's in-sync advert, heard mid-pull.
@@ -2688,7 +2684,7 @@ void test_whole_window_sketch_resolves_one_four_sixteen_and_forty_eight()
         for (const auto &request : requests) {
             const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(request);
             TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, msg.sfpp_message_type);
-            TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, msg.bucket);
+            TEST_ASSERT_EQUAL_UINT32(0, msg.bucket); // no bucket on the wire
             asked += msg.sr_short_ids_count;
             TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
         }
@@ -2853,7 +2849,6 @@ void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
     msg.sr_version = sfppsr::kDerivationVersion;
     msg.root_hash.size = 4;
     memcpy(msg.root_hash.bytes, root, 4);
-    msg.bucket = kBucket;
     msg.sr_short_ids[0] = ids[0];
     msg.sr_short_ids_count = 1;
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
@@ -3048,6 +3043,29 @@ void test_ledger_bounds_evict_quarantined_first()
     TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 3)); // only once
 }
 
+// Item frames carry no bucket; a frame that still does is from an older build and is not filed,
+// while the same frame without it is.
+void test_item_frame_with_a_bucket_is_refused()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, frames.size());
+    meshtastic_StoreForwardPlusPlus frame = decodeSfpp(frames[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, frame.bucket);
+
+    meshtastic_MeshPacket bucketed = frames[0];
+    frame.bucket = kBucket;
+    bucketed.decoded.payload.size = pb_encode_to_bytes(bucketed.decoded.payload.bytes, sizeof(bucketed.decoded.payload.bytes),
+                                                       &meshtastic_StoreForwardPlusPlus_msg, &frame);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, bucketed));
+    TEST_ASSERT_EQUAL_UINT32(2, readBucket(dirB, kBucket).count);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frames[0]));
+    assertConverged();
+}
+
 // --- storm controls ---
 
 // Serve-once: an object served to one requester is not served to another inside the cooldown (its
@@ -3222,7 +3240,7 @@ void test_whole_window_listing_splits_past_eight_frames()
     for (const auto &provide : provides) {
         const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(provide);
         TEST_ASSERT_EQUAL_UINT32(10, msg.sr_frame >> 8);
-        TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, msg.bucket);
+        TEST_ASSERT_EQUAL_UINT32(0, msg.bucket); // no bucket on the wire
         TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide));
         listed += msg.sr_short_ids_count;
     }
@@ -3792,6 +3810,7 @@ void setup()
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);
     RUN_TEST(test_ledger_bounds_evict_quarantined_first);
+    RUN_TEST(test_item_frame_with_a_bucket_is_refused);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);
     RUN_TEST(test_quietArchiveAdvertisesASketchSizedToItsWindow);

@@ -1334,9 +1334,6 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
 
             sfppsr::Scope scope;
             copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket, false);
-            // Every frame names its bucket so an overhearing archive can place it.
-            for (auto &frame : frames)
-                frame.bucket = list.scope.bucket;
             // Addressed to the requester; every other archive on the channel overhears and files them.
             queueItemFrames(frames, mp.from, mp.from, scope, wanted);
         }
@@ -1424,6 +1421,8 @@ void StoreForwardPlusPlusModule::pumpEnumRetries()
 
 void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
+    if (t->bucket != 0)
+        return; // the bucket left the wire; a frame carrying one is from an older build
     // Filed only under the root of the channel the frame was decoded on.
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
@@ -1441,7 +1440,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     else if (enumLateActive && mp.from == enumLatePeer)
         copyScopeRoot(enumLateRoot, SFPP_HASH_SIZE, logScope, enumLateBucket, false);
     else
-        logScope.bucket = t->bucket;
+        logScope.bucket = sfppsr::kWholeSetBucket;
     int frameIndex = t->frame != 0 ? (t->frame & 0xFF) : 0;
     int frameTotal = t->frame != 0 ? (t->frame >> 8 & 0xFF) : 1;
     logEnum("rx", "item_frame", logScope, mp.decoded.payload.size, mp.from, -1, frameIndex, frameTotal);
