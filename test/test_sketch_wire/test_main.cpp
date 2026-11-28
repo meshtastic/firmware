@@ -256,7 +256,7 @@ void test_scope_packs_the_19_bit_layout()
 
     sfppsr::AdvertScope heard;
     TEST_ASSERT_TRUE(sfppsr::parseAdvertScope(packed, heard));
-    TEST_ASSERT_EQUAL_UINT8(1, heard.version);
+    TEST_ASSERT_EQUAL_UINT8(sfppsr::kAdvertSchemaVersion, heard.version);
     TEST_ASSERT_EQUAL_UINT8(48, heard.retentionHours);
     TEST_ASSERT_EQUAL_UINT8(4, heard.windowEighths);
     TEST_ASSERT_EQUAL_UINT16(192, heard.storeSize);
