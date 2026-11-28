@@ -461,11 +461,13 @@ void makeCandidate(const uint8_t cipher[16], uint32_t id, CollisionCandidate &ou
 
 // A real pair sharing a truncated short ID and a content bucket, found offline by a birthday search
 // and checked in: the reassembler recomputes both from the ciphertext, so forced columns could not
-// survive the trip. Both hash to shortId 0x598a726a in content bucket 0x1D.
-const uint8_t kCollisionACipher[16] = {0xeb, 0x34, 0x02, 0x00, 0x34, 0x35, 0x36, 0x37,
-                                       0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f};
-const uint8_t kCollisionBCipher[16] = {0x24, 0x55, 0x1e, 0x00, 0x34, 0x35, 0x36, 0x37,
-                                       0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f};
+// survive the trip. Each is a text Data ("0000013fe1c8" and "000000cb3ade") from SENDER_NODE,
+// AES-CTR encrypted under the default primary key, so it passes the channel filing check. Both hash
+// to shortId 0xb4d70cca in content bucket 0x1D.
+const uint8_t kCollisionACipher[16] = {0xbd, 0x3a, 0x8d, 0x2b, 0xf7, 0x07, 0x6b, 0x28,
+                                       0xb0, 0xd0, 0x7e, 0x9a, 0x98, 0x33, 0xa1, 0xbb};
+const uint8_t kCollisionBCipher[16] = {0x65, 0x0a, 0x1b, 0xea, 0x94, 0x31, 0xd2, 0x3e,
+                                       0x1d, 0xb0, 0x93, 0x38, 0xef, 0x7c, 0xdf, 0x1d};
 constexpr uint32_t kCollisionAId = 0x000094eb;
 constexpr uint32_t kCollisionBId = 0x00009524;
 
@@ -2305,8 +2307,9 @@ void test_objectFromAnyPeerIsAccepted()
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, fromOther));
     assertConverged();
 
-    const uint8_t cipher[8] = {9, 8, 7, 6, 5, 4, 3, 2};
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, itemFrameFrom(UNKNOWN_NODE, 0x7100, cipher, sizeof(cipher))));
+    const meshtastic_MeshPacket unasked = makeEncryptedCopy(makeText(SENDER_NODE, 0x7100, "nobody asked", agedNow()));
+    TEST_ASSERT_TRUE(
+        deliver(follower, FOLLOWER_NODE, itemFrameFrom(UNKNOWN_NODE, 0x7100, unasked.encrypted.bytes, unasked.encrypted.size)));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, readStore(dirB).count, "an object nobody asked for must not be stored");
 }
 
@@ -2862,6 +2865,37 @@ void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
 }
 
 // --- channel isolation ---
+
+// An archive files an object only if it is a text under the channel's key. A peer that holds a text
+// encrypted under another key (as an archive with the old 1-byte-hash rule could) serves it under
+// the primary's root; the follower files the real text it asked for and refuses that one.
+void test_objectEncryptedUnderAnotherKeyIsRefused()
+{
+    ingestAuthority(2);
+    meshtastic_MeshPacket foreign = makeText(SENDER_NODE, 0x7200, "another channel", agedNow());
+    uint8_t cipher[256];
+    const size_t len = pb_encode_to_bytes(cipher, sizeof(cipher), &meshtastic_Data_msg, &foreign.decoded);
+    CryptoKey otherKey = channels.getKey(0);
+    otherKey.bytes[0] ^= 0xFF;
+    crypto->setKey(otherKey);
+    crypto->encryptPacket(SENDER_NODE, 0x7200, len, cipher);
+    uint8_t hash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7200, hash);
+    const uint32_t foreignId = sfppsr::shortId(hash, sizeof(hash));
+    TEST_ASSERT_TRUE(insertCanonRow(dirA, 0x7200, cipher, len, hash, foreignId));
+
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteObject(dirB, hash));
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    std::vector<pinsketch::Element> before;
+    TEST_ASSERT_TRUE(readAllShortIds(dirB, before));
+
+    runExchange();
+    std::vector<pinsketch::Element> after;
+    TEST_ASSERT_TRUE(readAllShortIds(dirB, after));
+    TEST_ASSERT_EQUAL_UINT(before.size() + 1, after.size()); // the real text arrived
+    TEST_ASSERT_FALSE_MESSAGE(containsId(after, foreignId), "a text under another key must not be filed");
+}
 
 uint32_t itemFramesDrained(uint32_t rounds)
 {
@@ -3535,6 +3569,7 @@ void setup()
     RUN_TEST(test_pkiEncryptedFrameIsRefused);
     RUN_TEST(test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered);
     RUN_TEST(test_itemRequestOnAnotherChannelIsNotAnswered);
+    RUN_TEST(test_objectEncryptedUnderAnotherKeyIsRefused);
     RUN_TEST(test_oldRootIsNotServedAfterAPrimaryKeyChange);
     RUN_TEST(test_whole_window_listing_converges);
     RUN_TEST(test_whole_window_listing_splits_past_eight_frames);

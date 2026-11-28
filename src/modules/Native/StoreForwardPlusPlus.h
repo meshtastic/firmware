@@ -188,6 +188,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // The channel index whose root starts with this prefix, or -1 when no served channel has it.
     int channelIndexForRoot(const uint8_t *prefix, size_t prefixLen);
 
+    // True when the ciphertext decrypts under this channel's key to a text. Only a scratch copy is
+    // decrypted; the object is filed and served exactly as it arrived.
+    bool cipherIsChannelText(ChannelIndex index, const std::vector<uint8_t> &cipher, uint32_t to, uint32_t from, uint32_t id);
+
     // Takes the decrypted MeshPacket and the encrypted packet copy, and builds a stored object.
     // Generates a message hash, but does not set the commit hash
     stored_object ingestTextPacket(const meshtastic_MeshPacket &, const meshtastic_MeshPacket *);

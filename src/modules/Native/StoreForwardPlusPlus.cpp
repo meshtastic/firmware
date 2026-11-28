@@ -360,6 +360,35 @@ bool StoreForwardPlusPlusModule::rootForPacket(const meshtastic_MeshPacket &mp, 
     return true;
 }
 
+bool StoreForwardPlusPlusModule::cipherIsChannelText(ChannelIndex index, const std::vector<uint8_t> &cipher, uint32_t to,
+                                                     uint32_t from, uint32_t id)
+{
+    if (cipher.empty() || cipher.size() > MAX_BLOCKSIZE || index >= channels.getNumChannels())
+        return false;
+    uint8_t plain[MAX_BLOCKSIZE];
+    size_t plainLen = cipher.size();
+    {
+        // The same primitives as the receive path's channel decrypt, on a copy.
+        concurrency::LockGuard g(cryptLock);
+        const CryptoKey key = channels.getKey(index);
+        if (key.length <= 0)
+            return false;
+        if (channels.isAEADEnabled(index)) {
+            if (plainLen <= MESHTASTIC_AEAD_OVERHEAD ||
+                !crypto->decryptPacketCCM(key, from, to, id, cipher.size(), cipher.data(), plain))
+                return false;
+            plainLen -= MESHTASTIC_AEAD_OVERHEAD;
+        } else {
+            memcpy(plain, cipher.data(), plainLen);
+            crypto->setKey(key);
+            crypto->decrypt(from, id, plainLen, plain);
+        }
+    }
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    return pb_decode_from_bytes(plain, plainLen, &meshtastic_Data_msg, &data) &&
+           data.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP;
+}
+
 int StoreForwardPlusPlusModule::channelIndexForRoot(const uint8_t *prefix, size_t prefixLen)
 {
     if (prefixLen == 0 || prefixLen > SFPP_HASH_SIZE)

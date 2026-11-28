@@ -1403,6 +1403,12 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (replay.heardAgoS > configuredWindowHours() * 60 * 60)
         return;
 
+    // An object is filed under this channel only if it is a text under this channel's key.
+    if (!cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
+        LOG_WARN("SFPP-ENUM refusing an object from 0x%08x that is not a text on this channel", mp.from);
+        return;
+    }
+
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
     if (store_.isSettledHash(root, SFPP_HASH_SIZE, hash))
