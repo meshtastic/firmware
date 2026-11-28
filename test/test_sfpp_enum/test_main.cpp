@@ -452,23 +452,28 @@ struct CollisionCandidate {
     uint32_t id = 0;
 };
 
+constexpr uint32_t kCollisionShortId = 0xf85c66f4; // the checked-in pair's shared short ID, below
+
 void makeCandidate(const uint8_t cipher[16], uint32_t id, CollisionCandidate &out)
 {
     memcpy(out.cipher, cipher, sizeof(out.cipher));
     out.id = id;
     sfppframe::messageHash(out.cipher, sizeof(out.cipher), NODENUM_BROADCAST, SENDER_NODE, out.id, out.hash);
     out.shortId = sfppsr::shortId(out.hash, sizeof(out.hash));
+    // A wrong checked-in pair fails here, plainly, rather than in the exchanges that rely on it.
+    TEST_ASSERT_EQUAL_HEX32(kCollisionShortId, out.shortId);
+    TEST_ASSERT_EQUAL_UINT32(kBucket, sfppsr::contentBucket(out.hash, sizeof(out.hash)));
 }
 
 // A real pair sharing a truncated short ID and a content bucket, found offline by a birthday search
-// and checked in: the reassembler recomputes both from the ciphertext, so forced columns could not
-// survive the trip. Each is a text Data ("0000013fe1c8" and "000000cb3ade") from SENDER_NODE,
-// AES-CTR encrypted under the default primary key, so it passes the channel filing check. Both hash
-// to shortId 0xb4d70cca in content bucket 0x1D.
+// over the 16-byte message hash and checked in: the reassembler recomputes both from the ciphertext,
+// so forced columns could not survive the trip. Each is a text Data ("000001533cf7" and "00000016f36e") from
+// SENDER_NODE, AES-CTR encrypted under the default primary key, so it passes the channel filing
+// check. Both hash to shortId 0xf85c66f4 in content bucket 0x1D; makeCandidate asserts it.
 const uint8_t kCollisionACipher[16] = {0xbd, 0x3a, 0x8d, 0x2b, 0xf7, 0x07, 0x6b, 0x28,
-                                       0xb0, 0xd0, 0x7e, 0x9a, 0x98, 0x33, 0xa1, 0xbb};
+                                       0xb0, 0xd0, 0x78, 0xcf, 0xce, 0x61, 0xa4, 0xb4};
 const uint8_t kCollisionBCipher[16] = {0x65, 0x0a, 0x1b, 0xea, 0x94, 0x31, 0xd2, 0x3e,
-                                       0x1d, 0xb0, 0x93, 0x38, 0xef, 0x7c, 0xdf, 0x1d};
+                                       0x1d, 0xb0, 0xc1, 0x6c, 0xba, 0x2e, 0x8d, 0x1d};
 constexpr uint32_t kCollisionAId = 0x000094eb;
 constexpr uint32_t kCollisionBId = 0x00009524;
 
@@ -1777,7 +1782,7 @@ void test_whole_window_advert_covers_a_changed_bucket()
     std::vector<meshtastic_MeshPacket> request = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, request.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, decodeSfpp(request[0]).bucket);
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(request[0]).bucket); // no bucket on the wire
 
     TEST_ASSERT_EQUAL_UINT(2, finishPull(follower, FOLLOWER_NODE, request[0]));
     TEST_ASSERT_EQUAL_UINT32(10, readBucket(dirA, kBucket).count);
@@ -2593,7 +2598,7 @@ void test_whole_window_sketch_over_capacity_falls_back_to_listing()
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(sent[0]).sfpp_message_type);
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, decodeSfpp(sent[0]).bucket);
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(sent[0]).bucket); // no bucket on the wire
 }
 
 // The whole-window sketch resolves a difference of one, four, sixteen and forty-eight objects
@@ -3115,6 +3120,7 @@ void test_decodeKnownToExceedTheSketchIsSkipped()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     portduino_config.sfpp_window_capacity = true;
+    portduino_config.sfpp_window_hours = 48; // the advert's 48 h window must fit ours for a decode at all
     ingestAuthority(10);
     buildFollowerFromCopy();
     for (uint32_t i = 0; i < 50; i++) {

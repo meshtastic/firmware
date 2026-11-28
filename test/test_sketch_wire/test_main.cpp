@@ -251,8 +251,8 @@ void test_scope_packs_the_19_bit_layout()
 {
     const uint32_t packed = sfppsr::packAdvertScope(someScope());
 
-    // Version 1 in bits 0-2, retention 48 in 3-9, window 4 in 10-12, store size code 44 in 13-18.
-    TEST_ASSERT_EQUAL_HEX32(0x59181u, packed);
+    // Version 2 in bits 0-2, retention 48 in 3-9, window 4 in 10-12, store size code 44 in 13-18.
+    TEST_ASSERT_EQUAL_HEX32(0x59182u, packed);
 
     sfppsr::AdvertScope heard;
     TEST_ASSERT_TRUE(sfppsr::parseAdvertScope(packed, heard));
