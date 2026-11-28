@@ -277,15 +277,16 @@ uint8_t RadioInterface::getCWsize(float snr)
     // The maximum value for a LoRa SNR
     const int32_t SNR_MAX = 10;
 
-    return map(snr, SNR_MIN, SNR_MAX, CWmin, CWmax);
+    return map(snr, SNR_MIN, SNR_MAX, CWmax, CWmin);
+    // This will make High quality signals have a lower value in the 3-8 CW range instead of high quality signals having the high value they do now.
 }
 
 /** The worst-case SNR_based packet delay */
 uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
-    uint8_t CWsize = getCWsize(snr);
     // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax * slotTimeMsec) + pow_of_2(CWsize) * slotTimeMsec;
+    return (2 * CWmax + pow_of_2(CWmax)) * slotTimeMsec;  
+    // Worst wait is always the max time now so it's a constant.  Essentially (256 + 16) * slotTimeMsec  .   Function left in since it will likely need to change for future improvements.
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -318,7 +319,8 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
         LOG_DEBUG("rx_snr found in packet. Router: setting tx delay:%d", delay);
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(0, pow_of_2(CWsize)) * slotTimeMsec;
+        delay = (2 * CWmax * slotTimeMsec) + random(pow_of_2(CWmax) - pow_of_2(CWsize), pow_of_2(CWmax)) * slotTimeMsec;
+        //Same rebroadcast probabilties but gives far away nodes more slots instead of close nodes more slots.  This reduces collision.
         LOG_DEBUG("rx_snr found in packet. Setting tx delay:%d", delay);
     }
 
