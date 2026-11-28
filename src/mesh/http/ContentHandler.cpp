@@ -4,7 +4,10 @@
 #include "RadioLibInterface.h"
 #include "airtime.h"
 #include "main.h"
+#include "mesh/MeshService.h"
+#include "mesh/Router.h"
 #include "mesh/http/ContentHelper.h"
+#include "mesh/http/WebMsgBuffer.h"
 #include "mesh/http/WebServer.h"
 #include <memory>
 #if HAS_WIFI
@@ -98,6 +101,11 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonMqttTestOptions = new ResourceNode("/json/mqtt/test", "OPTIONS", &handleJsonMqttTest);
     ResourceNode *nodeJsonMqttTest = new ResourceNode("/json/mqtt/test", "POST", &handleJsonMqttTest);
 
+    ResourceNode *nodeJsonSendOptions = new ResourceNode("/json/send", "OPTIONS", &handleJsonSend);
+    ResourceNode *nodeJsonSend = new ResourceNode("/json/send", "POST", &handleJsonSend);
+
+    ResourceNode *nodeJsonMessages = new ResourceNode("/json/messages", "GET", &handleJsonMessages);
+
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
     ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
         res->setHeader("Location", "/index.html");
@@ -124,6 +132,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonFactoryReset);
     secureServer->registerNode(nodeJsonMqttTestOptions);
     secureServer->registerNode(nodeJsonMqttTest);
+    secureServer->registerNode(nodeJsonSendOptions);
+    secureServer->registerNode(nodeJsonSend);
+    secureServer->registerNode(nodeJsonMessages);
     secureServer->registerNode(nodeAdmin);
     secureServer->registerNode(nodeRootRedirect);
     secureServer->registerNode(nodeRoot); // This has to be last
@@ -147,6 +158,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonFactoryReset);
     insecureServer->registerNode(nodeJsonMqttTestOptions);
     insecureServer->registerNode(nodeJsonMqttTest);
+    insecureServer->registerNode(nodeJsonSendOptions);
+    insecureServer->registerNode(nodeJsonSend);
+    insecureServer->registerNode(nodeJsonMessages);
     insecureServer->registerNode(nodeAdmin);
     insecureServer->registerNode(nodeRootRedirect);
     insecureServer->registerNode(nodeRoot); // This has to be last
@@ -1518,6 +1532,170 @@ void handleScanNetworks(HTTPRequest *req, HTTPResponse *res)
             //   to the main loop.
             yield();
         }
+    }
+    out += "],\"status\":\"ok\"}";
+    writeAll(res, out);
+}
+
+// POST /json/send  — {"text":"hello","channel":0,"to":4294967295}
+void handleJsonSend(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res->setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+    if (req->getMethod() == "OPTIONS") {
+        res->setStatusCode(204);
+        res->print("");
+        return;
+    }
+
+    // Read raw request body
+    std::string body;
+    uint8_t buf[64];
+    while (!req->requestComplete()) {
+        size_t n = req->readBytes(buf, sizeof(buf));
+        if (n == 0) break;
+        body.append((char *)buf, n);
+    }
+
+    // Extract fields from JSON (minimal parser — avoids pulling in ArduinoJson)
+    auto jsonStr = [&](const char *key) -> std::string {
+        std::string k = std::string("\"") + key + "\":\"";
+        size_t p = body.find(k);
+        if (p == std::string::npos) return "";
+        p += k.size();
+        size_t e = body.find('"', p);
+        return e == std::string::npos ? "" : body.substr(p, e - p);
+    };
+    auto jsonNum = [&](const char *key, long def) -> long {
+        std::string k = std::string("\"") + key + "\":";
+        size_t p = body.find(k);
+        if (p == std::string::npos) return def;
+        p += k.size();
+        while (p < body.size() && body[p] == ' ') p++;
+        if (p < body.size() && body[p] == '"') { p++; }
+        return strtol(body.c_str() + p, nullptr, 10);
+    };
+
+    std::string text = jsonStr("text");
+    if (text.empty()) {
+        writeAll(res, "{\"rc\":1,\"error\":\"text field required\"}");
+        return;
+    }
+
+    uint8_t channel = (uint8_t)jsonNum("channel", 0);
+    uint32_t to     = (uint32_t)jsonNum("to", NODENUM_BROADCAST);
+
+    // Build the packet
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    if (!p) {
+        writeAll(res, "{\"rc\":1,\"error\":\"packet pool exhausted\"}");
+        return;
+    }
+
+    p->to         = to;
+    p->channel    = channel;
+    p->want_ack   = false;
+    p->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    size_t len = text.size();
+    if (len > sizeof(p->decoded.payload.bytes) - 1)
+        len = sizeof(p->decoded.payload.bytes) - 1;
+    memcpy(p->decoded.payload.bytes, text.c_str(), len);
+    p->decoded.payload.size = len;
+    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+
+    service->sendToMesh(p, RX_SRC_LOCAL, true);
+
+    writeAll(res, "{\"rc\":0,\"status\":\"ok\"}");
+}
+
+// ---------------------------------------------------------------------------
+// GET /json/messages — ring buffer of recently received text messages
+// ---------------------------------------------------------------------------
+
+#define WEB_MSG_BUF_SIZE 32
+
+struct WebMsg {
+    uint32_t from;
+    uint32_t to;
+    uint8_t  channel;
+    uint32_t rxTime;
+    char     text[241];
+};
+
+static WebMsg webMsgBuf[WEB_MSG_BUF_SIZE];
+static uint8_t webMsgHead = 0; // next write slot
+static uint8_t webMsgCount = 0;
+
+void webMsgStore(const meshtastic_MeshPacket *p)
+{
+    if (!p || p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return;
+    if (p->decoded.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP)
+        return;
+    size_t len = p->decoded.payload.size;
+    if (len == 0 || len > 240)
+        return;
+
+    WebMsg &m = webMsgBuf[webMsgHead];
+    m.from    = p->from;
+    m.to      = p->to;
+    m.channel = p->channel;
+    m.rxTime  = p->rx_time;
+    memcpy(m.text, p->decoded.payload.bytes, len);
+    m.text[len] = '\0';
+
+    webMsgHead = (webMsgHead + 1) % WEB_MSG_BUF_SIZE;
+    if (webMsgCount < WEB_MSG_BUF_SIZE)
+        webMsgCount++;
+}
+
+static std::string jsonEscStr(const char *s)
+{
+    std::string out;
+    out.reserve(256);
+    out += '"';
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"')       out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c < 0x20)  { out += "\\u00"; char h[3]; snprintf(h, sizeof(h), "%02x", c); out += h; }
+        else                out += (char)c;
+    }
+    out += '"';
+    return out;
+}
+
+void handleJsonMessages(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+
+    std::string out = "{\"messages\":[";
+    // Reconstruct in chronological order from the ring buffer
+    uint8_t start = webMsgCount < WEB_MSG_BUF_SIZE ? 0 : webMsgHead;
+    for (uint8_t i = 0; i < webMsgCount; i++) {
+        uint8_t idx = (start + i) % WEB_MSG_BUF_SIZE;
+        const WebMsg &m = webMsgBuf[idx];
+        char tmp[128];
+        if (i > 0) out += ',';
+        out += "{\"from\":";
+        snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)m.from);
+        out += tmp;
+        out += ",\"to\":";
+        snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)m.to);
+        out += tmp;
+        out += ",\"ch\":";
+        snprintf(tmp, sizeof(tmp), "%u", m.channel);
+        out += tmp;
+        out += ",\"t\":";
+        snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)m.rxTime);
+        out += tmp;
+        out += ",\"text\":";
+        out += jsonEscStr(m.text);
+        out += '}';
     }
     out += "],\"status\":\"ok\"}";
     writeAll(res, out);

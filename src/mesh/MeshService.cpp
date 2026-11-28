@@ -25,6 +25,7 @@
 #include "modules/RoutingModule.h"
 #include <assert.h>
 #include <string>
+#include "mesh/http/WebMsgBuffer.h"
 
 #if ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -551,6 +552,9 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
     }
 #endif
 #endif
+
+    // Feed the embedded web dashboard's message ring buffer
+    webMsgStore(p);
 
     if (toPhoneQueue.numFree() == 0) {
         // ROUTING_APP is the phone's only delivery confirmation, so it displaces the oldest like

@@ -67,6 +67,9 @@ unsigned long lastrun_ntp = 0;
 
 bool needReconnect = true;   // If we create our reconnector, run it once at the beginning
 bool isReconnecting = false; // If we are currently reconnecting
+
+// Prevent double-registration of WiFiEvent when both WiFi radio and WS5500/CH390 are active
+static bool wifiEventRegistered = false;
 #if defined(USE_WS5500) || defined(USE_CH390D)
 static volatile bool ethNetworkConnectedPending = false;
 #endif
@@ -126,8 +129,12 @@ bool initEthernet()
     if (!config.network.eth_enabled)
         return false;
 
-    // Register before begin(): static config can fire ETH_GOT_IP immediately
-    WiFi.onEvent(WiFiEvent);
+    // Register before begin(): static config can fire ETH_GOT_IP immediately.
+    // Guard against double-registration when WiFi radio is also active (AP/STA).
+    if (!wifiEventRegistered) {
+        WiFi.onEvent(WiFiEvent);
+        wifiEventRegistered = true;
+    }
 
 #ifdef ETH_SHARED_SPI
     // SharedBusEthernet takes spiLock around every W5500 transfer; Arduino's ETH cannot.
@@ -366,84 +373,98 @@ void deinitWifi()
 #elif defined(ARCH_RP2040)
         WiFi.disconnect(true);
 #endif
+        // On WS5500/CH390 devices the event loop is shared with Ethernet; turning off
+        // the WiFi radio would disrupt the Ethernet driver. Only call WIFI_OFF on
+        // pure-WiFi builds.
+#if !defined(USE_WS5500) && !defined(USE_CH390D)
         WiFi.mode(WIFI_OFF);
+        wifiEventRegistered = false;
+#endif
         LOG_INFO("WiFi Turned Off");
-        // WiFi.printDiag(Serial);
     }
 }
 
 // Startup WiFi
 bool initWifi()
 {
-    if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
-
-        const char *wifiName = config.network.wifi_ssid;
-        const char *wifiPsw = config.network.wifi_psk;
-
-#ifndef ARCH_RP2040
-        WiFi.persistent(false); // Disable flash storage for WiFi credentials
-#endif
-        if (!*wifiPsw) // Treat empty password as no password
-            wifiPsw = NULL;
-
-        if (*wifiName) {
-            uint8_t dmac[6];
-            getMacAddr(dmac);
-            snprintf(ourHost, sizeof(ourHost), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
-
-            WiFi.mode(WIFI_STA);
-            WiFi.setHostname(ourHost);
-
-            if (config.network.address_mode == meshtastic_Config_NetworkConfig_AddressMode_STATIC &&
-                config.network.ipv4_config.ip != 0) {
-#ifdef ARCH_ESP32
-                WiFi.config(config.network.ipv4_config.ip, config.network.ipv4_config.gateway, config.network.ipv4_config.subnet,
-                            config.network.ipv4_config.dns);
-#elif defined(ARCH_RP2040)
-                WiFi.config(config.network.ipv4_config.ip, config.network.ipv4_config.dns, config.network.ipv4_config.gateway,
-                            config.network.ipv4_config.subnet);
-#endif
-            }
-#ifdef ARCH_ESP32
-            // Register WiFi event handler BEFORE createSSLCert() to prevent race condition:
-            // Without this, WiFi can auto-reconnect during cert generation and fire GOT_IP
-            // before the handler is registered, causing onNetworkConnected() to never run.
-            WiFi.onEvent(WiFiEvent);
-            WiFi.setAutoReconnect(true);
-            WiFi.setSleep(false);
-
-            // This is needed to improve performance.
-            esp_wifi_set_ps(WIFI_PS_NONE); // Disable radio power saving
-
-            WiFi.onEvent(
-                [](WiFiEvent_t event, WiFiEventInfo_t info) {
-                    LOG_WARN("WiFi lost connection. Reason: %d", info.wifi_sta_disconnected.reason);
-
-                    /*
-                        If we are disconnected from the AP for some reason,
-                        save the error code.
-
-                        For a reference to the codes:
-                            https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/wifi.html#wi-fi-reason-code
-                    */
-                    wifiDisconnectReason = info.wifi_sta_disconnected.reason;
-                },
-                WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-#endif
-
-#ifndef ARCH_RP2040
-#if !MESHTASTIC_EXCLUDE_WEBSERVER
-            createSSLCert(); // For WebServer - called after WiFi.onEvent() to avoid race condition
-#endif
-#endif
-            LOG_DEBUG("JOINING WIFI soon: ssid=%s", wifiName);
-            wifiReconnect = new Periodic("WifiConnect", reconnectWiFi);
-        }
-        return true;
-    } else {
+    if (!config.network.wifi_enabled)  {
         LOG_INFO("Not using WIFI");
         return false;
     }
+
+    const char *wifiName = config.network.wifi_ssid;
+    const char *wifiPsw  = config.network.wifi_psk;
+    bool wantSTA = wifiName[0] != 0; // STA mode when an SSID is configured
+
+#ifndef ARCH_RP2040
+    WiFi.persistent(false);
+#endif
+    if (!*wifiPsw) wifiPsw = NULL;
+
+    uint8_t dmac[6];
+    getMacAddr(dmac);
+    snprintf(ourHost, sizeof(ourHost), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
+
+    // AP+STA when SSID is provided; AP-only otherwise (hotspot fallback)
+    WiFi.mode(wantSTA ? WIFI_AP_STA : WIFI_AP);
+    WiFi.setHostname(ourHost);
+
+#ifdef ARCH_ESP32
+    // Register event handler once — shared with initEthernet() on WS5500/CH390 devices
+    if (!wifiEventRegistered) {
+        WiFi.onEvent(WiFiEvent);
+        wifiEventRegistered = true;
+    }
+    WiFi.setAutoReconnect(wantSTA);
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    WiFi.onEvent(
+        [](WiFiEvent_t event, WiFiEventInfo_t info) {
+            LOG_WARN("WiFi lost connection. Reason: %d", info.wifi_sta_disconnected.reason);
+            wifiDisconnectReason = info.wifi_sta_disconnected.reason;
+        },
+        WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+#endif
+
+    // Always start the AP (Meshtastic hotspot for direct device access)
+    char apSSID[32];
+    snprintf(apSSID, sizeof(apSSID), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
+    if (WiFi.softAP(apSSID, nullptr)) {
+        LOG_INFO("WiFi AP started — SSID: %s, IP: %s", apSSID, WiFi.softAPIP().toString().c_str());
+    } else {
+        LOG_WARN("WiFi AP start failed");
+    }
+
+    if (wantSTA) {
+        if (config.network.address_mode == meshtastic_Config_NetworkConfig_AddressMode_STATIC &&
+            config.network.ipv4_config.ip != 0) {
+#ifdef ARCH_ESP32
+            WiFi.config(config.network.ipv4_config.ip, config.network.ipv4_config.gateway,
+                        config.network.ipv4_config.subnet, config.network.ipv4_config.dns);
+#elif defined(ARCH_RP2040)
+            WiFi.config(config.network.ipv4_config.ip, config.network.ipv4_config.dns,
+                        config.network.ipv4_config.gateway, config.network.ipv4_config.subnet);
+#endif
+        }
+#ifndef ARCH_RP2040
+#if !MESHTASTIC_EXCLUDE_WEBSERVER
+        createSSLCert();
+#endif
+#endif
+        LOG_DEBUG("JOINING WIFI soon: ssid=%s", wifiName);
+        wifiReconnect = new Periodic("WifiConnect", reconnectWiFi);
+    } else {
+        // AP-only: network is up immediately
+#ifndef ARCH_RP2040
+#if !MESHTASTIC_EXCLUDE_WEBSERVER
+        createSSLCert();
+#endif
+#endif
+        onNetworkConnected();
+    }
+
+    return true;
 }
 
 #ifdef ARCH_ESP32
