@@ -86,6 +86,10 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonFsBrowseStatic = new ResourceNode("/json/fs/browse/static", "GET", &handleFsBrowseStatic);
     ResourceNode *nodeJsonDelete = new ResourceNode("/json/fs/delete/static", "DELETE", &handleFsDeleteStatic);
 
+    ResourceNode *nodeJsonConfigOptions = new ResourceNode("/json/config", "OPTIONS", &handleJsonConfigGet);
+    ResourceNode *nodeJsonConfigGet = new ResourceNode("/json/config", "GET", &handleJsonConfigGet);
+    ResourceNode *nodeJsonConfigPost = new ResourceNode("/json/config", "POST", &handleJsonConfigPost);
+
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
 
     // Secure nodes
@@ -100,6 +104,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonDelete);
     secureServer->registerNode(nodeJsonReport);
     secureServer->registerNode(nodeJsonNodes);
+    secureServer->registerNode(nodeJsonConfigOptions);
+    secureServer->registerNode(nodeJsonConfigGet);
+    secureServer->registerNode(nodeJsonConfigPost);
     secureServer->registerNode(nodeAdmin);
     secureServer->registerNode(nodeRoot); // This has to be last
 
@@ -114,6 +121,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonFsBrowseStatic);
     insecureServer->registerNode(nodeJsonDelete);
     insecureServer->registerNode(nodeJsonReport);
+    insecureServer->registerNode(nodeJsonConfigOptions);
+    insecureServer->registerNode(nodeJsonConfigGet);
+    insecureServer->registerNode(nodeJsonConfigPost);
     insecureServer->registerNode(nodeAdmin);
     insecureServer->registerNode(nodeRoot); // This has to be last
 }
@@ -880,6 +890,130 @@ void handleRestart(HTTPRequest *req, HTTPResponse *res)
 
     LOG_DEBUG("Restarted on HTTP(s) Request");
     webServerThread->requestRestart = (millis() / 1000) + 5;
+}
+
+void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
+{
+    if (webServerThread)
+        webServerThread->markActivity();
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res->setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req->getMethod() == "OPTIONS") {
+        res->setStatusCode(204);
+        res->print("");
+        return;
+    }
+    std::string out = "{\"owner\":{";
+    out += "\"id\":" + jsonEscape(owner.id);
+    out += ",\"long_name\":" + jsonEscape(owner.long_name);
+    out += ",\"short_name\":" + jsonEscape(owner.short_name);
+    out += "},\"device\":{\"role\":";
+    out += jsonNum((int)config.device.role);
+    out += "},\"lora\":{\"region\":";
+    out += jsonNum((int)config.lora.region);
+    out += ",\"modem_preset\":";
+    out += jsonNum((int)config.lora.modem_preset);
+    out += ",\"hop_limit\":";
+    out += jsonNum((int)config.lora.hop_limit);
+    out += ",\"tx_power\":";
+    out += jsonNum((int)config.lora.tx_power);
+    out += ",\"channel_num\":";
+    out += jsonNum((int)config.lora.channel_num);
+    out += "},\"network\":{\"wifi_enabled\":";
+    out += config.network.wifi_enabled ? "true" : "false";
+    out += ",\"wifi_ssid\":" + jsonEscape(config.network.wifi_ssid);
+    out += ",\"ntp_server\":" + jsonEscape(config.network.ntp_server);
+    out += ",\"address_mode\":";
+    out += jsonNum((int)config.network.address_mode);
+    out += "},\"status\":\"ok\"}";
+    writeAll(res, out);
+}
+
+void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
+{
+    if (webServerThread)
+        webServerThread->markActivity();
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+
+    HTTPURLEncodedBodyParser parser(req);
+    bool ownerChanged = false;
+    bool configChanged = false;
+
+    while (parser.nextField()) {
+        std::string name = parser.getFieldName();
+        char val[128] = {0};
+        size_t total = 0;
+        while (!parser.endOfField()) {
+            byte buf[64];
+            size_t n = parser.read(buf, sizeof(buf) - 1);
+            if (n > 0 && total + n < sizeof(val) - 1) {
+                memcpy(val + total, buf, n);
+                total += n;
+            }
+        }
+        val[total] = 0;
+
+        if (name == "long_name") {
+            strncpy(owner.long_name, val, sizeof(owner.long_name) - 1);
+            owner.long_name[sizeof(owner.long_name) - 1] = 0;
+            ownerChanged = true;
+        } else if (name == "short_name") {
+            strncpy(owner.short_name, val, sizeof(owner.short_name) - 1);
+            owner.short_name[sizeof(owner.short_name) - 1] = 0;
+            ownerChanged = true;
+        } else if (name == "role") {
+            config.device.role = (meshtastic_Config_DeviceConfig_Role)atoi(val);
+            configChanged = true;
+        } else if (name == "wifi_enabled") {
+            config.network.wifi_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            configChanged = true;
+        } else if (name == "wifi_ssid") {
+            strncpy(config.network.wifi_ssid, val, sizeof(config.network.wifi_ssid) - 1);
+            config.network.wifi_ssid[sizeof(config.network.wifi_ssid) - 1] = 0;
+            configChanged = true;
+        } else if (name == "wifi_psk") {
+            if (strlen(val) > 0) {
+                strncpy(config.network.wifi_psk, val, sizeof(config.network.wifi_psk) - 1);
+                config.network.wifi_psk[sizeof(config.network.wifi_psk) - 1] = 0;
+                configChanged = true;
+            }
+        } else if (name == "ntp_server") {
+            strncpy(config.network.ntp_server, val, sizeof(config.network.ntp_server) - 1);
+            config.network.ntp_server[sizeof(config.network.ntp_server) - 1] = 0;
+            configChanged = true;
+        } else if (name == "region") {
+            config.lora.region = (meshtastic_Config_LoRaConfig_RegionCode)atoi(val);
+            configChanged = true;
+        } else if (name == "modem_preset") {
+            config.lora.modem_preset = (meshtastic_Config_LoRaConfig_ModemPreset)atoi(val);
+            configChanged = true;
+        } else if (name == "hop_limit") {
+            config.lora.hop_limit = (uint32_t)atoi(val);
+            configChanged = true;
+        } else if (name == "tx_power") {
+            config.lora.tx_power = (int8_t)atoi(val);
+            configChanged = true;
+        }
+    }
+
+    int saved = 0;
+    if (ownerChanged) {
+        nodeDB->saveToDisk(SEGMENT_DEVICESTATE);
+        saved++;
+    }
+    if (configChanged) {
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+        saved++;
+    }
+
+    std::string out = "{\"saved\":";
+    out += jsonNum(saved);
+    out += ",\"status\":\"ok\",\"note\":\"Reboot device to apply changes\"}";
+    writeAll(res, out);
 }
 
 void handleScanNetworks(HTTPRequest *req, HTTPResponse *res)
