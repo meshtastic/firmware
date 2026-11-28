@@ -1418,8 +1418,8 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (replay.heardAgoS > configuredWindowHours() * 60 * 60)
         return;
 
-    // An object is filed under this channel only if it is a text under this channel's key.
-    if (!cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
+    // Filed only if it is what live capture takes: a broadcast text under this channel's key.
+    if (!isBroadcast(replay.to) || !cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
         LOG_WARN("SFPP-ENUM refusing an object from 0x%08x that is not a text on this channel", mp.from);
         return;
     }
