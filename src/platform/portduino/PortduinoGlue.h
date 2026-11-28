@@ -352,7 +352,6 @@ extern struct portduino_config_struct {
     uint32_t sfpp_enum_drain_ms = 20000; // milliseconds between queued item frames, enum only
     uint32_t sfpp_scratch_sweep = 5;     // minutes between writer-missed scratch sweeps, enum only
     bool sfpp_enum_listen_only = false;
-    bool sfpp_pull_retry = false;
     bool sfpp_channel_stats = false;
     uint32_t sfpp_serve_cooldown_s = 900;   // 0 = serve an object to every requester
     uint32_t sfpp_listing_cooldown_s = 900; // 0 = list a window for every requester
@@ -847,7 +846,6 @@ extern struct portduino_config_struct {
             out << YAML::Key << "EnumDrainMs" << YAML::Value << sfpp_enum_drain_ms;
             out << YAML::Key << "ScratchSweep" << YAML::Value << sfpp_scratch_sweep;
             out << YAML::Key << "EnumListenOnly" << YAML::Value << sfpp_enum_listen_only;
-            out << YAML::Key << "PullRetry" << YAML::Value << sfpp_pull_retry;
             out << YAML::Key << "ChannelStats" << YAML::Value << sfpp_channel_stats;
             out << YAML::Key << "ServeCooldownS" << YAML::Value << sfpp_serve_cooldown_s;
             out << YAML::Key << "ListingCooldownS" << YAML::Value << sfpp_listing_cooldown_s;

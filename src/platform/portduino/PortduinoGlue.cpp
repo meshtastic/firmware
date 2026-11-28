@@ -1612,7 +1612,6 @@ bool loadConfig(const char *configPath)
             if (portduino_config.sfpp_scratch_sweep < 1)
                 portduino_config.sfpp_scratch_sweep = 1;
             portduino_config.sfpp_enum_listen_only = (yamlConfig["StoreAndForward"]["EnumListenOnly"]).as<bool>(false);
-            portduino_config.sfpp_pull_retry = (yamlConfig["StoreAndForward"]["PullRetry"]).as<bool>(false);
             portduino_config.sfpp_channel_stats = (yamlConfig["StoreAndForward"]["ChannelStats"]).as<bool>(false);
             portduino_config.sfpp_serve_cooldown_s = (yamlConfig["StoreAndForward"]["ServeCooldownS"]).as<uint32_t>(900);
             portduino_config.sfpp_listing_cooldown_s = (yamlConfig["StoreAndForward"]["ListingCooldownS"]).as<uint32_t>(900);

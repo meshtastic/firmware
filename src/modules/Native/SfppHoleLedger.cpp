@@ -53,7 +53,8 @@ bool HoleLedger::evictOne(uint32_t nowMs)
     return true;
 }
 
-bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t source, uint32_t ageS, uint32_t nowMs)
+bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t source, uint32_t ageS, uint32_t nowMs,
+                          uint32_t delayMs)
 {
     Hole *hole = findMutable(root, id);
     if (hole == nullptr) {
@@ -64,7 +65,7 @@ bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t s
         fresh.id = id;
         fresh.firstSeenMs = nowMs;
         fresh.ageAtSeenS = ageS;
-        fresh.nextRetryMs = nowMs;
+        fresh.nextRetryMs = nowMs + delayMs;
         holes_.push_back(fresh);
         hole = &holes_.back();
     }
@@ -101,14 +102,75 @@ bool HoleLedger::nextDue(uint32_t nowMs, DueRequest &out)
         due->state = HoleState::Quarantined;
         return false;
     }
-    source->attempts++;
-    due->attempts++;
-    due->state = HoleState::InFlight;
-    due->inFlightPeer = source->peer;
-    memcpy(out.root, due->root, SFPP_HASH_SIZE);
-    out.id = due->id;
-    out.peer = source->peer;
+    sendTo(*due, *source, out);
     return true;
+}
+
+void HoleLedger::sendTo(Hole &hole, SourceTry &source, DueRequest &out)
+{
+    source.attempts++;
+    hole.attempts++;
+    hole.state = HoleState::InFlight;
+    hole.inFlightPeer = source.peer;
+    memcpy(out.root, hole.root, SFPP_HASH_SIZE);
+    out.id = hole.id;
+    out.peer = source.peer;
+}
+
+bool HoleLedger::nextDueFrom(uint32_t nowMs, const uint8_t *root, uint32_t peer, DueRequest &out)
+{
+    Hole *due = nullptr;
+    SourceTry *dueSource = nullptr;
+    for (auto &hole : holes_) {
+        if (hole.state != HoleState::Open || hole.id == kListingId || memcmp(hole.root, root, SFPP_HASH_SIZE) != 0 ||
+            !Throttle::deadlinePassedAt(nowMs, hole.nextRetryMs))
+            continue;
+        for (auto &source : hole.sources) {
+            if (source.peer != peer || source.struck)
+                continue;
+            if (due == nullptr || ageS(hole, nowMs) > ageS(*due, nowMs)) {
+                due = &hole;
+                dueSource = &source;
+            }
+        }
+    }
+    if (due == nullptr)
+        return false;
+    sendTo(*due, *dueSource, out);
+    return true;
+}
+
+bool HoleLedger::nextDueAt(uint32_t &atMs) const
+{
+    bool any = false;
+    for (const auto &hole : holes_) {
+        if (hole.state != HoleState::Open)
+            continue;
+        if (!any || (int32_t)(hole.nextRetryMs - atMs) < 0)
+            atMs = hole.nextRetryMs;
+        any = true;
+    }
+    return any;
+}
+
+bool HoleLedger::hasHolesFrom(const uint8_t *root, uint32_t peer) const
+{
+    for (const auto &hole : holes_) {
+        if (hole.state == HoleState::Quarantined || memcmp(hole.root, root, SFPP_HASH_SIZE) != 0)
+            continue;
+        for (const auto &source : hole.sources)
+            if (source.peer == peer && !source.struck)
+                return true;
+    }
+    return false;
+}
+
+bool HoleLedger::anyInFlight() const
+{
+    for (const auto &hole : holes_)
+        if (hole.state == HoleState::InFlight)
+            return true;
+    return false;
 }
 
 void HoleLedger::filled(const uint8_t *root, pinsketch::Element id)
@@ -123,9 +185,20 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
     Hole *hole = findMutable(root, id);
     if (hole == nullptr || hole->state != HoleState::InFlight)
         return;
+    const uint32_t peer = hole->inFlightPeer;
     hole->state = HoleState::Open;
     hole->inFlightPeer = 0;
     hole->nextRetryMs = nowMs + backoffMs(hole->attempts);
+    bool otherLeft = false;
+    SourceTry *asked = nullptr;
+    for (auto &source : hole->sources) {
+        if (source.peer == peer)
+            asked = &source;
+        else
+            otherLeft = otherLeft || !source.struck;
+    }
+    if (asked != nullptr && asked->attempts >= 2 && otherLeft)
+        asked->struck = true;
 }
 
 void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs)

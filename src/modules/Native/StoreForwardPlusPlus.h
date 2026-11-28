@@ -10,6 +10,7 @@
 #include "ProtobufModule.h"
 #include "Router.h"
 #include "SfppFrame.h"
+#include "SfppHoleLedger.h"
 #include "SfppStore.h"
 #include "SinglePortModule.h"
 #include "SketchIndex.h"
@@ -42,6 +43,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testChannelTexts(uint8_t hash) const { return channelTexts[hash]; }
     uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
     uint32_t testSketchSkips() const { return enumSketchSkips; }
+    const sfppledger::HoleLedger &testLedger() const { return ledger_; }
+    size_t testPullsInFlight() const { return pulls_.size(); }
+    // Refuses the next N pulls at the gate, as a busy channel would.
+    void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
 #endif
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
@@ -108,34 +113,37 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     void advertiseWindow(uint8_t *root_hash, size_t root_hash_len);
     void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
-    void expireEnumExchange();
     // The scope's in-memory root picks the channel the frame goes out on.
     bool sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, const sfppsr::Scope &scope,
                          size_t sketchBytes = 0);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
                  int frameIndex, int frameTotal, size_t sketchBytes = 0);
-    void beginEnumExchange(const uint8_t *root_hash, uint32_t bucket, NodeNum peer, uint32_t peerCount, uint64_t peerChecksum);
-    void endEnumExchange();
-    bool bucketMatchesPeer(const uint8_t *root_hash, uint32_t bucket);
-    bool enumBucketSuppressed(const uint8_t *root_hash, uint32_t bucket, uint32_t count, uint64_t checksum) const;
-    void suppressEnumBucket(const uint8_t *root_hash, uint32_t bucket, uint32_t count, uint64_t checksum);
-
     void handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    bool trySketchExchange(const sfppsr::Advert &advert, sfppsr::BucketSummary &local, const uint8_t *root_hash, uint32_t bucket,
-                           NodeNum peer);
-    void fallbackToEnumList();
+    // Decodes the advert's sketch against the peer's window and notes what we lack; false when it
+    // does not decode to a believable difference.
+    bool noteSketchHoles(const sfppsr::Advert &advert, sfppsr::BucketSummary &local, const uint8_t *root, NodeNum peer,
+                         uint32_t windowS, uint32_t marginS);
     void handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    void handleOverheardListing(NodeNum peer, const uint8_t *root_hash, const sfppsr::ShortIdList &list);
-    bool takeHeardListing(const uint8_t *root_hash, uint32_t bucket, NodeNum &peer, std::vector<pinsketch::Element> &ids);
-    void actOnListing(const uint8_t *root_hash, uint32_t bucket, NodeNum peer);
+    void onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed, bool answeredUs);
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    void requestEnumList(const uint8_t *root_hash, uint32_t bucket, NodeNum peer);
-    void requestMissingItems(const uint8_t *root_hash, uint32_t bucket, NodeNum peer, const std::vector<pinsketch::Element> &ids);
-    bool itemInFlight(const uint8_t *root_hash, pinsketch::Element id);
-    void noteItemInFlight(const uint8_t *root_hash, pinsketch::Element id);
-    void forgetItemInFlight(pinsketch::Element id);
+
+    // --- The pull side: the hole ledger schedules every request ---
+    struct SharedWindow {
+        uint32_t windowS;
+        uint32_t marginS;
+    };
+    SharedWindow sharedWindowWith(NodeNum peer, const uint8_t *root) const;
+    bool summaryMatchesPeer(const uint8_t *root, NodeNum peer);
+    bool holdsInWindow(const uint8_t *root, pinsketch::Element id);
+    bool pullAllowed();
+    bool ledgerDueNow() const;
+    void pumpLedger();
+    void expirePulls();
+    void sendDuePull();
+    uint32_t pullDeadlineMs(uint32_t frames) const;
+    void finishProbeId(const uint8_t *root, NodeNum peer, pinsketch::Element id);
 
     // Item frames are queued per requester and drained from runOnce() round-robin, so a 32-object
     // request cannot overflow the radio's 16-entry TX queue and one requester cannot starve another.
@@ -162,21 +170,16 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void noteRequesterActivity(NodeNum to);
     bool drainOneEnumFrame();
     bool consumeServeBudget();
-    void pumpEnumRetries();
-    void resendEnumList();
-    void resendItemRequest();
     bool anyEnumQueuePending() const;
-    void beginEnumLateAccept();
-    void addPendingBucket(const uint8_t *root_hash, NodeNum authority, uint32_t bucket, uint32_t count, uint64_t checksum,
-                          uint32_t tip);
-    void startPendingPull();
-    void rememberFailedPull();
-    void repairPromotions();
-    void expireEnumLate();
 
     // A scratch row whose short ID the peer also holds is already "held"; move it into
     // the bucket and drop it from the fetch list instead of re-fetching it.
-    void promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket, std::vector<pinsketch::Element> &ids);
+    struct PromotedRow {
+        pinsketch::Element id;
+        uint8_t hash[SFPP_HASH_SIZE];
+    };
+    void promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket, std::vector<pinsketch::Element> &ids,
+                               std::vector<PromotedRow> *promoted = nullptr);
 
     // Derives a channel's root from its name and key, by channel index; only the primary is served.
     bool deriveRootFromChannel(ChannelIndex, uint8_t *);
@@ -212,61 +215,51 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t sent_from_scratch = 0;
     uint32_t received_from_scratch = 0;
 
-    // Enumeration (arm C) state. One exchange is in flight at a time; the next advert tick retries.
+    // Enumeration (arm C) state.
     sfppframe::Reassembler enumReassembler{16};
     // Canonical text writes since the previous advert; the next advert's sketch capacity follows it.
     uint32_t enumWritesSinceAdvert = 0;
 
-    bool enumExchangeActive = false;
-    bool enumExchangeSucceeded = false;
-    uint8_t enumExchangeRoot[SFPP_HASH_SIZE] = {0};
-    uint32_t enumExchangeBucket = 0;
-    NodeNum enumExchangePeer = 0;
-    uint32_t enumExchangeStartedMs = 0;
-    // The age interval this exchange compares and asks over, already shifted for a whole-hour cut.
-    uint32_t enumExchangeWindowS = 0;
-    uint32_t enumExchangeMarginS = 0;
-    uint32_t enumRecovered = 0;
-    uint32_t enumTx = 0;
-    uint32_t enumRx = 0;
-    uint32_t enumTxBytes = 0;
-    uint32_t enumRxBytes = 0;
-
-    bool enumProvideActive = false;
-    uint32_t enumProvideBucket = 0;
-    NodeNum enumProvidePeer = 0;
-    uint8_t enumProvideTotal = 0;
-    uint8_t enumProvideSeenCount = 0;
-    bool enumProvideSeen[255] = {};
-    std::vector<pinsketch::Element> enumProvideIds;
-
-    std::vector<pinsketch::Element> enumWanted;
-    size_t enumWantedRemaining = 0;
-    struct EnumInFlight {
-        pinsketch::Element id;
-        uint8_t root[SFPP_HASH_SIZE];
-        uint32_t expiresMs;
-    };
-    std::deque<EnumInFlight> enumInFlight;
-
-    // The peer summary this exchange is trying to reach, and the short-ID-collision probe state.
-    uint32_t enumPeerCount = 0;
-    uint64_t enumPeerChecksum = 0;
-    bool enumCollisionProbe = false;
-    bool enumSketchAttempt = false;
-    uint32_t enumSketchIds = 0;
     uint32_t enumSketchSkips = 0; // decodes skipped as known to exceed the sketch
-    uint32_t enumLastItemMs = 0;
 
-    // A bucket whose short-ID lists match but whose checksum never does is not pulled again until
-    // a peer changes what it advertises for it.
-    struct EnumSuppression {
+    sfppledger::HoleLedger ledger_;
+    // One request in flight: a listing or up to a frame of item IDs, failed when its progress
+    // deadline passes with no frame from that peer for it.
+    struct PullRequest {
         uint8_t root[SFPP_HASH_SIZE];
-        uint32_t bucket;
-        uint32_t count;
-        uint64_t checksum;
+        NodeNum peer;
+        bool listing;
+        std::vector<pinsketch::Element> ids; // item IDs still awaited
+        uint32_t deadlineMs;
+        uint32_t recovered = 0;
+        uint32_t rx = 0;
+        uint32_t rxBytes = 0;
     };
-    std::vector<EnumSuppression> enumSuppressed;
+    std::vector<PullRequest> pulls_;
+    PullRequest *pullFrom(const uint8_t *root, NodeNum peer, bool listing);
+    void endPull(size_t index, const char *result);
+    uint32_t testPullRefusals_ = 0;
+
+    // Listing pages from one lister, assembled whether they answer us or another archive.
+    struct ListingAssembly {
+        uint8_t root[SFPP_HASH_SIZE];
+        NodeNum peer;
+        uint8_t total;
+        uint8_t seenCount;
+        bool seen[255];
+        std::vector<pinsketch::Element> ids;
+        uint32_t heardMs;
+    };
+    std::vector<ListingAssembly> listings_;
+
+    // Shared short IDs being probed for a hidden collision: when the last resolves and the
+    // checksum still differs, the difference is quarantined.
+    struct ProbeId {
+        uint8_t root[SFPP_HASH_SIZE];
+        NodeNum peer;
+        pinsketch::Element id;
+    };
+    std::vector<ProbeId> probes_;
 
     // What each peer last declared about its store: schema, retention, window and size.
     struct EnumPeerScope {
@@ -275,6 +268,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         sfppsr::AdvertScope scope;
         uint32_t heardMs;
         uint32_t lastDifference = 0; // the last difference observed with this peer, 0 when unknown
+        uint32_t advertCount = 0;    // the summary its last advert carried
+        uint64_t advertChecksum = 0;
+        bool summaryKnown = false;
     };
     void notePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
     uint32_t peerDifference(NodeNum peer, const uint8_t *root) const;
@@ -297,54 +293,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     size_t enumQueueCursor = 0;
     uint32_t enumLastDrainMs = 0;
     std::deque<uint32_t> serveWindowSends; // rolling 10 min of served-frame timestamps
-
-    uint32_t enumPeerTip = 0;
-    struct EnumPendingBucket {
-        uint32_t bucket;
-        uint32_t count;
-        uint64_t checksum;
-        uint32_t tip;
-        uint8_t root[SFPP_HASH_SIZE];
-        NodeNum authority;
-        uint32_t retryAfterMs = 0;
-        uint32_t firstFailedMs = 0;
-        uint8_t attempts = 0;
-        bool summaryKnown = true; // false when only an overheard listing named the hole
-    };
-    std::vector<EnumPendingBucket> enumPending;
-    struct EnumPromoted {
-        pinsketch::Element id;
-        uint8_t hash[SFPP_HASH_SIZE];
-    };
-    std::vector<EnumPromoted> enumPromoted;
-
-    // A broadcast listing overheard outside our own exchange stands in for our ENUM_REQUEST.
-    struct EnumHeardListing {
-        uint8_t root[SFPP_HASH_SIZE];
-        uint32_t bucket;
-        NodeNum peer;
-        uint8_t total;
-        uint8_t seenCount;
-        bool seen[255];
-        std::vector<pinsketch::Element> ids;
-        uint32_t heardMs;
-    };
-    std::vector<EnumHeardListing> enumHeardListings;
-    // False for a pull started from an overheard listing, which carries no count or checksum.
-    bool enumPeerSummaryKnown = true;
-
-    bool enumAwaitingList = false;
-    uint8_t enumListRetries = 0;
-    uint8_t enumItemRetries = 0;
-    uint32_t enumRequestSentMs = 0;
-
-    // Frames still in flight after an item exchange gave up.
-    bool enumLateActive = false;
-    uint8_t enumLateRoot[SFPP_HASH_SIZE] = {0};
-    uint32_t enumLateBucket = 0;
-    NodeNum enumLatePeer = 0;
-    std::vector<pinsketch::Element> enumLateWanted;
-    uint32_t enumLateStartedMs = 0;
 };
 
 extern StoreForwardPlusPlusModule *storeForwardPlusPlusModule;

@@ -53,18 +53,33 @@ class HoleLedger
     {
     }
 
+    // Short ID 0 is not a representable short ID; a hole with it stands for a whole listing.
+    static constexpr pinsketch::Element kListingId = 0;
+
     // Records a missing object, or adds a source to a known one. Never resets a backoff and never
-    // schedules anything by itself. A new source reopens a quarantined hole once. False when the
-    // ledger is full of holes that cannot be evicted.
-    bool noteHole(const uint8_t *root, pinsketch::Element id, uint32_t source, uint32_t ageS, uint32_t nowMs);
+    // schedules anything by itself; a new hole is first due after delayMs. A new source reopens a
+    // quarantined hole once. False when the ledger is full of holes that cannot be evicted.
+    bool noteHole(const uint8_t *root, pinsketch::Element id, uint32_t source, uint32_t ageS, uint32_t nowMs,
+                  uint32_t delayMs = 0);
 
     // The oldest due open hole and the source to ask (fewest attempts first); the hole goes in flight.
     bool nextDue(uint32_t nowMs, DueRequest &out);
 
+    // The oldest due open object hole under this root that can be asked of this peer; it goes in
+    // flight to that peer. Groups a source's due holes into one request.
+    bool nextDueFrom(uint32_t nowMs, const uint8_t *root, uint32_t peer, DueRequest &out);
+
+    // When the next open hole falls due, or false when none is open.
+    bool nextDueAt(uint32_t &atMs) const;
+    bool anyInFlight() const;
+    // True when this peer is a source of an open or in-flight hole under this root.
+    bool hasHolesFrom(const uint8_t *root, uint32_t peer) const;
+
     // The object arrived: the hole is closed.
     void filled(const uint8_t *root, pinsketch::Element id);
 
-    // The in-flight request made no progress by its deadline: back off, keep the hole.
+    // The in-flight request made no progress by its deadline: back off, keep the hole. A source that
+    // failed twice is struck while another source remains.
     void failed(const uint8_t *root, pinsketch::Element id, uint32_t nowMs);
 
     // The source will not serve this ID (silent past its attempts, says it lacks it, or served a hash
@@ -85,6 +100,7 @@ class HoleLedger
     uint32_t backoffMs(uint16_t attempts) const;
     uint32_t ageS(const Hole &hole, uint32_t nowMs) const;
     bool evictOne(uint32_t nowMs);
+    void sendTo(Hole &hole, SourceTry &source, DueRequest &out);
 
     size_t capacity_;
     uint32_t baseBackoffMs_;

@@ -21,17 +21,12 @@ static inline uint32_t sfppUptimeSecs()
     return (uint32_t)(ts.tv_sec - start);
 }
 
-// One enumeration exchange is retried by the next advert tick; this is how long it may stay in flight.
-static constexpr uint32_t kEnumExchangeTimeoutMs = 15 * 60 * 1000;
-
 // One item frame per drain keeps the radio's 16-entry TX queue from overflowing on a large request.
 static constexpr uint32_t kEnumDrainMinMs = 100;
 static constexpr size_t kEnumTxQueueMax = 256;
 static constexpr size_t kEnumMaxRequesters = 16;
 static constexpr uint32_t kEnumRetryMs = 30 * 1000;
-static constexpr uint32_t kEnumRequesterTtlMs = 2 * kEnumExchangeTimeoutMs;
-static constexpr size_t kEnumPendingMax = 8;
-static constexpr uint32_t kEnumLateAcceptMs = 5 * 60 * 1000;
+static constexpr uint32_t kEnumRequesterTtlMs = 30 * 60 * 1000;
 
 // A proper clock is NTP or better. Without one, a row's age carries an uncertainty at the newest
 // end; an unknown reboot gap widens it to the retention horizon, past which the row is already gone.
