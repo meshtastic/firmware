@@ -1635,6 +1635,7 @@ bool loadConfig(const char *configPath)
                 portduino_config.sfpp_window_hours = 1;
             if (portduino_config.sfpp_window_hours > portduino_config.sfpp_retention_hours)
                 portduino_config.sfpp_window_hours = portduino_config.sfpp_retention_hours;
+            portduino_config.sfpp_max_rows = (yamlConfig["StoreAndForward"]["MaxRows"]).as<uint32_t>(0);
         }
         if (yamlConfig["Routing"]) {
             if (yamlConfig["Routing"]["WhitelistPorts"]) {

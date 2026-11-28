@@ -68,8 +68,9 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         return 10 * 1000;
     }
 
-    // Canon rows outside the retention window are gone even when the row cap is not reached.
+    // Time retention runs first, then the optional row cap evicts the oldest survivors.
     store_.trimCanonByRetention(root_hash_bytes, SFPP_HASH_SIZE);
+    store_.enforceRowCap(root_hash_bytes, SFPP_HASH_SIZE);
     // evict old messages from scratch
     scratch_timed_out += store_.pruneScratchQueue();
 

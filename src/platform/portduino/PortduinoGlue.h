@@ -359,6 +359,7 @@ extern struct portduino_config_struct {
     uint32_t sfpp_item_body_max = 168;    // encoded item-frame body limit, in bytes
     uint32_t sfpp_retention_hours = 48;   // how long an archived object is kept, in hours
     uint32_t sfpp_window_hours = 24;      // how far back an advert and its queries reach, in hours
+    uint32_t sfpp_max_rows = 0;           // optional row cap; 0 keeps time retention as the only limit
     // allowed root hashes
     // upstream node
     // Are we allowing unknown channel hashes? Does this even make sense?
@@ -851,6 +852,7 @@ extern struct portduino_config_struct {
             out << YAML::Key << "ItemBodyMax" << YAML::Value << sfpp_item_body_max;
             out << YAML::Key << "RetentionHours" << YAML::Value << sfpp_retention_hours;
             out << YAML::Key << "WindowHours" << YAML::Value << sfpp_window_hours;
+            out << YAML::Key << "MaxRows" << YAML::Value << sfpp_max_rows;
             out << YAML::EndMap; // StoreAndForward
         }
 

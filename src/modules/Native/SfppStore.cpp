@@ -69,7 +69,7 @@ SfppStore::~SfppStore()
         bucketSummaryStmt,         bucketIdsStmt,          windowSummaryStmt,      windowIdsStmt,         countCanonObjectsStmt,
         windowObjectByShortIdStmt, getObjectByShortIdStmt, deleteCanonStmt,        unindexedObjectsStmt,  setObjectIndexStmt,
         legacyHistoryStmt,         timeStateReadStmt,      timeStateWriteStmt,     restampChannelStmt,    restampScratchStmt,
-        restampDirectStmt,         updateChannelTimeStmt,  updateScratchTimeStmt,  updateDirectTimeStmt,
+        restampDirectStmt,         updateChannelTimeStmt,  updateScratchTimeStmt,  updateDirectTimeStmt,  canonObjectRowsStmt,
     };
     for (sqlite3_stmt *stmt : statements) {
         if (stmt)
@@ -393,6 +393,11 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        "where substr(root_hash,1,?)=?;",
                        -1, &canonTimeRowsStmt, NULL);
 
+    sqlite3_prepare_v2(ppDb,
+                       "select rowid, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin "
+                       "from channel_messages where substr(root_hash,1,?)=?;",
+                       -1, &canonObjectRowsStmt, NULL);
+
     sqlite3_prepare_v2(ppDb, "DELETE FROM channel_messages WHERE rowid=?;", -1, &deleteCanonRowidStmt, NULL);
 
     sqlite3_prepare_v2(ppDb, "select boot_id, last_uptime, last_epoch from time_state where id=1;", -1, &timeStateReadStmt, NULL);
@@ -706,6 +711,107 @@ void SfppStore::trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len)
     }
 }
 
+void SfppStore::settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
+                              uint64_t checksum, const RowTime &time)
+{
+    // Bounded memory: the oldest settled entry goes when the set is full.
+    if (settled.size() >= kSettledMax) {
+        size_t oldest = 0;
+        uint32_t oldestAge = rowAge(settled[0].time).age;
+        for (size_t i = 1; i < settled.size(); i++) {
+            const uint32_t age = rowAge(settled[i].time).age;
+            if (age > oldestAge) {
+                oldestAge = age;
+                oldest = i;
+            }
+        }
+        settled.erase(settled.begin() + oldest);
+    }
+    SettledRow row = {};
+    memcpy(row.root, root_hash, root_hash_len < SFPP_HASH_SIZE ? root_hash_len : SFPP_HASH_SIZE);
+    memcpy(row.hash, hash, SFPP_HASH_SIZE);
+    row.id = id;
+    row.checksum = checksum;
+    row.time = time;
+    settled.push_back(row);
+}
+
+bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
+{
+    const uint32_t cap = portduino_config.sfpp_max_rows;
+    if (cap == 0)
+        return false;
+    if (countCanonObjects(root_hash, root_hash_len) <= cap)
+        return false;
+
+    struct Candidate {
+        sqlite3_int64 rowid;
+        uint8_t hash[SFPP_HASH_SIZE];
+        pinsketch::Element id;
+        uint64_t checksum;
+        RowTime time;
+        uint32_t age;
+    };
+    std::vector<Candidate> rows;
+
+    sqlite3_reset(canonObjectRowsStmt);
+    sqlite3_bind_int(canonObjectRowsStmt, 1, (int)root_hash_len);
+    sqlite3_bind_blob(canonObjectRowsStmt, 2, root_hash, (int)root_hash_len, SQLITE_STATIC);
+    while (sqlite3_step(canonObjectRowsStmt) == SQLITE_ROW) {
+        Candidate row = {};
+        row.rowid = sqlite3_column_int64(canonObjectRowsStmt, 0);
+        const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(canonObjectRowsStmt, 1);
+        if (hash)
+            memcpy(row.hash, hash, SFPP_HASH_SIZE);
+        row.id = (pinsketch::Element)sqlite3_column_int64(canonObjectRowsStmt, 2);
+        row.checksum = (uint64_t)sqlite3_column_int64(canonObjectRowsStmt, 3);
+        row.time.stamp = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 4);
+        row.time.basis = (uint8_t)sqlite3_column_int(canonObjectRowsStmt, 5);
+        row.time.boot_id = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 6);
+        row.time.margin = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 7);
+        row.age = rowAge(row.time).age;
+        rows.push_back(row);
+    }
+    sqlite3_reset(canonObjectRowsStmt);
+
+    if (rows.size() <= cap)
+        return false;
+
+    std::sort(rows.begin(), rows.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.age != b.age)
+            return a.age > b.age;
+        return a.rowid < b.rowid;
+    });
+
+    const size_t drop = rows.size() - cap;
+    for (size_t i = 0; i < drop; i++) {
+        sqlite3_reset(deleteCanonRowidStmt);
+        sqlite3_bind_int64(deleteCanonRowidStmt, 1, rows[i].rowid);
+        sqlite3_step(deleteCanonRowidStmt);
+        sqlite3_reset(deleteCanonRowidStmt);
+        settleEvicted(root_hash, root_hash_len, rows[i].hash, rows[i].id, rows[i].checksum, rows[i].time);
+    }
+    return true;
+}
+
+bool SfppStore::isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const
+{
+    for (const auto &row : settled) {
+        if (memcmp(row.root, root_hash, root_hash_len) == 0 && memcmp(row.hash, hash, SFPP_HASH_SIZE) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool SfppStore::isSettledShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id) const
+{
+    for (const auto &row : settled) {
+        if (row.id == id && memcmp(row.root, root_hash, root_hash_len) == 0)
+            return true;
+    }
+    return false;
+}
+
 void SfppStore::backfillSetIndex()
 {
     uint32_t indexed = 0;
@@ -804,6 +910,15 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
     }
     sqlite3_reset(windowSummaryStmt);
 
+    // Settled rows count as matched so a peer does not keep offering what was evicted.
+    for (const auto &row : settled) {
+        if (memcmp(row.root, root_hash, root_hash_len) != 0)
+            continue;
+        if (!rowWithinWindow(rowAge(row.time), windowS, marginS))
+            continue;
+        out.add(row.id, row.checksum);
+    }
+
     return out.count() > 0;
 }
 
@@ -827,6 +942,19 @@ bool SfppStore::collectWindowIds(const uint8_t *root_hash, size_t root_hash_len,
     sqlite3_reset(windowIdsStmt);
 
     return !out.empty();
+}
+
+void SfppStore::collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
+                                      std::vector<pinsketch::Element> &out)
+{
+    collectWindowIds(root_hash, root_hash_len, windowS, marginS, out);
+    for (const auto &row : settled) {
+        if (memcmp(row.root, root_hash, root_hash_len) != 0)
+            continue;
+        if (!rowWithinWindow(rowAge(row.time), windowS, marginS))
+            continue;
+        out.push_back(row.id);
+    }
 }
 
 uint32_t SfppStore::countCanonObjects(const uint8_t *root_hash, size_t root_hash_len)

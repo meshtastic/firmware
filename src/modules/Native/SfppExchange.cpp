@@ -553,7 +553,7 @@ bool StoreForwardPlusPlusModule::bucketMatchesPeer(const uint8_t *root_hash, uin
         // An overheard listing has no checksum: matching means holding every listed ID.
         std::vector<pinsketch::Element> own;
         if (wholeWindow)
-            store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, windowS, marginS, own);
+            store_.collectWindowKnownIds(root_hash, SFPP_HASH_SIZE, windowS, marginS, own);
         else
             store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, bucket, own);
         std::sort(own.begin(), own.end());
@@ -796,7 +796,7 @@ bool StoreForwardPlusPlusModule::trySketchExchange(const sfppsr::Advert &advert,
 
     std::vector<pinsketch::Element> own;
     if (bucket == sfppsr::kWholeSetBucket)
-        store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, enumExchangeWindowS, enumExchangeMarginS, own);
+        store_.collectWindowKnownIds(root_hash, SFPP_HASH_SIZE, enumExchangeWindowS, enumExchangeMarginS, own);
     else
         store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, bucket, own);
     std::sort(own.begin(), own.end());
@@ -984,7 +984,7 @@ void StoreForwardPlusPlusModule::actOnListing(const uint8_t *root, uint32_t buck
 {
     std::vector<pinsketch::Element> own;
     if (bucket == sfppsr::kWholeSetBucket)
-        store_.collectWindowIds(root, SFPP_HASH_SIZE, enumExchangeWindowS, enumExchangeMarginS, own);
+        store_.collectWindowKnownIds(root, SFPP_HASH_SIZE, enumExchangeWindowS, enumExchangeMarginS, own);
     else
         store_.collectBucketIds(root, SFPP_HASH_SIZE, bucket, own);
     std::sort(enumProvideIds.begin(), enumProvideIds.end());
@@ -1088,7 +1088,7 @@ void StoreForwardPlusPlusModule::handleOverheardListing(NodeNum peer, const uint
             }
         }
         const AgeWindow window = windowAges(std::min(ownW, peerW), kTimeMarginS);
-        store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, window.windowS, window.marginS, own);
+        store_.collectWindowKnownIds(root_hash, SFPP_HASH_SIZE, window.windowS, window.marginS, own);
     } else {
         store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, list.scope.bucket, own);
     }
@@ -1195,6 +1195,8 @@ void StoreForwardPlusPlusModule::requestMissingItems(const uint8_t *root_hash, u
         fresh = ids; // a probe deliberately asks for every object a short ID names
     } else {
         for (pinsketch::Element id : ids) {
+            if (store_.isSettledShortId(root_hash, SFPP_HASH_SIZE, id))
+                continue;
             const bool held = wholeWindow
                                   ? !store_.collectWindowObjectsByShortId(root_hash, SFPP_HASH_SIZE, id, windowS, marginS).empty()
                                   : store_.bucketHoldsShortId(root_hash, bucket, id);
@@ -1405,6 +1407,8 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
 
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
+    if (store_.isSettledHash(root, SFPP_HASH_SIZE, hash))
+        return;
     const pinsketch::Element shortId = sfppsr::shortId(hash, sizeof(hash));
     // The whole-window sentinel names no content bucket, so the object is filed by its own hash.
     auto fileBucket = [&](uint32_t requested) {

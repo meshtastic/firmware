@@ -674,6 +674,27 @@ void setTestClock(RTCQuality quality, uint32_t epoch, uint32_t uptimeSecs)
     }
 }
 
+bool loadSfppYaml(const std::string &body)
+{
+    char path[] = "/tmp/meshtastic-sfpp-archive-XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0)
+        return false;
+    const ssize_t written = write(fd, body.data(), body.size());
+    close(fd);
+    const bool loaded = written == (ssize_t)body.size() && loadConfig(path);
+    unlink(path);
+    return loaded;
+}
+
+// The row cap is owner config; setting it through YAML keeps the store tests independent of the struct.
+void setRowCap(uint32_t cap)
+{
+    char body[512];
+    snprintf(body, sizeof(body), "StoreAndForward:\n  Enabled: true\n  DBPath: %s/\n  MaxRows: %u\n", dbDir.c_str(), cap);
+    TEST_ASSERT_TRUE(loadSfppYaml(body));
+}
+
 void recreateModule()
 {
     delete testSfpp;
@@ -2148,6 +2169,98 @@ void test_age_at_the_retention_plus_margin_bound()
     TEST_ASSERT_FALSE(testSfpp->testStore().timeFromAge(RETENTION_S + MARGIN_S + 1, time));
 }
 
+// --- row cap ---
+
+// The owner's cap keeps the newest rows and evicts the oldest first.
+void test_row_cap_evicts_the_oldest_rows()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    setRowCap(3);
+
+    const char *texts[] = {"cap oldest", "cap old", "cap middle", "cap new", "cap newest"};
+    for (uint32_t i = 0; i < 5; i++)
+        ingestAtAge(TEXT_ID + i, texts[i], 5000 - i * 500);
+
+    std::vector<uint8_t> root = mappingRoot();
+    testSfpp->runOnce();
+
+    TEST_ASSERT_EQUAL_UINT32(3, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+    StoredRow row;
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID, row));
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID + 1, row));
+    for (uint32_t i = 2; i < 5; i++)
+        TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + i, row));
+}
+
+// No cap is the default: time retention stays the only limit.
+void test_row_cap_is_off_by_default()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    setRowCap(0);
+
+    for (uint32_t i = 0; i < 5; i++)
+        ingestAtAge(TEXT_ID + i, "uncapped", 4000 - i * 500);
+
+    std::vector<uint8_t> root = mappingRoot();
+    testSfpp->runOnce();
+    TEST_ASSERT_EQUAL_UINT32(5, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+}
+
+// An evicted row still contributes to the window summary, so a peer sees the set as matched.
+void test_evicted_hash_is_counted_matched_in_the_summary()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60;
+    constexpr uint32_t MARGIN_S = 300;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    setRowCap(2);
+
+    for (uint32_t i = 0; i < 4; i++)
+        ingestAtAge(TEXT_ID + i, "summary capped", 4000 - i * 500);
+
+    std::vector<uint8_t> root = mappingRoot();
+    sfppsr::BucketSummary before(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, before));
+    TEST_ASSERT_EQUAL_UINT32(4, before.count());
+
+    testSfpp->runOnce();
+
+    sfppsr::BucketSummary after(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, after));
+    TEST_ASSERT_EQUAL_UINT32(2, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+    TEST_ASSERT_EQUAL_UINT32(before.count(), after.count());
+    TEST_ASSERT_EQUAL_UINT64(before.checksum(), after.checksum());
+}
+
+// The settled set is bounded, so a long run of evictions cannot grow it without limit.
+void test_tombstone_set_is_bounded()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60;
+    constexpr uint32_t MARGIN_S = 300;
+    constexpr uint32_t ROWS = 150;
+    constexpr uint32_t SETTLED_BOUND = 128;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    setRowCap(1);
+
+    for (uint32_t i = 0; i < ROWS; i++)
+        ingestAtAge(TEXT_ID + i, "bounded", 1000 + i * 10);
+
+    std::vector<uint8_t> root = mappingRoot();
+    testSfpp->runOnce();
+
+    TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+    sfppsr::BucketSummary summary(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(1 + SETTLED_BOUND, summary.count());
+}
+
 void loop() {}
 
 void setup()
@@ -2207,6 +2320,10 @@ void setup()
     RUN_TEST(test_window_ids_match_the_summary);
     RUN_TEST(test_store_size_counts_rows_not_just_the_window);
     RUN_TEST(test_age_at_the_retention_plus_margin_bound);
+    RUN_TEST(test_row_cap_evicts_the_oldest_rows);
+    RUN_TEST(test_row_cap_is_off_by_default);
+    RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
+    RUN_TEST(test_tombstone_set_is_bounded);
     UNITY_END();
 }
 

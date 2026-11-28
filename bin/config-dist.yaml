@@ -311,6 +311,7 @@ StoreAndForward:
 #  ItemBodyMax: 168 # Item-frame body limit in bytes (48-168)
 #  RetentionHours: 48 # How long an archived object is kept, in hours (1-72)
 #  WindowHours: 24 # How far back an advert and its queries reach, in hours (1 to RetentionHours)
+#  MaxRows: 0 # Optional cap on stored rows; 0 disables the cap and leaves time retention as the only limit
 
 Config:
 #  DisplayMode: TWOCOLOR # uncomment to force BaseUI

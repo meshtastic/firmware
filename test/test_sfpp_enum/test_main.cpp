@@ -1009,6 +1009,11 @@ std::string sfppBlock(const std::string &yaml)
     return yaml.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
 }
 
+std::string sfppYamlWithRowCap(const std::string &dir, uint32_t maxRows)
+{
+    return "StoreAndForward:\n  Enabled: true\n  DBPath: " + dir + "/\n  MaxRows: " + std::to_string(maxRows) + "\n";
+}
+
 } // namespace
 
 void ingestScratchText(const std::string &dir, NodeNum from, PacketId id, const char *text);
@@ -3286,6 +3291,94 @@ void test_window_edges_follow_the_whole_hour_and_margin()
     TEST_ASSERT_EQUAL_UINT64(expected.checksum(), advert.sr_checksum);
 }
 
+// --- row cap ---
+
+// The advertised store size follows the cap, while the summary still covers held plus settled.
+void test_store_size_declares_the_cap()
+{
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 2)));
+    ingestAuthority(4);
+
+    const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(runAuthorityOnce());
+    sfppsr::Advert advert;
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, advert));
+    TEST_ASSERT_EQUAL_UINT16(2, advert.storeScope.storeSize);
+    TEST_ASSERT_EQUAL_UINT32(4, advert.count);
+}
+
+// A row evicted by the cap is settled, so the peer's matching advert starts no request.
+void test_tombstone_suppresses_a_request()
+{
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 0)));
+    ingestAuthority(4);
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    buildFollowerFromCopy();
+
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirB, 2)));
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    testRouter->sent.clear();
+    follower->runOnce();
+    takeSent();
+    TEST_ASSERT_EQUAL_UINT32(2, readStore(dirB).count);
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+}
+
+// An item frame naming a settled hash is refused rather than resurrecting the evicted row.
+void test_resurrection_is_suppressed()
+{
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 0)));
+    ingestAuthority(4);
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    buildFollowerFromCopy();
+
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirB, 2)));
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    testRouter->sent.clear();
+    follower->runOnce();
+    takeSent();
+    TEST_ASSERT_EQUAL_UINT32(2, readStore(dirB).count);
+
+    const IngestedText &evicted = ingested[0];
+    const uint32_t id = shortIdFor(evicted.id, evicted.text);
+    const meshtastic_MeshPacket page = buildWholeWindowListingPage(root, {(pinsketch::Element)id}, 0, 1, 0, 1);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, page));
+    takeSent();
+
+    meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, evicted.id, evicted.text, 0));
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, NODENUM_BROADCAST, SENDER_NODE, evicted.id,
+                                      TEST_AGE_S, false, frames));
+    for (const auto &frame : frames) {
+        meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+        mp.from = AUTHORITY_NODE;
+        mp.to = NODENUM_BROADCAST;
+        mp.channel = 0;
+        mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+        mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                     &meshtastic_StoreForwardPlusPlus_msg, &frame);
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, evicted.id));
+}
+
+// MaxRows parses, emits and re-parses, and zero turns the cap off.
+void test_row_cap_config_round_trips()
+{
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 12)));
+    const std::string first = sfppBlock(portduino_config.emit_yaml());
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, first.find("MaxRows: 12"));
+
+    TEST_ASSERT_TRUE(loadSfppYaml(first));
+    const std::string second = sfppBlock(portduino_config.emit_yaml());
+    TEST_ASSERT_EQUAL_STRING(first.c_str(), second.c_str());
+
+    TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 0)));
+}
+
 void loop() {}
 
 void setup()
@@ -3358,6 +3451,10 @@ void setup()
     RUN_TEST(test_windows_compare_over_the_intersection);
     RUN_TEST(test_advert_builds_over_the_quantized_scope_window);
     RUN_TEST(test_window_edges_follow_the_whole_hour_and_margin);
+    RUN_TEST(test_store_size_declares_the_cap);
+    RUN_TEST(test_tombstone_suppresses_a_request);
+    RUN_TEST(test_resurrection_is_suppressed);
+    RUN_TEST(test_row_cap_config_round_trips);
     UNITY_END();
 }
 

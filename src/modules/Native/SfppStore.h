@@ -104,6 +104,8 @@ class SfppStore
     RowAge rowAge(const RowTime &t) const;
     void healBootRelativeTimestamps();
     void trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len);
+    // Drop the oldest rows past the configured cap and remember them as settled.
+    bool enforceRowCap(const uint8_t *root_hash, size_t root_hash_len);
 
     bool buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, sfppsr::BucketSummary &out);
     bool collectBucketIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, std::vector<pinsketch::Element> &out);
@@ -112,6 +114,11 @@ class SfppStore
                             sfppsr::BucketSummary &out);
     bool collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                           std::vector<pinsketch::Element> &out);
+    // Held plus settled IDs: the set a summary compares, and the set a hole is measured against.
+    void collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
+                               std::vector<pinsketch::Element> &out);
+    bool isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const;
+    bool isSettledShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id) const;
     uint32_t countCanonObjects(const uint8_t *root_hash, size_t root_hash_len);
     std::vector<ObjectRow> collectWindowObjectsByShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id,
                                                          uint32_t windowS, uint32_t marginS);
@@ -142,6 +149,19 @@ class SfppStore
     std::vector<LegacyRow> collectLegacyHistory(const uint8_t *root_hash, uint32_t requester);
 
   private:
+    // Evicted hashes are kept briefly so a summary still matches the set they left.
+    static constexpr size_t kSettledMax = 128;
+    struct SettledRow {
+        uint8_t root[SFPP_HASH_SIZE];
+        uint8_t hash[SFPP_HASH_SIZE];
+        pinsketch::Element id;
+        uint64_t checksum;
+        RowTime time;
+    };
+    std::vector<SettledRow> settled;
+    void settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
+                       uint64_t checksum, const RowTime &time);
+
     enum chain_types {
         channel_chain = 0,
     };
@@ -193,6 +213,7 @@ class SfppStore
     sqlite3_stmt *updateScratchTimeStmt = nullptr;
     sqlite3_stmt *updateDirectTimeStmt = nullptr;
     sqlite3_stmt *canonTimeRowsStmt = nullptr;
+    sqlite3_stmt *canonObjectRowsStmt = nullptr;
     sqlite3_stmt *scratchTimeRowsStmt = nullptr;
     sqlite3_stmt *deleteCanonRowidStmt = nullptr;
     sqlite3_stmt *deleteScratchRowidStmt = nullptr;
