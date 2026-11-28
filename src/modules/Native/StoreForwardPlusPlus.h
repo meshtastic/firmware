@@ -41,6 +41,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SfppStore &testStore() { return store_; }
     uint32_t testChannelTexts(uint8_t hash) const { return channelTexts[hash]; }
     uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
+    uint32_t testSketchSkips() const { return enumSketchSkips; }
 #endif
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
@@ -253,6 +254,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool enumCollisionProbe = false;
     bool enumSketchAttempt = false;
     uint32_t enumSketchIds = 0;
+    uint32_t enumSketchSkips = 0; // decodes skipped as known to exceed the sketch
     uint32_t enumLastItemMs = 0;
 
     // A bucket whose short-ID lists match but whose checksum never does is not pulled again until
@@ -271,7 +273,23 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         NodeNum peer;
         sfppsr::AdvertScope scope;
         uint32_t heardMs;
+        uint32_t lastDifference = 0; // the last difference observed with this peer, 0 when unknown
     };
+    void notePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
+    uint32_t peerDifference(NodeNum peer, const uint8_t *root) const;
+
+    // Serve-once: an object or a window listing served or queued to one requester is not sent to
+    // another inside the cooldown; the first serve was overheard and filed by its neighbours.
+    struct RecentServe {
+        uint8_t root[SFPP_HASH_SIZE];
+        pinsketch::Element id; // the short ID, or 0 for a listing
+        uint32_t windowS;      // the listed window, or 0 for an object
+        NodeNum to;
+        uint32_t atMs;
+    };
+    std::deque<RecentServe> recentServes;
+    bool servedToAnother(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester, uint32_t cooldownS);
+    void noteServed(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester);
     std::vector<EnumPeerScope> enumPeerScopes;
 
     std::vector<EnumRequester> enumTxQueues;

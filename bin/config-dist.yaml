@@ -307,6 +307,9 @@ StoreAndForward:
 #  EnumListenOnly: false # Accept overheard adverts/objects, never send anything
 #  PullRetry: false # Retry a failed enum pull with capped backoff (opt-in; raises airtime)
 #  ChannelStats: false # Log hourly counts of heard texts per channel hash, and of packets this node cannot decode
+#  ServeCooldownS: 900 # An object served to one requester is not served to another for this long (0 = off)
+#  ListingCooldownS: 900 # A window listed for one requester is not listed for another for this long (0 = off)
+#  AdvertCapacity: window # Advert sketch size: window (from the window's count) or writes (from writes only)
 #  MaxIdsPerFrame: 40 # Short IDs per listing/item-request frame (4-40)
 #  ItemBodyMax: 168 # Item-frame body limit in bytes (48-168)
 #  RetentionHours: 48 # How long an archived object is kept, in hours (1-72)

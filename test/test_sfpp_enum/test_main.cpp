@@ -1055,6 +1055,10 @@ void setUp(void)
     portduino_config.sfpp_scratch_sweep = 5;
     portduino_config.sfpp_enum_listen_only = false;
     portduino_config.sfpp_pull_retry = false;
+    // Storm controls off: the cases below pin the per-requester paths; the storm tests turn them on.
+    portduino_config.sfpp_serve_cooldown_s = 0;
+    portduino_config.sfpp_listing_cooldown_s = 0;
+    portduino_config.sfpp_window_capacity = false;
     portduino_config.sfpp_max_ids_per_frame = 40;
     portduino_config.sfpp_item_body_max = 168;
     portduino_config.sfpp_retention_hours = 48;
@@ -2949,6 +2953,124 @@ void test_oldRootIsNotServedAfterAPrimaryKeyChange()
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
 }
 
+// --- storm controls ---
+
+// Serve-once: an object served to one requester is not served to another inside the cooldown (its
+// neighbours overheard the first serve); the first requester may still re-ask, and after the
+// cooldown the second is served.
+void test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown()
+{
+    portduino_config.sfpp_serve_cooldown_s = 900;
+    ingestAuthority(3);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
+    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
+    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]); // a retry by the first requester
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
+
+    Time::setTestMillis(Time::getMillis() + 901 * 1000);
+    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
+}
+
+// One listing per window per cooldown: the listing is broadcast, so a second requester's listing
+// request for the same window inside the cooldown queues nothing.
+void test_windowListedForOneRequesterIsNotListedAgainInTheCooldown()
+{
+    portduino_config.sfpp_listing_cooldown_s = 900;
+    ingestAuthority(6);
+    buildFollowerFromCopy();
+    buildSecondFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    TEST_ASSERT_TRUE(deleteNewest(dirC, kBucket, 2));
+
+    meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> first = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, first.size());
+    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, advert));
+    std::vector<meshtastic_MeshPacket> second = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, second.size());
+
+    auto listingFrames = [] {
+        uint32_t frames = 0;
+        for (int i = 0; i < 4; i++)
+            for (const auto &out : drainAuthorityOne(2000))
+                if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                    frames++;
+        return frames;
+    };
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, first[0]));
+    TEST_ASSERT_EQUAL_UINT32(1, listingFrames());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, second[0]));
+    TEST_ASSERT_EQUAL_UINT32(0, listingFrames());
+}
+
+// Window-aware capacity: with no writes since the last advert, the sketch is sized from the
+// window's count, not the 4-slot floor; the write-driven rule keeps the floor.
+void test_quietArchiveAdvertisesASketchSizedToItsWindow()
+{
+    portduino_config.sfpp_window_capacity = true;
+    ingestAuthority(20);
+    TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runAuthorityOnce()).message.size); // no writes since
+
+    ingestAuthority(40); // 60 in the window, capped to 48
+    TEST_ASSERT_EQUAL_UINT(48 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+
+    portduino_config.sfpp_window_capacity = false;
+    TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+}
+
+// A peer whose last difference exceeded the sketch, with a local set also larger than it, is not
+// decoded again: an equal-count advert goes straight to the listing.
+void test_decodeKnownToExceedTheSketchIsSkipped()
+{
+    portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
+    portduino_config.sfpp_window_capacity = true;
+    ingestAuthority(10);
+    buildFollowerFromCopy();
+    for (uint32_t i = 0; i < 50; i++) {
+        ingestOn(authority, AUTHORITY_NODE, 0x51000000 + i, "authority only");
+        ingestOn(follower, FOLLOWER_NODE, 0x52000000 + i, "follower only");
+    }
+
+    // First advert: equal counts, so the sketch is tried; 100 differences do not fit 48 slots.
+    meshtastic_MeshPacket advert;
+    TEST_ASSERT_TRUE(buildWindowAdvertFromDir(dirA, true, advert));
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listRequest = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, listRequest.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST,
+                      decodeSfpp(listRequest[0]).sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(0, follower->testSketchSkips());
+
+    // The listing records the difference with the authority.
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listRequest[0]));
+    for (int i = 0; i < 8; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+    takeSent();
+
+    // Once that exchange has timed out, the next advert skips the decode.
+    Time::setTestMillis(Time::getMillis() + 16 * 60 * 1000);
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    follower->runOnce();
+    takeSent();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> again = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, again.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(again[0]).sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(1, follower->testSketchSkips());
+}
+
 // Objects missing from several content buckets converge from one whole-window advert and listing.
 void test_whole_window_listing_converges()
 {
@@ -3570,6 +3692,10 @@ void setup()
     RUN_TEST(test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered);
     RUN_TEST(test_itemRequestOnAnotherChannelIsNotAnswered);
     RUN_TEST(test_objectEncryptedUnderAnotherKeyIsRefused);
+    RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
+    RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);
+    RUN_TEST(test_quietArchiveAdvertisesASketchSizedToItsWindow);
+    RUN_TEST(test_decodeKnownToExceedTheSketchIsSkipped);
     RUN_TEST(test_oldRootIsNotServedAfterAPrimaryKeyChange);
     RUN_TEST(test_whole_window_listing_converges);
     RUN_TEST(test_whole_window_listing_splits_past_eight_frames);

@@ -44,6 +44,35 @@ ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, R
     return service->sendToMesh(p, src, ccToPhone);
 }
 
+bool StoreForwardPlusPlusModule::servedToAnother(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester,
+                                                 uint32_t cooldownS)
+{
+    if (cooldownS == 0)
+        return false;
+    for (const auto &entry : recentServes) {
+        if (entry.id == id && entry.windowS == windowS && entry.to != requester &&
+            memcmp(entry.root, root, SFPP_HASH_SIZE) == 0 && !Throttle::hasElapsed(entry.atMs, cooldownS * 1000))
+            return true;
+    }
+    return false;
+}
+
+void StoreForwardPlusPlusModule::noteServed(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester)
+{
+    static constexpr size_t kRecentServesMax = 256;
+    const uint32_t keepMs = std::max(portduino_config.sfpp_serve_cooldown_s, portduino_config.sfpp_listing_cooldown_s) * 1000;
+    while (!recentServes.empty() &&
+           (recentServes.size() >= kRecentServesMax || Throttle::hasElapsed(recentServes.front().atMs, keepMs)))
+        recentServes.pop_front();
+    RecentServe entry;
+    memcpy(entry.root, root, SFPP_HASH_SIZE);
+    entry.id = id;
+    entry.windowS = windowS;
+    entry.to = requester;
+    entry.atMs = Time::getMillis();
+    recentServes.push_back(entry);
+}
+
 bool StoreForwardPlusPlusModule::anyEnumQueuePending() const
 {
     for (const auto &requester : enumTxQueues) {

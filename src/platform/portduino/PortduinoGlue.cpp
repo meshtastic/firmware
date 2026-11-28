@@ -1614,6 +1614,10 @@ bool loadConfig(const char *configPath)
             portduino_config.sfpp_enum_listen_only = (yamlConfig["StoreAndForward"]["EnumListenOnly"]).as<bool>(false);
             portduino_config.sfpp_pull_retry = (yamlConfig["StoreAndForward"]["PullRetry"]).as<bool>(false);
             portduino_config.sfpp_channel_stats = (yamlConfig["StoreAndForward"]["ChannelStats"]).as<bool>(false);
+            portduino_config.sfpp_serve_cooldown_s = (yamlConfig["StoreAndForward"]["ServeCooldownS"]).as<uint32_t>(900);
+            portduino_config.sfpp_listing_cooldown_s = (yamlConfig["StoreAndForward"]["ListingCooldownS"]).as<uint32_t>(900);
+            portduino_config.sfpp_window_capacity =
+                (yamlConfig["StoreAndForward"]["AdvertCapacity"]).as<std::string>("window") != "writes";
             portduino_config.sfpp_max_ids_per_frame = (yamlConfig["StoreAndForward"]["MaxIdsPerFrame"]).as<uint32_t>(40);
             if (portduino_config.sfpp_max_ids_per_frame < 4)
                 portduino_config.sfpp_max_ids_per_frame = 4;

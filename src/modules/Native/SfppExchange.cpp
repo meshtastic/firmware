@@ -129,9 +129,13 @@ static uint32_t peerWindowSeconds(const sfppsr::AdvertScope &scope)
     return hours * 60 * 60;
 }
 
-static uint32_t advertCapacity(uint32_t writes)
+// Window-aware: at least the window's own count up to 48, so a quiet archive with a large window
+// still advertises a sketch that can carry a real difference. Write-driven is the older rule.
+static uint32_t advertCapacity(uint32_t writes, uint32_t windowCount)
 {
     uint32_t capacity = (writes * 3 + 1) / 2; // ceil(1.5 x writes)
+    if (portduino_config.sfpp_window_capacity)
+        capacity = std::max(writes, std::min<uint32_t>(windowCount, sfppsr::kMaxSketchCapacity));
     if (capacity < 4)
         capacity = 4;
     if (capacity > sfppsr::kMaxSketchCapacity)
@@ -621,6 +625,24 @@ void StoreForwardPlusPlusModule::rememberPeerScope(NodeNum peer, const uint8_t *
     enumPeerScopes.push_back(entry);
 }
 
+void StoreForwardPlusPlusModule::notePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference)
+{
+    for (auto &entry : enumPeerScopes) {
+        if (entry.peer == peer && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
+            entry.lastDifference = difference;
+            return;
+        }
+    }
+}
+
+uint32_t StoreForwardPlusPlusModule::peerDifference(NodeNum peer, const uint8_t *root) const
+{
+    for (const auto &entry : enumPeerScopes)
+        if (entry.peer == peer && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0)
+            return entry.lastDifference;
+    return 0;
+}
+
 void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root_hash_len)
 {
     const uint32_t retentionHours = configuredRetentionHours();
@@ -642,10 +664,13 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
     const uint32_t storeSize = store_.countCanonObjects(root_hash, root_hash_len);
     storeScope.storeSize = (uint16_t)(storeSize > 0xFFFF ? 0xFFFF : storeSize);
 
-    const uint32_t capacity = advertCapacity(enumWritesSinceAdvert);
-    sfppsr::BucketSummary summary(capacity);
     // Build over the window a receiver reconstructs from the scope, not the unquantized config.
     const AgeWindow window = windowAges(peerWindowSeconds(storeScope), kTimeMarginS);
+    std::vector<pinsketch::Element> windowIds;
+    if (portduino_config.sfpp_window_capacity)
+        store_.collectWindowIds(root_hash, root_hash_len, window.windowS, window.marginS, windowIds);
+    const uint32_t capacity = advertCapacity(enumWritesSinceAdvert, (uint32_t)windowIds.size());
+    sfppsr::BucketSummary summary(capacity);
     if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
         summary.count() == 0)
         return;
@@ -772,7 +797,15 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
         store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, peerLocal);
         const uint32_t own = peerLocal.count();
         const uint32_t gap = advert.count > own ? advert.count - own : own - advert.count;
-        if (gap <= capacity && trySketchExchange(advert, peerLocal, root, bucket, mp.from))
+        // An equal-count set larger than the sketch, with a peer whose last difference also exceeded
+        // it, will not decode; go straight to the listing.
+        const bool knownOver =
+            portduino_config.sfpp_window_capacity && own > capacity && peerDifference(mp.from, root) > capacity;
+        if (knownOver) {
+            enumSketchSkips++;
+            LOG_INFO("SFPP-ENUM sketch_decode result=skipped peer=0x%08x own=%u capacity=%u", mp.from, own, capacity);
+        }
+        if (gap <= capacity && !knownOver && trySketchExchange(advert, peerLocal, root, bucket, mp.from))
             return;
     }
 
@@ -805,6 +838,8 @@ bool StoreForwardPlusPlusModule::trySketchExchange(const sfppsr::Advert &advert,
         store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, bucket, own);
     std::sort(own.begin(), own.end());
     own.erase(std::unique(own.begin(), own.end()), own.end());
+
+    notePeerDifference(peer, root_hash, (uint32_t)difference.size());
 
     // The decoded set is the symmetric difference; what we lack is what to fetch.
     std::vector<pinsketch::Element> missing;
@@ -890,6 +925,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     std::vector<pinsketch::Element> ids;
     const bool wholeWindow = scope.bucket == sfppsr::kWholeSetBucket;
     bool haveIds = false;
+    uint32_t listedWindowS = 0;
     if (wholeWindow) {
         // List only the interval the requester and this archive both cover.
         const uint32_t ownW = configuredWindowHours() * 60 * 60;
@@ -900,7 +936,12 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
                 break;
             }
         }
-        const AgeWindow window = windowAges(std::min(ownW, peerW), kTimeMarginS);
+        listedWindowS = std::min(ownW, peerW);
+        if (servedToAnother(root, 0, listedWindowS, mp.from, portduino_config.sfpp_listing_cooldown_s)) {
+            LOG_INFO("SFPP-ENUM listing_cooldown skip requester=0x%08x window=%u", mp.from, listedWindowS);
+            return; // the broadcast listing already went out for another requester
+        }
+        const AgeWindow window = windowAges(listedWindowS, kTimeMarginS);
         haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids);
     } else {
         haveIds = store_.collectBucketIds(root, SFPP_HASH_SIZE, scope.bucket, ids);
@@ -928,6 +969,8 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     if (!frames.empty()) {
         // Broadcast, so every archive behind on this bucket can use the listing; paced per requester.
         queueEnumFrames(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov");
+        if (wholeWindow)
+            noteServed(root, 0, listedWindowS, mp.from);
         setIntervalFromNow(10);
     }
 }
@@ -997,6 +1040,9 @@ void StoreForwardPlusPlusModule::actOnListing(const uint8_t *root, uint32_t buck
     own.erase(std::unique(own.begin(), own.end()), own.end());
     std::vector<pinsketch::Element> missing;
     std::set_difference(enumProvideIds.begin(), enumProvideIds.end(), own.begin(), own.end(), std::back_inserter(missing));
+    std::vector<pinsketch::Element> ownOnly;
+    std::set_difference(own.begin(), own.end(), enumProvideIds.begin(), enumProvideIds.end(), std::back_inserter(ownOnly));
+    notePeerDifference(peer, root, (uint32_t)(missing.size() + ownOnly.size()));
     // A peer ID we already hold in scratch needs no fetch; promote it into the bucket.
     promoteScratchMatches(root, bucket, missing);
 
@@ -1261,6 +1307,10 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
         // Already queued for this requester: do not duplicate it, just refresh the entry.
         if (enumRequesterHasQueued(mp.from, wanted))
             continue;
+        if (servedToAnother(root, wanted, 0, mp.from, portduino_config.sfpp_serve_cooldown_s)) {
+            LOG_INFO("SFPP-ENUM serve_once skip id=0x%08x requester=0x%08x", wanted, mp.from);
+            continue; // already served to another requester; its neighbours overheard and filed it
+        }
 
         // A short ID can name more than one stored object; serve every one so a collided pair
         // cannot hide behind a single row. The whole-window sentinel has no bucket to key on.
@@ -1291,7 +1341,9 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             queueItemFrames(frames, mp.from, mp.from, scope, wanted);
         }
 
-        if (!served)
+        if (served)
+            noteServed(root, wanted, 0, mp.from);
+        else
             LOG_WARN("StoreForwardpp item request for an unknown short ID 0x%08x", wanted);
     }
 
