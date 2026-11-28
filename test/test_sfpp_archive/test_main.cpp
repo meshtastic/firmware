@@ -10,13 +10,10 @@
  *   - a text message is ingested into channel_messages with its plaintext payload and wire hashes;
  *   - runOnce() announces the tip of that stored chain, and a LINK_REQUEST for the first link reads
  *     the stored ciphertext back out;
- *   - a legacy CLIENT_HISTORY (portnum 65) is answered from the store in the legacy response format,
- *     with the 48 h retention;
- *   - portnum 65 is not claimed while the legacy StoreForwardModule is a server, so the two modules
- *     cannot answer the same request twice.
+ *   - an old Store & Forward CLIENT_HISTORY (portnum 65) is not claimed and gets no reply.
  *
  * The regression guarded: without this suite nothing executes the module at all, so a change that
- * made ingest, announce, read-back or the legacy shim silently stop working would pass every other
+ * made ingest, announce or read-back silently stop working would pass every other
  * native test.
  */
 
@@ -35,10 +32,6 @@
 #include "modules/Native/StoreForwardPlusPlus.h"
 #include "modules/RoutingModule.h"
 #include "support/MockMeshService.h"
-
-#if !MESHTASTIC_EXCLUDE_STOREFORWARD
-#include "modules/StoreForwardModule.h"
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -260,12 +253,6 @@ bool decodeSfpp(const meshtastic_MeshPacket &p, meshtastic_StoreForwardPlusPlus 
 {
     return p.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
            pb_decode_from_bytes(p.decoded.payload.bytes, p.decoded.payload.size, &meshtastic_StoreForwardPlusPlus_msg, &out);
-}
-
-bool decodeStoreForward(const meshtastic_MeshPacket &p, meshtastic_StoreAndForward &out)
-{
-    return p.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
-           pb_decode_from_bytes(p.decoded.payload.bytes, p.decoded.payload.size, &meshtastic_StoreAndForward_msg, &out);
 }
 
 struct StoredRow {
@@ -1044,211 +1031,31 @@ void test_storedMessageHashMatchesTheFrameHash()
 // A LINK_REQUEST with an empty commit hash asks for the first link. The answer must carry the
 // original ciphertext and sender/id back, i.e. the archive can serve what it stored.
 
-// --- Legacy CLIENT_HISTORY shim ---
+// --- Old Store & Forward requests ---
 
-// A phone connected to the archive sends CLIENT_HISTORY to the node itself. The archive must answer
-// ROUTER_HISTORY and then the stored text as ROUTER_TEXT_BROADCAST, which is what an unchanged
-// Android/Apple client already understands.
-void test_legacyHistoryAnswersInLegacyFormat()
+// The old Store & Forward protocol is gone: a CLIENT_HISTORY from the attached phone or from the
+// mesh is not claimed by SF++, and nothing answers it, now or on a later tick.
+void test_oldStoreForwardRequestGetsNoReply()
 {
-    TEST_ASSERT_TRUE(ingestOneText("history text"));
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x0B0B0B0B, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL(meshtastic_StoreAndForward_RequestResponse_ROUTER_HISTORY, reply.rr);
-    TEST_ASSERT_EQUAL(meshtastic_StoreAndForward_history_tag, reply.which_variant);
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-    TEST_ASSERT_EQUAL_UINT32(LEGACY_RETENTION_S * 1000, reply.variant.history.window);
-
-    testSfpp->runOnce();
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_EQUAL(meshtastic_StoreAndForward_RequestResponse_ROUTER_TEXT_BROADCAST, text.rr);
-    TEST_ASSERT_EQUAL(meshtastic_StoreAndForward_text_tag, text.which_variant);
-    TEST_ASSERT_EQUAL_UINT32(TEXT_ID, text.original_id);
-    TEST_ASSERT_EQUAL_UINT(REMOTE_NODE, phone[0].from);
-    TEST_ASSERT_EQUAL_UINT(strlen("history text"), text.variant.text.size);
-    TEST_ASSERT_EQUAL_MEMORY("history text", text.variant.text.bytes, text.variant.text.size);
-}
-
-// The legacy shim's history replies share the 30-frame/10-min serving budget; a burst of requests
-// cannot send a 31st header inside the window.
-void test_legacyHistoryHeadersShareTheServeBudget()
-{
-    for (uint32_t i = 0; i < 31; i++) {
-        meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x40000000 + i, 0);
-        TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-    }
-    uint32_t replies = 0;
-    for (const auto &p : drainPhoneQueue()) {
-        meshtastic_StoreAndForward reply;
-        if (decodeStoreForward(p, reply) && reply.rr == meshtastic_StoreAndForward_RequestResponse_ROUTER_HISTORY)
-            replies++;
-    }
-    TEST_ASSERT_EQUAL_UINT32(30, replies);
-}
-
-// A client-supplied window is honoured (the legacy request carries minutes) and may shorten the
-// default retention but never extend past it.
-void test_legacyHistoryUsesLegacyRequestWindow()
-{
-    TEST_ASSERT_TRUE(ingestOneText("window text"));
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x0C0C0C0C, 60);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(60 * 60 * 1000, reply.variant.history.window);
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-}
-
-// The 48 h default is the ceiling: a text older than that must not be returned even by an
-// unspecified-window request. This keeps the archive from becoming an unbounded history oracle.
-void test_legacyHistoryExcludesTextsOlderThanRetention()
-{
-    TEST_ASSERT_TRUE(ingestOneText("ancient text"));
-    setStoredRxTime(TEXT_ID, getValidTime(RTCQualityNTP, true) - LEGACY_RETENTION_S - 60);
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x0D0D0D0D, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(0, reply.variant.history.history_messages);
-}
-
-// A follower stores the chain's ciphertext but not its plaintext. The shim must decrypt the primary
-// channel copy and require a text Data, rather than serving nothing for those rows.
-void test_legacyHistoryDecryptsEmptyPayloadRow()
-{
-    TEST_ASSERT_TRUE(ingestOneText("follower text"));
-    updateStoredPayload(TEXT_ID, "");
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x0F0F0F0F, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-
-    testSfpp->runOnce();
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_EQUAL(meshtastic_StoreAndForward_RequestResponse_ROUTER_TEXT_BROADCAST, text.rr);
-    TEST_ASSERT_EQUAL_UINT32(TEXT_ID, text.original_id);
-    TEST_ASSERT_EQUAL_UINT(strlen("follower text"), text.variant.text.size);
-    TEST_ASSERT_EQUAL_MEMORY("follower text", text.variant.text.bytes, text.variant.text.size);
-}
-
-// The fallback decrypt is only a history source for text: another portnum must be skipped rather
-// than queued as if it were a message.
-void test_legacyHistorySkipsNonTextCiphertext()
-{
-    TEST_ASSERT_TRUE(ingestOneText("not a text"));
-
-    meshtastic_Data position = meshtastic_Data_init_zero;
-    position.portnum = meshtastic_PortNum_POSITION_APP;
-    position.payload.size = 4;
-    memset(position.payload.bytes, 0x5A, position.payload.size);
-
-    uint8_t plain[128];
-    const size_t len = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &position);
-    crypto->setKey(channels.getKey(0));
-    crypto->encryptPacket(REMOTE_NODE, TEXT_ID, len, plain);
-    updateStoredEncrypted(TEXT_ID, plain, len);
-    updateStoredPayload(TEXT_ID, "");
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x1A1A1A1A, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(0, reply.variant.history.history_messages);
-}
-
-// An AEAD primary stores CCM rows; the fallback must use the CCM path, not CTR, or the row is
-// silently dropped.
-void test_legacyHistoryDecryptsAeadPrimary()
-{
-    channels.getByIndex(0).settings.use_aead = true;
-
-    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, TEXT_ID, "aead text", getValidTime(RTCQualityNTP, true));
-    meshtastic_MeshPacket enc = makeEncryptedCopyCCM(mp);
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
-    updateStoredPayload(TEXT_ID, "");
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x1B1B1B1B, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-
-    testSfpp->runOnce();
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_EQUAL_UINT32(TEXT_ID, text.original_id);
-    TEST_ASSERT_EQUAL_MEMORY("aead text", text.variant.text.bytes, text.variant.text.size);
-}
-
-// The legacy shim pages from the last served rx_time, so a second request gets the next page.
-void test_legacyHistoryPagesByCursor()
-{
-    TEST_ASSERT_TRUE(ingestNumberedTexts(60));
-
-    meshtastic_MeshPacket first = makeHistoryRequest(0, LOCAL_NODE, 0x0E0E0E0E, 60);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(first));
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(50, reply.variant.history.history_messages);
-    const uint32_t cursor = reply.variant.history.last_request;
-    TEST_ASSERT_GREATER_THAN_UINT32(0, cursor);
-
-    // The serving window caps 30 frames, so let it roll over before draining the rest of the page.
-    for (uint32_t i = 0; i < 100; i++) {
-        if (i > 0 && i % 35 == 0)
-            Time::setTestMillis(Time::getMillis() + 10 * 60 * 1000 + 1);
-        testSfpp->runOnce();
-    }
+    TEST_ASSERT_TRUE(ingestOneText("archived text"));
     drainPhoneQueue();
+    testRouter->sent.clear();
 
-    meshtastic_MeshPacket second = makeHistoryRequest(0, LOCAL_NODE, 0x0F0F0F0F, 60, cursor);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(second));
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward next;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], next));
-    TEST_ASSERT_EQUAL_UINT32(10, next.variant.history.history_messages);
+    const meshtastic_MeshPacket fromPhone = makeHistoryRequest(0, LOCAL_NODE, 0x0B0B0B0B, 60);
+    meshtastic_MeshPacket fromMesh = makeHistoryRequest(REMOTE_NODE, LOCAL_NODE, 0x0C0C0C0C, 60);
+    fromMesh.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    for (const meshtastic_MeshPacket &request : {fromPhone, fromMesh}) {
+        TEST_ASSERT_FALSE(testSfpp->wantPacket(&request));
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->dispatch(request));
+    }
+    testSfpp->runOnce();
+
+    TEST_ASSERT_EQUAL_UINT(0, drainPhoneQueue().size());
+    TEST_ASSERT_NULL(findPort(testRouter->sent, meshtastic_PortNum_STORE_FORWARD_APP));
 }
 
-// Canon rows outside the 48 h window go even when the 1,000-row cap is not reached.
-
-// An adopted broadcast text keeps its unsigned node number, so the shim serves it.
-void test_shimServesAdoptedBroadcastText()
+// An adopted broadcast text keeps its unsigned broadcast destination.
+void test_adoptedBroadcastTextIsStoredUnsigned()
 {
     TEST_ASSERT_TRUE(ingestOneText("adopted broadcast"));
 
@@ -1261,21 +1068,6 @@ void test_shimServesAdoptedBroadcastText()
     TEST_ASSERT_EQUAL_INT64((sqlite3_int64)NODENUM_BROADCAST, sqlite3_column_int64(stmt, 0));
     sqlite3_finalize(stmt);
     sqlite3_close(db);
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x1D1D1D1D, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-
-    testSfpp->runOnce();
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_EQUAL_UINT(strlen("adopted broadcast"), text.variant.text.size);
 }
 
 // Repair: a negative destination from an old store is converted and served on restart;
@@ -1301,7 +1093,7 @@ void test_oldVersionStoreIsSetAsideAndNewRowsAreUnsigned()
     TEST_ASSERT_EQUAL_INT(StoreForwardPlusPlusModule::kSchemaVersion, storedSchemaVersion());
     TEST_ASSERT_EQUAL_UINT(1, filesMovedAside().size());
 
-    // A new broadcast row is stored unsigned and served by the shim.
+    // A new broadcast row is stored unsigned.
     TEST_ASSERT_TRUE(ingestOneText("new broadcast row"));
     db = nullptr;
     TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
@@ -1312,96 +1104,6 @@ void test_oldVersionStoreIsSetAsideAndNewRowsAreUnsigned()
     TEST_ASSERT_EQUAL_INT64((sqlite3_int64)NODENUM_BROADCAST, sqlite3_column_int64(stmt, 0));
     sqlite3_finalize(stmt);
     sqlite3_close(db);
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x1E1E1E1E, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-}
-
-// --- Coexistence with the legacy module ---
-
-// A portnum-65 packet that is not a CLIENT_HISTORY belongs to the legacy client module (heartbeats,
-// another server's ROUTER_TEXT_*). The shim owns the port but must pass these on, not consume them.
-void test_shimPassesNonHistoryPort65ToLaterModules()
-{
-    meshtastic_StoreAndForward heartbeat = meshtastic_StoreAndForward_init_zero;
-    heartbeat.rr = meshtastic_StoreAndForward_RequestResponse_ROUTER_HEARTBEAT;
-    heartbeat.which_variant = meshtastic_StoreAndForward_heartbeat_tag;
-    heartbeat.variant.heartbeat.period = 900;
-
-    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = REMOTE_NODE;
-    mp.to = LOCAL_NODE;
-    mp.id = 0x0E0E0E0E;
-    mp.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API;
-    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_APP;
-    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
-                                                 &meshtastic_StoreAndForward_msg, &heartbeat);
-
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->dispatch(mp));
-    TEST_ASSERT_EQUAL_UINT(0, testRouter->sent.size());
-    TEST_ASSERT_EQUAL_UINT(0, drainPhoneQueue().size());
-}
-
-// With no legacy server the shim must claim portnum 65; otherwise the shim can never run.
-void test_shimClaimsPort65WithNoLegacyServer()
-{
-    meshtastic_MeshPacket sf = meshtastic_MeshPacket_init_zero;
-    sf.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    sf.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_APP;
-
-    TEST_ASSERT_NULL(storeForwardModule);
-    TEST_ASSERT_TRUE(testSfpp->wantPacket(&sf));
-}
-
-// When the legacy module is a server it owns portnum 65; SF++ must stand down so a phone receives
-// exactly one history answer.
-void test_shimYieldsPort65ToLegacyServer()
-{
-#if !MESHTASTIC_EXCLUDE_STOREFORWARD
-    moduleConfig.store_forward.enabled = true;
-    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
-
-    storeForwardModule = new StoreForwardModule();
-    TEST_ASSERT_TRUE(storeForwardModule->isServer());
-
-    meshtastic_MeshPacket sf = meshtastic_MeshPacket_init_zero;
-    sf.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    sf.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_APP;
-    TEST_ASSERT_FALSE(testSfpp->wantPacket(&sf));
-
-    delete storeForwardModule;
-    storeForwardModule = nullptr;
-#else
-    TEST_IGNORE_MESSAGE("legacy Store & Forward module is not compiled in");
-#endif
-}
-
-// A legacy module that is present but not a server never answers portnum 65, so the shim must still
-// claim it. This is the common meshtasticd case where store_forward is off but SF++ is on.
-void test_shimClaimsPort65WithLegacyClientOnly()
-{
-#if !MESHTASTIC_EXCLUDE_STOREFORWARD
-    moduleConfig.store_forward.enabled = false;
-
-    storeForwardModule = new StoreForwardModule();
-    TEST_ASSERT_FALSE(storeForwardModule->isServer());
-
-    meshtastic_MeshPacket sf = meshtastic_MeshPacket_init_zero;
-    sf.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    sf.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_APP;
-    TEST_ASSERT_TRUE(testSfpp->wantPacket(&sf));
-
-    delete storeForwardModule;
-    storeForwardModule = nullptr;
-#else
-    TEST_IGNORE_MESSAGE("legacy Store & Forward module is not compiled in");
-#endif
 }
 
 int storedSchemaVersion()
@@ -1634,8 +1336,7 @@ void test_versionOneStoreIsMovedAside()
 
 // --- relative stamps and margins ---
 
-// No proper clock: the row is stamped in uptime seconds and the shim still serves it, with no epoch
-// passed off as wall time.
+// No proper clock: the row is stamped in uptime seconds, with no epoch passed off as wall time.
 void test_noClockIngestAndServe()
 {
     setTestClock(RTCQualityNone, 0, 5000);
@@ -1650,27 +1351,9 @@ void test_noClockIngestAndServe()
     TEST_ASSERT_EQUAL_UINT8(1, row.timeBasis);
     TEST_ASSERT_NOT_EQUAL_UINT32(0, row.bootId);
     TEST_ASSERT_EQUAL_UINT32(5000, row.rxTime);
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x2A2A2A2A, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-
-    testSfpp->runOnce(); // the queued text goes before any timedatectl promotion
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_FALSE(phone[0].has_rx_time); // the route's uptime placeholder, never shown as an epoch
-    TEST_ASSERT_EQUAL_UINT(strlen("no clock"), text.variant.text.size);
-    TEST_ASSERT_EQUAL_MEMORY("no clock", text.variant.text.bytes, text.variant.text.size);
 }
 
-// Mesh time is not a proper clock: the row stays boot-relative, but the shim may show the rough
-// epoch it implies.
+// Mesh time is not a proper clock: the row stays boot-relative.
 void test_meshTimeOnlyIngestStaysBootRelative()
 {
     constexpr uint32_t EPOCH = 1800000000;
@@ -1685,21 +1368,6 @@ void test_meshTimeOnlyIngestStaysBootRelative()
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
     TEST_ASSERT_EQUAL_UINT8(1, row.timeBasis);
     TEST_ASSERT_EQUAL_UINT32(5000, row.rxTime);
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x2B2B2B2B, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(1, reply.variant.history.history_messages);
-
-    testSfpp->runOnce();
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_EQUAL_UINT32(EPOCH, phone[0].rx_time);
 }
 
 // A packet that arrived 400 s ago keeps that age; it is not stamped "now" on the way into the store.
@@ -1717,16 +1385,6 @@ void test_receivedAgeIsKept()
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
     TEST_ASSERT_EQUAL_UINT8(0, row.timeBasis);
     TEST_ASSERT_EQUAL_UINT32(EPOCH - 400, row.rxTime);
-
-    meshtastic_MeshPacket request = makeHistoryRequest(0, LOCAL_NODE, 0x2C2C2C2C, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(request));
-    drainPhoneQueue();
-    testSfpp->runOnce();
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward text;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], text));
-    TEST_ASSERT_EQUAL_UINT32(TEXT_ID, text.original_id);
 }
 
 // The first proper clock heals a boot-relative row to an epoch with its age intact, so the 48 h trim
@@ -1830,67 +1488,6 @@ void test_mixedBasesTrimCorrectly()
     TEST_ASSERT_TRUE(readStoredRow(FRESH_ID, freshRow));
     TEST_ASSERT_TRUE(readStoredRow(BOOT_ID, bootRow));
     TEST_ASSERT_EQUAL_UINT8(1, bootRow.timeBasis);
-}
-
-// Two pages of rows with no epoch must not overlap: the cursor advances by rowid when it cannot
-// advance by a displayed epoch.
-void test_noEpochHistoryPagesByRowid()
-{
-    constexpr uint32_t CURSOR_BASE = 0xF0000000;
-    setTestClock(RTCQualityNone, 0, 5000);
-    recreateModule();
-
-    constexpr uint32_t ROWS = 60;
-    for (uint32_t i = 0; i < ROWS; i++) {
-        meshtastic_MeshPacket mp = makeText(REMOTE_NODE, TEXT_ID + i, "paged no-epoch text", 0);
-        meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
-    }
-
-    meshtastic_MeshPacket first = makeHistoryRequest(0, LOCAL_NODE, 0x2D2D2D2D, 0);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(first));
-    std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward reply;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], reply));
-    TEST_ASSERT_EQUAL_UINT32(50, reply.variant.history.history_messages);
-    const uint32_t cursor = reply.variant.history.last_request;
-    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(CURSOR_BASE, cursor);
-
-    for (uint32_t i = 0; i < 50; i++) {
-        if (i > 0 && i % 25 == 0)
-            Time::setTestMillis(Time::getMillis() + 10 * 60 * 1000 + 1);
-        testSfpp->runOnce();
-    }
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(50, phone.size());
-    std::vector<uint32_t> firstIds;
-    for (const auto &p : phone) {
-        meshtastic_StoreAndForward text;
-        TEST_ASSERT_TRUE(decodeStoreForward(p, text));
-        firstIds.push_back(text.original_id);
-    }
-
-    meshtastic_MeshPacket second = makeHistoryRequest(0, LOCAL_NODE, 0x2E2E2E2E, 0, cursor);
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, testSfpp->dispatch(second));
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(1, phone.size());
-    meshtastic_StoreAndForward next;
-    TEST_ASSERT_TRUE(decodeStoreForward(phone[0], next));
-    TEST_ASSERT_EQUAL_UINT32(10, next.variant.history.history_messages);
-    TEST_ASSERT_NOT_EQUAL_UINT32(cursor, next.variant.history.last_request);
-
-    Time::setTestMillis(Time::getMillis() + 10 * 60 * 1000 + 1);
-    for (uint32_t i = 0; i < 10; i++)
-        testSfpp->runOnce();
-    phone = drainPhoneQueue();
-    TEST_ASSERT_EQUAL_UINT(10, phone.size());
-    for (const auto &p : phone) {
-        meshtastic_StoreAndForward text;
-        TEST_ASSERT_TRUE(decodeStoreForward(p, text));
-        for (uint32_t id : firstIds)
-            TEST_ASSERT_NOT_EQUAL_UINT32(id, text.original_id);
-    }
 }
 
 // A stamp in the future is not aged as a negative interval; the future age is rejected, not stored.
@@ -2279,20 +1876,9 @@ void setup()
     RUN_TEST(test_live_text_keeps_one_object_for_two_ciphertexts);
     RUN_TEST(test_scratch_collision_across_buckets_is_not_promoted);
     RUN_TEST(test_storedMessageHashMatchesTheFrameHash);
-    RUN_TEST(test_legacyHistoryAnswersInLegacyFormat);
-    RUN_TEST(test_legacyHistoryUsesLegacyRequestWindow);
-    RUN_TEST(test_legacyHistoryHeadersShareTheServeBudget);
-    RUN_TEST(test_legacyHistoryExcludesTextsOlderThanRetention);
-    RUN_TEST(test_legacyHistoryPagesByCursor);
-    RUN_TEST(test_shimServesAdoptedBroadcastText);
+    RUN_TEST(test_oldStoreForwardRequestGetsNoReply);
+    RUN_TEST(test_adoptedBroadcastTextIsStoredUnsigned);
     RUN_TEST(test_oldVersionStoreIsSetAsideAndNewRowsAreUnsigned);
-    RUN_TEST(test_legacyHistoryDecryptsEmptyPayloadRow);
-    RUN_TEST(test_legacyHistorySkipsNonTextCiphertext);
-    RUN_TEST(test_legacyHistoryDecryptsAeadPrimary);
-    RUN_TEST(test_shimPassesNonHistoryPort65ToLaterModules);
-    RUN_TEST(test_shimClaimsPort65WithNoLegacyServer);
-    RUN_TEST(test_shimYieldsPort65ToLegacyServer);
-    RUN_TEST(test_shimClaimsPort65WithLegacyClientOnly);
     RUN_TEST(test_storeIsStampedAndKeptAcrossRestart);
     RUN_TEST(test_unstampedStoreIsMovedAsideAndStartsEmpty);
     RUN_TEST(test_root_is_derived_on_two_archives_without_stratum0);
@@ -2310,7 +1896,6 @@ void setup()
     RUN_TEST(test_restartKeepsAgeWithWidenedMargin);
     RUN_TEST(test_unknownDowntimeMarginIsCapped);
     RUN_TEST(test_mixedBasesTrimCorrectly);
-    RUN_TEST(test_noEpochHistoryPagesByRowid);
     RUN_TEST(test_futureLookingAgeIsRejected);
 
     RUN_TEST(test_v3StoreIsMovedAside);

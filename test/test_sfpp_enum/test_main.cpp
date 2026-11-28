@@ -806,16 +806,6 @@ std::vector<meshtastic_MeshPacket> takeSent()
     return out;
 }
 
-uint32_t drainPhoneQueueCount()
-{
-    uint32_t count = 0;
-    while (meshtastic_MeshPacket *p = testService->getForPhone()) {
-        testService->releaseToPool(p);
-        count++;
-    }
-    return count;
-}
-
 // The authority's texts, all in kBucket, so one advert covers every object.
 void ingestAuthority(uint32_t count)
 {
@@ -1730,39 +1720,6 @@ void test_genuineShortIdCollisionIsFetched()
 }
 
 // --- listen-only silence ---
-
-// EnumListenOnly must be silent on every path, including the legacy CLIENT_HISTORY shim, because
-// the guard is at the module's send boundary.
-void test_listenOnlyBlocksLegacyShim()
-{
-    ingestAuthority(1);
-    portduino_config.sfpp_enum_listen_only = true;
-
-    meshtastic_StoreAndForward request = meshtastic_StoreAndForward_init_zero;
-    request.rr = meshtastic_StoreAndForward_RequestResponse_CLIENT_HISTORY;
-    request.which_variant = meshtastic_StoreAndForward_history_tag;
-    request.variant.history.window = 60;
-
-    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = 0;
-    mp.to = AUTHORITY_NODE;
-    mp.channel = 0;
-    mp.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API;
-    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_APP;
-    mp.decoded.payload.size =
-        pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes), &meshtastic_StoreAndForward_msg, &request);
-
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_EQUAL(ProcessMessage::STOP, authority->handleReceived(mp));
-    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-
-    testRouter->sent.clear();
-    authority->runOnce(); // the shim tries to answer; the send boundary drops it
-    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_EQUAL_UINT(0, drainPhoneQueueCount());
-    portduino_config.sfpp_enum_listen_only = false;
-}
 
 // A scratch row whose stored hash does not match its own object must not be promoted, even when
 // its truncated short ID collides with a real peer object.
@@ -3408,7 +3365,6 @@ void setup()
     RUN_TEST(test_broadcastServesListenOnlyFollower);
     RUN_TEST(test_heardLiveObjectsArePromoted);
     RUN_TEST(test_genuineShortIdCollisionIsFetched);
-    RUN_TEST(test_listenOnlyBlocksLegacyShim);
     RUN_TEST(test_corruptScratchRowIsNotPromoted);
     RUN_TEST(test_whole_window_advert_covers_a_changed_bucket);
     RUN_TEST(test_windowBudgetCapsServedFrames);

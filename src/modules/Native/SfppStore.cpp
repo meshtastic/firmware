@@ -12,9 +12,6 @@
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
-#if !MESHTASTIC_EXCLUDE_STOREFORWARD
-#include "modules/StoreForwardModule.h"
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -22,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-// Retention applies to canon rows as well as to the legacy read window.
+// Retention applies to canon rows.
 static constexpr uint32_t kRetentionS = 48 * 60 * 60;
 
 // The configured retention, clamped to the supported 1-72 h range.
@@ -68,8 +65,8 @@ SfppStore::~SfppStore()
         getScratchCountStmt,       scratchTimeRowsStmt,    deleteScratchRowidStmt, canonTimeRowsStmt,     deleteCanonRowidStmt,
         bucketSummaryStmt,         bucketIdsStmt,          windowSummaryStmt,      windowIdsStmt,         countCanonObjectsStmt,
         windowObjectByShortIdStmt, getObjectByShortIdStmt, deleteCanonStmt,        unindexedObjectsStmt,  setObjectIndexStmt,
-        legacyHistoryStmt,         timeStateReadStmt,      timeStateWriteStmt,     restampChannelStmt,    restampScratchStmt,
-        restampDirectStmt,         updateChannelTimeStmt,  updateScratchTimeStmt,  updateDirectTimeStmt,  canonObjectRowsStmt,
+        timeStateReadStmt,         timeStateWriteStmt,     restampChannelStmt,     restampScratchStmt,    restampDirectStmt,
+        updateChannelTimeStmt,     updateScratchTimeStmt,  updateDirectTimeStmt,   canonObjectRowsStmt,
     };
     for (sqlite3_stmt *stmt : statements) {
         if (stmt)
@@ -337,14 +334,6 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        -1, &getObjectByShortIdStmt, NULL);
 
     sqlite3_prepare_v2(ppDb, "delete from channel_messages where message_hash=?;", -1, &deleteCanonStmt, NULL);
-
-    // Legacy CLIENT_HISTORY reads the stored plaintext, or the ciphertext a follower holds instead.
-    // Window and cursor are applied per row after ageing, because the two bases cannot be compared raw.
-    sqlite3_prepare_v2(ppDb,
-                       "select sender, packet_id, destination, rx_time, payload, encrypted_bytes, time_basis, boot_id, "
-                       "age_margin, rowid from channel_messages where substr(root_hash,1,?)=? and sender!=? "
-                       "and (destination=? or destination=?) order by rowid asc;",
-                       -1, &legacyHistoryStmt, NULL);
 
     sqlite3_prepare_v2(ppDb, "INSERT INTO local_messages (destination, sender, packet_id, root_hash, \
         encrypted_bytes, message_hash, rx_time, payload, time_basis, boot_id, age_margin) \
@@ -1439,39 +1428,6 @@ void SfppStore::collectScratchMatches(const uint8_t *root_hash, uint32_t bucket,
         matches.push_back(row);
     }
     sqlite3_reset(fromScratchStmt);
-}
-
-std::vector<SfppStore::LegacyRow> SfppStore::collectLegacyHistory(const uint8_t *root_hash, uint32_t requester)
-{
-    std::vector<LegacyRow> rows;
-    sqlite3_reset(legacyHistoryStmt);
-    sqlite3_bind_int(legacyHistoryStmt, 1, SFPP_HASH_SIZE);
-    sqlite3_bind_blob(legacyHistoryStmt, 2, root_hash, SFPP_HASH_SIZE, NULL);
-    sqlite3_bind_int64(legacyHistoryStmt, 3, (sqlite3_int64)requester);
-    sqlite3_bind_int64(legacyHistoryStmt, 4, (sqlite3_int64)NODENUM_BROADCAST);
-    sqlite3_bind_int64(legacyHistoryStmt, 5, (sqlite3_int64)requester);
-
-    while (sqlite3_step(legacyHistoryStmt) == SQLITE_ROW) {
-        LegacyRow row;
-        row.time.stamp = (uint32_t)sqlite3_column_int64(legacyHistoryStmt, 3);
-        row.time.basis = (uint8_t)sqlite3_column_int(legacyHistoryStmt, 6);
-        row.time.boot_id = (uint32_t)sqlite3_column_int64(legacyHistoryStmt, 7);
-        row.time.margin = (uint32_t)sqlite3_column_int64(legacyHistoryStmt, 8);
-        row.from = (uint32_t)sqlite3_column_int64(legacyHistoryStmt, 0);
-        row.id = (uint32_t)sqlite3_column_int64(legacyHistoryStmt, 1);
-        row.destination = (uint32_t)sqlite3_column_int64(legacyHistoryStmt, 2);
-        row.rowid = sqlite3_column_int64(legacyHistoryStmt, 9);
-        const unsigned char *text = sqlite3_column_text(legacyHistoryStmt, 4);
-        if (text)
-            row.payload.assign((const char *)text, sqlite3_column_bytes(legacyHistoryStmt, 4));
-        const uint8_t *encrypted = (const uint8_t *)sqlite3_column_blob(legacyHistoryStmt, 5);
-        const int encryptedLen = sqlite3_column_bytes(legacyHistoryStmt, 5);
-        if (encrypted && encryptedLen > 0)
-            row.encrypted.assign(encrypted, encrypted + encryptedLen);
-        rows.push_back(std::move(row));
-    }
-    sqlite3_reset(legacyHistoryStmt);
-    return rows;
 }
 
 #endif // has include sqlite3

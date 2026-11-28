@@ -16,9 +16,6 @@
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
-#if !MESHTASTIC_EXCLUDE_STOREFORWARD
-#include "modules/StoreForwardModule.h"
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -42,10 +39,6 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
 
 int32_t StoreForwardPlusPlusModule::runOnce()
 {
-    if (legacyHistoryBusy) {
-        sendNextLegacyHistory();
-        return legacyHistoryBusy ? 5 * 1000 : 10 * 1000;
-    }
     // Promote the host's synchronized clock to NTP when we have no proper source yet, but never
     // defer on it; a store without one works in boot-relative ages.
     if (getRTCQuality() < RTCQualityNTP) {
@@ -143,20 +136,6 @@ void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp
 
 ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
-    // A legacy CLIENT_HISTORY from a phone connected to this archive. Checked before the from==0
-    // guard below, because the phone sends the request as the local node.
-    if (mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
-        mp.decoded.portnum == meshtastic_PortNum_STORE_FORWARD_APP && !legacyStoreForwardServes()) {
-        meshtastic_StoreAndForward req;
-        if (pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, &meshtastic_StoreAndForward_msg, &req) &&
-            req.rr == meshtastic_StoreAndForward_RequestResponse_CLIENT_HISTORY) {
-            handleLegacyClientHistory(mp, &req);
-            return ProcessMessage::STOP;
-        }
-        // Heartbeats and another server's ROUTER_TEXT_* belong to the legacy client module.
-        return ProcessMessage::CONTINUE;
-    }
-
     if (mp.from == nodeDB->getNodeNum() || mp.from == 0) {
         return ProcessMessage::CONTINUE; // don't process our own packets here
     }

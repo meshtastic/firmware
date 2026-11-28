@@ -79,17 +79,6 @@ class SfppStore
         uint8_t hash[SFPP_HASH_SIZE];
     };
 
-    // One canonical row read for the legacy CLIENT_HISTORY shim.
-    struct LegacyRow {
-        uint32_t from;
-        uint32_t id;
-        uint32_t destination;
-        RowTime time;
-        std::string payload;
-        std::vector<uint8_t> encrypted;
-        sqlite3_int64 rowid;
-    };
-
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
     static constexpr int kSchemaVersion = 5;
 
@@ -146,7 +135,6 @@ class SfppStore
     std::vector<ObjectRow> collectObjectsByShortId(const uint8_t *root_hash, uint32_t bucket, pinsketch::Element id);
     void collectScratchMatches(const uint8_t *root_hash, uint32_t bucket, const std::vector<pinsketch::Element> &ids,
                                std::vector<ScratchRow> &matches, std::vector<std::vector<uint8_t>> &corrupt);
-    std::vector<LegacyRow> collectLegacyHistory(const uint8_t *root_hash, uint32_t requester);
 
   private:
     // Evicted hashes are kept briefly so a summary still matches the set they left.
@@ -203,7 +191,6 @@ class SfppStore
     sqlite3_stmt *deleteCanonStmt = nullptr;
     sqlite3_stmt *unindexedObjectsStmt = nullptr;
     sqlite3_stmt *setObjectIndexStmt = nullptr;
-    sqlite3_stmt *legacyHistoryStmt = nullptr;
     sqlite3_stmt *timeStateReadStmt = nullptr;
     sqlite3_stmt *timeStateWriteStmt = nullptr;
     sqlite3_stmt *restampChannelStmt = nullptr;

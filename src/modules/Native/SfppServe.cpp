@@ -12,9 +12,6 @@
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
-#if !MESHTASTIC_EXCLUDE_STOREFORWARD
-#include "modules/StoreForwardModule.h"
-#endif
 
 #include <algorithm>
 #include <cstdio>

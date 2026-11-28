@@ -59,9 +59,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                                                                     : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP)) {
             return true;
         }
-        // The legacy Store & Forward module owns portnum 65 whenever it is acting as a server.
-        if (p->decoded.portnum == meshtastic_PortNum_STORE_FORWARD_APP)
-            return !legacyStoreForwardServes();
         return false;
     }
 
@@ -89,29 +86,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SfppStore store_;
 
     bool linkIsFresh(const stored_object &lo) const;
-
-    // Answers a legacy CLIENT_HISTORY from the stored texts. One text per runOnce() keeps the
-    // archive inside the legacy module's pacing, which clients already expect.
-    struct legacy_history_item {
-        NodeNum to;
-        NodeNum from;
-        PacketId id;
-        uint32_t rx_time;
-        bool broadcast;
-        std::string payload;
-    };
-    std::deque<legacy_history_item> legacyHistory;
-    bool legacyHistoryBusy = false;
-
-    // Portnum 65 belongs to the legacy module whenever it is a server; otherwise the shim serves it.
-    bool legacyStoreForwardServes();
-
-    void handleLegacyClientHistory(const meshtastic_MeshPacket &mp, meshtastic_StoreAndForward *req);
-
-    // Sends one queued legacy history text; returns false when the queue is empty.
-    bool sendNextLegacyHistory();
-
-    void sendLegacyReply(NodeNum to, const meshtastic_StoreAndForward &payload);
 
     // The module's single send boundary; EnumListenOnly drops every packet here.
     ErrorCode sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone);
