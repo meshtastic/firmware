@@ -1917,7 +1917,7 @@ void test_fourRequestersShareTheServingWindow()
         TEST_ASSERT_LESS_OR_EQUAL_UINT32(7, frames[p]); // 30 / 4 active requesters
 }
 
-void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id)
+void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id, ChannelIndex channel = 0)
 {
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
@@ -1930,6 +1930,7 @@ void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
     request.from = peer;
     request.to = AUTHORITY_NODE;
+    request.channel = channel;
     request.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     request.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     myNodeInfo.my_node_num = AUTHORITY_NODE;
@@ -2860,6 +2861,60 @@ void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
                                   decodeSfpp(out).sfpp_message_type);
 }
 
+// --- channel isolation ---
+
+uint32_t itemFramesDrained(uint32_t rounds)
+{
+    uint32_t frames = 0;
+    for (uint32_t i = 0; i < rounds; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                frames++;
+    return frames;
+}
+
+void changePrimaryKey()
+{
+    meshtastic_Channel &primary = channels.getByIndex(0);
+    primary.settings.psk.size = 16;
+    memset(primary.settings.psk.bytes, 0x5A, 16);
+    channels.onConfigChanged();
+}
+
+// An item request decoded on another channel is not answered from the primary's store; the same
+// request on the primary is.
+void test_itemRequestOnAnotherChannelIsNotAnswered()
+{
+    ingestAuthority(3);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    requestOneItemFrom(FOLLOWER_NODE, root, ids[0], 1);
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
+    requestOneItemFrom(FOLLOWER_NODE, root, ids[0], 0);
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
+}
+
+// After the primary's key changes, rows under the old root are never served: a request naming the
+// old root gets nothing, and frames queued before the change are dropped, not sent under the new key.
+void test_oldRootIsNotServedAfterAPrimaryKeyChange()
+{
+    ingestAuthority(3);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t oldRoot[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, oldRoot));
+
+    requestOneItemFrom(FOLLOWER_NODE, oldRoot, ids[0]); // queued under the old key
+    changePrimaryKey();
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
+
+    requestOneItemFrom(FOLLOWER2_NODE, oldRoot, ids[1]);
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
+}
+
 // Objects missing from several content buckets converge from one whole-window advert and listing.
 void test_whole_window_listing_converges()
 {
@@ -3479,6 +3534,8 @@ void setup()
     RUN_TEST(test_moduleIsPromiscuous);
     RUN_TEST(test_pkiEncryptedFrameIsRefused);
     RUN_TEST(test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered);
+    RUN_TEST(test_itemRequestOnAnotherChannelIsNotAnswered);
+    RUN_TEST(test_oldRootIsNotServedAfterAPrimaryKeyChange);
     RUN_TEST(test_whole_window_listing_converges);
     RUN_TEST(test_whole_window_listing_splits_past_eight_frames);
     RUN_TEST(test_whole_window_pull_past_forty_ids_converges);

@@ -1334,6 +1334,72 @@ void test_versionOneStoreIsMovedAside()
         std::remove(f.c_str());
 }
 
+// --- channel isolation ---
+
+// Adds a secondary channel with the primary's name and a byte-swapped primary key: the XOR hash is
+// the same, the key and so the root are not.
+void addSecondaryChannelSharingPrimaryHash()
+{
+    const CryptoKey primary = channels.getKey(0);
+    TEST_ASSERT_GREATER_THAN(1, primary.length);
+    meshtastic_Channel &ch = channels.getByIndex(1);
+    ch = meshtastic_Channel_init_zero;
+    ch.index = 1;
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    ch.has_settings = true;
+    strncpy(ch.settings.name, channels.getName(0), sizeof(ch.settings.name) - 1);
+    ch.settings.psk.size = primary.length;
+    memcpy(ch.settings.psk.bytes, primary.bytes, primary.length);
+    uint8_t *key = ch.settings.psk.bytes;
+    int swapWith = 1;
+    while (swapWith < primary.length && key[swapWith] == key[0])
+        swapWith++;
+    TEST_ASSERT_LESS_THAN(primary.length, swapWith);
+    std::swap(key[0], key[swapWith]);
+    if (channelFile.channels_count < 2)
+        channelFile.channels_count = 2;
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL_INT(channels.getHash(0), channels.getHash(1));
+}
+
+// A text decoded on a secondary channel that shares the primary's 1-byte hash is not archived
+// under the primary's root; the same text on the primary is.
+void test_textOnAHashSharingSecondaryChannelIsNotArchived()
+{
+    addSecondaryChannelSharingPrimaryHash();
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+
+    meshtastic_MeshPacket secondary = makeText(REMOTE_NODE, TEXT_ID, "secondary channel", now);
+    secondary.channel = 1;
+    meshtastic_MeshPacket enc = makeEncryptedCopy(secondary);
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(secondary, &enc));
+    StoredRow row;
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID, row));
+
+    meshtastic_MeshPacket primary = makeText(REMOTE_NODE, TEXT_ID + 1, "primary channel", now);
+    enc = makeEncryptedCopy(primary);
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(primary, &enc));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, row));
+}
+
+// A text this node sends to one node is not channel history: without PKI it travels under the
+// channel key, so archiving and replaying it would show it to the whole channel.
+void test_localTextToOneNodeIsNotArchived()
+{
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    meshtastic_MeshPacket direct = makeText(LOCAL_NODE, TEXT_ID, "to one node", now);
+    direct.to = REMOTE_NODE;
+    meshtastic_MeshPacket enc = makeEncryptedCopy(direct);
+    testSfpp->handleEncrypted(&direct, &enc);
+    StoredRow row;
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID, row));
+
+    meshtastic_MeshPacket broadcast = makeText(LOCAL_NODE, TEXT_ID + 1, "to everyone", now);
+    enc = makeEncryptedCopy(broadcast);
+    testSfpp->handleEncrypted(&broadcast, &enc);
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, row));
+}
+
 // --- relative stamps and margins ---
 
 // No proper clock: the row is stamped in uptime seconds, with no epoch passed off as wall time.
@@ -1892,6 +1958,8 @@ void setup()
     RUN_TEST(test_noClockIngestAndServe);
     RUN_TEST(test_meshTimeOnlyIngestStaysBootRelative);
     RUN_TEST(test_receivedAgeIsKept);
+    RUN_TEST(test_textOnAHashSharingSecondaryChannelIsNotArchived);
+    RUN_TEST(test_localTextToOneNodeIsNotArchived);
     RUN_TEST(test_healOnFirstProperClockDoesNotTrim);
     RUN_TEST(test_restartKeepsAgeWithWidenedMargin);
     RUN_TEST(test_unknownDowntimeMarginIsCapped);

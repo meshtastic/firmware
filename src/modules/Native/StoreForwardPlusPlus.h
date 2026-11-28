@@ -163,11 +163,17 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // the bucket and drop it from the fetch list instead of re-fetching it.
     void promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket, std::vector<pinsketch::Element> &ids);
 
-    // Derives the channel's root from its name and key; no node number or clock is involved.
-    bool deriveRootFromChannel(ChannelHash, uint8_t *);
+    // Derives a channel's root from its name and key, by channel index; only the primary is served.
+    bool deriveRootFromChannel(ChannelIndex, uint8_t *);
 
-    // Returns the derived root, replacing a stale mapping from an earlier root rule or channel.
-    size_t getOrDeriveRootFromChannel(ChannelHash, uint8_t *);
+    // Returns the derived root, adding its mapping on first use.
+    size_t getOrDeriveRootFromChannel(ChannelIndex, uint8_t *);
+
+    // The root a received frame may name: its own channel's root, matched by the frame's root prefix.
+    bool rootForPacket(const meshtastic_MeshPacket &mp, const uint8_t *prefix, size_t prefixLen, uint8_t *root);
+
+    // The channel index whose root starts with this prefix, or -1 when no served channel has it.
+    int channelIndexForRoot(const uint8_t *prefix, size_t prefixLen);
 
     // Takes the decrypted MeshPacket and the encrypted packet copy, and builds a stored object.
     // Generates a message hash, but does not set the commit hash

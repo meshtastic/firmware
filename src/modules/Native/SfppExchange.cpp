@@ -192,6 +192,13 @@ bool StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPl
         frameTotal = msg.sr_frame >> 8 & 0xFF;
     }
 
+    // A frame travels on the channel of the root it names; a root no served channel derives is dropped.
+    const int channelIndex = channelIndexForRoot(scope.rootPrefix, scope.rootPrefixLen);
+    if (channelIndex < 0) {
+        LOG_WARN("StoreForwardpp dropping a %s frame: no channel derives its root", type);
+        return true;
+    }
+
     meshtastic_MeshPacket *p = allocDataProtobuf(msg);
     if (!p) {
         LOG_WARN("StoreForwardpp cannot allocate an enumeration packet");
@@ -200,7 +207,7 @@ bool StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPl
     p->to = to;
     p->decoded.want_response = false;
     p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
-    p->channel = 0;
+    p->channel = (ChannelIndex)channelIndex;
     p->hop_limit = portduino_config.sfpp_hops;
     p->hop_start = portduino_config.sfpp_hops;
 
@@ -440,7 +447,7 @@ void StoreForwardPlusPlusModule::startPendingPull()
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (getOrDeriveRootFromChannel(channels.getHash(0), root) == 0)
+    if (getOrDeriveRootFromChannel(0, root) == 0)
         return;
     const uint32_t nowMs = Time::getMillis();
 
@@ -665,7 +672,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
         return;
 
     uint8_t derived[SFPP_HASH_SIZE] = {0};
-    if (getOrDeriveRootFromChannel(channels.getHash(0), derived) == 0)
+    if (getOrDeriveRootFromChannel(mp.channel, derived) == 0)
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
@@ -875,7 +882,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (!store_.lookUpFullRootHash(scope.rootPrefix, scope.rootPrefixLen, root))
+    if (!rootForPacket(mp, scope.rootPrefix, scope.rootPrefixLen, root))
         return;
 
     logEnum("rx", "enum_req", scope, mp.decoded.payload.size, mp.from, -1, 0, 1);
@@ -932,7 +939,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (!store_.lookUpFullRootHash(list.scope.rootPrefix, list.scope.rootPrefixLen, root))
+    if (!rootForPacket(mp, list.scope.rootPrefix, list.scope.rootPrefixLen, root))
         return;
     if (!enumExchangeActive || mp.from != enumExchangePeer || list.scope.bucket != enumExchangeBucket ||
         memcmp(root, enumExchangeRoot, SFPP_HASH_SIZE) != 0) {
@@ -1032,7 +1039,7 @@ void StoreForwardPlusPlusModule::handleOverheardListing(NodeNum peer, const uint
     if (peer == 0 || peer == nodeDB->getNodeNum())
         return;
     uint8_t derived[SFPP_HASH_SIZE] = {0};
-    if (getOrDeriveRootFromChannel(channels.getHash(0), derived) == 0 || memcmp(derived, root_hash, SFPP_HASH_SIZE) != 0)
+    if (getOrDeriveRootFromChannel(0, derived) == 0 || memcmp(derived, root_hash, SFPP_HASH_SIZE) != 0)
         return;
     if (list.frameTotal == 0 || list.frameTotal > sizeof(EnumHeardListing::seen) || list.frameIndex >= list.frameTotal)
         return;
@@ -1243,7 +1250,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (!store_.lookUpFullRootHash(list.scope.rootPrefix, list.scope.rootPrefixLen, root))
+    if (!rootForPacket(mp, list.scope.rootPrefix, list.scope.rootPrefixLen, root))
         return;
 
     noteRequesterActivity(mp.from); // a re-request refreshes the requester's entry
@@ -1365,12 +1372,9 @@ void StoreForwardPlusPlusModule::pumpEnumRetries()
 
 void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
-    // The derived root belongs to the primary channel; a decoded packet carries its channel index.
-    if (mp.channel != 0)
-        return;
-
+    // Filed only under the root of the channel the frame was decoded on.
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (getOrDeriveRootFromChannel(channels.getHash(0), root) == 0)
+    if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
 
     const bool fromActivePeer = enumExchangeActive && mp.from == enumExchangePeer;
