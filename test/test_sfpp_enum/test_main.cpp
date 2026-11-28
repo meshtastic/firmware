@@ -3263,15 +3263,27 @@ void test_window_edges_follow_the_whole_hour_and_margin()
     constexpr uint32_t WINDOW = 24 * 60 * 60;
     setTestEpoch(TEST_EPOCH + OFFSET);
     portduino_config.sfpp_window_hours = 24;
-    ingestAuthority(4);
+    ingestAuthority(5);
 
     // Age at the fresh edge is offset + margin; at the far edge it is offset + W - margin.
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, OFFSET + MARGIN - 1));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, OFFSET + MARGIN + 1));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, OFFSET + WINDOW - MARGIN));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, OFFSET + WINDOW - MARGIN + 1));
+    // Inside the aligned far edge but outside the relative [W - margin] edge: only the
+    // whole-hour interval includes it, so a dropped alignment changes the count and checksum.
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, OFFSET + WINDOW - MARGIN - 300));
 
-    TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(runAuthorityOnce()).sr_count);
+    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
+    TEST_ASSERT_EQUAL_UINT32(3, advert.sr_count);
+
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    sfppsr::BucketSummary expected(8);
+    TEST_ASSERT_TRUE(
+        authority->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 8, OFFSET + WINDOW - MARGIN, OFFSET + MARGIN, expected));
+    TEST_ASSERT_EQUAL_UINT32(expected.count(), advert.sr_count);
+    TEST_ASSERT_EQUAL_UINT64(expected.checksum(), advert.sr_checksum);
 }
 
 void loop() {}
