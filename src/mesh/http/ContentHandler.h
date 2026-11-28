@@ -16,6 +16,7 @@ void handleAdmin(HTTPRequest *req, HTTPResponse *res);
 void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res);
 void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res);
 void handleJsonFactoryReset(HTTPRequest *req, HTTPResponse *res);
+void handleJsonMqttTest(HTTPRequest *req, HTTPResponse *res);
 
 // Interface to the PhoneAPI to access the protobufs with messages
 class HttpAPI : public PhoneAPI

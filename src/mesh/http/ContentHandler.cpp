@@ -95,6 +95,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonFactoryResetOptions = new ResourceNode("/json/factoryreset", "OPTIONS", &handleJsonFactoryReset);
     ResourceNode *nodeJsonFactoryReset = new ResourceNode("/json/factoryreset", "POST", &handleJsonFactoryReset);
 
+    ResourceNode *nodeJsonMqttTestOptions = new ResourceNode("/json/mqtt/test", "OPTIONS", &handleJsonMqttTest);
+    ResourceNode *nodeJsonMqttTest = new ResourceNode("/json/mqtt/test", "POST", &handleJsonMqttTest);
+
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
     ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
         res->setHeader("Location", "/index.html");
@@ -119,6 +122,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonConfigPost);
     secureServer->registerNode(nodeJsonFactoryResetOptions);
     secureServer->registerNode(nodeJsonFactoryReset);
+    secureServer->registerNode(nodeJsonMqttTestOptions);
+    secureServer->registerNode(nodeJsonMqttTest);
     secureServer->registerNode(nodeAdmin);
     secureServer->registerNode(nodeRootRedirect);
     secureServer->registerNode(nodeRoot); // This has to be last
@@ -140,6 +145,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonConfigPost);
     insecureServer->registerNode(nodeJsonFactoryResetOptions);
     insecureServer->registerNode(nodeJsonFactoryReset);
+    insecureServer->registerNode(nodeJsonMqttTestOptions);
+    insecureServer->registerNode(nodeJsonMqttTest);
     insecureServer->registerNode(nodeAdmin);
     insecureServer->registerNode(nodeRootRedirect);
     insecureServer->registerNode(nodeRoot); // This has to be last
@@ -869,6 +876,8 @@ void handleNodes(HTTPRequest *req, HTTPResponse *res)
             out += position;
             out += ",\"short_name\":";
             out += jsonEscape(tempNodeInfo->short_name);
+            out += ",\"hops_away\":";
+            out += tempNodeInfo->has_hops_away ? jsonNum((int)tempNodeInfo->hops_away) : std::string("null");
             out += ",\"snr\":";
             out += jsonNum(tempNodeInfo->snr);
             out += ",\"via_mqtt\":";
@@ -964,6 +973,23 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
     out += ",\"ntp_server\":" + jsonEscape(config.network.ntp_server);
     out += ",\"address_mode\":";
     out += jsonNum((int)config.network.address_mode);
+#if HAS_ETHERNET
+    out += ",\"eth_enabled\":";
+    out += config.network.eth_enabled ? "true" : "false";
+    // Static IP fields (always present so the dashboard can display them)
+    char ipbuf[16];
+    const auto &ip4 = config.network.ipv4_config;
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip4.ip & 0xFF, (ip4.ip >> 8) & 0xFF, (ip4.ip >> 16) & 0xFF, (ip4.ip >> 24) & 0xFF);
+    out += ",\"eth_ip\":" + jsonEscape(ipbuf);
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip4.subnet & 0xFF, (ip4.subnet >> 8) & 0xFF, (ip4.subnet >> 16) & 0xFF, (ip4.subnet >> 24) & 0xFF);
+    out += ",\"eth_subnet\":" + jsonEscape(ipbuf);
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip4.gateway & 0xFF, (ip4.gateway >> 8) & 0xFF, (ip4.gateway >> 16) & 0xFF, (ip4.gateway >> 24) & 0xFF);
+    out += ",\"eth_gateway\":" + jsonEscape(ipbuf);
+    snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", ip4.dns & 0xFF, (ip4.dns >> 8) & 0xFF, (ip4.dns >> 16) & 0xFF, (ip4.dns >> 24) & 0xFF);
+    out += ",\"eth_dns\":" + jsonEscape(ipbuf);
+#else
+    out += ",\"eth_enabled\":false";
+#endif
     out += "}";
     // bluetooth
     out += ",\"bluetooth\":{\"enabled\":";
@@ -1150,6 +1176,26 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
             strncpy(config.network.ntp_server, val, sizeof(config.network.ntp_server) - 1);
             config.network.ntp_server[sizeof(config.network.ntp_server) - 1] = 0;
             configChanged = true;
+        } else if (name == "address_mode") {
+            config.network.address_mode = (meshtastic_Config_NetworkConfig_AddressMode)atoi(val);
+            configChanged = true;
+#if HAS_ETHERNET
+        } else if (name == "eth_enabled") {
+            config.network.eth_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            configChanged = true;
+        } else if (name == "eth_ip") {
+            uint32_t a,b,c,d; if(sscanf(val,"%u.%u.%u.%u",&a,&b,&c,&d)==4) config.network.ipv4_config.ip=a|(b<<8)|(c<<16)|(d<<24);
+            configChanged = true;
+        } else if (name == "eth_subnet") {
+            uint32_t a,b,c,d; if(sscanf(val,"%u.%u.%u.%u",&a,&b,&c,&d)==4) config.network.ipv4_config.subnet=a|(b<<8)|(c<<16)|(d<<24);
+            configChanged = true;
+        } else if (name == "eth_gateway") {
+            uint32_t a,b,c,d; if(sscanf(val,"%u.%u.%u.%u",&a,&b,&c,&d)==4) config.network.ipv4_config.gateway=a|(b<<8)|(c<<16)|(d<<24);
+            configChanged = true;
+        } else if (name == "eth_dns") {
+            uint32_t a,b,c,d; if(sscanf(val,"%u.%u.%u.%u",&a,&b,&c,&d)==4) config.network.ipv4_config.dns=a|(b<<8)|(c<<16)|(d<<24);
+            configChanged = true;
+#endif
         } else if (name == "region") {
             config.lora.region = (meshtastic_Config_LoRaConfig_RegionCode)atoi(val);
             configChanged = true;
@@ -1381,6 +1427,41 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
     out += jsonNum(saved);
     out += ",\"status\":\"ok\",\"note\":\"Reboot device to apply changes\"}";
     writeAll(res, out);
+}
+
+void handleJsonMqttTest(HTTPRequest *req, HTTPResponse *res)
+{
+    if (webServerThread)
+        webServerThread->markActivity();
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    if (req->getMethod() == "OPTIONS") {
+        res->setStatusCode(204);
+        res->print("");
+        return;
+    }
+#if HAS_WIFI
+    const char *addr = moduleConfig.mqtt.address[0] ? moduleConfig.mqtt.address : "mqtt.meshtastic.org";
+    uint16_t port = moduleConfig.mqtt.tls_enabled ? 8883 : 1883;
+    WiFiClient client;
+    uint32_t t0 = millis();
+    bool ok = client.connect(addr, port, 4000);
+    uint32_t latency = millis() - t0;
+    if (ok) client.stop();
+    std::string out = "{\"reachable\":";
+    out += ok ? "true" : "false";
+    out += ",\"latency_ms\":";
+    out += jsonNum((int)latency);
+    out += ",\"host\":";
+    out += jsonEscape(addr);
+    out += ",\"port\":";
+    out += jsonNum((int)port);
+    out += ",\"status\":\"ok\"}";
+    writeAll(res, out);
+#else
+    writeAll(res, "{\"reachable\":false,\"status\":\"ok\",\"note\":\"WiFi not available\"}");
+#endif
 }
 
 void handleJsonFactoryReset(HTTPRequest *req, HTTPResponse *res)
