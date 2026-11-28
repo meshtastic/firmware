@@ -72,9 +72,9 @@ void variant_shutdown()
     nrf_gpio_cfg_default(PIN_SERIAL2_RX);
     nrf_gpio_cfg_default(PIN_SERIAL2_TX);
 
-    // Released, so the bank can power a device on C2 while the node is off. Q3's base has no pull-down, so
-    // the pin stays an output, driven low.
-    digitalWrite(PIN_USB_VBUS_EN, !PIN_USB_VBUS_EN_ACTIVE);
+    // IO_CSA is left as it is. It is connected only while C2 feeds the bank, and releasing it then makes the
+    // HLT331 pulse IO1, which would wake the board at once. Plugging a device into C2 later wakes the board,
+    // which releases it after the boot hold.
 
     // Wake from System OFF on the HLT331's next power event. Sense the level IO1 is not at now,
     // so a line already held high does not wake the board straight back up. A pulse in progress would

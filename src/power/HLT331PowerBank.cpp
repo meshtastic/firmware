@@ -58,8 +58,37 @@ constexpr uint32_t ATTENTION_HOLDOFF_MS = 1000;
 static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "io1Pending is set from an ISR");
 std::atomic<bool> io1Pending{false};
 volatile uint32_t io1Pulses = 0;
+#if HLT331_DEBUG
+// Pulse widths, to check that variant_shutdown()'s 200 ms wait for IO1 to go low covers them. Debug builds
+// attach on CHANGE; a pulse over before the ISR runs reads low with no rise seen and counts as too short.
+volatile bool io1High = false;
+volatile uint32_t io1RiseUs = 0;
+volatile uint32_t io1LastWidthUs = 0;
+volatile uint32_t io1MaxWidthUs = 0;
+volatile uint32_t io1Timed = 0;
+volatile uint32_t io1TooShort = 0;
+#endif
 void io1Isr()
 {
+#if HLT331_DEBUG
+    if (!digitalRead(PIN_HLT331_IO1)) {
+        if (!io1High) {
+            io1TooShort = io1TooShort + 1;
+            io1Pending = true;
+            io1Pulses = io1Pulses + 1;
+            return;
+        }
+        io1High = false;
+        const uint32_t width = micros() - io1RiseUs;
+        io1LastWidthUs = width;
+        if (width > io1MaxWidthUs)
+            io1MaxWidthUs = width;
+        io1Timed = io1Timed + 1;
+        return;
+    }
+    io1High = true;
+    io1RiseUs = micros();
+#endif
     io1Pending = true;
     io1Pulses = io1Pulses + 1;
 }
@@ -82,7 +111,7 @@ class HLT331PowerBank : public PowerBank, private concurrency::OSThread
 #ifdef PIN_USB_VBUS_EN
         vbusHoldUntilMs = Time::timerEndsAtMillis(BOOT_VBUS_HOLD_MS);
 #endif
-        attachInterrupt(digitalPinToInterrupt(PIN_HLT331_IO1), io1Isr, RISING);
+        attachInterrupt(digitalPinToInterrupt(PIN_HLT331_IO1), io1Isr, HLT331_DEBUG ? CHANGE : RISING);
 #if HLT331_DEBUG
         lastIo2 = !asleep;
         LOG_DEBUG_HLT331("HLT331: setup, IO1=%d IO2=%d", digitalRead(PIN_HLT331_IO1), lastIo2);
@@ -272,6 +301,13 @@ class HLT331PowerBank : public PowerBank, private concurrency::OSThread
                              (unsigned)pulses, digitalRead(PIN_HLT331_IO1));
             lastIo1Pulses = pulses;
         }
+        const uint32_t timed = io1Timed, tooShort = io1TooShort;
+        if (timed != lastIo1Timed || tooShort != lastIo1TooShort) {
+            LOG_DEBUG_HLT331("HLT331: IO1 pulse %lu us, longest %lu us (%u timed, %u too short to time)",
+                             (unsigned long)io1LastWidthUs, (unsigned long)io1MaxWidthUs, (unsigned)timed, (unsigned)tooShort);
+            lastIo1Timed = timed;
+            lastIo1TooShort = tooShort;
+        }
 
         if (lastHeartbeatMs == 0 || Throttle::hasElapsed(lastHeartbeatMs, HEARTBEAT_MS)) {
             lastHeartbeatMs = Time::stampMillis();
@@ -337,6 +373,8 @@ class HLT331PowerBank : public PowerBank, private concurrency::OSThread
     bool wasFresh = false;
     int lastIo2 = -1;
     uint32_t lastIo1Pulses = 0;
+    uint32_t lastIo1Timed = 0;
+    uint32_t lastIo1TooShort = 0;
     uint32_t lastHeartbeatMs = 0;
 #endif
 
