@@ -63,6 +63,16 @@ constexpr NodeNum SENDER_NODE = 0x55556666;
 constexpr NodeNum UNKNOWN_NODE = 0x88889999;
 constexpr PacketId BASE_ID = 0x1000;
 
+// Rows older than the shared edge margin take part in a window comparison; fresh rows wait.
+constexpr uint32_t TEST_EPOCH = 1800000000;
+constexpr uint32_t TEST_AGE_S = 600;
+
+uint32_t agedNow()
+{
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    return now > TEST_AGE_S ? now - TEST_AGE_S : now;
+}
+
 class TestNodeDB : public NodeDB
 {
 };
@@ -206,7 +216,7 @@ meshtastic_MeshPacket makeEncryptedCopy(const meshtastic_MeshPacket &mp)
 
 meshtastic_MeshPacket ingestText(TestSfppModule *module, NodeNum from, PacketId id, const char *text)
 {
-    meshtastic_MeshPacket mp = makeText(from, id, text, getValidTime(RTCQualityNTP, true));
+    meshtastic_MeshPacket mp = makeText(from, id, text, agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
     myNodeInfo.my_node_num = AUTHORITY_NODE;
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
@@ -216,7 +226,7 @@ meshtastic_MeshPacket ingestText(TestSfppModule *module, NodeNum from, PacketId 
 // Ingests a live text as `node`, committed to the canonical store rather than scratch.
 meshtastic_MeshPacket ingestOn(TestSfppModule *module, NodeNum node, PacketId id, const char *text)
 {
-    meshtastic_MeshPacket mp = makeText(SENDER_NODE, id, text, getValidTime(RTCQualityNTP, true));
+    meshtastic_MeshPacket mp = makeText(SENDER_NODE, id, text, agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
     myNodeInfo.my_node_num = node;
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
@@ -390,6 +400,38 @@ bool deleteIngested(const std::string &dir, uint32_t n)
 }
 
 bool readRoot(const std::string &dir, uint8_t out[SFPP_HASH_SIZE]);
+meshtastic_StoreForwardPlusPlus decodeSfpp(const meshtastic_MeshPacket &p);
+
+// Moves a stored row's age back, so a window comparison sees it as older than the edge margin.
+bool setStoredAge(const std::string &dir, PacketId id, uint32_t ageS)
+{
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    const uint32_t stamp = now > ageS ? now - ageS : 0;
+    return execBound(dir, "update channel_messages set rx_time=?, time_basis=0, boot_id=0 where packet_id=?;", stamp, id);
+}
+
+uint32_t shortIdFor(PacketId id, const char *text)
+{
+    meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, id, text, 0));
+    uint8_t hash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, hash);
+    return sfppsr::shortId(hash, sizeof(hash));
+}
+
+bool containsId(const std::vector<pinsketch::Element> &ids, uint32_t id)
+{
+    return std::find(ids.begin(), ids.end(), (pinsketch::Element)id) != ids.end();
+}
+
+std::vector<pinsketch::Element> listedIds(const std::vector<meshtastic_MeshPacket> &provides)
+{
+    std::vector<pinsketch::Element> ids;
+    for (const auto &provide : provides) {
+        const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(provide);
+        ids.insert(ids.end(), msg.sr_short_ids, msg.sr_short_ids + msg.sr_short_ids_count);
+    }
+    return ids;
+}
 
 struct CollisionCandidate {
     uint8_t cipher[16] = {0};
@@ -441,7 +483,7 @@ bool insertCanonRow(const std::string &dir, uint32_t id, const uint8_t *cipher, 
         sqlite3_bind_blob(stmt, 5, cipher, (int)cipherLen, SQLITE_STATIC);
         sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 7, "", 0, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)getValidTime(RTCQualityNTP, true));
+        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)agedNow());
         sqlite3_bind_int64(stmt, 9, (sqlite3_int64)shortId);
         sqlite3_bind_int64(stmt, 10, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
         sqlite3_bind_int64(stmt, 11, (sqlite3_int64)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
@@ -527,7 +569,7 @@ bool insertScratchRow(const std::string &dir, uint32_t to, uint32_t from, uint32
         sqlite3_bind_blob(stmt, 5, cipher, (int)len, SQLITE_STATIC);
         sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
         sqlite3_bind_text(stmt, 7, "", 0, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)getValidTime(RTCQualityNTP, true));
+        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)agedNow());
         ok = sqlite3_step(stmt) == SQLITE_DONE;
     }
     if (stmt)
@@ -1008,9 +1050,16 @@ void setUp(void)
     portduino_config.sfpp_pull_retry = false;
     portduino_config.sfpp_max_ids_per_frame = 40;
     portduino_config.sfpp_item_body_max = 168;
+    portduino_config.sfpp_retention_hours = 48;
+    portduino_config.sfpp_window_hours = 24;
     portduino_config.sfpp_db_path = dirA + "/";
 
     Time::setTestMillis(1000);
+    resetRTCStateForTests();
+    struct timeval tv;
+    tv.tv_sec = TEST_EPOCH;
+    tv.tv_usec = 0;
+    perhapsSetRTC(RTCQualityNTP, &tv);
     ingested.clear();
     nextTextId = BASE_ID;
 
@@ -1060,6 +1109,7 @@ void tearDown(void)
     testNodeDB = nullptr;
     nodeDB = nullptr;
 
+    resetRTCStateForTests();
     Time::useRealClock();
 }
 
@@ -2951,6 +3001,232 @@ void test_old_bucket_advert_is_refused()
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 }
 
+struct MixedWindow {
+    std::vector<PacketId> youngIds;
+    std::vector<PacketId> oldIds;
+    std::vector<meshtastic_MeshPacket> provides;
+    std::vector<meshtastic_MeshPacket> itemRequests;
+};
+
+// The authority covers 48 h, the follower 24 h. The follower lacks every old object and the
+// newest `missingYoung` young ones. Stops after the follower has received the shared listing and
+// turned it into item requests.
+MixedWindow runMixedWindowListing(uint32_t young, uint32_t old, uint32_t missingYoung)
+{
+    MixedWindow run;
+    portduino_config.sfpp_window_hours = 48;
+    ingestAuthority(young + old);
+    for (uint32_t i = 0; i < young + old; i++) {
+        if (i < young)
+            run.youngIds.push_back(ingested[i].id);
+        else
+            run.oldIds.push_back(ingested[i].id);
+    }
+    for (PacketId id : run.oldIds)
+        TEST_ASSERT_TRUE(setStoredAge(dirA, id, 30 * 60 * 60));
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    buildFollowerFromCopy();
+    for (uint32_t i = 0; i < old; i++)
+        TEST_ASSERT_TRUE(deleteIngested(dirB, young + i + 1));
+    for (uint32_t i = 0; i < missingYoung; i++)
+        TEST_ASSERT_TRUE(deleteIngested(dirB, young - i));
+
+    // The follower's own advert lets the authority learn the requester's 24 h window.
+    portduino_config.sfpp_window_hours = 24;
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    testRouter->sent.clear();
+    follower->runOnce();
+    const std::vector<meshtastic_MeshPacket> followerAdverts = takeSent();
+    portduino_config.sfpp_enum_listen_only = true;
+    for (const auto &followerAdvert : followerAdverts)
+        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, followerAdvert));
+    portduino_config.sfpp_enum_listen_only = false;
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, requests.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
+
+    // The archive still advertises 48 h and lists the shared 24 h for this requester.
+    portduino_config.sfpp_window_hours = 48;
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    for (uint32_t i = 0; i < 80 && run.provides.empty(); i++) {
+        for (const auto &out : drainAuthorityOne(100)) {
+            if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                run.provides.push_back(out);
+        }
+    }
+    TEST_ASSERT_FALSE(run.provides.empty());
+
+    for (const auto &provide : run.provides)
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide));
+    run.itemRequests = takeSent();
+    return run;
+}
+
+// The listing spans only the interval both sides cover: objects older than the follower's window
+// are not listed, even though the archive still holds them.
+void test_listing_covers_only_the_shared_window()
+{
+    MixedWindow run = runMixedWindowListing(4, 2, 1);
+    const std::vector<pinsketch::Element> ids = listedIds(run.provides);
+    TEST_ASSERT_EQUAL_UINT(4, ids.size());
+    for (uint32_t i = 0; i < 4; i++)
+        TEST_ASSERT_TRUE(containsId(ids, shortIdFor(ingested[i].id, ingested[i].text)));
+    for (uint32_t i = 4; i < 6; i++)
+        TEST_ASSERT_FALSE(containsId(ids, shortIdFor(ingested[i].id, ingested[i].text)));
+}
+
+// An object older than the shorter side's window stays out of the exchange entirely.
+void test_liminal_packet_is_outside_one_side_only()
+{
+    MixedWindow run = runMixedWindowListing(4, 2, 1);
+    for (PacketId id : run.oldIds)
+        TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, id));
+
+    portduino_config.sfpp_window_hours = 24;
+    for (const auto &request : run.itemRequests)
+        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+    uint32_t frames = 0;
+    for (uint32_t guard = 0; guard < 200 && frames == 0; guard++) {
+        for (const auto &out : drainAuthorityOne(2000)) {
+            if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                continue;
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            frames++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(1, frames);
+    TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, run.youngIds.back()));
+    for (PacketId id : run.oldIds)
+        TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, id));
+}
+
+// Item requests name only the shared-window holes, never an object past the requester's window.
+void test_request_drops_holes_past_own_window()
+{
+    MixedWindow run = runMixedWindowListing(4, 2, 1);
+    std::vector<uint32_t> requested;
+    for (const auto &request : run.itemRequests) {
+        const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(request);
+        for (pb_size_t i = 0; i < msg.sr_short_ids_count; i++)
+            requested.push_back((uint32_t)msg.sr_short_ids[i]);
+    }
+    TEST_ASSERT_EQUAL_UINT(1, requested.size());
+    for (uint32_t i = 4; i < 6; i++)
+        TEST_ASSERT_NOT_EQUAL_UINT32(shortIdFor(ingested[i].id, ingested[i].text), requested[0]);
+}
+
+// An item request for a row past the archive's own window is served with nothing.
+void test_server_refuses_an_object_past_its_own_window()
+{
+    portduino_config.sfpp_window_hours = 1;
+    ingestAuthority(1);
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 2 * 60 * 60));
+    const uint32_t id = shortIdFor(ingested[0].id, ingested[0].text);
+
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    sfppsr::Scope scope;
+    scope.rootPrefixLen = 4;
+    memcpy(scope.rootPrefix, root, 4);
+    scope.bucket = sfppsr::kWholeSetBucket;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(scope, {id}, msg));
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = FOLLOWER_NODE;
+    mp.to = AUTHORITY_NODE;
+    mp.channel = 0;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+}
+
+// An item frame carrying an age past the receiver's window is refused before it is filed.
+void test_receiver_rejects_age_past_its_own_window()
+{
+    portduino_config.sfpp_window_hours = 1;
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 1));
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, requests.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    std::vector<meshtastic_MeshPacket> provides;
+    for (uint32_t i = 0; i < 20 && provides.empty(); i++) {
+        for (const auto &out : drainAuthorityOne(100))
+            if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                provides.push_back(out);
+    }
+    TEST_ASSERT_EQUAL_UINT(1, provides.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    TEST_ASSERT_FALSE(takeSent().empty());
+
+    const IngestedText &t = ingested[0];
+    meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, t.id, t.text, 0));
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, NODENUM_BROADCAST, SENDER_NODE, t.id, 2 * 60 * 60,
+                                      false, frames));
+    for (const auto &frame : frames) {
+        meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+        mp.from = AUTHORITY_NODE;
+        mp.to = NODENUM_BROADCAST;
+        mp.channel = 0;
+        mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+        mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                     &meshtastic_StoreForwardPlusPlus_msg, &frame);
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, t.id));
+}
+
+// A short-window advert from a long-window archive is decoded against the intersection, not the
+// receiver's longer window, so the extra old rows are not part of the difference.
+void test_windows_compare_over_the_intersection()
+{
+    portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
+    portduino_config.sfpp_window_hours = 24;
+    ingestAuthority(6);
+    for (uint32_t i = 4; i < 6; i++)
+        TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[i].id, 30 * 60 * 60));
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_EQUAL_UINT32(4, decodeSfpp(advert).sr_count);
+
+    buildFollowerFromCopy(); // it holds all six, including the two old rows
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 4));
+
+    portduino_config.sfpp_window_hours = 48;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, requests.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(1, decodeSfpp(requests[0]).sr_short_ids_count);
+
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    uint32_t frames = 0;
+    for (uint32_t guard = 0; guard < 200 && frames == 0; guard++) {
+        for (const auto &out : drainAuthorityOne(2000)) {
+            if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                continue;
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            frames++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(1, frames);
+    TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, ingested[3].id));
+    for (uint32_t i = 4; i < 6; i++)
+        TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, ingested[i].id));
+}
+
 void loop() {}
 
 void setup()
@@ -3015,6 +3291,12 @@ void setup()
     RUN_TEST(test_whole_window_listing_splits_past_eight_frames);
     RUN_TEST(test_whole_window_pull_past_forty_ids_converges);
     RUN_TEST(test_old_bucket_advert_is_refused);
+    RUN_TEST(test_listing_covers_only_the_shared_window);
+    RUN_TEST(test_liminal_packet_is_outside_one_side_only);
+    RUN_TEST(test_request_drops_holes_past_own_window);
+    RUN_TEST(test_server_refuses_an_object_past_its_own_window);
+    RUN_TEST(test_receiver_rejects_age_past_its_own_window);
+    RUN_TEST(test_windows_compare_over_the_intersection);
     UNITY_END();
 }
 

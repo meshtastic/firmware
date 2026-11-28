@@ -95,6 +95,43 @@ static uint32_t configuredWindowHours()
     return hours;
 }
 
+// The age interval a window comparison uses. With an epoch clock the interval is anchored to the
+// current whole hour so two archives compare the same absolute set; without one it stays relative.
+struct AgeWindow {
+    uint32_t windowS;
+    uint32_t marginS;
+};
+
+static AgeWindow windowAges(uint32_t windowS, uint32_t marginS)
+{
+    if (windowS <= marginS)
+        return {windowS, 0};
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    if (now == 0)
+        return {windowS - marginS, marginS};
+    const uint32_t offset = now % 3600;
+    return {offset + windowS - marginS, offset + marginS};
+}
+
+// The window a peer declared in its advert scope, decoded from the retention and eighths.
+static uint32_t peerWindowSeconds(const sfppsr::AdvertScope &scope)
+{
+    uint32_t retention = scope.retentionHours;
+    if (retention < 1)
+        retention = configuredRetentionHours();
+    if (retention > 72)
+        retention = 72;
+    uint32_t hours = retention;
+    if (scope.windowEighths != 0) {
+        hours = ((uint32_t)scope.windowEighths * retention + 7) / 8;
+        if (hours < 1)
+            hours = 1;
+        if (hours > retention)
+            hours = retention;
+    }
+    return hours * 60 * 60;
+}
+
 static uint32_t advertCapacity(uint32_t writes)
 {
     uint32_t capacity = (writes * 3 + 1) / 2; // ceil(1.5 x writes)
@@ -198,6 +235,18 @@ void StoreForwardPlusPlusModule::beginEnumExchange(const uint8_t *root_hash, uin
     memcpy(enumExchangeRoot, root_hash, SFPP_HASH_SIZE);
     enumExchangeBucket = bucket;
     enumExchangePeer = peer;
+    // The set both sides can compare: the shorter of the two windows, on the shared hour edge.
+    const uint32_t ownW = configuredWindowHours() * 60 * 60;
+    uint32_t peerW = ownW;
+    for (const auto &entry : enumPeerScopes) {
+        if (entry.peer == peer && memcmp(entry.root, root_hash, SFPP_HASH_SIZE) == 0) {
+            peerW = peerWindowSeconds(entry.scope);
+            break;
+        }
+    }
+    const AgeWindow window = windowAges(std::min(ownW, peerW), kTimeMarginS);
+    enumExchangeWindowS = window.windowS;
+    enumExchangeMarginS = window.marginS;
     // The pending entry survives the exchange so its attempt count and first-failure time carry
     // across retries; a successful exchange removes it in endEnumExchange().
     enumExchangeStartedMs = Time::getMillis();
@@ -493,12 +542,18 @@ void StoreForwardPlusPlusModule::expireEnumLate()
 bool StoreForwardPlusPlusModule::bucketMatchesPeer(const uint8_t *root_hash, uint32_t bucket)
 {
     const bool wholeWindow = bucket == sfppsr::kWholeSetBucket;
-    const uint32_t windowS = configuredWindowHours() * 60 * 60;
+    uint32_t windowS = enumExchangeWindowS;
+    uint32_t marginS = enumExchangeMarginS;
+    if (windowS == 0) {
+        const AgeWindow window = windowAges(configuredWindowHours() * 60 * 60, kTimeMarginS);
+        windowS = window.windowS;
+        marginS = window.marginS;
+    }
     if (!enumPeerSummaryKnown) {
         // An overheard listing has no checksum: matching means holding every listed ID.
         std::vector<pinsketch::Element> own;
         if (wholeWindow)
-            store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, windowS, 0, own);
+            store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, windowS, marginS, own);
         else
             store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, bucket, own);
         std::sort(own.begin(), own.end());
@@ -508,7 +563,7 @@ bool StoreForwardPlusPlusModule::bucketMatchesPeer(const uint8_t *root_hash, uin
     }
     sfppsr::BucketSummary local(4);
     if (wholeWindow)
-        store_.buildWindowSummary(root_hash, SFPP_HASH_SIZE, 4, windowS, 0, local);
+        store_.buildWindowSummary(root_hash, SFPP_HASH_SIZE, 4, windowS, marginS, local);
     else
         store_.buildBucketSummary(root_hash, SFPP_HASH_SIZE, bucket, local);
     return local.count() == enumPeerCount && local.checksum() == enumPeerChecksum;
@@ -585,8 +640,9 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
 
     const uint32_t capacity = advertCapacity(enumWritesSinceAdvert);
     sfppsr::BucketSummary summary(capacity);
-    const uint32_t windowS = windowHours * 60 * 60;
-    if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, windowS, 0, summary) || summary.count() == 0)
+    const AgeWindow window = windowAges(windowHours * 60 * 60, kTimeMarginS);
+    if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
+        summary.count() == 0)
         return;
 
     // The full-root cadence still lets a blank follower join until the no-root change lands.
@@ -661,13 +717,31 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     if (capacity == 0)
         return;
 
-    // Compare the whole window at the peer's capacity. The margin is zero here; the
-    // elapsed-time edge handling lands with the scope requests.
-    const uint32_t windowS = configuredWindowHours() * 60 * 60;
+    // Test the local sets a peer could have named before deciding how to compare.
+    const uint32_t ownW = configuredWindowHours() * 60 * 60;
+    const uint32_t peerW = peerWindowSeconds(advert.storeScope);
+    const uint32_t sharedW = std::min(ownW, peerW);
+    const uint32_t candidates[] = {ownW, peerW, sharedW};
     sfppsr::BucketSummary local(capacity);
-    store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, windowS, 0, local);
-
-    if (local.count() == advert.count && local.checksum() == advert.checksum)
+    bool matched = false;
+    uint32_t tested[3] = {0, 0, 0};
+    size_t testedCount = 0;
+    for (uint32_t candidate : candidates) {
+        bool duplicate = false;
+        for (size_t i = 0; i < testedCount; i++)
+            duplicate = duplicate || tested[i] == candidate;
+        if (duplicate)
+            continue;
+        tested[testedCount++] = candidate;
+        const AgeWindow window = windowAges(candidate, kTimeMarginS);
+        local = sfppsr::BucketSummary(capacity);
+        store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
+        if (local.count() == advert.count && local.checksum() == advert.checksum) {
+            matched = true;
+            break;
+        }
+    }
+    if (matched)
         return;
 
     const uint32_t bucket = sfppsr::kWholeSetBucket;
@@ -682,12 +756,24 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
 
     beginEnumExchange(root, bucket, mp.from, advert.count, advert.checksum);
     enumPeerTip = 0;
-    const uint32_t own = local.count();
-    const uint32_t gap = advert.count > own ? advert.count - own : own - advert.count;
-    // A gap wider than the sketch capacity cannot decode; go straight to the listing.
-    if (portduino_config.sfpp_repair == SFPP_REPAIR_SKETCH && gap <= capacity &&
-        trySketchExchange(advert, local, root, bucket, mp.from))
-        return;
+
+    // Decode only against a set that covers the peer's interval, which needs the peer's window
+    // inside ours. Otherwise the advert's sketch reaches past what we hold; list the shared set.
+    if (peerW <= ownW && portduino_config.sfpp_repair == SFPP_REPAIR_SKETCH) {
+        const AgeWindow window = windowAges(peerW, kTimeMarginS);
+        enumExchangeWindowS = window.windowS;
+        enumExchangeMarginS = window.marginS;
+        sfppsr::BucketSummary peerLocal(capacity);
+        store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, peerLocal);
+        const uint32_t own = peerLocal.count();
+        const uint32_t gap = advert.count > own ? advert.count - own : own - advert.count;
+        if (gap <= capacity && trySketchExchange(advert, peerLocal, root, bucket, mp.from))
+            return;
+    }
+
+    const AgeWindow shared = windowAges(sharedW, kTimeMarginS);
+    enumExchangeWindowS = shared.windowS;
+    enumExchangeMarginS = shared.marginS;
     requestEnumList(root, bucket, mp.from);
 }
 
@@ -709,7 +795,7 @@ bool StoreForwardPlusPlusModule::trySketchExchange(const sfppsr::Advert &advert,
 
     std::vector<pinsketch::Element> own;
     if (bucket == sfppsr::kWholeSetBucket)
-        store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, configuredWindowHours() * 60 * 60, 0, own);
+        store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, enumExchangeWindowS, enumExchangeMarginS, own);
     else
         store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, bucket, own);
     std::sort(own.begin(), own.end());
@@ -798,8 +884,22 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
 
     std::vector<pinsketch::Element> ids;
     const bool wholeWindow = scope.bucket == sfppsr::kWholeSetBucket;
-    const bool haveIds = wholeWindow ? store_.collectWindowIds(root, SFPP_HASH_SIZE, configuredWindowHours() * 60 * 60, 0, ids)
-                                     : store_.collectBucketIds(root, SFPP_HASH_SIZE, scope.bucket, ids);
+    bool haveIds = false;
+    if (wholeWindow) {
+        // List only the interval the requester and this archive both cover.
+        const uint32_t ownW = configuredWindowHours() * 60 * 60;
+        uint32_t peerW = ownW;
+        for (const auto &entry : enumPeerScopes) {
+            if (entry.peer == mp.from && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
+                peerW = peerWindowSeconds(entry.scope);
+                break;
+            }
+        }
+        const AgeWindow window = windowAges(std::min(ownW, peerW), kTimeMarginS);
+        haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids);
+    } else {
+        haveIds = store_.collectBucketIds(root, SFPP_HASH_SIZE, scope.bucket, ids);
+    }
     if (!haveIds)
         return;
     std::sort(ids.begin(), ids.end());
@@ -883,7 +983,7 @@ void StoreForwardPlusPlusModule::actOnListing(const uint8_t *root, uint32_t buck
 {
     std::vector<pinsketch::Element> own;
     if (bucket == sfppsr::kWholeSetBucket)
-        store_.collectWindowIds(root, SFPP_HASH_SIZE, configuredWindowHours() * 60 * 60, 0, own);
+        store_.collectWindowIds(root, SFPP_HASH_SIZE, enumExchangeWindowS, enumExchangeMarginS, own);
     else
         store_.collectBucketIds(root, SFPP_HASH_SIZE, bucket, own);
     std::sort(enumProvideIds.begin(), enumProvideIds.end());
@@ -977,10 +1077,20 @@ void StoreForwardPlusPlusModule::handleOverheardListing(NodeNum peer, const uint
         return;
 
     std::vector<pinsketch::Element> own;
-    if (list.scope.bucket == sfppsr::kWholeSetBucket)
-        store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, configuredWindowHours() * 60 * 60, 0, own);
-    else
+    if (list.scope.bucket == sfppsr::kWholeSetBucket) {
+        const uint32_t ownW = configuredWindowHours() * 60 * 60;
+        uint32_t peerW = ownW;
+        for (const auto &entry : enumPeerScopes) {
+            if (entry.peer == peer && memcmp(entry.root, root_hash, SFPP_HASH_SIZE) == 0) {
+                peerW = peerWindowSeconds(entry.scope);
+                break;
+            }
+        }
+        const AgeWindow window = windowAges(std::min(ownW, peerW), kTimeMarginS);
+        store_.collectWindowIds(root_hash, SFPP_HASH_SIZE, window.windowS, window.marginS, own);
+    } else {
         store_.collectBucketIds(root_hash, SFPP_HASH_SIZE, list.scope.bucket, own);
+    }
     std::sort(own.begin(), own.end());
     std::vector<pinsketch::Element> listed = heard->ids;
     std::sort(listed.begin(), listed.end());
@@ -1077,14 +1187,15 @@ void StoreForwardPlusPlusModule::requestMissingItems(const uint8_t *root_hash, u
         return;
 
     const bool wholeWindow = bucket == sfppsr::kWholeSetBucket;
-    const uint32_t windowS = configuredWindowHours() * 60 * 60;
+    const uint32_t windowS = enumExchangeWindowS != 0 ? enumExchangeWindowS : configuredWindowHours() * 60 * 60;
+    const uint32_t marginS = enumExchangeWindowS != 0 ? enumExchangeMarginS : 0;
     std::vector<pinsketch::Element> fresh;
     if (enumCollisionProbe) {
         fresh = ids; // a probe deliberately asks for every object a short ID names
     } else {
         for (pinsketch::Element id : ids) {
             const bool held = wholeWindow
-                                  ? !store_.collectWindowObjectsByShortId(root_hash, SFPP_HASH_SIZE, id, windowS, 0).empty()
+                                  ? !store_.collectWindowObjectsByShortId(root_hash, SFPP_HASH_SIZE, id, windowS, marginS).empty()
                                   : store_.bucketHoldsShortId(root_hash, bucket, id);
             if (itemInFlight(root_hash, id) || std::find(enumWanted.begin(), enumWanted.end(), id) != enumWanted.end() ||
                 std::find(enumLateWanted.begin(), enumLateWanted.end(), id) != enumLateWanted.end() || held)
@@ -1138,6 +1249,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     noteRequesterActivity(mp.from); // a re-request refreshes the requester's entry
     logEnum("rx", "item_req", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
 
+    const uint32_t ownW = configuredWindowHours() * 60 * 60;
     for (pinsketch::Element wanted : list.ids) {
         // Already queued for this requester: do not duplicate it, just refresh the entry.
         if (enumRequesterHasQueued(mp.from, wanted))
@@ -1145,10 +1257,12 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
 
         // A short ID can name more than one stored object; serve every one so a collided pair
         // cannot hide behind a single row. The whole-window sentinel has no bucket to key on.
-        const std::vector<SfppStore::ObjectRow> rows =
-            list.scope.bucket == sfppsr::kWholeSetBucket
-                ? store_.collectWindowObjectsByShortId(root, SFPP_HASH_SIZE, wanted, configuredWindowHours() * 60 * 60, 0)
-                : store_.collectObjectsByShortId(root, list.scope.bucket, wanted);
+        std::vector<SfppStore::ObjectRow> rows = list.scope.bucket == sfppsr::kWholeSetBucket
+                                                     ? store_.collectWindowObjectsByShortId(root, SFPP_HASH_SIZE, wanted, ownW, 0)
+                                                     : store_.collectObjectsByShortId(root, list.scope.bucket, wanted);
+        rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                  [&](const SfppStore::ObjectRow &row) { return store_.rowAge(row.time).age > ownW; }),
+                   rows.end());
         const bool served = !rows.empty();
         for (const auto &row : rows) {
             const uint32_t to = row.to;
@@ -1283,6 +1397,9 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
 
     sfppframe::Replay replay;
     if (!enumReassembler.offer(*t, Time::getMillis(), replay))
+        return;
+    // An object older than this archive's own window is outside the set it compares.
+    if (replay.heardAgoS > configuredWindowHours() * 60 * 60)
         return;
 
     uint8_t hash[SFPP_HASH_SIZE];

@@ -499,6 +499,8 @@ SfppStore::RowTime SfppStore::nowTime() const
 bool SfppStore::timeFromAge(uint32_t heardAgo, RowTime &out) const
 {
     out = nowTime();
+    if (heardAgo > configuredRetentionS() + kTimeMarginS)
+        return false; // an age past the retention horizon (with the clock margin) is not plausible
     if (heardAgo > out.stamp)
         return false; // an age that would put the object before its own basis is not plausible
     out.stamp -= heardAgo;

@@ -224,6 +224,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t enumExchangeBucket = 0;
     NodeNum enumExchangePeer = 0;
     uint32_t enumExchangeStartedMs = 0;
+    // The age interval this exchange compares and asks over, already shifted for a whole-hour cut.
+    uint32_t enumExchangeWindowS = 0;
+    uint32_t enumExchangeMarginS = 0;
     uint32_t enumRecovered = 0;
     uint32_t enumTx = 0;
     uint32_t enumRx = 0;
