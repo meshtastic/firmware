@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -53,6 +55,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     }
     store_.updateTimeState();
     store_.healBootRelativeTimestamps();
+    reportChannelStats();
 
     uint8_t root_hash_bytes[SFPP_HASH_SIZE] = {0};
     if (getOrDeriveRootFromChannel(0, root_hash_bytes) == 0) {
@@ -142,6 +145,9 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
         return ProcessMessage::CONTINUE; // don't process our own packets here
     }
 
+    if (portduino_config.sfpp_channel_stats && mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA)
+        countChannelTraffic(mp);
+
     // Allow only LoRa, Multicast UDP, and API packets
     // maybe in the future, only disallow MQTT
     if (mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA &&
@@ -150,11 +156,8 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
         return ProcessMessage::CONTINUE; // Let others look at this message also if they want
     }
 
-    // will eventually host DMs and other undecodable messages
-    if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag) {
-        LOG_WARN("StoreForwardpp Saw an encoded message, dropping");
-        return ProcessMessage::CONTINUE; // Let others look at this message also if they want
-    }
+    if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return ProcessMessage::CONTINUE; // reaches here only for the channel stats
 
     if (currentEncrypted == nullptr) {
         LOG_WARN("StoreForwardpp cannot process text message, due to null pointer");
@@ -298,6 +301,51 @@ size_t StoreForwardPlusPlusModule::getOrDeriveRootFromChannel(ChannelIndex index
 
     memcpy(_root_hash, derived, SFPP_HASH_SIZE);
     return SFPP_HASH_SIZE;
+}
+
+void StoreForwardPlusPlusModule::countChannelTraffic(const meshtastic_MeshPacket &mp)
+{
+    if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag) {
+        opaquePackets[mp.channel & 0xFF]++; // an undecoded packet carries the wire hash
+        return;
+    }
+    if (mp.decoded.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP || !isBroadcast(mp.to))
+        return;
+    const int16_t hash = channels.getHash(mp.channel); // a decoded packet carries its channel index
+    if (hash >= 0)
+        channelTexts[hash & 0xFF]++;
+}
+
+void StoreForwardPlusPlusModule::reportChannelStats()
+{
+    static constexpr uint32_t kChannelStatsPeriodMs = 60 * 60 * 1000;
+    if (!portduino_config.sfpp_channel_stats)
+        return;
+    const uint32_t nowMs = Time::getMillis();
+    if (channelStatsStartMs == 0) {
+        channelStatsStartMs = nowMs;
+        return;
+    }
+    if (!Throttle::hasElapsed(channelStatsStartMs, kChannelStatsPeriodMs))
+        return;
+
+    auto list = [](const uint32_t (&counts)[256]) {
+        std::string out;
+        char entry[24];
+        for (int hash = 0; hash < 256; hash++) {
+            if (counts[hash] == 0)
+                continue;
+            snprintf(entry, sizeof(entry), "%s%02x:%u", out.empty() ? "" : ",", hash, (unsigned)counts[hash]);
+            out += entry;
+        }
+        return out;
+    };
+    const int16_t primary = channels.getHash(0);
+    LOG_INFO("SFPP-CHSTAT minutes=%u primary=%02x texts=[%s] opaque=[%s]", (unsigned)((nowMs - channelStatsStartMs) / 60000),
+             (unsigned)(primary & 0xFF), list(channelTexts).c_str(), list(opaquePackets).c_str());
+    memset(channelTexts, 0, sizeof(channelTexts));
+    memset(opaquePackets, 0, sizeof(opaquePackets));
+    channelStatsStartMs = nowMs;
 }
 
 bool StoreForwardPlusPlusModule::rootForPacket(const meshtastic_MeshPacket &mp, const uint8_t *prefix, size_t prefixLen,

@@ -353,6 +353,7 @@ extern struct portduino_config_struct {
     uint32_t sfpp_scratch_sweep = 5;     // minutes between writer-missed scratch sweeps, enum only
     bool sfpp_enum_listen_only = false;
     bool sfpp_pull_retry = false;
+    bool sfpp_channel_stats = false;
     uint32_t sfpp_max_ids_per_frame = 40; // short IDs in one listing or item-request frame
     uint32_t sfpp_item_body_max = 168;    // encoded item-frame body limit, in bytes
     uint32_t sfpp_retention_hours = 48;   // how long an archived object is kept, in hours
@@ -844,6 +845,7 @@ extern struct portduino_config_struct {
             out << YAML::Key << "ScratchSweep" << YAML::Value << sfpp_scratch_sweep;
             out << YAML::Key << "EnumListenOnly" << YAML::Value << sfpp_enum_listen_only;
             out << YAML::Key << "PullRetry" << YAML::Value << sfpp_pull_retry;
+            out << YAML::Key << "ChannelStats" << YAML::Value << sfpp_channel_stats;
             out << YAML::Key << "MaxIdsPerFrame" << YAML::Value << sfpp_max_ids_per_frame;
             out << YAML::Key << "ItemBodyMax" << YAML::Value << sfpp_item_body_max;
             out << YAML::Key << "RetentionHours" << YAML::Value << sfpp_retention_hours;

@@ -732,6 +732,7 @@ void setUp(void)
     portduino_config.sfpp_enabled = true;
     portduino_config.sfpp_hops = 3;
     portduino_config.sfpp_steal_port = false;
+    portduino_config.sfpp_channel_stats = false;
     portduino_config.sfpp_retention_hours = 48;
     portduino_config.sfpp_window_hours = 24;
 
@@ -1400,6 +1401,38 @@ void test_localTextToOneNodeIsNotArchived()
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, row));
 }
 
+// --- channel stats ---
+
+// The per-channel counts are opt-in. On, a packet this node cannot decode is counted by its wire
+// hash, and a broadcast text by the hash of the channel it was decoded on; a text to one node is not.
+void test_channelStatsCountTextsPerChannelAndOpaquePackets()
+{
+    meshtastic_MeshPacket opaque = meshtastic_MeshPacket_init_zero;
+    opaque.from = REMOTE_NODE;
+    opaque.to = NODENUM_BROADCAST;
+    opaque.id = 0x0A0A0A0A;
+    opaque.channel = 0x1F;
+    opaque.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    opaque.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    opaque.encrypted.size = 8;
+    TEST_ASSERT_FALSE(testSfpp->wantPacket(&opaque));
+
+    portduino_config.sfpp_channel_stats = true;
+    TEST_ASSERT_TRUE(testSfpp->wantPacket(&opaque));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->dispatch(opaque));
+    TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testOpaquePackets(0x1F));
+
+    TEST_ASSERT_TRUE(ingestOneText("counted text"));
+    const uint8_t primary = (uint8_t)channels.getHash(0);
+    TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testChannelTexts(primary));
+
+    meshtastic_MeshPacket direct = makeText(REMOTE_NODE, TEXT_ID + 1, "to one node", getValidTime(RTCQualityNTP, true));
+    direct.to = LOCAL_NODE;
+    meshtastic_MeshPacket enc = makeEncryptedCopy(direct);
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(direct, &enc));
+    TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testChannelTexts(primary));
+}
+
 // --- relative stamps and margins ---
 
 // No proper clock: the row is stamped in uptime seconds, with no epoch passed off as wall time.
@@ -1960,6 +1993,7 @@ void setup()
     RUN_TEST(test_receivedAgeIsKept);
     RUN_TEST(test_textOnAHashSharingSecondaryChannelIsNotArchived);
     RUN_TEST(test_localTextToOneNodeIsNotArchived);
+    RUN_TEST(test_channelStatsCountTextsPerChannelAndOpaquePackets);
     RUN_TEST(test_healOnFirstProperClockDoesNotTrim);
     RUN_TEST(test_restartKeepsAgeWithWidenedMargin);
     RUN_TEST(test_unknownDowntimeMarginIsCapped);

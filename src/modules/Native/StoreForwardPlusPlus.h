@@ -39,6 +39,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         promoteScratchMatches(root, bucket, ids);
     }
     SfppStore &testStore() { return store_; }
+    uint32_t testChannelTexts(uint8_t hash) const { return channelTexts[hash]; }
+    uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
 #endif
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
@@ -54,6 +56,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     */
     virtual bool wantPacket(const meshtastic_MeshPacket *p) override
     {
+        // An undecoded packet has no portnum; only the channel stats count it.
+        if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+            return portduino_config.sfpp_channel_stats;
         if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP ||
             p->decoded.portnum == (portduino_config.sfpp_steal_port ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
                                                                     : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP)) {
@@ -86,6 +91,14 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SfppStore store_;
 
     bool linkIsFresh(const stored_object &lo) const;
+
+    // Opt-in per-channel traffic counts, logged hourly: broadcast texts by channel hash, and packets
+    // this node cannot decode by their wire hash. Counts only, never content.
+    void countChannelTraffic(const meshtastic_MeshPacket &mp);
+    void reportChannelStats();
+    uint32_t channelTexts[256] = {};
+    uint32_t opaquePackets[256] = {};
+    uint32_t channelStatsStartMs = 0;
 
     // The module's single send boundary; EnumListenOnly drops every packet here.
     ErrorCode sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone);
