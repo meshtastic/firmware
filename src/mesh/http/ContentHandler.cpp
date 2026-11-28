@@ -598,6 +598,9 @@ void handleFormUpload(HTTPRequest *req, HTTPResponse *res)
         size_t freeBytes;
         {
             concurrency::LockGuard g(spiLock);
+            // Ensure /static directory exists before writing
+            if (!FSCom.exists("/static"))
+                FSCom.mkdir("/static");
             // Create a new file to stream the data into
             file = FSCom.open(pathname.c_str(), FILE_O_WRITE);
             freeBytes = FSCom.totalBytes() - FSCom.usedBytes();
