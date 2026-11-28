@@ -26,9 +26,11 @@
 
 #include "TestUtil.h"
 #include "UptimeClock.h"
+#include "airtime.h"
 #include "gps/RTC.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
+#include "mesh/MeshRadio.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
@@ -81,6 +83,34 @@ void setTestEpoch(uint32_t epoch)
     tv.tv_sec = epoch;
     tv.tv_usec = 0;
     perhapsSetRTC(RTCQualityNTP, &tv);
+}
+
+AirTime *savedAirTime = nullptr;
+bool airtimeSaved = false;
+std::vector<std::unique_ptr<AirTime>> gateAirtimes;
+
+// Install a real AirTime with a chosen channel utilisation. A fresh object per set keeps each
+// case independent of the 60 s window it would otherwise share.
+void setChannelUtil(uint32_t percent)
+{
+    if (!airtimeSaved) {
+        savedAirTime = airTime;
+        airtimeSaved = true;
+    }
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    initRegion();
+    auto meter = std::make_unique<AirTime>();
+    meter->logAirtime(RX_LOG, percent * 600); // 60 s window: 600 ms per percent
+    airTime = meter.get();
+    gateAirtimes.push_back(std::move(meter));
+}
+
+void restoreAirTime()
+{
+    airTime = savedAirTime;
+    savedAirTime = nullptr;
+    airtimeSaved = false;
+    gateAirtimes.clear();
 }
 
 class TestNodeDB : public NodeDB
@@ -1128,6 +1158,7 @@ void tearDown(void)
     testNodeDB = nullptr;
     nodeDB = nullptr;
 
+    restoreAirTime();
     resetRTCStateForTests();
     Time::useRealClock();
 }
@@ -3716,6 +3747,111 @@ void test_row_cap_config_round_trips()
     TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 0)));
 }
 
+// --- utilisation gate ---
+
+// With no AirTime installed the suite sends as before; the guard is what keeps native tests green.
+void test_null_airtime_leaves_sfpp_ungated()
+{
+    TEST_ASSERT_NULL(airTime);
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
+}
+
+// Below the polite threshold an advert still goes out.
+void test_advert_sends_below_the_polite_threshold()
+{
+    ingestAuthority(2);
+    setChannelUtil(20);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runAuthorityOnce()).sfpp_message_type);
+}
+
+// Between 25% and 40% the polite check blocks an advert even though the 40% send gate would pass.
+void test_advert_blocked_between_polite_and_send_thresholds()
+{
+    ingestAuthority(2);
+    setChannelUtil(30);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+}
+
+// A serve send between 25% and 40% goes out; only the polite advert check is narrower.
+void test_serve_send_allowed_between_polite_and_send_thresholds()
+{
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    setChannelUtil(30);
+    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
+}
+
+// Above 40% no advert is sent; clearing the window lets the next tick send one.
+void test_advert_blocked_above_the_send_threshold()
+{
+    ingestAuthority(2);
+    setChannelUtil(45);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    setChannelUtil(20);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runAuthorityOnce()).sfpp_message_type);
+}
+
+// A queued item frame is held above 40% and goes out once the channel clears.
+void test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears()
+{
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    setChannelUtil(45);
+    TEST_ASSERT_EQUAL_UINT(0, drainAuthorityOne(2000).size());
+
+    setChannelUtil(20);
+    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
+}
+
+// A refused serve send must not spend the rolling 30-frame budget: after more refusals than the
+// whole window, the first allowed send still goes out immediately.
+void test_refused_serve_send_does_not_consume_the_serve_window()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    setChannelUtil(45);
+    for (uint32_t i = 0; i < 40; i++) {
+        for (const auto &out : drainAuthorityOne(100))
+            TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME,
+                                  decodeSfpp(out).sfpp_message_type);
+    }
+
+    setChannelUtil(20);
+    uint32_t frames = 0;
+    for (const auto &out : drainAuthorityOne(100))
+        if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+            frames++;
+    TEST_ASSERT_EQUAL_UINT32(1, frames);
+}
+
 void loop() {}
 
 // --- the hole ledger is the only sender ---
@@ -4058,6 +4194,13 @@ void setup()
     RUN_TEST(test_tombstone_suppresses_a_request);
     RUN_TEST(test_resurrection_is_suppressed);
     RUN_TEST(test_row_cap_config_round_trips);
+    RUN_TEST(test_null_airtime_leaves_sfpp_ungated);
+    RUN_TEST(test_advert_sends_below_the_polite_threshold);
+    RUN_TEST(test_advert_blocked_between_polite_and_send_thresholds);
+    RUN_TEST(test_serve_send_allowed_between_polite_and_send_thresholds);
+    RUN_TEST(test_advert_blocked_above_the_send_threshold);
+    RUN_TEST(test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears);
+    RUN_TEST(test_refused_serve_send_does_not_consume_the_serve_window);
     UNITY_END();
 }
 

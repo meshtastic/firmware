@@ -23,20 +23,29 @@
 static constexpr uint32_t kServeWindowMs = 10 * 60 * 1000;
 static constexpr uint8_t kServeWindowFrames = 30;
 
-bool StoreForwardPlusPlusModule::consumeServeBudget()
+bool StoreForwardPlusPlusModule::serveBudgetAvailable()
 {
-    const uint32_t now = Time::getMillis();
     while (!serveWindowSends.empty() && Throttle::hasElapsed(serveWindowSends.front(), kServeWindowMs))
         serveWindowSends.pop_front();
-    if (serveWindowSends.size() >= kServeWindowFrames)
+    return serveWindowSends.size() < kServeWindowFrames;
+}
+
+bool StoreForwardPlusPlusModule::consumeServeBudget()
+{
+    if (!serveBudgetAvailable())
         return false;
-    serveWindowSends.push_back(now);
+    serveWindowSends.push_back(Time::getMillis());
     return true;
 }
 
 ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone)
 {
     if (portduino_config.sfpp_enum_listen_only) {
+        if (p)
+            packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+    if (!txAllowed(false)) {
         if (p)
             packetPool.release(p);
         return ERRNO_DISABLED;
@@ -193,7 +202,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
     // One last-send timestamp across all requesters; do not reset it on enqueue.
     if (enumLastDrainMs != 0 && !Throttle::hasElapsed(enumLastDrainMs, enumDrainIntervalMs()))
         return true;
-    if (!consumeServeBudget())
+    if (!serveBudgetAvailable())
         return true; // the queue stays pending until the window rolls over
 
     // Round-robin across requesters so one cannot starve another. One attempt per step; a failed
@@ -221,6 +230,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
 
         const EnumOutgoing &out = requester.queue.front();
         if (sendEnumMessage(out.msg, out.to, out.type, out.scope)) {
+            consumeServeBudget(); // a refused send must not spend the window
             requester.queue.pop_front();
             requester.sentInWindow++;
             requester.lastServeMs = nowMs;

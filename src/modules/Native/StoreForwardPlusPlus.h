@@ -99,6 +99,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     // The module's single send boundary; EnumListenOnly drops every packet here.
     ErrorCode sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone);
+    // Channel and regional-airtime gate: polite uses the lower channel threshold.
+    bool txAllowed(bool polite) const;
 
     // --- Arm C: detector + short-ID enumeration (StoreAndForward.Repair = enum) ---
 
@@ -160,6 +162,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool enumRequesterHasQueued(NodeNum to, pinsketch::Element id) const;
     void noteRequesterActivity(NodeNum to);
     bool drainOneEnumFrame();
+    bool serveBudgetAvailable();
     bool consumeServeBudget();
     bool anyEnumQueuePending() const;
 

@@ -8,6 +8,7 @@
 #include "SfppFrame.h"
 #include "SfppInternal.h"
 #include "UptimeClock.h"
+#include "airtime.h"
 #include "concurrency/LockGuard.h"
 #include "mesh/CryptoEngine.h"
 #include "mesh/Throttle.h"
@@ -94,6 +95,13 @@ int32_t StoreForwardPlusPlusModule::runOnce()
             return wait;
     }
     return (int32_t)advertMs;
+}
+
+bool StoreForwardPlusPlusModule::txAllowed(bool polite) const
+{
+    if (!airTime)
+        return true;
+    return airTime->isTxAllowedChannelUtil(polite) && airTime->isTxAllowedAirUtil();
 }
 
 bool StoreForwardPlusPlusModule::buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket,

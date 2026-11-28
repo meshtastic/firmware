@@ -238,6 +238,9 @@ uint32_t StoreForwardPlusPlusModule::peerDifference(NodeNum peer, const uint8_t 
 
 void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root_hash_len)
 {
+    if (!txAllowed(true))
+        return;
+
     const uint32_t retentionHours = configuredRetentionHours();
     const uint32_t windowHours = configuredWindowHours();
 
@@ -684,7 +687,7 @@ bool StoreForwardPlusPlusModule::pullAllowed()
         return false;
     }
 #endif
-    return true;
+    return txAllowed(true);
 }
 
 // The server paces one frame per drain interval, shared round-robin with another requester.
