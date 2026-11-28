@@ -76,16 +76,9 @@ bool parseAdvertScope(uint32_t packed, AdvertScope &out)
 namespace
 {
 
-bool validScope(const Scope &scope)
-{
-    return scope.rootPrefixLen >= kRootPrefixBytes && scope.rootPrefixLen <= sizeof(scope.rootPrefix);
-}
-
-void writeScope(const Scope &scope, meshtastic_StoreForwardPlusPlus &out)
+void writeScope(meshtastic_StoreForwardPlusPlus &out)
 {
     out.sr_version = kDerivationVersion;
-    out.root_hash.size = scope.rootPrefixLen;
-    memcpy(out.root_hash.bytes, scope.rootPrefix, scope.rootPrefixLen);
 }
 
 uint32_t packFrame(uint8_t index, uint8_t total)
@@ -118,13 +111,10 @@ bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
 {
     if (in.sr_version != kDerivationVersion)
         return false;
-    if (in.root_hash.size < kRootPrefixBytes || in.root_hash.size > sizeof(scope.rootPrefix))
-        return false;
-    if (in.bucket != 0)
-        return false; // the bucket left the wire with version 2
+    if (in.root_hash.size != 0 || in.bucket != 0)
+        return false; // the root and the bucket left the wire with versions 3 and 2
 
-    scope.rootPrefixLen = in.root_hash.size;
-    memcpy(scope.rootPrefix, in.root_hash.bytes, in.root_hash.size);
+    scope = Scope();
     scope.bucket = kWholeSetBucket;
     return true;
 }
@@ -173,12 +163,8 @@ bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg)
            msg.sr_signature.size != 0;
 }
 
-bool buildWindowAdvert(const Scope &scope, const AdvertScope &storeScope, const BucketSummary &summary,
-                       meshtastic_StoreForwardPlusPlus &out)
+bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out)
 {
-    if (!validScope(scope))
-        return false;
-
     const uint32_t packed = packAdvertScope(storeScope);
     AdvertScope checked;
     if (!parseAdvertScope(packed, checked))
@@ -192,8 +178,6 @@ bool buildWindowAdvert(const Scope &scope, const AdvertScope &storeScope, const 
     // an old build drop the message instead of reading it under the per-bucket rules.
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
-    out.root_hash.size = scope.rootPrefixLen;
-    memcpy(out.root_hash.bytes, scope.rootPrefix, scope.rootPrefixLen);
     out.scope = packed;
     out.sr_count = summary.count();
     out.sr_checksum = summary.checksum();
@@ -211,9 +195,7 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
         return false;
     if (carriesObjectHashFields(in))
         return false;
-    if (in.root_hash.size < kRootPrefixBytes || in.root_hash.size > sizeof(out.scope.rootPrefix))
-        return false;
-    if (in.bucket != 0 || in.sr_short_ids_count != 0 || in.sr_signature.size != 0)
+    if (in.root_hash.size != 0 || in.bucket != 0 || in.sr_short_ids_count != 0 || in.sr_signature.size != 0)
         return false;
 
     AdvertScope storeScope;
@@ -229,8 +211,7 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
     if (!out.sketch.deserialize(in.message.bytes, in.message.size))
         return false;
 
-    out.scope.rootPrefixLen = in.root_hash.size;
-    memcpy(out.scope.rootPrefix, in.root_hash.bytes, in.root_hash.size);
+    out.scope = Scope();
     out.scope.bucket = kWholeSetBucket;
     out.storeScope = storeScope;
     out.count = in.sr_count;
@@ -238,37 +219,31 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
     return true;
 }
 
-bool buildItemRequest(const Scope &scope, const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out)
+bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out)
 {
-    if (!validScope(scope))
-        return false;
-
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
-    writeScope(scope, out);
+    writeScope(out);
     return writeShortIds(ids, out);
 }
 
-bool buildEnumRequest(const Scope &scope, meshtastic_StoreForwardPlusPlus &out)
+bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out)
 {
-    if (!validScope(scope))
-        return false;
-
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST;
-    writeScope(scope, out);
+    writeScope(out);
     return true;
 }
 
-bool buildEnumProvide(const Scope &scope, const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
+bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
                       meshtastic_StoreForwardPlusPlus &out)
 {
-    if (!validScope(scope) || frameTotal == 0 || frameIndex >= frameTotal)
+    if (frameTotal == 0 || frameIndex >= frameTotal)
         return false;
 
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE;
-    writeScope(scope, out);
+    writeScope(out);
     if (frameTotal > 1)
         out.sr_frame = packFrame(frameIndex, frameTotal);
     return writeShortIds(ids, out);

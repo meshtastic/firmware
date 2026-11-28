@@ -222,7 +222,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
         }
 
         const EnumOutgoing &out = requester.queue.front();
-        if (sendEnumMessage(out.msg, out.to, out.type, 0, &out.scope)) {
+        if (sendEnumMessage(out.msg, out.to, out.type, out.scope)) {
             requester.queue.pop_front();
             requester.sentInWindow++;
             requester.lastServeMs = nowMs;

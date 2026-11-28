@@ -10,9 +10,9 @@
 /**
  * The set-reconciliation message types, on and off the wire.
  *
- * These share one protobuf with the item protocol, and two of its fields carry a second meaning
- * here: root_hash is the reconciliation scope, and an advert's sketch rides in message. The bucket
- * field is no longer sent and a message carrying one is refused. Each pairing is the same quantity named differently rather than
+ * These share one protobuf with the item protocol. An advert's sketch rides in message. Neither the
+ * root nor the bucket is sent: a receiver takes the root from the channel the frame was decoded on,
+ * and a message carrying either field is refused. Each pairing is the same quantity named differently rather than
  * a borrowed slot, but the overloading has to be policed in both directions - a set-reconciliation message must not populate the
  * item's hash fields, and an item message must not carry these. Otherwise one packet can be read two ways by two handlers.
  *
@@ -26,17 +26,14 @@ namespace sfppsr
 // Which derivation produced the fields: hash, short-ID width, checksum domain and content-bucket
 // derivation. A receiver that does not implement the stated version discards the message rather
 // than parsing it under its own rules. Zero is invalid, not a default.
-constexpr uint32_t kDerivationVersion = 2; // 2: requests and listings carry no bucket
+constexpr uint32_t kDerivationVersion = 3; // 2: no bucket on the wire; 3: no root either
 
 // The largest sketch an advert may carry: a whole window in one frame.
 constexpr size_t kMaxSketchCapacity = 48;
 constexpr size_t kMaxSketchBytes = 4 * kMaxSketchCapacity;
 
-// Enough to separate the roots one node knows, not a global identifier.
-constexpr size_t kRootPrefixBytes = 4;
-
 // The advert's own schema version, packed into the scope's low three bits. Zero is not a version.
-constexpr uint8_t kAdvertSchemaVersion = 1;
+constexpr uint8_t kAdvertSchemaVersion = 2; // 2: no root on the wire
 
 // What an archive declares about its store: the schema it speaks, how long it retains, how much of
 // that retention the advert covers, and how many objects it holds.
@@ -71,6 +68,7 @@ constexpr size_t kMaxShortIds = 40;
 constexpr size_t kMinShortIdsPerFrame = 4;
 size_t maxShortIdsPerFrame();
 
+// In memory only: the root names the channel a frame is sent on, and never goes on the wire.
 struct Scope {
     uint8_t rootPrefix[32] = {0};
     size_t rootPrefixLen = 0;
@@ -95,11 +93,10 @@ struct ShortIdList {
 };
 
 // Build. Each returns false rather than emitting a message that would be rejected on arrival.
-bool buildWindowAdvert(const Scope &scope, const AdvertScope &storeScope, const BucketSummary &summary,
-                       meshtastic_StoreForwardPlusPlus &out);
-bool buildItemRequest(const Scope &scope, const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out);
-bool buildEnumRequest(const Scope &scope, meshtastic_StoreForwardPlusPlus &out);
-bool buildEnumProvide(const Scope &scope, const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
+bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out);
+bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out);
+bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out);
+bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
                       meshtastic_StoreForwardPlusPlus &out);
 
 // Parse. False means the message must be discarded without an answer.

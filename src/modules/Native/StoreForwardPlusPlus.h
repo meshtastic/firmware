@@ -109,8 +109,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void advertiseWindow(uint8_t *root_hash, size_t root_hash_len);
     void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
     void expireEnumExchange();
-    bool sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, size_t sketchBytes = 0,
-                         const sfppsr::Scope *scopeOverride = nullptr);
+    // The scope's in-memory root picks the channel the frame goes out on.
+    bool sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, const sfppsr::Scope &scope,
+                         size_t sketchBytes = 0);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
                  int frameIndex, int frameTotal, size_t sketchBytes = 0);
     void beginEnumExchange(const uint8_t *root_hash, uint32_t bucket, NodeNum peer, uint32_t peerCount, uint64_t peerChecksum);
@@ -183,8 +184,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Returns the derived root, adding its mapping on first use.
     size_t getOrDeriveRootFromChannel(ChannelIndex, uint8_t *);
 
-    // The root a received frame may name: its own channel's root, matched by the frame's root prefix.
-    bool rootForPacket(const meshtastic_MeshPacket &mp, const uint8_t *prefix, size_t prefixLen, uint8_t *root);
+    // The root a received frame belongs to: that of the channel it was decoded on.
+    bool rootForPacket(const meshtastic_MeshPacket &mp, uint8_t *root);
 
     // The channel index whose root starts with this prefix, or -1 when no served channel has it.
     int channelIndexForRoot(const uint8_t *prefix, size_t prefixLen);
@@ -336,10 +337,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint8_t enumListRetries = 0;
     uint8_t enumItemRetries = 0;
     uint32_t enumRequestSentMs = 0;
-
-    // Log a foreign full-root advert once per peer, not once per advert.
-    NodeNum enumForeignRootLoggedPeer = 0;
-    uint32_t enumAdvertTick = 0;
 
     // Frames still in flight after an item exchange gave up.
     bool enumLateActive = false;

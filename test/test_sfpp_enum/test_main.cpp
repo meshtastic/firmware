@@ -666,46 +666,8 @@ bool buildWindowAdvertFromDir(const std::string &dir, bool fullRoot, meshtastic_
     storeScope.windowEighths = 0;
     storeScope.storeSize = (uint16_t)summary.count();
 
-    sfppsr::Scope scope;
-    scope.rootPrefixLen = fullRoot ? SFPP_HASH_SIZE : 4;
-    memcpy(scope.rootPrefix, root, scope.rootPrefixLen);
-    scope.bucket = sfppsr::kWholeSetBucket;
-
     meshtastic_StoreForwardPlusPlus msg;
-    if (!sfppsr::buildWindowAdvert(scope, storeScope, summary, msg))
-        return false;
-
-    out = meshtastic_MeshPacket_init_zero;
-    out.from = AUTHORITY_NODE;
-    out.to = NODENUM_BROADCAST;
-    out.channel = 0;
-    out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    out.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
-    out.decoded.payload.size = pb_encode_to_bytes(out.decoded.payload.bytes, sizeof(out.decoded.payload.bytes),
-                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
-    return out.decoded.payload.size > 0;
-}
-
-// A full-root advert naming an arbitrary root, used to prove a foreign root is ignored and our
-// own is accepted.
-bool buildWindowAdvertWithRoot(const uint8_t root[SFPP_HASH_SIZE], meshtastic_MeshPacket &out)
-{
-    sfppsr::BucketSummary summary(4);
-    summary.add(0x1234, 0x5678);
-
-    sfppsr::AdvertScope storeScope;
-    storeScope.version = sfppsr::kAdvertSchemaVersion;
-    storeScope.retentionHours = 48;
-    storeScope.windowEighths = 0;
-    storeScope.storeSize = (uint16_t)summary.count();
-
-    sfppsr::Scope scope;
-    scope.rootPrefixLen = SFPP_HASH_SIZE;
-    memcpy(scope.rootPrefix, root, SFPP_HASH_SIZE);
-    scope.bucket = sfppsr::kWholeSetBucket;
-
-    meshtastic_StoreForwardPlusPlus msg;
-    if (!sfppsr::buildWindowAdvert(scope, storeScope, summary, msg))
+    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg))
         return false;
 
     out = meshtastic_MeshPacket_init_zero;
@@ -757,6 +719,27 @@ bool readAllShortIds(const std::string &dir, std::vector<pinsketch::Element> &ou
     return ok;
 }
 
+// An advert for a one-object set this node does not hold, on the primary channel.
+bool buildOneObjectAdvert(meshtastic_MeshPacket &out)
+{
+    sfppsr::BucketSummary summary(4);
+    summary.add(0x1234, 0x5678);
+    sfppsr::AdvertScope storeScope;
+    storeScope.retentionHours = 48;
+    storeScope.storeSize = (uint16_t)summary.count();
+    meshtastic_StoreForwardPlusPlus msg;
+    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg))
+        return false;
+    out = meshtastic_MeshPacket_init_zero;
+    out.from = AUTHORITY_NODE;
+    out.to = NODENUM_BROADCAST;
+    out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    out.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    out.decoded.payload.size = pb_encode_to_bytes(out.decoded.payload.bytes, sizeof(out.decoded.payload.bytes),
+                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    return out.decoded.payload.size > 0;
+}
+
 // One page of a whole-window listing for the given short IDs, as an archive would send it.
 meshtastic_MeshPacket buildWholeWindowListingPage(const uint8_t root[SFPP_HASH_SIZE], const std::vector<pinsketch::Element> &ids,
                                                   size_t begin, size_t count, uint8_t frameIndex, uint8_t frameTotal)
@@ -764,13 +747,8 @@ meshtastic_MeshPacket buildWholeWindowListingPage(const uint8_t root[SFPP_HASH_S
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(ids.size(), begin + count);
     std::vector<pinsketch::Element> slice(ids.begin() + begin, ids.begin() + begin + count);
 
-    sfppsr::Scope scope;
-    scope.rootPrefixLen = 4;
-    memcpy(scope.rootPrefix, root, scope.rootPrefixLen);
-    scope.bucket = sfppsr::kWholeSetBucket;
-
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(scope, slice, frameIndex, frameTotal, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(slice, frameIndex, frameTotal, msg));
 
     meshtastic_MeshPacket out = meshtastic_MeshPacket_init_zero;
     out.from = AUTHORITY_NODE;
@@ -1264,7 +1242,7 @@ void test_unresolvableCollisionIsSuppressed()
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 }
 
-// An advert whose scope is not a root this node knows must be dropped without a reply.
+// An advert in the old layout (sr_version set) is dropped without a reply.
 void test_unknownScopeAdvertIsDropped()
 {
     ingestAuthority(8);
@@ -1273,8 +1251,6 @@ void test_unknownScopeAdvertIsDropped()
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = SFPP_HASH_SIZE;
-    memset(msg.root_hash.bytes, 0x42, SFPP_HASH_SIZE);
     msg.bucket = 0;
     msg.sr_count = 4;
     msg.sr_checksum = 0x1234;
@@ -1303,10 +1279,8 @@ void test_oversizedItemRequestIsRefused()
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = 4;
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    memcpy(msg.root_hash.bytes, root, 4);
     msg.bucket = 0;
     for (pb_size_t i = 0; i < sfppsr::kMaxShortIds; i++)
         msg.sr_short_ids[i] = 0x1000 + i;
@@ -1333,10 +1307,8 @@ void test_unknownShortIdRequestServesNothing()
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = 4;
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    memcpy(msg.root_hash.bytes, root, 4);
     msg.sr_short_ids[0] = 0xDEADBEEF;
     msg.sr_short_ids_count = 1;
 
@@ -1354,14 +1326,14 @@ void test_unknownShortIdRequestServesNothing()
 
 // --- advert and drain robustness ---
 
-// The advert carries only the 4-byte root prefix.
-void test_advertUsesFourByteRootPrefix()
+// The advert carries no root: a receiver takes it from the channel the advert was decoded on.
+void test_advert_carries_no_root()
 {
     ingestAuthority(4);
     buildFollowerFromCopy();
 
     meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_EQUAL_UINT(4, decodeSfpp(advert).root_hash.size);
+    TEST_ASSERT_EQUAL_UINT(0, decodeSfpp(advert).root_hash.size);
 }
 
 // A queued frame goes on the next drain tick without waiting out a full interval.
@@ -1506,8 +1478,8 @@ void test_sendFreesPacketSafely()
     assertConverged();
 }
 
-// A blank follower now derives the channel root itself, so a full-root advert naming that same
-// root lets it join and pull normally.
+// A blank follower derives the channel's root itself, so any advert on that channel lets it join
+// and pull.
 void test_blankFollowerPullsFromFullRootAdvert()
 {
     ingestAuthority(3);
@@ -1518,7 +1490,7 @@ void test_blankFollowerPullsFromFullRootAdvert()
 
     meshtastic_MeshPacket advert;
     TEST_ASSERT_TRUE(buildWindowAdvertFromDir(dirA, true, advert));
-    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, decodeSfpp(advert).root_hash.size);
+    TEST_ASSERT_EQUAL_UINT(0, decodeSfpp(advert).root_hash.size);
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
 
     std::vector<meshtastic_MeshPacket> requests = takeSent();
@@ -1893,8 +1865,6 @@ void test_fourRequestersShareTheServingWindow()
         meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
         msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
         msg.sr_version = sfppsr::kDerivationVersion;
-        msg.root_hash.size = 4;
-        memcpy(msg.root_hash.bytes, root, 4);
         for (pb_size_t i = 0; i < 8; i++)
             msg.sr_short_ids[i] = ids[p * 8 + i];
         msg.sr_short_ids_count = 8;
@@ -1927,8 +1897,6 @@ void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = 4;
-    memcpy(msg.root_hash.bytes, root, 4);
     msg.sr_short_ids[0] = id;
     msg.sr_short_ids_count = 1;
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
@@ -2096,28 +2064,21 @@ void test_two_archives_derive_the_same_root_without_stratum0()
     TEST_ASSERT_EQUAL_MEMORY(rootB, rootC, SFPP_HASH_SIZE);
 }
 
-// A full-root advert naming a root we did not derive is a different scope: ignore it, do not adopt it,
-// and do not pull from it.
-void test_full_root_advert_with_a_foreign_root_is_ignored()
+// An advert decoded on another channel is not this channel's scope: it starts no pull, while the
+// same advert on the primary does.
+void test_advert_from_another_channel_is_ignored()
 {
-    portduino_config.sfpp_db_path = dirB + "/";
-    portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
-    follower = new TestSfppModule();
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
-    uint8_t foreign[SFPP_HASH_SIZE];
-    memset(foreign, 0xAB, sizeof(foreign));
-    meshtastic_MeshPacket advert;
-    TEST_ASSERT_TRUE(buildWindowAdvertWithRoot(foreign, advert));
-
+    meshtastic_MeshPacket advert = runAuthorityOnce();
+    advert.channel = 1;
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    follower->runOnce();
-
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0, takeSent().size(), "a foreign full-root advert must not start a pull");
-
-    uint8_t mapped[SFPP_HASH_SIZE] = {0};
-    if (readMappingRoot(dirB, mapped))
-        TEST_ASSERT_TRUE_MESSAGE(memcmp(mapped, foreign, SFPP_HASH_SIZE) != 0, "the foreign root must not be adopted");
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    advert.channel = 0;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
 }
 
 void test_follower_advertises_without_stratum0()
@@ -2144,38 +2105,13 @@ void test_stratum0_node_pulls_from_an_advert()
     follower->runOnce(); // derive the root
     takeSent();
 
-    uint8_t ours[SFPP_HASH_SIZE] = {0};
-    TEST_ASSERT_TRUE(readMappingRoot(dirB, ours));
     meshtastic_MeshPacket advert;
-    TEST_ASSERT_TRUE(buildWindowAdvertWithRoot(ours, advert));
+    TEST_ASSERT_TRUE(buildOneObjectAdvert(advert));
 
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(sent[0]).sfpp_message_type);
-}
-
-// A full-root advert naming our own derived root is the same scope: accept it and pull.
-void test_full_root_advert_with_our_root_is_pulled()
-{
-    portduino_config.sfpp_db_path = dirB + "/";
-    portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
-    follower = new TestSfppModule();
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce();
-
-    uint8_t ours[SFPP_HASH_SIZE] = {0};
-    TEST_ASSERT_TRUE_MESSAGE(readMappingRoot(dirB, ours), "the follower must have derived a root");
-
-    meshtastic_MeshPacket advert;
-    TEST_ASSERT_TRUE(buildWindowAdvertWithRoot(ours, advert));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    follower->runOnce();
-
-    std::vector<meshtastic_MeshPacket> sent = takeSent();
-    TEST_ASSERT_EQUAL_UINT(1, sent.size());
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(sent[0]).sfpp_message_type);
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, decodeSfpp(sent[0]).bucket);
 }
 
 // --- broadcast listing ---
@@ -2628,7 +2564,7 @@ void test_new_advert_carries_scope_and_no_sr_version()
 
     const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(runAuthorityOnce());
     TEST_ASSERT_EQUAL_UINT(0, msg.sr_version);
-    TEST_ASSERT_EQUAL_UINT(4, msg.root_hash.size);
+    TEST_ASSERT_EQUAL_UINT(0, msg.root_hash.size);
 
     sfppsr::Advert advert;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, advert));
@@ -2847,8 +2783,6 @@ void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = 4;
-    memcpy(msg.root_hash.bytes, root, 4);
     msg.sr_short_ids[0] = ids[0];
     msg.sr_short_ids_count = 1;
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
@@ -3344,8 +3278,6 @@ bool buildLegacyBucketAdvertFromDir(const std::string &dir, uint32_t bucket, mes
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = 4;
-    memcpy(msg.root_hash.bytes, root, msg.root_hash.size);
     msg.bucket = bucket;
     msg.sr_count = summary.count();
     msg.sr_checksum = summary.checksum();
@@ -3501,14 +3433,8 @@ void test_server_refuses_an_object_past_its_own_window()
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 2 * 60 * 60));
     const uint32_t id = shortIdFor(ingested[0].id, ingested[0].text);
 
-    uint8_t root[SFPP_HASH_SIZE];
-    TEST_ASSERT_TRUE(readRoot(dirA, root));
-    sfppsr::Scope scope;
-    scope.rootPrefixLen = 4;
-    memcpy(scope.rootPrefix, root, 4);
-    scope.bucket = sfppsr::kWholeSetBucket;
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(scope, {id}, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({id}, msg));
 
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = FOLLOWER_NODE;
@@ -3758,7 +3684,7 @@ void setup()
     RUN_TEST(test_unknownScopeAdvertIsDropped);
     RUN_TEST(test_oversizedItemRequestIsRefused);
     RUN_TEST(test_unknownShortIdRequestServesNothing);
-    RUN_TEST(test_advertUsesFourByteRootPrefix);
+    RUN_TEST(test_advert_carries_no_root);
     RUN_TEST(test_firstItemFrameDrainsOnNextStep);
     RUN_TEST(test_rejectedItemFrameIsRequeued);
     RUN_TEST(test_lostItemFrameIsRetried);
@@ -3777,8 +3703,7 @@ void setup()
     RUN_TEST(test_fullActiveRequesterTableKeepsSlots);
     RUN_TEST(test_quietRequesterWithQueuedFramesKeepsItsSlot);
     RUN_TEST(test_two_archives_derive_the_same_root_without_stratum0);
-    RUN_TEST(test_full_root_advert_with_a_foreign_root_is_ignored);
-    RUN_TEST(test_full_root_advert_with_our_root_is_pulled);
+    RUN_TEST(test_advert_from_another_channel_is_ignored);
     RUN_TEST(test_follower_advertises_without_stratum0);
     RUN_TEST(test_stratum0_node_pulls_from_an_advert);
     RUN_TEST(test_objectFromAnyPeerIsAccepted);

@@ -1678,16 +1678,12 @@ void test_content_summary_matches_for_the_same_holding()
     TEST_ASSERT_EQUAL_UINT32(a.count(), b.count());
     TEST_ASSERT_EQUAL_UINT64(a.checksum(), b.checksum());
 
-    sfppsr::Scope scope;
-    memcpy(scope.rootPrefix, root.data(), root.size());
-    scope.rootPrefixLen = root.size();
-    scope.bucket = bucket;
     sfppsr::AdvertScope storeScope;
     storeScope.retentionHours = 48;
     meshtastic_StoreForwardPlusPlus advertA = meshtastic_StoreForwardPlusPlus_init_zero;
     meshtastic_StoreForwardPlusPlus advertB = meshtastic_StoreForwardPlusPlus_init_zero;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, storeScope, a, advertA));
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, storeScope, b, advertB));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, a, advertA));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, b, advertB));
     TEST_ASSERT_EQUAL_UINT32(advertA.message.size, advertB.message.size);
     TEST_ASSERT_EQUAL_MEMORY(advertA.message.bytes, advertB.message.bytes, advertA.message.size);
 

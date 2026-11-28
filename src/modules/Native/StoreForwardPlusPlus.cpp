@@ -348,16 +348,9 @@ void StoreForwardPlusPlusModule::reportChannelStats()
     channelStatsStartMs = nowMs;
 }
 
-bool StoreForwardPlusPlusModule::rootForPacket(const meshtastic_MeshPacket &mp, const uint8_t *prefix, size_t prefixLen,
-                                               uint8_t *root)
+bool StoreForwardPlusPlusModule::rootForPacket(const meshtastic_MeshPacket &mp, uint8_t *root)
 {
-    uint8_t own[SFPP_HASH_SIZE] = {0};
-    if (prefixLen == 0 || prefixLen > SFPP_HASH_SIZE || getOrDeriveRootFromChannel(mp.channel, own) == 0)
-        return false;
-    if (memcmp(prefix, own, prefixLen) != 0)
-        return false;
-    memcpy(root, own, SFPP_HASH_SIZE);
-    return true;
+    return getOrDeriveRootFromChannel(mp.channel, root) != 0;
 }
 
 bool StoreForwardPlusPlusModule::cipherIsChannelText(ChannelIndex index, const std::vector<uint8_t> &cipher, uint32_t to,

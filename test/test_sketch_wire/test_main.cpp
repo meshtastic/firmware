@@ -13,18 +13,6 @@ using sfppsr::ShortIdList;
 void setUp(void) {}
 void tearDown(void) {}
 
-static Scope aScope(uint32_t bucket = 7)
-{
-    Scope s;
-    s.rootPrefix[0] = 0xDE;
-    s.rootPrefix[1] = 0xAD;
-    s.rootPrefix[2] = 0xBE;
-    s.rootPrefix[3] = 0xEF;
-    s.rootPrefixLen = 4;
-    s.bucket = bucket;
-    return s;
-}
-
 static sfppsr::AdvertScope aStoreScope()
 {
     sfppsr::AdvertScope s;
@@ -76,11 +64,11 @@ void test_anAdvertResolvesADifferenceAfterTheRoundTrip()
     const BucketSummary mine = summaryOf(0, 13);
 
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), peer, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), peer, msg));
 
     Advert heard;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
-    TEST_ASSERT_EQUAL_UINT(4, heard.scope.rootPrefixLen);
+    TEST_ASSERT_EQUAL_UINT(0, msg.root_hash.size); // the root never goes on the wire
     TEST_ASSERT_EQUAL_UINT32(peer.count(), heard.count);
     TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, heard.scope.bucket);
 
@@ -91,7 +79,7 @@ void test_anAdvertResolvesADifferenceAfterTheRoundTrip()
 
     // And the request naming them round-trips too.
     meshtastic_StoreForwardPlusPlus request;
-    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(aScope(), difference, request));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(difference, request));
 
     ShortIdList wanted;
     TEST_ASSERT_TRUE(sfppsr::parseShortIds(request, wanted));
@@ -103,7 +91,7 @@ void test_anAdvertResolvesADifferenceAfterTheRoundTrip()
 void test_anEnumProvideCarriesItsFramePosition()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(aScope(3), someIds(40), 2, 5, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(someIds(40), 2, 5, msg));
 
     ShortIdList page;
     TEST_ASSERT_TRUE(sfppsr::parseShortIds(msg, page));
@@ -115,7 +103,7 @@ void test_anEnumProvideCarriesItsFramePosition()
 void test_aSingleFrameSpendsNoFrameField()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(aScope(), someIds(3), 0, 1, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(someIds(3), 0, 1, msg));
     TEST_ASSERT_EQUAL_UINT32(0, msg.sr_frame);
 
     ShortIdList page;
@@ -128,7 +116,7 @@ void test_aSingleFrameSpendsNoFrameField()
 void test_anEnumRequestIsScopeOnly()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(aScope(41), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(msg));
     TEST_ASSERT_EQUAL_UINT32(0, msg.bucket);
     TEST_ASSERT_EQUAL_UINT(0, msg.message.size);
     TEST_ASSERT_EQUAL_UINT(0, msg.sr_short_ids_count);
@@ -143,8 +131,8 @@ void test_requests_and_listings_carry_no_bucket()
 {
     const std::vector<pinsketch::Element> ids = {11, 22};
     meshtastic_StoreForwardPlusPlus request, listing;
-    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(aScope(), ids, request));
-    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(aScope(), ids, 0, 1, listing));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(ids, request));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(ids, 0, 1, listing));
     TEST_ASSERT_EQUAL_UINT32(0, request.bucket);
     TEST_ASSERT_EQUAL_UINT32(0, listing.bucket);
 
@@ -158,7 +146,7 @@ void test_requests_and_listings_carry_no_bucket()
 void test_version_one_request_is_refused()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(aScope(), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(msg));
     msg.sr_version = 1;
     Scope scope;
     TEST_ASSERT_FALSE(sfppsr::parseScope(msg, scope));
@@ -169,7 +157,7 @@ void test_version_one_request_is_refused()
 void test_aSetReconciliationMessageMayNotCarryAnObjectHash()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 4), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
 
     Advert heard;
     msg.message_hash.size = 16;
@@ -183,7 +171,6 @@ void test_anItemProvideMayCarryTheChainsOwnFields()
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_PROVIDE;
     msg.sr_version = sfppsr::kDerivationVersion;
-    msg.root_hash.size = 4;
     msg.message_hash.size = 16;
 
     Scope scope;
@@ -206,12 +193,12 @@ void test_aChainMessageCarryingSetFieldsIsRecognisable()
 void test_theWrongTypeIsNeverParsedAsAnother()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(aScope(), someIds(3), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(someIds(3), msg));
 
     Advert heard;
     TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, heard));
 
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 4), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
     ShortIdList page;
     TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, page));
 }
@@ -221,7 +208,7 @@ void test_theWrongTypeIsNeverParsedAsAnother()
 void test_aTruncatedSketchIsRefusedRatherThanDecoded()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 10), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 10), msg));
 
     Advert heard;
     msg.message.size -= 1; // no longer a whole number of elements
@@ -234,7 +221,7 @@ void test_aTruncatedSketchIsRefusedRatherThanDecoded()
 void test_aSketchOverTheCapacityBoundIsRefused()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 10), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 10), msg));
 
     Advert heard;
     msg.message.size = sfppsr::kMaxSketchBytes + 4;
@@ -245,7 +232,7 @@ void test_anOversizedSketchIsNeverBuilt()
 {
     // One past the whole-window capacity is 196 bytes, past the frame budget the bound keeps.
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_FALSE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 10, sfppsr::kMaxSketchCapacity + 1), msg));
+    TEST_ASSERT_FALSE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 10, sfppsr::kMaxSketchCapacity + 1), msg));
 }
 
 // --- Packed advert scope ---
@@ -361,13 +348,13 @@ void test_anUnknownScopeVersionIsRefused()
     const BucketSummary summary = summaryOf(0, 9, 12);
 
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), store, summary, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(store, summary, msg));
 
     Advert heard;
     TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, heard));
 
     store.version = 0;
-    TEST_ASSERT_FALSE(sfppsr::buildWindowAdvert(aScope(), store, summary, msg));
+    TEST_ASSERT_FALSE(sfppsr::buildWindowAdvert(store, summary, msg));
 }
 
 void test_largest_advert_sketch_fits_one_payload()
@@ -376,7 +363,7 @@ void test_largest_advert_sketch_fits_one_payload()
     TEST_ASSERT_EQUAL_UINT(sfppsr::kMaxSketchBytes, largest.sketch().serializedSize());
 
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), largest, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), largest, msg));
     TEST_ASSERT_EQUAL_UINT(sfppsr::kMaxSketchBytes, msg.message.size);
 
     Advert heard;
@@ -390,7 +377,7 @@ void test_advert_scope_round_trips_in_field_nine()
     const BucketSummary summary = summaryOf(0, 9, 12);
 
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), store, summary, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(store, summary, msg));
     TEST_ASSERT_EQUAL_UINT(0, msg.sr_version);
     TEST_ASSERT_EQUAL_UINT32(sfppsr::packAdvertScope(store), msg.scope);
     TEST_ASSERT_EQUAL_UINT32(0, msg.bucket);
@@ -412,9 +399,9 @@ void test_aZeroShortIdIsRefusedBothWays()
     ids[1] = 0;
 
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_FALSE(sfppsr::buildItemRequest(aScope(), ids, msg));
+    TEST_ASSERT_FALSE(sfppsr::buildItemRequest(ids, msg));
 
-    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(aScope(), someIds(3), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(someIds(3), msg));
     msg.sr_short_ids[1] = 0;
     ShortIdList wanted;
     TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, wanted));
@@ -423,32 +410,50 @@ void test_aZeroShortIdIsRefusedBothWays()
 void test_anEmptyOrOverfullIdListIsRefused()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_FALSE(sfppsr::buildItemRequest(aScope(), std::vector<Element>(), msg));
-    TEST_ASSERT_FALSE(sfppsr::buildItemRequest(aScope(), someIds(sfppsr::kMaxShortIds + 1), msg));
+    TEST_ASSERT_FALSE(sfppsr::buildItemRequest(std::vector<Element>(), msg));
+    TEST_ASSERT_FALSE(sfppsr::buildItemRequest(someIds(sfppsr::kMaxShortIds + 1), msg));
 }
 
 void test_aFragmentPastItsTotalIsRefused()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_FALSE(sfppsr::buildEnumProvide(aScope(), someIds(3), 5, 5, msg));
-    TEST_ASSERT_FALSE(sfppsr::buildEnumProvide(aScope(), someIds(3), 0, 0, msg));
+    TEST_ASSERT_FALSE(sfppsr::buildEnumProvide(someIds(3), 5, 5, msg));
+    TEST_ASSERT_FALSE(sfppsr::buildEnumProvide(someIds(3), 0, 0, msg));
 
-    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(aScope(), someIds(3), 1, 3, msg));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(someIds(3), 1, 3, msg));
     msg.sr_frame = 3 | 3 << 8; // index == total
     ShortIdList page;
     TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, page));
 }
 
-void test_aScopeTooShortToResolveIsRefused()
+// Neither adverts, requests nor listings carry a root, and one that does (an older layout) is refused.
+void test_sr_messages_carry_no_root_and_one_that_does_is_refused()
 {
-    Scope shortScope = aScope();
-    shortScope.rootPrefixLen = sfppsr::kRootPrefixBytes - 1;
+    meshtastic_StoreForwardPlusPlus advert, request, listing;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), advert));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(someIds(2), request));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(someIds(2), 0, 1, listing));
+    TEST_ASSERT_EQUAL_UINT(0, advert.root_hash.size);
+    TEST_ASSERT_EQUAL_UINT(0, request.root_hash.size);
+    TEST_ASSERT_EQUAL_UINT(0, listing.root_hash.size);
 
+    Advert heard;
+    ShortIdList ids;
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(advert, heard));
+    TEST_ASSERT_TRUE(sfppsr::parseShortIds(request, ids));
+    advert.root_hash.size = 4;
+    request.root_hash.size = 4;
+    TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(advert, heard));
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(request, ids));
+}
+
+// An advert in the version 1 layout (with a root) is refused, as is its version alone.
+void test_version_one_advert_is_refused()
+{
+    sfppsr::AdvertScope old = aStoreScope();
+    old.version = 1;
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_FALSE(sfppsr::buildWindowAdvert(shortScope, aStoreScope(), summaryOf(0, 4), msg));
-
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 4), msg));
-    msg.root_hash.size = sfppsr::kRootPrefixBytes - 1;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(old, summaryOf(0, 4), msg));
     Advert heard;
     TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, heard));
 }
@@ -456,13 +461,13 @@ void test_aScopeTooShortToResolveIsRefused()
 void test_fieldsBelongingToAnotherTypeAreRefused()
 {
     meshtastic_StoreForwardPlusPlus msg;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aScope(), aStoreScope(), summaryOf(0, 4), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
     msg.sr_short_ids_count = 1;
     msg.sr_short_ids[0] = 5;
     Advert heard;
     TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, heard));
 
-    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(aScope(), someIds(2), msg));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(someIds(2), msg));
     msg.sr_checksum = 99;
     ShortIdList wanted;
     TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, wanted));
@@ -493,7 +498,8 @@ void setup()
     RUN_TEST(test_aZeroShortIdIsRefusedBothWays);
     RUN_TEST(test_anEmptyOrOverfullIdListIsRefused);
     RUN_TEST(test_aFragmentPastItsTotalIsRefused);
-    RUN_TEST(test_aScopeTooShortToResolveIsRefused);
+    RUN_TEST(test_sr_messages_carry_no_root_and_one_that_does_is_refused);
+    RUN_TEST(test_version_one_advert_is_refused);
     RUN_TEST(test_fieldsBelongingToAnotherTypeAreRefused);
 
     // Packed advert scope

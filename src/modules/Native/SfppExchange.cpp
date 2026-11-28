@@ -57,10 +57,11 @@ void formatRootHex(const uint8_t *root, size_t len, char out[9])
     out[2 * n] = '\0';
 }
 
-void copyScopeRoot(const uint8_t *root, size_t rootLen, sfppsr::Scope &scope, uint32_t bucket, bool fullRoot)
+// The in-memory scope of a frame: its root picks the channel it goes out on.
+void copyScopeRoot(const uint8_t *root, size_t rootLen, sfppsr::Scope &scope, uint32_t bucket)
 {
     scope = sfppsr::Scope();
-    size_t n = fullRoot ? rootLen : sfppsr::kRootPrefixBytes;
+    size_t n = rootLen;
     if (n > sizeof(scope.rootPrefix))
         n = sizeof(scope.rootPrefix);
     if (n > rootLen)
@@ -165,19 +166,10 @@ void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, cons
 }
 
 bool StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
-                                                 size_t sketchBytes, const sfppsr::Scope *scopeOverride)
+                                                 const sfppsr::Scope &scope, size_t sketchBytes)
 {
     if (portduino_config.sfpp_enum_listen_only)
         return true; // listen-only: accept overheard traffic, never transmit
-
-    sfppsr::Scope scope;
-    if (scopeOverride) {
-        scope = *scopeOverride;
-    } else {
-        scope.rootPrefixLen = msg.root_hash.size;
-        memcpy(scope.rootPrefix, msg.root_hash.bytes, msg.root_hash.size);
-        scope.bucket = msg.bucket;
-    }
 
     int ids = -1;
     if (msg.sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE ||
@@ -675,15 +667,13 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
         summary.count() == 0)
         return;
 
-    // The full-root cadence still lets a blank follower join until the no-root change lands.
-    const bool fullRoot = (enumAdvertTick++ % kEnumFullRootEvery) == (kEnumFullRootEvery - 1);
     sfppsr::Scope scope;
-    copyScopeRoot(root_hash, root_hash_len, scope, sfppsr::kWholeSetBucket, fullRoot);
+    copyScopeRoot(root_hash, root_hash_len, scope, sfppsr::kWholeSetBucket);
 
     meshtastic_StoreForwardPlusPlus msg;
-    if (!sfppsr::buildWindowAdvert(scope, storeScope, summary, msg))
+    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg))
         return;
-    if (!sendEnumMessage(msg, NODENUM_BROADCAST, "advert", msg.message.size))
+    if (!sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size))
         return;
 
     enumWritesSinceAdvert = 0;
@@ -696,37 +686,10 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     if (!sfppsr::parseWindowAdvert(*t, advert))
         return;
 
-    uint8_t derived[SFPP_HASH_SIZE] = {0};
-    if (getOrDeriveRootFromChannel(mp.channel, derived) == 0)
-        return;
-
+    // The root is the channel's own: an advert decoded on another channel never resolves to it.
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    bool known = store_.lookUpFullRootHash(advert.scope.rootPrefix, advert.scope.rootPrefixLen, root);
-    if (known && memcmp(root, derived, SFPP_HASH_SIZE) != 0) {
-        if (mp.from != enumForeignRootLoggedPeer) {
-            char rootHex[9];
-            formatRootHex(root, SFPP_HASH_SIZE, rootHex);
-            LOG_INFO("SFPP-ENUM ignoring advert from 0x%08x: foreign root %s", mp.from, rootHex);
-            enumForeignRootLoggedPeer = mp.from;
-        }
+    if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
-    }
-    if (!known) {
-        // A 4-byte prefix cannot be checked; only a full root can join us.
-        if (advert.scope.rootPrefixLen != SFPP_HASH_SIZE)
-            return;
-        if (memcmp(advert.scope.rootPrefix, derived, SFPP_HASH_SIZE) != 0) {
-            if (mp.from != enumForeignRootLoggedPeer) {
-                char rootHex[9];
-                formatRootHex(advert.scope.rootPrefix, SFPP_HASH_SIZE, rootHex);
-                LOG_INFO("SFPP-ENUM ignoring advert from 0x%08x: foreign root %s", mp.from, rootHex);
-                enumForeignRootLoggedPeer = mp.from;
-            }
-            return;
-        }
-        memcpy(root, derived, SFPP_HASH_SIZE);
-    }
-    enumForeignRootLoggedPeer = 0;
 
     rememberPeerScope(mp.from, root, advert.storeScope);
 
@@ -893,16 +856,16 @@ void StoreForwardPlusPlusModule::fallbackToEnumList()
 void StoreForwardPlusPlusModule::requestEnumList(const uint8_t *root_hash, uint32_t bucket, NodeNum peer)
 {
     sfppsr::Scope scope;
-    copyScopeRoot(root_hash, SFPP_HASH_SIZE, scope, bucket, false);
+    copyScopeRoot(root_hash, SFPP_HASH_SIZE, scope, bucket);
     meshtastic_StoreForwardPlusPlus msg;
-    if (!sfppsr::buildEnumRequest(scope, msg))
+    if (!sfppsr::buildEnumRequest(msg))
         return;
     enumAwaitingList = true;
     enumListRetries = 0;
     enumRequestSentMs = Time::getMillis();
     // Broadcast so every archive hears the listing it asks for; only the named peer answers.
     msg.encapsulated_to = peer;
-    sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req");
+    sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope);
 }
 
 void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -917,8 +880,9 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (!rootForPacket(mp, scope.rootPrefix, scope.rootPrefixLen, root))
+    if (!rootForPacket(mp, root))
         return;
+    copyScopeRoot(root, SFPP_HASH_SIZE, scope, scope.bucket); // the listing goes out on this channel
 
     logEnum("rx", "enum_req", scope, mp.decoded.payload.size, mp.from, -1, 0, 1);
 
@@ -962,7 +926,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         const size_t end = std::min(begin + perFrame, ids.size());
         std::vector<pinsketch::Element> slice(ids.begin() + begin, ids.begin() + end);
         meshtastic_StoreForwardPlusPlus msg;
-        if (!sfppsr::buildEnumProvide(scope, slice, (uint8_t)i, (uint8_t)total, msg))
+        if (!sfppsr::buildEnumProvide(slice, (uint8_t)i, (uint8_t)total, msg))
             continue;
         frames.push_back(msg);
     }
@@ -982,7 +946,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (!rootForPacket(mp, list.scope.rootPrefix, list.scope.rootPrefixLen, root))
+    if (!rootForPacket(mp, root))
         return;
     if (!enumExchangeActive || mp.from != enumExchangePeer || list.scope.bucket != enumExchangeBucket ||
         memcmp(root, enumExchangeRoot, SFPP_HASH_SIZE) != 0) {
@@ -1260,7 +1224,7 @@ void StoreForwardPlusPlusModule::requestMissingItems(const uint8_t *root_hash, u
         return;
 
     sfppsr::Scope scope;
-    copyScopeRoot(root_hash, SFPP_HASH_SIZE, scope, bucket, false);
+    copyScopeRoot(root_hash, SFPP_HASH_SIZE, scope, bucket);
 
     std::vector<meshtastic_StoreForwardPlusPlus> requests;
     const size_t perFrame = sfppsr::maxShortIdsPerFrame();
@@ -1268,7 +1232,7 @@ void StoreForwardPlusPlusModule::requestMissingItems(const uint8_t *root_hash, u
         const size_t end = std::min(begin + perFrame, fresh.size());
         std::vector<pinsketch::Element> slice(fresh.begin() + begin, fresh.begin() + end);
         meshtastic_StoreForwardPlusPlus msg;
-        if (!sfppsr::buildItemRequest(scope, slice, msg))
+        if (!sfppsr::buildItemRequest(slice, msg))
             return;
         requests.push_back(msg);
     }
@@ -1283,7 +1247,7 @@ void StoreForwardPlusPlusModule::requestMissingItems(const uint8_t *root_hash, u
     enumItemRetries = 0;
     enumRequestSentMs = Time::getMillis();
     for (const auto &msg : requests)
-        sendEnumMessage(msg, peer, "item_req");
+        sendEnumMessage(msg, peer, "item_req", scope);
 }
 
 void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -1296,7 +1260,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
-    if (!rootForPacket(mp, list.scope.rootPrefix, list.scope.rootPrefixLen, root))
+    if (!rootForPacket(mp, root))
         return;
 
     noteRequesterActivity(mp.from); // a re-request refreshes the requester's entry
@@ -1333,7 +1297,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
                 continue;
 
             sfppsr::Scope scope;
-            copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket, false);
+            copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket);
             // Addressed to the requester; every other archive on the channel overhears and files them.
             queueItemFrames(frames, mp.from, mp.from, scope, wanted);
         }
@@ -1351,11 +1315,11 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
 void StoreForwardPlusPlusModule::resendEnumList()
 {
     sfppsr::Scope scope;
-    copyScopeRoot(enumExchangeRoot, SFPP_HASH_SIZE, scope, enumExchangeBucket, false);
+    copyScopeRoot(enumExchangeRoot, SFPP_HASH_SIZE, scope, enumExchangeBucket);
     meshtastic_StoreForwardPlusPlus msg;
-    if (sfppsr::buildEnumRequest(scope, msg)) {
+    if (sfppsr::buildEnumRequest(msg)) {
         msg.encapsulated_to = enumExchangePeer;
-        sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req");
+        sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope);
     }
     enumRequestSentMs = Time::getMillis();
 }
@@ -1365,14 +1329,14 @@ void StoreForwardPlusPlusModule::resendItemRequest()
     if (enumWanted.empty())
         return;
     sfppsr::Scope scope;
-    copyScopeRoot(enumExchangeRoot, SFPP_HASH_SIZE, scope, enumExchangeBucket, false);
+    copyScopeRoot(enumExchangeRoot, SFPP_HASH_SIZE, scope, enumExchangeBucket);
     const size_t perFrame = sfppsr::maxShortIdsPerFrame();
     for (size_t begin = 0; begin < enumWanted.size(); begin += perFrame) {
         const size_t end = std::min(begin + perFrame, enumWanted.size());
         std::vector<pinsketch::Element> slice(enumWanted.begin() + begin, enumWanted.begin() + end);
         meshtastic_StoreForwardPlusPlus msg;
-        if (sfppsr::buildItemRequest(scope, slice, msg))
-            sendEnumMessage(msg, enumExchangePeer, "item_req");
+        if (sfppsr::buildItemRequest(slice, msg))
+            sendEnumMessage(msg, enumExchangePeer, "item_req", scope);
     }
     enumRequestSentMs = Time::getMillis();
 }
@@ -1436,9 +1400,9 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
 
     sfppsr::Scope logScope;
     if (fromActivePeer)
-        copyScopeRoot(enumExchangeRoot, SFPP_HASH_SIZE, logScope, enumExchangeBucket, false);
+        copyScopeRoot(enumExchangeRoot, SFPP_HASH_SIZE, logScope, enumExchangeBucket);
     else if (enumLateActive && mp.from == enumLatePeer)
-        copyScopeRoot(enumLateRoot, SFPP_HASH_SIZE, logScope, enumLateBucket, false);
+        copyScopeRoot(enumLateRoot, SFPP_HASH_SIZE, logScope, enumLateBucket);
     else
         logScope.bucket = sfppsr::kWholeSetBucket;
     int frameIndex = t->frame != 0 ? (t->frame & 0xFF) : 0;
