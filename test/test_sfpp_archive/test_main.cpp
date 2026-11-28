@@ -2134,6 +2134,20 @@ void test_store_size_counts_rows_not_just_the_window()
     TEST_ASSERT_EQUAL_UINT32(4, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
 }
 
+// An age at retention plus the clock margin is plausible; one second more is not.
+void test_age_at_the_retention_plus_margin_bound()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t RETENTION_S = 48 * 60 * 60;
+    constexpr uint32_t MARGIN_S = 300;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+
+    SfppStore::RowTime time;
+    TEST_ASSERT_TRUE(testSfpp->testStore().timeFromAge(RETENTION_S + MARGIN_S, time));
+    TEST_ASSERT_FALSE(testSfpp->testStore().timeFromAge(RETENTION_S + MARGIN_S + 1, time));
+}
+
 void loop() {}
 
 void setup()
@@ -2192,6 +2206,7 @@ void setup()
     RUN_TEST(test_window_summary_stops_at_window_and_margin);
     RUN_TEST(test_window_ids_match_the_summary);
     RUN_TEST(test_store_size_counts_rows_not_just_the_window);
+    RUN_TEST(test_age_at_the_retention_plus_margin_bound);
     UNITY_END();
 }
 

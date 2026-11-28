@@ -640,7 +640,8 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
 
     const uint32_t capacity = advertCapacity(enumWritesSinceAdvert);
     sfppsr::BucketSummary summary(capacity);
-    const AgeWindow window = windowAges(windowHours * 60 * 60, kTimeMarginS);
+    // Build over the window a receiver reconstructs from the scope, not the unquantized config.
+    const AgeWindow window = windowAges(peerWindowSeconds(storeScope), kTimeMarginS);
     if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
         summary.count() == 0)
         return;

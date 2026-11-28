@@ -73,6 +73,15 @@ uint32_t agedNow()
     return now > TEST_AGE_S ? now - TEST_AGE_S : now;
 }
 
+void setTestEpoch(uint32_t epoch)
+{
+    resetRTCStateForTests();
+    struct timeval tv;
+    tv.tv_sec = epoch;
+    tv.tv_usec = 0;
+    perhapsSetRTC(RTCQualityNTP, &tv);
+}
+
 class TestNodeDB : public NodeDB
 {
 };
@@ -3195,14 +3204,16 @@ void test_windows_compare_over_the_intersection()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     portduino_config.sfpp_window_hours = 24;
-    ingestAuthority(6);
-    for (uint32_t i = 4; i < 6; i++)
+    ingestAuthority(54);
+    for (uint32_t i = 0; i < 50; i++)
         TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[i].id, 30 * 60 * 60));
     const meshtastic_MeshPacket advert = runAuthorityOnce();
     TEST_ASSERT_EQUAL_UINT32(4, decodeSfpp(advert).sr_count);
 
-    buildFollowerFromCopy(); // it holds all six, including the two old rows
-    TEST_ASSERT_TRUE(deleteIngested(dirB, 4));
+    // The follower holds all 54 rows; decoding over its own 48 h window would exceed the
+    // advert capacity with the 50 own-only rows and fall back to a listing.
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 54));
 
     portduino_config.sfpp_window_hours = 48;
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
@@ -3222,9 +3233,45 @@ void test_windows_compare_over_the_intersection()
         }
     }
     TEST_ASSERT_EQUAL_UINT(1, frames);
-    TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, ingested[3].id));
-    for (uint32_t i = 4; i < 6; i++)
-        TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, ingested[i].id));
+    TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, ingested[53].id));
+}
+
+// A non-octave configured window is advertised and built over the same quantized span a peer reads
+// back from the scope, so a 25 h sender and a 30 h follower compare the same set.
+void test_advert_builds_over_the_quantized_scope_window()
+{
+    portduino_config.sfpp_window_hours = 25;
+    ingestAuthority(4);
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 26 * 60 * 60));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, 29 * 60 * 60));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, 31 * 60 * 60));
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_EQUAL_UINT32(3, decodeSfpp(advert).sr_count);
+
+    buildFollowerFromCopy(); // it holds all four, including the 31 h row
+    portduino_config.sfpp_window_hours = 30;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+}
+
+// With the clock off the hour, the compared interval is [cut - W + margin, cut - margin].
+void test_window_edges_follow_the_whole_hour_and_margin()
+{
+    constexpr uint32_t OFFSET = 1800;
+    constexpr uint32_t MARGIN = 300;
+    constexpr uint32_t WINDOW = 24 * 60 * 60;
+    setTestEpoch(TEST_EPOCH + OFFSET);
+    portduino_config.sfpp_window_hours = 24;
+    ingestAuthority(4);
+
+    // Age at the fresh edge is offset + margin; at the far edge it is offset + W - margin.
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, OFFSET + MARGIN - 1));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, OFFSET + MARGIN + 1));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, OFFSET + WINDOW - MARGIN));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, OFFSET + WINDOW - MARGIN + 1));
+
+    TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(runAuthorityOnce()).sr_count);
 }
 
 void loop() {}
@@ -3297,6 +3344,8 @@ void setup()
     RUN_TEST(test_server_refuses_an_object_past_its_own_window);
     RUN_TEST(test_receiver_rejects_age_past_its_own_window);
     RUN_TEST(test_windows_compare_over_the_intersection);
+    RUN_TEST(test_advert_builds_over_the_quantized_scope_window);
+    RUN_TEST(test_window_edges_follow_the_whole_hour_and_margin);
     UNITY_END();
 }
 
