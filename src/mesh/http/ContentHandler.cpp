@@ -90,7 +90,15 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonConfigGet = new ResourceNode("/json/config", "GET", &handleJsonConfigGet);
     ResourceNode *nodeJsonConfigPost = new ResourceNode("/json/config", "POST", &handleJsonConfigPost);
 
+    ResourceNode *nodeJsonFactoryResetOptions = new ResourceNode("/json/factoryreset", "OPTIONS", &handleJsonFactoryReset);
+    ResourceNode *nodeJsonFactoryReset = new ResourceNode("/json/factoryreset", "POST", &handleJsonFactoryReset);
+
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
+    ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
+        res->setHeader("Location", "/index.html");
+        res->setStatusCode(302);
+        res->print("");
+    });
 
     // Secure nodes
     secureServer->registerNode(nodeAPIv1ToRadioOptions);
@@ -107,7 +115,10 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonConfigOptions);
     secureServer->registerNode(nodeJsonConfigGet);
     secureServer->registerNode(nodeJsonConfigPost);
+    secureServer->registerNode(nodeJsonFactoryResetOptions);
+    secureServer->registerNode(nodeJsonFactoryReset);
     secureServer->registerNode(nodeAdmin);
+    secureServer->registerNode(nodeRootRedirect);
     secureServer->registerNode(nodeRoot); // This has to be last
 
     // Insecure nodes
@@ -124,7 +135,10 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonConfigOptions);
     insecureServer->registerNode(nodeJsonConfigGet);
     insecureServer->registerNode(nodeJsonConfigPost);
+    insecureServer->registerNode(nodeJsonFactoryResetOptions);
+    insecureServer->registerNode(nodeJsonFactoryReset);
     insecureServer->registerNode(nodeAdmin);
+    insecureServer->registerNode(nodeRootRedirect);
     insecureServer->registerNode(nodeRoot); // This has to be last
 }
 
@@ -930,7 +944,118 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
     out += ",\"ntp_server\":" + jsonEscape(config.network.ntp_server);
     out += ",\"address_mode\":";
     out += jsonNum((int)config.network.address_mode);
-    out += "},\"status\":\"ok\"}";
+    out += "}";
+    // bluetooth
+    out += ",\"bluetooth\":{\"enabled\":";
+    out += config.bluetooth.enabled ? "true" : "false";
+    out += ",\"mode\":";
+    out += jsonNum((int)config.bluetooth.mode);
+    out += ",\"fixed_pin\":";
+    out += jsonNum((int)config.bluetooth.fixed_pin);
+    out += "}";
+    // position
+    out += ",\"position\":{\"gps_enabled\":";
+    out += config.position.gps_enabled ? "true" : "false";
+    out += ",\"gps_mode\":";
+    out += jsonNum((int)config.position.gps_mode);
+    out += ",\"fixed_position\":";
+    out += config.position.fixed_position ? "true" : "false";
+    out += ",\"position_broadcast_secs\":";
+    out += jsonNum((int)config.position.position_broadcast_secs);
+    out += ",\"gps_update_interval\":";
+    out += jsonNum((int)config.position.gps_update_interval);
+    out += "}";
+    // power
+    out += ",\"power\":{\"is_power_saving\":";
+    out += config.power.is_power_saving ? "true" : "false";
+    out += ",\"on_battery_shutdown_after_secs\":";
+    out += jsonNum((int)config.power.on_battery_shutdown_after_secs);
+    out += ",\"wait_bluetooth_secs\":";
+    out += jsonNum((int)config.power.wait_bluetooth_secs);
+    out += ",\"ls_secs\":";
+    out += jsonNum((int)config.power.ls_secs);
+    out += ",\"min_wake_secs\":";
+    out += jsonNum((int)config.power.min_wake_secs);
+    out += "}";
+    // mqtt
+    out += ",\"mqtt\":{\"enabled\":";
+    out += moduleConfig.mqtt.enabled ? "true" : "false";
+    out += ",\"address\":" + jsonEscape(moduleConfig.mqtt.address);
+    out += ",\"username\":" + jsonEscape(moduleConfig.mqtt.username);
+    out += ",\"encryption_enabled\":";
+    out += moduleConfig.mqtt.encryption_enabled ? "true" : "false";
+    out += ",\"tls_enabled\":";
+    out += moduleConfig.mqtt.tls_enabled ? "true" : "false";
+    out += ",\"root\":" + jsonEscape(moduleConfig.mqtt.root);
+    out += ",\"map_reporting_enabled\":";
+    out += moduleConfig.mqtt.map_reporting_enabled ? "true" : "false";
+    out += ",\"proxy_to_client_enabled\":";
+    out += moduleConfig.mqtt.proxy_to_client_enabled ? "true" : "false";
+    out += "}";
+    // telemetry
+    out += ",\"telemetry\":{\"device_update_interval\":";
+    out += jsonNum((int)moduleConfig.telemetry.device_update_interval);
+    out += ",\"environment_update_interval\":";
+    out += jsonNum((int)moduleConfig.telemetry.environment_update_interval);
+    out += ",\"environment_measurement_enabled\":";
+    out += moduleConfig.telemetry.environment_measurement_enabled ? "true" : "false";
+    out += ",\"air_quality_enabled\":";
+    out += moduleConfig.telemetry.air_quality_enabled ? "true" : "false";
+    out += ",\"air_quality_interval\":";
+    out += jsonNum((int)moduleConfig.telemetry.air_quality_interval);
+    out += ",\"device_telemetry_enabled\":";
+    out += moduleConfig.telemetry.device_telemetry_enabled ? "true" : "false";
+    out += "}";
+    // store_forward
+    out += ",\"store_forward\":{\"enabled\":";
+    out += moduleConfig.store_forward.enabled ? "true" : "false";
+    out += ",\"is_server\":";
+    out += moduleConfig.store_forward.is_server ? "true" : "false";
+    out += ",\"records\":";
+    out += jsonNum((int)moduleConfig.store_forward.records);
+    out += ",\"history_return_max\":";
+    out += jsonNum((int)moduleConfig.store_forward.history_return_max);
+    out += "}";
+    // range_test
+    out += ",\"range_test\":{\"enabled\":";
+    out += moduleConfig.range_test.enabled ? "true" : "false";
+    out += ",\"sender\":";
+    out += jsonNum((int)moduleConfig.range_test.sender);
+    out += ",\"save\":";
+    out += moduleConfig.range_test.save ? "true" : "false";
+    out += "}";
+    // channels
+    out += ",\"channels\":[";
+    bool firstCh = true;
+    for (int i = 0; i < 8; i++) {
+        const auto &ch = channelFile.channels[i];
+        if (ch.role == meshtastic_Channel_Role_DISABLED)
+            continue;
+        if (!firstCh)
+            out += ",";
+        firstCh = false;
+        out += "{\"index\":";
+        out += jsonNum(i);
+        out += ",\"role\":";
+        out += jsonNum((int)ch.role);
+        if (ch.has_settings) {
+            out += ",\"name\":" + jsonEscape(ch.settings.name);
+            out += ",\"uplink_enabled\":";
+            out += ch.settings.uplink_enabled ? "true" : "false";
+            out += ",\"downlink_enabled\":";
+            out += ch.settings.downlink_enabled ? "true" : "false";
+            out += ",\"psk_hex\":\"";
+            for (pb_size_t b = 0; b < ch.settings.psk.size; b++) {
+                char hex[3];
+                snprintf(hex, sizeof(hex), "%02x", ch.settings.psk.bytes[b]);
+                out += hex;
+            }
+            out += "\"";
+        }
+        out += "}";
+    }
+    out += "]";
+    out += ",\"status\":\"ok\"}";
     writeAll(res, out);
 }
 
@@ -945,6 +1070,7 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
     HTTPURLEncodedBodyParser parser(req);
     bool ownerChanged = false;
     bool configChanged = false;
+    bool moduleConfigChanged = false;
 
     while (parser.nextField()) {
         std::string name = parser.getFieldName();
@@ -1000,6 +1126,108 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         } else if (name == "tx_power") {
             config.lora.tx_power = (int8_t)atoi(val);
             configChanged = true;
+        } else if (name == "ble_enabled") {
+            config.bluetooth.enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            configChanged = true;
+        } else if (name == "ble_mode") {
+            config.bluetooth.mode = (meshtastic_Config_BluetoothConfig_PairingMode)atoi(val);
+            configChanged = true;
+        } else if (name == "ble_fixed_pin") {
+            config.bluetooth.fixed_pin = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "gps_enabled") {
+            config.position.gps_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            configChanged = true;
+        } else if (name == "gps_mode") {
+            config.position.gps_mode = (meshtastic_Config_PositionConfig_GpsMode)atoi(val);
+            configChanged = true;
+        } else if (name == "fixed_position") {
+            config.position.fixed_position = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            configChanged = true;
+        } else if (name == "position_broadcast_secs") {
+            config.position.position_broadcast_secs = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "gps_update_interval") {
+            config.position.gps_update_interval = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "is_power_saving") {
+            config.power.is_power_saving = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            configChanged = true;
+        } else if (name == "on_battery_shutdown_after_secs") {
+            config.power.on_battery_shutdown_after_secs = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "wait_bluetooth_secs") {
+            config.power.wait_bluetooth_secs = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "ls_secs") {
+            config.power.ls_secs = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "min_wake_secs") {
+            config.power.min_wake_secs = (uint32_t)atol(val);
+            configChanged = true;
+        } else if (name == "mqtt_enabled") {
+            moduleConfig.mqtt.enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "mqtt_address") {
+            strncpy(moduleConfig.mqtt.address, val, sizeof(moduleConfig.mqtt.address) - 1);
+            moduleConfig.mqtt.address[sizeof(moduleConfig.mqtt.address) - 1] = 0;
+            moduleConfigChanged = true;
+        } else if (name == "mqtt_username") {
+            strncpy(moduleConfig.mqtt.username, val, sizeof(moduleConfig.mqtt.username) - 1);
+            moduleConfig.mqtt.username[sizeof(moduleConfig.mqtt.username) - 1] = 0;
+            moduleConfigChanged = true;
+        } else if (name == "mqtt_password") {
+            if (strlen(val) > 0) {
+                strncpy(moduleConfig.mqtt.password, val, sizeof(moduleConfig.mqtt.password) - 1);
+                moduleConfig.mqtt.password[sizeof(moduleConfig.mqtt.password) - 1] = 0;
+                moduleConfigChanged = true;
+            }
+        } else if (name == "mqtt_encryption_enabled") {
+            moduleConfig.mqtt.encryption_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "mqtt_tls_enabled") {
+            moduleConfig.mqtt.tls_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "mqtt_root") {
+            strncpy(moduleConfig.mqtt.root, val, sizeof(moduleConfig.mqtt.root) - 1);
+            moduleConfig.mqtt.root[sizeof(moduleConfig.mqtt.root) - 1] = 0;
+            moduleConfigChanged = true;
+        } else if (name == "mqtt_map_reporting_enabled") {
+            moduleConfig.mqtt.map_reporting_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "telemetry_device_update_interval") {
+            moduleConfig.telemetry.device_update_interval = (uint32_t)atol(val);
+            moduleConfigChanged = true;
+        } else if (name == "telemetry_environment_update_interval") {
+            moduleConfig.telemetry.environment_update_interval = (uint32_t)atol(val);
+            moduleConfigChanged = true;
+        } else if (name == "telemetry_environment_enabled") {
+            moduleConfig.telemetry.environment_measurement_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "telemetry_air_quality_enabled") {
+            moduleConfig.telemetry.air_quality_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "telemetry_device_enabled") {
+            moduleConfig.telemetry.device_telemetry_enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "sf_enabled") {
+            moduleConfig.store_forward.enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "sf_is_server") {
+            moduleConfig.store_forward.is_server = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "sf_records") {
+            moduleConfig.store_forward.records = (uint32_t)atol(val);
+            moduleConfigChanged = true;
+        } else if (name == "rt_enabled") {
+            moduleConfig.range_test.enabled = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
+        } else if (name == "rt_sender") {
+            moduleConfig.range_test.sender = (uint32_t)atol(val);
+            moduleConfigChanged = true;
+        } else if (name == "rt_save") {
+            moduleConfig.range_test.save = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+            moduleConfigChanged = true;
         }
     }
 
@@ -1012,11 +1240,32 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         nodeDB->saveToDisk(SEGMENT_CONFIG);
         saved++;
     }
+    if (moduleConfigChanged) {
+        nodeDB->saveToDisk(SEGMENT_MODULECONFIG);
+        saved++;
+    }
 
     std::string out = "{\"saved\":";
     out += jsonNum(saved);
     out += ",\"status\":\"ok\",\"note\":\"Reboot device to apply changes\"}";
     writeAll(res, out);
+}
+
+void handleJsonFactoryReset(HTTPRequest *req, HTTPResponse *res)
+{
+    if (webServerThread)
+        webServerThread->markActivity();
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    if (req->getMethod() == "OPTIONS") {
+        res->setStatusCode(204);
+        res->print("");
+        return;
+    }
+    nodeDB->factoryReset();
+    writeAll(res, "{\"status\":\"ok\",\"note\":\"Factory reset complete, rebooting\"}");
+    webServerThread->requestRestart = (millis() / 1000) + 3;
 }
 
 void handleScanNetworks(HTTPRequest *req, HTTPResponse *res)
