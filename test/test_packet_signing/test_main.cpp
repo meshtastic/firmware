@@ -1014,6 +1014,23 @@ void test_B6_rich_shape_sweep_no_deadband(void)
     TEST_ASSERT_TRUE_MESSAGE(sawUnsigned, "rich sweep never crossed the fit boundary");
 }
 
+// SF++ frames are PKI-excluded, so an addressed one is signed like NodeInfo and position; unsigned,
+// a Strict archive would drop every item request and item frame sent to it.
+void test_sfpp_unicast_is_signed(void)
+{
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, pub);
+    mockNodeDB->addNode(REMOTE_NODE);
+
+    meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, SMALL_PAYLOAD);
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&p));
+    TEST_ASSERT_FALSE(p.pki_encrypted);
+    TEST_ASSERT_EQUAL_MESSAGE(XEDDSA_SIGNATURE_SIZE, p.decoded.xeddsa_signature.size, "an addressed SF++ frame must be signed");
+    TEST_ASSERT_TRUE(p.xeddsa_signed);
+}
+
 void test_B7_infrastructure_port_signing_matrix(void)
 {
     uint8_t pub[32], priv[32];
@@ -2704,6 +2721,7 @@ void setup()
     RUN_TEST(test_B4_all_broadcast_sizes_deliverable_no_deadband);
     RUN_TEST(test_B5_preset_signature_on_local_packet_cleared);
     RUN_TEST(test_B6_rich_shape_sweep_no_deadband);
+    RUN_TEST(test_sfpp_unicast_is_signed);
     RUN_TEST(test_B7_infrastructure_port_signing_matrix);
     RUN_TEST(test_B8_licensed_broadcast_and_unicast_are_signed);
     RUN_TEST(test_B9_licensed_unicast_never_uses_pki_encryption);
