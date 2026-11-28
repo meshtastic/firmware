@@ -161,6 +161,8 @@ class TestSfppModule : public StoreForwardPlusPlusModule
     using StoreForwardPlusPlusModule::handleReceivedProtobuf;
     using StoreForwardPlusPlusModule::runOnce;
 
+    bool promiscuous() const { return isPromiscuous; }
+
     ProcessMessage ingest(const meshtastic_MeshPacket &mp, const meshtastic_MeshPacket *encrypted)
     {
         currentEncrypted = encrypted;
@@ -1049,7 +1051,6 @@ void setUp(void)
     portduino_config.sfpp_enum_interval = 1;
     portduino_config.sfpp_enum_drain_ms = 2000;
     portduino_config.sfpp_scratch_sweep = 5;
-    portduino_config.sfpp_item_transport = SFPP_ITEM_DIRECT; // existing cases drive direct exchanges
     portduino_config.sfpp_enum_listen_only = false;
     portduino_config.sfpp_pull_retry = false;
     portduino_config.sfpp_max_ids_per_frame = 40;
@@ -1616,11 +1617,10 @@ void test_pacedDeliveryConverges()
     assertConverged(kBucket, dirC);
 }
 
-// Broadcast item frames serve a listener that never requests; a
-// listen-only archive converges from another follower's exchange and sends nothing.
-void test_broadcastServesListenOnlyFollower()
+// Item frames addressed to one requester still serve a listener that never requests: a listen-only
+// archive overhears another follower's exchange, files every frame and sends nothing.
+void test_addressedFramesServeAnOverhearingListenOnlyFollower()
 {
-    portduino_config.sfpp_item_transport = SFPP_ITEM_BROADCAST;
     ingestAuthority(20);
     buildFollowerFromCopy();
     buildSecondFollowerFromCopy();
@@ -1657,7 +1657,7 @@ void test_broadcastServesListenOnlyFollower()
         if (decodeSfpp(out[0]).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
             break;
         for (const auto &frame : out) {
-            TEST_ASSERT_EQUAL_UINT32(NODENUM_BROADCAST, frame.to);
+            TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, frame.to);
             TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
             portduino_config.sfpp_enum_listen_only = true;
             TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, frame));
@@ -2752,7 +2752,6 @@ void test_split_or_fallback_skips_requested_and_held_items()
 void test_overheard_item_cancels_the_in_flight_request()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    portduino_config.sfpp_item_transport = SFPP_ITEM_BROADCAST;
     ingestAuthority(2);
     buildFollowerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
@@ -2768,6 +2767,7 @@ void test_overheard_item_cancels_the_in_flight_request()
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket overheard = frames[0];
     overheard.from = UNKNOWN_NODE;
+    overheard.to = FOLLOWER2_NODE; // served to another requester
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, overheard));
 
     Time::setTestMillis(Time::getMillis() + 31000); // past the item retry interval
@@ -2778,6 +2778,86 @@ void test_overheard_item_cancels_the_in_flight_request()
     TEST_ASSERT_EQUAL_UINT(1, retries.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retries[0]).sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT32(1, decodeSfpp(retries[0]).sr_short_ids_count);
+}
+
+// --- transport: channel encryption only ---
+
+// SF++ frames are never PKI-encrypted, even addressed to one node with our key in place, so every
+// node on the channel can read and file them. A text to one node is still PKI-encrypted.
+void test_sfppFrameToOneNodeIsNotPkiEncrypted()
+{
+    config.security.private_key.size = 32;
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = 0;
+    p.to = FOLLOWER_NODE;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    TEST_ASSERT_FALSE(wouldEncryptWithPKC(&p, 0, true));
+    TEST_ASSERT_FALSE(wouldEncryptWithPKC(&p, 0, false));
+
+    p.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    TEST_ASSERT_TRUE(wouldEncryptWithPKC(&p, 0, true));
+}
+
+// The module sees packets addressed to other nodes, so overheard item frames reach it.
+void test_moduleIsPromiscuous()
+{
+    TEST_ASSERT_TRUE(authority->promiscuous());
+}
+
+// A PKI-encrypted frame comes from an old build; it is refused, so an advert that would start a
+// pull starts nothing.
+void test_pkiEncryptedFrameIsRefused()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+
+    meshtastic_MeshPacket advert = runAuthorityOnce();
+    advert.pki_encrypted = true;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    advert.pki_encrypted = false;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(1, takeSent().size()); // the same advert on the channel starts the pull
+}
+
+// Overheard adverts and item requests addressed to another node are not answered.
+void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+
+    meshtastic_MeshPacket advert = runAuthorityOnce();
+    advert.to = FOLLOWER2_NODE;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
+    msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
+    msg.sr_version = sfppsr::kDerivationVersion;
+    msg.root_hash.size = 4;
+    memcpy(msg.root_hash.bytes, root, 4);
+    msg.bucket = kBucket;
+    msg.sr_short_ids[0] = ids[0];
+    msg.sr_short_ids_count = 1;
+    meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
+    request.from = FOLLOWER_NODE;
+    request.to = FOLLOWER2_NODE;
+    request.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    request.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(request, &msg));
+    for (int i = 0; i < 4; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME,
+                                  decodeSfpp(out).sfpp_message_type);
 }
 
 // Objects missing from several content buckets converge from one whole-window advert and listing.
@@ -3362,7 +3442,7 @@ void setup()
     RUN_TEST(test_sendFreesPacketSafely);
     RUN_TEST(test_blankFollowerPullsFromFullRootAdvert);
     RUN_TEST(test_pacedDeliveryConverges);
-    RUN_TEST(test_broadcastServesListenOnlyFollower);
+    RUN_TEST(test_addressedFramesServeAnOverhearingListenOnlyFollower);
     RUN_TEST(test_heardLiveObjectsArePromoted);
     RUN_TEST(test_genuineShortIdCollisionIsFetched);
     RUN_TEST(test_corruptScratchRowIsNotPromoted);
@@ -3395,6 +3475,10 @@ void setup()
     RUN_TEST(test_item_in_flight_is_not_requested_twice_across_the_window);
     RUN_TEST(test_split_or_fallback_skips_requested_and_held_items);
     RUN_TEST(test_overheard_item_cancels_the_in_flight_request);
+    RUN_TEST(test_sfppFrameToOneNodeIsNotPkiEncrypted);
+    RUN_TEST(test_moduleIsPromiscuous);
+    RUN_TEST(test_pkiEncryptedFrameIsRefused);
+    RUN_TEST(test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered);
     RUN_TEST(test_whole_window_listing_converges);
     RUN_TEST(test_whole_window_listing_splits_past_eight_frames);
     RUN_TEST(test_whole_window_pull_past_forty_ids_converges);

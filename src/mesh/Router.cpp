@@ -1192,6 +1192,11 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
            // Some portnums either make no sense to send with PKC
            p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && p->decoded.portnum != meshtastic_PortNum_NODEINFO_APP &&
            p->decoded.portnum != meshtastic_PortNum_ROUTING_APP && p->decoded.portnum != meshtastic_PortNum_POSITION_APP &&
+           // SF++ frames stay channel-encrypted so every node on the channel can file them
+           p->decoded.portnum != meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP &&
+#if ARCH_PORTDUINO
+           !(portduino_config.sfpp_steal_port && p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP) &&
+#endif
            // We allow Key Verification messages to be sent without a known destination key, since the point of those messages is
            // to exchange keys. The first exchange (no usable key yet) falls through to channel encryption; the follow-on packet
            // uses the pending key resolved into haveDestKey/destKey above.

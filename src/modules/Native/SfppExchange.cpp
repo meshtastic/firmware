@@ -1280,8 +1280,8 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             // Every frame names its bucket so an overhearing archive can place it.
             for (auto &frame : frames)
                 frame.bucket = list.scope.bucket;
-            const NodeNum dest = portduino_config.sfpp_item_transport == SFPP_ITEM_DIRECT ? mp.from : NODENUM_BROADCAST;
-            queueItemFrames(frames, mp.from, dest, scope, wanted);
+            // Addressed to the requester; every other archive on the channel overhears and files them.
+            queueItemFrames(frames, mp.from, mp.from, scope, wanted);
         }
 
         if (!served)
@@ -1367,9 +1367,6 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
 {
     // The derived root belongs to the primary channel; a decoded packet carries its channel index.
     if (mp.channel != 0)
-        return;
-    const bool addressed = (mp.to == nodeDB->getNodeNum() || mp.to == NODENUM_BROADCAST);
-    if (!addressed)
         return;
 
     uint8_t root[SFPP_HASH_SIZE] = {0};

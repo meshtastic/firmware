@@ -34,6 +34,7 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
     const bool haveDerived = deriveRootFromChannel(channels.getHash(0), derived);
     store_.openStore(derived, haveDerived);
     encryptedOk = true;
+    isPromiscuous = true; // item frames addressed to other nodes are filed too
     this->setInterval(15 * 1000);
 }
 
@@ -198,6 +199,13 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
 
 bool StoreForwardPlusPlusModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
+    // SF++ travels under the channel key only; a PKI frame is from an old build.
+    if (mp.pki_encrypted)
+        return true;
+    // An advert addressed to another node is not ours to answer.
+    if (t->sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT && !isBroadcast(mp.to) &&
+        mp.to != nodeDB->getNodeNum())
+        return true;
     expireEnumExchange();
     expireEnumLate();
     // ITEM_FRAME (13) is newer than the ADVERT..GONE helper range, so it is named explicitly.
