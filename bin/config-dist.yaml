@@ -313,6 +313,7 @@ StoreAndForward:
 #  RetentionHours: 48 # How long an archived object is kept, in hours (1-72)
 #  WindowHours: 24 # How far back an advert and its queries reach, in hours (1 to RetentionHours)
 #  MaxRows: 0 # Optional cap on stored rows; 0 disables the cap and leaves time retention as the only limit
+#  HoldUnattested: true # Keep a recovered object with no valid signature as held; false discards its content, keeping only the hash
 
 Config:
 #  DisplayMode: TWOCOLOR # uncomment to force BaseUI

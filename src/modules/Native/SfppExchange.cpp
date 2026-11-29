@@ -662,6 +662,58 @@ static uint8_t sfppRecoveredAuthClass(ChannelIndex index, const sfppframe::Repla
     return sfppDataFitsSignature(data) ? SfppStore::AuthUnsigned : SfppStore::AuthTooLong;
 }
 
+static bool sfppStrictPolicy()
+{
+    return config.security.packet_signature_policy ==
+           meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+}
+
+// A Strict node keeps an unattested original but does not deliver it; a Compatible or Balanced node
+// has no such state and keeps it active. The owner may choose to discard the content instead.
+static uint8_t sfppRecoveredState(uint8_t authClass)
+{
+    if (authClass == SfppStore::AuthVerified || authClass == SfppStore::AuthAead)
+        return SfppStore::AuthStateActive;
+    if (!sfppStrictPolicy())
+        return SfppStore::AuthStateActive;
+    return portduino_config.sfpp_hold_unattested ? SfppStore::AuthStateHeld : SfppStore::AuthStateHole;
+}
+
+// The original Data of a recovered object, decrypted with the channel key. A copy only; nothing is
+// filed here.
+static bool sfppRecoveredData(ChannelIndex index, const sfppframe::Replay &replay, meshtastic_Data &data)
+{
+    uint8_t plain[MAX_BLOCKSIZE];
+    size_t plainLen = 0;
+    concurrency::LockGuard g(cryptLock);
+    if (!sfppDecryptChannelCipher(index, replay.ciphertext, replay.to, replay.from, replay.id, plain, plainLen))
+        return false;
+    data = meshtastic_Data_init_zero;
+    return pb_decode_from_bytes(plain, plainLen, &meshtastic_Data_msg, &data);
+}
+
+void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay)
+{
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    if (!sfppRecoveredData(index, replay, data))
+        return;
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    if (!p) {
+        LOG_WARN("StoreForwardpp cannot deliver a recovered text, packet pool full");
+        return;
+    }
+    p->from = replay.from;
+    p->to = replay.to;
+    p->id = replay.id;
+    p->channel = index;
+    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p->decoded = data;
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    if (now > replay.heardAgoS)
+        p->rx_time = now - replay.heardAgoS;
+    service->sendToPhone(p);
+}
+
 void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
     if (t->bucket != 0)
@@ -717,14 +769,21 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     for (const auto &probe : probes_)
         if (probe.id == shortId && memcmp(probe.root, root, SFPP_HASH_SIZE) == 0)
             probePeer = probe.peer;
-    if (ledger_.find(root, shortId) == nullptr && probePeer == 0)
+    uint8_t storedState = SfppStore::AuthStateActive;
+    const bool hasStoredState = store_.canonState(hash, sizeof(hash), storedState);
+    const bool upgradeCandidate = hasStoredState && storedState != SfppStore::AuthStateActive;
+    if (ledger_.find(root, shortId) == nullptr && probePeer == 0 && !upgradeCandidate)
         return;
+
     const bool isNew = !store_.isInDB(hash, sizeof(hash));
-    if (isNew) {
-        const uint8_t authClass = sfppRecoveredAuthClass(mp.channel, replay);
-        if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass))
-            return;
-    }
+    const uint8_t authClass = sfppRecoveredAuthClass(mp.channel, replay);
+    const uint8_t authState = sfppRecoveredState(authClass);
+    bool becameDeliverable = false;
+    if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass, authState,
+                                     &becameDeliverable))
+        return;
+    if (becameDeliverable && (authClass == SfppStore::AuthVerified || authClass == SfppStore::AuthAead))
+        deliverRecovered(mp.channel, replay);
     for (auto &entry : pulls_)
         if (isNew && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0 &&
             std::find(entry.ids.begin(), entry.ids.end(), shortId) != entry.ids.end())

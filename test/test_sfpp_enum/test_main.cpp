@@ -447,6 +447,36 @@ int storedAuthClass(const std::string &dir, PacketId id)
     return authClass;
 }
 
+// The auth_state the row for this packet was stored with, or -1 when there is no row or column.
+int storedAuthState(const std::string &dir, PacketId id)
+{
+    sqlite3 *db = nullptr;
+    if (!openDb(dir, &db))
+        return -1;
+    sqlite3_stmt *stmt = nullptr;
+    int state = -1;
+    if (sqlite3_prepare_v2(db, "select auth_state from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            state = sqlite3_column_int(stmt, 0);
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return state;
+}
+
+std::vector<meshtastic_MeshPacket> drainPhoneQueue()
+{
+    std::vector<meshtastic_MeshPacket> out;
+    while (meshtastic_MeshPacket *p = testService->getForPhone()) {
+        out.push_back(*p);
+        testService->releaseToPool(p);
+    }
+    return out;
+}
+
 // The content bucket (first message-hash byte) a text would be filed under.
 uint32_t textBucket(NodeNum from, PacketId id, const char *text)
 {
@@ -1195,6 +1225,7 @@ void setUp(void)
     portduino_config.sfpp_item_body_max = 168;
     portduino_config.sfpp_retention_hours = 48;
     portduino_config.sfpp_window_hours = 24;
+    portduino_config.sfpp_hold_unattested = true;
     portduino_config.sfpp_db_path = dirA + "/";
 
     Time::setTestMillis(1000);
@@ -5107,6 +5138,98 @@ void test_recoveredAeadOriginalIsAead()
     TEST_ASSERT_EQUAL_INT(kAuthAead, storedAuthClass(dirB, BASE_ID));
 }
 
+// A Strict receiver keeps an unsigned recovered original as held: content present, never delivered.
+void test_strict_receiver_holds_unsigned_recovered()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestText(authority, SENDER_NODE, BASE_ID, "held unsigned");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    drainPhoneQueue();
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID)); // held_undispensable
+    TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
+    TEST_ASSERT_TRUE_MESSAGE(drainPhoneQueue().empty(), "a Strict receiver must not deliver an unsigned recovery");
+
+    meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+}
+
+// The opt-in Strict-only policy discards the content but keeps the hash, so the summary still matches
+// and the ID is never requested again.
+void test_verified_hole_counts_matched_and_is_not_requested()
+{
+    const std::string yaml = "StoreAndForward:\n  Enabled: true\n  DBPath: " + dirA +
+                             "/\n  Repair: enum\n  EnumInterval: 1\n  EnumDrainMs: 2000\n  ServeCooldownS: 0\n"
+                             "  ListingCooldownS: 0\n  HoldUnattested: false\n";
+    TEST_ASSERT_TRUE(loadSfppYaml(yaml));
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestText(authority, SENDER_NODE, BASE_ID, "verified hole");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    drainPhoneQueue();
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(2, storedAuthState(dirB, BASE_ID)); // verified_hole
+    TEST_ASSERT_TRUE(drainPhoneQueue().empty());
+    assertConverged((uint32_t)bucket);
+
+    meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+}
+
+// A held row is upgraded once the same object can be verified, and the verified copy is delivered.
+void test_verified_copy_replaces_held_and_is_delivered()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    uint8_t priv[32], pub[32];
+    crypto->generateKeyPair(pub, priv); // not installed yet: the first recovery cannot be checked
+    const meshtastic_MeshPacket signedMp = ingestSignedText(authority, SENDER_NODE, BASE_ID, "held then verified");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+
+    TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
+    TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID)); // held_undispensable
+    TEST_ASSERT_EQUAL_INT(kAuthUnverifiable, storedAuthClass(dirB, BASE_ID));
+
+    testNodeDB->installPublicKey(SENDER_NODE, pub);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(signedMp);
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(
+        sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, false, frames));
+    TEST_ASSERT_EQUAL_UINT(1, frames.size());
+    meshtastic_MeshPacket frame = meshtastic_MeshPacket_init_zero;
+    frame.from = UNKNOWN_NODE; // another archive re-serves the object
+    frame.to = NODENUM_BROADCAST;
+    frame.channel = 0;
+    frame.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    frame.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    frame.decoded.payload.size = pb_encode_to_bytes(frame.decoded.payload.bytes, sizeof(frame.decoded.payload.bytes),
+                                                    &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
+    drainPhoneQueue();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+
+    TEST_ASSERT_EQUAL_INT(0, storedAuthState(dirB, BASE_ID)); // active
+    TEST_ASSERT_EQUAL_INT(kAuthVerified, storedAuthClass(dirB, BASE_ID));
+    const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, phone.size());
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, phone[0].decoded.portnum);
+}
+
 // Only text is archived so far: a listing or item request for another class is not answered.
 void test_request_for_another_class_is_not_served()
 {
@@ -5498,6 +5621,9 @@ void setup()
     RUN_TEST(test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal);
     RUN_TEST(test_recoveredOriginalWithUnknownKeyIsUnverifiable);
     RUN_TEST(test_recoveredAeadOriginalIsAead);
+    RUN_TEST(test_strict_receiver_holds_unsigned_recovered);
+    RUN_TEST(test_verified_hole_counts_matched_and_is_not_requested);
+    RUN_TEST(test_verified_copy_replaces_held_and_is_delivered);
     RUN_TEST(test_hole_takes_its_listing_pages_age);
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_request_for_another_class_is_not_served);

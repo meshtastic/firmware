@@ -65,10 +65,27 @@ class SfppStore
         AuthUnverifiable = 4,
     };
 
+    // What the row may be used for after recovery. An active row is deliverable and servable; a held
+    // row keeps its content but is never delivered and is withheld from a signed-only requester; a
+    // hole keeps only its hash and counts as matched.
+    enum AuthState : uint8_t {
+        AuthStateActive = 0,
+        AuthStateHeld = 1,
+        AuthStateHole = 2,
+    };
+
+    struct AuthStats {
+        uint32_t verified = 0;
+        uint32_t aead = 0;
+        uint32_t held = 0;
+        uint32_t hole = 0;
+    };
+
     // One object per (root, from, id, to); a sender's copy may replace a relay's.
     struct IdentityHit {
         uint8_t hash[SFPP_HASH_SIZE];
         bool canon;
+        uint8_t state = AuthStateActive;
     };
 
     // One canonical object read back for serving, keyed by its bucket short ID.
@@ -78,6 +95,8 @@ class SfppStore
         uint32_t id;
         RowTime time;
         std::vector<uint8_t> cipher;
+        uint8_t authClass = AuthUnsigned;
+        uint8_t authState = AuthStateActive;
     };
 
     // A scratch row whose short ID a peer also holds.
@@ -98,7 +117,7 @@ class SfppStore
     };
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
-    static constexpr int kSchemaVersion = 6;
+    static constexpr int kSchemaVersion = 7;
 
     SfppStore() = default;
     ~SfppStore();
@@ -132,6 +151,10 @@ class SfppStore
     bool hasSettledHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason) const;
     void collectSettledQuarantined(std::vector<SettledRef> &out) const;
     uint32_t countCanonObjects(const uint8_t *root_hash, size_t root_hash_len);
+    // Rows by authentication class and delivery state, for the per-channel INFO summary.
+    AuthStats authStats(const uint8_t *root_hash, size_t root_hash_len);
+    // The row's state for this object hash, false when it is not stored.
+    bool canonState(const uint8_t *hash, size_t hash_len, uint8_t &state) const;
     std::vector<ObjectRow> collectWindowObjectsByShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id,
                                                          uint32_t windowS, uint32_t marginS);
 
@@ -147,8 +170,12 @@ class SfppStore
     uint32_t pruneScratchQueue();
     bool insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
                            const uint8_t *hash, const RowTime &time, const std::string &payload, const uint8_t *root_hash,
-                           uint32_t bucket, bool senderCopy = false, uint8_t authClass = AuthUnsigned);
-    bool storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket, uint8_t authClass);
+                           uint32_t bucket, bool senderCopy = false, uint8_t authClass = AuthUnsigned,
+                           uint8_t authState = AuthStateActive, bool *becameDeliverable = nullptr);
+    // Stores a recovered object in the given state. becameDeliverable is set when a new active row
+    // was written or a held/hole row was upgraded by a verified copy, so the caller can deliver it.
+    bool storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket, uint8_t authClass,
+                              uint8_t authState, bool *becameDeliverable = nullptr);
 
     ChannelHash getChannelHashFromRoot(uint8_t *_root_hash, size_t);
     void addRootToMappings(ChannelHash, uint8_t *);
@@ -189,7 +216,7 @@ class SfppStore
     void backfillSetIndex();
     bool findIdentityCopy(uint32_t to, uint32_t from, uint32_t id, const uint8_t *root_hash, IdentityHit &hit);
     bool replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash, const uint8_t *cipher, size_t cipherLen,
-                             uint8_t authClass = AuthUnsigned);
+                             uint8_t authClass = AuthUnsigned, uint8_t authState = AuthStateActive);
 
     sqlite3 *ppDb = nullptr;
     sqlite3_stmt *canon_insert_stmt = nullptr;
@@ -230,6 +257,8 @@ class SfppStore
     sqlite3_stmt *updateDirectTimeStmt = nullptr;
     sqlite3_stmt *canonTimeRowsStmt = nullptr;
     sqlite3_stmt *canonObjectRowsStmt = nullptr;
+    sqlite3_stmt *canonStateByHashStmt = nullptr;
+    sqlite3_stmt *authStatsStmt = nullptr;
     sqlite3_stmt *scratchTimeRowsStmt = nullptr;
     sqlite3_stmt *deleteCanonRowidStmt = nullptr;
     sqlite3_stmt *deleteScratchRowidStmt = nullptr;
