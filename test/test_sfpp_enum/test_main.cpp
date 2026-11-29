@@ -5169,6 +5169,7 @@ void test_strict_receiver_holds_unsigned_recovered()
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
     TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID)); // held_undispensable
     TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
+    TEST_ASSERT_EQUAL_UINT32(1, follower->testHeldUndispensableCount());
     TEST_ASSERT_TRUE_MESSAGE(drainPhoneQueue().empty(), "a Strict receiver must not deliver an unsigned recovery");
 
     meshtastic_MeshPacket advert = runAuthorityOnce();
@@ -5215,6 +5216,7 @@ void test_verified_hole_counts_matched_and_is_not_requested()
     const Exchange exchange = runExchange();
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
     TEST_ASSERT_EQUAL_INT(2, storedAuthState(dirB, BASE_ID)); // verified_hole
+    TEST_ASSERT_EQUAL_UINT32(1, follower->testVerifiedHoleCount());
     TEST_ASSERT_TRUE(drainPhoneQueue().empty());
     assertConverged((uint32_t)bucket);
 
@@ -5287,6 +5289,7 @@ void test_held_object_is_withheld_from_a_signed_only_requester()
     const std::vector<meshtastic_MeshPacket> sent = takeSent();
     for (const auto &p : sent)
         TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
+    TEST_ASSERT_EQUAL_UINT32(1, follower->testServeWithheldCount());
 }
 
 // A 0-declaring requester may fetch the held row.

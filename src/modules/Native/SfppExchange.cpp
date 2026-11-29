@@ -294,8 +294,10 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     if (!sfppsr::buildWindowAdvert(storeScope, summary, msg, sfppsr::kTextClass, 1, ownSignatureOverhead()))
         return SendOutcome::Dropped;
     const SendOutcome outcome = sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size);
-    if (outcome == SendOutcome::Sent)
+    if (outcome == SendOutcome::Sent) {
         enumWritesSinceAdvert = 0;
+        logAuthSummary(0, root_hash, root_hash_len);
+    }
     return outcome;
 }
 
@@ -679,6 +681,18 @@ static uint8_t sfppRecoveredState(uint8_t authClass)
     return portduino_config.sfpp_hold_unattested ? SfppStore::AuthStateHeld : SfppStore::AuthStateHole;
 }
 
+static const char *sfppAuthReason(uint8_t authClass)
+{
+    switch (authClass) {
+    case SfppStore::AuthTooLong:
+        return "too_long";
+    case SfppStore::AuthUnverifiable:
+        return "no_key";
+    default:
+        return "unsigned";
+    }
+}
+
 // The original Data of a recovered object, decrypted with the channel key. A copy only; nothing is
 // filed here.
 static bool sfppRecoveredData(ChannelIndex index, const sfppframe::Replay &replay, meshtastic_Data &data)
@@ -720,6 +734,14 @@ void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfpp
     if (now > replay.heardAgoS)
         p->rx_time = now - replay.heardAgoS;
     service->sendToPhone(p);
+}
+
+void StoreForwardPlusPlusModule::logAuthSummary(ChannelIndex index, const uint8_t *root, size_t root_len)
+{
+    const SfppStore::AuthStats stats = store_.authStats(root, root_len);
+    LOG_INFO("SFPP-AUTH summary channel=%u verified=%u aead=%u held_undispensable=%u verified_hole=%u serve_withheld=%u",
+             (unsigned)index, (unsigned)stats.verified, (unsigned)stats.aead, (unsigned)stats.held, (unsigned)stats.hole,
+             (unsigned)serveWithheldCount);
 }
 
 void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -790,6 +812,19 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass, authState,
                                      &becameDeliverable))
         return;
+    if (authState != SfppStore::AuthStateActive && (!hasStoredState || storedState != authState)) {
+        if (authState == SfppStore::AuthStateHeld)
+            heldUndispensableCount++;
+        else
+            verifiedHoleCount++;
+        const char *stateName = authState == SfppStore::AuthStateHeld ? "held_undispensable" : "verified_hole";
+        if (authState == SfppStore::AuthStateHole || authClass != SfppStore::AuthUnsigned)
+            LOG_INFO("SFPP-AUTH state=%s channel=%u id=0x%08x from=0x%08x reason=%s", stateName, (unsigned)mp.channel,
+                     (unsigned)shortId, (unsigned)replay.from, sfppAuthReason(authClass));
+        else
+            LOG_DEBUG("SFPP-AUTH state=%s channel=%u id=0x%08x from=0x%08x reason=%s", stateName, (unsigned)mp.channel,
+                      (unsigned)shortId, (unsigned)replay.from, sfppAuthReason(authClass));
+    }
     if (becameDeliverable)
         deliverRecovered(mp.channel, replay);
     for (auto &entry : pulls_)
@@ -1319,6 +1354,13 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
                 continue; // verified hole: the content is gone
             if (row.authState == SfppStore::AuthStateHeld && sfppStrictPolicy() && peerSignatureOverhead(mp.from) != 0) {
                 withheld = true;
+                serveWithheldCount++;
+                const uint32_t nowMs = Time::getMillis();
+                if (lastWithheldLogMs == 0 || Throttle::hasElapsed(lastWithheldLogMs, 10 * 1000)) {
+                    LOG_INFO("SFPP-AUTH serve=withheld channel=%u id=0x%08x requester=0x%08x", (unsigned)mp.channel,
+                             (unsigned)wanted, (unsigned)mp.from);
+                    lastWithheldLogMs = nowMs;
+                }
                 continue;
             }
             const uint32_t to = row.to;

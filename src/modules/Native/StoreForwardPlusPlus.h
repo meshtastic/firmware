@@ -49,6 +49,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                 return entry.signatureOverhead;
         return UINT32_MAX;
     }
+    uint32_t testHeldUndispensableCount() const { return heldUndispensableCount; }
+    uint32_t testVerifiedHoleCount() const { return verifiedHoleCount; }
+    uint32_t testServeWithheldCount() const { return serveWithheldCount; }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
 #endif
@@ -146,6 +149,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t peerSignatureOverhead(NodeNum peer) const;
     // Hands a recovered original to the local phone once, when its row is deliverable.
     void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay);
+    // One INFO line per channel on an advert tick: row counts by class and state.
+    void logAuthSummary(ChannelIndex index, const uint8_t *root, size_t root_len);
 
     // --- The pull side: the hole ledger schedules every request ---
     struct SharedWindow {
@@ -241,6 +246,12 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t enumWritesSinceAdvert = 0;
 
     uint32_t enumSketchSkips = 0; // decodes skipped as known to exceed the sketch
+
+    // Boot counters for the recovered-object states and serve filter.
+    uint32_t heldUndispensableCount = 0;
+    uint32_t verifiedHoleCount = 0;
+    uint32_t serveWithheldCount = 0;
+    uint32_t lastWithheldLogMs = 0;
 
     sfppledger::HoleLedger ledger_;
     sfpplink::PeerLinks peerLinks_;
