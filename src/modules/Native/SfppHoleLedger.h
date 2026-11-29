@@ -74,6 +74,9 @@ class HoleLedger
     // True when this peer is a source of an open or in-flight hole under this root.
     bool hasHolesFrom(const uint8_t *root, uint32_t peer) const;
 
+    // The request never went out: the hole is due again and the attempt is not counted.
+    void release(const uint8_t *root, pinsketch::Element id);
+
     // The object arrived: the hole is closed.
     void filled(const uint8_t *root, pinsketch::Element id);
 

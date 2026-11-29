@@ -173,6 +173,20 @@ bool HoleLedger::anyInFlight() const
     return false;
 }
 
+void HoleLedger::release(const uint8_t *root, pinsketch::Element id)
+{
+    Hole *hole = findMutable(root, id);
+    if (hole == nullptr || hole->state != HoleState::InFlight)
+        return;
+    for (auto &source : hole->sources)
+        if (source.peer == hole->inFlightPeer && source.attempts > 0)
+            source.attempts--;
+    if (hole->attempts > 0)
+        hole->attempts--;
+    hole->state = HoleState::Open;
+    hole->inFlightPeer = 0;
+}
+
 void HoleLedger::filled(const uint8_t *root, pinsketch::Element id)
 {
     holes_.erase(std::remove_if(holes_.begin(), holes_.end(),

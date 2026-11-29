@@ -815,7 +815,8 @@ void StoreForwardPlusPlusModule::sendDuePull()
         LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=listing peer=0x%08x", rootHex, due.peer);
         // Broadcast so every archive hears the listing it asks for; only the named peer answers.
         msg.encapsulated_to = due.peer;
-        sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope);
+        if (!sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope))
+            releasePull(pulls_.size() - 1);
         return;
     }
 
@@ -849,7 +850,19 @@ void StoreForwardPlusPlusModule::sendDuePull()
     LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,
              (unsigned)pull.ids.size());
     pulls_.push_back(pull);
-    sendEnumMessage(msg, due.peer, "item_req", scope);
+    if (!sendEnumMessage(msg, due.peer, "item_req", scope))
+        releasePull(pulls_.size() - 1);
+}
+
+// A refused send is not an attempt: its holes are due again at the next pacer slot.
+void StoreForwardPlusPlusModule::releasePull(size_t index)
+{
+    const PullRequest pull = pulls_[index];
+    pulls_.erase(pulls_.begin() + index);
+    if (pull.listing)
+        ledger_.release(pull.root, sfppledger::HoleLedger::kListingId);
+    for (pinsketch::Element id : pull.ids)
+        ledger_.release(pull.root, id);
 }
 
 void StoreForwardPlusPlusModule::pumpLedger()

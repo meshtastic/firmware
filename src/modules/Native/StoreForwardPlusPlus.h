@@ -232,6 +232,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     std::vector<PullRequest> pulls_;
     PullRequest *pullFrom(const uint8_t *root, NodeNum peer, bool listing);
     void endPull(size_t index, const char *result);
+    void releasePull(size_t index);
     uint32_t testPullRefusals_ = 0;
 
     // Listing pages from one lister, assembled whether they answer us or another archive.

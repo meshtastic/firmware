@@ -4055,6 +4055,25 @@ void test_gate_refusal_is_not_an_attempt()
     TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().find(root, kListingHole)->attempts);
 }
 
+// A pull the radio refuses to send is not an attempt either: nothing stays in flight, the hole is
+// due again at the next pacer slot, and its attempt count is unchanged.
+void test_refused_pull_send_is_not_an_attempt()
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    followerHearsAdvertMissing(5, 2, root);
+    testRouter->rejectNext = 1;
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(1, testRouter->rejected);
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    const sfppledger::Hole *hole = follower->testLedger().find(root, kListingHole);
+    TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
+
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, retry.size());
+    TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().find(root, kListingHole)->attempts);
+}
+
 // A source that answers our item request with an object that is not a text under the channel's
 // key is struck for that request's IDs; with no other source the hole is quarantined.
 void test_hash_mismatch_strikes_its_source()
@@ -4189,6 +4208,7 @@ void setup()
     RUN_TEST(test_pull_retry_option_and_park_are_gone);
     RUN_TEST(test_overheard_listing_creates_delayed_holes);
     RUN_TEST(test_gate_refusal_is_not_an_attempt);
+    RUN_TEST(test_refused_pull_send_is_not_an_attempt);
     RUN_TEST(test_hash_mismatch_strikes_its_source);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);
