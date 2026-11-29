@@ -3942,8 +3942,9 @@ void test_advert_builds_over_the_quantized_scope_window()
 }
 
 // With the clock off the quantum, the compared interval is [cut - W + margin, cut - margin], the cut
-// being the last 300 s boundary. The clock is also off the hour by a different amount, so a whole-hour
-// cut or a relative window each give another set.
+// being the last 300 s boundary, and a row's own clock margin insets the far edge once more. The clock
+// is also off the hour by a different amount, so a whole-hour cut or a relative window each give
+// another set.
 void test_window_edges_follow_the_quantum_and_margin()
 {
     constexpr uint32_t QUANTUM_OFFSET = 150;
@@ -3956,13 +3957,12 @@ void test_window_edges_follow_the_quantum_and_margin()
 
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, QUANTUM_OFFSET + MARGIN - 1));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, QUANTUM_OFFSET + MARGIN + 1)); // a whole-hour cut drops it
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, QUANTUM_OFFSET + WINDOW - MARGIN));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, QUANTUM_OFFSET + WINDOW - MARGIN + 1));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - MARGIN - 100)); // a relative window drops it
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN + 1));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN - 100)); // a relative window drops it
 
     const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
-    // The 87900 row is inside by age but its 300 s clock margin crosses the far edge.
-    TEST_ASSERT_EQUAL_UINT32(2, advert.sr_count);
+    TEST_ASSERT_EQUAL_UINT32(3, advert.sr_count);
 
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
