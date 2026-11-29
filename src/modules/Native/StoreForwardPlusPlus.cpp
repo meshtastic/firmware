@@ -81,20 +81,23 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     if (drainOneEnumFrame())
         return enumDrainIntervalMs();
     // Every archive advertises, but not while a request is in flight or one is due.
+    bool advertRefused = false;
     if (pulls_.empty() && !ledgerDueNow())
-        advertiseWindow(root_hash_bytes, SFPP_HASH_SIZE);
+        advertRefused = advertiseWindow(root_hash_bytes, SFPP_HASH_SIZE) == SendOutcome::Refused;
     pumpLedger();
     if (!pulls_.empty())
         return 5 * 1000; // watch the progress deadlines
+    // A refused advert is tried again soon rather than a whole interval later.
+    const uint32_t nextMs = advertRefused ? std::min<uint32_t>(advertMs, kAdvertRetryMs) : advertMs;
     uint32_t dueAt = 0;
     if (ledger_.nextDueAt(dueAt, Time::getMillis())) {
         const int32_t wait = (int32_t)(dueAt - Time::getMillis());
         if (wait <= (int32_t)enumDrainIntervalMs())
             return enumDrainIntervalMs();
-        if ((uint32_t)wait < advertMs)
+        if ((uint32_t)wait < nextMs)
             return wait;
     }
-    return (int32_t)advertMs;
+    return (int32_t)nextMs;
 }
 
 bool StoreForwardPlusPlusModule::txAllowed(bool polite) const

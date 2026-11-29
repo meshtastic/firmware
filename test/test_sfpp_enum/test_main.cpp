@@ -3772,24 +3772,24 @@ void test_advert_builds_over_the_quantized_scope_window()
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
 }
 
-// With the clock off the hour, the compared interval is [cut - W + margin, cut - margin].
-void test_window_edges_follow_the_whole_hour_and_margin()
+// With the clock off the quantum, the compared interval is [cut - W + margin, cut - margin], the cut
+// being the last 300 s boundary. The clock is also off the hour by a different amount, so a whole-hour
+// cut or a relative window each give another set.
+void test_window_edges_follow_the_quantum_and_margin()
 {
-    constexpr uint32_t OFFSET = 1800;
+    constexpr uint32_t QUANTUM_OFFSET = 150;
+    constexpr uint32_t HOUR_OFFSET = 1800 + QUANTUM_OFFSET;
     constexpr uint32_t MARGIN = 300;
     constexpr uint32_t WINDOW = 24 * 60 * 60;
-    setTestEpoch(TEST_EPOCH + OFFSET);
+    setTestEpoch(TEST_EPOCH + HOUR_OFFSET);
     portduino_config.sfpp_window_hours = 24;
     ingestAuthority(5);
 
-    // Age at the fresh edge is offset + margin; at the far edge it is offset + W - margin.
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, OFFSET + MARGIN - 1));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, OFFSET + MARGIN + 1));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, OFFSET + WINDOW - MARGIN));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, OFFSET + WINDOW - MARGIN + 1));
-    // Inside the aligned far edge but outside the relative [W - margin] edge: only the
-    // whole-hour interval includes it, so a dropped alignment changes the count and checksum.
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, OFFSET + WINDOW - MARGIN - 300));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, QUANTUM_OFFSET + MARGIN - 1));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, QUANTUM_OFFSET + MARGIN + 1)); // a whole-hour cut drops it
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, QUANTUM_OFFSET + WINDOW - MARGIN));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, QUANTUM_OFFSET + WINDOW - MARGIN + 1));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - MARGIN - 100)); // a relative window drops it
 
     const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
     TEST_ASSERT_EQUAL_UINT32(3, advert.sr_count);
@@ -3797,10 +3797,29 @@ void test_window_edges_follow_the_whole_hour_and_margin()
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     sfppsr::BucketSummary expected(8);
-    TEST_ASSERT_TRUE(
-        authority->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 8, OFFSET + WINDOW - MARGIN, OFFSET + MARGIN, expected));
+    TEST_ASSERT_TRUE(authority->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 8, QUANTUM_OFFSET + WINDOW - MARGIN,
+                                                               QUANTUM_OFFSET + MARGIN, expected));
     TEST_ASSERT_EQUAL_UINT32(expected.count(), advert.sr_count);
     TEST_ASSERT_EQUAL_UINT64(expected.checksum(), advert.sr_checksum);
+}
+
+// An advert sent just before a quantum edge and heard just after it names the previous quantum's set;
+// a follower holding the same rows matches it one quantum back instead of pulling.
+void test_advert_across_a_quantum_edge_still_matches()
+{
+    setTestEpoch(TEST_EPOCH + 290);
+    ingestAuthority(3);
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 300));  // too fresh for the sender's cut
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 900));  // inside on both sides
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, 2000)); // inside on both sides
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(advert).sr_count);
+
+    buildFollowerFromCopy();
+    setTestEpoch(TEST_EPOCH + 310); // the next quantum: the fresh row is now inside the follower's own cut
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
 }
 
 // --- row cap ---
@@ -4376,7 +4395,7 @@ void test_declared_pacing_lengthens_the_deadline()
 {
     ingestAuthority(1);
     buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advertDeclaring(1, 5))); // 8 s per frame
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advertDeclaring(1, 3))); // 8 s per frame
     TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
     TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000, follower->testPullDeadline(0));
 }
@@ -4427,6 +4446,83 @@ void test_advert_request_is_answered_once_per_cooldown()
     Time::setTestMillis(Time::getMillis() + 901 * 1000);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
     TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
+}
+
+meshtastic_MeshPacket advertRequestTo(NodeNum to)
+{
+    meshtastic_StoreForwardPlusPlus req;
+    TEST_ASSERT_TRUE(sfppsr::buildAdvertRequest(sfppsr::kTextClass, req));
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = FOLLOWER_NODE;
+    p.to = to;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
+    return p;
+}
+
+// An advert request addressed to one archive is answered by that archive only, not by every archive
+// that overhears it.
+void test_addressed_advert_request_is_answered_only_by_its_archive()
+{
+    ingestAuthority(3);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(FOLLOWER2_NODE)));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(AUTHORITY_NODE)));
+    std::vector<meshtastic_MeshPacket> answer = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, answer.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer[0]));
+}
+
+// A request that produced no advert (nothing in the window yet) does not spend the cooldown.
+void test_unanswered_advert_request_leaves_the_cooldown_free()
+{
+    portduino_config.sfpp_listing_cooldown_s = 900;
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    ingestAuthority(2);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
+}
+
+// The declared pacing is what one more requester would see: the drain shared round-robin with every
+// requester already queued, not the bare drain.
+void test_declared_pacing_counts_queued_requesters()
+{
+    ingestAuthority(3);
+    TEST_ASSERT_EQUAL_UINT32(2000, authority->testPerRequesterIntervalMs());
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(
+        {shortIdFor(ingested[0].id, ingested[0].text), shortIdFor(ingested[1].id, ingested[1].text)}, msg));
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = FOLLOWER_NODE;
+    mp.to = AUTHORITY_NODE;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_EQUAL_UINT32(2 * 2000, authority->testPerRequesterIntervalMs());
+}
+
+// A Strict archive declares signed-only in its advert, and a follower keeps what each peer declared.
+void test_strict_archive_declares_signed_only()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, decodeSfpp(advert).signature_overhead);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED;
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(runAuthorityOnce()).signature_overhead);
 }
 
 // Only text is archived so far: a listing or item request for another class is not answered.
@@ -4590,7 +4686,8 @@ void setup()
     RUN_TEST(test_receiver_rejects_age_past_its_own_window);
     RUN_TEST(test_windows_compare_over_the_intersection);
     RUN_TEST(test_advert_builds_over_the_quantized_scope_window);
-    RUN_TEST(test_window_edges_follow_the_whole_hour_and_margin);
+    RUN_TEST(test_window_edges_follow_the_quantum_and_margin);
+    RUN_TEST(test_advert_across_a_quantum_edge_still_matches);
     RUN_TEST(test_advert_does_not_launch_a_request);
     RUN_TEST(test_ledger_launches_only_a_due_hole);
     RUN_TEST(test_backoff_survives_repeated_adverts);
@@ -4607,6 +4704,10 @@ void setup()
     RUN_TEST(test_dropped_serve_frame_spends_no_budget);
     RUN_TEST(test_pull_for_a_root_no_longer_served_is_forgotten);
     RUN_TEST(test_declared_pacing_lengthens_the_deadline);
+    RUN_TEST(test_addressed_advert_request_is_answered_only_by_its_archive);
+    RUN_TEST(test_unanswered_advert_request_leaves_the_cooldown_free);
+    RUN_TEST(test_declared_pacing_counts_queued_requesters);
+    RUN_TEST(test_strict_archive_declares_signed_only);
     RUN_TEST(test_hole_takes_its_listing_pages_age);
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_request_for_another_class_is_not_served);

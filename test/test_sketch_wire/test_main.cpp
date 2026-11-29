@@ -328,16 +328,67 @@ void test_store_size_minifloat_steps_to_the_largest_code()
     }
 }
 
-// The pacing class rounds a drain interval up, so a server never declares itself faster than it is.
-void test_pacing_class_rounds_the_drain_up()
+// The pacing class rounds a per-requester interval up, so a server never declares itself faster than
+// it is; it reaches 128 s, and anything slower is the top class.
+void test_pacing_class_rounds_the_interval_up()
 {
     TEST_ASSERT_EQUAL_UINT32(0, sfppsr::pacingCodeToDrainMs(0)); // unknown
+    TEST_ASSERT_EQUAL_UINT32(2000, sfppsr::pacingCodeToDrainMs(1));
+    TEST_ASSERT_EQUAL_UINT32(128000, sfppsr::pacingCodeToDrainMs(7));
     TEST_ASSERT_EQUAL_UINT8(1, sfppsr::drainToPacingCode(100));
-    TEST_ASSERT_EQUAL_UINT8(3, sfppsr::drainToPacingCode(2000));
-    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(20000)); // 32 s, the slowest class
-    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(60000));
-    for (uint32_t drain : {100u, 500u, 1500u, 2000u, 9000u, 20000u})
-        TEST_ASSERT_TRUE(sfppsr::pacingCodeToDrainMs(sfppsr::drainToPacingCode(drain)) >= drain || drain > 32000);
+    TEST_ASSERT_EQUAL_UINT8(1, sfppsr::drainToPacingCode(2000));
+    TEST_ASSERT_EQUAL_UINT8(2, sfppsr::drainToPacingCode(2001));
+    TEST_ASSERT_EQUAL_UINT8(5, sfppsr::drainToPacingCode(20000));
+    TEST_ASSERT_EQUAL_UINT8(6, sfppsr::drainToPacingCode(60000)); // was declared 32 s before the wider classes
+    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(128000));
+    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(600000));
+    for (uint32_t drain : {100u, 500u, 1500u, 2000u, 9000u, 20000u, 40000u, 60000u, 100000u, 128000u})
+        TEST_ASSERT_TRUE(sfppsr::pacingCodeToDrainMs(sfppsr::drainToPacingCode(drain)) >= drain);
+}
+
+// The advert's signature overhead is absent for an archive that accepts unsigned broadcasts; a nonzero
+// value is signed-only and never reads below the XEdDSA overhead, so it can only narrow.
+void test_signature_overhead_round_trips_and_only_narrows()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    Advert heard;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
+    TEST_ASSERT_EQUAL_UINT32(0, msg.signature_overhead);
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(0, heard.signatureOverhead);
+
+    TEST_ASSERT_TRUE(
+        sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg, sfppsr::kTextClass, 1, sfppsr::kXeddsaSignatureOverhead));
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(66, heard.signatureOverhead);
+
+    msg.signature_overhead = 5; // malformed small value
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(66, heard.signatureOverhead);
+    msg.signature_overhead = 200; // a stricter future scheme is kept as declared
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(200, heard.signatureOverhead);
+}
+
+// Advert-only fields on a request or listing mean the message was built for another reader.
+void test_advert_only_fields_are_refused_elsewhere()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    Scope scope;
+    ShortIdList list;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(msg));
+    msg.signature_overhead = 66;
+    TEST_ASSERT_FALSE(sfppsr::parseScope(msg, scope));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({7, 9}, msg));
+    msg.archived_classes = 3;
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, list));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide({5, 6}, 0, 1, msg));
+    msg.signature_overhead = 66;
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, list));
+
+    meshtastic_StoreForwardPlusPlus other = meshtastic_StoreForwardPlusPlus_init_default;
+    other.signature_overhead = 66;
+    TEST_ASSERT_TRUE(sfppsr::hasSetReconciliationFields(other));
 }
 
 // Text is the absent content class on every message, so a text-only archive pays nothing for classes;
@@ -580,7 +631,9 @@ void setup()
     RUN_TEST(test_anUnknownScopeVersionIsRefused);
     RUN_TEST(test_store_size_minifloat_is_exact_to_fifteen);
     RUN_TEST(test_store_size_minifloat_steps_to_the_largest_code);
-    RUN_TEST(test_pacing_class_rounds_the_drain_up);
+    RUN_TEST(test_pacing_class_rounds_the_interval_up);
+    RUN_TEST(test_signature_overhead_round_trips_and_only_narrows);
+    RUN_TEST(test_advert_only_fields_are_refused_elsewhere);
     RUN_TEST(test_content_class_is_absent_for_text_and_round_trips);
     RUN_TEST(test_advert_request_round_trips_its_class);
     RUN_TEST(test_listing_page_carries_its_youngest_age);

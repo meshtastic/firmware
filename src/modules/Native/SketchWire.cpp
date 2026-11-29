@@ -3,6 +3,7 @@
 
 #include "platform/portduino/PortduinoGlue.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace sfppsr
@@ -60,7 +61,7 @@ uint8_t drainToPacingCode(uint32_t drainMs)
 
 uint32_t pacingCodeToDrainMs(uint8_t code)
 {
-    return code == 0 ? 0 : 250u << code;
+    return code == 0 ? 0 : 1000u << code;
 }
 
 uint32_t archivedClassBit(uint32_t contentClass)
@@ -144,6 +145,8 @@ bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
         return false;
     if (in.root_hash.size != 0 || in.bucket != 0)
         return false; // the root and the bucket left the wire with versions 3 and 2
+    if (in.archived_classes != 0 || in.signature_overhead != 0)
+        return false; // advert-only fields
 
     scope = Scope();
     scope.bucket = kWholeSetBucket;
@@ -199,11 +202,12 @@ bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type t
 
 bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg)
 {
-    return msg.sr_version != 0 || msg.sr_count != 0 || msg.sr_frame != 0 || msg.sr_checksum != 0 || msg.sr_short_ids_count != 0;
+    return msg.sr_version != 0 || msg.sr_count != 0 || msg.sr_frame != 0 || msg.sr_checksum != 0 || msg.sr_short_ids_count != 0 ||
+           msg.archived_classes != 0 || msg.signature_overhead != 0;
 }
 
 bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out,
-                       uint32_t contentClass, uint32_t archivedClasses)
+                       uint32_t contentClass, uint32_t archivedClasses, uint32_t signatureOverhead)
 {
     const uint32_t packed = packAdvertScope(storeScope);
     AdvertScope checked;
@@ -225,6 +229,7 @@ bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summa
     out.message.size = sketchBytes;
     out.content_class = contentClass == kTextClass ? 0 : contentClass;
     out.archived_classes = archivedClasses == 1 ? 0 : archivedClasses; // text only is the absent field
+    out.signature_overhead = signatureOverhead;
     return true;
 }
 
@@ -260,6 +265,8 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
     out.count = in.sr_count;
     out.checksum = in.sr_checksum;
     out.archivedClasses = in.archived_classes == 0 ? 1 : in.archived_classes;
+    // Any nonzero value is signed-only; a value below the XEdDSA overhead cannot widen what fits.
+    out.signatureOverhead = in.signature_overhead == 0 ? 0 : std::max<uint32_t>(in.signature_overhead, kXeddsaSignatureOverhead);
     return true;
 }
 

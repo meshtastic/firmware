@@ -41,16 +41,19 @@ struct AdvertScope {
     uint8_t retentionHours = 0;
     uint8_t windowEighths = 0;
     uint32_t storeSize = 0;
-    uint8_t pacingCode = 0; // 0 unknown; c >= 1 serves at most one frame per 250 ms << c to a requester
+    uint8_t pacingCode = 0; // 0 unknown; c >= 1: one frame per 1000 ms << c to a requester, 7 = 128 s or slower
 };
 
 // One 23-bit varint: bits 0-2 version, 3-9 retention hours, 10-12 window in eighths of the retention
 // (0 = all), 13-19 store size as a 4+3-bit minifloat, 20-22 pacing class.
 constexpr uint32_t kAdvertScopeMask = (1u << 23) - 1;
 
-// The pacing class for a drain interval, rounded up so the declared interval is never shorter.
+// The pacing class for a per-requester frame interval, rounded up so it is never declared shorter.
 uint8_t drainToPacingCode(uint32_t drainMs);
 uint32_t pacingCodeToDrainMs(uint8_t code);
+
+// The bytes an XEdDSA signature adds to an encoded Data: tag, length and 64 bytes.
+constexpr uint32_t kXeddsaSignatureOverhead = 66;
 
 // Content classes are portnums; the text class is the default and is never written on the wire.
 constexpr uint32_t kTextClass = 1;
@@ -93,7 +96,8 @@ struct Advert {
     pinsketch::Sketch sketch;
     uint8_t frameIndex = 0;
     uint8_t frameTotal = 1;
-    uint32_t archivedClasses = 1; // bit 0, text, when absent
+    uint32_t archivedClasses = 1;   // bit 0, text, when absent
+    uint32_t signatureOverhead = 0; // 0 accepts unsigned broadcasts; nonzero is signed-only, at least 66
 };
 
 struct ShortIdList {
@@ -106,7 +110,7 @@ struct ShortIdList {
 
 // Build. Each returns false rather than emitting a message that would be rejected on arrival.
 bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out,
-                       uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1);
+                       uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1, uint32_t signatureOverhead = 0);
 bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                       uint32_t contentClass = kTextClass);
 bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);

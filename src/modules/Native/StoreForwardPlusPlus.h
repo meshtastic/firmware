@@ -40,6 +40,14 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     size_t testPullsInFlight() const { return pulls_.size(); }
     uint32_t testPullDeadline(size_t index) const { return pulls_[index].deadlineMs; }
     size_t testServeWindowUsed() const { return serveWindowSends.size(); }
+    uint32_t testPerRequesterIntervalMs() const { return perRequesterIntervalMs(); }
+    uint32_t testPeerSignatureOverhead(NodeNum peer) const
+    {
+        for (const auto &entry : enumPeerScopes)
+            if (entry.peer == peer)
+                return entry.signatureOverhead;
+        return UINT32_MAX;
+    }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
 #endif
@@ -108,11 +116,13 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     // --- Arm C: detector + short-ID enumeration (StoreAndForward.Repair = enum) ---
 
-    void advertiseWindow(uint8_t *root_hash, size_t root_hash_len);
+    enum class SendOutcome : uint8_t { Sent, Dropped, Refused };
+    SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len);
+    static uint32_t ownSignatureOverhead();
+    uint32_t perRequesterIntervalMs() const;
     void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
     // The scope's in-memory root picks the channel the frame goes out on.
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
-    enum class SendOutcome : uint8_t { Sent, Dropped, Refused };
     SendOutcome sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
                                 const sfppsr::Scope &scope, size_t sketchBytes = 0);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
@@ -281,6 +291,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint32_t advertCount = 0;    // the summary its last advert carried
         uint64_t advertChecksum = 0;
         bool summaryKnown = false;
+        uint32_t signatureOverhead = 0; // from its last advert: 0 accepts unsigned
     };
     void notePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
     uint32_t peerDifference(NodeNum peer, const uint8_t *root) const;

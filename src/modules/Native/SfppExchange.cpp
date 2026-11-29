@@ -79,21 +79,25 @@ static uint32_t configuredWindowHours()
 }
 
 // The age interval a window comparison uses. With an epoch clock the interval is anchored to the
-// current whole hour so two archives compare the same absolute set; without one it stays relative.
+// current 300 s quantum so two archives compare the same absolute set; without one it stays relative.
 struct AgeWindow {
     uint32_t windowS;
     uint32_t marginS;
 };
+static constexpr uint32_t kWindowQuantumS = 300;
 
-static AgeWindow windowAges(uint32_t windowS, uint32_t marginS)
+// shift -1 anchors to the previous quantum and +1 to the next, for an advert that crossed a boundary.
+static AgeWindow windowAges(uint32_t windowS, uint32_t marginS, int shift = 0)
 {
     if (windowS <= marginS)
         return {windowS, 0};
     const uint32_t now = getValidTime(RTCQualityNTP, true);
     if (now == 0)
         return {windowS - marginS, marginS};
-    const uint32_t offset = now % 3600;
-    return {offset + windowS - marginS, offset + marginS};
+    const int64_t offset = (int64_t)(now % kWindowQuantumS) - (int64_t)shift * kWindowQuantumS;
+    const int64_t nearS = std::max<int64_t>(0, offset + marginS);
+    const int64_t farS = std::max<int64_t>(nearS, offset + windowS - marginS);
+    return {(uint32_t)farS, (uint32_t)nearS};
 }
 
 // The window a peer declared in its advert scope, decoded from the retention and eighths.
@@ -247,10 +251,10 @@ uint32_t StoreForwardPlusPlusModule::peerDifference(NodeNum peer, const uint8_t 
     return 0;
 }
 
-void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root_hash_len)
+StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root_hash_len)
 {
     if (!txAllowed(true))
-        return;
+        return SendOutcome::Refused;
 
     const uint32_t retentionHours = configuredRetentionHours();
     const uint32_t windowHours = configuredWindowHours();
@@ -270,7 +274,7 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
     }
     const uint32_t storeSize = store_.countCanonObjects(root_hash, root_hash_len);
     storeScope.storeSize = storeSize;
-    storeScope.pacingCode = sfppsr::drainToPacingCode(enumDrainIntervalMs());
+    storeScope.pacingCode = sfppsr::drainToPacingCode(perRequesterIntervalMs());
 
     // Build over the window a receiver reconstructs from the scope, not the unquantized config.
     const AgeWindow window = windowAges(peerWindowSeconds(storeScope), kTimeMarginS);
@@ -281,18 +285,27 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
     sfppsr::BucketSummary summary(capacity);
     if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
         summary.count() == 0)
-        return;
+        return SendOutcome::Dropped; // nothing to advertise
 
     sfppsr::Scope scope;
     copyScopeRoot(root_hash, root_hash_len, scope, sfppsr::kWholeSetBucket);
 
     meshtastic_StoreForwardPlusPlus msg;
-    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg))
-        return;
-    if (sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size) != SendOutcome::Sent)
-        return;
+    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg, sfppsr::kTextClass, 1, ownSignatureOverhead()))
+        return SendOutcome::Dropped;
+    const SendOutcome outcome = sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size);
+    if (outcome == SendOutcome::Sent)
+        enumWritesSinceAdvert = 0;
+    return outcome;
+}
 
-    enumWritesSinceAdvert = 0;
+// Strict accepts only signed broadcasts; Compatible and Balanced accept unsigned ones.
+uint32_t StoreForwardPlusPlusModule::ownSignatureOverhead()
+{
+    return config.security.packet_signature_policy ==
+                   meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT
+               ? sfppsr::kXeddsaSignatureOverhead
+               : 0;
 }
 
 void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -317,6 +330,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
             entry.advertCount = advert.count;
             entry.advertChecksum = advert.checksum;
             entry.summaryKnown = true;
+            entry.signatureOverhead = advert.signatureOverhead;
         }
     }
 
@@ -333,21 +347,24 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     const uint32_t peerW = peerWindowSeconds(advert.storeScope);
     const uint32_t sharedW = std::min(ownW, peerW);
     const uint32_t candidates[] = {ownW, peerW, sharedW};
+    // Each also one quantum either side, for an advert sent on the other side of a quantum edge.
     sfppsr::BucketSummary local(capacity);
-    uint32_t tested[3] = {0, 0, 0};
+    AgeWindow tested[9] = {};
     size_t testedCount = 0;
-    for (uint32_t candidate : candidates) {
-        bool duplicate = false;
-        for (size_t i = 0; i < testedCount; i++)
-            duplicate = duplicate || tested[i] == candidate;
-        if (duplicate)
-            continue;
-        tested[testedCount++] = candidate;
-        const AgeWindow window = windowAges(candidate, kTimeMarginS);
-        local = sfppsr::BucketSummary(capacity);
-        store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
-        if (local.count() == advert.count && local.checksum() == advert.checksum)
-            return;
+    for (int shift : {0, -1, 1}) {
+        for (uint32_t candidate : candidates) {
+            const AgeWindow window = windowAges(candidate, kTimeMarginS, shift);
+            bool duplicate = false;
+            for (size_t i = 0; i < testedCount; i++)
+                duplicate = duplicate || (tested[i].windowS == window.windowS && tested[i].marginS == window.marginS);
+            if (duplicate)
+                continue;
+            tested[testedCount++] = window;
+            local = sfppsr::BucketSummary(capacity);
+            store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
+            if (local.count() == advert.count && local.checksum() == advert.checksum)
+                return;
+        }
     }
 
     // A decoded difference becomes holes; the ledger asks. Decode only when the peer's window is
@@ -1037,11 +1054,14 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     }
 }
 
-// Answered with one broadcast advert for the class, at most once per listing cooldown whoever asks.
+// Answered with one broadcast advert for the class, at most once per listing cooldown whoever asks;
+// an addressed request only by the archive it names.
 void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
     uint32_t contentClass = 0;
     if (portduino_config.sfpp_enum_listen_only || !sfppsr::parseAdvertRequest(*t, contentClass))
+        return;
+    if (!isBroadcast(mp.to) && mp.to != nodeDB->getNodeNum())
         return;
     if (contentClass != sfppsr::kTextClass)
         return; // only text is archived so far
@@ -1050,8 +1070,8 @@ void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket
         return;
     if (advertAnswerMs != 0 && !Throttle::hasElapsed(advertAnswerMs, portduino_config.sfpp_listing_cooldown_s * 1000))
         return;
-    advertAnswerMs = Time::getMillis();
-    advertiseWindow(root, SFPP_HASH_SIZE);
+    if (advertiseWindow(root, SFPP_HASH_SIZE) == SendOutcome::Sent)
+        advertAnswerMs = Time::getMillis(); // a refused or empty answer leaves the next request free
 }
 
 void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)

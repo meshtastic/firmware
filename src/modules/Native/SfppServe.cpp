@@ -186,6 +186,16 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
     slot->lastUsedMs = now;
 }
 
+// What one more requester would see: the drain, shared round-robin with every requester already queued.
+uint32_t StoreForwardPlusPlusModule::perRequesterIntervalMs() const
+{
+    uint32_t active = 0;
+    for (const auto &entry : enumTxQueues)
+        if (!entry.queue.empty())
+            active++;
+    return enumDrainIntervalMs() * (active + 1);
+}
+
 bool StoreForwardPlusPlusModule::drainOneEnumFrame()
 {
     // A requester's TTL is refreshed only by its own traffic, never by the drain. Drop

@@ -26,6 +26,7 @@ static constexpr uint32_t kEnumDrainMinMs = 100;
 static constexpr size_t kEnumTxQueueMax = 256;
 static constexpr size_t kEnumMaxRequesters = 16;
 static constexpr uint32_t kEnumRetryMs = 30 * 1000;
+static constexpr uint32_t kAdvertRetryMs = 60 * 1000; // after the gate refused an advert
 static constexpr uint32_t kEnumRequesterTtlMs = 30 * 60 * 1000;
 
 // A proper clock is NTP or better. Without one, a row's age carries an uncertainty at the newest
