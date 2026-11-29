@@ -57,14 +57,16 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     // routing-isolated seen-set. Genuine originator (re)transmissions (hop_start == hop_limit) are
     // always relayed so reliable opaque unicast still propagates (mirrors FloodingRouter's isRepeated).
     const bool isOriginatorTx = p->hop_start > 0 && p->hop_start == p->hop_limit;
-    if (opaqueWasSeenRecently(getFrom(p), p->id) && !isOriginatorTx) {
+    const bool wasSeen = opaqueWasSeenRecently(getFrom(p), p->id);
+    if (wasSeen && !isOriginatorTx) {
         LOG_TRACE("Drop duplicate opaque relay from 0x%08x id 0x%08x", getFrom(p), p->id);
         return false;
     }
 
 #if HAS_TRAFFIC_MANAGEMENT
     // Opaque frames never reach modules, so the unknown-packet threshold has to be applied here.
-    if (trafficManagementModule && trafficManagementModule->shouldDropOpaque(*p))
+    // Originator retransmissions (wasSeen && isOriginatorTx) are not counted again.
+    if (!wasSeen && trafficManagementModule && trafficManagementModule->shouldDropOpaque(*p))
         return false;
 #endif
 

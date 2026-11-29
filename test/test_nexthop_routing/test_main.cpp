@@ -1438,6 +1438,31 @@ void test_opaque_relay_applies_tmm_unknown_threshold(void)
     TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
     TEST_ASSERT_EQUAL_UINT32(1, tmm.getStats().unknown_packet_drops);
 }
+
+void test_opaque_relay_originator_retransmission_not_double_counted(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    moduleConfig.has_traffic_management = true;
+    moduleConfig.traffic_management = meshtastic_ModuleConfig_TrafficManagementConfig_init_zero;
+    moduleConfig.traffic_management.unknown_packet_threshold = 1;
+    TrafficManagementModule::s_testNowMs = 3600000;
+    TrafficManagementModule tmm;
+    trafficManagementModule = &tmm;
+
+    meshtastic_MeshPacket p1 = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p1.id = 0x0BADF101;
+    meshtastic_MeshPacket p2 = makeRebroadcastCandidate(NODENUM_BROADCAST); // same id, hop_start == hop_limit == 3
+    p2.id = 0x0BADF101;
+    meshtastic_MeshPacket p3 = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p3.id = 0x0BADF102;
+
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p1));
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p2));
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&p3));
+    TEST_ASSERT_EQUAL_INT(2, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT32(1, tmm.getStats().unknown_packet_drops);
+    TEST_ASSERT_EQUAL_UINT32(2, tmm.getStats().packets_inspected);
+}
 #endif
 
 // ===========================================================================
@@ -1630,6 +1655,7 @@ void setup()
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
 #if HAS_TRAFFIC_MANAGEMENT
     RUN_TEST(test_opaque_relay_applies_tmm_unknown_threshold);
+    RUN_TEST(test_opaque_relay_originator_retransmission_not_double_counted);
 #endif
 
     int result = UNITY_END();
