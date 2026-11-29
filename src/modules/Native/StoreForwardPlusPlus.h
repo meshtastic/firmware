@@ -163,6 +163,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     };
     SharedWindow sharedWindowWith(NodeNum peer, const uint8_t *root) const;
     bool summaryMatchesPeer(const uint8_t *root, NodeNum peer);
+    bool windowMatches(const uint8_t *root, uint32_t windowS, uint32_t marginS, uint32_t count, uint64_t checksum,
+                       bool *knownOnly = nullptr);
     bool holdsInWindow(const uint8_t *root, pinsketch::Element id);
     bool pullAllowed();
     bool ledgerDueNow() const;

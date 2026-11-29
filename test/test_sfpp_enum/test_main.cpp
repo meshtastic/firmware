@@ -4320,7 +4320,7 @@ void test_store_size_declares_the_cap()
     sfppsr::Advert advert;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, advert));
     TEST_ASSERT_EQUAL_UINT16(2, advert.storeScope.storeSize);
-    TEST_ASSERT_EQUAL_UINT32(4, advert.count);
+    TEST_ASSERT_EQUAL_UINT32(2, advert.count); // the two evicted rows are settled, not advertised
 }
 
 // A row evicted by the cap is settled, so the peer's matching advert starts no request.
@@ -5971,6 +5971,74 @@ void test_an_unknown_summary_does_not_revive_a_quarantined_listing()
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, kListingHole));
 }
 
+// A quarantine is not proof an object is gone: a peer that holds it has to reopen the hole and
+// become a source, or the object stays hidden until the window expires.
+void test_a_new_peer_advert_reopens_a_quarantined_hole()
+{
+    portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text);
+
+    // The authority's advert opens the hole; strike its only source and let the tick fold it in.
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_NOT_NULL(follower->testLedger().find(root, wantedId));
+    follower->testLedger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
+    TEST_ASSERT_TRUE(
+        follower->testStore().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
+
+    // A different archive that holds the object advertises the same set; it must revive the hole.
+    buildSecondFollowerFromCopy();
+    myNodeInfo.my_node_num = FOLLOWER2_NODE;
+    takeSent();
+    follower2->runOnce();
+    meshtastic_MeshPacket fromNewPeer = meshtastic_MeshPacket_init_zero;
+    bool haveAdvert = false;
+    for (const auto &p : takeSent())
+        if (decodeSfpp(p).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT) {
+            fromNewPeer = p;
+            haveAdvert = true;
+        }
+    TEST_ASSERT_TRUE(haveAdvert);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, fromNewPeer));
+
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, wantedId));
+    const sfppledger::Hole *hole = follower->testLedger().find(root, wantedId);
+    TEST_ASSERT_NOT_NULL(hole);
+    bool newSource = false;
+    for (const auto &source : hole->sources)
+        newSource = newSource || source.peer == FOLLOWER2_NODE;
+    TEST_ASSERT_TRUE(newSource);
+}
+
+// An evicted row stays known to its archive but is never advertised: the archive cannot serve it, so
+// a peer that lacks it must not be told it exists.
+void test_evicted_row_is_not_advertised_and_opens_no_hole()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 1)); // the follower never had the oldest text
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    portduino_config.sfpp_max_rows = 2;
+    TEST_ASSERT_TRUE(authority->testStore().enforceRowCap(root, SFPP_HASH_SIZE)); // evicts the oldest
+    portduino_config.sfpp_max_rows = 0;
+    const uint32_t evicted = shortIdFor(ingested[0].id, ingested[0].text);
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(advert).sr_count);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_NULL(follower->testLedger().find(root, evicted));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6134,6 +6202,7 @@ void setup()
     RUN_TEST(test_settled_hole_does_not_hide_a_second_difference);
     RUN_TEST(test_quarantined_hole_settles_at_the_shifted_cut);
     RUN_TEST(test_an_unknown_summary_does_not_revive_a_quarantined_listing);
+    RUN_TEST(test_a_new_peer_advert_reopens_a_quarantined_hole);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);
     RUN_TEST(test_resurrection_is_suppressed);
@@ -6146,6 +6215,7 @@ void setup()
     RUN_TEST(test_advert_blocked_above_the_send_threshold);
     RUN_TEST(test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears);
     RUN_TEST(test_refused_serve_send_does_not_consume_the_serve_window);
+    RUN_TEST(test_evicted_row_is_not_advertised_and_opens_no_hole);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

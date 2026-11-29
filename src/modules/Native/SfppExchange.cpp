@@ -283,10 +283,10 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     const AgeWindow window = windowAges(peerWindowSeconds(storeScope), kTimeMarginS);
     std::vector<pinsketch::Element> windowIds;
     if (portduino_config.sfpp_window_capacity)
-        store_.collectWindowIds(root_hash, root_hash_len, window.windowS, window.marginS, windowIds);
+        store_.collectWindowIds(root_hash, root_hash_len, window.windowS, window.marginS, windowIds, nullptr, true);
     const uint32_t capacity = advertCapacity(enumWritesSinceAdvert, (uint32_t)windowIds.size());
     sfppsr::BucketSummary summary(capacity);
-    if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary, false) ||
+    if (!store_.buildAdvertSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
         summary.count() == 0)
         return SendOutcome::Dropped; // nothing to advertise
 
@@ -377,13 +377,23 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
                     count = tested[i].count;
                 }
             if (!duplicate) {
-                local = sfppsr::BucketSummary(capacity);
-                store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
-                if (local.count() == advert.count && local.checksum() == advert.checksum) {
+                bool knownOnly = false;
+                if (windowMatches(root, window.windowS, window.marginS, advert.count, advert.checksum, &knownOnly)) {
                     if (scopeEntry != nullptr)
                         scopeEntry->advertShift = shift;
+                    // A peer that advertises our known set may be holding a quarantined hole's
+                    // object: offer it as a source, which reopens the hole only for a new source.
+                    if (knownOnly) {
+                        std::vector<pinsketch::Element> quarantined;
+                        store_.collectWindowQuarantinedIds(root, SFPP_HASH_SIZE, window.windowS, quarantined);
+                        const uint32_t nowMs = sfppNowMs();
+                        for (pinsketch::Element id : quarantined)
+                            ledger_.noteHole(root, id, mp.from, 0, nowMs);
+                    }
                     return;
                 }
+                local = sfppsr::BucketSummary(capacity);
+                store_.buildAdvertSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
                 count = local.count();
                 tested[testedCount++] = {window, count};
             }
@@ -402,7 +412,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     if (peerW <= ownW && portduino_config.sfpp_repair == SFPP_REPAIR_SKETCH) {
         const AgeWindow window = windowAges(peerW, kTimeMarginS, decodeShift);
         sfppsr::BucketSummary peerLocal(capacity);
-        store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, peerLocal);
+        store_.buildAdvertSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, peerLocal);
         const uint32_t own = peerLocal.count();
         const uint32_t gap = advert.count > own ? advert.count - own : own - advert.count;
         // An equal-count set larger than the sketch, with a peer whose last difference also exceeded
@@ -445,19 +455,26 @@ bool StoreForwardPlusPlusModule::noteSketchHoles(const sfppsr::Advert &advert, s
         return false;
     }
 
+    std::vector<pinsketch::Element> advertised;
+    store_.collectWindowIds(root, SFPP_HASH_SIZE, windowS, marginS, advertised, nullptr, true);
+    std::sort(advertised.begin(), advertised.end());
+    advertised.erase(std::unique(advertised.begin(), advertised.end()), advertised.end());
     std::vector<pinsketch::Element> own;
     store_.collectWindowKnownIds(root, SFPP_HASH_SIZE, windowS, marginS, own);
     std::sort(own.begin(), own.end());
     own.erase(std::unique(own.begin(), own.end()), own.end());
 
-    // The decoded set is the symmetric difference; what we lack is what to fetch.
+    // The decoded set is the symmetric difference of the two advertised sets; the peer's side of it,
+    // less what we already know (settled or held as a hole), is what to fetch.
+    std::vector<pinsketch::Element> peerOnly;
+    std::set_difference(difference.begin(), difference.end(), advertised.begin(), advertised.end(), std::back_inserter(peerOnly));
     std::vector<pinsketch::Element> missing;
-    std::set_difference(difference.begin(), difference.end(), own.begin(), own.end(), std::back_inserter(missing));
+    std::set_difference(peerOnly.begin(), peerOnly.end(), own.begin(), own.end(), std::back_inserter(missing));
 
     // Cheap cardinality check: a wrong over-capacity decode names IDs the peer does not hold, and
-    // its own-only and missing counts will not reconstruct the advertised count.
-    const size_t ownOnly = difference.size() - missing.size();
-    if (ownOnly > local.count() || advert.count != local.count() - (uint32_t)ownOnly + (uint32_t)missing.size()) {
+    // its own-only and peer-only counts will not reconstruct the advertised count.
+    const size_t ownOnly = difference.size() - peerOnly.size();
+    if (ownOnly > local.count() || advert.count != local.count() - (uint32_t)ownOnly + (uint32_t)peerOnly.size()) {
         logDecode("bad_checksum", difference.size(), 0, missing.size());
         return false;
     }
@@ -603,6 +620,13 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
         return;
     }
     if (!answeredUs || listed.empty() || summaryMatchesPeer(root, peer))
+        return;
+    // A listed ID we know only as settled or as a content-less hole is a known difference, not a
+    // hidden second object behind a shared ID.
+    std::vector<pinsketch::Element> advertised;
+    store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, advertised, nullptr, true);
+    std::sort(advertised.begin(), advertised.end());
+    if (!std::includes(advertised.begin(), advertised.end(), listed.begin(), listed.end()))
         return;
     if (!promoted.empty()) {
         // A promotion the peer's checksum does not confirm is a collision: undo it and fetch the peer's object.
@@ -898,10 +922,30 @@ bool StoreForwardPlusPlusModule::summaryMatchesPeer(const uint8_t *root, NodeNum
     const uint32_t peerW = peerWindowSeconds(known->scope);
     for (uint32_t candidate : {peerW, std::min(ownW, peerW)}) {
         const AgeWindow window = windowAges(candidate, kTimeMarginS);
-        sfppsr::BucketSummary local(4);
-        store_.buildWindowSummary(root, SFPP_HASH_SIZE, 4, window.windowS, window.marginS, local);
-        if (local.count() == known->advertCount && local.checksum() == known->advertChecksum)
+        if (windowMatches(root, window.windowS, window.marginS, known->advertCount, known->advertChecksum))
             return true;
+    }
+    return false;
+}
+
+// A peer's advert agrees with us when it equals what we advertise, or what we know: a peer may still
+// serve an object we hold only as settled. A known-set match is distinguished so a quarantined hole
+// in it can still take this peer as a source.
+bool StoreForwardPlusPlusModule::windowMatches(const uint8_t *root, uint32_t windowS, uint32_t marginS, uint32_t count,
+                                               uint64_t checksum, bool *knownOnly)
+{
+    sfppsr::BucketSummary local(4);
+    store_.buildAdvertSummary(root, SFPP_HASH_SIZE, 4, windowS, marginS, local);
+    if (local.count() == count && local.checksum() == checksum) {
+        if (knownOnly != nullptr)
+            *knownOnly = false;
+        return true;
+    }
+    store_.buildWindowSummary(root, SFPP_HASH_SIZE, 4, windowS, marginS, local);
+    if (local.count() == count && local.checksum() == checksum) {
+        if (knownOnly != nullptr)
+            *knownOnly = true;
+        return true;
     }
     return false;
 }
@@ -1245,7 +1289,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
             return; // the broadcast listing already went out for another requester
         }
         const AgeWindow window = windowAges(listedWindowS, kTimeMarginS);
-        haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids, &ages);
+        haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids, &ages, true);
     } else {
         haveIds = store_.collectBucketIds(root, SFPP_HASH_SIZE, scope.bucket, ids);
     }

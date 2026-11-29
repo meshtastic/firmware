@@ -355,11 +355,12 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     // Whole-window queries span every content bucket. The age is applied after the read because the
     // stamps have several bases and only rowAge() can compare them.
-    sqlite3_prepare_v2(ppDb, "select short_id, checksum, rx_time, time_basis, boot_id, age_margin from channel_messages \
+    sqlite3_prepare_v2(ppDb,
+                       "select short_id, checksum, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
         where substr(root_hash,1,?)=? and short_id is not null;",
                        -1, &windowSummaryStmt, NULL);
 
-    sqlite3_prepare_v2(ppDb, "select short_id, rx_time, time_basis, boot_id, age_margin from channel_messages \
+    sqlite3_prepare_v2(ppDb, "select short_id, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
         where substr(root_hash,1,?)=? and short_id is not null;",
                        -1, &windowIdsStmt, NULL);
 
@@ -1118,23 +1119,7 @@ bool SfppStore::collectBucketIds(const uint8_t *root_hash, size_t root_hash_len,
 bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
                                    uint32_t marginS, sfppsr::BucketSummary &out, bool includeMatched)
 {
-    out = sfppsr::BucketSummary(capacity);
-
-    sqlite3_reset(windowSummaryStmt);
-    sqlite3_bind_int(windowSummaryStmt, 1, root_hash_len);
-    sqlite3_bind_blob(windowSummaryStmt, 2, root_hash, root_hash_len, NULL);
-    while (sqlite3_step(windowSummaryStmt) == SQLITE_ROW) {
-        RowTime t;
-        t.stamp = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 2);
-        t.basis = (uint8_t)sqlite3_column_int(windowSummaryStmt, 3);
-        t.boot_id = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 4);
-        t.margin = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 5);
-        if (!rowWithinWindow(rowAge(t), windowS, marginS))
-            continue;
-        out.add((pinsketch::Element)sqlite3_column_int64(windowSummaryStmt, 0),
-                (uint64_t)sqlite3_column_int64(windowSummaryStmt, 1));
-    }
-    sqlite3_reset(windowSummaryStmt);
+    summariseWindowRows(root_hash, root_hash_len, capacity, windowS, marginS, false, out);
 
     // Settled rows count as matched so a peer does not keep offering what was evicted. A quarantined
     // hole is young when it settles, so only the far edge can drop it, whatever the near edge is.
@@ -1152,8 +1137,39 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
     return out.count() > 0;
 }
 
+bool SfppStore::buildAdvertSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
+                                   uint32_t marginS, sfppsr::BucketSummary &out)
+{
+    summariseWindowRows(root_hash, root_hash_len, capacity, windowS, marginS, true, out);
+    return out.count() > 0;
+}
+
+void SfppStore::summariseWindowRows(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
+                                    uint32_t marginS, bool servableOnly, sfppsr::BucketSummary &out)
+{
+    out = sfppsr::BucketSummary(capacity);
+
+    sqlite3_reset(windowSummaryStmt);
+    sqlite3_bind_int(windowSummaryStmt, 1, root_hash_len);
+    sqlite3_bind_blob(windowSummaryStmt, 2, root_hash, root_hash_len, NULL);
+    while (sqlite3_step(windowSummaryStmt) == SQLITE_ROW) {
+        RowTime t;
+        t.stamp = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 2);
+        t.basis = (uint8_t)sqlite3_column_int(windowSummaryStmt, 3);
+        t.boot_id = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 4);
+        t.margin = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 5);
+        if (servableOnly && sqlite3_column_int(windowSummaryStmt, 6) == AuthStateHole)
+            continue;
+        if (!rowWithinWindow(rowAge(t), windowS, marginS))
+            continue;
+        out.add((pinsketch::Element)sqlite3_column_int64(windowSummaryStmt, 0),
+                (uint64_t)sqlite3_column_int64(windowSummaryStmt, 1));
+    }
+    sqlite3_reset(windowSummaryStmt);
+}
+
 bool SfppStore::collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
-                                 std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS)
+                                 std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS, bool servableOnly)
 {
     out.clear();
     if (agesS)
@@ -1167,6 +1183,8 @@ bool SfppStore::collectWindowIds(const uint8_t *root_hash, size_t root_hash_len,
         t.basis = (uint8_t)sqlite3_column_int(windowIdsStmt, 2);
         t.boot_id = (uint32_t)sqlite3_column_int64(windowIdsStmt, 3);
         t.margin = (uint32_t)sqlite3_column_int64(windowIdsStmt, 4);
+        if (servableOnly && sqlite3_column_int(windowIdsStmt, 5) == AuthStateHole)
+            continue;
         const RowAge age = rowAge(t);
         if (!rowWithinWindow(age, windowS, marginS))
             continue;
@@ -1188,6 +1206,19 @@ void SfppStore::collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash
             continue;
         const RowAge age = rowAge(row.time);
         if (row.reason == SettledReason::Quarantined ? age.age > windowS : !rowWithinWindow(age, windowS, marginS))
+            continue;
+        out.push_back(row.id);
+    }
+}
+
+void SfppStore::collectWindowQuarantinedIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS,
+                                            std::vector<pinsketch::Element> &out)
+{
+    for (const auto &row : settled) {
+        if (row.reason != SettledReason::Quarantined || memcmp(row.root, root_hash, root_hash_len) != 0)
+            continue;
+        // A quarantined hole is young when it settles, so only the far edge can drop it.
+        if (rowAge(row.time).age > windowS)
             continue;
         out.push_back(row.id);
     }

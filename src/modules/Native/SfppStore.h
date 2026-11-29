@@ -143,12 +143,20 @@ class SfppStore
     // always counted as known when comparing, but this archive no longer holds its ciphertext.
     bool buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS, uint32_t marginS,
                             sfppsr::BucketSummary &out, bool includeMatched = true);
-    // agesS, when given, receives each ID's age in seconds, aligned with out.
+    // The set an advert carries and a peer's advert is compared with: rows this archive can serve,
+    // never settled entries or content-less holes.
+    bool buildAdvertSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS, uint32_t marginS,
+                            sfppsr::BucketSummary &out);
+    // agesS, when given, receives each ID's age in seconds, aligned with out; servableOnly skips holes.
     bool collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
-                          std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS = nullptr);
+                          std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS = nullptr,
+                          bool servableOnly = false);
     // Held plus settled IDs: the set a summary compares, and the set a hole is measured against.
     void collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                                std::vector<pinsketch::Element> &out);
+    // Quarantined holes still inside the window: a peer that advertises the known set may serve them.
+    void collectWindowQuarantinedIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS,
+                                     std::vector<pinsketch::Element> &out);
     bool isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const;
     void settleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, uint64_t checksum,
                     SettledReason reason, const RowTime &time);
@@ -204,6 +212,8 @@ class SfppStore
         SettledReason reason = SettledReason::Evicted;
     };
     std::vector<SettledRow> settled;
+    void summariseWindowRows(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
+                             uint32_t marginS, bool servableOnly, sfppsr::BucketSummary &out);
     // Zero means no ceiling. Otherwise a runaway guard sized from the owner's row cap, never the
     // old fixed count.
     size_t settledCeiling() const;
