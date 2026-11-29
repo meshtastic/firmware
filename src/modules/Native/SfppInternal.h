@@ -6,12 +6,14 @@
 #include "UptimeClock.h"
 #include "mesh/RadioInterface.h"
 
+#include <cstdio>
 #include <cstring>
 #include <pb_encode.h>
+#include <string>
 #include <time.h>
 
-// SF++ ages rows by uptime, and Linux millis() follows the wall clock (an NTP step moved it by years on the bench),
-// so SF++ reads the monotonic clock; a unit test's clock still wins.
+// SF++ ages rows by seconds since the operating system booted (suspend included where a boot clock
+// exists), so a daemon restart within one OS boot keeps every uptime stamp valid; a test clock wins.
 static inline uint32_t sfppUptimeSecs()
 {
 #ifdef PIO_UNIT_TESTING
@@ -19,9 +21,30 @@ static inline uint32_t sfppUptimeSecs()
         return Time::getUptimeSecs();
 #endif
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    static const time_t start = ts.tv_sec;
-    return (uint32_t)(ts.tv_sec - start);
+#ifdef CLOCK_BOOTTIME
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts); // no boot clock on this platform; suspend gaps are not counted
+#endif
+    return (uint32_t)ts.tv_sec;
+}
+
+// The kernel's identity for this OS boot, empty when it cannot be read: uptime stamps from another
+// boot are never treated as this one's.
+static inline std::string sfppOsBootId()
+{
+    FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (f == nullptr)
+        return "";
+    char id[64] = {0};
+    const bool read = fgets(id, sizeof(id), f) != nullptr;
+    fclose(f);
+    if (!read)
+        return "";
+    std::string out(id);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+        out.pop_back();
+    return out;
 }
 
 // Every SF++ deadline and window runs on the monotonic clock: on Linux Time::getMillis() is the wall

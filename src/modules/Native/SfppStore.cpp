@@ -280,7 +280,8 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         boot_id INT NOT NULL DEFAULT 0,    \
         boot_epoch INT NOT NULL DEFAULT 0, \
         last_uptime INT NOT NULL DEFAULT 0,\
-        last_epoch INT NOT NULL DEFAULT 0  \
+        last_epoch INT NOT NULL DEFAULT 0, \
+        os_boot TEXT NOT NULL DEFAULT '' \
         );",
                        NULL, NULL, &err);
     if (res != SQLITE_OK) {
@@ -432,9 +433,9 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     prepare("DELETE FROM channel_messages WHERE rowid=?;", &deleteCanonRowidStmt);
 
-    prepare("select boot_id, last_uptime, last_epoch from time_state where id=1;", &timeStateReadStmt);
-    prepare("INSERT OR REPLACE INTO time_state (id, boot_id, boot_epoch, last_uptime, last_epoch) "
-            "VALUES(1, ?, ?, ?, ?);",
+    prepare("select boot_id, last_uptime, last_epoch, os_boot from time_state where id=1;", &timeStateReadStmt);
+    prepare("INSERT OR REPLACE INTO time_state (id, boot_id, boot_epoch, last_uptime, last_epoch, os_boot) "
+            "VALUES(1, ?, ?, ?, ?, ?);",
             &timeStateWriteStmt);
 
     prepare("select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages;", &restampChannelStmt);
@@ -470,11 +471,16 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 void SfppStore::initTimeState()
 {
     prevBootId = prevLastUptime = prevLastEpoch = 0;
+    prevOsBoot.clear();
+    osBoot = sfppOsBootId();
     sqlite3_reset(timeStateReadStmt);
     if (sqlite3_step(timeStateReadStmt) == SQLITE_ROW) {
         prevBootId = (uint32_t)sqlite3_column_int64(timeStateReadStmt, 0);
         prevLastUptime = (uint32_t)sqlite3_column_int64(timeStateReadStmt, 1);
         prevLastEpoch = (uint32_t)sqlite3_column_int64(timeStateReadStmt, 2);
+        const unsigned char *text = sqlite3_column_text(timeStateReadStmt, 3);
+        if (text != nullptr)
+            prevOsBoot = (const char *)text;
     }
     sqlite3_reset(timeStateReadStmt);
 
@@ -494,6 +500,7 @@ void SfppStore::writeTimeState()
     sqlite3_bind_int64(timeStateWriteStmt, 2, (sqlite3_int64)bootEpoch);
     sqlite3_bind_int64(timeStateWriteStmt, 3, (sqlite3_int64)lastSeenUptime);
     sqlite3_bind_int64(timeStateWriteStmt, 4, (sqlite3_int64)lastSeenEpoch);
+    sqlite3_bind_text(timeStateWriteStmt, 5, osBoot.c_str(), (int)osBoot.size(), SQLITE_TRANSIENT);
     sqlite3_step(timeStateWriteStmt);
     sqlite3_reset(timeStateWriteStmt);
 }
@@ -549,10 +556,17 @@ bool SfppStore::timeFromAge(uint32_t heardAgo, RowTime &out) const
     out = nowTime();
     if (heardAgo > configuredRetentionS() + kTimeMarginS)
         return false; // an age past the retention horizon (with the clock margin) is not plausible
-    if (heardAgo > out.stamp)
-        return false; // an age that would put the object before its own basis is not plausible
-    out.stamp -= heardAgo;
     out.margin = 0;
+    if (heardAgo <= out.stamp) {
+        out.stamp -= heardAgo;
+        return true;
+    }
+    if (out.basis == kTimeBasisEpoch)
+        return false; // an epoch before 1970 is not plausible
+    // Older than this OS boot: keep it as its age when the boot began.
+    out.basis = kTimeBasisAge;
+    out.stamp = heardAgo - out.stamp;
+    out.boot_id = 0;
     return true;
 }
 
@@ -625,7 +639,8 @@ uint32_t SfppStore::storedAgeS(const RowTime &t) const
 void SfppStore::restampPreviousBoot()
 {
     const uint32_t nowUptime = sfppUptimeSecs();
-    const bool continuousBoot = prevLastUptime > 0 && nowUptime >= prevLastUptime;
+    // A daemon restart within the same OS boot keeps its uptime base; a new OS boot never does.
+    const bool continuousBoot = prevLastUptime > 0 && nowUptime >= prevLastUptime && prevOsBoot == osBoot;
     const bool downKnown = bootEpoch > 0 && prevLastEpoch > 0 && bootEpoch >= prevLastEpoch;
     const uint32_t down = downKnown ? bootEpoch - prevLastEpoch : 0;
 
@@ -661,9 +676,10 @@ void SfppStore::restampPreviousBoot()
             const uint32_t total = ageAtEnd > UINT32_MAX - down ? UINT32_MAX : ageAtEnd + down;
 
             // An unknown gap widens the margin to the retention horizon, never past it.
-            const uint32_t extra = downKnown ? 0 : kRetentionS;
+            const uint32_t horizon = configuredRetentionS();
+            const uint32_t extra = downKnown ? 0 : horizon;
             const uint32_t widened = old.margin > UINT32_MAX - extra ? UINT32_MAX : old.margin + extra;
-            next.margin = widened > kRetentionS ? kRetentionS : widened;
+            next.margin = widened > horizon ? horizon : widened;
             next.boot_id = 0;
             if (bootEpoch > 0) {
                 next.basis = kTimeBasisEpoch;
@@ -738,6 +754,17 @@ void SfppStore::healBootRelativeTimestamps()
     heal(restampChannelStmt, updateChannelTimeStmt);
     heal(restampScratchStmt, updateScratchTimeStmt);
     heal(restampDirectStmt, updateDirectTimeStmt);
+
+    // Settled entries made before the clock arrived become epoch too, and can now outlive a restart.
+    for (auto &row : settled) {
+        if (row.time.basis == kTimeBasisEpoch)
+            continue;
+        const RowAge age = rowAge(row.time);
+        row.time.basis = kTimeBasisEpoch;
+        row.time.stamp = age.age < nowEpoch ? nowEpoch - age.age : 0;
+        row.time.boot_id = 0;
+        persistSettled(row);
+    }
 }
 
 void SfppStore::trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len)
@@ -919,7 +946,8 @@ void SfppStore::loadSettled()
         row.time.boot_id = (uint32_t)sqlite3_column_int64(settledLoadStmt, 7);
         row.time.margin = (uint32_t)sqlite3_column_int64(settledLoadStmt, 8);
         row.reason = (SettledReason)sqlite3_column_int(settledLoadStmt, 9);
-        if (storedAgeS(row.time) >= configuredRetentionS()) {
+        // Only an epoch stamp ages across a restart; an older store may hold others.
+        if (row.time.basis != kTimeBasisEpoch || storedAgeS(row.time) >= configuredRetentionS()) {
             drop.push_back(rowid);
             continue;
         }

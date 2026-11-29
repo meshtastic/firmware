@@ -2510,6 +2510,41 @@ void test_unopenable_database_disables_sfpp_and_keeps_running()
     TEST_ASSERT_EQUAL_UINT(0, testRouter->sent.size());
 }
 
+// Without a clock, a recovered object older than this OS boot is kept as its age when the boot began,
+// not refused as implausible.
+void test_object_older_than_the_boot_is_dated_without_a_clock()
+{
+    setTestClock(RTCQualityNone, 0, 600); // up ten minutes, no clock
+    recreateModule();
+    SfppStore::RowTime t;
+    TEST_ASSERT_TRUE(testSfpp->testStore().timeFromAge(40000, t));
+    TEST_ASSERT_EQUAL_UINT8(2, t.basis); // the age at the restart that stamped it
+    TEST_ASSERT_EQUAL_UINT32(40000, testSfpp->testStore().rowAge(t).age);
+}
+
+// A settled entry read back from disk with a boot-relative stamp is dropped: only an epoch stamp ages
+// correctly across a restart, and a store written before that rule may still hold one.
+void test_boot_relative_settled_entry_on_disk_is_not_loaded()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    TEST_ASSERT_TRUE(ingestOneText("disk root"));
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+
+    const pinsketch::Element id = 0x2202;
+    SfppStore::RowTime epochTime = testSfpp->testStore().nowTime();
+    testSfpp->testStore().settleHole(root.data(), root.size(), id, 31, SfppStore::SettledReason::Quarantined, epochTime);
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db, "update settled set time_basis=1;", nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    recreateModule();
+    TEST_ASSERT_FALSE(testSfpp->testStore().hasSettledHole(root.data(), root.size(), id, SfppStore::SettledReason::Quarantined));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -2580,6 +2615,8 @@ void setup()
     RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
     RUN_TEST(test_sfpp_schedule_clock_is_monotonic);
     RUN_TEST(test_unopenable_database_disables_sfpp_and_keeps_running);
+    RUN_TEST(test_object_older_than_the_boot_is_dated_without_a_clock);
+    RUN_TEST(test_boot_relative_settled_entry_on_disk_is_not_loaded);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

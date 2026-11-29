@@ -120,7 +120,7 @@ class SfppStore
     };
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
-    static constexpr int kSchemaVersion = 7;
+    static constexpr int kSchemaVersion = 8;
 
     SfppStore() = default;
     ~SfppStore();
@@ -306,6 +306,8 @@ class SfppStore
     uint32_t prevLastEpoch = 0;
     uint32_t lastSeenUptime = 0;
     uint32_t lastSeenEpoch = 0;
+    std::string osBoot;     // this OS boot's kernel boot id
+    std::string prevOsBoot; // the one time_state last recorded
 };
 
 #endif
