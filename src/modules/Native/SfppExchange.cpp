@@ -120,17 +120,18 @@ static uint32_t peerWindowSeconds(const sfppsr::AdvertScope &scope)
     return hours * 60 * 60;
 }
 
-// Window-aware: at least the window's own count up to 48, so a quiet archive with a large window
+// Window-aware: at least the window's own count up to the signed ceiling, so a quiet archive with a large window
 // still advertises a sketch that can carry a real difference. Write-driven is the older rule.
 static uint32_t advertCapacity(uint32_t writes, uint32_t windowCount)
 {
     uint32_t capacity = (writes * 3 + 1) / 2; // ceil(1.5 x writes)
+    const uint32_t ceiling = (uint32_t)sfppsr::maxAdvertCapacity();
     if (portduino_config.sfpp_window_capacity)
-        capacity = std::max(writes, std::min<uint32_t>(windowCount, sfppsr::kMaxSketchCapacity));
+        capacity = std::max(writes, std::min<uint32_t>(windowCount, ceiling));
     if (capacity < 4)
         capacity = 4;
-    if (capacity > sfppsr::kMaxSketchCapacity)
-        capacity = sfppsr::kMaxSketchCapacity;
+    if (capacity > ceiling)
+        capacity = ceiling;
     return capacity;
 }
 

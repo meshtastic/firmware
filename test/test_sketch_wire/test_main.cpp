@@ -1,6 +1,9 @@
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
 #include "modules/Native/SfppFrame.h"
 #include "modules/Native/SketchWire.h"
+#include "platform/portduino/PortduinoGlue.h"
+
+#include <pb_encode.h>
 
 #include <unity.h>
 #include <vector>
@@ -613,6 +616,48 @@ void test_fieldsBelongingToAnotherTypeAreRefused()
     TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, wanted));
 }
 
+// The encoded Data around an SF++ body once signed: portnum, payload, the bitfield every originated
+// packet carries, and the 64-byte signature, plus the packet header.
+static size_t signedPacketBytes(const meshtastic_StoreForwardPlusPlus &msg)
+{
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    data.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    data.payload.size =
+        pb_encode_to_bytes(data.payload.bytes, sizeof(data.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    data.has_bitfield = true;
+    data.bitfield = 0xFF;
+    data.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+    size_t size = 0;
+    TEST_ASSERT_TRUE(pb_get_encoded_size(&size, &meshtastic_Data_msg, &data));
+    return size + MESHTASTIC_HEADER_LENGTH;
+}
+
+// The largest advert this node sends and its fullest listing page, every optional field at its widest,
+// still fit one LoRa frame once signed; one more sketch slot would not.
+void test_largest_advert_and_fullest_listing_page_fit_signed()
+{
+    const size_t capacity = sfppsr::maxAdvertCapacity();
+    TEST_ASSERT_TRUE(capacity >= 4);
+    sfppsr::AdvertScope scope = aStoreScope();
+    scope.storeSize = UINT32_MAX;
+    scope.pacingCode = 7;
+    meshtastic_StoreForwardPlusPlus advert;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summaryOf(0, 64, capacity), advert, 0xFFFFu, 0x7Fu, 0xFFFFu));
+    advert.sr_count = UINT32_MAX;
+    advert.sr_checksum = UINT64_MAX;
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(advert));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summaryOf(0, 64, capacity + 1), advert, 0xFFFFu, 0x7Fu, 0xFFFFu));
+    advert.sr_count = UINT32_MAX;
+    advert.sr_checksum = UINT64_MAX;
+    TEST_ASSERT_GREATER_THAN_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(advert));
+
+    portduino_config.sfpp_max_ids_per_frame = sfppsr::kMaxShortIds;
+    const std::vector<Element> ids(sfppsr::maxShortIdsPerFrame(), 0xFFFFFFFFu);
+    meshtastic_StoreForwardPlusPlus page;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(ids, 254, 255, page, sfppframe::kMaxAgeS, 0xFFFFu));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(page));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -659,6 +704,7 @@ void setup()
     RUN_TEST(test_largest_advert_sketch_fits_one_payload);
     RUN_TEST(test_advert_scope_round_trips_in_field_nine);
     RUN_TEST(test_legacy_bucket_advert_is_not_parseable);
+    RUN_TEST(test_largest_advert_and_fullest_listing_page_fit_signed);
 
     exit(UNITY_END());
 }

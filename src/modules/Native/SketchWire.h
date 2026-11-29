@@ -27,9 +27,13 @@ namespace sfppsr
 // version it does not implement; zero is invalid, not a default.
 constexpr uint32_t kDerivationVersion = 4; // 2: no bucket on the wire; 3: no root; 4: per content class
 
-// The largest sketch an advert may carry: a whole window in one frame.
+// The largest sketch an advert may carry on the wire; a parse accepts up to this.
 constexpr size_t kMaxSketchCapacity = 48;
 constexpr size_t kMaxSketchBytes = 4 * kMaxSketchCapacity;
+
+// The largest capacity this node sends: its advert, every optional field at its widest, still fits
+// the signed frame body, so a Strict peer can verify it.
+size_t maxAdvertCapacity();
 
 // The advert's own schema version, packed into the scope's low three bits. Zero is not a version.
 constexpr uint8_t kAdvertSchemaVersion = 3; // 2: no root on the wire; 3: wider store size, pacing class
@@ -81,7 +85,7 @@ constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kNotHeldType =
 constexpr size_t kMaxShortIds = 40;
 
 // The configured short IDs per listing or item-request frame, clamped to the range the YAML knob
-// accepts. Parsing still accepts up to kMaxShortIds, so a peer's larger frames remain readable.
+// accepts and to what a signed frame body holds. Parsing still accepts up to kMaxShortIds.
 constexpr size_t kMinShortIdsPerFrame = 4;
 size_t maxShortIdsPerFrame();
 

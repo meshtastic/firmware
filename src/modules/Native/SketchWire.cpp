@@ -5,17 +5,72 @@
 
 #include <algorithm>
 #include <cstring>
+#include <pb_encode.h>
 
 namespace sfppsr
 {
 
+namespace
+{
+
+bool fitsSignedBody(const meshtastic_StoreForwardPlusPlus &msg)
+{
+    size_t size = 0;
+    // One byte under the item-frame body budget: the Data bitfield at its widest (0xFF) takes a
+    // two-byte varint, one more than the item-frame envelope assumes.
+    return pb_get_encoded_size(&size, &meshtastic_StoreForwardPlusPlus_msg, &msg) && size + 1 <= sfppframe::kMaxFrameBodyBytes;
+}
+
+// The fullest listing page, every field at its widest, that still fits the signed frame body.
+size_t signedShortIdsPerFrame()
+{
+    static const size_t count = [] {
+        for (size_t n = kMaxShortIds; n > kMinShortIdsPerFrame; n--) {
+            const std::vector<pinsketch::Element> ids(n, 0xFFFFFFFFu);
+            meshtastic_StoreForwardPlusPlus msg;
+            if (buildEnumProvide(ids, 254, 255, msg, sfppframe::kMaxAgeS, 0xFFFFu) && fitsSignedBody(msg))
+                return n;
+        }
+        return kMinShortIdsPerFrame;
+    }();
+    return count;
+}
+
+} // namespace
+
+size_t maxAdvertCapacity()
+{
+    static const size_t capacity = [] {
+        for (size_t c = kMaxSketchCapacity; c > 1; c--) {
+            BucketSummary summary(c);
+            summary.add(1, 1);
+            AdvertScope scope;
+            scope.retentionHours = 72;
+            scope.windowEighths = 7;
+            scope.storeSize = UINT32_MAX;
+            scope.pacingCode = 7;
+            meshtastic_StoreForwardPlusPlus msg;
+            if (!buildWindowAdvert(scope, summary, msg, 0xFFFFu, 0x7Fu, 0xFFFFu))
+                continue;
+            // Every optional field at its widest: the count and checksum cost their full varints.
+            msg.sr_count = UINT32_MAX;
+            msg.sr_checksum = UINT64_MAX;
+            if (fitsSignedBody(msg))
+                return c;
+        }
+        return (size_t)1;
+    }();
+    return capacity;
+}
+
 size_t maxShortIdsPerFrame()
 {
     const uint32_t configured = portduino_config.sfpp_max_ids_per_frame;
+    const size_t limit = signedShortIdsPerFrame();
     if (configured < kMinShortIdsPerFrame)
         return kMinShortIdsPerFrame;
-    if (configured > kMaxShortIds)
-        return kMaxShortIds;
+    if (configured > limit)
+        return limit;
     return configured;
 }
 

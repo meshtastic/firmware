@@ -1939,10 +1939,22 @@ void test_corruptScratchRowIsNotPromoted()
 uint32_t finishPull(TestSfppModule *requester, NodeNum node, const meshtastic_MeshPacket &request)
 {
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-    std::vector<meshtastic_MeshPacket> provide = drainAuthorityOne(2000);
-    TEST_ASSERT_EQUAL_UINT(1, provide.size());
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, decodeSfpp(provide[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(requester, node, provide[0]));
+    // A listing may span several pages, sized from the signed frame budget; deliver every page.
+    uint32_t total = 1;
+    uint32_t pages = 0;
+    for (uint32_t guard = 0; guard < 16 && pages < total; guard++) {
+        for (const auto &p : drainAuthorityOne(2000)) {
+            const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(p);
+            if (msg.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                continue;
+            if (pages == 0)
+                total = msg.sr_frame != 0 ? ((msg.sr_frame >> 8) & 0xFF) : 1;
+            TEST_ASSERT_TRUE(deliver(requester, node, p));
+            pages++;
+        }
+    }
+    TEST_ASSERT_GREATER_THAN_UINT32(0, pages);
+    TEST_ASSERT_EQUAL_UINT32(total, pages);
     std::vector<meshtastic_MeshPacket> item = stepPuller(requester, node);
     TEST_ASSERT_EQUAL_UINT(1, item.size());
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, item[0]));
@@ -2008,9 +2020,21 @@ void test_windowBudgetCapsServedFrames()
     std::vector<meshtastic_MeshPacket> initial = stepPuller(follower, FOLLOWER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, initial.size());
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, initial[0]));
-    std::vector<meshtastic_MeshPacket> provide = drainAuthorityOne(100);
-    TEST_ASSERT_EQUAL_UINT(1, provide.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide[0]));
+    // The 40-object listing spans several pages now that a page is sized to the signed budget.
+    uint32_t total = 1;
+    uint32_t pages = 0;
+    for (uint32_t guard = 0; guard < 8 && pages < total; guard++) {
+        for (const auto &p : drainAuthorityOne(100)) {
+            const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(p);
+            if (msg.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                continue;
+            if (pages == 0)
+                total = msg.sr_frame != 0 ? ((msg.sr_frame >> 8) & 0xFF) : 1;
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+            pages++;
+        }
+    }
+    TEST_ASSERT_GREATER_THAN_UINT32(0, pages);
     std::vector<meshtastic_MeshPacket> wanted = stepPuller(follower, FOLLOWER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, wanted.size());
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, wanted[0]));
@@ -2738,7 +2762,8 @@ void test_consecutive_adverts_cover_the_whole_window()
     TEST_ASSERT_EQUAL_UINT32(sfppsr::kWholeSetBucket, parsed.scope.bucket);
 }
 
-// The sketch capacity follows the writes since the previous advert: c = clamp(ceil(1.5 x writes), 4, 48).
+// The sketch capacity follows the writes since the previous advert: c = clamp(ceil(1.5 x writes), 4,
+// the largest capacity a signed advert holds).
 void test_advert_capacity_follows_writes_and_caps_at_48()
 {
     ingestAuthority(8); // ceil(1.5 x 8) = 12
@@ -2747,8 +2772,8 @@ void test_advert_capacity_follows_writes_and_caps_at_48()
     // Nothing written since: the floor.
     TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runAuthorityOnce()).message.size);
 
-    ingestAuthority(40); // 1.5 x 40 = 60, capped to 48
-    TEST_ASSERT_EQUAL_UINT(48 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    ingestAuthority(40); // 1.5 x 40 = 60, capped to the signed ceiling
+    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity() * 4, decodeSfpp(runAuthorityOnce()).message.size);
 }
 
 // The new advert carries the packed scope in field 9, declares the store, and omits sr_version.
@@ -2775,14 +2800,14 @@ void test_new_advert_carries_scope_and_no_sr_version()
 void test_whole_window_sketch_over_capacity_falls_back_to_listing()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(60); // ceil(1.5 x 60) caps at 48
+    ingestAuthority(60); // ceil(1.5 x 60) caps at the signed ceiling
     buildFollowerFromCopy();
     TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
 
     const meshtastic_MeshPacket advert = runAuthorityOnce();
     sfppsr::Advert parsed;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(advert), parsed));
-    TEST_ASSERT_EQUAL_UINT(48, parsed.sketch.capacity());
+    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity(), parsed.sketch.capacity());
     TEST_ASSERT_GREATER_THAN_UINT32(parsed.sketch.capacity(), parsed.count);
 
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
@@ -2797,7 +2822,7 @@ void test_whole_window_sketch_over_capacity_falls_back_to_listing()
 void test_whole_window_sketch_resolves_one_four_sixteen_and_forty_eight()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    for (uint32_t missing : {1u, 4u, 16u, 48u}) {
+    for (uint32_t missing : {1u, 4u, 16u, (uint32_t)sfppsr::maxAdvertCapacity()}) {
         ingestAuthority(missing);
         delete follower;
         buildFollowerFromCopy();
@@ -2855,14 +2880,20 @@ void test_item_in_flight_is_not_requested_twice_across_the_window()
 void test_split_or_fallback_skips_requested_and_held_items()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(48);
+    portduino_config.sfpp_max_ids_per_frame = 8; // several request frames, still inside one advert's sketch
+    ingestAuthority(28);
     buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 44)); // four held, forty-four missing
+    const uint32_t missing = 20;
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, missing)); // eight held, twenty missing
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(sfppsr::maxAdvertCapacity(), missing);
 
     const meshtastic_MeshPacket advert = runAuthorityOnce();
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(follower, FOLLOWER_NODE, 2); // 40, then 4
-    TEST_ASSERT_EQUAL_UINT(2, requests.size());
+    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    const uint32_t requestFrames = (missing + (uint32_t)perFrame - 1) / (uint32_t)perFrame;
+    TEST_ASSERT_GREATER_THAN_UINT32(1, requestFrames);
+    std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(follower, FOLLOWER_NODE, requestFrames);
+    TEST_ASSERT_EQUAL_UINT(requestFrames, requests.size());
 
     std::vector<pinsketch::Element> asked;
     for (const auto &request : requests) {
@@ -2873,14 +2904,15 @@ void test_split_or_fallback_skips_requested_and_held_items()
     }
     std::sort(asked.begin(), asked.end());
     asked.erase(std::unique(asked.begin(), asked.end()), asked.end());
-    TEST_ASSERT_EQUAL_UINT32(44, asked.size());
+    TEST_ASSERT_EQUAL_UINT32(missing, asked.size());
 
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readAllShortIds(dirA, ids));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 0, 40, 0, 2)));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 40, ids.size() - 40, 1, 2)));
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 0, perFrame, 0, 2)));
+    TEST_ASSERT_TRUE(
+        deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, perFrame, ids.size() - perFrame, 1, 2)));
 
     TEST_ASSERT_EQUAL_UINT32(
         0, countType(stepPuller(follower, FOLLOWER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST));
@@ -3799,8 +3831,8 @@ void test_quietArchiveAdvertisesASketchSizedToItsWindow()
     TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runAuthorityOnce()).message.size);
     TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runAuthorityOnce()).message.size); // no writes since
 
-    ingestAuthority(40); // 60 in the window, capped to 48
-    TEST_ASSERT_EQUAL_UINT(48 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    ingestAuthority(40); // 60 in the window, capped to the signed ceiling
+    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity() * 4, decodeSfpp(runAuthorityOnce()).message.size);
 
     portduino_config.sfpp_window_capacity = false;
     TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runAuthorityOnce()).message.size);
