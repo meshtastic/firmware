@@ -331,6 +331,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
             summaryChanged = !entry.summaryKnown || entry.advertCount != advert.count || entry.advertChecksum != advert.checksum;
             entry.advertCount = advert.count;
             entry.advertChecksum = advert.checksum;
+            entry.advertSketch = advert.sketch;
             entry.summaryKnown = true;
             entry.signatureOverhead = advert.signatureOverhead;
         }
@@ -1000,27 +1001,48 @@ void StoreForwardPlusPlusModule::pumpLedger()
 void StoreForwardPlusPlusModule::settleQuarantinedHoles()
 {
     const uint32_t nowMs = Time::getMillis();
-    sfppledger::DueRequest due;
-    while (ledger_.takeUnsettledQuarantined(nowMs, due)) {
-        // Fold the hole into the local set as matched. The peer's advert checksum less the local
-        // checksum is the missing contribution when this hole is the only difference.
-        const SharedWindow window = sharedWindowWith(due.peer, due.root);
-        uint64_t contribution = 0;
-        for (const auto &entry : enumPeerScopes) {
-            if (entry.peer != due.peer || memcmp(entry.root, due.root, SFPP_HASH_SIZE) != 0 || !entry.summaryKnown)
+    auto knownScope = [&](uint32_t peer, const uint8_t *root) -> const EnumPeerScope * {
+        for (const auto &entry : enumPeerScopes)
+            if (entry.peer == peer && entry.summaryKnown && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0)
+                return &entry;
+        return nullptr;
+    };
+
+    std::vector<sfppledger::DueRequest> pending;
+    ledger_.collectQuarantined(nowMs, pending);
+    std::vector<uint32_t> sources;
+    std::vector<pinsketch::Element> difference;
+    for (const auto &due : pending) {
+        if (store_.hasSettledHole(due.root, SFPP_HASH_SIZE, due.id, SfppStore::SettledReason::Quarantined))
+            continue; // already folded
+        ledger_.sourcesFor(due.root, due.id, sources);
+        for (uint32_t peer : sources) {
+            const EnumPeerScope *known = knownScope(peer, due.root);
+            if (known == nullptr || known->advertSketch.capacity() == 0)
                 continue;
-            sfppsr::BucketSummary local(8);
-            if (store_.buildWindowSummary(due.root, SFPP_HASH_SIZE, 8, window.windowS, window.marginS, local))
-                contribution = entry.advertChecksum ^ local.checksum();
+            const uint32_t ownW = configuredWindowHours() * 60 * 60;
+            const uint32_t peerW = peerWindowSeconds(known->scope);
+            if (peerW > ownW)
+                continue; // its advert covers more than we compare, so one XOR is not one object
+            const AgeWindow window = windowAges(peerW, kTimeMarginS);
+            const uint32_t capacity = known->advertSketch.capacity();
+            sfppsr::BucketSummary local(capacity);
+            store_.buildWindowSummary(due.root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
+            if (local.count() + 1 != known->advertCount)
+                continue;
+            difference.clear();
+            if (!local.difference(known->advertSketch, difference) || difference.size() != 1 || difference[0] != due.id)
+                continue; // another difference rides along; settling now would hide it
+            SfppStore::RowTime time = store_.nowTime();
+            if (time.stamp > due.ageS)
+                time.stamp -= due.ageS;
+            else
+                time.stamp = 0;
+            time.margin = 0;
+            store_.settleHole(due.root, SFPP_HASH_SIZE, due.id, known->advertChecksum ^ local.checksum(),
+                              SfppStore::SettledReason::Quarantined, time);
             break;
         }
-        SfppStore::RowTime time = store_.nowTime();
-        if (time.stamp > due.ageS)
-            time.stamp -= due.ageS;
-        else
-            time.stamp = 0;
-        time.margin = 0;
-        store_.settleHole(due.root, SFPP_HASH_SIZE, due.id, contribution, SfppStore::SettledReason::Quarantined, time);
     }
 
     // A hole a new source revived is no longer settled; a listing hole has no settled entry.

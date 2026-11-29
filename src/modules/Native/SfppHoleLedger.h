@@ -32,7 +32,6 @@ struct Hole {
     uint32_t inFlightPeer = 0;
     bool revived = false;          // a quarantined hole reopens for a new source once
     bool revivedOnSummary = false; // a listing hole reopens once for a changed peer summary
-    bool settled = false;          // the store already counts this quarantined hole as matched
 };
 
 // The request the ledger wants sent now.
@@ -107,9 +106,12 @@ class HoleLedger
     // A quarantined hole counts as matched when summaries are compared.
     bool quarantined(const uint8_t *root, pinsketch::Element id) const;
 
-    // Hands out each newly quarantined object hole once so the store can settle it. A listing hole
-    // has no ID to settle.
-    bool takeUnsettledQuarantined(uint32_t nowMs, DueRequest &out);
+    // Every quarantined object hole, so the store can settle the ones that are its only difference.
+    // A listing hole has no ID to settle.
+    void collectQuarantined(uint32_t nowMs, std::vector<DueRequest> &out) const;
+
+    // The peers that offered this hole; the store settles against one whose summary proves it.
+    void sourcesFor(const uint8_t *root, pinsketch::Element id, std::vector<uint32_t> &out) const;
 
     // Reopens a quarantined listing hole once when its peer advertises a different summary.
     bool reviveQuarantinedOnSummary(const uint8_t *root, pinsketch::Element id, uint32_t nowMs);

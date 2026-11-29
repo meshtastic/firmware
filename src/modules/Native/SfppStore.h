@@ -80,7 +80,7 @@ class SfppStore
     };
 
     // Why a hash is settled: deliberately gone, or a hole no source can serve.
-    enum class SettledReason : uint8_t { Evicted, Quarantined, Poisoned };
+    enum class SettledReason : uint8_t { Evicted, Quarantined };
     struct SettledRef {
         uint8_t root[SFPP_HASH_SIZE];
         pinsketch::Element id;
@@ -118,6 +118,7 @@ class SfppStore
     void settleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, uint64_t checksum,
                     SettledReason reason, const RowTime &time);
     void unsettleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason);
+    bool hasSettledHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason) const;
     void collectSettledQuarantined(std::vector<SettledRef> &out) const;
     uint32_t countCanonObjects(const uint8_t *root_hash, size_t root_hash_len);
     std::vector<ObjectRow> collectWindowObjectsByShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id,

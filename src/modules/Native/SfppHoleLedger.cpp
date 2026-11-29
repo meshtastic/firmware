@@ -78,7 +78,6 @@ bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t s
     if (hole->state == HoleState::Quarantined && !hole->revived) {
         hole->state = HoleState::Open;
         hole->revived = true;
-        hole->settled = false;
         hole->nextRetryMs = nowMs + backoffMs(hole->attempts); // the same backoff, not a reset
     }
     return true;
@@ -375,19 +374,29 @@ bool HoleLedger::reviveQuarantinedOnSummary(const uint8_t *root, pinsketch::Elem
     return true;
 }
 
-bool HoleLedger::takeUnsettledQuarantined(uint32_t nowMs, DueRequest &out)
+void HoleLedger::collectQuarantined(uint32_t nowMs, std::vector<DueRequest> &out) const
 {
-    for (auto &hole : holes_) {
-        if (hole.state != HoleState::Quarantined || hole.settled || hole.id == kListingId)
+    out.clear();
+    for (const auto &hole : holes_) {
+        if (hole.state != HoleState::Quarantined || hole.id == kListingId)
             continue;
-        hole.settled = true;
-        memcpy(out.root, hole.root, SFPP_HASH_SIZE);
-        out.id = hole.id;
-        out.peer = hole.sources.empty() ? 0 : hole.sources.front().peer;
-        out.ageS = ageS(hole, nowMs);
-        return true;
+        DueRequest due;
+        memcpy(due.root, hole.root, SFPP_HASH_SIZE);
+        due.id = hole.id;
+        due.peer = hole.sources.empty() ? 0 : hole.sources.front().peer;
+        due.ageS = ageS(hole, nowMs);
+        out.push_back(due);
     }
-    return false;
+}
+
+void HoleLedger::sourcesFor(const uint8_t *root, pinsketch::Element id, std::vector<uint32_t> &out) const
+{
+    out.clear();
+    const Hole *hole = find(root, id);
+    if (hole == nullptr)
+        return;
+    for (const auto &source : hole->sources)
+        out.push_back(source.peer);
 }
 
 void HoleLedger::expire(uint32_t nowMs, uint32_t windowS)

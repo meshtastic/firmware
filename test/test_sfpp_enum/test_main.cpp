@@ -861,6 +861,33 @@ meshtastic_StoreForwardPlusPlus decodeSfpp(const meshtastic_MeshPacket &p)
     return msg;
 }
 
+// A text under another channel key, sent by `from` to `target`: the target's pull refuses it and
+// strikes every ID it carried.
+void deliverForeignText(TestSfppModule *target, NodeNum targetNode, NodeNum from)
+{
+    meshtastic_MeshPacket foreign = makeText(SENDER_NODE, 0x7300, "poison", agedNow());
+    uint8_t cipher[256];
+    const size_t len = pb_encode_to_bytes(cipher, sizeof(cipher), &meshtastic_Data_msg, &foreign.decoded);
+    CryptoKey otherKey = channels.getKey(0);
+    otherKey.bytes[0] ^= 0xFF;
+    crypto->setKey(otherKey);
+    crypto->encryptPacket(SENDER_NODE, 0x7300, len, cipher);
+
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames));
+    for (const auto &msg : frames) {
+        meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+        p.from = from;
+        p.to = targetNode;
+        p.channel = 0;
+        p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+        p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
+                                                    &meshtastic_StoreForwardPlusPlus_msg, &msg);
+        TEST_ASSERT_TRUE(deliver(target, targetNode, p));
+    }
+}
+
 meshtastic_MeshPacket runAuthorityOnce()
 {
     myNodeInfo.my_node_num = AUTHORITY_NODE;
@@ -4732,6 +4759,103 @@ void test_hash_mismatch_strikes_its_source()
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retry[0]).sfpp_message_type);
 }
 
+// A hole decoded from a sketch carries no age of its own; folding it must still count it in the
+// window, whatever the near edge is, or the same advert keeps finding the same difference.
+void test_sketch_quarantined_hole_is_folded_into_the_window()
+{
+    portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text);
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
+    const sfppledger::Hole *hole = follower->testLedger().find(root, wantedId);
+    TEST_ASSERT_NOT_NULL(hole);
+    TEST_ASSERT_EQUAL_UINT32(0, hole->ageAtSeenS); // a sketch names an ID, not an age
+
+    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
+
+    // The next tick folds it at its zero age: it must count whatever the window's near edge is.
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60 - 300;
+    sfppsr::BucketSummary folded(8);
+    TEST_ASSERT_TRUE(follower->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, 300, folded));
+    TEST_ASSERT_EQUAL_UINT32(3, folded.count());
+
+    // The same advert now agrees: no listing and no request.
+    const meshtastic_MeshPacket again = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, again));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().size()); // only the object hole remains
+}
+
+// A settled hole must not absorb a second, count-neutral difference: the other peer-only object
+// still has to be decoded and requested, not lost behind the one folded ID.
+void test_settled_hole_does_not_hide_a_second_difference()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));               // the follower lacks the newest object
+    ingestOn(follower, FOLLOWER_NODE, 0x61000001, "follower only"); // and holds one the authority lacks
+    const pinsketch::Element holeId = shortIdFor(ingested.back().id, ingested.back().text);
+
+    // The listing finds the missing object; leave its item request in flight.
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(listing[0]).sfpp_message_type);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, provides.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    std::vector<meshtastic_MeshPacket> wanted = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, wanted.size());
+    TEST_ASSERT_TRUE(containsId(listedIds(wanted), holeId));
+
+    // The authority gains a second object the follower lacks while the hole is in flight, so this
+    // advert starts no listing for it.
+    ingestOn(authority, AUTHORITY_NODE, 0x61000002, "authority only");
+    const pinsketch::Element secondId = shortIdFor(0x61000002, "authority only");
+    const meshtastic_MeshPacket withSecond = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, withSecond));
+
+    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, holeId));
+
+    // Folding here would make count and checksum agree and lose the second object, so it must not
+    // happen: the local set still has three objects against the peer's four.
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60 - 300;
+    sfppsr::BucketSummary summary(48);
+    TEST_ASSERT_TRUE(follower->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 48, WINDOW_S, 300, summary));
+    TEST_ASSERT_EQUAL_UINT32(3, summary.count());
+
+    // The next advert still differs; the listing names the second object and it is requested.
+    const meshtastic_MeshPacket again = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, again));
+    std::vector<meshtastic_MeshPacket> listAgain = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listAgain.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(listAgain[0]).sfpp_message_type);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listAgain[0]));
+    std::vector<meshtastic_MeshPacket> provideAgain = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, provideAgain.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provideAgain[0]));
+    std::vector<meshtastic_MeshPacket> wantedAgain = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, wantedAgain.size());
+    TEST_ASSERT_TRUE(containsId(listedIds(wantedAgain), secondId));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -4855,6 +4979,8 @@ void setup()
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_request_for_another_class_is_not_served);
     RUN_TEST(test_hash_mismatch_strikes_its_source);
+    RUN_TEST(test_sketch_quarantined_hole_is_folded_into_the_window);
+    RUN_TEST(test_settled_hole_does_not_hide_a_second_difference);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);
     RUN_TEST(test_resurrection_is_suppressed);

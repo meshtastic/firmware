@@ -35,6 +35,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testChannelTexts(uint8_t hash) const { return channelTexts[hash]; }
     uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
     uint32_t testSketchSkips() const { return enumSketchSkips; }
+    sfppledger::HoleLedger &testLedger() { return ledger_; }
     const sfppledger::HoleLedger &testLedger() const { return ledger_; }
     const sfpplink::PeerLinks &testPeerLinks() const { return peerLinks_; }
     size_t testPullsInFlight() const { return pulls_.size(); }
@@ -293,6 +294,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint32_t lastDifference = 0; // the last difference observed with this peer, 0 when unknown
         uint32_t advertCount = 0;    // the summary its last advert carried
         uint64_t advertChecksum = 0;
+        pinsketch::Sketch advertSketch; // the set that summary describes, to verify a fold
         bool summaryKnown = false;
         uint32_t signatureOverhead = 0; // from its last advert: 0 accepts unsigned
     };

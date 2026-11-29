@@ -755,6 +755,14 @@ void SfppStore::unsettleHole(const uint8_t *root_hash, size_t root_hash_len, pin
                   settled.end());
 }
 
+bool SfppStore::hasSettledHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason) const
+{
+    for (const auto &row : settled)
+        if (row.id == id && row.reason == reason && memcmp(row.root, root_hash, root_hash_len) == 0)
+            return true;
+    return false;
+}
+
 void SfppStore::collectSettledQuarantined(std::vector<SettledRef> &out) const
 {
     out.clear();
@@ -934,11 +942,13 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
     }
     sqlite3_reset(windowSummaryStmt);
 
-    // Settled rows count as matched so a peer does not keep offering what was evicted.
+    // Settled rows count as matched so a peer does not keep offering what was evicted. A quarantined
+    // hole is young when it settles, so only the far edge can drop it, whatever the near edge is.
     for (const auto &row : settled) {
         if (memcmp(row.root, root_hash, root_hash_len) != 0)
             continue;
-        if (!rowWithinWindow(rowAge(row.time), windowS, marginS))
+        const RowAge age = rowAge(row.time);
+        if (row.reason == SettledReason::Quarantined ? age.age > windowS : !rowWithinWindow(age, windowS, marginS))
             continue;
         out.add(row.id, row.checksum);
     }
@@ -980,7 +990,8 @@ void SfppStore::collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash
     for (const auto &row : settled) {
         if (memcmp(row.root, root_hash, root_hash_len) != 0)
             continue;
-        if (!rowWithinWindow(rowAge(row.time), windowS, marginS))
+        const RowAge age = rowAge(row.time);
+        if (row.reason == SettledReason::Quarantined ? age.age > windowS : !rowWithinWindow(age, windowS, marginS))
             continue;
         out.push_back(row.id);
     }
