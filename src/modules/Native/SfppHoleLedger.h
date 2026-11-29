@@ -101,6 +101,9 @@ class HoleLedger
     // The object arrived: the hole is closed.
     void filled(const uint8_t *root, pinsketch::Element id);
 
+    // The request can never be answered: forget the hole instead of treating it as arrived.
+    void forget(const uint8_t *root, pinsketch::Element id);
+
     // The in-flight request made no progress by its deadline: back off, keep the hole. A source that
     // failed twice is struck while another source remains.
     void failed(const uint8_t *root, pinsketch::Element id, uint32_t nowMs);

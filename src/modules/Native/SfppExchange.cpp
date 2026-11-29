@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1121,9 +1122,9 @@ void StoreForwardPlusPlusModule::settlePullSend(SendOutcome outcome)
     const PullRequest pull = pulls_[index];
     pulls_.erase(pulls_.begin() + index);
     if (pull.listing)
-        ledger_.filled(pull.root, sfppledger::HoleLedger::kListingId);
+        ledger_.forget(pull.root, sfppledger::HoleLedger::kListingId);
     for (pinsketch::Element id : pull.ids)
-        ledger_.filled(pull.root, id);
+        ledger_.forget(pull.root, id);
 }
 
 // A refused send is not an attempt: its holes are due again at the next pacer slot.
@@ -1255,8 +1256,9 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
               [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     ids.clear();
     ages.clear();
+    std::unordered_set<pinsketch::Element> seen;
     for (const auto &entry : byAge) {
-        if (std::find(ids.begin(), ids.end(), entry.second) != ids.end())
+        if (!seen.insert(entry.second).second)
             continue;
         ids.push_back(entry.second);
         ages.push_back(entry.first);

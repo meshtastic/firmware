@@ -349,6 +349,11 @@ void HoleLedger::release(const uint8_t *root, pinsketch::Element id)
 
 void HoleLedger::filled(const uint8_t *root, pinsketch::Element id)
 {
+    forget(root, id);
+}
+
+void HoleLedger::forget(const uint8_t *root, pinsketch::Element id)
+{
     holes_.erase(std::remove_if(holes_.begin(), holes_.end(),
                                 [&](const Hole &hole) { return hole.id == id && memcmp(hole.root, root, SFPP_HASH_SIZE) == 0; }),
                  holes_.end());
