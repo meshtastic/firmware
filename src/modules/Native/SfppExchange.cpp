@@ -1313,6 +1313,11 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
             }
         }
         listedWindowS = std::min(ownW, peerW);
+        if (enumRequesterHasListing(mp.from, root, listedWindowS)) {
+            LOG_INFO("SFPP-ENUM listing_already_queued requester=0x%08x window=%u", mp.from, listedWindowS);
+            noteRequesterActivity(mp.from); // a repeat request refreshes the requester, not the pages
+            return;
+        }
         if (servedToAnother(root, 0, listedWindowS, mp.from, portduino_config.sfpp_listing_cooldown_s)) {
             LOG_INFO("SFPP-ENUM listing_cooldown skip requester=0x%08x window=%u", mp.from, listedWindowS);
             return; // the broadcast listing already went out for another requester
@@ -1342,8 +1347,12 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
 
     const size_t perFrame = sfppsr::maxShortIdsPerFrame();
     const size_t total = (ids.size() + perFrame - 1) / perFrame;
-    if (total == 0 || total > 255)
+    if (total == 0)
         return;
+    if (total > 255) {
+        signalListingTooLarge(mp, root, scope);
+        return;
+    }
 
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     for (size_t i = 0; i < total; i++) {
@@ -1358,11 +1367,30 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     }
     if (!frames.empty()) {
         // Broadcast, so every archive behind on this bucket can use the listing; paced per requester.
-        queueEnumFrames(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov", 0, mp.decoded.portnum);
-        if (wholeWindow)
-            noteServed(root, 0, listedWindowS, mp.from);
-        setIntervalFromNow(10);
+        const QueueResult queued =
+            queueEnumFrames(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov", 0, mp.decoded.portnum, listedWindowS);
+        if (queued == QueueResult::Truncated) {
+            signalListingTooLarge(mp, root, scope);
+            return;
+        }
+        if (queued == QueueResult::Queued) {
+            if (wholeWindow)
+                noteServed(root, 0, listedWindowS, mp.from);
+            setIntervalFromNow(10);
+        }
     }
+}
+
+// The listing cannot be sent in one request: say so in one addressed frame instead of asking the
+// requester to keep waiting for pages that never come.
+void StoreForwardPlusPlusModule::signalListingTooLarge(const meshtastic_MeshPacket &mp, const uint8_t *root,
+                                                       const sfppsr::Scope &scope)
+{
+    meshtastic_StoreForwardPlusPlus reply;
+    if (!sfppsr::buildListingTooLarge(reply, scope.contentClass))
+        return;
+    LOG_INFO("SFPP-ENUM listing_too_large requester=0x%08x", mp.from);
+    sendEnumMessage(reply, mp.from, "listing_too_large", scope, 0, mp.decoded.portnum);
 }
 
 // Answered with one broadcast advert for the class, at most once per listing cooldown whoever asks;
@@ -1491,11 +1519,24 @@ void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, 
 {
     if (mp.to != nodeDB->getNodeNum())
         return; // only the requester acts on it
-    sfppsr::ShortIdList list;
-    if (!sfppsr::parseShortIds(*t, list) || list.scope.contentClass != sfppsr::kTextClass)
-        return;
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (!rootForPacket(mp, root))
+        return;
+    if (t->sr_short_ids_count == 0) {
+        // A refusal with no IDs: the window is too large to list, so stop waiting for its pages.
+        PullRequest *pull = pullFrom(root, mp.from, true);
+        if (pull == nullptr)
+            return;
+        sfppsr::Scope logScope;
+        copyScopeRoot(root, SFPP_HASH_SIZE, logScope, sfppsr::kWholeSetBucket);
+        logEnum("rx", "listing_too_large", logScope, mp.decoded.payload.size, mp.from, 0, 0, 1);
+        const size_t index = (size_t)(pull - pulls_.data());
+        releasePull(index); // the peer answered; this is not a lost frame against it
+        ledger_.forget(root, sfppledger::HoleLedger::kListingId);
+        return;
+    }
+    sfppsr::ShortIdList list;
+    if (!sfppsr::parseShortIds(*t, list) || list.scope.contentClass != sfppsr::kTextClass)
         return;
     PullRequest *pull = pullFrom(root, mp.from, false);
     if (pull == nullptr)

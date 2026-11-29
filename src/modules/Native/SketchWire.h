@@ -128,6 +128,9 @@ bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameI
 bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out);
 bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                   uint32_t contentClass = kTextClass);
+// A refusal with no IDs: the window is too large to list in one request and the requester must stop
+// waiting for pages. It reuses the not-held type until the release wire assigns its own.
+bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);
 
 // Parse. False means the message must be discarded without an answer.
 bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out);

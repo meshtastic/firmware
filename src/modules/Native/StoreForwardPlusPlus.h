@@ -194,8 +194,12 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         sfppsr::Scope scope;
         const char *type;
         pinsketch::Element id = 0;
+        uint32_t windowS = 0;                                     // the window a listing page covers, 0 for an object
         meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP; // the request's port, so a reply goes back the way it came
     };
+    // Whether the whole reply fitted the per-requester queue: a truncated listing must be signalled,
+    // not silently cut, and a refusal for a full table is not a size problem.
+    enum class QueueResult : uint8_t { Queued, Truncated, Refused };
     struct EnumRequester {
         NodeNum to = 0;
         uint32_t lastUsedMs = 0;
@@ -209,13 +213,16 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint32_t atMs;
     };
     bool admitRequester(NodeNum peer, uint32_t nowMs);
-    void queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
-                         const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0,
-                         meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
+    QueueResult queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
+                                const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0,
+                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP, uint32_t windowS = 0);
     void queueItemFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
                          const sfppsr::Scope &scope, pinsketch::Element id = 0,
                          meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     bool enumRequesterHasQueued(NodeNum to, pinsketch::Element id) const;
+    bool enumRequesterHasListing(NodeNum to, const uint8_t *root, uint32_t windowS) const;
+    // Tell a requester its window cannot be listed in one request instead of cutting the pages.
+    void signalListingTooLarge(const meshtastic_MeshPacket &mp, const uint8_t *root, const sfppsr::Scope &scope);
     void noteRequesterActivity(NodeNum to);
     bool drainOneEnumFrame();
     bool serveBudgetAvailable();

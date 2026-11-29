@@ -125,6 +125,22 @@ bool StoreForwardPlusPlusModule::enumRequesterHasQueued(NodeNum to, pinsketch::E
     return false;
 }
 
+// A listing already queued for this requester and window is the answer to a repeat request; asking
+// again must not queue the pages twice.
+bool StoreForwardPlusPlusModule::enumRequesterHasListing(NodeNum to, const uint8_t *root, uint32_t windowS) const
+{
+    for (const auto &requester : enumTxQueues) {
+        if (requester.to != to)
+            continue;
+        for (const auto &out : requester.queue) {
+            if (out.id == 0 && out.windowS == windowS && out.scope.rootPrefixLen == SFPP_HASH_SIZE &&
+                memcmp(out.scope.rootPrefix, root, SFPP_HASH_SIZE) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
 void StoreForwardPlusPlusModule::noteRequesterActivity(NodeNum to)
 {
     const uint32_t now = sfppNowMs();
@@ -140,7 +156,7 @@ void StoreForwardPlusPlusModule::queueItemFrames(const std::vector<meshtastic_St
                                                  NodeNum dest, const sfppsr::Scope &scope, pinsketch::Element id,
                                                  meshtastic_PortNum port)
 {
-    queueEnumFrames(frames, requester, dest, scope, "item_frame", id, port);
+    (void)queueEnumFrames(frames, requester, dest, scope, "item_frame", id, port);
 }
 
 // One new requester slot is an admission. A peer that has spent its share waits for the rolling
@@ -161,9 +177,10 @@ bool StoreForwardPlusPlusModule::admitRequester(NodeNum peer, uint32_t nowMs)
     return true;
 }
 
-void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester,
-                                                 NodeNum dest, const sfppsr::Scope &scope, const char *type,
-                                                 pinsketch::Element id, meshtastic_PortNum port)
+StoreForwardPlusPlusModule::QueueResult
+StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester,
+                                            NodeNum dest, const sfppsr::Scope &scope, const char *type, pinsketch::Element id,
+                                            meshtastic_PortNum port, uint32_t windowS)
 {
     const uint32_t now = sfppNowMs();
 
@@ -197,12 +214,12 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
             if (idle == enumTxQueues.end() ||
                 !sfppElapsed(std::max(idle->lastUsedMs, idle->lastServeMs), enumDrainIntervalMs())) {
                 LOG_WARN("StoreForwardpp enumeration queue limit reached, dropping the request");
-                return;
+                return QueueResult::Refused;
             }
         }
         if (!admitRequester(requester, now)) {
             LOG_WARN("StoreForwardpp requester admission limit reached, dropping the request");
-            return;
+            return QueueResult::Refused;
         }
         if (idle != enumTxQueues.end())
             enumTxQueues.erase(idle);
@@ -212,22 +229,26 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
         slot->lastUsedMs = now;
     }
 
-    // Per-requester budget (2 x 32 x 4 frames); one requester cannot starve the others.
+    // Per-requester budget (2 x 32 x 4 frames); one requester cannot starve the others. Refuse a
+    // request that would overflow whole, so no partial reply drains after the caller is told so.
+    if (slot->queue.size() + frames.size() > kEnumTxQueueMax) {
+        LOG_WARN("StoreForwardpp item frame queue full, dropping the request");
+        slot->lastUsedMs = now;
+        return QueueResult::Truncated;
+    }
     for (const auto &frame : frames) {
-        if (slot->queue.size() >= kEnumTxQueueMax) {
-            LOG_WARN("StoreForwardpp item frame queue full, dropping the rest of the request");
-            break;
-        }
         EnumOutgoing out;
         out.msg = frame;
         out.to = dest;
         out.scope = scope;
         out.type = type;
         out.id = id;
+        out.windowS = windowS;
         out.port = port;
         slot->queue.push_back(out);
     }
     slot->lastUsedMs = now;
+    return QueueResult::Queued;
 }
 
 // What one more requester would see between frames: the drain shared round-robin with every
@@ -292,6 +313,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
             requester.queue.pop_front();
             requester.sentInWindow++;
             requester.lastServeMs = nowMs;
+            requester.lastUsedMs = nowMs; // a draining queue is alive however long the drain takes
         } else if (outcome == SendOutcome::Dropped) {
             requester.queue.pop_front(); // it can never go out; retrying would block the queue
         }

@@ -37,6 +37,7 @@
 #include "mesh/Router.h"
 #include "modules/Native/SfppFrame.h"
 #include "modules/Native/SfppHoleLedger.h"
+#include "modules/Native/SfppInternal.h"
 #include "modules/Native/SketchIndex.h"
 #include "modules/Native/SketchWire.h"
 #include "modules/Native/StoreForwardPlusPlus.h"
@@ -6438,6 +6439,157 @@ void test_subset_peer_listing_is_not_a_collision()
     TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, Time::getMillis()));
 }
 
+// Adds fabricated canonical rows under the store's root, so a listing can be made huge without
+// ingesting thousands of real texts.
+void insertBulkRows(const std::string &dir, uint32_t count, uint32_t firstId)
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dir, root));
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_TRUE(openDb(dir, &db));
+    sqlite3_stmt *stmt = nullptr;
+    TEST_ASSERT_EQUAL(
+        SQLITE_OK,
+        sqlite3_prepare_v2(db,
+                           "insert into channel_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
+                           "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
+                           "values (?,?,?,?,?,?,?,?,?,0,0,0,?);",
+                           -1, &stmt, nullptr));
+    const uint8_t cipher[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t hash[SFPP_HASH_SIZE] = {0};
+        hash[0] = (uint8_t)kBucket;
+        hash[1] = (uint8_t)(i >> 8);
+        hash[2] = (uint8_t)i;
+        hash[3] = (uint8_t)(firstId >> 16);
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)NODENUM_BROADCAST);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)SENDER_NODE);
+        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)(firstId + i));
+        sqlite3_bind_blob(stmt, 4, root, SFPP_HASH_SIZE, SQLITE_STATIC);
+        sqlite3_bind_blob(stmt, 5, cipher, sizeof(cipher), SQLITE_STATIC);
+        sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)agedNow());
+        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)(0x20000000u + firstId + i));
+        sqlite3_bind_int64(stmt, 9, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
+        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
+        TEST_ASSERT_EQUAL(SQLITE_DONE, sqlite3_step(stmt));
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+}
+
+meshtastic_MeshPacket listingRequestTo(NodeNum from, NodeNum to)
+{
+    meshtastic_StoreForwardPlusPlus req;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(req));
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = from;
+    p.to = to;
+    p.channel = 0;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
+    return p;
+}
+
+void requestItemsFrom(NodeNum peer, const std::vector<pinsketch::Element> &ids)
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(ids, msg));
+    meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
+    req.from = peer;
+    req.to = AUTHORITY_NODE;
+    req.channel = 0;
+    req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    req.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    req.decoded.payload.size = pb_encode_to_bytes(req.decoded.payload.bytes, sizeof(req.decoded.payload.bytes),
+                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(req, &msg));
+}
+
+// A legal request whose drain outlasts the requester TTL still completes: each sent frame refreshes
+// the requester, so the queue is not erased mid-flight.
+void test_long_drain_outlives_the_requester_ttl()
+{
+    portduino_config.sfpp_enum_drain_ms = 20000;
+    ingestAuthority(100);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(100, ids.size());
+    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    for (size_t begin = 0; begin < ids.size(); begin += perFrame) {
+        const size_t end = std::min(begin + perFrame, ids.size());
+        requestItemsFrom(FOLLOWER_NODE, std::vector<pinsketch::Element>(ids.begin() + begin, ids.begin() + end));
+    }
+
+    const uint32_t start = Time::getMillis();
+    uint32_t afterTtl = 0;
+    for (uint32_t tick = 0; tick < 95; tick++)
+        for (const auto &out : drainAuthorityOne(20000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME &&
+                Time::getMillis() - start > kEnumRequesterTtlMs)
+                afterTtl++;
+    TEST_ASSERT_GREATER_THAN_UINT32(0, afterTtl);
+}
+
+// A window too large for one listing request is answered with an explicit refusal, not silence.
+void test_listing_over_255_pages_is_signalled()
+{
+    portduino_config.sfpp_max_ids_per_frame = 4;
+    ingestAuthority(1);
+    insertBulkRows(dirA, 1024, 0x500000); // 1025 rows is 257 pages of four
+    takeSent();
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE)));
+    std::vector<meshtastic_MeshPacket> sent = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, sent[0].to);
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(sent[0]).sr_short_ids_count);
+}
+
+// A listing that would overflow the per-requester queue is signalled, not cut at the cap.
+void test_listing_that_overflows_the_queue_is_signalled()
+{
+    portduino_config.sfpp_max_ids_per_frame = 4;
+    ingestAuthority(2);
+    insertBulkRows(dirA, 1018, 0x600000); // 1020 rows is 255 pages of four
+    requestItemsFrom(FOLLOWER_NODE, {shortIdFor(ingested[0].id, ingested[0].text), shortIdFor(ingested[1].id, ingested[1].text)});
+    takeSent();
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE)));
+    std::vector<meshtastic_MeshPacket> sent = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
+    for (uint32_t tick = 0; tick < 8; tick++)
+        for (const auto &out : drainAuthorityOne(2000))
+            TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, typeOf(out));
+}
+
+// The same listing request twice queues one listing, not two: the pages already queued for this
+// requester and window answer the repeat.
+void test_repeat_listing_request_queues_one_listing()
+{
+    portduino_config.sfpp_max_ids_per_frame = 4;
+    ingestAuthority(12);
+    const meshtastic_MeshPacket request = listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+
+    uint32_t pages = 0;
+    std::vector<pinsketch::Element> listed;
+    for (uint32_t tick = 0; tick < 10; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE) {
+                const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(out);
+                pages++;
+                listed.insert(listed.end(), msg.sr_short_ids, msg.sr_short_ids + msg.sr_short_ids_count);
+            }
+    TEST_ASSERT_EQUAL_UINT32(3, pages);
+    TEST_ASSERT_EQUAL_UINT(12, listed.size());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6627,6 +6779,10 @@ void setup()
     RUN_TEST(test_lost_frame_is_reasked_within_two_pacer_slots);
     RUN_TEST(test_request_for_a_verified_hole_reads_an_empty_blob_safely);
     RUN_TEST(test_subset_peer_listing_is_not_a_collision);
+    RUN_TEST(test_long_drain_outlives_the_requester_ttl);
+    RUN_TEST(test_listing_over_255_pages_is_signalled);
+    RUN_TEST(test_listing_that_overflows_the_queue_is_signalled);
+    RUN_TEST(test_repeat_listing_request_queues_one_listing);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

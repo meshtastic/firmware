@@ -365,6 +365,14 @@ bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreFo
     return writeShortIds(ids, out);
 }
 
+bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass)
+{
+    out = meshtastic_StoreForwardPlusPlus_init_default;
+    out.sfpp_message_type = kNotHeldType;
+    writeScope(out, contentClass);
+    return true;
+}
+
 bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out)
 {
     out = meshtastic_StoreForwardPlusPlus_init_default;
