@@ -36,6 +36,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testSketchSkips() const { return enumSketchSkips; }
     const sfppledger::HoleLedger &testLedger() const { return ledger_; }
     size_t testPullsInFlight() const { return pulls_.size(); }
+    uint32_t testPullDeadline(size_t index) const { return pulls_[index].deadlineMs; }
+    size_t testServeWindowUsed() const { return serveWindowSends.size(); }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
 #endif
@@ -107,8 +109,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void advertiseWindow(uint8_t *root_hash, size_t root_hash_len);
     void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
     // The scope's in-memory root picks the channel the frame goes out on.
-    bool sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, const sfppsr::Scope &scope,
-                         size_t sketchBytes = 0);
+    // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
+    enum class SendOutcome : uint8_t { Sent, Dropped, Refused };
+    SendOutcome sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
+                                const sfppsr::Scope &scope, size_t sketchBytes = 0);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
                  int frameIndex, int frameTotal, size_t sketchBytes = 0);
     void handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
@@ -233,6 +237,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     PullRequest *pullFrom(const uint8_t *root, NodeNum peer, bool listing);
     void endPull(size_t index, const char *result);
     void releasePull(size_t index);
+    void settlePullSend(SendOutcome outcome);
     uint32_t testPullRefusals_ = 0;
 
     // Listing pages from one lister, assembled whether they answer us or another archive.

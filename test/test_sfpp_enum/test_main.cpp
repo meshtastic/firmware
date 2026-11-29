@@ -4100,6 +4100,111 @@ void test_oversized_collision_probe_is_quarantined()
     TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
 }
 
+// An item request the radio refuses releases every hole it carried: none stays in flight and none
+// is charged an attempt; the next pacer slot asks for all of them again.
+void test_refused_item_request_releases_every_hole()
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    followerHearsAdvertMissing(5, 2, root);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, provides.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+
+    testRouter->rejectNext = 1;
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    for (uint32_t n = 4; n <= 5; n++) {
+        const sfppledger::Hole *hole = follower->testLedger().find(root, shortIdFor(ingested[n - 1].id, ingested[n - 1].text));
+        TEST_ASSERT_NOT_NULL(hole);
+        TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
+        TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
+    }
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, retry.size());
+    TEST_ASSERT_EQUAL_UINT(2, decodeSfpp(retry[0]).sr_short_ids_count);
+}
+
+// A listing's first deadline follows the peer's declared store size. The size travels as a minifloat
+// that saturates at 960, so even a claimed 65,535 rows gives 25 pages, well inside the 255-page cap.
+void test_listing_deadline_is_capped_at_the_wire_limit()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+    sfppsr::BucketSummary summary(4);
+    summary.add(0x1234, 0x5678);
+    sfppsr::AdvertScope storeScope;
+    storeScope.retentionHours = 48;
+    storeScope.storeSize = 0xFFFF;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, summary, msg));
+    meshtastic_MeshPacket advert = meshtastic_MeshPacket_init_zero;
+    advert.from = AUTHORITY_NODE;
+    advert.to = NODENUM_BROADCAST;
+    advert.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    advert.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    advert.decoded.payload.size = pb_encode_to_bytes(advert.decoded.payload.bytes, sizeof(advert.decoded.payload.bytes),
+                                                     &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (960 / 40 + 1 + 1) * 2000 + 30000, follower->testPullDeadline(0));
+}
+
+// A frame from the source is progress: it can move a request's deadline later, never sooner.
+void test_a_frame_never_shortens_a_deadline()
+{
+    ingestAuthority(6);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    // The first frame extends the deadline for all four; the second arrives with three left, whose
+    // own deadline would be earlier, and must not pull the deadline back.
+    std::vector<uint32_t> after;
+    for (int i = 0; i < 8 && after.size() < 2; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && after.size() < 2) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                after.push_back(follower->testPullDeadline(0));
+            }
+    TEST_ASSERT_EQUAL_UINT(2, after.size());
+    TEST_ASSERT_EQUAL_UINT32(after[0], after[1]);
+}
+
+// A frame that can never go out (its root no longer derives from any channel) leaves the serving
+// queue without spending the serve budget.
+void test_dropped_serve_frame_spends_no_budget()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+    const size_t used = authority->testServeWindowUsed();
+
+    changePrimaryKey();
+    uint32_t frames = 0;
+    for (int i = 0; i < 6; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                frames++;
+    TEST_ASSERT_EQUAL_UINT32(0, frames);
+    TEST_ASSERT_EQUAL_UINT(used, authority->testServeWindowUsed());
+}
+
+// A due hole whose root no longer derives from any channel is forgotten, not retried every slot.
+void test_pull_for_a_root_no_longer_served_is_forgotten()
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    followerHearsAdvertMissing(5, 2, root);
+    changePrimaryKey();
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    TEST_ASSERT_NULL(follower->testLedger().find(root, kListingHole));
+}
+
 // A source that answers our item request with an object that is not a text under the channel's
 // key is struck for that request's IDs; with no other source the hole is quarantined.
 void test_hash_mismatch_strikes_its_source()
@@ -4236,6 +4341,11 @@ void setup()
     RUN_TEST(test_gate_refusal_is_not_an_attempt);
     RUN_TEST(test_refused_pull_send_is_not_an_attempt);
     RUN_TEST(test_oversized_collision_probe_is_quarantined);
+    RUN_TEST(test_refused_item_request_releases_every_hole);
+    RUN_TEST(test_listing_deadline_is_capped_at_the_wire_limit);
+    RUN_TEST(test_a_frame_never_shortens_a_deadline);
+    RUN_TEST(test_dropped_serve_frame_spends_no_budget);
+    RUN_TEST(test_pull_for_a_root_no_longer_served_is_forgotten);
     RUN_TEST(test_hash_mismatch_strikes_its_source);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);

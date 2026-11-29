@@ -149,11 +149,13 @@ void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, cons
                  (unsigned)payloadBytes, peer);
 }
 
-bool StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
-                                                 const sfppsr::Scope &scope, size_t sketchBytes)
+StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg,
+                                                                                    NodeNum to, const char *type,
+                                                                                    const sfppsr::Scope &scope,
+                                                                                    size_t sketchBytes)
 {
     if (portduino_config.sfpp_enum_listen_only)
-        return true; // listen-only: accept overheard traffic, never transmit
+        return SendOutcome::Dropped; // listen-only: accept overheard traffic, never transmit
 
     int ids = -1;
     if (msg.sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE ||
@@ -176,13 +178,13 @@ bool StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPl
     const int channelIndex = channelIndexForRoot(scope.rootPrefix, scope.rootPrefixLen);
     if (channelIndex < 0) {
         LOG_WARN("StoreForwardpp dropping a %s frame: no channel derives its root", type);
-        return true;
+        return SendOutcome::Dropped;
     }
 
     meshtastic_MeshPacket *p = allocDataProtobuf(msg);
     if (!p) {
         LOG_WARN("StoreForwardpp cannot allocate an enumeration packet");
-        return false;
+        return SendOutcome::Refused;
     }
     p->to = to;
     p->decoded.want_response = false;
@@ -196,14 +198,14 @@ bool StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPl
     const size_t payloadBytes = p->decoded.payload.size;
     const ErrorCode res = sendSfppPacket(p, RX_SRC_LOCAL, false);
     if (res == ERRNO_SHOULD_RELEASE)
-        return true; // handled locally, not an on-air send
+        return SendOutcome::Dropped; // handled locally, not an on-air send
     if (res != ERRNO_OK) {
         LOG_WARN("StoreForwardpp enumeration send failed (%d), will retry", (int)res);
-        return false;
+        return SendOutcome::Refused;
     }
 
     logEnum("tx", type, scope, payloadBytes, to, ids, frameIndex, frameTotal, sketchBytes);
-    return true;
+    return SendOutcome::Sent;
 }
 
 void StoreForwardPlusPlusModule::rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope)
@@ -285,7 +287,7 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
     meshtastic_StoreForwardPlusPlus msg;
     if (!sfppsr::buildWindowAdvert(storeScope, summary, msg))
         return;
-    if (!sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size))
+    if (sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size) != SendOutcome::Sent)
         return;
 
     enumWritesSinceAdvert = 0;
@@ -830,8 +832,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
         LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=listing peer=0x%08x", rootHex, due.peer);
         // Broadcast so every archive hears the listing it asks for; only the named peer answers.
         msg.encapsulated_to = due.peer;
-        if (!sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope))
-            releasePull(pulls_.size() - 1);
+        settlePullSend(sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope));
         return;
     }
 
@@ -865,8 +866,26 @@ void StoreForwardPlusPlusModule::sendDuePull()
     LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,
              (unsigned)pull.ids.size());
     pulls_.push_back(pull);
-    if (!sendEnumMessage(msg, due.peer, "item_req", scope))
-        releasePull(pulls_.size() - 1);
+    settlePullSend(sendEnumMessage(msg, due.peer, "item_req", scope));
+}
+
+// The pull just queued: a refusal is not an attempt (its holes are due again); a frame that can
+// never go out (no channel derives its root any more) forgets its holes.
+void StoreForwardPlusPlusModule::settlePullSend(SendOutcome outcome)
+{
+    if (outcome == SendOutcome::Sent || pulls_.empty())
+        return;
+    const size_t index = pulls_.size() - 1;
+    if (outcome == SendOutcome::Refused) {
+        releasePull(index);
+        return;
+    }
+    const PullRequest pull = pulls_[index];
+    pulls_.erase(pulls_.begin() + index);
+    if (pull.listing)
+        ledger_.filled(pull.root, sfppledger::HoleLedger::kListingId);
+    for (pinsketch::Element id : pull.ids)
+        ledger_.filled(pull.root, id);
 }
 
 // A refused send is not an attempt: its holes are due again at the next pacer slot.

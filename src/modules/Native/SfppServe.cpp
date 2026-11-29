@@ -229,11 +229,14 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
         }
 
         const EnumOutgoing &out = requester.queue.front();
-        if (sendEnumMessage(out.msg, out.to, out.type, out.scope)) {
-            consumeServeBudget(); // a refused send must not spend the window
+        const SendOutcome outcome = sendEnumMessage(out.msg, out.to, out.type, out.scope);
+        if (outcome == SendOutcome::Sent) {
+            consumeServeBudget(); // only a frame that went on air spends the window
             requester.queue.pop_front();
             requester.sentInWindow++;
             requester.lastServeMs = nowMs;
+        } else if (outcome == SendOutcome::Dropped) {
+            requester.queue.pop_front(); // it can never go out; retrying would block the queue
         }
         enumQueueCursor = (idx + 1) % enumTxQueues.size();
         enumLastDrainMs = nowMs;
