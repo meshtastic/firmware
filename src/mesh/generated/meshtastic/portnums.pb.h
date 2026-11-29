@@ -90,8 +90,8 @@ typedef enum _meshtastic_PortNum {
     meshtastic_PortNum_PAXCOUNTER_APP = 34,
     /* Store and Forward++ module included in the firmware
  ENCODING: protobuf
- This module is specifically for Native Linux nodes, and provides a Git-style
- chain of messages. */
+ This module is specifically for Native Linux nodes: archives keep a
+ channel's recent text messages and reconcile them with each other. */
     meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP = 35,
     /* Node Status module
  ENCODING: protobuf

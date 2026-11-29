@@ -153,14 +153,20 @@ bool writeShortIds(const std::vector<pinsketch::Element> &ids, meshtastic_StoreF
 
 bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type type)
 {
-    return type >= meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT &&
-           type <= meshtastic_StoreForwardPlusPlus_SFPP_message_type_GONE;
+    switch (type) {
+    case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT:
+    case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST:
+    case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST:
+    case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE:
+        return true;
+    default:
+        return false; // includes the retired item provide (9) and retention checkpoint (12)
+    }
 }
 
 bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg)
 {
-    return msg.sr_version != 0 || msg.sr_count != 0 || msg.sr_frame != 0 || msg.sr_checksum != 0 || msg.sr_short_ids_count != 0 ||
-           msg.sr_signature.size != 0;
+    return msg.sr_version != 0 || msg.sr_count != 0 || msg.sr_frame != 0 || msg.sr_checksum != 0 || msg.sr_short_ids_count != 0;
 }
 
 bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out)
@@ -195,7 +201,7 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
         return false;
     if (carriesObjectHashFields(in))
         return false;
-    if (in.root_hash.size != 0 || in.bucket != 0 || in.sr_short_ids_count != 0 || in.sr_signature.size != 0)
+    if (in.root_hash.size != 0 || in.bucket != 0 || in.sr_short_ids_count != 0)
         return false;
 
     AdvertScope storeScope;
@@ -253,9 +259,8 @@ bool parseScope(const meshtastic_StoreForwardPlusPlus &in, Scope &out)
 {
     if (!isSetReconciliationType(in.sfpp_message_type))
         return false;
-    // ITEM_PROVIDE moves an object in the item protocol's own encoding, so its hash fields are
-    // exactly what that type should carry. Every other type populating them is malformed.
-    if (in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_PROVIDE && carriesObjectHashFields(in))
+    // No set-reconciliation type carries an object's hash fields; one that does is malformed.
+    if (carriesObjectHashFields(in))
         return false;
     return commonHeaderValid(in, out);
 }

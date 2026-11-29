@@ -232,7 +232,7 @@ bool StoreForwardPlusPlusModule::handleReceivedProtobuf(const meshtastic_MeshPac
             handleItemFrame(mp, t);
             break;
         default:
-            break; // ITEM_PROVIDE and GONE are unused by arm C
+            break; // retired or unbuilt types
         }
     }
     return true;

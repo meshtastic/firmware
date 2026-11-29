@@ -164,17 +164,18 @@ void test_aSetReconciliationMessageMayNotCarryAnObjectHash()
     TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, heard));
 }
 
-void test_anItemProvideMayCarryTheChainsOwnFields()
+// The retired item provide (9) and retention checkpoint (12) are no longer set-reconciliation
+// types, so a message naming either is refused even when it is otherwise well formed.
+void test_retiredTypesAreRefused()
 {
-    // The one exemption: this type moves an object in the chain protocol's encoding, so a message
-    // hash on it is correct rather than suspicious.
-    meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
-    msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_PROVIDE;
-    msg.sr_version = sfppsr::kDerivationVersion;
-    msg.message_hash.size = 16;
-
-    Scope scope;
-    TEST_ASSERT_TRUE(sfppsr::parseScope(msg, scope));
+    for (int retired : {9, 12}) {
+        meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
+        msg.sfpp_message_type = (meshtastic_StoreForwardPlusPlus_SFPP_message_type)retired;
+        msg.sr_version = sfppsr::kDerivationVersion;
+        TEST_ASSERT_FALSE(sfppsr::isSetReconciliationType(msg.sfpp_message_type));
+        Scope scope;
+        TEST_ASSERT_FALSE(sfppsr::parseScope(msg, scope));
+    }
 }
 
 void test_aChainMessageCarryingSetFieldsIsRecognisable()
@@ -487,7 +488,7 @@ void setup()
 
     // Overloading guard
     RUN_TEST(test_aSetReconciliationMessageMayNotCarryAnObjectHash);
-    RUN_TEST(test_anItemProvideMayCarryTheChainsOwnFields);
+    RUN_TEST(test_retiredTypesAreRefused);
     RUN_TEST(test_aChainMessageCarryingSetFieldsIsRecognisable);
     RUN_TEST(test_theWrongTypeIsNeverParsedAsAnother);
 
