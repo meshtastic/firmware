@@ -59,24 +59,29 @@ bool StoreForwardPlusPlusModule::servedToAnother(const uint8_t *root, pinsketch:
     if (cooldownS == 0)
         return false;
     bool servedElsewhere = false;
-    bool refusedBefore = false;
-    for (const auto &entry : recentServes) {
+    RecentServe *mine = nullptr; // this requester's refusal or retry
+    for (auto &entry : recentServes) {
         if (entry.id != id || entry.windowS != windowS || memcmp(entry.root, root, SFPP_HASH_SIZE) != 0 ||
             Throttle::hasElapsed(entry.atMs, cooldownS * 1000))
             continue;
-        if (entry.skipped && entry.to == requester)
-            refusedBefore = true;
-        else if (!entry.skipped && entry.to != requester)
+        if (entry.mark == ServeMark::Served && entry.to != requester)
             servedElsewhere = true;
+        else if (entry.mark != ServeMark::Served && entry.to == requester)
+            mine = &entry;
     }
-    if (!servedElsewhere || refusedBefore)
+    if (!servedElsewhere)
         return false;
-    noteServed(root, id, windowS, requester, true);
+    if (mine != nullptr && mine->mark == ServeMark::Refused) {
+        mine->mark = ServeMark::Retried; // one more serve per refusal, never more
+        return false;
+    }
+    if (mine == nullptr)
+        noteServed(root, id, windowS, requester, ServeMark::Refused);
     return true;
 }
 
 void StoreForwardPlusPlusModule::noteServed(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester,
-                                            bool skipped)
+                                            ServeMark mark)
 {
     static constexpr size_t kRecentServesMax = 256;
     const uint32_t keepMs = std::max(portduino_config.sfpp_serve_cooldown_s, portduino_config.sfpp_listing_cooldown_s) * 1000;
@@ -89,7 +94,7 @@ void StoreForwardPlusPlusModule::noteServed(const uint8_t *root, pinsketch::Elem
     entry.windowS = windowS;
     entry.to = requester;
     entry.atMs = Time::getMillis();
-    entry.skipped = skipped;
+    entry.mark = mark;
     recentServes.push_back(entry);
 }
 

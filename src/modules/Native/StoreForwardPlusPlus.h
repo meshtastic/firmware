@@ -304,18 +304,20 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     // Serve-once: an object or a window listing served or queued to one requester is not sent to
     // another inside the cooldown; the first serve was overheard and filed by its neighbours. A
-    // requester refused that way and asking again missed the overheard copy, so it is served.
+    // requester refused that way and asking again missed the overheard copy: it is served once more.
+    enum class ServeMark : uint8_t { Served, Refused, Retried };
     struct RecentServe {
         uint8_t root[SFPP_HASH_SIZE];
         pinsketch::Element id; // the short ID, or 0 for a listing
         uint32_t windowS;      // the listed window, or 0 for an object
         NodeNum to;
         uint32_t atMs;
-        bool skipped; // `to` was refused because another requester had it
+        ServeMark mark;
     };
     std::deque<RecentServe> recentServes;
     bool servedToAnother(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester, uint32_t cooldownS);
-    void noteServed(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester, bool skipped = false);
+    void noteServed(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester,
+                    ServeMark mark = ServeMark::Served);
     std::vector<EnumPeerScope> enumPeerScopes;
 
     std::vector<EnumRequester> enumTxQueues;

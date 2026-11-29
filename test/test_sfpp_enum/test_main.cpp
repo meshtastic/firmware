@@ -3567,8 +3567,36 @@ void test_requester_refused_under_serve_once_is_served_when_it_asks_again()
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // the first ask: its neighbour's copy should do
     requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4)); // asked again: it did not hear that copy
+    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // one more serve per refusal, not one per ask
     requestOneItemFrom(UNKNOWN_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // a third requester is still refused once
+}
+
+// One request naming the same ID twice is one ask: it cannot spend its own refusal and be served.
+void test_an_id_named_twice_in_one_request_is_one_ask()
+{
+    portduino_config.sfpp_serve_cooldown_s = 900;
+    ingestAuthority(3);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({ids[0], ids[0]}, msg));
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = FOLLOWER2_NODE;
+    mp.to = AUTHORITY_NODE;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
 }
 
 // One listing per window per cooldown: the listing is broadcast, so a second requester's listing
@@ -5248,6 +5276,7 @@ void setup()
     RUN_TEST(test_item_frame_with_an_advert_field_is_refused);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
     RUN_TEST(test_requester_refused_under_serve_once_is_served_when_it_asks_again);
+    RUN_TEST(test_an_id_named_twice_in_one_request_is_one_ask);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);
     RUN_TEST(test_quietArchiveAdvertisesASketchSizedToItsWindow);
     RUN_TEST(test_decodeKnownToExceedTheSketchIsSkipped);

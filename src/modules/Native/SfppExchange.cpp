@@ -1189,6 +1189,10 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     noteRequesterActivity(mp.from); // a re-request refreshes the requester's entry
     logEnum("rx", "item_req", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
 
+    // An ID named twice in one request is one ask, so it cannot spend a serve-once refusal on itself.
+    std::sort(list.ids.begin(), list.ids.end());
+    list.ids.erase(std::unique(list.ids.begin(), list.ids.end()), list.ids.end());
+
     const uint32_t ownW = configuredWindowHours() * 60 * 60;
     for (pinsketch::Element wanted : list.ids) {
         // Already queued for this requester: do not duplicate it, just refresh the entry.
