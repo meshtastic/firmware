@@ -86,7 +86,7 @@ static AgeWindow windowAges(uint32_t windowS, uint32_t marginS, int shift = 0)
 {
     if (windowS <= marginS)
         return {windowS, 0};
-    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    const uint32_t now = getValidTime(RTCQualityNTP, false);
     if (now == 0)
         return {windowS - marginS, marginS};
     const int64_t offset = (int64_t)(now % kWindowQuantumS) - (int64_t)shift * kWindowQuantumS;
@@ -249,7 +249,8 @@ uint32_t StoreForwardPlusPlusModule::peerDifference(NodeNum peer, const uint8_t 
     return 0;
 }
 
-StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root_hash_len)
+StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root_hash_len,
+                                                                                    meshtastic_PortNum port)
 {
     if (!txAllowed(true))
         return SendOutcome::Refused;
@@ -291,7 +292,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     meshtastic_StoreForwardPlusPlus msg;
     if (!sfppsr::buildWindowAdvert(storeScope, summary, msg, sfppsr::kTextClass, 1, ownSignatureOverhead()))
         return SendOutcome::Dropped;
-    const SendOutcome outcome = sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size);
+    const SendOutcome outcome = sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size, port);
     if (outcome == SendOutcome::Sent) {
         enumWritesSinceAdvert = 0;
         logAuthSummary(0, root_hash, root_hash_len);
@@ -762,7 +763,7 @@ void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfpp
     p->channel = index;
     p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p->decoded = data;
-    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    const uint32_t now = getValidTime(RTCQualityNTP, false);
     if (now > replay.heardAgoS)
         p->rx_time = now - replay.heardAgoS;
     service->sendToPhone(p);
@@ -1382,6 +1383,7 @@ void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket
         return;
     // Answer from runOnce so the answer meets the same pull guard as every other advert.
     memcpy(advertAnswerRoot, root, SFPP_HASH_SIZE);
+    advertAnswerPort = mp.decoded.portnum;
     advertAnswerPending = true;
 }
 
@@ -1407,7 +1409,8 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     std::sort(list.ids.begin(), list.ids.end());
     list.ids.erase(std::unique(list.ids.begin(), list.ids.end()), list.ids.end());
 
-    const uint32_t ownW = configuredWindowHours() * 60 * 60;
+    // A request names no window, so serve the interval this archive and the requester both cover.
+    const SharedWindow shared = sharedWindowWith(mp.from, root);
     std::vector<pinsketch::Element> notHeld;
     for (pinsketch::Element wanted : list.ids) {
         // Already queued for this requester: do not duplicate it, just refresh the entry.
@@ -1420,11 +1423,14 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
 
         // A short ID can name more than one stored object; serve every one so a collided pair
         // cannot hide behind a single row. The whole-window sentinel has no bucket to key on.
-        std::vector<SfppStore::ObjectRow> rows = list.scope.bucket == sfppsr::kWholeSetBucket
-                                                     ? store_.collectWindowObjectsByShortId(root, SFPP_HASH_SIZE, wanted, ownW, 0)
-                                                     : store_.collectObjectsByShortId(root, list.scope.bucket, wanted);
+        std::vector<SfppStore::ObjectRow> rows =
+            list.scope.bucket == sfppsr::kWholeSetBucket
+                ? store_.collectWindowObjectsByShortId(root, SFPP_HASH_SIZE, wanted, shared.windowS, shared.marginS)
+                : store_.collectObjectsByShortId(root, list.scope.bucket, wanted);
         rows.erase(std::remove_if(rows.begin(), rows.end(),
-                                  [&](const SfppStore::ObjectRow &row) { return store_.rowAge(row.time).age > ownW; }),
+                                  [&](const SfppStore::ObjectRow &row) {
+                                      return !SfppStore::withinWindow(store_.rowAge(row.time), shared.windowS, shared.marginS);
+                                  }),
                    rows.end());
         bool served = false;
         bool withheld = false;
@@ -1447,7 +1453,9 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             const uint32_t id = row.id;
             const std::vector<uint8_t> &cipher = row.cipher;
 
-            const uint32_t heardAgo = store_.rowAge(row.time).age;
+            // Carry the row's own clock margin so the receiver's age covers the same interval.
+            const SfppStore::RowAge storedAge = store_.rowAge(row.time);
+            const uint32_t heardAgo = storedAge.age > UINT32_MAX - row.time.margin ? UINT32_MAX : storedAge.age + row.time.margin;
             std::vector<meshtastic_StoreForwardPlusPlus> frames;
             if (!sfppframe::split(cipher.data(), cipher.size(), to, from, id, heardAgo, false, frames))
                 continue;

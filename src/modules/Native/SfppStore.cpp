@@ -40,7 +40,7 @@ static uint32_t configuredRetentionS()
 // The advert window is the elapsed-age interval [margin, window]. age is a lower bound: a row is
 // not settled while its clock margin reaches past the far edge, and a row no clock can date never
 // takes part in a comparison.
-static bool rowWithinWindow(const SfppStore::RowAge &age, uint32_t windowS, uint32_t marginS)
+bool SfppStore::withinWindow(const RowAge &age, uint32_t windowS, uint32_t marginS)
 {
     if (!age.has_reference || age.age < marginS)
         return false;
@@ -514,7 +514,7 @@ void SfppStore::initTimeState()
     bootId = prevBootId == UINT32_MAX ? 1 : prevBootId + 1;
     if (bootId == 0)
         bootId = 1;
-    bootEpoch = getValidTime(RTCQualityNTP, true);
+    bootEpoch = getValidTime(RTCQualityNTP, false);
     lastSeenUptime = sfppUptimeSecs();
     lastSeenEpoch = bootEpoch;
     writeTimeState();
@@ -535,7 +535,7 @@ void SfppStore::writeTimeState()
 void SfppStore::updateTimeState()
 {
     const uint32_t nowUptime = sfppUptimeSecs();
-    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, true);
+    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, false);
     if (nowEpoch) {
         lastSeenEpoch = nowEpoch;
         // A clock that arrived after boot still pins the boot start for ageing epoch rows.
@@ -548,11 +548,11 @@ void SfppStore::updateTimeState()
 
 uint32_t SfppStore::estimateEpochNow() const
 {
-    const uint32_t proper = getValidTime(RTCQualityNTP, true);
+    const uint32_t proper = getValidTime(RTCQualityNTP, false);
     if (proper)
         return proper;
     // Mesh/device time may age an existing epoch but never stamps a new row.
-    const uint32_t rough = getValidTime(RTCQualityDevice, true);
+    const uint32_t rough = getValidTime(RTCQualityDevice, false);
     if (rough)
         return rough;
     const uint32_t nowUptime = sfppUptimeSecs();
@@ -565,8 +565,9 @@ uint32_t SfppStore::estimateEpochNow() const
 
 SfppStore::RowTime SfppStore::nowTime() const
 {
+    // Every stamp and window is UTC, so a host timezone change cannot move a row's age.
     RowTime t;
-    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, true);
+    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, false);
     if (nowEpoch) {
         t.basis = kTimeBasisEpoch;
         t.stamp = nowEpoch;
@@ -739,7 +740,7 @@ void SfppStore::restampPreviousBoot()
 // the 48 h trim cannot mistake an uptime stamp for an ancient epoch.
 void SfppStore::healBootRelativeTimestamps()
 {
-    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, true);
+    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, false);
     if (nowEpoch == 0)
         return;
 
@@ -851,7 +852,7 @@ void SfppStore::persistSettled(const SettledRow &row)
 {
     // Only an epoch stamp ages correctly after a restart (the settled table is not restamped), so an
     // uptime- or age-based entry, or any entry made without a proper clock, stays in memory only.
-    if (row.time.basis != kTimeBasisEpoch || getValidTime(RTCQualityNTP, true) == 0)
+    if (row.time.basis != kTimeBasisEpoch || getValidTime(RTCQualityNTP, false) == 0)
         return;
     sqlite3_reset(settledInsertStmt);
     sqlite3_bind_blob(settledInsertStmt, 1, row.root, SFPP_HASH_SIZE, SQLITE_STATIC);
@@ -1174,7 +1175,7 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
         if (row.reason == SettledReason::Matched && !includeMatched)
             continue;
         const RowAge age = rowAge(row.time);
-        if (row.reason == SettledReason::Quarantined ? age.age > windowS : !rowWithinWindow(age, windowS, marginS))
+        if (row.reason == SettledReason::Quarantined ? age.age > windowS : !withinWindow(age, windowS, marginS))
             continue;
         out.add(row.id, row.checksum);
     }
@@ -1205,7 +1206,7 @@ void SfppStore::summariseWindowRows(const uint8_t *root_hash, size_t root_hash_l
         t.margin = (uint32_t)sqlite3_column_int64(windowSummaryStmt, 5);
         if (servableOnly && sqlite3_column_int(windowSummaryStmt, 6) == AuthStateHole)
             continue;
-        if (!rowWithinWindow(rowAge(t), windowS, marginS))
+        if (!withinWindow(rowAge(t), windowS, marginS))
             continue;
         out.add((pinsketch::Element)sqlite3_column_int64(windowSummaryStmt, 0),
                 (uint64_t)sqlite3_column_int64(windowSummaryStmt, 1));
@@ -1231,7 +1232,7 @@ bool SfppStore::collectWindowIds(const uint8_t *root_hash, size_t root_hash_len,
         if (servableOnly && sqlite3_column_int(windowIdsStmt, 5) == AuthStateHole)
             continue;
         const RowAge age = rowAge(t);
-        if (!rowWithinWindow(age, windowS, marginS))
+        if (!withinWindow(age, windowS, marginS))
             continue;
         out.push_back((pinsketch::Element)sqlite3_column_int64(windowIdsStmt, 0));
         if (agesS)
@@ -1250,7 +1251,7 @@ void SfppStore::collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash
         if (memcmp(row.root, root_hash, root_hash_len) != 0)
             continue;
         const RowAge age = rowAge(row.time);
-        if (row.reason == SettledReason::Quarantined ? age.age > windowS : !rowWithinWindow(age, windowS, marginS))
+        if (row.reason == SettledReason::Quarantined ? age.age > windowS : !withinWindow(age, windowS, marginS))
             continue;
         out.push_back(row.id);
     }
@@ -1336,7 +1337,7 @@ std::vector<SfppStore::ObjectRow> SfppStore::collectWindowObjectsByShortId(const
         t.basis = (uint8_t)sqlite3_column_int(windowObjectByShortIdStmt, 5);
         t.boot_id = (uint32_t)sqlite3_column_int64(windowObjectByShortIdStmt, 6);
         t.margin = (uint32_t)sqlite3_column_int64(windowObjectByShortIdStmt, 7);
-        if (!rowWithinWindow(rowAge(t), windowS, marginS))
+        if (!withinWindow(rowAge(t), windowS, marginS))
             continue;
 
         ObjectRow row;

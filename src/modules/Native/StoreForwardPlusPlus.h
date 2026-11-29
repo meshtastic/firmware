@@ -126,7 +126,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // --- Arm C: detector + short-ID enumeration (StoreAndForward.Repair = enum) ---
 
     enum class SendOutcome : uint8_t { Sent, Dropped, Refused };
-    SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len);
+    SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len,
+                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     static uint32_t ownSignatureOverhead();
     uint32_t perRequesterIntervalMs() const;
     void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
@@ -153,6 +154,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t nextAdvertMs = 0;
     bool advertAnswerPending = false;
     uint8_t advertAnswerRoot[SFPP_HASH_SIZE] = {0};
+    meshtastic_PortNum advertAnswerPort = meshtastic_PortNum_UNKNOWN_APP;
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // The source cannot serve these IDs: strike it for each without waiting out the pull deadline.

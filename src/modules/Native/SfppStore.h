@@ -132,6 +132,8 @@ class SfppStore
     RowTime nowTime() const;
     bool timeFromAge(uint32_t heardAgo, RowTime &out) const;
     RowAge rowAge(const RowTime &t) const;
+    // True when the row's age interval sits inside [marginS, windowS]; age is a lower bound.
+    static bool withinWindow(const RowAge &age, uint32_t windowS, uint32_t marginS);
     void healBootRelativeTimestamps();
     void trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len);
     // Drop the oldest rows past the configured cap and remember them as settled.

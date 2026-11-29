@@ -46,11 +46,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <sqlite3.h>
 #include <string>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <unity.h>
 #include <vector>
@@ -517,6 +519,26 @@ bool rowHoldsText(const std::string &dir, PacketId id, const std::string &text)
         sqlite3_finalize(stmt);
     sqlite3_close(db);
     return holds;
+}
+
+// The rx_time the row for this packet was stamped with, or 0 when it is not stored.
+uint32_t storedRxTime(const std::string &dir, PacketId id)
+{
+    sqlite3 *db = nullptr;
+    if (!openDb(dir, &db))
+        return 0;
+    sqlite3_stmt *stmt = nullptr;
+    uint32_t stamp = 0;
+    if (sqlite3_prepare_v2(db, "select rx_time from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            stamp = (uint32_t)sqlite3_column_int64(stmt, 0);
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return stamp;
 }
 
 std::vector<meshtastic_MeshPacket> drainPhoneQueue()
@@ -1238,6 +1260,10 @@ std::string sfppYamlWithRowCap(const std::string &dir, uint32_t maxRows)
 
 } // namespace
 
+meshtastic_MeshPacket advertRequestTo(NodeNum to);
+meshtastic_MeshPacket itemRequestTo(NodeNum from, NodeNum to, pinsketch::Element id, uint8_t channel);
+meshtastic_StoreForwardPlusPlus_SFPP_message_type typeOf(const meshtastic_MeshPacket &p);
+
 void ingestScratchText(const std::string &dir, NodeNum from, PacketId id, const char *text);
 
 void setUp(void)
@@ -1294,6 +1320,8 @@ void setUp(void)
     portduino_config.sfpp_db_path = dirA + "/";
 
     Time::setTestMillis(1000);
+    setenv("TZ", "UTC", 1); // a case may set another zone; none leaks into the next
+    tzset();
     resetRTCStateForTests();
     struct timeval tv;
     tv.tv_sec = TEST_EPOCH;
@@ -4204,6 +4232,31 @@ void test_listing_covers_only_the_shared_window()
         TEST_ASSERT_FALSE(containsId(ids, shortIdFor(ingested[i].id, ingested[i].text)));
 }
 
+// An item request is served over the interval both archives cover, not the responder's own: a
+// 30 h row is inside the archive's 48 h window but outside the requester's 24 h share.
+void test_item_request_serves_only_the_shared_window()
+{
+    runMixedWindowListing(4, 2, 1); // authority 48 h, follower 24 h, and the follower's scope cached
+
+    const pinsketch::Element oldId = shortIdFor(ingested[4].id, ingested[4].text);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, oldId, 0)));
+    uint32_t oldFrames = 0;
+    for (uint32_t guard = 0; guard < 20; guard++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                oldFrames++;
+    TEST_ASSERT_EQUAL_UINT(0, oldFrames);
+
+    const pinsketch::Element youngId = shortIdFor(ingested[0].id, ingested[0].text);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, youngId, 0)));
+    uint32_t youngFrames = 0;
+    for (uint32_t guard = 0; guard < 20 && youngFrames == 0; guard++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                youngFrames++;
+    TEST_ASSERT_EQUAL_UINT(1, youngFrames);
+}
+
 // An object older than the shorter side's window stays out of the exchange entirely.
 void test_liminal_packet_is_outside_one_side_only()
 {
@@ -4265,6 +4318,28 @@ void test_server_refuses_an_object_past_its_own_window()
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+}
+
+// The served age carries the row's own clock margin, so the receiver dates the row over the same
+// interval the archive does instead of dropping to the lower bound.
+void test_served_age_keeps_the_row_margin()
+{
+    constexpr uint32_t kRowMarginS = 3600;
+    ingestAuthority(1);
+    TEST_ASSERT_TRUE(execBound(dirA, "update channel_messages set age_margin=? where packet_id=?;", kRowMarginS, ingested[0].id));
+    const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
+
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id, 0)));
+    uint32_t age = 0;
+    for (uint32_t guard = 0; guard < 20 && age == 0; guard++) {
+        for (const auto &out : drainAuthorityOne(2000)) {
+            if (typeOf(out) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                continue;
+            age = sfppframe::decodeAge14((uint16_t)decodeSfpp(out).age);
+        }
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TEST_AGE_S + kRowMarginS, age);
+    TEST_ASSERT_LESS_THAN_UINT32(TEST_AGE_S + kRowMarginS + kTestAgeSlackS, age);
 }
 
 // An item frame carrying an age past the receiver's window is refused before it is filed.
@@ -4397,6 +4472,24 @@ void test_window_edges_follow_the_quantum_and_margin()
                                                                QUANTUM_OFFSET + MARGIN, expected));
     TEST_ASSERT_EQUAL_UINT32(expected.count(), advert.sr_count);
     TEST_ASSERT_EQUAL_UINT64(expected.checksum(), advert.sr_checksum);
+}
+
+// Row stamps are the UTC epoch, not the host's local time: a timezone offset must not move them.
+void test_row_stamp_is_utc_not_local_time()
+{
+    setenv("TZ", "UTC-5", 1);
+    tzset();
+    setTestEpoch(TEST_EPOCH);
+    const uint32_t utc = getValidTime(RTCQualityNTP, false);
+    TEST_ASSERT_EQUAL_UINT32(TEST_EPOCH, utc);
+    TEST_ASSERT_NOT_EQUAL_UINT32(utc, getValidTime(RTCQualityNTP, true));
+
+    meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "utc stamp", 0);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(mp, &enc));
+
+    TEST_ASSERT_EQUAL_UINT32(utc, storedRxTime(dirA, BASE_ID));
 }
 
 // An advert sent just before a quantum edge and heard just after it names the previous quantum's set;
@@ -5166,6 +5259,28 @@ meshtastic_MeshPacket itemRequestTo(NodeNum from, NodeNum to, pinsketch::Element
     return p;
 }
 
+// A requested advert goes back on the port its request arrived on, as listings and item replies do.
+void test_advert_request_is_answered_on_its_port()
+{
+    ingestAuthority(3);
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+    const meshtastic_PortNum port = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+
+    meshtastic_MeshPacket request = advertRequestTo(NODENUM_BROADCAST);
+    request.decoded.portnum = port;
+    request.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    meshtastic_MeshPacket encrypted = request;
+    encrypted.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(request, &encrypted));
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+
+    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
+    TEST_ASSERT_EQUAL(port, answer.decoded.portnum);
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
 // An advert request addressed to one archive is answered by that archive only, not by every archive
 // that overhears it.
 void test_addressed_advert_request_is_answered_only_by_its_archive()
@@ -5408,7 +5523,7 @@ void test_steal_port_modes_accept_frames_only_on_their_ports()
     for (const Case &c : cases) {
         portduino_config.sfpp_steal_port = c.mode;
         takeSent();
-        meshtastic_MeshPacket request = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id);
+        meshtastic_MeshPacket request = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id, 0);
         request.decoded.portnum = c.port;
         request.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
         meshtastic_MeshPacket encrypted = request;
@@ -5436,7 +5551,7 @@ void test_aware_replies_on_the_request_port()
                                         meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP};
     for (meshtastic_PortNum port : ports) {
         takeSent();
-        meshtastic_MeshPacket item = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id);
+        meshtastic_MeshPacket item = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id, 0);
         item.decoded.portnum = port;
         item.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
         meshtastic_MeshPacket itemEnc = item;
@@ -6429,13 +6544,16 @@ void setup()
     RUN_TEST(test_whole_window_pull_past_forty_ids_converges);
     RUN_TEST(test_old_bucket_advert_is_refused);
     RUN_TEST(test_listing_covers_only_the_shared_window);
+    RUN_TEST(test_item_request_serves_only_the_shared_window);
     RUN_TEST(test_liminal_packet_is_outside_one_side_only);
     RUN_TEST(test_request_drops_holes_past_own_window);
     RUN_TEST(test_server_refuses_an_object_past_its_own_window);
+    RUN_TEST(test_served_age_keeps_the_row_margin);
     RUN_TEST(test_receiver_rejects_age_past_its_own_window);
     RUN_TEST(test_windows_compare_over_the_intersection);
     RUN_TEST(test_advert_builds_over_the_quantized_scope_window);
     RUN_TEST(test_window_edges_follow_the_quantum_and_margin);
+    RUN_TEST(test_row_stamp_is_utc_not_local_time);
     RUN_TEST(test_advert_across_a_quantum_edge_still_matches);
     RUN_TEST(test_advert_does_not_launch_a_request);
     RUN_TEST(test_ledger_launches_only_a_due_hole);
@@ -6482,6 +6600,7 @@ void setup()
     RUN_TEST(test_held_object_is_withheld_without_a_cached_declaration);
     RUN_TEST(test_hole_takes_its_listing_pages_age);
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
+    RUN_TEST(test_advert_request_is_answered_on_its_port);
     RUN_TEST(test_request_for_another_class_is_not_served);
     RUN_TEST(test_hash_mismatch_strikes_its_source);
     RUN_TEST(test_sketch_quarantined_hole_is_folded_into_the_window);

@@ -85,7 +85,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     const uint32_t nowMs = sfppNowMs();
     if (advertAnswerPending) {
         advertAnswerPending = false;
-        if (advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE) == SendOutcome::Sent) {
+        if (advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE, advertAnswerPort) == SendOutcome::Sent) {
             advertAnswerMs = nowMs; // a refused or empty answer leaves the next request free
             advertScheduled = true;
             nextAdvertMs = nowMs + advertMs; // an answer is a whole advert: the next one waits a full interval
