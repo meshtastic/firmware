@@ -804,9 +804,9 @@ size_t SfppStore::settledCeiling() const
 
 void SfppStore::persistSettled(const SettledRow &row)
 {
-    // A guessed stamp would mis-age the entry after a restart, so a node without a proper clock
-    // keeps it in memory only.
-    if (getValidTime(RTCQualityNTP, true) == 0)
+    // Only an epoch stamp ages correctly after a restart (the settled table is not restamped), so an
+    // uptime- or age-based entry, or any entry made without a proper clock, stays in memory only.
+    if (row.time.basis != kTimeBasisEpoch || getValidTime(RTCQualityNTP, true) == 0)
         return;
     sqlite3_reset(settledInsertStmt);
     sqlite3_bind_blob(settledInsertStmt, 1, row.root, SFPP_HASH_SIZE, SQLITE_STATIC);

@@ -29,6 +29,7 @@
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
 #include "modules/Native/SfppFrame.h"
+#include "modules/Native/SfppInternal.h"
 #include "modules/Native/StoreForwardPlusPlus.h"
 #include "modules/RoutingModule.h"
 #include "support/MockMeshService.h"
@@ -2292,6 +2293,30 @@ void test_only_settled_entries_made_with_good_time_survive_a_restart()
         testSfpp->testStore().hasSettledHole(root.data(), root.size(), badId, SfppStore::SettledReason::Quarantined));
 }
 
+// An entry whose time is uptime-based (a row first heard before the clock arrived) is not written,
+// even with a proper clock now: its stamp belongs to this boot and would mis-age after a restart.
+void test_settled_entry_with_an_uptime_stamp_is_not_persisted()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    TEST_ASSERT_TRUE(ingestOneText("uptime root"));
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+
+    const pinsketch::Element uptimeId = 0x2201;
+    SfppStore::RowTime uptimeTime = testSfpp->testStore().nowTime();
+    uptimeTime.basis = kTimeBasisUptime;
+    uptimeTime.stamp = 4000;
+    testSfpp->testStore().settleHole(root.data(), root.size(), uptimeId, 31, SfppStore::SettledReason::Quarantined, uptimeTime);
+    TEST_ASSERT_TRUE(
+        testSfpp->testStore().hasSettledHole(root.data(), root.size(), uptimeId, SfppStore::SettledReason::Quarantined));
+
+    recreateModule();
+    TEST_ASSERT_FALSE(
+        testSfpp->testStore().hasSettledHole(root.data(), root.size(), uptimeId, SfppStore::SettledReason::Quarantined));
+}
+
 // Loading the persisted set drops anything already past the archive's retention, exactly as the row
 // trim would.
 void test_settled_entries_past_retention_are_dropped_at_load()
@@ -2514,6 +2539,7 @@ void setup()
     RUN_TEST(test_settled_entries_are_not_capped_at_a_hundred_and_twenty_eight);
     RUN_TEST(test_only_settled_entries_made_with_good_time_survive_a_restart);
     RUN_TEST(test_settled_entries_past_retention_are_dropped_at_load);
+    RUN_TEST(test_settled_entry_with_an_uptime_stamp_is_not_persisted);
     RUN_TEST(test_evicted_row_stays_settled_across_a_restart);
     RUN_TEST(test_window_summary_respects_a_widened_row_margin);
     RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
