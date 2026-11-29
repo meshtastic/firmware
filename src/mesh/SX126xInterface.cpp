@@ -156,6 +156,7 @@ bool SX126xInterface::reinitChip()
     }
 #endif
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         applyTcxoStartupDelay(lora, tcxoVoltage);
 #ifdef SX126X_PA_RAMP_US
         // Set custom PA ramp time for boards requiring longer stabilization (e.g., T-Beam 1W needs >800us)

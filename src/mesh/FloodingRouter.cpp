@@ -91,6 +91,14 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p)
                 rxDupe++;
                 return true;
             }
+            if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA &&
+                iface->findInTxQueue(getFrom(p), p->id)) {
+                // First indirect copy may still be queued at full power; convert it before replacement runs
+                iface->clampToFillInWindow(getFrom(p), p->id, /*reducedPower=*/true);
+                iface->updatePendingFillInHopStart(getFrom(p), p->id, candidateHopStart);
+                rxDupe++;
+                return true;
+            }
         }
 
         // If we overhear a duplicate copy of the packet with more hops left than the one we are waiting to

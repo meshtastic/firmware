@@ -1010,6 +1010,41 @@ void test_client_base_upgraded_indirect_dupe_keeps_fillin_and_tightens_hop_start
                                      "upgraded indirect dupe must not drop an active fill-in packet");
 }
 
+// Upgraded indirect LoRa dupe arriving while the first indirect copy is still queued at full power
+// must convert that queued copy to late -6 dB fill-in and tighten hop_start rather than replacing it
+// via perhapsRebroadcast(); non-LoRa upgraded dupes must not clamp into fill-in.
+void test_client_base_upgraded_indirect_dupe_converts_queued_normal_to_fillin(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    MockRadioInterface *mockIface = installMockIface();
+    mockIface->inTxQueue = true;
+    mockIface->acceptFillInUpgrade = false;
+    mockIface->removePendingResult = false;
+
+    // 1st RX arrived 2 hops out (hop_start=5, hop_limit=3) -> indirect, still queued as normal
+    meshtastic_MeshPacket firstRx = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 3, 0x44);
+    shim->hearPacketForTest(&firstRx);
+
+    // Non-LoRa upgraded indirect copy must ignore fill-in conversion and use normal replacement path
+    meshtastic_MeshPacket upgradedMqtt = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 4, 0x55, firstRx.id);
+    upgradedMqtt.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    (void)shim->handleUpgradedForTest(&upgradedMqtt);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->fillInClampCount);
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->removePendingCount);
+
+    // LoRa upgraded indirect copy (hop_start=5, hop_limit=4) must convert queued copy to fill-in and tighten hop_start=2
+    mockIface->reset();
+    mockIface->inTxQueue = true;
+    mockIface->acceptFillInUpgrade = false;
+    meshtastic_MeshPacket upgradedLora = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 4, 0x55, firstRx.id);
+    TEST_ASSERT_TRUE(shim->handleUpgradedForTest(&upgradedLora));
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->fillInClampCount);
+    TEST_ASSERT_TRUE(mockIface->lastFillInReducedPower);
+    TEST_ASSERT_EQUAL_UINT32(2, mockIface->fillInUpgradeCallCount);
+    TEST_ASSERT_EQUAL_UINT8(2, mockIface->lastFillInUpgradeHopStart);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->removePendingCount);
+}
+
 void test_client_base_upgraded_direct_copy_replaces_fillin(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
@@ -1710,6 +1745,7 @@ void setup()
     RUN_TEST(test_client_base_indirect_favorite_fills_in_reduced_power);
     RUN_TEST(test_client_base_zero_hop_arrival_dies);
     RUN_TEST(test_client_base_upgraded_indirect_dupe_keeps_fillin_and_tightens_hop_start);
+    RUN_TEST(test_client_base_upgraded_indirect_dupe_converts_queued_normal_to_fillin);
     RUN_TEST(test_client_base_upgraded_direct_copy_replaces_fillin);
     RUN_TEST(test_client_base_opaque_direct_and_indirect_dupes);
     RUN_TEST(test_client_base_packet_history_was_heard_from_sender);

@@ -176,6 +176,7 @@ void TransparentRadio::clampToFillInWindow(NodeNum from, PacketId id, bool reduc
     }
     p->hop_limit = 0;
     p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+    // Per-packet TX attenuation requires local radio control; QueueControl has no TX power field
     markFillInPacket(p, reducedPower);
     bool dropped = false;
     meshtastic_MeshPacket *evicted = nullptr;

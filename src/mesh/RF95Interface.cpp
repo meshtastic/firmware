@@ -214,13 +214,13 @@ bool RF95Interface::reinitChip()
     LOG_INFO("Bandwidth set to %f", bw);
     LOG_INFO("Power output set to %d", power);
 
-    if (res == RADIOLIB_ERR_NONE)
+    if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         res = lora->setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    }
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("RF95 re-init failed %s%d", radioLibErr, res);
-    else
-        noteProgrammedTxPower(power);
     return res == RADIOLIB_ERR_NONE;
 }
 

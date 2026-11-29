@@ -5,6 +5,7 @@
 #include "LR20x0Interface.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include <algorithm>
 
 // Keep LR20x0 naming while RadioLib exposes LR2021 symbols.
 #ifndef LR20x0
@@ -191,6 +192,9 @@ template <typename T> bool LR20x0Interface<T>::init()
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
         return false;
 
+    if (res == RADIOLIB_ERR_NONE)
+        noteProgrammedTxPower(power);
+
     if (res == RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
         // to avoid the TCXO startup time on each TX/RX transition.
@@ -262,9 +266,11 @@ template <typename T> bool LR20x0Interface<T>::init()
 
 template <typename T> int8_t LR20x0Interface<T>::clipChipOutputPower(int8_t targetDbm)
 {
-    int8_t clipped = targetDbm;
-    lora.checkOutputPower(targetDbm, &clipped);
-    return clipped;
+    // LR2021::checkOutputPower() uses cached highFreq before setFrequency()/begin(), so derive bounds from getFreq()
+    if (isLr20x0HighBand(getFreq())) {
+        return std::clamp<int8_t>(targetDbm, -19, 12);
+    }
+    return std::clamp<int8_t>(targetDbm, -9, 22);
 }
 
 template <typename T> int16_t LR20x0Interface<T>::applyRuntimeTxPower(int8_t targetDbm)
@@ -451,6 +457,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             return false;
         }
+        noteProgrammedTxPower(power);
 
         applyRegulator();
         applyCustomLfPaTable(freq);
@@ -478,7 +485,6 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             return false;
         }
 
-        noteProgrammedTxPower(power);
         return true;
     }
 }

@@ -132,6 +132,7 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 #endif
 
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
         // to avoid the TCXO startup time on each TX/RX transition.
         const int16_t xoscRes = lora.setStandbyXOSC(true);
@@ -142,8 +143,6 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX128x re-init failed %s%d", radioLibErr, res);
-    else
-        noteProgrammedTxPower(power);
     return res == RADIOLIB_ERR_NONE;
 }
 

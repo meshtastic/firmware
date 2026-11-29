@@ -1622,9 +1622,19 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         bool wantReduced = false;
         (void)isFillInPacket(txp, &wantReduced);
         const int8_t targetPower = wantReduced ? fillInPower : power;
-        if (programmedTxPowerValid && targetPower != programmedTxPower) {
-            if (applyRuntimeTxPower(targetPower) == RADIOLIB_ERR_NONE)
-                programmedTxPower = targetPower;
+        if (!programmedTxPowerValid || targetPower != programmedTxPower) {
+            const int16_t pwrErr = applyRuntimeTxPower(targetPower);
+            if (pwrErr == RADIOLIB_ERR_NONE) {
+                noteProgrammedTxPower(targetPower);
+            } else if (pwrErr != RADIOLIB_ERR_UNSUPPORTED) {
+                programmedTxPowerValid = false;
+                clearFillInPacket(txp);
+                RadioTxHooks::packetReleased(this, txp);
+                packetPool.release(txp);
+                powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn);
+                startReceive();
+                return false;
+            }
         }
 
         size_t numbytes = beginSending(txp);
