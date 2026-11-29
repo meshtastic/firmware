@@ -990,11 +990,21 @@ meshtastic_MeshPacket runAuthorityOnce()
 {
     myNodeInfo.my_node_num = AUTHORITY_NODE;
     testRouter->sent.clear();
+    if (!authority->testAdvertAnswerPending())
+        authority->testAdvertNow(); // the advert interval has passed
     TEST_ASSERT_GREATER_THAN(0, authority->runOnce());
     std::vector<meshtastic_MeshPacket> sent = takeSent();
-    TEST_ASSERT_EQUAL_UINT(1, sent.size());
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(sent[0]).sfpp_message_type);
-    return sent[0];
+    meshtastic_MeshPacket advert = meshtastic_MeshPacket_init_zero;
+    bool found = false;
+    for (const auto &p : sent) {
+        if (decodeSfpp(p).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
+            continue; // a serve frame may share the tick now that adverts keep their own schedule
+        TEST_ASSERT_FALSE(found);
+        advert = p;
+        found = true;
+    }
+    TEST_ASSERT_TRUE(found);
+    return advert;
 }
 
 // Runs one full pull from the advert to the last item frame. Returns the number of item frames the
@@ -1129,7 +1139,11 @@ std::vector<meshtastic_MeshPacket> drainAuthorityOne(uint32_t advanceMs)
     myNodeInfo.my_node_num = AUTHORITY_NODE;
     testRouter->sent.clear();
     authority->runOnce();
-    return takeSent();
+    std::vector<meshtastic_MeshPacket> out;
+    for (const auto &p : takeSent())
+        if (decodeSfpp(p).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
+            out.push_back(p); // the scheduled advert shares a tick with serving now
+    return out;
 }
 
 // Drains the authority's queued item frames into one follower and returns how many arrived.
@@ -1217,7 +1231,7 @@ void setUp(void)
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
     portduino_config.sfpp_sign_frames = true;
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
-    portduino_config.sfpp_enum_interval = 1;
+    portduino_config.sfpp_enum_interval = 60; // adverts on their own schedule; cases force one with runAuthorityOnce()
     portduino_config.sfpp_enum_drain_ms = 2000;
     portduino_config.sfpp_enum_listen_only = false;
     // Storm controls off: the cases below pin the per-requester paths; the storm tests turn them on.
@@ -2366,6 +2380,7 @@ void runArchiveNetwork(const std::vector<Archive> &archives, uint32_t rounds)
 {
     for (uint32_t round = 0; round < rounds; round++) {
         for (const auto &sender : archives) {
+            sender.module->testAdvertNow(); // this simulation has no minutes to wait between adverts
             std::vector<meshtastic_MeshPacket> pending = tick(sender.module, sender.node);
             for (size_t i = 0; i < pending.size() && i < 4096; i++) {
                 const meshtastic_MeshPacket p = pending[i];
@@ -5096,12 +5111,13 @@ void test_unanswered_advert_request_leaves_the_cooldown_free()
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
 }
 
-// An advert requested from a receive handler waits for the same pull guard as a scheduled advert.
-void test_requested_advert_waits_for_the_pull_guard()
+// An advert requested from a receive handler goes on the next tick even with a pull in flight.
+void test_requested_advert_is_not_held_by_a_pull()
 {
     ingestAuthority(3);
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
+    runAuthorityOnce(); // the scheduled advert is out of the way
 
     // A due hole makes runOnce send a request and keep it in flight.
     const uint32_t now = Time::getMillis();
@@ -5116,21 +5132,13 @@ void test_requested_advert_waits_for_the_pull_guard()
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // the handler itself never sends
     TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
 
-    // With a pull in flight the answer is held, not sent outside the guard.
     testRouter->sent.clear();
     authority->runOnce();
-    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
-
-    // Let the pull expire; the next tick releases the answer.
-    Time::setTestMillis(Time::getMillis() + 200 * 1000);
-    authority->runOnce();
-    TEST_ASSERT_EQUAL_UINT(0, authority->testPullsInFlight());
-    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
-
-    meshtastic_MeshPacket answer = runAuthorityOnce();
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
+    std::vector<meshtastic_MeshPacket> sent = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(sent[0]));
     TEST_ASSERT_FALSE(authority->testAdvertAnswerPending());
+    TEST_ASSERT_EQUAL_UINT(1, authority->testPullsInFlight());
 }
 
 // A peer cycling requests is refused a new slot after its share, so a newcomer takes the idle slot.
@@ -6075,6 +6083,37 @@ void test_not_held_reply_strikes_the_source_at_once()
     TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, Time::getMillis())); // not a strike against the peer
 }
 
+// The scheduled advert goes at its interval even while this archive has a serve backlog queued and
+// a pull of its own in flight.
+void test_advert_keeps_its_interval_while_serving_and_pulling()
+{
+    portduino_config.sfpp_enum_interval = 20;
+    ingestAuthority(4);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    // The authority's own pull goes first and stays in flight.
+    TEST_ASSERT_TRUE(authority->testLedger().noteHole(root, 0x1234, FOLLOWER2_NODE, 0, Time::getMillis()));
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    authority->runOnce();
+    takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, authority->testPullsInFlight());
+
+    driveToItemRequest(follower, FOLLOWER_NODE); // three objects now queued at the authority
+    TEST_ASSERT_EQUAL_UINT(1, authority->testPullsInFlight());
+
+    Time::setTestMillis(Time::getMillis() + 20 * 60 * 1000 + 1000);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    bool advertised = false;
+    for (const auto &p : takeSent())
+        advertised = advertised || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
+    TEST_ASSERT_TRUE(advertised);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6209,7 +6248,7 @@ void setup()
     RUN_TEST(test_declared_pacing_lengthens_the_deadline);
     RUN_TEST(test_addressed_advert_request_is_answered_only_by_its_archive);
     RUN_TEST(test_unanswered_advert_request_leaves_the_cooldown_free);
-    RUN_TEST(test_requested_advert_waits_for_the_pull_guard);
+    RUN_TEST(test_requested_advert_is_not_held_by_a_pull);
     RUN_TEST(test_declared_pacing_counts_queued_requesters);
     RUN_TEST(test_strict_archive_declares_signed_only);
     RUN_TEST(test_steal_port_modes_register_the_send_port);
@@ -6253,6 +6292,7 @@ void setup()
     RUN_TEST(test_refused_serve_send_does_not_consume_the_serve_window);
     RUN_TEST(test_evicted_row_is_not_advertised_and_opens_no_hole);
     RUN_TEST(test_not_held_reply_strikes_the_source_at_once);
+    RUN_TEST(test_advert_keeps_its_interval_while_serving_and_pulling);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

@@ -72,38 +72,39 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         pumpLedger(); // expires holes; never sends
         return (int32_t)advertMs;
     }
-    // An answer requested from a receive handler waits for the same pull guard as a scheduled
-    // advert, and takes this tick alone so the serve queue behind it still sets the pacing.
-    if (advertAnswerPending && pulls_.empty() && !ledgerDueNow()) {
-        advertAnswerPending = false;
-        const SendOutcome outcome = advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE);
-        if (outcome == SendOutcome::Sent) {
-            advertAnswerMs = Time::getMillis(); // a refused or empty answer leaves the next request free
-            return enumDrainIntervalMs();
-        }
-        if (outcome == SendOutcome::Refused)
-            return (int32_t)std::min<uint32_t>(advertMs, kAdvertRetryMs);
-    }
-    if (drainOneEnumFrame())
-        return enumDrainIntervalMs();
-    // Every archive advertises, but not while a request is in flight or one is due.
-    bool advertRefused = false;
-    if (pulls_.empty() && !ledgerDueNow())
-        advertRefused = advertiseWindow(root_hash_bytes, SFPP_HASH_SIZE) == SendOutcome::Refused;
+    // Serving and pulling share the pacer slot; the ledger is the only thing that sends a request.
+    drainOneEnumFrame();
     pumpLedger();
-    if (!pulls_.empty())
-        return 5 * 1000; // watch the progress deadlines
-    // A refused advert is tried again soon rather than a whole interval later.
-    const uint32_t nextMs = advertRefused ? std::min<uint32_t>(advertMs, kAdvertRetryMs) : advertMs;
-    uint32_t dueAt = 0;
-    if (ledger_.nextDueAt(dueAt, Time::getMillis())) {
-        const int32_t wait = (int32_t)(dueAt - Time::getMillis());
-        if (wait <= (int32_t)enumDrainIntervalMs())
-            return enumDrainIntervalMs();
-        if ((uint32_t)wait < nextMs)
-            return wait;
+
+    // Adverts keep their own schedule: a backlog, a due hole or a pull in flight never silences them.
+    const uint32_t nowMs = Time::getMillis();
+    if (advertAnswerPending) {
+        advertAnswerPending = false;
+        if (advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE) == SendOutcome::Sent) {
+            advertAnswerMs = nowMs; // a refused or empty answer leaves the next request free
+            advertScheduled = true;
+            nextAdvertMs = nowMs + advertMs; // an answer is a whole advert: the next one waits a full interval
+        }
     }
-    return (int32_t)nextMs;
+    if (!advertScheduled || Throttle::deadlinePassedAt(nowMs, nextAdvertMs)) {
+        // A refused advert is tried again soon rather than a whole interval later.
+        const bool refused = advertiseWindow(root_hash_bytes, SFPP_HASH_SIZE) == SendOutcome::Refused;
+        advertScheduled = true;
+        nextAdvertMs = nowMs + (refused ? std::min<uint32_t>(advertMs, kAdvertRetryMs) : advertMs);
+    }
+
+    const uint32_t afterMs = Time::getMillis();
+    uint32_t wait = Throttle::deadlinePassedAt(afterMs, nextAdvertMs) ? 0 : nextAdvertMs - afterMs;
+    if (anyEnumQueuePending())
+        wait = std::min(wait, enumDrainIntervalMs());
+    if (!pulls_.empty())
+        wait = std::min<uint32_t>(wait, 5 * 1000); // watch the progress deadlines
+    uint32_t dueAt = 0;
+    if (ledger_.nextDueAt(dueAt, afterMs)) {
+        const uint32_t untilDue = Throttle::deadlinePassedAt(afterMs, dueAt) ? 0 : dueAt - afterMs;
+        wait = std::min(wait, std::max(untilDue, enumDrainIntervalMs()));
+    }
+    return (int32_t)std::max(wait, kEnumDrainMinMs);
 }
 
 bool StoreForwardPlusPlusModule::txAllowed(bool polite) const

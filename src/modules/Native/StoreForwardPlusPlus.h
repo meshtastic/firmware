@@ -54,6 +54,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testVerifiedHoleCount() const { return verifiedHoleCount; }
     uint32_t testServeWithheldCount() const { return serveWithheldCount; }
     bool testAdvertAnswerPending() const { return advertAnswerPending; }
+    // Makes the scheduled advert due on the next tick, as if its interval had passed.
+    void testAdvertNow() { advertScheduled = false; }
     size_t testRequesterSlots() const { return enumTxQueues.size(); }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
@@ -144,7 +146,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed,
                            const std::vector<uint32_t> &ages, bool answeredUs);
     void handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    uint32_t advertAnswerMs = 0; // last advert sent in answer to a request
+    uint32_t advertAnswerMs = 0;  // last advert sent in answer to a request
+    bool advertScheduled = false; // false until the first advert: the first tick sends one
+    uint32_t nextAdvertMs = 0;
     bool advertAnswerPending = false;
     uint8_t advertAnswerRoot[SFPP_HASH_SIZE] = {0};
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
