@@ -5021,6 +5021,70 @@ void test_settled_hole_does_not_hide_a_second_difference()
     TEST_ASSERT_TRUE(containsId(listedIds(wantedAgain), secondId));
 }
 
+// The settle's proof window is the advert's cut, not the tick's: an advert across a quantum edge
+// settles at the shift that matched it.
+void test_quarantined_hole_settles_at_the_shifted_cut()
+{
+    portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
+    setTestEpoch(TEST_EPOCH + 3590);
+    ingestAuthority(6);
+    // Three old rows are in the sender's window; three fresh ones are only in the follower's later cut.
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 900));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 1000)); // missing at the follower
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, 2000));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, 320));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, 350));
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[5].id, 400));
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_EQUAL_UINT32(3, decodeSfpp(advert).sr_count);
+
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 2));
+    setTestEpoch(TEST_EPOCH + 3610); // the follower's own cut is the next quantum
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const pinsketch::Element wantedId = shortIdFor(ingested[1].id, ingested[1].text);
+    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
+    TEST_ASSERT_TRUE(containsId(listedIds(request), wantedId));
+
+    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
+
+    // The settle must fold at the shift the advert matched, not at the tick's unshifted cut.
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
+    TEST_ASSERT_TRUE(follower->testStore().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
+
+    // The same advert now agrees: no listing and no request.
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
+}
+
+// A summary that was merely unknown is not a changed summary: a first advert does not revive a
+// quarantined listing hole.
+void test_an_unknown_summary_does_not_revive_a_quarantined_listing()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, kListingHole, AUTHORITY_NODE, 0, now));
+    follower->testLedger().strike(root, kListingHole, AUTHORITY_NODE, now);
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, kListingHole));
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce(); // the first advert from this peer
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, kListingHole));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -5155,6 +5219,8 @@ void setup()
     RUN_TEST(test_hash_mismatch_strikes_its_source);
     RUN_TEST(test_sketch_quarantined_hole_is_folded_into_the_window);
     RUN_TEST(test_settled_hole_does_not_hide_a_second_difference);
+    RUN_TEST(test_quarantined_hole_settles_at_the_shifted_cut);
+    RUN_TEST(test_an_unknown_summary_does_not_revive_a_quarantined_listing);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);
     RUN_TEST(test_resurrection_is_suppressed);

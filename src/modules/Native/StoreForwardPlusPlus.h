@@ -295,6 +295,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint32_t advertCount = 0;    // the summary its last advert carried
         uint64_t advertChecksum = 0;
         pinsketch::Sketch advertSketch; // the set that summary describes, to verify a fold
+        int advertShift = 0;            // the quantum shift that aligned the advert's window
         bool summaryKnown = false;
         uint32_t signatureOverhead = 0; // from its last advert: 0 accepts unsigned
     };

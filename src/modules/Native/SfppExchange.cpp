@@ -326,14 +326,16 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
         return; // only text is archived so far
     rememberPeerScope(mp.from, root, advert.storeScope);
     bool summaryChanged = false;
+    EnumPeerScope *scopeEntry = nullptr;
     for (auto &entry : enumPeerScopes) {
         if (entry.peer == mp.from && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
-            summaryChanged = !entry.summaryKnown || entry.advertCount != advert.count || entry.advertChecksum != advert.checksum;
+            summaryChanged = entry.summaryKnown && (entry.advertCount != advert.count || entry.advertChecksum != advert.checksum);
             entry.advertCount = advert.count;
             entry.advertChecksum = advert.checksum;
             entry.advertSketch = advert.sketch;
             entry.summaryKnown = true;
             entry.signatureOverhead = advert.signatureOverhead;
+            scopeEntry = &entry;
         }
     }
     logEnum("rx", "advert", advert.scope, mp.decoded.payload.size, mp.from, -1, 0, 1, t->message.size);
@@ -372,8 +374,11 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
             if (!duplicate) {
                 local = sfppsr::BucketSummary(capacity);
                 store_.buildWindowSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
-                if (local.count() == advert.count && local.checksum() == advert.checksum)
+                if (local.count() == advert.count && local.checksum() == advert.checksum) {
+                    if (scopeEntry != nullptr)
+                        scopeEntry->advertShift = shift;
                     return;
+                }
                 count = local.count();
                 tested[testedCount++] = {window, count};
             }
@@ -384,6 +389,8 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
             }
         }
     }
+    if (scopeEntry != nullptr)
+        scopeEntry->advertShift = decodeShift;
 
     // A decoded difference becomes holes; the ledger asks. Decode only when the peer's window is
     // inside ours, else the sketch reaches past what we hold and the shared set is listed.
@@ -1028,7 +1035,7 @@ void StoreForwardPlusPlusModule::settleQuarantinedHoles()
             const uint32_t peerW = peerWindowSeconds(known->scope);
             if (peerW > ownW)
                 continue; // its advert covers more than we compare, so one XOR is not one object
-            const AgeWindow window = windowAges(peerW, kTimeMarginS);
+            const AgeWindow window = windowAges(peerW, kTimeMarginS, known->advertShift);
             const uint32_t capacity = known->advertSketch.capacity();
             sfppsr::BucketSummary local(capacity);
             store_.buildWindowSummary(due.root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
