@@ -3195,6 +3195,10 @@ void test_backoff_scales_with_loss()
     TEST_ASSERT_TRUE(ledger.nextDue(5000, due));
     ledger.failed(kLedgerRoot, 7, 5000);
     TEST_ASSERT_EQUAL_UINT32(5000 + 4000 * 3 / 2, ledger.find(kLedgerRoot, 7)->nextRetryMs);
+    ledger.setPeerLoss(FOLLOWER_NODE, 100, true);
+    TEST_ASSERT_TRUE(ledger.nextDue(11000, due));
+    ledger.failed(kLedgerRoot, 7, 11000);
+    TEST_ASSERT_EQUAL_UINT32(11000 + 8000, ledger.find(kLedgerRoot, 7)->nextRetryMs); // 2 x 8000 capped at 8000
 }
 
 // Item frames carry no bucket; a frame that still does is from an older build and is not filed,
@@ -4126,11 +4130,12 @@ void test_pull_retry_option_and_park_are_gone()
 {
     uint8_t root[SFPP_HASH_SIZE];
     followerHearsAdvertMissing(5, 2, root);
-    // Backoffs double to the 2 h cap; over 12 h the request goes out more than the old park's 8 times.
+    // Backoffs double to the 2 h cap (a silent peer is soon rated lossy, which lengthens them, never
+    // past the cap); over 12 h the request still goes out more than the old park's 8 times.
     uint32_t requests = 0;
     for (int tick = 0; tick < 72; tick++)
         requests += (uint32_t)stepPuller(follower, FOLLOWER_NODE, 10 * 60 * 1000).size();
-    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(11, requests);
+    TEST_ASSERT_GREATER_THAN_UINT32(8, requests);
     TEST_ASSERT_EQUAL_UINT(requests, follower->testLedger().find(root, kListingHole)->attempts);
 
     TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n"

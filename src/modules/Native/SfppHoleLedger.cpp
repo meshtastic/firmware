@@ -312,7 +312,8 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
     hole->inFlightPeer = 0;
     const PeerRecord *record = findPeer(peer);
     const uint32_t loss = record != nullptr && record->rated ? record->lossPercent : 0;
-    hole->nextRetryMs = nowMs + (uint32_t)((uint64_t)backoffMs(hole->attempts) * (100 + loss) / 100);
+    const uint64_t scaled = (uint64_t)backoffMs(hole->attempts) * (100 + loss) / 100;
+    hole->nextRetryMs = nowMs + (uint32_t)std::min<uint64_t>(scaled, maxBackoffMs_); // the cap holds for a lossy peer too
     bool otherLeft = false;
     SourceTry *asked = nullptr;
     for (auto &source : hole->sources) {
