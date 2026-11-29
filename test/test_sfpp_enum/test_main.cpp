@@ -4074,6 +4074,32 @@ void test_refused_pull_send_is_not_an_attempt()
     TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().find(root, kListingHole)->attempts);
 }
 
+// A shared set too large to probe for a hidden collision is quarantined at once: the listing
+// sends no item requests, and the same advert again starts nothing.
+void test_oversized_collision_probe_is_quarantined()
+{
+    ingestAuthority(70);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(insertExtraRow(dirB, 0x0BADC0DE)); // held only here: lists agree, checksums cannot
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    for (int i = 0; i < 8; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, kListingHole));
+    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
+}
+
 // A source that answers our item request with an object that is not a text under the channel's
 // key is struck for that request's IDs; with no other source the hole is quarantined.
 void test_hash_mismatch_strikes_its_source()
@@ -4209,6 +4235,7 @@ void setup()
     RUN_TEST(test_overheard_listing_creates_delayed_holes);
     RUN_TEST(test_gate_refusal_is_not_an_attempt);
     RUN_TEST(test_refused_pull_send_is_not_an_attempt);
+    RUN_TEST(test_oversized_collision_probe_is_quarantined);
     RUN_TEST(test_hash_mismatch_strikes_its_source);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);

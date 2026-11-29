@@ -22,6 +22,14 @@
 // Listings assembled at once, and how long a partial one is kept.
 static constexpr size_t kListingsMax = 4;
 static constexpr uint32_t kListingStaleMs = 5 * 60 * 1000;
+// Short IDs one collision probe may hold open; a larger shared set is quarantined without one.
+static constexpr size_t kProbeMax = 64;
+
+// A deadline only moves later: a frame is progress, never a reason to fail sooner.
+static uint32_t laterDeadline(uint32_t current, uint32_t proposed)
+{
+    return Throttle::deadlinePassedAt(proposed, current) ? proposed : current;
+}
 
 namespace
 {
@@ -425,7 +433,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
-        pull->deadlineMs = pullDeadlineMs(list.frameTotal - list.frameIndex); // a page is progress
+        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs(list.frameTotal - list.frameIndex));
     }
     logEnum("rx", "enum_prov", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), list.frameIndex,
             list.frameTotal);
@@ -533,6 +541,13 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
 
     // Every listed ID is held but the checksum differs: a short ID may hide a second object. Ask for
     // every object the shared IDs name; if the checksum still differs, the difference is quarantined.
+    if (probes_.size() + listed.size() > kProbeMax) {
+        LOG_INFO("SFPP-ENUM collision_quarantined root=%s peer=0x%08x ids=%u (too many to probe)", rootHex, peer,
+                 (unsigned)listed.size());
+        ledger_.noteHole(root, sfppledger::HoleLedger::kListingId, peer, 0, nowMs);
+        ledger_.strike(root, sfppledger::HoleLedger::kListingId, peer, nowMs);
+        return;
+    }
     LOG_INFO("SFPP-ENUM collision_probe root=%s peer=0x%08x ids=%u", rootHex, peer, (unsigned)listed.size());
     for (pinsketch::Element id : listed) {
         ProbeId probe;
@@ -558,7 +573,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
-        pull->deadlineMs = pullDeadlineMs((uint32_t)pull->ids.size()); // a frame from the source is progress
+        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs((uint32_t)pull->ids.size()));
     }
 
     sfppsr::Scope logScope;
@@ -808,7 +823,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
         uint32_t pages = 8;
         for (const auto &entry : enumPeerScopes)
             if (entry.peer == due.peer && memcmp(entry.root, due.root, SFPP_HASH_SIZE) == 0)
-                pages = entry.scope.storeSize / sfppsr::maxShortIdsPerFrame() + 1;
+                pages = std::min<uint32_t>(entry.scope.storeSize / sfppsr::maxShortIdsPerFrame() + 1, 255); // wire limit
         pull.deadlineMs = pullDeadlineMs(pages);
         enumLastDrainMs = nowMs;
         pulls_.push_back(pull);
