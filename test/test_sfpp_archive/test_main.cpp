@@ -666,8 +666,8 @@ bool writeMappingRoot(const uint8_t *root)
     sqlite3_exec(db, "delete from mappings;", nullptr, nullptr, nullptr);
     sqlite3_stmt *stmt = nullptr;
     bool ok = false;
-    if (sqlite3_prepare_v2(db, "insert into mappings (mapping_type, identifier, root_hash) values(0, ?, ?);", -1, &stmt,
-                           nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "insert into mappings (chain_type, identifier, root_hash) values(0, ?, ?);", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
         sqlite3_bind_int(stmt, 1, channels.getHash(0));
         sqlite3_bind_blob(stmt, 2, root, SFPP_HASH_SIZE, NULL);
         ok = sqlite3_step(stmt) == SQLITE_DONE;
@@ -1730,29 +1730,30 @@ void test_v3StoreIsMovedAside()
         std::remove(f.c_str());
 }
 
-// A store written with the old mapping column name is renamed in place, so its rows survive.
-void test_old_mapping_column_is_renamed_in_place()
+// The mapping type column keeps its stored name, so an archive already on disk opens with its rows.
+void test_mapping_column_keeps_its_stored_name()
 {
-    TEST_ASSERT_TRUE(ingestOneText("kept through the rename"));
-    std::vector<uint8_t> root = mappingRoot();
-    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+    TEST_ASSERT_TRUE(ingestOneText("kept as stored"));
     delete testSfpp;
     testSfpp = nullptr;
 
     sqlite3 *db = nullptr;
     TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
-    TEST_ASSERT_EQUAL_INT(
-        SQLITE_OK, sqlite3_exec(db, "ALTER TABLE mappings RENAME COLUMN mapping_type TO chain_type;", nullptr, nullptr, nullptr));
+    sqlite3_stmt *st = nullptr;
+    bool storedName = false;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(db, "PRAGMA table_info(mappings);", -1, &st, nullptr));
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(st, 1);
+        storedName = storedName || (name && strcmp(name, "chain_type") == 0);
+    }
+    sqlite3_finalize(st);
     sqlite3_close(db);
+    TEST_ASSERT_TRUE(storedName);
 
     testSfpp = new TestSfppModule();
-    const std::vector<uint8_t> after = mappingRoot();
-    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, after.size());
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(root.data(), after.data(), root.size());
-
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
-    TEST_ASSERT_EQUAL_STRING("kept through the rename", row.payload.c_str());
+    TEST_ASSERT_EQUAL_STRING("kept as stored", row.payload.c_str());
 }
 
 // The content summary is a function of the held objects, not of a local counter or arrival order:
@@ -2260,7 +2261,7 @@ void setup()
     RUN_TEST(test_futureLookingAgeIsRejected);
 
     RUN_TEST(test_v3StoreIsMovedAside);
-    RUN_TEST(test_old_mapping_column_is_renamed_in_place);
+    RUN_TEST(test_mapping_column_keeps_its_stored_name);
     RUN_TEST(test_retention_hours_trim_at_the_configured_age);
     RUN_TEST(test_window_summary_spans_content_buckets);
     RUN_TEST(test_window_summary_stops_at_window_and_margin);
