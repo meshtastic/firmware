@@ -87,7 +87,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     if (!pulls_.empty())
         return 5 * 1000; // watch the progress deadlines
     uint32_t dueAt = 0;
-    if (ledger_.nextDueAt(dueAt)) {
+    if (ledger_.nextDueAt(dueAt, Time::getMillis())) {
         const int32_t wait = (int32_t)(dueAt - Time::getMillis());
         if (wait <= (int32_t)enumDrainIntervalMs())
             return enumDrainIntervalMs();

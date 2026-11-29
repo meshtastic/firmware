@@ -809,7 +809,7 @@ void StoreForwardPlusPlusModule::expirePulls()
 bool StoreForwardPlusPlusModule::ledgerDueNow() const
 {
     uint32_t dueAt = 0;
-    return ledger_.nextDueAt(dueAt) && Throttle::deadlinePassedAt(Time::getMillis(), dueAt);
+    return ledger_.nextDueAt(dueAt, Time::getMillis()) && Throttle::deadlinePassedAt(Time::getMillis(), dueAt);
 }
 
 void StoreForwardPlusPlusModule::sendDuePull()
@@ -896,8 +896,12 @@ void StoreForwardPlusPlusModule::sendDuePull()
 // never go out (no channel derives its root any more) forgets its holes.
 void StoreForwardPlusPlusModule::settlePullSend(SendOutcome outcome)
 {
-    if (outcome == SendOutcome::Sent || pulls_.empty())
+    if (pulls_.empty())
         return;
+    if (outcome == SendOutcome::Sent) {
+        ledger_.chargePeer(pulls_.back().peer, Time::getMillis()); // one request, however many holes it carries
+        return;
+    }
     const size_t index = pulls_.size() - 1;
     if (outcome == SendOutcome::Refused) {
         releasePull(index);

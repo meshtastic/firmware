@@ -85,25 +85,41 @@ bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t s
 
 bool HoleLedger::nextDue(uint32_t nowMs, DueRequest &out)
 {
-    Hole *due = nullptr;
-    for (auto &hole : holes_) {
-        if (hole.state != HoleState::Open || !Throttle::deadlinePassedAt(nowMs, hole.nextRetryMs))
+    // Oldest due hole first; a hole whose unstruck sources are all out of budget waits, it is not quarantined.
+    std::vector<const Hole *> skipped;
+    for (;;) {
+        Hole *due = nullptr;
+        for (auto &hole : holes_) {
+            if (hole.state != HoleState::Open || !Throttle::deadlinePassedAt(nowMs, hole.nextRetryMs) ||
+                std::find(skipped.begin(), skipped.end(), &hole) != skipped.end())
+                continue;
+            if (due == nullptr || ageS(hole, nowMs) > ageS(*due, nowMs))
+                due = &hole;
+        }
+        if (due == nullptr)
+            return false;
+        SourceTry *source = nullptr;
+        bool anyUnstruck = false;
+        for (auto &candidate : due->sources) {
+            if (candidate.struck)
+                continue;
+            anyUnstruck = true;
+            if (peerBudgetLeft(candidate.peer, nowMs) == 0)
+                continue;
+            if (source == nullptr || candidate.attempts < source->attempts)
+                source = &candidate;
+        }
+        if (!anyUnstruck) {
+            due->state = HoleState::Quarantined;
+            return false;
+        }
+        if (source == nullptr) {
+            skipped.push_back(due);
             continue;
-        if (due == nullptr || ageS(hole, nowMs) > ageS(*due, nowMs))
-            due = &hole;
+        }
+        sendTo(*due, *source, out);
+        return true;
     }
-    if (due == nullptr)
-        return false;
-    SourceTry *source = nullptr;
-    for (auto &candidate : due->sources)
-        if (!candidate.struck && (source == nullptr || candidate.attempts < source->attempts))
-            source = &candidate;
-    if (source == nullptr) {
-        due->state = HoleState::Quarantined;
-        return false;
-    }
-    sendTo(*due, *source, out);
-    return true;
 }
 
 void HoleLedger::sendTo(Hole &hole, SourceTry &source, DueRequest &out)
@@ -140,17 +156,95 @@ bool HoleLedger::nextDueFrom(uint32_t nowMs, const uint8_t *root, uint32_t peer,
     return true;
 }
 
-bool HoleLedger::nextDueAt(uint32_t &atMs) const
+bool HoleLedger::nextDueAt(uint32_t &atMs, uint32_t nowMs) const
 {
     bool any = false;
     for (const auto &hole : holes_) {
         if (hole.state != HoleState::Open)
             continue;
-        if (!any || (int32_t)(hole.nextRetryMs - atMs) < 0)
-            atMs = hole.nextRetryMs;
+        // The hole is due once its backoff ends and one of its unstruck sources has budget again.
+        uint32_t ready = 0;
+        bool haveSource = false;
+        for (const auto &source : hole.sources) {
+            if (source.struck)
+                continue;
+            const uint32_t at = peerReadyAt(source.peer, nowMs);
+            if (!haveSource || (int32_t)(at - ready) < 0)
+                ready = at;
+            haveSource = true;
+        }
+        if (!haveSource)
+            ready = nowMs; // due so that nextDue quarantines it
+        const uint32_t at = (int32_t)(hole.nextRetryMs - ready) > 0 ? hole.nextRetryMs : ready;
+        if (!any || (int32_t)(at - atMs) < 0)
+            atMs = at;
         any = true;
     }
     return any;
+}
+
+HoleLedger::PeerRecord *HoleLedger::peerRecord(uint32_t peer)
+{
+    for (auto &record : peers_)
+        if (record.peer == peer)
+            return &record;
+    if (peers_.size() >= capacity_) // bounded with the ledger: forget the record struck longest ago
+        peers_.erase(std::min_element(peers_.begin(), peers_.end(),
+                                      [](const PeerRecord &a, const PeerRecord &b) { return a.lastStrikeMs < b.lastStrikeMs; }));
+    PeerRecord fresh;
+    fresh.peer = peer;
+    peers_.push_back(fresh);
+    return &peers_.back();
+}
+
+const HoleLedger::PeerRecord *HoleLedger::findPeer(uint32_t peer) const
+{
+    for (const auto &record : peers_)
+        if (record.peer == peer)
+            return &record;
+    return nullptr;
+}
+
+void HoleLedger::notePeerStrike(uint32_t peer, uint32_t nowMs)
+{
+    PeerRecord *record = peerRecord(peer);
+    const uint32_t decayed = record->strikes == 0 ? 0 : (nowMs - record->lastStrikeMs) / kStrikeDecayMs;
+    record->strikes = record->strikes > decayed ? record->strikes - decayed : 0;
+    if (record->strikes < 0xFFFF)
+        record->strikes++;
+    record->lastStrikeMs = nowMs;
+}
+
+uint8_t HoleLedger::peerBudgetLeft(uint32_t peer, uint32_t nowMs) const
+{
+    const PeerRecord *record = findPeer(peer);
+    if (record == nullptr)
+        return kPeerRequestsPerWindow;
+    const uint32_t decayed = record->strikes == 0 ? 0 : (nowMs - record->lastStrikeMs) / kStrikeDecayMs;
+    const uint32_t strikes = record->strikes > decayed ? record->strikes - decayed : 0;
+    const uint8_t budget = std::max<uint8_t>(1, kPeerRequestsPerWindow >> std::min<uint32_t>(strikes, 3));
+    const bool windowOpen = record->windowSet && !Throttle::deadlinePassedAt(nowMs, record->windowStartMs + kPeerWindowMs);
+    const uint8_t used = windowOpen ? record->used : 0;
+    return used >= budget ? 0 : budget - used;
+}
+
+uint32_t HoleLedger::peerReadyAt(uint32_t peer, uint32_t nowMs) const
+{
+    if (peerBudgetLeft(peer, nowMs) > 0)
+        return nowMs;
+    return findPeer(peer)->windowStartMs + kPeerWindowMs;
+}
+
+void HoleLedger::chargePeer(uint32_t peer, uint32_t nowMs)
+{
+    PeerRecord *record = peerRecord(peer);
+    if (!record->windowSet || Throttle::deadlinePassedAt(nowMs, record->windowStartMs + kPeerWindowMs)) {
+        record->windowStartMs = nowMs;
+        record->windowSet = true;
+        record->used = 0;
+    }
+    if (record->used < 0xFF)
+        record->used++;
 }
 
 bool HoleLedger::hasHolesFrom(const uint8_t *root, uint32_t peer) const
@@ -211,8 +305,10 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
         else
             otherLeft = otherLeft || !source.struck;
     }
-    if (asked != nullptr && asked->attempts >= 2 && otherLeft)
+    if (asked != nullptr && asked->attempts >= 2 && otherLeft && !asked->struck) {
         asked->struck = true;
+        notePeerStrike(peer, nowMs);
+    }
 }
 
 void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs)
@@ -222,8 +318,10 @@ void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t pee
         return;
     bool anyLeft = false;
     for (auto &source : hole->sources) {
-        if (source.peer == peer)
+        if (source.peer == peer && !source.struck) {
             source.struck = true;
+            notePeerStrike(peer, nowMs);
+        }
         anyLeft = anyLeft || !source.struck;
     }
     if (hole->state == HoleState::InFlight && hole->inFlightPeer == peer) {

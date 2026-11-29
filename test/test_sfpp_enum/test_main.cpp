@@ -3058,6 +3058,49 @@ void test_ledger_bounds_evict_quarantined_first()
     TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 3)); // only once
 }
 
+// A peer whose holes end struck gets fewer requests: twelve per window, halved per recent strike to a
+// floor of one. A hole whose only source is out of budget waits (it is not quarantined), and the
+// budget recovers as strikes decay.
+void test_peer_advertising_unserved_ids_gets_a_reduced_budget()
+{
+    using L = sfppledger::HoleLedger;
+    L ledger;
+    const uint32_t peer = FOLLOWER_NODE;
+    TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow, ledger.peerBudgetLeft(peer, 0));
+    for (pinsketch::Element id = 1; id <= 3; id++) {
+        ledger.noteHole(kLedgerRoot, id, peer, 0, 0);
+        ledger.strike(kLedgerRoot, id, peer, 0);
+    }
+    TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow >> 3, ledger.peerBudgetLeft(peer, 0));
+
+    ledger.noteHole(kLedgerRoot, 9, peer, 0, 0);
+    for (uint8_t i = 0; i < (L::kPeerRequestsPerWindow >> 3); i++)
+        ledger.chargePeer(peer, 0);
+    TEST_ASSERT_EQUAL_UINT8(0, ledger.peerBudgetLeft(peer, 0));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_FALSE(ledger.nextDue(0, due));
+    TEST_ASSERT_FALSE(ledger.quarantined(kLedgerRoot, 9)); // waiting for budget, not given up
+    uint32_t at = 0;
+    TEST_ASSERT_TRUE(ledger.nextDueAt(at, 0));
+    TEST_ASSERT_EQUAL_UINT32(L::kPeerWindowMs, at); // due when the window turns over
+
+    TEST_ASSERT_TRUE(ledger.nextDue(L::kPeerWindowMs, due));
+    TEST_ASSERT_EQUAL_UINT32(9, due.id);
+    TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow, ledger.peerBudgetLeft(peer, 3 * L::kStrikeDecayMs + 1));
+}
+
+// A request spends one unit of its peer's budget however many holes it carries, and only when it
+// went on air.
+void test_a_request_spends_one_unit_of_budget()
+{
+    ingestAuthority(6);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
+    driveToItemRequest(follower, FOLLOWER_NODE); // a listing request, then one item request for four holes
+    TEST_ASSERT_EQUAL_UINT8(sfppledger::HoleLedger::kPeerRequestsPerWindow - 2,
+                            follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
+}
+
 // Item frames carry no bucket; a frame that still does is from an older build and is not filed,
 // while the same frame without it is.
 void test_item_frame_with_a_bucket_is_refused()
@@ -4421,6 +4464,8 @@ void setup()
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);
     RUN_TEST(test_ledger_bounds_evict_quarantined_first);
+    RUN_TEST(test_peer_advertising_unserved_ids_gets_a_reduced_budget);
+    RUN_TEST(test_a_request_spends_one_unit_of_budget);
     RUN_TEST(test_item_frame_with_a_bucket_is_refused);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);

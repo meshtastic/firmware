@@ -46,6 +46,10 @@ class HoleLedger
     static constexpr size_t kDefaultCapacity = 256;
     static constexpr uint32_t kBaseBackoffMs = 30 * 1000;
     static constexpr uint32_t kMaxBackoffMs = 2 * 60 * 60 * 1000;
+    // Requests one peer may be sent per window, halved for each recent strike against it.
+    static constexpr uint8_t kPeerRequestsPerWindow = 12;
+    static constexpr uint32_t kPeerWindowMs = 10 * 60 * 1000;
+    static constexpr uint32_t kStrikeDecayMs = 60 * 60 * 1000;
 
     explicit HoleLedger(size_t capacity = kDefaultCapacity, uint32_t baseBackoffMs = kBaseBackoffMs,
                         uint32_t maxBackoffMs = kMaxBackoffMs)
@@ -68,8 +72,13 @@ class HoleLedger
     // flight to that peer. Groups a source's due holes into one request.
     bool nextDueFrom(uint32_t nowMs, const uint8_t *root, uint32_t peer, DueRequest &out);
 
-    // When the next open hole falls due, or false when none is open.
-    bool nextDueAt(uint32_t &atMs) const;
+    // When the next open hole falls due with a source inside its request budget, or false when none is open.
+    bool nextDueAt(uint32_t &atMs, uint32_t nowMs) const;
+
+    // A request went on air to this peer: it spends one of the peer's window budget.
+    void chargePeer(uint32_t peer, uint32_t nowMs);
+    // Requests this peer may still be sent in the current window.
+    uint8_t peerBudgetLeft(uint32_t peer, uint32_t nowMs) const;
     bool anyInFlight() const;
     // True when this peer is a source of an open or in-flight hole under this root.
     bool hasHolesFrom(const uint8_t *root, uint32_t peer) const;
@@ -103,6 +112,21 @@ class HoleLedger
     uint32_t ageS(const Hole &hole, uint32_t nowMs) const;
     bool evictOne(uint32_t nowMs);
     void sendTo(Hole &hole, SourceTry &source, DueRequest &out);
+
+    struct PeerRecord {
+        uint32_t peer = 0;
+        uint16_t strikes = 0;
+        uint32_t lastStrikeMs = 0;
+        uint32_t windowStartMs = 0;
+        bool windowSet = false;
+        uint8_t used = 0;
+    };
+    PeerRecord *peerRecord(uint32_t peer);
+    const PeerRecord *findPeer(uint32_t peer) const;
+    void notePeerStrike(uint32_t peer, uint32_t nowMs);
+    // When this peer's budget next has room: nowMs when it has some now.
+    uint32_t peerReadyAt(uint32_t peer, uint32_t nowMs) const;
+    std::vector<PeerRecord> peers_;
 
     size_t capacity_;
     uint32_t baseBackoffMs_;
