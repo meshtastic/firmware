@@ -3309,7 +3309,9 @@ void test_server_that_stops_serving_is_demoted()
     ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0); // its only source: the hole quarantines and the peer is demoted
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0); // its only source: the hole quarantines
+    ledger.noteHole(kLedgerRoot, 4, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 4, FOLLOWER_NODE, 0); // a second strike demotes the peer
 
     ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
     ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 0, 0);
@@ -3323,6 +3325,101 @@ void test_server_that_stops_serving_is_demoted()
     ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
     TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+}
+
+// One strike marks a bad object, not a bad server: the peer stays ahead of a lossier one.
+void test_one_strike_does_not_demote_a_peer()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0); // one strike quarantines its only hole
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
+    ledger.setPeerLoss(FOLLOWER2_NODE, 20, true, 8);
+
+    TEST_ASSERT_FALSE(ledger.isDemoted(FOLLOWER_NODE, 0));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+}
+
+// The demotion follows the decayed strike count: a peer with two strikes leaves the demoted rank
+// one decay interval later, without having to serve.
+void test_demotion_decays_with_the_strike_count()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 0));
+    TEST_ASSERT_FALSE(ledger.isDemoted(FOLLOWER_NODE, sfppledger::HoleLedger::kStrikeDecayMs));
+
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
+    ledger.setPeerLoss(FOLLOWER2_NODE, 20, true, 8);
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer); // still demoted at the current time
+    ledger.release(kLedgerRoot, 3);
+    TEST_ASSERT_TRUE(ledger.nextDue(sfppledger::HoleLedger::kStrikeDecayMs, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer); // the decay lifts it
+}
+
+// A demoted peer is a last resort, never an exclusion: it is asked when it is the only source.
+void test_a_demoted_peer_is_still_asked_as_the_only_source()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0);
+
+    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 0));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+}
+
+// Capacity eviction must not forget a demotion while a non-demoted record can go instead.
+void test_eviction_keeps_a_demoted_peer_record()
+{
+    sfppledger::HoleLedger ledger(2); // holes and peer records share the bound
+    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 0));
+
+    // A non-demoted record struck later would be the old eviction choice; keep the demoted one.
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 1000);
+    ledger.strike(kLedgerRoot, 3, FOLLOWER2_NODE, 1000);
+    ledger.setPeerLoss(UNKNOWN_NODE, 10, true);
+    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 1000));
+}
+
+// Two strikes demote; a real pull in which the asked peer files an object lifts the demotion.
+void test_a_served_pull_lifts_a_peer_demotion()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    const uint8_t otherRoot[SFPP_HASH_SIZE] = {0xDE, 0xAD, 0xBE, 0xEF};
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(otherRoot, 0x0A, AUTHORITY_NODE, 0, now));
+    follower->testLedger().strike(otherRoot, 0x0A, AUTHORITY_NODE, now);
+    TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, now)); // one strike is one bad object
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(otherRoot, 0x0B, AUTHORITY_NODE, 0, now));
+    follower->testLedger().strike(otherRoot, 0x0B, AUTHORITY_NODE, now);
+    TEST_ASSERT_TRUE(follower->testLedger().isDemoted(AUTHORITY_NODE, now));
+
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    Exchange exchange = runExchangeFor(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemRequests);
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, Time::getMillis()));
 }
 
 // A failed request backs off in proportion to the source's measured loss, up to twice as long.
@@ -3959,7 +4056,8 @@ void test_window_edges_follow_the_quantum_and_margin()
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, QUANTUM_OFFSET + MARGIN + 1)); // a whole-hour cut drops it
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN + 1));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN - 100)); // a relative window drops it
+    TEST_ASSERT_TRUE(
+        setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN - 100)); // a relative window drops it
 
     const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
     TEST_ASSERT_EQUAL_UINT32(3, advert.sr_count);
@@ -5005,6 +5103,11 @@ void setup()
     RUN_TEST(test_rank_ties_break_on_samples);
     RUN_TEST(test_ranking_needs_enough_samples);
     RUN_TEST(test_server_that_stops_serving_is_demoted);
+    RUN_TEST(test_one_strike_does_not_demote_a_peer);
+    RUN_TEST(test_demotion_decays_with_the_strike_count);
+    RUN_TEST(test_a_demoted_peer_is_still_asked_as_the_only_source);
+    RUN_TEST(test_eviction_keeps_a_demoted_peer_record);
+    RUN_TEST(test_a_served_pull_lifts_a_peer_demotion);
     RUN_TEST(test_backoff_scales_with_loss);
     RUN_TEST(test_item_frame_with_a_bucket_is_refused);
     RUN_TEST(test_item_frame_with_an_advert_field_is_refused);

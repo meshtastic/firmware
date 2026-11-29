@@ -52,6 +52,8 @@ class HoleLedger
     static constexpr uint8_t kPeerRequestsPerWindow = 12;
     static constexpr uint32_t kPeerWindowMs = 10 * 60 * 1000;
     static constexpr uint32_t kStrikeDecayMs = 60 * 60 * 1000;
+    // Two strikes demote, so one bad object does not drop a whole peer below every measured source.
+    static constexpr uint16_t kDemoteStrikes = 2;
 
     explicit HoleLedger(size_t capacity = kDefaultCapacity, uint32_t baseBackoffMs = kBaseBackoffMs,
                         uint32_t maxBackoffMs = kMaxBackoffMs)
@@ -87,6 +89,8 @@ class HoleLedger
     void setPeerLoss(uint32_t peer, uint8_t lossPercent, bool rated, uint16_t samples = 0);
     // A successful exchange: the peer is serving again and leaves the demoted rank.
     void notePeerServed(uint32_t peer);
+    // True while the peer's decayed strike count keeps it below every measured source.
+    bool isDemoted(uint32_t peer, uint32_t nowMs) const;
     bool anyInFlight() const;
     // True when this peer is a source of an open or in-flight hole under this root.
     bool hasHolesFrom(const uint8_t *root, uint32_t peer) const;
@@ -145,12 +149,13 @@ class HoleLedger
     };
     PeerRecord *peerRecord(uint32_t peer);
     const PeerRecord *findPeer(uint32_t peer) const;
+    uint32_t decayedStrikes(const PeerRecord &record, uint32_t nowMs) const;
     void notePeerStrike(uint32_t peer, uint32_t nowMs);
     // When this peer's budget next has room: nowMs when it has some now.
     uint32_t peerReadyAt(uint32_t peer, uint32_t nowMs) const;
     // A peer's rank: demoted peers sort below every measured loss, then the measured loss, and a
     // peer with no rating counts as middling. Samples break a loss tie in favour of the better-measured peer.
-    uint8_t rankedLoss(uint32_t peer) const;
+    uint8_t rankedLoss(uint32_t peer, uint32_t nowMs) const;
     uint16_t rankedSamples(uint32_t peer) const;
     std::vector<PeerRecord> peers_;
 

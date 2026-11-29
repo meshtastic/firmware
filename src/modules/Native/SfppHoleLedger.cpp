@@ -110,8 +110,8 @@ bool HoleLedger::nextDue(uint32_t nowMs, DueRequest &out)
                 source = &candidate;
                 continue;
             }
-            const uint8_t loss = rankedLoss(candidate.peer);
-            const uint8_t bestLoss = rankedLoss(source->peer);
+            const uint8_t loss = rankedLoss(candidate.peer, nowMs);
+            const uint8_t bestLoss = rankedLoss(source->peer, nowMs);
             const uint16_t samples = rankedSamples(candidate.peer);
             const uint16_t bestSamples = rankedSamples(source->peer);
             const bool better =
@@ -199,9 +199,16 @@ HoleLedger::PeerRecord *HoleLedger::peerRecord(uint32_t peer)
     for (auto &record : peers_)
         if (record.peer == peer)
             return &record;
-    if (peers_.size() >= capacity_) // bounded with the ledger: forget the record struck longest ago
-        peers_.erase(std::min_element(peers_.begin(), peers_.end(),
-                                      [](const PeerRecord &a, const PeerRecord &b) { return a.lastStrikeMs < b.lastStrikeMs; }));
+    if (peers_.size() >= capacity_) { // bounded with the ledger: prefer a record with no demotion to forget
+        auto victim = peers_.end();
+        for (auto it = peers_.begin(); it != peers_.end(); ++it)
+            if (!it->demoted && (victim == peers_.end() || it->lastStrikeMs < victim->lastStrikeMs))
+                victim = it;
+        if (victim == peers_.end())
+            victim = std::min_element(peers_.begin(), peers_.end(),
+                                      [](const PeerRecord &a, const PeerRecord &b) { return a.lastStrikeMs < b.lastStrikeMs; });
+        peers_.erase(victim);
+    }
     PeerRecord fresh;
     fresh.peer = peer;
     peers_.push_back(fresh);
@@ -216,15 +223,19 @@ const HoleLedger::PeerRecord *HoleLedger::findPeer(uint32_t peer) const
     return nullptr;
 }
 
+uint32_t HoleLedger::decayedStrikes(const PeerRecord &record, uint32_t nowMs) const
+{
+    const uint32_t decayed = record.strikes == 0 ? 0 : (nowMs - record.lastStrikeMs) / kStrikeDecayMs;
+    return record.strikes > decayed ? record.strikes - decayed : 0;
+}
+
 void HoleLedger::notePeerStrike(uint32_t peer, uint32_t nowMs)
 {
     PeerRecord *record = peerRecord(peer);
-    const uint32_t decayed = record->strikes == 0 ? 0 : (nowMs - record->lastStrikeMs) / kStrikeDecayMs;
-    record->strikes = record->strikes > decayed ? record->strikes - decayed : 0;
-    if (record->strikes < 0xFFFF)
-        record->strikes++;
+    const uint32_t strikes = decayedStrikes(*record, nowMs);
+    record->strikes = strikes < 0xFFFF ? (uint16_t)(strikes + 1) : 0xFFFF;
     record->lastStrikeMs = nowMs;
-    record->demoted = true;
+    record->demoted = record->strikes >= kDemoteStrikes;
 }
 
 uint8_t HoleLedger::peerBudgetLeft(uint32_t peer, uint32_t nowMs) const
@@ -232,8 +243,7 @@ uint8_t HoleLedger::peerBudgetLeft(uint32_t peer, uint32_t nowMs) const
     const PeerRecord *record = findPeer(peer);
     if (record == nullptr)
         return kPeerRequestsPerWindow;
-    const uint32_t decayed = record->strikes == 0 ? 0 : (nowMs - record->lastStrikeMs) / kStrikeDecayMs;
-    const uint32_t strikes = record->strikes > decayed ? record->strikes - decayed : 0;
+    const uint32_t strikes = decayedStrikes(*record, nowMs);
     const uint8_t budget = std::max<uint8_t>(1, kPeerRequestsPerWindow >> std::min<uint32_t>(strikes, 3));
     const bool windowOpen = record->windowSet && !Throttle::deadlinePassedAt(nowMs, record->windowStartMs + kPeerWindowMs);
     const uint8_t used = windowOpen ? record->used : 0;
@@ -262,12 +272,18 @@ void HoleLedger::notePeerServed(uint32_t peer)
         record->demoted = false;
 }
 
-uint8_t HoleLedger::rankedLoss(uint32_t peer) const
+uint8_t HoleLedger::rankedLoss(uint32_t peer, uint32_t nowMs) const
+{
+    if (isDemoted(peer, nowMs))
+        return 101; // below every measured loss
+    const PeerRecord *record = findPeer(peer);
+    return record != nullptr && record->rated ? record->lossPercent : 50;
+}
+
+bool HoleLedger::isDemoted(uint32_t peer, uint32_t nowMs) const
 {
     const PeerRecord *record = findPeer(peer);
-    if (record != nullptr && record->demoted)
-        return 101; // below every measured loss
-    return record != nullptr && record->rated ? record->lossPercent : 50;
+    return record != nullptr && record->demoted && decayedStrikes(*record, nowMs) >= kDemoteStrikes;
 }
 
 uint16_t HoleLedger::rankedSamples(uint32_t peer) const
