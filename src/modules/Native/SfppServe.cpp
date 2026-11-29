@@ -29,7 +29,7 @@ static constexpr size_t kEnumAdmissionsMax = 256;
 
 bool StoreForwardPlusPlusModule::serveBudgetAvailable()
 {
-    while (!serveWindowSends.empty() && Throttle::hasElapsed(serveWindowSends.front(), kServeWindowMs))
+    while (!serveWindowSends.empty() && sfppElapsed(serveWindowSends.front(), kServeWindowMs))
         serveWindowSends.pop_front();
     return serveWindowSends.size() < kServeWindowFrames;
 }
@@ -38,7 +38,7 @@ bool StoreForwardPlusPlusModule::consumeServeBudget()
 {
     if (!serveBudgetAvailable())
         return false;
-    serveWindowSends.push_back(Time::getMillis());
+    serveWindowSends.push_back(sfppNowMs());
     return true;
 }
 
@@ -66,7 +66,7 @@ bool StoreForwardPlusPlusModule::servedToAnother(const uint8_t *root, pinsketch:
     RecentServe *mine = nullptr; // this requester's refusal or retry
     for (auto &entry : recentServes) {
         if (entry.id != id || entry.windowS != windowS || memcmp(entry.root, root, SFPP_HASH_SIZE) != 0 ||
-            Throttle::hasElapsed(entry.atMs, cooldownS * 1000))
+            sfppElapsed(entry.atMs, cooldownS * 1000))
             continue;
         if (entry.mark == ServeMark::Served && entry.to != requester)
             servedElsewhere = true;
@@ -89,15 +89,14 @@ void StoreForwardPlusPlusModule::noteServed(const uint8_t *root, pinsketch::Elem
 {
     static constexpr size_t kRecentServesMax = 256;
     const uint32_t keepMs = std::max(portduino_config.sfpp_serve_cooldown_s, portduino_config.sfpp_listing_cooldown_s) * 1000;
-    while (!recentServes.empty() &&
-           (recentServes.size() >= kRecentServesMax || Throttle::hasElapsed(recentServes.front().atMs, keepMs)))
+    while (!recentServes.empty() && (recentServes.size() >= kRecentServesMax || sfppElapsed(recentServes.front().atMs, keepMs)))
         recentServes.pop_front();
     RecentServe entry;
     memcpy(entry.root, root, SFPP_HASH_SIZE);
     entry.id = id;
     entry.windowS = windowS;
     entry.to = requester;
-    entry.atMs = Time::getMillis();
+    entry.atMs = sfppNowMs();
     entry.mark = mark;
     recentServes.push_back(entry);
 }
@@ -128,7 +127,7 @@ bool StoreForwardPlusPlusModule::enumRequesterHasQueued(NodeNum to, pinsketch::E
 
 void StoreForwardPlusPlusModule::noteRequesterActivity(NodeNum to)
 {
-    const uint32_t now = Time::getMillis();
+    const uint32_t now = sfppNowMs();
     for (auto &requester : enumTxQueues) {
         if (requester.to == to) {
             requester.lastUsedMs = now;
@@ -148,7 +147,7 @@ void StoreForwardPlusPlusModule::queueItemFrames(const std::vector<meshtastic_St
 // window to age an older admission out before it can take another.
 bool StoreForwardPlusPlusModule::admitRequester(NodeNum peer, uint32_t nowMs)
 {
-    while (!enumAdmissions.empty() && Throttle::hasElapsed(enumAdmissions.front().atMs, kAdmissionWindowMs))
+    while (!enumAdmissions.empty() && sfppElapsed(enumAdmissions.front().atMs, kAdmissionWindowMs))
         enumAdmissions.pop_front();
     uint8_t admitted = 0;
     for (const auto &entry : enumAdmissions)
@@ -166,11 +165,11 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
                                                  NodeNum dest, const sfppsr::Scope &scope, const char *type,
                                                  pinsketch::Element id, meshtastic_PortNum port)
 {
-    const uint32_t now = Time::getMillis();
+    const uint32_t now = sfppNowMs();
 
     // Drop empty or expired requester entries so the table does not grow without bound.
     for (auto it = enumTxQueues.begin(); it != enumTxQueues.end();) {
-        if (it->queue.empty() || Throttle::hasElapsed(it->lastUsedMs, kEnumRequesterTtlMs))
+        if (it->queue.empty() || sfppElapsed(it->lastUsedMs, kEnumRequesterTtlMs))
             it = enumTxQueues.erase(it);
         else
             ++it;
@@ -196,7 +195,7 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
                     idle = it;
             }
             if (idle == enumTxQueues.end() ||
-                !Throttle::hasElapsed(std::max(idle->lastUsedMs, idle->lastServeMs), enumDrainIntervalMs())) {
+                !sfppElapsed(std::max(idle->lastUsedMs, idle->lastServeMs), enumDrainIntervalMs())) {
                 LOG_WARN("StoreForwardpp enumeration queue limit reached, dropping the request");
                 return;
             }
@@ -249,7 +248,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
     // A requester's TTL is refreshed only by its own traffic, never by the drain. Drop
     // its queue once it goes quiet.
     for (auto it = enumTxQueues.begin(); it != enumTxQueues.end();) {
-        if (it->queue.empty() || Throttle::hasElapsed(it->lastUsedMs, kEnumRequesterTtlMs))
+        if (it->queue.empty() || sfppElapsed(it->lastUsedMs, kEnumRequesterTtlMs))
             it = enumTxQueues.erase(it);
         else
             ++it;
@@ -258,14 +257,14 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
         return false;
 
     // One last-send timestamp across all requesters; do not reset it on enqueue.
-    if (enumLastDrainMs != 0 && !Throttle::hasElapsed(enumLastDrainMs, enumDrainIntervalMs()))
+    if (enumLastDrainMs != 0 && !sfppElapsed(enumLastDrainMs, enumDrainIntervalMs()))
         return true;
     if (!serveBudgetAvailable())
         return true; // the queue stays pending until the window rolls over
 
     // Round-robin across requesters so one cannot starve another. One attempt per step; a failed
     // send leaves its frame queued for the next turn.
-    const uint32_t nowMs = Time::getMillis();
+    const uint32_t nowMs = sfppNowMs();
     size_t active = 0;
     for (const auto &entry : enumTxQueues)
         if (!entry.queue.empty())
@@ -277,7 +276,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
         auto &requester = enumTxQueues[idx];
         if (requester.queue.empty())
             continue;
-        if (requester.windowStartMs == 0 || Throttle::hasElapsed(requester.windowStartMs, kServeWindowMs)) {
+        if (requester.windowStartMs == 0 || sfppElapsed(requester.windowStartMs, kServeWindowMs)) {
             requester.windowStartMs = nowMs;
             requester.sentInWindow = 0;
         }

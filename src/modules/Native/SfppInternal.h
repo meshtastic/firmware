@@ -24,6 +24,25 @@ static inline uint32_t sfppUptimeSecs()
     return (uint32_t)(ts.tv_sec - start);
 }
 
+// Every SF++ deadline and window runs on the monotonic clock: on Linux Time::getMillis() is the wall
+// clock, so an NTP step would move them all at once. A unit test's clock still wins.
+static inline uint32_t sfppNowMs()
+{
+#ifdef PIO_UNIT_TESTING
+    if (Time::useTestClock.load(std::memory_order_relaxed))
+        return Time::getMillis();
+#endif
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+// True once intervalMs has passed since sinceMs on the monotonic clock; wrap-safe like Throttle.
+static inline bool sfppElapsed(uint32_t sinceMs, uint32_t intervalMs)
+{
+    return (uint32_t)(sfppNowMs() - sinceMs) >= intervalMs;
+}
+
 // One item frame per drain keeps the radio's 16-entry TX queue from overflowing on a large request.
 static constexpr uint32_t kEnumDrainMinMs = 100;
 static constexpr size_t kEnumTxQueueMax = 256;

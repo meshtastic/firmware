@@ -2477,6 +2477,20 @@ void test_undatable_row_is_evicted_before_datable_rows()
 
 void loop() {}
 
+// SF++ deadlines run on the monotonic clock, not on Time::getMillis(), which follows the wall clock on
+// Linux and jumps with an NTP step.
+void test_sfpp_schedule_clock_is_monotonic()
+{
+    const uint32_t testNow = Time::getMillis();
+    Time::useRealClock();
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint32_t monotonicMs = (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+    const uint32_t sfppMs = sfppNowMs();
+    Time::setTestMillis(testNow);
+    TEST_ASSERT_TRUE((uint32_t)(sfppMs - monotonicMs) < 1000);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -2545,6 +2559,7 @@ void setup()
     RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
     RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);
     RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
+    RUN_TEST(test_sfpp_schedule_clock_is_monotonic);
     sqlite3_shutdown();
     exit(UNITY_END());
 }
