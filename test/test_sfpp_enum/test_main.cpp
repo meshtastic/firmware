@@ -1222,7 +1222,7 @@ void setUp(void)
     portduino_config.sfpp_listing_cooldown_s = 0;
     portduino_config.sfpp_window_capacity = false;
     portduino_config.sfpp_max_ids_per_frame = 40;
-    portduino_config.sfpp_item_body_max = 168;
+    portduino_config.sfpp_item_body_max = sfppframe::kMaxFrameBodyBytes;
     portduino_config.sfpp_retention_hours = 48;
     portduino_config.sfpp_window_hours = 24;
     portduino_config.sfpp_hold_unattested = true;

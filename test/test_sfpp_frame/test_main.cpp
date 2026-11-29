@@ -1,5 +1,5 @@
 /*
- * Framed replay: the message hash key, split at the 168-byte signable body bound, and all-or-nothing
+ * Framed replay: the message hash key, split at the 166-byte signable body bound, and all-or-nothing
  * reassembly. Hash-keyed frames let two archives complete one set and make duplicates harmless;
  * the body bound is what keeps a broadcast frame inside an XEdDSA signature.
  *
@@ -11,6 +11,7 @@
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
 #include "mesh/CryptoEngine.h"
 #include "mesh/RadioInterface.h"
+#include "mesh/Router.h"
 #include "modules/Native/SfppFrame.h"
 #include "platform/portduino/PortduinoGlue.h"
 
@@ -126,7 +127,7 @@ bool loadSfppYaml(const std::string &body)
 void setUp(void)
 {
     portduino_config.sfpp_max_ids_per_frame = 40;
-    portduino_config.sfpp_item_body_max = 168;
+    portduino_config.sfpp_item_body_max = sfppframe::kMaxFrameBodyBytes;
 }
 void tearDown(void) {}
 
@@ -419,10 +420,13 @@ void test_frame_version_three_is_required()
 // one byte more would not fit. The cap is the signature budget, not a second constant.
 void test_bodyAtTheCapStillFitsTheSignatureBudget(void)
 {
-    TEST_ASSERT_EQUAL_UINT32(168, (uint32_t)sfppframe::kMaxFrameBodyBytes);
+    TEST_ASSERT_EQUAL_UINT32(166, (uint32_t)sfppframe::kMaxFrameBodyBytes);
 
+    // As perhapsEncode sends it: every originated Data carries the bitfield (ok-to-MQTT, want-response).
     meshtastic_Data data = meshtastic_Data_init_zero;
     data.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    data.has_bitfield = true;
+    data.bitfield = BITFIELD_OK_TO_MQTT_MASK | BITFIELD_WANT_RESPONSE_MASK;
     data.payload.size = sfppframe::kMaxFrameBodyBytes;
     data.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
     size_t encoded = 0;
@@ -454,8 +458,8 @@ void test_oversizedMessageIsRefused()
 
 // --- Configurable frame limits ---
 
-// The default config is the old 168-byte split, so each length produces the same frame fields,
-// body sizes and slice sizes as the fixed-bound splitter did.
+// The default config splits at the signable bound; each length gives these frame fields, body sizes
+// and slice sizes.
 void test_default_frames_change_only_by_the_age_encoding()
 {
     struct Golden {
@@ -467,8 +471,8 @@ void test_default_frames_change_only_by_the_age_encoding()
     };
     const Golden goldens[] = {
         {40, 1, {0}, {74}, {40}},
-        {220, 2, {0x0200, 0x0201}, {167, 112}, {128, 92}},
-        {500, 4, {0x0400, 0x0401, 0x0402, 0x0403}, {167, 168, 168, 98}, {128, 147, 147, 78}},
+        {220, 2, {0x0200, 0x0201}, {165, 113}, {127, 93}},
+        {500, 4, {0x0400, 0x0401, 0x0402, 0x0403}, {165, 166, 166, 103}, {127, 145, 145, 83}},
     };
     for (const Golden &g : goldens) {
         const auto frames = split(cipher(g.len, (uint8_t)g.len));

@@ -16,7 +16,7 @@
  * Keying on the message rather than the sender is what lets frames from different archives complete
  * one set instead of colliding, and what makes a duplicate cancel.
  *
- * The frame's encoded StoreForwardPlusPlus body is held to 168 bytes, which is what keeps a
+ * The frame's encoded StoreForwardPlusPlus body is held to 166 bytes, which is what keeps a
  * broadcast frame inside the size an XEdDSA signature still fits. The reassembler is all or nothing:
  * a partial or spliced set is discarded, never decrypted, and only a set whose recomputed hash
  * matches the prefix every frame carried is handed on.
@@ -24,13 +24,12 @@
 namespace sfppframe
 {
 
-// R-sign: the signed Data envelope around one frame body - the portnum field (tag plus one-byte
-// value), the payload field's tag and two-byte length, and the signature field's tag and length.
-// With the 64-byte signature and the 16-byte mesh header this leaves a 168-byte body in the frame.
-constexpr size_t kFrameDataEnvelopeBytes = 2 + 1 + 2 + 2;
+// Signed Data around a body: portnum, payload tag + 2-byte length, the bitfield every originated packet
+// carries, signature tag + length. With the 64-byte signature and 16-byte header, 166 bytes remain.
+constexpr size_t kFrameDataEnvelopeBytes = 2 + 1 + 2 + 2 + 2;
 constexpr size_t kMaxFrameBodyBytes =
     MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - XEDDSA_SIGNATURE_SIZE - kFrameDataEnvelopeBytes;
-static_assert(kMaxFrameBodyBytes == 168, "a signed item frame must use exactly the LoRa payload budget");
+static_assert(kMaxFrameBodyBytes == 166, "a signed item frame must use exactly the LoRa payload budget");
 
 // The configured item-frame body limit, clamped to the range the YAML knob accepts.
 constexpr size_t kMinFrameBodyBytes = 48;
@@ -71,7 +70,7 @@ struct Replay {
 // SHA-256(ciphertext || to || from || id), truncated to 16 bytes, byte order matching the store.
 void messageHash(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint8_t out[kMessageHashBytes]);
 
-// Splits ciphertext into at most kMaxFrames ITEM_FRAMEs, each with an encoded body <= 168 bytes.
+// Splits ciphertext into at most kMaxFrames ITEM_FRAMEs, each with an encoded body <= kMaxFrameBodyBytes.
 // False when the ciphertext cannot be split that small, so no frame is emitted half-sized.
 bool split(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint32_t heardAgoS,
            bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out);
