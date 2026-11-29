@@ -67,45 +67,54 @@ static int readSchemaVersion(sqlite3 *db, bool &hasTables)
 
 SfppStore::~SfppStore()
 {
-    sqlite3_stmt *statements[] = {
-        canon_insert_stmt,      scratch_insert_stmt,    identityCanonStmt,     identityScratchStmt,
-        replaceCanonCopyStmt,   replaceScratchCopyStmt, checkDupMessageHash,   checkScratch,
-        removeScratch,          updatePayloadStmt,      payloadForHashStmt,    getPayloadFromScratchStmt,
-        fromScratchStmt,        fromScratchByHashStmt,  getHashFromRootStmt,   addRootToMappingsStmt,
-        getFullRootHashStmt,    getScratchCountStmt,    scratchTimeRowsStmt,   deleteScratchRowidStmt,
-        canonTimeRowsStmt,      deleteCanonRowidStmt,   bucketSummaryStmt,     bucketIdsStmt,
-        windowSummaryStmt,      windowIdsStmt,          countCanonObjectsStmt, windowObjectByShortIdStmt,
-        getObjectByShortIdStmt, deleteCanonStmt,        unindexedObjectsStmt,  setObjectIndexStmt,
-        timeStateReadStmt,      timeStateWriteStmt,     restampChannelStmt,    restampScratchStmt,
-        restampDirectStmt,      updateChannelTimeStmt,  updateScratchTimeStmt, updateDirectTimeStmt,
-        canonObjectRowsStmt,    canonStateByHashStmt,   authStatsStmt,         settledInsertStmt,
-        settledDeleteKeyStmt,   settledDeleteRowidStmt, settledLoadStmt,       cipherForHashStmt,
+    closeStore();
+}
+
+void SfppStore::closeStore()
+{
+    sqlite3_stmt **statements[] = {
+        &canon_insert_stmt,      &scratch_insert_stmt,    &identityCanonStmt,     &identityScratchStmt,
+        &replaceCanonCopyStmt,   &replaceScratchCopyStmt, &checkDupMessageHash,   &checkScratch,
+        &removeScratch,          &updatePayloadStmt,      &payloadForHashStmt,    &getPayloadFromScratchStmt,
+        &fromScratchStmt,        &fromScratchByHashStmt,  &getHashFromRootStmt,   &addRootToMappingsStmt,
+        &getFullRootHashStmt,    &getScratchCountStmt,    &scratchTimeRowsStmt,   &deleteScratchRowidStmt,
+        &canonTimeRowsStmt,      &deleteCanonRowidStmt,   &bucketSummaryStmt,     &bucketIdsStmt,
+        &windowSummaryStmt,      &windowIdsStmt,          &countCanonObjectsStmt, &windowObjectByShortIdStmt,
+        &getObjectByShortIdStmt, &deleteCanonStmt,        &unindexedObjectsStmt,  &setObjectIndexStmt,
+        &timeStateReadStmt,      &timeStateWriteStmt,     &restampChannelStmt,    &restampScratchStmt,
+        &restampDirectStmt,      &updateChannelTimeStmt,  &updateScratchTimeStmt, &updateDirectTimeStmt,
+        &canonObjectRowsStmt,    &canonStateByHashStmt,   &authStatsStmt,         &settledInsertStmt,
+        &settledDeleteKeyStmt,   &settledDeleteRowidStmt, &settledLoadStmt,       &cipherForHashStmt,
     };
-    for (sqlite3_stmt *stmt : statements) {
-        if (stmt)
-            sqlite3_finalize(stmt);
+    for (sqlite3_stmt **stmt : statements) {
+        if (*stmt)
+            sqlite3_finalize(*stmt);
+        *stmt = nullptr;
     }
     if (ppDb)
         sqlite3_close(ppDb);
+    ppDb = nullptr;
+    usable_ = false;
 }
 
-void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
+// Logs why the store cannot be used and leaves it closed; SF++ then stays off, the daemon runs on.
+bool SfppStore::failOpen(const char *why)
 {
+    LOG_ERROR("StoreForwardpp store unusable, SF++ disabled: %s (%s)", why, ppDb ? sqlite3_errmsg(ppDb) : "no handle");
+    closeStore();
+    return false;
+}
+
+bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
+{
+    bool ok = true;
     std::string db_path = portduino_config.sfpp_db_path + "storeforwardpp.db";
     LOG_INFO("Opening StoreForwardpp DB at %s", db_path.c_str());
     int res = sqlite3_open(db_path.c_str(), &ppDb);
-    if (res != SQLITE_OK) {
-        LOG_ERROR("Cannot open database: %s", sqlite3_errmsg(ppDb));
-        sqlite3_close(ppDb);
-        ppDb = nullptr;
-        exit(EXIT_FAILURE);
-    }
-    if (sqlite3_db_readonly(ppDb, "main")) {
-        LOG_ERROR("Database opened read-only!");
-        sqlite3_close(ppDb);
-        ppDb = nullptr;
-        exit(EXIT_FAILURE);
-    }
+    if (res != SQLITE_OK)
+        return failOpen("cannot open the database");
+    if (sqlite3_db_readonly(ppDb, "main"))
+        return failOpen("the database opened read-only");
 
     bool hasTables = false;
     const int foundVersion = readSchemaVersion(ppDb, hasTables);
@@ -115,18 +124,12 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                  aside.c_str());
         sqlite3_close(ppDb);
         ppDb = nullptr;
-        if (std::rename(db_path.c_str(), aside.c_str()) != 0) {
-            LOG_ERROR("Cannot move the old StoreForwardpp DB aside");
-            exit(EXIT_FAILURE);
-        }
+        if (std::rename(db_path.c_str(), aside.c_str()) != 0)
+            return failOpen("cannot move the old database aside");
         std::rename((db_path + "-journal").c_str(), (aside + "-journal").c_str());
         res = sqlite3_open(db_path.c_str(), &ppDb);
-        if (res != SQLITE_OK) {
-            LOG_ERROR("Cannot open database: %s", sqlite3_errmsg(ppDb));
-            sqlite3_close(ppDb);
-            ppDb = nullptr;
-            exit(EXIT_FAILURE);
-        }
+        if (res != SQLITE_OK)
+            return failOpen("cannot reopen the database");
     }
 
     // A v2 store belongs to the channel root it was built under. If it has channel mappings and none
@@ -155,18 +158,12 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
             LOG_WARN("StoreForwardpp channel root changed: moving %s aside and starting empty", aside.c_str());
             sqlite3_close(ppDb);
             ppDb = nullptr;
-            if (std::rename(db_path.c_str(), aside.c_str()) != 0) {
-                LOG_ERROR("Cannot move the old StoreForwardpp DB aside");
-                exit(EXIT_FAILURE);
-            }
+            if (std::rename(db_path.c_str(), aside.c_str()) != 0)
+                return failOpen("cannot move the old database aside");
             std::rename((db_path + "-journal").c_str(), (aside + "-journal").c_str());
             res = sqlite3_open(db_path.c_str(), &ppDb);
-            if (res != SQLITE_OK) {
-                LOG_ERROR("Cannot open database: %s", sqlite3_errmsg(ppDb));
-                sqlite3_close(ppDb);
-                ppDb = nullptr;
-                exit(EXIT_FAILURE);
-            }
+            if (res != SQLITE_OK)
+                return failOpen("cannot reopen the database");
         }
     }
     char *err = nullptr;
@@ -195,6 +192,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        NULL, NULL, &err);
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
     }
     if (err != nullptr)
         LOG_ERROR("%s", err);
@@ -219,6 +217,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        NULL, NULL, &err);
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
     }
     if (err != nullptr)
         LOG_ERROR("%s", err);
@@ -245,6 +244,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
     }
     if (err != nullptr)
         LOG_ERROR("%s", err);
@@ -265,6 +265,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
     }
     if (err != nullptr)
         LOG_ERROR("%s", err);
@@ -284,6 +285,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        NULL, NULL, &err);
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
     }
     if (err != nullptr)
         LOG_ERROR("%s", err);
@@ -308,173 +310,161 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        NULL, NULL, &err);
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create settled table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
     }
     if (err != nullptr)
         LOG_ERROR("%s", err);
     sqlite3_free(err);
 
-    sqlite3_exec(ppDb, ("PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";").c_str(), NULL, NULL, NULL);
+    if (!ok)
+        return failOpen("cannot create the tables");
+
+    // Every statement is prepared once here; one that fails would make its every later use a silent no-op.
+    auto prepare = [&](const char *sql, sqlite3_stmt **stmt) {
+        if (sqlite3_prepare_v2(ppDb, sql, -1, stmt, NULL) != SQLITE_OK) {
+            LOG_ERROR("StoreForwardpp cannot prepare: %s", sqlite3_errmsg(ppDb));
+            ok = false;
+        }
+    };
 
     // prepared statements *should* make this faster.
-    sqlite3_prepare_v2(ppDb, "INSERT INTO channel_messages (destination, sender, packet_id, root_hash, \
+    prepare("INSERT INTO channel_messages (destination, sender, packet_id, root_hash, \
         encrypted_bytes, message_hash, rx_time, payload, short_id, checksum, time_basis, boot_id, age_margin, bucket, \
         auth_class, auth_state) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                       -1, &canon_insert_stmt, NULL);
+            &canon_insert_stmt);
 
-    sqlite3_prepare_v2(ppDb,
-                       "select message_hash, auth_state, auth_class, rx_time, time_basis, boot_id, age_margin "
-                       "from channel_messages where sender=? and packet_id=? and destination=? "
-                       "and substr(root_hash,1,?)=? order by rowid limit 1;",
-                       -1, &identityCanonStmt, NULL);
-    sqlite3_prepare_v2(ppDb,
-                       "select message_hash from local_messages where sender=? and packet_id=? and destination=? "
-                       "and substr(root_hash,1,?)=? order by rowid limit 1;",
-                       -1, &identityScratchStmt, NULL);
-    sqlite3_prepare_v2(ppDb,
-                       "update channel_messages set encrypted_bytes=?, message_hash=?, short_id=?, checksum=?, bucket=?, "
-                       "auth_class=?, auth_state=? where message_hash=?;",
-                       -1, &replaceCanonCopyStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "update local_messages set encrypted_bytes=?, message_hash=? where message_hash=?;", -1,
-                       &replaceScratchCopyStmt, NULL);
+    prepare("select message_hash, auth_state, auth_class, rx_time, time_basis, boot_id, age_margin "
+            "from channel_messages where sender=? and packet_id=? and destination=? "
+            "and substr(root_hash,1,?)=? order by rowid limit 1;",
+            &identityCanonStmt);
+    prepare("select message_hash from local_messages where sender=? and packet_id=? and destination=? "
+            "and substr(root_hash,1,?)=? order by rowid limit 1;",
+            &identityScratchStmt);
+    prepare("update channel_messages set encrypted_bytes=?, message_hash=?, short_id=?, checksum=?, bucket=?, "
+            "auth_class=?, auth_state=? where message_hash=?;",
+            &replaceCanonCopyStmt);
+    prepare("update local_messages set encrypted_bytes=?, message_hash=? where message_hash=?;", &replaceScratchCopyStmt);
 
     // Both identifiers are stored beside the object, so summarising a bucket never rehashes and a
     // restart costs a query rather than a pass over the store.
-    sqlite3_prepare_v2(ppDb, "select short_id, checksum from channel_messages \
+    prepare("select short_id, checksum from channel_messages \
         where substr(root_hash,1,?)=? and bucket=? and short_id is not null;",
-                       -1, &bucketSummaryStmt, NULL);
+            &bucketSummaryStmt);
 
-    sqlite3_prepare_v2(ppDb, "select message_hash from channel_messages where short_id is null limit 128;", -1,
-                       &unindexedObjectsStmt, NULL);
+    prepare("select message_hash from channel_messages where short_id is null limit 128;", &unindexedObjectsStmt);
 
-    sqlite3_prepare_v2(ppDb, "update channel_messages set short_id=?, checksum=? where message_hash=?;", -1, &setObjectIndexStmt,
-                       NULL);
+    prepare("update channel_messages set short_id=?, checksum=? where message_hash=?;", &setObjectIndexStmt);
 
-    sqlite3_prepare_v2(ppDb, "select short_id from channel_messages \
+    prepare("select short_id from channel_messages \
         where substr(root_hash,1,?)=? and bucket=? and short_id is not null order by short_id;",
-                       -1, &bucketIdsStmt, NULL);
+            &bucketIdsStmt);
 
     // Whole-window queries span every content bucket. The age is applied after the read because the
     // stamps have several bases and only rowAge() can compare them.
-    sqlite3_prepare_v2(ppDb,
-                       "select short_id, checksum, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
+    prepare("select short_id, checksum, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
         where substr(root_hash,1,?)=? and short_id is not null;",
-                       -1, &windowSummaryStmt, NULL);
+            &windowSummaryStmt);
 
-    sqlite3_prepare_v2(ppDb, "select short_id, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
+    prepare("select short_id, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
         where substr(root_hash,1,?)=? and short_id is not null;",
-                       -1, &windowIdsStmt, NULL);
+            &windowIdsStmt);
 
-    sqlite3_prepare_v2(ppDb, "select count(*) from channel_messages where substr(root_hash,1,?)=?;", -1, &countCanonObjectsStmt,
-                       NULL);
+    prepare("select count(*) from channel_messages where substr(root_hash,1,?)=?;", &countCanonObjectsStmt);
 
-    sqlite3_prepare_v2(ppDb, "select destination, sender, packet_id, encrypted_bytes, rx_time, time_basis, boot_id, \
+    prepare("select destination, sender, packet_id, encrypted_bytes, rx_time, time_basis, boot_id, \
         age_margin, auth_class, auth_state from channel_messages where substr(root_hash,1,?)=? and short_id=?;",
-                       -1, &windowObjectByShortIdStmt, NULL);
+            &windowObjectByShortIdStmt);
 
-    sqlite3_prepare_v2(ppDb, "select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, \
+    prepare("select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, \
         time_basis, boot_id, age_margin, auth_class, auth_state from channel_messages where substr(root_hash,1,?)=? and bucket=? and short_id=?;",
-                       -1, &getObjectByShortIdStmt, NULL);
+            &getObjectByShortIdStmt);
 
-    sqlite3_prepare_v2(ppDb, "delete from channel_messages where message_hash=?;", -1, &deleteCanonStmt, NULL);
+    prepare("delete from channel_messages where message_hash=?;", &deleteCanonStmt);
 
-    sqlite3_prepare_v2(ppDb, "INSERT INTO local_messages (destination, sender, packet_id, root_hash, \
+    prepare("INSERT INTO local_messages (destination, sender, packet_id, root_hash, \
         encrypted_bytes, message_hash, rx_time, payload, time_basis, boot_id, age_margin) \
         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                       -1, &scratch_insert_stmt, NULL);
+            &scratch_insert_stmt);
 
-    sqlite3_prepare_v2(ppDb, "select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, root_hash, \
+    prepare("select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, root_hash, \
         time_basis, boot_id, age_margin from local_messages where root_hash=? order by rx_time asc;", // earliest first
-                       -1, &fromScratchStmt, NULL);
+            &fromScratchStmt);
 
-    sqlite3_prepare_v2(ppDb,
-                       "select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, root_hash, payload, \
+    prepare("select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, root_hash, payload, \
         time_basis, boot_id, age_margin from local_messages \
         where substr(message_hash,1,?)=? order by rx_time asc LIMIT 1;", // earliest first
-                       -1, &fromScratchByHashStmt, NULL);
+            &fromScratchByHashStmt);
 
-    sqlite3_prepare_v2(ppDb, "SELECT COUNT(*) from channel_messages where substr(message_hash,1,?)=?", -1, &checkDupMessageHash,
-                       NULL);
+    prepare("SELECT COUNT(*) from channel_messages where substr(message_hash,1,?)=?", &checkDupMessageHash);
 
-    sqlite3_prepare_v2(ppDb, "SELECT COUNT(*) from local_messages where substr(message_hash,1,?)=?", -1, &checkScratch, NULL);
+    prepare("SELECT COUNT(*) from local_messages where substr(message_hash,1,?)=?", &checkScratch);
 
-    sqlite3_prepare_v2(ppDb, "DELETE from local_messages where substr(message_hash,1,?)=?", -1, &removeScratch, NULL);
+    prepare("DELETE from local_messages where substr(message_hash,1,?)=?", &removeScratch);
 
-    sqlite3_prepare_v2(ppDb, "UPDATE channel_messages SET payload=? WHERE substr(message_hash,1,?)=?", -1, &updatePayloadStmt,
-                       NULL);
-    sqlite3_prepare_v2(ppDb, "select payload from channel_messages where substr(message_hash,1,?)=? limit 1;", -1,
-                       &payloadForHashStmt, NULL);
+    prepare("UPDATE channel_messages SET payload=? WHERE substr(message_hash,1,?)=?", &updatePayloadStmt);
+    prepare("select payload from channel_messages where substr(message_hash,1,?)=? limit 1;", &payloadForHashStmt);
 
-    sqlite3_prepare_v2(ppDb, "select identifier from mappings where substr(root_hash,1,?)=?;", -1, &getHashFromRootStmt, NULL);
+    prepare("select identifier from mappings where substr(root_hash,1,?)=?;", &getHashFromRootStmt);
 
-    sqlite3_prepare_v2(ppDb, "INSERT OR REPLACE INTO mappings (chain_type, identifier, root_hash) VALUES(?, ?, ?);", -1,
-                       &addRootToMappingsStmt, NULL);
+    prepare("INSERT OR REPLACE INTO mappings (chain_type, identifier, root_hash) VALUES(?, ?, ?);", &addRootToMappingsStmt);
 
-    sqlite3_prepare_v2(ppDb, "select root_hash from mappings where substr(root_hash,1,?)=?;", -1, &getFullRootHashStmt, NULL);
+    prepare("select root_hash from mappings where substr(root_hash,1,?)=?;", &getFullRootHashStmt);
 
-    sqlite3_prepare_v2(ppDb, "SELECT count(*) FROM local_messages WHERE substr(root_hash,1,?)=?;", -1, &getScratchCountStmt,
-                       NULL);
+    prepare("SELECT count(*) FROM local_messages WHERE substr(root_hash,1,?)=?;", &getScratchCountStmt);
 
-    sqlite3_prepare_v2(ppDb, "select rowid, rx_time, time_basis, boot_id, age_margin from local_messages;", -1,
-                       &scratchTimeRowsStmt, NULL);
+    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from local_messages;", &scratchTimeRowsStmt);
 
-    sqlite3_prepare_v2(ppDb, "DELETE FROM local_messages WHERE rowid=?;", -1, &deleteScratchRowidStmt, NULL);
+    prepare("DELETE FROM local_messages WHERE rowid=?;", &deleteScratchRowidStmt);
 
-    sqlite3_prepare_v2(ppDb,
-                       "select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages "
-                       "where substr(root_hash,1,?)=?;",
-                       -1, &canonTimeRowsStmt, NULL);
+    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages "
+            "where substr(root_hash,1,?)=?;",
+            &canonTimeRowsStmt);
 
-    sqlite3_prepare_v2(ppDb,
-                       "select rowid, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin "
-                       "from channel_messages where substr(root_hash,1,?)=?;",
-                       -1, &canonObjectRowsStmt, NULL);
+    prepare("select rowid, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin "
+            "from channel_messages where substr(root_hash,1,?)=?;",
+            &canonObjectRowsStmt);
 
-    sqlite3_prepare_v2(ppDb, "select auth_state from channel_messages where substr(message_hash,1,?)=? limit 1;", -1,
-                       &canonStateByHashStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "select encrypted_bytes from channel_messages where substr(message_hash,1,?)=? limit 1;", -1,
-                       &cipherForHashStmt, NULL);
-    sqlite3_prepare_v2(ppDb,
-                       "select auth_class, auth_state, count(*) from channel_messages where substr(root_hash,1,?)=? "
-                       "group by auth_class, auth_state;",
-                       -1, &authStatsStmt, NULL);
+    prepare("select auth_state from channel_messages where substr(message_hash,1,?)=? limit 1;", &canonStateByHashStmt);
+    prepare("select encrypted_bytes from channel_messages where substr(message_hash,1,?)=? limit 1;", &cipherForHashStmt);
+    prepare("select auth_class, auth_state, count(*) from channel_messages where substr(root_hash,1,?)=? "
+            "group by auth_class, auth_state;",
+            &authStatsStmt);
 
-    sqlite3_prepare_v2(ppDb, "DELETE FROM channel_messages WHERE rowid=?;", -1, &deleteCanonRowidStmt, NULL);
+    prepare("DELETE FROM channel_messages WHERE rowid=?;", &deleteCanonRowidStmt);
 
-    sqlite3_prepare_v2(ppDb, "select boot_id, last_uptime, last_epoch from time_state where id=1;", -1, &timeStateReadStmt, NULL);
-    sqlite3_prepare_v2(ppDb,
-                       "INSERT OR REPLACE INTO time_state (id, boot_id, boot_epoch, last_uptime, last_epoch) "
-                       "VALUES(1, ?, ?, ?, ?);",
-                       -1, &timeStateWriteStmt, NULL);
+    prepare("select boot_id, last_uptime, last_epoch from time_state where id=1;", &timeStateReadStmt);
+    prepare("INSERT OR REPLACE INTO time_state (id, boot_id, boot_epoch, last_uptime, last_epoch) "
+            "VALUES(1, ?, ?, ?, ?);",
+            &timeStateWriteStmt);
 
-    sqlite3_prepare_v2(ppDb, "select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages;", -1,
-                       &restampChannelStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "select rowid, rx_time, time_basis, boot_id, age_margin from local_messages;", -1,
-                       &restampScratchStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "select rowid, rx_time, time_basis, boot_id, age_margin from direct_messages;", -1,
-                       &restampDirectStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "update channel_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", -1,
-                       &updateChannelTimeStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "update local_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", -1,
-                       &updateScratchTimeStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "update direct_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", -1,
-                       &updateDirectTimeStmt, NULL);
+    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages;", &restampChannelStmt);
+    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from local_messages;", &restampScratchStmt);
+    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from direct_messages;", &restampDirectStmt);
+    prepare("update channel_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;",
+            &updateChannelTimeStmt);
+    prepare("update local_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", &updateScratchTimeStmt);
+    prepare("update direct_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", &updateDirectTimeStmt);
 
-    sqlite3_prepare_v2(ppDb,
-                       "INSERT OR REPLACE INTO settled (root_hash, message_hash, short_id, checksum, rx_time, time_basis, "
-                       "boot_id, age_margin, reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                       -1, &settledInsertStmt, NULL);
-    sqlite3_prepare_v2(ppDb, "DELETE FROM settled WHERE root_hash=? AND short_id=? AND reason=?;", -1, &settledDeleteKeyStmt,
-                       NULL);
-    sqlite3_prepare_v2(ppDb, "DELETE FROM settled WHERE rowid=?;", -1, &settledDeleteRowidStmt, NULL);
-    sqlite3_prepare_v2(ppDb,
-                       "select rowid, root_hash, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin, "
-                       "reason from settled;",
-                       -1, &settledLoadStmt, NULL);
+    prepare("INSERT OR REPLACE INTO settled (root_hash, message_hash, short_id, checksum, rx_time, time_basis, "
+            "boot_id, age_margin, reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            &settledInsertStmt);
+    prepare("DELETE FROM settled WHERE root_hash=? AND short_id=? AND reason=?;", &settledDeleteKeyStmt);
+    prepare("DELETE FROM settled WHERE rowid=?;", &settledDeleteRowidStmt);
+    prepare("select rowid, root_hash, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin, "
+            "reason from settled;",
+            &settledLoadStmt);
+
+    if (!ok)
+        return failOpen("cannot prepare the statements");
+    // Stamped only once the schema and every statement are known good.
+    sqlite3_exec(ppDb, ("PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";").c_str(), NULL, NULL, NULL);
+    usable_ = true;
 
     initTimeState();
     restampPreviousBoot();
     backfillSetIndex();
     loadSettled();
+    return true;
 }
 
 void SfppStore::initTimeState()

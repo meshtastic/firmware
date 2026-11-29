@@ -2491,6 +2491,25 @@ void test_sfpp_schedule_clock_is_monotonic()
     TEST_ASSERT_TRUE((uint32_t)(sfppMs - monotonicMs) < 1000);
 }
 
+// A database that cannot be opened turns SF++ off instead of stopping the daemon: the module is
+// constructed, wants no packets and sends nothing.
+void test_unopenable_database_disables_sfpp_and_keeps_running()
+{
+    delete testSfpp;
+    portduino_config.sfpp_db_path = dbDir + "/missing-subdirectory/";
+    testSfpp = new TestSfppModule();
+    portduino_config.sfpp_db_path = dbDir + "/";
+    TEST_ASSERT_FALSE(testSfpp->testStore().usable());
+
+    meshtastic_MeshPacket text = meshtastic_MeshPacket_init_zero;
+    text.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    text.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    TEST_ASSERT_FALSE(testSfpp->wantPacket(&text));
+    testRouter->sent.clear();
+    testSfpp->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, testRouter->sent.size());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -2560,6 +2579,7 @@ void setup()
     RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);
     RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
     RUN_TEST(test_sfpp_schedule_clock_is_monotonic);
+    RUN_TEST(test_unopenable_database_disables_sfpp_and_keeps_running);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

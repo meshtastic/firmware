@@ -125,7 +125,9 @@ class SfppStore
     SfppStore() = default;
     ~SfppStore();
 
-    void openStore(const uint8_t *derivedRoot, bool haveDerived);
+    // False when the database cannot be opened or built; the store is then closed and unusable.
+    bool openStore(const uint8_t *derivedRoot, bool haveDerived);
+    bool usable() const { return usable_; }
 
     void updateTimeState();
     RowTime nowTime() const;
@@ -244,6 +246,9 @@ class SfppStore
     bool replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash, const uint8_t *cipher, size_t cipherLen,
                              uint8_t authClass = AuthUnsigned, uint8_t authState = AuthStateActive);
 
+    void closeStore();
+    bool failOpen(const char *why);
+    bool usable_ = false;
     sqlite3 *ppDb = nullptr;
     sqlite3_stmt *canon_insert_stmt = nullptr;
     sqlite3_stmt *scratch_insert_stmt = nullptr;

@@ -74,6 +74,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     */
     virtual bool wantPacket(const meshtastic_MeshPacket *p) override
     {
+        if (!store_.usable())
+            return false; // the store could not be opened: SF++ is off
         // An undecoded packet has no portnum; only the channel stats count it.
         if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
             return portduino_config.sfpp_channel_stats;

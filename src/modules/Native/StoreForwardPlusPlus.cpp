@@ -31,14 +31,19 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
 {
     uint8_t derived[SFPP_HASH_SIZE] = {0};
     const bool haveDerived = deriveRootFromChannel(0, derived);
-    store_.openStore(derived, haveDerived);
     encryptedOk = true;
     isPromiscuous = true; // item frames addressed to other nodes are filed too
+    if (!store_.openStore(derived, haveDerived)) {
+        disable(); // no store: SF++ stays off, the rest of the node runs on
+        return;
+    }
     this->setInterval(15 * 1000);
 }
 
 int32_t StoreForwardPlusPlusModule::runOnce()
 {
+    if (!store_.usable())
+        return disable();
     // Promote the host's synchronized clock to NTP when we have no proper source yet, but never
     // defer on it; a store without one works in boot-relative ages.
     if (getRTCQuality() < RTCQualityNTP) {
@@ -131,6 +136,8 @@ bool StoreForwardPlusPlusModule::linkIsFresh(const stored_object &lo) const
 
 void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp, const meshtastic_MeshPacket *p_encrypted)
 {
+    if (!store_.usable())
+        return;
     // This is intended to handle text messages from the local node
     if (mp->from != nodeDB->getNodeNum() && mp->from != 0) {
         return;
