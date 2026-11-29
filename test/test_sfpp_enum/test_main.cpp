@@ -3895,7 +3895,8 @@ void test_window_edges_follow_the_quantum_and_margin()
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - MARGIN - 100)); // a relative window drops it
 
     const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
-    TEST_ASSERT_EQUAL_UINT32(3, advert.sr_count);
+    // The 87900 row is inside by age but its 300 s clock margin crosses the far edge.
+    TEST_ASSERT_EQUAL_UINT32(2, advert.sr_count);
 
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));

@@ -50,6 +50,7 @@ class SfppStore
         uint32_t age = 0;
         uint32_t margin = 0;
         bool has_epoch = false;
+        bool has_reference = true; // false when no clock can date the row at all
         uint32_t epoch = 0;
         uint32_t estimate_epoch = 0;
     };

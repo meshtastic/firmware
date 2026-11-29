@@ -500,6 +500,25 @@ void setStoredRxTime(PacketId id, uint32_t rxTime)
     sqlite3_close(db);
 }
 
+void setStoredMargin(PacketId id, uint32_t margin)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return;
+    }
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "update channel_messages set age_margin=? where packet_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, margin);
+        sqlite3_bind_int64(stmt, 2, id);
+        sqlite3_step(stmt);
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+}
+
 void updateStoredPayload(PacketId id, const char *payload)
 {
     sqlite3 *db = nullptr;
@@ -1756,8 +1775,8 @@ void test_window_summary_spans_content_buckets()
     TEST_ASSERT_EQUAL_UINT32(4, summary.count());
 }
 
-// The window is the age interval [margin, W]: a row younger than the margin and a row past the
-// window are both left out, while the edges themselves are included.
+// The window is the age interval [margin, W]. A row at W is not settled: its own clock margin
+// makes its age uncertain past the far edge, so the summary leaves it out.
 void test_window_summary_stops_at_window_and_margin()
 {
     constexpr uint32_t EPOCH = 1800000000;
@@ -1766,10 +1785,10 @@ void test_window_summary_stops_at_window_and_margin()
     setTestClock(RTCQualityNTP, EPOCH, 5000);
     recreateModule();
 
-    const PacketId ids[] = {TEXT_ID + 0x310, TEXT_ID + 0x311, TEXT_ID + 0x312, TEXT_ID + 0x313};
-    const char *texts[] = {"too old", "at window", "inside", "too fresh"};
-    const uint32_t ages[] = {25 * 60 * 60, 24 * 60 * 60, 60 * 60, 60};
-    for (int i = 0; i < 4; i++)
+    const PacketId ids[] = {TEXT_ID + 0x310, TEXT_ID + 0x311, TEXT_ID + 0x312, TEXT_ID + 0x313, TEXT_ID + 0x314};
+    const char *texts[] = {"too old", "at window", "edge inside margin", "inside", "too fresh"};
+    const uint32_t ages[] = {25 * 60 * 60, 24 * 60 * 60, 24 * 60 * 60 - 300, 60 * 60, 60};
+    for (int i = 0; i < 5; i++)
         ingestAtAge(ids[i], texts[i], ages[i]);
 
     std::vector<uint8_t> root = mappingRoot();
@@ -1801,7 +1820,7 @@ void test_window_ids_match_the_summary()
     sfppsr::BucketSummary expected(8);
     std::vector<pinsketch::Element> expectedIds;
     for (int i = 0; i < 6; i++) {
-        if (ages[i] < MARGIN_S || ages[i] > WINDOW_S)
+        if (ages[i] < MARGIN_S || ages[i] + MARGIN_S > WINDOW_S)
             continue;
         StoredRow row;
         TEST_ASSERT_TRUE(readStoredRow(ids[i], row));
@@ -1953,6 +1972,64 @@ void test_tombstone_set_is_bounded()
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(1 + SETTLED_BOUND, summary.count());
 }
 
+
+// A row stays out of the window while its own clock margin reaches past the far edge.
+void test_window_summary_respects_a_widened_row_margin()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60;
+    constexpr uint32_t MARGIN_S = 300;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+
+    const PacketId ids[] = {TEXT_ID + 0x340, TEXT_ID + 0x341, TEXT_ID + 0x342};
+    const char *texts[] = {"settled", "crosses", "widened"};
+    const uint32_t ages[] = {WINDOW_S - 1000, WINDOW_S - 100, WINDOW_S - 2000};
+    for (int i = 0; i < 3; i++)
+        ingestAtAge(ids[i], texts[i], ages[i]);
+    setStoredMargin(ids[2], 1800); // row margin 2100; age + margin passes the far edge
+
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+
+    sfppsr::BucketSummary summary(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
+    TEST_ASSERT_EQUAL_UINT32(1, summary.count());
+
+    StoredRow row;
+    TEST_ASSERT_TRUE(readStoredRow(ids[0], row));
+    TEST_ASSERT_EQUAL_UINT64(row.checksum, summary.checksum());
+
+    std::vector<pinsketch::Element> windowIds;
+    TEST_ASSERT_TRUE(testSfpp->testStore().collectWindowIds(root.data(), root.size(), WINDOW_S, MARGIN_S, windowIds));
+    TEST_ASSERT_EQUAL_UINT(1, windowIds.size());
+    TEST_ASSERT_EQUAL_UINT64(row.shortId, windowIds[0]);
+}
+
+// A row with no time reference has no elapsed-age estimate: it is never compared, and age 0
+// keeps it out of the retention trim as before.
+void test_window_summary_excludes_a_row_with_no_time_reference()
+{
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60;
+    setTestClock(RTCQualityNone, 0, 5000);
+    recreateModule();
+    TEST_ASSERT_TRUE(ingestOneText("no time reference"));
+
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+
+    sfppsr::BucketSummary summary(8);
+    TEST_ASSERT_FALSE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, 0, summary));
+    TEST_ASSERT_EQUAL_UINT32(0, summary.count());
+
+    std::vector<pinsketch::Element> windowIds;
+    TEST_ASSERT_FALSE(testSfpp->testStore().collectWindowIds(root.data(), root.size(), WINDOW_S, 0, windowIds));
+    TEST_ASSERT_TRUE(windowIds.empty());
+
+    testSfpp->testStore().trimCanonByRetention(root.data(), root.size());
+    TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+}
+
 void loop() {}
 
 void setup()
@@ -2007,6 +2084,8 @@ void setup()
     RUN_TEST(test_row_cap_is_off_by_default);
     RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
     RUN_TEST(test_tombstone_set_is_bounded);
+    RUN_TEST(test_window_summary_respects_a_widened_row_margin);
+    RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
     UNITY_END();
 }
 

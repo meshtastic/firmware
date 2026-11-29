@@ -33,11 +33,16 @@ static uint32_t configuredRetentionS()
     return hours * 60 * 60;
 }
 
-// The advert window is the elapsed-age interval [margin, window]; a row younger than the margin is
-// left for a later advert rather than compared while it is still settling.
+// The advert window is the elapsed-age interval [margin, window]. age is a lower bound: a row is
+// not settled while its clock margin reaches past the far edge, and a row no clock can date never
+// takes part in a comparison.
 static bool rowWithinWindow(const SfppStore::RowAge &age, uint32_t windowS, uint32_t marginS)
 {
-    return age.age >= marginS && age.age <= windowS;
+    if (!age.has_reference || age.age < marginS)
+        return false;
+    if (age.margin > windowS)
+        return false;
+    return age.age <= windowS - age.margin;
 }
 
 // Reads PRAGMA user_version, and whether the store holds any table at all (a new file holds none).
@@ -515,6 +520,7 @@ SfppStore::RowAge SfppStore::rowAge(const RowTime &t) const
         const uint32_t nowEpoch = estimateEpochNow();
         if (nowEpoch == 0) {
             a.margin = kRetentionS; // no reference to date against; keep the row out of every trim
+            a.has_reference = false;
             return a;
         }
         if (t.stamp > nowEpoch + a.margin) {
@@ -547,6 +553,7 @@ SfppStore::RowAge SfppStore::rowAge(const RowTime &t) const
     const uint32_t nowEpoch = estimateEpochNow();
     if (nowEpoch == 0) {
         a.margin = kRetentionS;
+        a.has_reference = false;
     } else if (nowEpoch > a.age) {
         a.estimate_epoch = nowEpoch - a.age;
     }
