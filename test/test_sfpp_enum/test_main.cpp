@@ -3259,6 +3259,72 @@ void test_sources_are_ordered_by_loss()
     TEST_ASSERT_EQUAL_UINT32(UNKNOWN_NODE, due.peer); // unrated (50%) before the 80% one
 }
 
+// A measured server with the lower loss is asked before a lossier one.
+void test_ranked_server_is_asked_first()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 20, true, 8);
+    ledger.setPeerLoss(FOLLOWER2_NODE, 10, true, 8);
+
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+}
+
+// Equal loss breaks on confidence: the server with more samples is asked first.
+void test_rank_ties_break_on_samples()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 10, true, 2);
+    ledger.setPeerLoss(FOLLOWER2_NODE, 10, true, 8);
+
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+}
+
+// A lucky low loss on too few samples does not rank a server: only a rated one is ordered by loss.
+void test_ranking_needs_enough_samples()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 0, false); // seen, but not enough samples to rate
+    ledger.setPeerLoss(FOLLOWER2_NODE, 40, true);
+
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+}
+
+// A server that stops serving is demoted below the others until it serves again.
+void test_server_that_stops_serving_is_demoted()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0); // its only source: the hole quarantines and the peer is demoted
+
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
+    ledger.setPeerLoss(FOLLOWER2_NODE, 20, true, 8);
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+
+    ledger.notePeerServed(FOLLOWER_NODE);
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+}
+
 // A failed request backs off in proportion to the source's measured loss, up to twice as long.
 void test_backoff_scales_with_loss()
 {
@@ -4935,6 +5001,10 @@ void setup()
     RUN_TEST(test_loss_average_decays_with_samples);
     RUN_TEST(test_two_samples_do_not_rate_a_peer);
     RUN_TEST(test_sources_are_ordered_by_loss);
+    RUN_TEST(test_ranked_server_is_asked_first);
+    RUN_TEST(test_rank_ties_break_on_samples);
+    RUN_TEST(test_ranking_needs_enough_samples);
+    RUN_TEST(test_server_that_stops_serving_is_demoted);
     RUN_TEST(test_backoff_scales_with_loss);
     RUN_TEST(test_item_frame_with_a_bucket_is_refused);
     RUN_TEST(test_item_frame_with_an_advert_field_is_refused);

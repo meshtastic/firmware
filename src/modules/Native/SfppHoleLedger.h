@@ -84,7 +84,9 @@ class HoleLedger
 
     // The peer's measured loss: sources are asked lowest loss first (an unrated peer counts as 50%),
     // and a failed request backs off longer from a lossier peer, up to twice as long.
-    void setPeerLoss(uint32_t peer, uint8_t lossPercent, bool rated);
+    void setPeerLoss(uint32_t peer, uint8_t lossPercent, bool rated, uint16_t samples = 0);
+    // A successful exchange: the peer is serving again and leaves the demoted rank.
+    void notePeerServed(uint32_t peer);
     bool anyInFlight() const;
     // True when this peer is a source of an open or in-flight hole under this root.
     bool hasHolesFrom(const uint8_t *root, uint32_t peer) const;
@@ -138,13 +140,18 @@ class HoleLedger
         uint8_t used = 0;
         uint8_t lossPercent = 0;
         bool rated = false;
+        uint16_t samples = 0;
+        bool demoted = false; // stopped serving: ranked below every measured peer until it serves again
     };
     PeerRecord *peerRecord(uint32_t peer);
     const PeerRecord *findPeer(uint32_t peer) const;
     void notePeerStrike(uint32_t peer, uint32_t nowMs);
     // When this peer's budget next has room: nowMs when it has some now.
     uint32_t peerReadyAt(uint32_t peer, uint32_t nowMs) const;
+    // A peer's rank: demoted peers sort below every measured loss, then the measured loss, and a
+    // peer with no rating counts as middling. Samples break a loss tie in favour of the better-measured peer.
     uint8_t rankedLoss(uint32_t peer) const;
+    uint16_t rankedSamples(uint32_t peer) const;
     std::vector<PeerRecord> peers_;
 
     size_t capacity_;
