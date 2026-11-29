@@ -804,8 +804,8 @@ void StoreForwardPlusPlusModule::endPull(size_t index, const char *result)
         else // only what the asked peer delivered, out of what no one else filled first
             peerLinks_.noteExchange(pull.peer, pull.asked - std::min(pull.byOthers, pull.asked), pull.fromPeer);
         notePeerLink(pull.peer);
-        if (pull.rx > 0)
-            ledger_.notePeerServed(pull.peer);
+        if (pull.listing ? pull.rx > 0 : pull.fromPeer > 0)
+            ledger_.notePeerServed(pull.peer); // a filed object, not a frame refused after it arrived
     }
     char rootHex[9];
     formatRootHex(pull.root, SFPP_HASH_SIZE, rootHex);
