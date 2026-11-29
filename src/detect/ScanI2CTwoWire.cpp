@@ -144,6 +144,19 @@ uint16_t ScanI2CTwoWire::getRegisterValue(const ScanI2CTwoWire::RegisterLocation
     return value;
 }
 
+// An ADS1X15 is idle in single-shot mode (OS and MODE set). A read leaves the config on its last channel and gain and
+// Hi_thresh at 0x8000 (the driver's conversion-ready setting), so a warm reboot is recognised by that; Lo_thresh is
+// not checked, the SE050 probe below overwrites it on a missed ADS1X15
+bool ScanI2CTwoWire::isAds1x15(DeviceAddress addr) const
+{
+    const uint16_t config = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
+    if (config == 0x8583 || config == 0x8580 || config == 0xf700 || config == 0xc580)
+        return true;
+    if ((config & 0x8100) != 0x8100)
+        return false;
+    return getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x03), 2) == 0x8000;
+}
+
 // requestFrom() reports the full length for any device that ACKs, so only the per-word Sensirion
 // CRC-8 (poly 0x31, init 0xFF) proves a Sensirion device answered.
 bool ScanI2CTwoWire::sensirionResponseValid(ScanI2C::DeviceAddress addr, uint16_t command, uint8_t expectedLength) const
@@ -1179,8 +1192,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
 
             case 0x48: {
                 // Check ADS1X15 FIRST - the SE050 probe writes 5 bytes which corrupts the ADS1X15 Lo_thresh register.
-                registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
-                if (registerValue == 0x8583 || registerValue == 0x8580 || registerValue == 0xf700 || registerValue == 0xc580) {
+                if (isAds1x15(addr)) {
                     type = ADS1X15;
                     logFoundDevice("ADS1X15 ADC", (uint8_t)addr.address);
                     break;
@@ -1227,9 +1239,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             case ADS1X15_ADDR_ALT1:
             case ADS1X15_ADDR_ALT2:
             case ADS1X15_ADDR_ALT3: {
-                // ADS1X15 default config register is 8583h
-                registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
-                if (registerValue == 0x8583 || registerValue == 0x8580 || registerValue == 0xf700) {
+                if (isAds1x15(addr)) {
                     type = ADS1X15_ALT;
                     logFoundDevice("ADS1X15_ALT", (uint8_t)addr.address);
                     break;
