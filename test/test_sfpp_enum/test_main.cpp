@@ -3129,21 +3129,24 @@ void test_oldRootIsNotServedAfterAPrimaryKeyChange()
 
 const uint8_t kLedgerRoot[SFPP_HASH_SIZE] = {0xA1, 0xB2, 0xC3, 0xD4};
 
-// A hole is kept through any number of failed attempts and dropped only once the object has aged
-// past the window.
-void test_hole_survives_attempts_until_its_window()
+// A hole whose only source never answers is quarantined after a bounded number of attempts instead
+// of being asked until it ages out of the window; expiry still drops it past the window.
+void test_sole_silent_source_is_quarantined()
 {
-    sfppledger::HoleLedger ledger;
+    using L = sfppledger::HoleLedger;
+    L ledger;
     TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 0x1234, FOLLOWER_NODE, 3600, 0));
     uint32_t now = 0;
-    for (int i = 0; i < 20; i++) {
+    for (uint16_t i = 0; i < L::kSoleSourceAttempts; i++) {
         sfppledger::DueRequest due;
-        now += sfppledger::HoleLedger::kMaxBackoffMs;
+        now += L::kMaxBackoffMs;
+        TEST_ASSERT_FALSE(ledger.quarantined(kLedgerRoot, 0x1234));
         TEST_ASSERT_TRUE(ledger.nextDue(now, due));
         ledger.failed(kLedgerRoot, 0x1234, now);
     }
-    ledger.expire(now, 24 * 60 * 60 + 3600 + now / 1000);
-    TEST_ASSERT_EQUAL_UINT(1, ledger.size());
+    TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 0x1234));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_FALSE(ledger.nextDue(now + L::kMaxBackoffMs, due));
     ledger.expire(now, now / 1000 + 3600 - 1);
     TEST_ASSERT_EQUAL_UINT(0, ledger.size());
 }
@@ -3151,10 +3154,10 @@ void test_hole_survives_attempts_until_its_window()
 // Each failure doubles the delay before the next request, up to the cap.
 void test_backoff_doubles_to_the_cap()
 {
-    sfppledger::HoleLedger ledger(8, 1000, 8000);
+    sfppledger::HoleLedger ledger(8, 1000, 4000);
     ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
     uint32_t now = 0;
-    const uint32_t expected[] = {1000, 2000, 4000, 8000, 8000};
+    const uint32_t expected[] = {1000, 2000, 4000, 4000}; // a sole source is quarantined after these
     for (uint32_t delay : expected) {
         sfppledger::DueRequest due;
         TEST_ASSERT_TRUE(ledger.nextDue(now, due));
@@ -4645,17 +4648,19 @@ void test_hole_is_dropped_only_past_the_window()
     TEST_ASSERT_NULL(follower->testLedger().find(root, kListingHole));
 }
 
-// PullRetry is gone from the config, and there is no attempt park: the hole is still asked for past eight tries.
+// PullRetry is gone from the config: a lone silent source is asked a bounded number of times and
+// the hole is then quarantined, not parked indefinitely.
 void test_pull_retry_option_and_park_are_gone()
 {
     uint8_t root[SFPP_HASH_SIZE];
     followerHearsAdvertMissing(5, 2, root);
-    // Backoffs double to the 2 h cap (a silent peer is soon rated lossy, which lengthens them, never
-    // past the cap); over 12 h the request still goes out more than the old park's 8 times.
+    // Backoffs double to the 2 h cap; a sole source is struck and the hole quarantined after its
+    // bounded attempts, so no request goes out afterwards.
     uint32_t requests = 0;
     for (int tick = 0; tick < 72; tick++)
         requests += (uint32_t)stepPuller(follower, FOLLOWER_NODE, 10 * 60 * 1000).size();
-    TEST_ASSERT_GREATER_THAN_UINT32(8, requests);
+    TEST_ASSERT_EQUAL_UINT32(sfppledger::HoleLedger::kSoleSourceAttempts, requests);
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, kListingHole));
     TEST_ASSERT_EQUAL_UINT(requests, follower->testLedger().find(root, kListingHole)->attempts);
 
     TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n"
@@ -6104,7 +6109,7 @@ void setup()
     RUN_TEST(test_objectEncryptedUnderAnotherKeyIsRefused);
     RUN_TEST(test_recovered_text_to_one_node_is_not_filed);
     RUN_TEST(test_recovered_no_lora_broadcast_text_is_not_filed);
-    RUN_TEST(test_hole_survives_attempts_until_its_window);
+    RUN_TEST(test_sole_silent_source_is_quarantined);
     RUN_TEST(test_backoff_doubles_to_the_cap);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);

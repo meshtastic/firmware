@@ -383,6 +383,13 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
         asked->struck = true;
         notePeerStrike(peer, nowMs);
     }
+    // A lone source silent this often never had the object to give: quarantine instead of asking all day.
+    if (asked != nullptr && !otherLeft && !asked->struck && asked->attempts >= kSoleSourceAttempts) {
+        asked->struck = true;
+        notePeerStrike(peer, nowMs);
+        hole->state = HoleState::Quarantined;
+        hole->nextRetryMs = nowMs + maxBackoffMs_;
+    }
 }
 
 void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs)

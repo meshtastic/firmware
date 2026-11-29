@@ -54,6 +54,8 @@ class HoleLedger
     static constexpr uint32_t kStrikeDecayMs = 60 * 60 * 1000;
     // Two strikes demote, so one bad object does not drop a whole peer below every measured source.
     static constexpr uint16_t kDemoteStrikes = 2;
+    // Unanswered requests after which the only source of a hole is struck and the hole quarantined.
+    static constexpr uint16_t kSoleSourceAttempts = 4;
 
     explicit HoleLedger(size_t capacity = kDefaultCapacity, uint32_t baseBackoffMs = kBaseBackoffMs,
                         uint32_t maxBackoffMs = kMaxBackoffMs)
@@ -105,7 +107,7 @@ class HoleLedger
     void forget(const uint8_t *root, pinsketch::Element id);
 
     // The in-flight request made no progress by its deadline: back off, keep the hole. A source that
-    // failed twice is struck while another source remains.
+    // failed twice is struck while another source remains; a sole source after kSoleSourceAttempts.
     void failed(const uint8_t *root, pinsketch::Element id, uint32_t nowMs);
 
     // The source will not serve this ID (silent past its attempts, says it lacks it, or served a hash
