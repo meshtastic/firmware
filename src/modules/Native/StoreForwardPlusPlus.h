@@ -236,7 +236,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool did_announce_last = false;
 
     uint32_t texts_rebroadcast = 0;
-    uint32_t scratch_timed_out = 0;
     uint32_t sent_from_scratch = 0;
     uint32_t received_from_scratch = 0;
 

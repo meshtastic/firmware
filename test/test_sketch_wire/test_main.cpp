@@ -179,7 +179,7 @@ void test_retiredTypesAreRefused()
     }
 }
 
-void test_aChainMessageCarryingSetFieldsIsRecognisable()
+void test_aMessageCarryingSetFieldsIsRecognisable()
 {
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_SFPP_MESSAGE_TYPE_UNSPECIFIED;
@@ -628,7 +628,7 @@ void setup()
     // Overloading guard
     RUN_TEST(test_aSetReconciliationMessageMayNotCarryAnObjectHash);
     RUN_TEST(test_retiredTypesAreRefused);
-    RUN_TEST(test_aChainMessageCarryingSetFieldsIsRecognisable);
+    RUN_TEST(test_aMessageCarryingSetFieldsIsRecognisable);
     RUN_TEST(test_theWrongTypeIsNeverParsedAsAnother);
 
     // Malformed input

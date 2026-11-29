@@ -203,8 +203,8 @@ class SfppStore
     void settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
                        uint64_t checksum, const RowTime &time);
 
-    enum chain_types {
-        channel_chain = 0,
+    enum mapping_types {
+        channel_mapping = 0,
     };
 
     void initTimeState();

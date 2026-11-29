@@ -67,12 +67,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     store_.trimCanonByRetention(root_hash_bytes, SFPP_HASH_SIZE);
     store_.enforceRowCap(root_hash_bytes, SFPP_HASH_SIZE);
     // evict old messages from scratch
-    scratch_timed_out += store_.pruneScratchQueue();
-
-    if (memfll(root_hash_bytes, '\0', SFPP_HASH_SIZE)) {
-        LOG_WARN("No root hash found, not sending");
-        return 10 * 1000;
-    }
+    store_.pruneScratchQueue();
 
     // The hole ledger is the only thing that sends a request; serving goes first.
     const uint32_t advertMs = (uint32_t)portduino_config.sfpp_enum_interval * 60 * 1000;

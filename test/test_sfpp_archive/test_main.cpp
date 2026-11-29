@@ -666,8 +666,8 @@ bool writeMappingRoot(const uint8_t *root)
     sqlite3_exec(db, "delete from mappings;", nullptr, nullptr, nullptr);
     sqlite3_stmt *stmt = nullptr;
     bool ok = false;
-    if (sqlite3_prepare_v2(db, "insert into mappings (chain_type, identifier, root_hash) values(0, ?, ?);", -1, &stmt, nullptr) ==
-        SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "insert into mappings (mapping_type, identifier, root_hash) values(0, ?, ?);", -1, &stmt,
+                           nullptr) == SQLITE_OK) {
         sqlite3_bind_int(stmt, 1, channels.getHash(0));
         sqlite3_bind_blob(stmt, 2, root, SFPP_HASH_SIZE, NULL);
         ok = sqlite3_step(stmt) == SQLITE_DONE;

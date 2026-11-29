@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <utility>
 #include <vector>
@@ -59,6 +60,23 @@ static int readSchemaVersion(sqlite3 *db, bool &hasTables)
         hasTables = sqlite3_step(st) == SQLITE_ROW;
     sqlite3_finalize(st);
     return version;
+}
+
+// Renames the persisted mapping-type column in a store written before it was named for what it is.
+static void renameMappingTypeColumn(sqlite3 *db)
+{
+    sqlite3_stmt *st = nullptr;
+    bool oldName = false;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(mappings);", -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(st, 1);
+            if (name && strcmp(name, "chain_type") == 0)
+                oldName = true;
+        }
+    }
+    sqlite3_finalize(st);
+    if (oldName)
+        sqlite3_exec(db, "ALTER TABLE mappings RENAME COLUMN chain_type TO mapping_type;", NULL, NULL, NULL);
 }
 
 SfppStore::~SfppStore()
@@ -124,6 +142,8 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         }
     }
 
+    renameMappingTypeColumn(ppDb);
+
     // A v2 store belongs to the channel root it was built under. If it has channel mappings and none
     // is our derived root, the channel name or key changed: move it aside and start a fresh store.
     {
@@ -132,8 +152,9 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         if (haveDerived) {
             sqlite3_stmt *stmt = nullptr;
             // A fresh file has no mappings table yet, so this simply finds nothing.
-            if (sqlite3_prepare_v2(ppDb, "select root_hash from mappings where chain_type=?;", -1, &stmt, nullptr) == SQLITE_OK) {
-                sqlite3_bind_int(stmt, 1, chain_types::channel_chain);
+            if (sqlite3_prepare_v2(ppDb, "select root_hash from mappings where mapping_type=?;", -1, &stmt, nullptr) ==
+                SQLITE_OK) {
+                sqlite3_bind_int(stmt, 1, mapping_types::channel_mapping);
                 while (sqlite3_step(stmt) == SQLITE_ROW) {
                     hasChannelMapping = true;
                     const uint8_t *root = (const uint8_t *)sqlite3_column_blob(stmt, 0);
@@ -250,7 +271,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     res = sqlite3_exec(ppDb, "         \
         CREATE TABLE IF NOT EXISTS     \
         mappings(                      \
-        chain_type INT NOT NULL,       \
+        mapping_type INT NOT NULL,     \
         identifier INT NOT NULL,       \
         root_hash BLOB NOT NULL,       \
         PRIMARY KEY (root_hash)        \
@@ -374,7 +395,7 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     sqlite3_prepare_v2(ppDb, "select identifier from mappings where substr(root_hash,1,?)=?;", -1, &getHashFromRootStmt, NULL);
 
-    sqlite3_prepare_v2(ppDb, "INSERT OR REPLACE INTO mappings (chain_type, identifier, root_hash) VALUES(?, ?, ?);", -1,
+    sqlite3_prepare_v2(ppDb, "INSERT OR REPLACE INTO mappings (mapping_type, identifier, root_hash) VALUES(?, ?, ?);", -1,
                        &addRootToMappingsStmt, NULL);
 
     sqlite3_prepare_v2(ppDb, "select root_hash from mappings where substr(root_hash,1,?)=?;", -1, &getFullRootHashStmt, NULL);
@@ -1474,7 +1495,7 @@ ChannelHash SfppStore::getChannelHashFromRoot(uint8_t *_root_hash, size_t _root_
 
 void SfppStore::addRootToMappings(ChannelHash _ch_hash, uint8_t *_root_hash)
 {
-    int type = chain_types::channel_chain;
+    int type = mapping_types::channel_mapping;
     sqlite3_bind_int(addRootToMappingsStmt, 1, type);
     sqlite3_bind_int(addRootToMappingsStmt, 2, _ch_hash);
     sqlite3_bind_blob(addRootToMappingsStmt, 3, _root_hash, SFPP_HASH_SIZE, NULL);
