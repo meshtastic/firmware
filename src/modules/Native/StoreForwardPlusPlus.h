@@ -22,6 +22,10 @@
 #include <deque>
 #include <string>
 
+// Every SF++ send spends one rolling archive budget. A lane reserves a share of the window so a
+// serve backlog cannot starve control traffic; a client lane and a text-first rule extend this shape.
+enum class SfppSendLane : uint8_t { Advert = 0, Reply = 1, Request = 2, Count = 3 };
+
 // Store and forward ++: archives keep a channel's recent broadcast texts and reconcile them by
 // advertising a sketch of their window; a hole ledger schedules every request for what is missing.
 class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForwardPlusPlus>, private concurrency::OSThread
@@ -135,7 +139,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
     SendOutcome sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
                                 const sfppsr::Scope &scope, size_t sketchBytes = 0,
-                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
+                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP,
+                                SfppSendLane lane = SfppSendLane::Reply);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
                  int frameIndex, int frameTotal, size_t sketchBytes = 0);
     void handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
@@ -196,6 +201,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         pinsketch::Element id = 0;
         uint32_t windowS = 0;                                     // the window a listing page covers, 0 for an object
         meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP; // the request's port, so a reply goes back the way it came
+        SfppSendLane lane = SfppSendLane::Reply;
     };
     // Whether the whole reply fitted the per-requester queue: a truncated listing must be signalled,
     // not silently cut, and a refusal for a full table is not a size problem.
@@ -203,10 +209,14 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     struct EnumRequester {
         NodeNum to = 0;
         uint32_t lastUsedMs = 0;
-        uint32_t lastServeMs = 0; // last frame sent to this requester, for idle-slot reclaim
+        std::deque<EnumOutgoing> queue;
+    };
+    // The per-requester fair share outlives its queue, so a requester that empties and asks again
+    // inside the same window keeps what it has already sent.
+    struct RequesterShare {
+        NodeNum to = 0;
         uint32_t windowStartMs = 0;
         uint8_t sentInWindow = 0;
-        std::deque<EnumOutgoing> queue;
     };
     struct EnumAdmission {
         NodeNum peer;
@@ -215,7 +225,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool admitRequester(NodeNum peer, uint32_t nowMs);
     QueueResult queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
                                 const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0,
-                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP, uint32_t windowS = 0);
+                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP, uint32_t windowS = 0,
+                                SfppSendLane lane = SfppSendLane::Reply);
     void queueItemFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
                          const sfppsr::Scope &scope, pinsketch::Element id = 0,
                          meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
@@ -225,9 +236,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void signalListingTooLarge(const meshtastic_MeshPacket &mp, const uint8_t *root, const sfppsr::Scope &scope);
     void noteRequesterActivity(NodeNum to);
     bool drainOneEnumFrame();
-    bool serveBudgetAvailable();
-    bool consumeServeBudget();
+    bool serveBudgetAvailable(SfppSendLane lane = SfppSendLane::Reply);
+    bool consumeServeBudget(SfppSendLane lane = SfppSendLane::Reply);
     bool anyEnumQueuePending() const;
+    RequesterShare &shareFor(NodeNum to, uint32_t nowMs);
 
     // A scratch row whose short ID the peer also holds is already "held"; move it into
     // the bucket and drop it from the fetch list instead of re-fetching it.
@@ -310,6 +322,15 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void releasePull(size_t index);
     void settlePullSend(SendOutcome outcome);
     uint32_t testPullRefusals_ = 0;
+    // Reply frames heard from a peer in the last window, so a fresh request's deadline knows when
+    // that peer's reply budget rolls over even when the new request has only one ID.
+    struct InboundReply {
+        NodeNum from;
+        uint32_t atMs;
+    };
+    std::deque<InboundReply> recentReplyFrames;
+    void noteInboundReply(NodeNum from);
+    uint32_t replyWindowPauseMs(NodeNum peer, uint32_t nowMs) const;
 
     // Listing pages from one lister, assembled whether they answer us or another archive.
     struct ListingAssembly {
@@ -370,9 +391,15 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     std::vector<EnumRequester> enumTxQueues;
     std::deque<EnumAdmission> enumAdmissions;
+    std::deque<RequesterShare> requesterShares;
     size_t enumQueueCursor = 0;
     uint32_t enumLastDrainMs = 0;
-    std::deque<uint32_t> serveWindowSends; // rolling 10 min of served-frame timestamps
+    // Rolling 10 min of every SF++ send, by lane: the one archive-wide transmission budget.
+    struct ServeSpend {
+        uint32_t atMs;
+        SfppSendLane lane;
+    };
+    std::deque<ServeSpend> serveWindowSends;
 };
 
 extern StoreForwardPlusPlusModule *storeForwardPlusPlusModule;

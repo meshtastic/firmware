@@ -1916,7 +1916,8 @@ void test_addressedFramesServeAnOverhearingListenOnlyFollower()
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequest[0]));
 
     uint32_t frames = 0;
-    for (uint32_t guard = 0; guard < 64; guard++) {
+    // The listing page spends one reply slot, so the last item frame waits for the next window.
+    for (uint32_t guard = 0; guard < 400; guard++) {
         std::vector<meshtastic_MeshPacket> out = drainAuthorityOne(2000);
         if (out.empty())
             continue;
@@ -2086,7 +2087,7 @@ void test_whole_window_advert_covers_a_changed_bucket()
 
 // --- pacer and per-peer budget ---
 
-// The one pacer has a 30-frame/10-min window across all sends, not just drain spacing.
+// The one pacer has a 30-frame/10-min window across all sends, of which replies may spend 20.
 void test_windowBudgetCapsServedFrames()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
@@ -2128,9 +2129,9 @@ void test_windowBudgetCapsServedFrames()
                 served++;
     }
     TEST_ASSERT_GREATER_THAN_UINT32(0, served);
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(30, served);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(kServeReplyFrames, served);
 
-    // Rolling boundary: still inside 10 min of the first send, so no 31st frame.
+    // Rolling boundary: still inside 10 min of the first send, so no frame beyond the reply budget.
     Time::setTestMillis(Time::getMillis() + 9 * 60 * 1000);
     uint32_t blocked = 0;
     for (uint32_t i = 0; i < 3; i++)
@@ -2190,7 +2191,7 @@ void test_fourRequestersShareTheServingWindow()
         }
     }
     for (uint32_t p = 0; p < 4; p++)
-        TEST_ASSERT_LESS_OR_EQUAL_UINT32(7, frames[p]); // 30 / 4 active requesters
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(kServeReplyFrames / 4, frames[p]); // the reply budget, split four ways
 }
 
 void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id, ChannelIndex channel = 0)
@@ -4082,8 +4083,8 @@ void test_whole_window_pull_past_forty_ids_converges()
     }
     TEST_ASSERT_EQUAL_UINT(60, requested);
 
-    // The serving pacer releases 30 frames per rolling 10 minutes, so the remainder needs a
-    // second window; keep draining across both until every object has arrived.
+    // The serving pacer releases 20 reply frames per rolling 10 minutes, so the remainder needs
+    // another window; keep draining across both until every object has arrived.
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 1000 && frames < 60; guard++) {
         Time::setTestMillis(Time::getMillis() + 2000);
@@ -4696,7 +4697,7 @@ void test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears()
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
 }
 
-// A refused serve send must not spend the rolling 30-frame budget: after more refusals than the
+// A refused serve send must not spend the rolling reply budget: after more refusals than the
 // whole window, the first allowed send still goes out immediately.
 void test_refused_serve_send_does_not_consume_the_serve_window()
 {
@@ -5089,8 +5090,8 @@ void test_listing_deadline_is_capped_at_the_wire_limit()
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
 
     TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    // 255 pages at the 2 s pace, plus one serve-window pause for each full 30-frame budget.
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (255 + 1) * 2000 + 30000 + (255 / 30) * 10 * 60 * 1000,
+    // 255 pages at the 2 s pace, plus one serve-window pause for each full reply budget.
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (255 + 1) * 2000 + 30000 + (255 / kServeReplyFrames) * kServeWindowMs,
                              follower->testPullDeadline(0));
 }
 
@@ -5347,8 +5348,9 @@ void test_requested_advert_is_not_held_by_a_pull()
     TEST_ASSERT_EQUAL_UINT(1, authority->testPullsInFlight());
 }
 
-// A peer cycling requests is refused a new slot after its share, so a newcomer takes the idle slot.
-void test_churning_requester_cannot_hold_the_last_slot_from_a_newcomer()
+// A requester that drains its queue and asks again keeps the share it already spent in this
+// window: the deferred burst is held until the window rolls, not treated as a fresh share.
+void test_churning_requester_cannot_reset_its_share()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
     ingestAuthority(32);
@@ -5357,25 +5359,172 @@ void test_churning_requester_cannot_hold_the_last_slot_from_a_newcomer()
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    constexpr NodeNum first = 0xE0000001;
-    constexpr NodeNum churner = first + 16;
-    // Fifteen peers stay busy, so the churner's empty slot is the only one a newcomer could take.
-    for (uint32_t p = 0; p < 15; p++)
-        for (uint32_t j = 0; j < 30; j++)
-            requestOneItemFrom(first + p, root, ids[j]);
-    requestOneItemFrom(churner, root, ids[0]);
+    constexpr NodeNum churner = 0xE0000010;
+    for (uint32_t i = 0; i < kServeReplyFrames; i++)
+        requestOneItemFrom(churner, root, ids[i]);
+    uint32_t first = 0;
+    for (uint32_t tick = 0; tick < 40 && first < kServeReplyFrames; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == churner)
+                first++;
+    TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, first); // the whole window share is spent
 
-    TEST_ASSERT_TRUE(drainReaches(churner, 32)); // the first slot is served and empties
-    for (uint32_t round = 0; round < 7; round++) {
-        requestOneItemFrom(churner, root, ids[round + 1]);
-        TEST_ASSERT_TRUE(drainReaches(churner, 32)); // still inside its share of the window
+    requestOneItemFrom(churner, root, ids[kServeReplyFrames]); // a second burst inside the same window
+    uint32_t again = 0;
+    for (uint32_t tick = 0; tick < 40; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == churner)
+                again++;
+    TEST_ASSERT_EQUAL_UINT32(0, again);                         // the spent share is not renewed per burst
+    TEST_ASSERT_EQUAL_UINT(1, authority->testRequesterSlots()); // the deferred burst keeps its slot
+
+    // The next window serves the deferred frame, then a fresh burst gets a fresh share.
+    Time::setTestMillis(Time::getMillis() + kServeWindowMs);
+    TEST_ASSERT_TRUE(drainReaches(churner, 40));
+    const NodeNum newcomer = churner + 1;
+    requestOneItemFrom(newcomer, root, ids[kServeReplyFrames + 1]);
+    TEST_ASSERT_TRUE(drainReaches(newcomer, 40));
+}
+
+// A request over the requester's share is queued and served in the next window. The requester's
+// deadline models the window, so the wait is not a failure and its hole is never quarantined.
+void test_over_share_request_is_deferred_and_its_hole_is_not_quarantined()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    portduino_config.sfpp_max_ids_per_frame = 20;
+    ingestAuthority(30);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(30, ids.size());
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    // The follower's first listing named only these twenty; it spends its whole share on them.
+    for (uint32_t i = 0; i < kServeReplyFrames; i++)
+        TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, ids[i], AUTHORITY_NODE, 0, Time::getMillis()));
+    uint32_t delivered = 0;
+    for (uint32_t tick = 0; tick < 80 && delivered < kServeReplyFrames; tick++) {
+        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 100))
+            if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                delivered++;
+            }
     }
-    requestOneItemFrom(churner, root, ids[8]);                   // the ninth admission is refused
-    TEST_ASSERT_EQUAL_UINT(15, authority->testRequesterSlots()); // the churner holds none
+    TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, delivered);
 
-    const NodeNum newcomer = first + 17;
-    requestOneItemFrom(newcomer, root, ids[31]);
-    TEST_ASSERT_TRUE(drainReaches(newcomer, 32));
+    // A new listing names ten more while the follower's share is spent: the request is deferred.
+    for (uint32_t i = kServeReplyFrames; i < ids.size(); i++)
+        TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, ids[i], AUTHORITY_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> over = stepPuller(follower, FOLLOWER_NODE, 100);
+    uint32_t asked = 0;
+    for (const auto &request : over)
+        if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST) {
+            asked++;
+            TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        }
+    TEST_ASSERT_EQUAL_UINT32(1, asked);
+
+    // Before the window rolls the follower waits rather than retrying into a strike.
+    for (uint32_t tick = 0; tick < 10; tick++) {
+        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 50 * 1000))
+            if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        for (const auto &out : drainAuthorityOne(100))
+            TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(out));
+    }
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, ids[kServeReplyFrames]));
+
+    // The next window drains the queued frames and fills the hole without a strike.
+    Time::setTestMillis(Time::getMillis() + 200 * 1000);
+    uint32_t deferred = 0;
+    for (uint32_t tick = 0; tick < 20; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                deferred++;
+            }
+    TEST_ASSERT_EQUAL_UINT32(ids.size() - kServeReplyFrames, deferred);
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, ids[kServeReplyFrames]));
+}
+
+// One ID is too small to earn a pause from its own frame count: the deadline must still cover the
+// window the published share defers it to, so the wait is not a strike or a quarantine.
+void test_one_id_over_share_request_waits_for_the_next_window()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    portduino_config.sfpp_max_ids_per_frame = 20;
+    ingestAuthority(kServeReplyFrames + 1);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(kServeReplyFrames + 1, ids.size());
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    for (uint32_t i = 0; i < kServeReplyFrames; i++)
+        TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, ids[i], AUTHORITY_NODE, 0, Time::getMillis()));
+    uint32_t delivered = 0;
+    for (uint32_t tick = 0; tick < 80 && delivered < kServeReplyFrames; tick++) {
+        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 100))
+            if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                delivered++;
+            }
+    }
+    TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, delivered);
+
+    const pinsketch::Element id = ids[kServeReplyFrames];
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, id, AUTHORITY_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> over = stepPuller(follower, FOLLOWER_NODE, 100);
+    uint32_t asked = 0;
+    for (const auto &request : over)
+        if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST) {
+            asked++;
+            TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        }
+    TEST_ASSERT_EQUAL_UINT32(1, asked);
+
+    // A one-ID pull would have timed out in about 30 s without the received-frame pause.
+    for (uint32_t tick = 0; tick < 10; tick++) {
+        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 50 * 1000))
+            if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        for (const auto &out : drainAuthorityOne(100))
+            TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(out));
+    }
+    // The fourth retry lands near 556 s and would fail near 596 s, just before the window rolls.
+    for (uint32_t extra = 0; extra < 2; extra++) {
+        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, extra == 0 ? 50 * 1000 : 40 * 1000))
+            if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        for (const auto &out : drainAuthorityOne(100))
+            TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(out));
+    }
+    const sfppledger::Hole *hole = follower->testLedger().find(root, id);
+    TEST_ASSERT_NOT_NULL(hole);
+    TEST_ASSERT_FALSE(hole->sources[0].struck);
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, id));
+
+    // Just past the window roll, still inside the paused deadline.
+    Time::setTestMillis(Time::getMillis() + 20 * 1000);
+    uint32_t deferred = 0;
+    for (uint32_t tick = 0; tick < 20; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                deferred++;
+            }
+    TEST_ASSERT_EQUAL_UINT32(1, deferred);
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, id));
 }
 
 // The declared pacing is the drain shared round-robin with the queued requesters; the serve window's
@@ -6342,13 +6491,18 @@ void test_advert_keeps_its_interval_while_serving_and_pulling()
 }
 
 // A reply larger than the serve budget pauses for the window to roll over and then completes: the
-// requester models the 30-frame budget, so the pause is not a stall and nothing is asked twice.
+// requester models the reply budget, so the pause is not a stall and nothing is asked twice.
 void test_reply_larger_than_the_budget_completes_across_the_rollover()
 {
     portduino_config.sfpp_max_ids_per_frame = 36;
     ingestAuthority(36);
     buildFollowerFromCopy();
     TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
+    // The scheduled advert spends one frame of the window; measure the reply in a clean one.
+    takeSent();
+    runAuthorityOnce();
+    takeSent();
+    Time::setTestMillis(Time::getMillis() + kServeWindowMs);
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const size_t perFrame = sfppsr::maxShortIdsPerFrame();
@@ -6572,6 +6726,7 @@ void test_listing_that_overflows_the_queue_is_signalled()
 void test_repeat_listing_request_queues_one_listing()
 {
     portduino_config.sfpp_max_ids_per_frame = 4;
+    portduino_config.sfpp_enum_drain_ms = 100;
     ingestAuthority(12);
     const meshtastic_MeshPacket request = listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
@@ -6588,6 +6743,113 @@ void test_repeat_listing_request_queues_one_listing()
             }
     TEST_ASSERT_EQUAL_UINT32(3, pages);
     TEST_ASSERT_EQUAL_UINT(12, listed.size());
+}
+
+// An advert flood is limited to its lane inside the one budget: at most one a minute on average.
+void test_advert_flood_is_rate_limited()
+{
+    constexpr uint32_t kExpectedAdvertCap = 10;
+    ingestAuthority(2);
+    uint32_t adverts = 0;
+    for (uint32_t i = 0; i < kExpectedAdvertCap + 5; i++) {
+        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        authority->testAdvertNow(); // every tick wants an advert; the budget is what limits it
+        authority->runOnce();
+        for (const auto &p : takeSent())
+            if (typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
+                adverts++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(kExpectedAdvertCap, adverts);
+}
+
+// An advert is a non-frame send and spends the same window as served frames.
+void test_advert_spends_the_serving_budget()
+{
+    ingestAuthority(8);
+    const size_t before = authority->testServeWindowUsed();
+    takeSent();
+    runAuthorityOnce(); // one scheduled advert
+    takeSent();
+    TEST_ASSERT_EQUAL_UINT(before + 1, authority->testServeWindowUsed());
+}
+
+// The advert lane is a reservation, not only a cap: replies can spend at most the window minus the
+// adverts' reserve, so a full reply backlog cannot keep an advert off the air.
+void test_advert_lane_is_reserved_under_a_full_reply_backlog()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    ingestAuthority(kServeWindowFrames + 5);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(kServeWindowFrames + 5, ids.size());
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    takeSent();
+    runAuthorityOnce(); // the scheduled advert is out of the way
+    takeSent();
+    for (pinsketch::Element id : ids)
+        requestOneItemFrom(FOLLOWER_NODE, root, id);
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    uint32_t replies = 0;
+    for (uint32_t tick = 0; tick < 40; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                replies++;
+    TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, replies); // the rest waits for the next window
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(kServeWindowFrames, authority->testServeWindowUsed());
+
+    // The advert interval has passed and the reply backlog is still queued: the reserve still sends.
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->testAdvertNow();
+    authority->runOnce();
+    bool advertised = false;
+    for (const auto &p : takeSent())
+        advertised = advertised || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
+    TEST_ASSERT_TRUE(advertised);
+}
+
+// The per-requester share is spent for the whole window: a queue that empties and asks again does
+// not get a second share while another requester is still active.
+void test_fair_share_survives_a_second_burst()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    ingestAuthority(40);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(40, ids.size());
+    takeSent();
+    runAuthorityOnce(); // the first scheduled advert, outside the window this test measures
+    takeSent();
+    Time::setTestMillis(Time::getMillis() + kServeWindowMs);
+
+    requestItemsFrom(FOLLOWER_NODE, std::vector<pinsketch::Element>(ids.begin(), ids.begin() + 15));
+    uint32_t sentToA = 0;
+    for (uint32_t tick = 0; tick < 20 && sentToA < 15; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == FOLLOWER_NODE)
+                sentToA++;
+    TEST_ASSERT_EQUAL_UINT32(15, sentToA);
+
+    requestItemsFrom(FOLLOWER2_NODE, std::vector<pinsketch::Element>(ids.begin() + 15, ids.end()));
+    requestItemsFrom(FOLLOWER_NODE, {ids[15]}); // a second burst inside the same window
+
+    uint32_t sameWindow = 0;
+    for (uint32_t tick = 0; tick < 60; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == FOLLOWER_NODE)
+                sameWindow++;
+    TEST_ASSERT_EQUAL_UINT32(0, sameWindow); // the share it spent is not renewed inside the window
+
+    // The second burst is deferred to the next window, not silently refused.
+    Time::setTestMillis(Time::getMillis() + kServeWindowMs);
+    uint32_t nextWindow = 0;
+    for (uint32_t tick = 0; tick < 60; tick++)
+        for (const auto &out : drainAuthorityOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == FOLLOWER_NODE)
+                nextWindow++;
+    TEST_ASSERT_GREATER_THAN_UINT32(0, nextWindow);
 }
 
 void setup()
@@ -6623,7 +6885,7 @@ void setup()
     RUN_TEST(test_fourRequestersShareTheServingWindow);
     RUN_TEST(test_fullIdleRequesterTableServesNewcomer);
     RUN_TEST(test_fullActiveRequesterTableKeepsSlots);
-    RUN_TEST(test_churning_requester_cannot_hold_the_last_slot_from_a_newcomer);
+    RUN_TEST(test_churning_requester_cannot_reset_its_share);
     RUN_TEST(test_quietRequesterWithQueuedFramesKeepsItsSlot);
     RUN_TEST(test_two_archives_derive_the_same_root_without_stratum0);
     RUN_TEST(test_advert_from_another_channel_is_ignored);
@@ -6783,6 +7045,12 @@ void setup()
     RUN_TEST(test_listing_over_255_pages_is_signalled);
     RUN_TEST(test_listing_that_overflows_the_queue_is_signalled);
     RUN_TEST(test_repeat_listing_request_queues_one_listing);
+    RUN_TEST(test_advert_flood_is_rate_limited);
+    RUN_TEST(test_advert_spends_the_serving_budget);
+    RUN_TEST(test_advert_lane_is_reserved_under_a_full_reply_backlog);
+    RUN_TEST(test_fair_share_survives_a_second_burst);
+    RUN_TEST(test_over_share_request_is_deferred_and_its_hole_is_not_quarantined);
+    RUN_TEST(test_one_id_over_share_request_waits_for_the_next_window);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

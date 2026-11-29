@@ -27,19 +27,48 @@ static constexpr uint8_t kAdmissionsPerPeer = 8;
 static constexpr uint32_t kAdmissionWindowMs = kServeWindowMs;
 static constexpr size_t kEnumAdmissionsMax = 256;
 
-bool StoreForwardPlusPlusModule::serveBudgetAvailable()
+bool StoreForwardPlusPlusModule::serveBudgetAvailable(SfppSendLane lane)
 {
-    while (!serveWindowSends.empty() && sfppElapsed(serveWindowSends.front(), kServeWindowMs))
+    while (!serveWindowSends.empty() && sfppElapsed(serveWindowSends.front().atMs, kServeWindowMs))
         serveWindowSends.pop_front();
-    return serveWindowSends.size() < kServeWindowFrames;
+    // Adverts draw on the whole window, replies and requests only on what is left after the reserve;
+    // counting the two separately keeps an advert from eating a reply's share and vice versa.
+    const bool advert = lane == SfppSendLane::Advert;
+    const uint8_t cap = kSfppLaneCaps[static_cast<size_t>(lane)];
+    uint8_t used = 0;
+    for (const auto &spend : serveWindowSends)
+        if ((spend.lane == SfppSendLane::Advert) == advert && (!advert || spend.lane == lane))
+            used++;
+    if (used >= cap)
+        return false;
+    return advert ? serveWindowSends.size() < kServeWindowFrames : true;
 }
 
-bool StoreForwardPlusPlusModule::consumeServeBudget()
+bool StoreForwardPlusPlusModule::consumeServeBudget(SfppSendLane lane)
 {
-    if (!serveBudgetAvailable())
+    if (!serveBudgetAvailable(lane))
         return false;
-    serveWindowSends.push_back(sfppNowMs());
+    serveWindowSends.push_back({sfppNowMs(), lane});
     return true;
+}
+
+// The fair-share record is found by node and lives for the whole serve window; an expired window
+// starts a fresh share, but emptying the queue does not.
+StoreForwardPlusPlusModule::RequesterShare &StoreForwardPlusPlusModule::shareFor(NodeNum to, uint32_t nowMs)
+{
+    for (auto &share : requesterShares) {
+        if (share.to != to)
+            continue;
+        if (share.windowStartMs == 0 || sfppElapsed(share.windowStartMs, kServeWindowMs)) {
+            share.windowStartMs = nowMs;
+            share.sentInWindow = 0;
+        }
+        return share;
+    }
+    if (requesterShares.size() >= kRequesterSharesMax)
+        requesterShares.pop_front();
+    requesterShares.push_back({to, nowMs, 0});
+    return requesterShares.back();
 }
 
 ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone)
@@ -180,7 +209,7 @@ bool StoreForwardPlusPlusModule::admitRequester(NodeNum peer, uint32_t nowMs)
 StoreForwardPlusPlusModule::QueueResult
 StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester,
                                             NodeNum dest, const sfppsr::Scope &scope, const char *type, pinsketch::Element id,
-                                            meshtastic_PortNum port, uint32_t windowS)
+                                            meshtastic_PortNum port, uint32_t windowS, SfppSendLane lane)
 {
     const uint32_t now = sfppNowMs();
 
@@ -192,6 +221,25 @@ StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreFo
             ++it;
     }
 
+    // A requester that already spent its share of this window is queued and held for the next
+    // window: refusing at enqueue would look like silence and could strike a healthy source. The
+    // per-requester queue bound still keeps a churner from growing the table.
+    size_t active = 0;
+    bool requesterActive = false;
+    for (const auto &entry : enumTxQueues) {
+        if (entry.queue.empty())
+            continue;
+        active++;
+        requesterActive = requesterActive || entry.to == requester;
+    }
+    const size_t requesters = active + (requesterActive ? 0 : 1);
+    const uint8_t shareCap = (uint8_t)std::max<uint32_t>(1, kServeReplyFrames / requesters);
+    RequesterShare &share = shareFor(requester, now);
+    if (share.sentInWindow >= shareCap) {
+        LOG_INFO("SFPP-ENUM fair_share deferred requester=0x%08x sent=%u share=%u", requester, (unsigned)share.sentInWindow,
+                 (unsigned)shareCap);
+    }
+
     EnumRequester *slot = nullptr;
     for (auto &entry : enumTxQueues) {
         if (entry.to == requester) {
@@ -200,29 +248,14 @@ StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreFo
         }
     }
     if (slot == nullptr) {
-        auto idle = enumTxQueues.end();
         if (enumTxQueues.size() >= kEnumMaxRequesters) {
-            // A full table admits a newcomer only by reclaiming an empty slot that has gone a whole
-            // drain interval without a request or a frame; queued frames keep a slot busy.
-            for (auto it = enumTxQueues.begin(); it != enumTxQueues.end(); ++it) {
-                if (!it->queue.empty())
-                    continue;
-                if (idle == enumTxQueues.end() ||
-                    std::max(it->lastUsedMs, it->lastServeMs) < std::max(idle->lastUsedMs, idle->lastServeMs))
-                    idle = it;
-            }
-            if (idle == enumTxQueues.end() ||
-                !sfppElapsed(std::max(idle->lastUsedMs, idle->lastServeMs), enumDrainIntervalMs())) {
-                LOG_WARN("StoreForwardpp enumeration queue limit reached, dropping the request");
-                return QueueResult::Refused;
-            }
+            LOG_WARN("StoreForwardpp enumeration queue limit reached, dropping the request");
+            return QueueResult::Refused;
         }
         if (!admitRequester(requester, now)) {
             LOG_WARN("StoreForwardpp requester admission limit reached, dropping the request");
             return QueueResult::Refused;
         }
-        if (idle != enumTxQueues.end())
-            enumTxQueues.erase(idle);
         enumTxQueues.push_back(EnumRequester());
         slot = &enumTxQueues.back();
         slot->to = requester;
@@ -245,6 +278,7 @@ StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreFo
         out.id = id;
         out.windowS = windowS;
         out.port = port;
+        out.lane = lane;
         slot->queue.push_back(out);
     }
     slot->lastUsedMs = now;
@@ -266,8 +300,7 @@ uint32_t StoreForwardPlusPlusModule::perRequesterIntervalMs() const
 
 bool StoreForwardPlusPlusModule::drainOneEnumFrame()
 {
-    // A requester's TTL is refreshed only by its own traffic, never by the drain. Drop
-    // its queue once it goes quiet.
+    // A requester's TTL covers the drain: each sent frame refreshes it, so a long reply survives.
     for (auto it = enumTxQueues.begin(); it != enumTxQueues.end();) {
         if (it->queue.empty() || sfppElapsed(it->lastUsedMs, kEnumRequesterTtlMs))
             it = enumTxQueues.erase(it);
@@ -280,8 +313,6 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
     // One last-send timestamp across all requesters; do not reset it on enqueue.
     if (enumLastDrainMs != 0 && !sfppElapsed(enumLastDrainMs, enumDrainIntervalMs()))
         return true;
-    if (!serveBudgetAvailable())
-        return true; // the queue stays pending until the window rolls over
 
     // Round-robin across requesters so one cannot starve another. One attempt per step; a failed
     // send leaves its frame queued for the next turn.
@@ -290,29 +321,28 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
     for (const auto &entry : enumTxQueues)
         if (!entry.queue.empty())
             active++;
-    const uint8_t fairShare = active == 0 ? kServeWindowFrames : (uint8_t)(kServeWindowFrames / active);
+    const uint8_t fairShare = active == 0 ? kServeReplyFrames : (uint8_t)(kServeReplyFrames / active);
     bool deferred = false;
     for (size_t i = 0; i < enumTxQueues.size(); i++) {
         const size_t idx = (enumQueueCursor + i) % enumTxQueues.size();
         auto &requester = enumTxQueues[idx];
         if (requester.queue.empty())
             continue;
-        if (requester.windowStartMs == 0 || sfppElapsed(requester.windowStartMs, kServeWindowMs)) {
-            requester.windowStartMs = nowMs;
-            requester.sentInWindow = 0;
-        }
-        if (requester.sentInWindow >= (fairShare == 0 ? 1 : fairShare)) {
+        RequesterShare &share = shareFor(requester.to, nowMs);
+        if (share.sentInWindow >= (fairShare == 0 ? 1 : fairShare)) {
             deferred = true;
             continue;
         }
-
         const EnumOutgoing &out = requester.queue.front();
-        const SendOutcome outcome = sendEnumMessage(out.msg, out.to, out.type, out.scope, 0, out.port);
+        if (!serveBudgetAvailable(out.lane)) {
+            deferred = true; // the queue stays pending until the window rolls over
+            continue;
+        }
+
+        const SendOutcome outcome = sendEnumMessage(out.msg, out.to, out.type, out.scope, 0, out.port, out.lane);
         if (outcome == SendOutcome::Sent) {
-            consumeServeBudget(); // only a frame that went on air spends the window
             requester.queue.pop_front();
-            requester.sentInWindow++;
-            requester.lastServeMs = nowMs;
+            share.sentInWindow++;
             requester.lastUsedMs = nowMs; // a draining queue is alive however long the drain takes
         } else if (outcome == SendOutcome::Dropped) {
             requester.queue.pop_front(); // it can never go out; retrying would block the queue

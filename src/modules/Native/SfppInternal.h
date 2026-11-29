@@ -77,6 +77,13 @@ static constexpr uint32_t kEnumRequesterTtlMs = 30 * 60 * 1000;
 // models it too, so a reply larger than the budget pauses rather than stalls.
 static constexpr uint32_t kServeWindowMs = 10 * 60 * 1000;
 static constexpr uint8_t kServeWindowFrames = 30;
+// Adverts keep a reserved 10 frames of the window: replies and requests may spend only the rest,
+// so a serve backlog cannot starve control traffic.
+static constexpr uint8_t kAdvertLaneFrames = 10;
+static constexpr uint8_t kServeReplyFrames = kServeWindowFrames - kAdvertLaneFrames;
+static constexpr uint8_t kSfppLaneCaps[(size_t)SfppSendLane::Count] = {kAdvertLaneFrames, kServeReplyFrames, kServeReplyFrames};
+// Per-requester fair-share records kept for the window, enough for every slot plus retries.
+static constexpr size_t kRequesterSharesMax = 64;
 // Frames an object of unknown size is counted as: any text Meshtastic can send needs at most two.
 static constexpr uint32_t kFramesPerObject = 2;
 // Airtime and relay slack on top of two pacer slots before a reply counts as stalled.

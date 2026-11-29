@@ -153,10 +153,13 @@ void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, cons
 StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg,
                                                                                     NodeNum to, const char *type,
                                                                                     const sfppsr::Scope &scope,
-                                                                                    size_t sketchBytes, meshtastic_PortNum port)
+                                                                                    size_t sketchBytes, meshtastic_PortNum port,
+                                                                                    SfppSendLane lane)
 {
     if (portduino_config.sfpp_enum_listen_only)
         return SendOutcome::Dropped; // listen-only: accept overheard traffic, never transmit
+    if (!serveBudgetAvailable(lane))
+        return SendOutcome::Refused; // the whole archive budget is spent for this window
 
     int ids = -1;
     if (msg.sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE ||
@@ -207,6 +210,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
         return SendOutcome::Refused;
     }
 
+    consumeServeBudget(lane); // every kind of SF++ frame spends the one rolling window
     logEnum("tx", type, scope, payloadBytes, to, ids, frameIndex, frameTotal, sketchBytes);
     return SendOutcome::Sent;
 }
@@ -292,7 +296,8 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     meshtastic_StoreForwardPlusPlus msg;
     if (!sfppsr::buildWindowAdvert(storeScope, summary, msg, sfppsr::kTextClass, 1, ownSignatureOverhead()))
         return SendOutcome::Dropped;
-    const SendOutcome outcome = sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size, port);
+    const SendOutcome outcome =
+        sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size, port, SfppSendLane::Advert);
     if (outcome == SendOutcome::Sent) {
         enumWritesSinceAdvert = 0;
         logAuthSummary(0, root_hash, root_hash_len);
@@ -983,17 +988,53 @@ uint32_t StoreForwardPlusPlusModule::peerDrainMs(NodeNum peer, const uint8_t *ro
     return drainMs;
 }
 
-// The whole reply at the declared pace, plus one serve-window pause for every full budget it spans.
+// Reply frames heard from a peer in the last window, with the same clock and prune as the deadline.
+void StoreForwardPlusPlusModule::noteInboundReply(NodeNum from)
+{
+    const uint32_t nowMs = sfppNowMs();
+    while (!recentReplyFrames.empty() && Throttle::deadlinePassedAt(nowMs, recentReplyFrames.front().atMs + kServeWindowMs))
+        recentReplyFrames.pop_front();
+    static constexpr size_t kRecentReplyFramesMax = 256;
+    if (recentReplyFrames.size() >= kRecentReplyFramesMax)
+        recentReplyFrames.pop_front();
+    recentReplyFrames.push_back({from, nowMs});
+}
+
+// How long a peer's spent reply budget holds a fresh request back, even one too small to earn a
+// pause of its own: the oldest of the last window's frames has to age out before it can send more.
+uint32_t StoreForwardPlusPlusModule::replyWindowPauseMs(NodeNum peer, uint32_t nowMs) const
+{
+    uint32_t oldest = 0;
+    size_t count = 0;
+    bool have = false;
+    for (const auto &entry : recentReplyFrames) {
+        if (entry.from != peer || Throttle::deadlinePassedAt(nowMs, entry.atMs + kServeWindowMs))
+            continue;
+        count++;
+        if (!have || (int32_t)(entry.atMs - oldest) < 0) {
+            oldest = entry.atMs;
+            have = true;
+        }
+    }
+    if (count < kServeReplyFrames)
+        return 0;
+    const uint32_t rollMs = oldest + kServeWindowMs;
+    return Throttle::deadlinePassedAt(nowMs, rollMs) ? 0 : rollMs - nowMs;
+}
+
+// The whole reply at the declared pace, plus one serve-window pause for every full reply budget it
+// spans, plus any wait already owed from frames heard in the current window.
 uint32_t StoreForwardPlusPlusModule::pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const
 {
+    const uint32_t nowMs = sfppNowMs();
     const uint64_t paced = 2ull * (frames + 1) * peerDrainMs(peer, root) + kEnumRetryMs;
-    const uint64_t pauses = (uint64_t)(frames / kServeWindowFrames) * kServeWindowMs;
-    const uint64_t total = paced + pauses;
-    return sfppNowMs() + (uint32_t)std::min<uint64_t>(total, INT32_MAX);
+    const uint64_t pauses = (uint64_t)(frames / kServeReplyFrames) * kServeWindowMs;
+    const uint64_t total = paced + pauses + replyWindowPauseMs(peer, nowMs);
+    return nowMs + (uint32_t)std::min<uint64_t>(total, INT32_MAX);
 }
 
 // A frame arrived: the next is due within two pacer slots, or after the serve window rolls over when
-// the server has sent us a whole budget in the last window.
+// the server has sent us a whole reply budget in the last window.
 void StoreForwardPlusPlusModule::notePullProgress(PullRequest &pull, NodeNum peer, const uint8_t *root)
 {
     const uint32_t nowMs = sfppNowMs();
@@ -1001,7 +1042,7 @@ void StoreForwardPlusPlusModule::notePullProgress(PullRequest &pull, NodeNum pee
         pull.rxMs.pop_front();
     pull.rxMs.push_back(nowMs);
     uint32_t pauseMs = 0;
-    if (pull.rxMs.size() >= kServeWindowFrames)
+    if (pull.rxMs.size() >= kServeReplyFrames)
         pauseMs = pull.rxMs.front() + kServeWindowMs - nowMs;
     pull.deadlineMs = nowMs + pauseMs + 2 * peerDrainMs(peer, root) + kFrameSlackMs;
 }
@@ -1142,7 +1183,8 @@ void StoreForwardPlusPlusModule::sendDuePull()
         LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=listing peer=0x%08x", rootHex, due.peer);
         // Broadcast so every archive hears the listing it asks for; only the named peer answers.
         msg.encapsulated_to = due.peer;
-        settlePullSend(sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope));
+        settlePullSend(
+            sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope, 0, meshtastic_PortNum_UNKNOWN_APP, SfppSendLane::Request));
         return;
     }
 
@@ -1177,7 +1219,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
     LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,
              (unsigned)pull.ids.size());
     pulls_.push_back(pull);
-    settlePullSend(sendEnumMessage(msg, due.peer, "item_req", scope));
+    settlePullSend(sendEnumMessage(msg, due.peer, "item_req", scope, 0, meshtastic_PortNum_UNKNOWN_APP, SfppSendLane::Request));
 }
 
 // The pull just queued: a refusal is not an attempt (its holes are due again); a frame that can
