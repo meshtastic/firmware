@@ -284,7 +284,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
         store_.collectWindowIds(root_hash, root_hash_len, window.windowS, window.marginS, windowIds);
     const uint32_t capacity = advertCapacity(enumWritesSinceAdvert, (uint32_t)windowIds.size());
     sfppsr::BucketSummary summary(capacity);
-    if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
+    if (!store_.buildWindowSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary, false) ||
         summary.count() == 0)
         return SendOutcome::Dropped; // nothing to advertise
 
@@ -811,7 +811,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     const uint8_t authClass = sfppRecoveredAuthClass(mp.channel, replay);
     const uint8_t authState = sfppRecoveredState(authClass);
     bool becameDeliverable = false;
-    if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass, authState,
+    if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass, authState, mp.channel,
                                      &becameDeliverable))
         return;
     if (authState != SfppStore::AuthStateActive && (!hasStoredState || storedState != authState)) {
@@ -1408,8 +1408,10 @@ void StoreForwardPlusPlusModule::promoteScratchMatches(const uint8_t *root_hash,
 
     for (const auto &row : matches) {
         const uint32_t fileBucket = bucket == sfppsr::kWholeSetBucket ? sfppsr::contentBucket(row.hash, SFPP_HASH_SIZE) : bucket;
+        const int channel = channelIndexForRoot(root_hash, SFPP_HASH_SIZE);
         store_.insertCanonObject(row.to, row.from, row.id, row.cipher.data(), row.cipher.size(), row.hash, row.time, "",
-                                 root_hash, fileBucket, row.from == nodeDB->getNodeNum());
+                                 root_hash, fileBucket, channel < 0 ? 0 : (ChannelIndex)channel,
+                                 row.from == nodeDB->getNodeNum());
         store_.removeFromScratch(row.hash, SFPP_HASH_SIZE);
         const pinsketch::Element sid = sfppsr::shortId(row.hash, SFPP_HASH_SIZE);
         if (promoted) {

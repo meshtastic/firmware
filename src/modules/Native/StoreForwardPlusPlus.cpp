@@ -136,7 +136,7 @@ void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp
     if (lo.root_hash_len != 0) {
         store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
                                  RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.payload, lo.root_hash,
-                                 sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), senderCopy, authClass);
+                                 sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), mp->channel, senderCopy, authClass);
         enumWritesSinceAdvert++;
     }
     store_.fillPayloadIfEmpty(lo);
@@ -187,7 +187,8 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
         if (lo.root_hash_len != 0) {
             store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
                                      RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.payload, lo.root_hash,
-                                     sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), senderCopy, authClass);
+                                     sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), mp.channel, senderCopy,
+                                     authClass);
             enumWritesSinceAdvert++;
         }
         store_.fillPayloadIfEmpty(lo);

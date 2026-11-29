@@ -196,6 +196,30 @@ meshtastic_MeshPacket makeEncryptedCopy(const meshtastic_MeshPacket &mp)
     return enc;
 }
 
+// A second ciphertext of one text: the same Data plus a field this build does not know, as a relay
+// that re-encoded an old frame leaves behind. It decrypts to the same message but a different hash.
+meshtastic_MeshPacket makeEncryptedCopyWithUnknownField(const meshtastic_MeshPacket &mp, uint8_t value)
+{
+    uint8_t plain[256];
+    size_t len = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &mp.decoded);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(sizeof(plain) - 3, len);
+    plain[len++] = 0xA0; // field 100, varint
+    plain[len++] = 0x06;
+    plain[len++] = value;
+    crypto->setKey(channels.getKey(0));
+    crypto->encryptPacket(mp.from, mp.id, len, plain);
+
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = mp.from;
+    enc.to = mp.to;
+    enc.id = mp.id;
+    enc.channel = channels.getHash(0);
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    enc.encrypted.size = len;
+    memcpy(enc.encrypted.bytes, plain, len);
+    return enc;
+}
+
 meshtastic_MeshPacket makeEncryptedCopyCCM(const meshtastic_MeshPacket &mp)
 {
     uint8_t plain[256];
@@ -736,6 +760,16 @@ void recreateModule()
     testSfpp = new TestSfppModule();
 }
 
+// A restart into an empty store: the same clock, a new database file.
+void clearArchiveAndRecreate()
+{
+    delete testSfpp;
+    testSfpp = nullptr;
+    std::remove(dbFile().c_str());
+    std::remove((dbFile() + "-journal").c_str());
+    testSfpp = new TestSfppModule();
+}
+
 void setPrimaryChannel(const char *name, const uint8_t *psk, size_t pskLen)
 {
     meshtastic_Channel &channel = channelFile.channels[0];
@@ -1083,6 +1117,150 @@ void test_live_text_keeps_one_object_for_two_ciphertexts()
     TEST_ASSERT_TRUE(readStoredRow(id, row));
     TEST_ASSERT_EQUAL_UINT(sender.encrypted.size, row.encrypted.size());
     TEST_ASSERT_EQUAL_MEMORY(sender.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
+}
+
+// One text heard as two ciphertexts (an old relay's re-encoding lost an unknown field) is one
+// message whichever copy arrives first; the lower hash is the canonical copy either way.
+void test_one_text_under_two_ciphertexts_is_one_canonical_row()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    const PacketId id = TEXT_ID + 0x220;
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, "one text, two ciphertexts", getValidTime(RTCQualityNTP, true));
+    meshtastic_MeshPacket stripped = makeEncryptedCopy(mp);
+    uint8_t strippedHash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(stripped.encrypted.bytes, stripped.encrypted.size, mp.to, mp.from, id, strippedHash);
+
+    // Make the relay-stripped copy the second hash the canonical rule sees as well as hears, so the
+    // old first-copy rule cannot pass by accident.
+    meshtastic_MeshPacket reencoded = makeEncryptedCopyWithUnknownField(mp, 0);
+    uint8_t reencodedHash[SFPP_HASH_SIZE];
+    for (uint16_t value = 0; value < 256; value++) {
+        reencoded = makeEncryptedCopyWithUnknownField(mp, (uint8_t)value);
+        sfppframe::messageHash(reencoded.encrypted.bytes, reencoded.encrypted.size, mp.to, mp.from, id, reencodedHash);
+        if (memcmp(reencodedHash, strippedHash, SFPP_HASH_SIZE) < 0)
+            break;
+    }
+    TEST_ASSERT_TRUE(memcmp(reencodedHash, strippedHash, SFPP_HASH_SIZE) < 0);
+    const meshtastic_MeshPacket &canonical = reencoded;
+    const uint8_t *canonicalHash = reencodedHash;
+
+    clearArchiveAndRecreate();
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &stripped));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &reencoded));
+    TEST_ASSERT_EQUAL_UINT32(1, storedRowCount(id));
+    StoredRow row;
+    TEST_ASSERT_TRUE(readStoredRow(id, row));
+    TEST_ASSERT_EQUAL_UINT(canonical.encrypted.size, row.encrypted.size());
+    TEST_ASSERT_EQUAL_MEMORY(canonical.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
+    TEST_ASSERT_EQUAL_MEMORY(canonicalHash, row.messageHash.data(), SFPP_HASH_SIZE);
+
+    clearArchiveAndRecreate();
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &reencoded));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &stripped));
+    TEST_ASSERT_EQUAL_UINT32(1, storedRowCount(id));
+    TEST_ASSERT_TRUE(readStoredRow(id, row));
+    TEST_ASSERT_EQUAL_UINT(canonical.encrypted.size, row.encrypted.size());
+    TEST_ASSERT_EQUAL_MEMORY(canonical.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
+    TEST_ASSERT_EQUAL_MEMORY(canonicalHash, row.messageHash.data(), SFPP_HASH_SIZE);
+}
+
+// Two archives that each heard a different ciphertext converge on the same canonical row and the
+// same summary after one exchange of copies.
+void test_archives_that_heard_different_copies_converge()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60;
+    constexpr uint32_t MARGIN_S = 300;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    const PacketId id = TEXT_ID + 0x221;
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, "one message, two archives", getValidTime(RTCQualityNTP, true) - 1000);
+    meshtastic_MeshPacket stripped = makeEncryptedCopy(mp);
+    meshtastic_MeshPacket reencoded = makeEncryptedCopyWithUnknownField(mp, 9);
+
+    uint8_t strippedHash[SFPP_HASH_SIZE];
+    uint8_t reencodedHash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(stripped.encrypted.bytes, stripped.encrypted.size, mp.to, mp.from, id, strippedHash);
+    sfppframe::messageHash(reencoded.encrypted.bytes, reencoded.encrypted.size, mp.to, mp.from, id, reencodedHash);
+    const bool strippedWins = memcmp(strippedHash, reencodedHash, SFPP_HASH_SIZE) < 0;
+    const meshtastic_MeshPacket &lower = strippedWins ? stripped : reencoded;
+    const meshtastic_MeshPacket &higher = strippedWins ? reencoded : stripped;
+    const uint8_t *lowerHash = strippedWins ? strippedHash : reencodedHash;
+    const uint8_t *higherHash = strippedWins ? reencodedHash : strippedHash;
+
+    clearArchiveAndRecreate();
+    std::string dirB = dbDir + "-b";
+    TEST_ASSERT_EQUAL_INT(0, mkdir(dirB.c_str(), 0700));
+    const std::string savedPath = portduino_config.sfpp_db_path;
+    portduino_config.sfpp_db_path = dirB + "/";
+    TestSfppModule *archiveB = new TestSfppModule();
+    portduino_config.sfpp_db_path = savedPath;
+
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &lower));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, archiveB->ingest(mp, &higher));
+
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+    sfppsr::BucketSummary beforeA(8);
+    sfppsr::BucketSummary beforeB(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, beforeA));
+    TEST_ASSERT_TRUE(archiveB->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, beforeB));
+    TEST_ASSERT_TRUE(beforeA.count() != beforeB.count() || beforeA.checksum() != beforeB.checksum());
+
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &higher));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, archiveB->ingest(mp, &lower));
+
+    sfppsr::BucketSummary afterA(8);
+    sfppsr::BucketSummary afterB(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, afterA));
+    TEST_ASSERT_TRUE(archiveB->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, afterB));
+    TEST_ASSERT_EQUAL_UINT32(afterA.count(), afterB.count());
+    TEST_ASSERT_EQUAL_UINT64(afterA.checksum(), afterB.checksum());
+    TEST_ASSERT_TRUE(testSfpp->testStore().isInDB(lowerHash, SFPP_HASH_SIZE));
+    TEST_ASSERT_TRUE(archiveB->testStore().isInDB(lowerHash, SFPP_HASH_SIZE));
+    TEST_ASSERT_FALSE(testSfpp->testStore().isInDB(higherHash, SFPP_HASH_SIZE));
+    TEST_ASSERT_FALSE(archiveB->testStore().isInDB(higherHash, SFPP_HASH_SIZE));
+
+    delete archiveB;
+    std::remove((dirB + "/storeforwardpp.db").c_str());
+    std::remove((dirB + "/storeforwardpp.db-journal").c_str());
+    rmdir(dirB.c_str());
+}
+
+// Two different texts under one from/id stay different messages: the canonical rule must not merge
+// a lower hash that carries other content.
+void test_different_plaintexts_under_one_identity_are_not_merged()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    const PacketId id = TEXT_ID + 0x222;
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    meshtastic_MeshPacket first = makeText(REMOTE_NODE, id, "first content", now);
+    meshtastic_MeshPacket firstCopy = makeEncryptedCopy(first);
+    uint8_t firstHash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(firstCopy.encrypted.bytes, firstCopy.encrypted.size, first.to, first.from, id, firstHash);
+
+    meshtastic_MeshPacket second = first;
+    meshtastic_MeshPacket secondCopy = firstCopy;
+    uint8_t secondHash[SFPP_HASH_SIZE];
+    char text[32];
+    bool lower = false;
+    for (uint32_t i = 0; i < 256 && !lower; i++) {
+        snprintf(text, sizeof(text), "second content %u", (unsigned)i);
+        second = makeText(REMOTE_NODE, id, text, now);
+        secondCopy = makeEncryptedCopy(second);
+        sfppframe::messageHash(secondCopy.encrypted.bytes, secondCopy.encrypted.size, second.to, second.from, id, secondHash);
+        lower = memcmp(secondHash, firstHash, SFPP_HASH_SIZE) < 0;
+    }
+    TEST_ASSERT_TRUE(lower);
+
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(first, &firstCopy));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(second, &secondCopy));
+    TEST_ASSERT_EQUAL_UINT32(1, storedRowCount(id));
+    StoredRow row;
+    TEST_ASSERT_TRUE(readStoredRow(id, row));
+    TEST_ASSERT_EQUAL_STRING("first content", row.payload.c_str());
+    TEST_ASSERT_EQUAL_MEMORY(firstCopy.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
 }
 
 // A scratch row is promoted only under its own content bucket; a short-ID request for another
@@ -2292,6 +2470,9 @@ void setup()
     RUN_TEST(test_identity_collision_never_adds_a_second_row);
     RUN_TEST(test_recovered_item_with_the_same_identity_is_one_object);
     RUN_TEST(test_live_text_keeps_one_object_for_two_ciphertexts);
+    RUN_TEST(test_one_text_under_two_ciphertexts_is_one_canonical_row);
+    RUN_TEST(test_archives_that_heard_different_copies_converge);
+    RUN_TEST(test_different_plaintexts_under_one_identity_are_not_merged);
     RUN_TEST(test_scratch_collision_across_buckets_is_not_promoted);
     RUN_TEST(test_storedMessageHashMatchesTheFrameHash);
     RUN_TEST(test_oldStoreForwardRequestGetsNoReply);

@@ -18,6 +18,8 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <pb_decode.h>
+#include <pb_encode.h>
 #include <utility>
 #include <vector>
 
@@ -77,7 +79,7 @@ SfppStore::~SfppStore()
         timeStateReadStmt,      timeStateWriteStmt,     restampChannelStmt,    restampScratchStmt,
         restampDirectStmt,      updateChannelTimeStmt,  updateScratchTimeStmt, updateDirectTimeStmt,
         canonObjectRowsStmt,    canonStateByHashStmt,   authStatsStmt,         settledInsertStmt,
-        settledDeleteKeyStmt,   settledDeleteRowidStmt, settledLoadStmt,
+        settledDeleteKeyStmt,   settledDeleteRowidStmt, settledLoadStmt,       cipherForHashStmt,
     };
     for (sqlite3_stmt *stmt : statements) {
         if (stmt)
@@ -320,7 +322,8 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
                        -1, &canon_insert_stmt, NULL);
 
     sqlite3_prepare_v2(ppDb,
-                       "select message_hash, auth_state from channel_messages where sender=? and packet_id=? and destination=? "
+                       "select message_hash, auth_state, auth_class, rx_time, time_basis, boot_id, age_margin "
+                       "from channel_messages where sender=? and packet_id=? and destination=? "
                        "and substr(root_hash,1,?)=? order by rowid limit 1;",
                        -1, &identityCanonStmt, NULL);
     sqlite3_prepare_v2(ppDb,
@@ -427,6 +430,8 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     sqlite3_prepare_v2(ppDb, "select auth_state from channel_messages where substr(message_hash,1,?)=? limit 1;", -1,
                        &canonStateByHashStmt, NULL);
+    sqlite3_prepare_v2(ppDb, "select encrypted_bytes from channel_messages where substr(message_hash,1,?)=? limit 1;", -1,
+                       &cipherForHashStmt, NULL);
     sqlite3_prepare_v2(ppDb,
                        "select auth_class, auth_state, count(*) from channel_messages where substr(root_hash,1,?)=? "
                        "group by auth_class, auth_state;",
@@ -1026,8 +1031,8 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
 bool SfppStore::isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const
 {
     for (const auto &row : settled) {
-        if (row.reason == SettledReason::Evicted && memcmp(row.root, root_hash, root_hash_len) == 0 &&
-            memcmp(row.hash, hash, SFPP_HASH_SIZE) == 0)
+        if ((row.reason == SettledReason::Evicted || row.reason == SettledReason::Matched) &&
+            memcmp(row.root, root_hash, root_hash_len) == 0 && memcmp(row.hash, hash, SFPP_HASH_SIZE) == 0)
             return true;
     }
     return false;
@@ -1111,7 +1116,7 @@ bool SfppStore::collectBucketIds(const uint8_t *root_hash, size_t root_hash_len,
 }
 
 bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
-                                   uint32_t marginS, sfppsr::BucketSummary &out)
+                                   uint32_t marginS, sfppsr::BucketSummary &out, bool includeMatched)
 {
     out = sfppsr::BucketSummary(capacity);
 
@@ -1135,6 +1140,8 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
     // hole is young when it settles, so only the far edge can drop it, whatever the near edge is.
     for (const auto &row : settled) {
         if (memcmp(row.root, root_hash, root_hash_len) != 0)
+            continue;
+        if (row.reason == SettledReason::Matched && !includeMatched)
             continue;
         const RowAge age = rowAge(row.time);
         if (row.reason == SettledReason::Quarantined ? age.age > windowS : !rowWithinWindow(age, windowS, marginS))
@@ -1496,7 +1503,18 @@ bool SfppStore::findIdentityCopy(uint32_t to, uint32_t from, uint32_t id, const 
             if (hash && sqlite3_column_bytes(stmt, 0) == (int)SFPP_HASH_SIZE) {
                 memcpy(hit.hash, hash, SFPP_HASH_SIZE);
                 hit.canon = canon;
-                hit.state = canon ? (uint8_t)sqlite3_column_int(stmt, 1) : (uint8_t)AuthStateActive;
+                if (canon) {
+                    hit.state = (uint8_t)sqlite3_column_int(stmt, 1);
+                    hit.authClass = (uint8_t)sqlite3_column_int(stmt, 2);
+                    hit.time.stamp = (uint32_t)sqlite3_column_int64(stmt, 3);
+                    hit.time.basis = (uint8_t)sqlite3_column_int(stmt, 4);
+                    hit.time.boot_id = (uint32_t)sqlite3_column_int64(stmt, 5);
+                    hit.time.margin = (uint32_t)sqlite3_column_int64(stmt, 6);
+                } else {
+                    hit.state = AuthStateActive;
+                    hit.authClass = AuthUnsigned;
+                    hit.time = RowTime{};
+                }
                 found = true;
             }
         }
@@ -1504,6 +1522,60 @@ bool SfppStore::findIdentityCopy(uint32_t to, uint32_t from, uint32_t id, const 
         return found;
     };
     return lookup(identityCanonStmt, true) || lookup(identityScratchStmt, false);
+}
+
+bool SfppStore::getCipherByHash(const uint8_t *hash, std::vector<uint8_t> &out)
+{
+    out.clear();
+    sqlite3_reset(cipherForHashStmt);
+    sqlite3_bind_int(cipherForHashStmt, 1, SFPP_HASH_SIZE);
+    sqlite3_bind_blob(cipherForHashStmt, 2, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
+    bool found = false;
+    if (sqlite3_step(cipherForHashStmt) == SQLITE_ROW) {
+        const uint8_t *cipher = (const uint8_t *)sqlite3_column_blob(cipherForHashStmt, 0);
+        const int len = sqlite3_column_bytes(cipherForHashStmt, 0);
+        if (cipher != nullptr && len > 0) {
+            out.assign(cipher, cipher + len);
+            found = true;
+        }
+    }
+    sqlite3_reset(cipherForHashStmt);
+    return found;
+}
+
+bool SfppStore::sameMessageContent(ChannelIndex channel, const uint8_t *cipherA, size_t lenA, const uint8_t *cipherB, size_t lenB,
+                                   uint32_t to, uint32_t from, uint32_t id)
+{
+    if (lenA == 0 || lenB == 0)
+        return false;
+    std::vector<uint8_t> a(cipherA, cipherA + lenA);
+    std::vector<uint8_t> b(cipherB, cipherB + lenB);
+    uint8_t plainA[MAX_BLOCKSIZE];
+    uint8_t plainB[MAX_BLOCKSIZE];
+    size_t plainLenA = 0;
+    size_t plainLenB = 0;
+    {
+        concurrency::LockGuard g(cryptLock);
+        if (!sfppDecryptChannelCipher(channel, a, to, from, id, plainA, plainLenA) ||
+            !sfppDecryptChannelCipher(channel, b, to, from, id, plainB, plainLenB))
+            return false;
+    }
+
+    meshtastic_Data dataA = meshtastic_Data_init_zero;
+    meshtastic_Data dataB = meshtastic_Data_init_zero;
+    if (!pb_decode_from_bytes(plainA, plainLenA, &meshtastic_Data_msg, &dataA) ||
+        !pb_decode_from_bytes(plainB, plainLenB, &meshtastic_Data_msg, &dataB))
+        return false;
+    if (dataA.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP || dataB.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP)
+        return false;
+
+    // Re-encoding drops fields this build does not know, which is exactly the difference a relay
+    // that re-encoded an old frame leaves behind. What remains is the message both copies carry.
+    uint8_t encodedA[MAX_BLOCKSIZE];
+    uint8_t encodedB[MAX_BLOCKSIZE];
+    const size_t encodedLenA = pb_encode_to_bytes(encodedA, sizeof(encodedA), &meshtastic_Data_msg, &dataA);
+    const size_t encodedLenB = pb_encode_to_bytes(encodedB, sizeof(encodedB), &meshtastic_Data_msg, &dataB);
+    return encodedLenA != 0 && encodedLenA == encodedLenB && memcmp(encodedA, encodedB, encodedLenA) == 0;
 }
 
 bool SfppStore::replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash, const uint8_t *cipher, size_t cipherLen,
@@ -1535,13 +1607,42 @@ bool SfppStore::replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash,
 
 bool SfppStore::insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
                                   const uint8_t *hash, const RowTime &time, const std::string &payload, const uint8_t *root_hash,
-                                  uint32_t bucket, bool senderCopy, uint8_t authClass, uint8_t authState, bool *becameDeliverable)
+                                  uint32_t bucket, ChannelIndex channel, bool senderCopy, uint8_t authClass, uint8_t authState,
+                                  bool *becameDeliverable)
 {
     if (becameDeliverable)
         *becameDeliverable = false;
     IdentityHit hit;
     if (findIdentityCopy(to, from, packetId, root_hash, hit) && hit.canon) {
         const bool upgrade = authState == AuthStateActive && hit.state != AuthStateActive;
+        if (memcmp(hit.hash, hash, SFPP_HASH_SIZE) != 0 && hit.state != AuthStateHole) {
+            std::vector<uint8_t> heldCipher;
+            if (getCipherByHash(hit.hash, heldCipher) &&
+                sameMessageContent(channel, heldCipher.data(), heldCipher.size(), cipher, cipherLen, to, from, packetId)) {
+                // One message, two ciphertexts: keep the lower hash everywhere and count the other
+                // as matched, so two archives that heard different copies compare equal.
+                const bool newWins = memcmp(hash, hit.hash, SFPP_HASH_SIZE) < 0;
+                if (newWins) {
+                    settleRow(root_hash, SFPP_HASH_SIZE, hit.hash, sfppsr::shortId(hit.hash, SFPP_HASH_SIZE),
+                              sfppsr::checksumContribution(hit.hash, SFPP_HASH_SIZE), SettledReason::Matched, hit.time);
+                    if (isInDB(hash, SFPP_HASH_SIZE)) {
+                        LOG_WARN("StoreForwardpp identity copy would collide with another object");
+                        return true;
+                    }
+                    const uint8_t chosenState = std::min<uint8_t>(hit.state, authState);
+                    const uint8_t chosenClass = chosenState == hit.state ? hit.authClass : authClass;
+                    if (!replaceIdentityCopy(hit, hash, cipher, cipherLen, chosenClass, chosenState))
+                        return false;
+                    if (becameDeliverable && chosenState == AuthStateActive && hit.state != AuthStateActive)
+                        *becameDeliverable = true;
+                    return true;
+                }
+                settleRow(root_hash, SFPP_HASH_SIZE, hash, sfppsr::shortId(hash, SFPP_HASH_SIZE),
+                          sfppsr::checksumContribution(hash, SFPP_HASH_SIZE), SettledReason::Matched, hit.time);
+                return true;
+            }
+            LOG_INFO("StoreForwardpp identity copy has different content, keeping the first-copy rule");
+        }
         if (memcmp(hit.hash, hash, SFPP_HASH_SIZE) == 0) {
             if (!upgrade)
                 return true;
@@ -1596,7 +1697,7 @@ bool SfppStore::insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId,
 }
 
 bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket,
-                                     uint8_t authClass, uint8_t authState, bool *becameDeliverable)
+                                     uint8_t authClass, uint8_t authState, ChannelIndex channel, bool *becameDeliverable)
 {
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
@@ -1608,8 +1709,8 @@ bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint
     static const uint8_t emptyCipher = 0;
     const uint8_t *cipher = keepContent ? replay.ciphertext.data() : &emptyCipher;
     const size_t cipherLen = keepContent ? replay.ciphertext.size() : 0;
-    if (!insertCanonObject(replay.to, replay.from, replay.id, cipher, cipherLen, hash, time, "", root_hash, bucket, false,
-                           authClass, authState, becameDeliverable))
+    if (!insertCanonObject(replay.to, replay.from, replay.id, cipher, cipherLen, hash, time, "", root_hash, bucket, channel,
+                           false, authClass, authState, becameDeliverable))
         return false;
     // The object is canonical now, so a scratch copy (a writer-missed offer) is no longer needed.
     removeFromScratch(hash, SFPP_HASH_SIZE);

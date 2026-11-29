@@ -81,11 +81,13 @@ class SfppStore
         uint32_t hole = 0;
     };
 
-    // One object per (root, from, id, to); a sender's copy may replace a relay's.
+    // One object per (root, from, id, to); the canonical copy is the lower hash of one message.
     struct IdentityHit {
         uint8_t hash[SFPP_HASH_SIZE];
         bool canon;
         uint8_t state = AuthStateActive;
+        uint8_t authClass = AuthUnsigned;
+        RowTime time;
     };
 
     // One canonical object read back for serving, keyed by its bucket short ID.
@@ -109,8 +111,9 @@ class SfppStore
         uint8_t hash[SFPP_HASH_SIZE];
     };
 
-    // Why a hash is settled: deliberately gone, or a hole no source can serve.
-    enum class SettledReason : uint8_t { Evicted, Quarantined };
+    // Why a hash is settled: deliberately gone, a hole no source can serve, or another ciphertext
+    // of a message this archive already holds (matched, so a summary treats both as present).
+    enum class SettledReason : uint8_t { Evicted, Quarantined, Matched };
     struct SettledRef {
         uint8_t root[SFPP_HASH_SIZE];
         pinsketch::Element id;
@@ -136,8 +139,10 @@ class SfppStore
     bool buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, sfppsr::BucketSummary &out);
     bool collectBucketIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, std::vector<pinsketch::Element> &out);
 
+    // includeMatched controls whether a settled alias of a held message is advertised. It is
+    // always counted as known when comparing, but this archive no longer holds its ciphertext.
     bool buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS, uint32_t marginS,
-                            sfppsr::BucketSummary &out);
+                            sfppsr::BucketSummary &out, bool includeMatched = true);
     // agesS, when given, receives each ID's age in seconds, aligned with out.
     bool collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                           std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS = nullptr);
@@ -170,12 +175,12 @@ class SfppStore
     uint32_t pruneScratchQueue();
     bool insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
                            const uint8_t *hash, const RowTime &time, const std::string &payload, const uint8_t *root_hash,
-                           uint32_t bucket, bool senderCopy = false, uint8_t authClass = AuthUnsigned,
+                           uint32_t bucket, ChannelIndex channel, bool senderCopy = false, uint8_t authClass = AuthUnsigned,
                            uint8_t authState = AuthStateActive, bool *becameDeliverable = nullptr);
     // Stores a recovered object in the given state. becameDeliverable is set when a new active row
     // was written or a held/hole row was upgraded by a verified copy, so the caller can deliver it.
     bool storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket, uint8_t authClass,
-                              uint8_t authState, bool *becameDeliverable = nullptr);
+                              uint8_t authState, ChannelIndex channel, bool *becameDeliverable = nullptr);
 
     ChannelHash getChannelHashFromRoot(uint8_t *_root_hash, size_t);
     void addRootToMappings(ChannelHash, uint8_t *);
@@ -187,8 +192,8 @@ class SfppStore
                                std::vector<ScratchRow> &matches, std::vector<std::vector<uint8_t>> &corrupt);
 
   private:
-    // Evicted and quarantined hashes are kept until retention ages them out, so a summary still
-    // matches the set they left. They persist when the node has a proper clock.
+    // Evicted, quarantined and matched hashes are kept until retention ages them out, so a summary
+    // still matches the set they left. They persist when the node has a proper clock.
     struct SettledRow {
         uint8_t root[SFPP_HASH_SIZE];
         uint8_t hash[SFPP_HASH_SIZE];
@@ -223,6 +228,10 @@ class SfppStore
     void restampPreviousBoot();
     void backfillSetIndex();
     bool findIdentityCopy(uint32_t to, uint32_t from, uint32_t id, const uint8_t *root_hash, IdentityHit &hit);
+    bool getCipherByHash(const uint8_t *hash, std::vector<uint8_t> &out);
+    // True when two ciphertexts of one identity decrypt to the same text (unknown Data fields ignored).
+    bool sameMessageContent(ChannelIndex channel, const uint8_t *cipherA, size_t lenA, const uint8_t *cipherB, size_t lenB,
+                            uint32_t to, uint32_t from, uint32_t id);
     bool replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash, const uint8_t *cipher, size_t cipherLen,
                              uint8_t authClass = AuthUnsigned, uint8_t authState = AuthStateActive);
 
@@ -266,6 +275,7 @@ class SfppStore
     sqlite3_stmt *canonTimeRowsStmt = nullptr;
     sqlite3_stmt *canonObjectRowsStmt = nullptr;
     sqlite3_stmt *canonStateByHashStmt = nullptr;
+    sqlite3_stmt *cipherForHashStmt = nullptr;
     sqlite3_stmt *authStatsStmt = nullptr;
     sqlite3_stmt *scratchTimeRowsStmt = nullptr;
     sqlite3_stmt *deleteCanonRowidStmt = nullptr;
