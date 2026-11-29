@@ -53,6 +53,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testHeldUndispensableCount() const { return heldUndispensableCount; }
     uint32_t testVerifiedHoleCount() const { return verifiedHoleCount; }
     uint32_t testServeWithheldCount() const { return serveWithheldCount; }
+    bool testAdvertAnswerPending() const { return advertAnswerPending; }
+    size_t testRequesterSlots() const { return enumTxQueues.size(); }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
 #endif
@@ -142,6 +144,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                            const std::vector<uint32_t> &ages, bool answeredUs);
     void handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     uint32_t advertAnswerMs = 0; // last advert sent in answer to a request
+    bool advertAnswerPending = false;
+    uint8_t advertAnswerRoot[SFPP_HASH_SIZE] = {0};
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // The overhead this peer declared in its last advert, or UINT32_MAX when none was cached.
@@ -185,6 +189,11 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint8_t sentInWindow = 0;
         std::deque<EnumOutgoing> queue;
     };
+    struct EnumAdmission {
+        NodeNum peer;
+        uint32_t atMs;
+    };
+    bool admitRequester(NodeNum peer, uint32_t nowMs);
     void queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
                          const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0);
     void queueItemFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
@@ -334,6 +343,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     std::vector<EnumPeerScope> enumPeerScopes;
 
     std::vector<EnumRequester> enumTxQueues;
+    std::deque<EnumAdmission> enumAdmissions;
     size_t enumQueueCursor = 0;
     uint32_t enumLastDrainMs = 0;
     std::deque<uint32_t> serveWindowSends; // rolling 10 min of served-frame timestamps

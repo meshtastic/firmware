@@ -1306,8 +1306,9 @@ void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket
         return;
     if (advertAnswerMs != 0 && !Throttle::hasElapsed(advertAnswerMs, portduino_config.sfpp_listing_cooldown_s * 1000))
         return;
-    if (advertiseWindow(root, SFPP_HASH_SIZE) == SendOutcome::Sent)
-        advertAnswerMs = Time::getMillis(); // a refused or empty answer leaves the next request free
+    // Answer from runOnce so the answer meets the same pull guard as every other advert.
+    memcpy(advertAnswerRoot, root, SFPP_HASH_SIZE);
+    advertAnswerPending = true;
 }
 
 void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)

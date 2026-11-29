@@ -72,6 +72,18 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         pumpLedger(); // expires holes; never sends
         return (int32_t)advertMs;
     }
+    // An answer requested from a receive handler waits for the same pull guard as a scheduled
+    // advert, and takes this tick alone so the serve queue behind it still sets the pacing.
+    if (advertAnswerPending && pulls_.empty() && !ledgerDueNow()) {
+        advertAnswerPending = false;
+        const SendOutcome outcome = advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE);
+        if (outcome == SendOutcome::Sent) {
+            advertAnswerMs = Time::getMillis(); // a refused or empty answer leaves the next request free
+            return enumDrainIntervalMs();
+        }
+        if (outcome == SendOutcome::Refused)
+            return (int32_t)std::min<uint32_t>(advertMs, kAdvertRetryMs);
+    }
     if (drainOneEnumFrame())
         return enumDrainIntervalMs();
     // Every archive advertises, but not while a request is in flight or one is due.

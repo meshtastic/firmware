@@ -5005,16 +5005,20 @@ void test_advert_request_is_answered_once_per_cooldown()
         pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
 
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
-    std::vector<meshtastic_MeshPacket> answer = takeSent();
-    TEST_ASSERT_EQUAL_UINT(1, answer.size());
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer[0]));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // queued for runOnce, not sent by the handler
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
+    TEST_ASSERT_FALSE(authority->testAdvertAnswerPending());
 
     p.from = FOLLOWER2_NODE;
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
-    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_FALSE(authority->testAdvertAnswerPending()); // inside the cooldown
     Time::setTestMillis(Time::getMillis() + 901 * 1000);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
-    TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+    meshtastic_MeshPacket again = runAuthorityOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(again));
 }
 
 meshtastic_MeshPacket advertRequestTo(NodeNum to)
@@ -5053,10 +5057,12 @@ void test_addressed_advert_request_is_answered_only_by_its_archive()
     ingestAuthority(3);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(FOLLOWER2_NODE)));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_FALSE(authority->testAdvertAnswerPending());
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(AUTHORITY_NODE)));
-    std::vector<meshtastic_MeshPacket> answer = takeSent();
-    TEST_ASSERT_EQUAL_UINT(1, answer.size());
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer[0]));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
 }
 
 // A request that produced no advert (nothing in the window yet) does not spend the cooldown.
@@ -5064,11 +5070,87 @@ void test_unanswered_advert_request_leaves_the_cooldown_free()
 {
     portduino_config.sfpp_listing_cooldown_s = 900;
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce(); // nothing in the window: the answer is dropped, not sent
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_FALSE(authority->testAdvertAnswerPending());
 
     ingestAuthority(2);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
-    TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
+}
+
+// An advert requested from a receive handler waits for the same pull guard as a scheduled advert.
+void test_requested_advert_waits_for_the_pull_guard()
+{
+    ingestAuthority(3);
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    // A due hole makes runOnce send a request and keep it in flight.
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(authority->testLedger().noteHole(root, 0x1234, FOLLOWER_NODE, 0, now));
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    TEST_ASSERT_EQUAL_UINT(1, authority->testPullsInFlight());
+    takeSent(); // consume the request
+
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // the handler itself never sends
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+
+    // With a pull in flight the answer is held, not sent outside the guard.
+    testRouter->sent.clear();
+    authority->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+
+    // Let the pull expire; the next tick releases the answer.
+    Time::setTestMillis(Time::getMillis() + 200 * 1000);
+    authority->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, authority->testPullsInFlight());
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+
+    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
+    TEST_ASSERT_FALSE(authority->testAdvertAnswerPending());
+}
+
+// A peer cycling requests is refused a new slot after its share, so a newcomer takes the idle slot.
+void test_churning_requester_cannot_hold_the_last_slot_from_a_newcomer()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    ingestAuthority(32);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    constexpr NodeNum first = 0xE0000001;
+    constexpr NodeNum churner = first + 16;
+    // Fifteen peers stay busy, so the churner's empty slot is the only one a newcomer could take.
+    for (uint32_t p = 0; p < 15; p++)
+        for (uint32_t j = 0; j < 30; j++)
+            requestOneItemFrom(first + p, root, ids[j]);
+    requestOneItemFrom(churner, root, ids[0]);
+
+    TEST_ASSERT_TRUE(drainReaches(churner, 32)); // the first slot is served and empties
+    for (uint32_t round = 0; round < 7; round++) {
+        requestOneItemFrom(churner, root, ids[round + 1]);
+        TEST_ASSERT_TRUE(drainReaches(churner, 32)); // still inside its share of the window
+    }
+    requestOneItemFrom(churner, root, ids[8]);                   // the ninth admission is refused
+    TEST_ASSERT_EQUAL_UINT(15, authority->testRequesterSlots()); // the churner holds none
+
+    const NodeNum newcomer = first + 17;
+    requestOneItemFrom(newcomer, root, ids[31]);
+    TEST_ASSERT_TRUE(drainReaches(newcomer, 32));
 }
 
 // The declared pacing is the larger of the drain shared round-robin with the queued requesters and
@@ -5098,10 +5180,10 @@ void test_declared_pacing_counts_queued_requesters()
     // The advert an archive sends while serving declares the shared interval, not the bare drain.
     takeSent();
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
-    std::vector<meshtastic_MeshPacket> sent = takeSent();
-    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+    const meshtastic_MeshPacket sentAdvert = runAuthorityOnce();
     sfppsr::Advert advert;
-    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(sent[0]), advert));
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(sentAdvert), advert));
     TEST_ASSERT_EQUAL_UINT8(sfppsr::drainToPacingCode(2 * 20000), advert.storeScope.pacingCode);
     TEST_ASSERT_NOT_EQUAL(sfppsr::drainToPacingCode(20000), advert.storeScope.pacingCode);
 
@@ -5865,6 +5947,7 @@ void setup()
     RUN_TEST(test_fourRequestersShareTheServingWindow);
     RUN_TEST(test_fullIdleRequesterTableServesNewcomer);
     RUN_TEST(test_fullActiveRequesterTableKeepsSlots);
+    RUN_TEST(test_churning_requester_cannot_hold_the_last_slot_from_a_newcomer);
     RUN_TEST(test_quietRequesterWithQueuedFramesKeepsItsSlot);
     RUN_TEST(test_two_archives_derive_the_same_root_without_stratum0);
     RUN_TEST(test_advert_from_another_channel_is_ignored);
@@ -5965,6 +6048,7 @@ void setup()
     RUN_TEST(test_declared_pacing_lengthens_the_deadline);
     RUN_TEST(test_addressed_advert_request_is_answered_only_by_its_archive);
     RUN_TEST(test_unanswered_advert_request_leaves_the_cooldown_free);
+    RUN_TEST(test_requested_advert_waits_for_the_pull_guard);
     RUN_TEST(test_declared_pacing_counts_queued_requesters);
     RUN_TEST(test_strict_archive_declares_signed_only);
     RUN_TEST(test_steal_port_modes_register_the_send_port);

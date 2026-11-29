@@ -23,6 +23,13 @@
 static constexpr uint32_t kServeWindowMs = 10 * 60 * 1000;
 static constexpr uint8_t kServeWindowFrames = 30;
 
+// The serve window gives each requester about two frames (30 over 16 slots). An exchange spends
+// two new slots, a listing and its item request, and a retry or serve-once re-ask one more, so a
+// peer gets four exchanges (eight admissions) per rolling window and then waits for one to age out.
+static constexpr uint8_t kAdmissionsPerPeer = 8;
+static constexpr uint32_t kAdmissionWindowMs = kServeWindowMs;
+static constexpr size_t kEnumAdmissionsMax = 256;
+
 bool StoreForwardPlusPlusModule::serveBudgetAvailable()
 {
     while (!serveWindowSends.empty() && Throttle::hasElapsed(serveWindowSends.front(), kServeWindowMs))
@@ -139,6 +146,24 @@ void StoreForwardPlusPlusModule::queueItemFrames(const std::vector<meshtastic_St
     queueEnumFrames(frames, requester, dest, scope, "item_frame", id);
 }
 
+// One new requester slot is an admission. A peer that has spent its share waits for the rolling
+// window to age an older admission out before it can take another.
+bool StoreForwardPlusPlusModule::admitRequester(NodeNum peer, uint32_t nowMs)
+{
+    while (!enumAdmissions.empty() && Throttle::hasElapsed(enumAdmissions.front().atMs, kAdmissionWindowMs))
+        enumAdmissions.pop_front();
+    uint8_t admitted = 0;
+    for (const auto &entry : enumAdmissions)
+        if (entry.peer == peer)
+            admitted++;
+    if (admitted >= kAdmissionsPerPeer)
+        return false;
+    if (enumAdmissions.size() >= kEnumAdmissionsMax)
+        enumAdmissions.pop_front();
+    enumAdmissions.push_back({peer, nowMs});
+    return true;
+}
+
 void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester,
                                                  NodeNum dest, const sfppsr::Scope &scope, const char *type,
                                                  pinsketch::Element id)
@@ -161,10 +186,10 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
         }
     }
     if (slot == nullptr) {
+        auto idle = enumTxQueues.end();
         if (enumTxQueues.size() >= kEnumMaxRequesters) {
             // A full table admits a newcomer only by reclaiming an empty slot that has gone a whole
             // drain interval without a request or a frame; queued frames keep a slot busy.
-            auto idle = enumTxQueues.end();
             for (auto it = enumTxQueues.begin(); it != enumTxQueues.end(); ++it) {
                 if (!it->queue.empty())
                     continue;
@@ -177,8 +202,13 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
                 LOG_WARN("StoreForwardpp enumeration queue limit reached, dropping the request");
                 return;
             }
-            enumTxQueues.erase(idle);
         }
+        if (!admitRequester(requester, now)) {
+            LOG_WARN("StoreForwardpp requester admission limit reached, dropping the request");
+            return;
+        }
+        if (idle != enumTxQueues.end())
+            enumTxQueues.erase(idle);
         enumTxQueues.push_back(EnumRequester());
         slot = &enumTxQueues.back();
         slot->to = requester;
