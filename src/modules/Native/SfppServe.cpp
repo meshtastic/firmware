@@ -23,9 +23,10 @@
 static constexpr uint32_t kServeWindowMs = 10 * 60 * 1000;
 static constexpr uint8_t kServeWindowFrames = 30;
 
-// The serve window gives each requester about two frames (30 over 16 slots). An exchange spends
-// two new slots, a listing and its item request, and a retry or serve-once re-ask one more, so a
-// peer gets four exchanges (eight admissions) per rolling window and then waits for one to age out.
+// The rolling 10 min serve window gives each requester about two frames (30 over 16 slots). An
+// exchange spends two new slots, a listing and its item request, and a retry or serve-once re-ask
+// one more, so a peer gets four exchanges (eight admissions) per window and then waits for one to
+// age out instead of churning the table against a newcomer.
 static constexpr uint8_t kAdmissionsPerPeer = 8;
 static constexpr uint32_t kAdmissionWindowMs = kServeWindowMs;
 static constexpr size_t kEnumAdmissionsMax = 256;
