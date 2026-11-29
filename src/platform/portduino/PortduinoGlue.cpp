@@ -1596,7 +1596,9 @@ bool loadConfig(const char *configPath)
             portduino_config.sfpp_db_path = (yamlConfig["StoreAndForward"]["DBPath"]).as<std::string>("/var/lib/meshtasticd/");
             portduino_config.sfpp_hops = (yamlConfig["StoreAndForward"]["Hops"]).as<int>(3);
             const YAML::Node stealPort = yamlConfig["StoreAndForward"]["StealPort"];
-            const std::string stealMode = stealPort && stealPort.IsScalar() ? stealPort.Scalar() : "no";
+            std::string stealMode = stealPort && stealPort.IsScalar() ? stealPort.Scalar() : "no";
+            std::transform(stealMode.begin(), stealMode.end(), stealMode.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
             if (stealMode == "yes" || stealMode == "true")
                 portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
             else if (stealMode == "aware")

@@ -158,7 +158,7 @@ void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, cons
 StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg,
                                                                                     NodeNum to, const char *type,
                                                                                     const sfppsr::Scope &scope,
-                                                                                    size_t sketchBytes)
+                                                                                    size_t sketchBytes, meshtastic_PortNum port)
 {
     if (portduino_config.sfpp_enum_listen_only)
         return SendOutcome::Dropped; // listen-only: accept overheard traffic, never transmit
@@ -194,6 +194,8 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
     }
     p->to = to;
     p->decoded.want_response = false;
+    if (port != meshtastic_PortNum_UNKNOWN_APP)
+        p->decoded.portnum = port; // a reply goes back on the port its request arrived on
     p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
     p->channel = (ChannelIndex)channelIndex;
     p->hop_limit = portduino_config.sfpp_hops;
@@ -1283,7 +1285,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     }
     if (!frames.empty()) {
         // Broadcast, so every archive behind on this bucket can use the listing; paced per requester.
-        queueEnumFrames(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov");
+        queueEnumFrames(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov", 0, mp.decoded.portnum);
         if (wholeWindow)
             noteServed(root, 0, listedWindowS, mp.from);
         setIntervalFromNow(10);
@@ -1380,7 +1382,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             sfppsr::Scope scope;
             copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket);
             // Addressed to the requester; every other archive on the channel overhears and files them.
-            queueItemFrames(frames, mp.from, mp.from, scope, wanted);
+            queueItemFrames(frames, mp.from, mp.from, scope, wanted, mp.decoded.portnum);
             served = true;
         }
 

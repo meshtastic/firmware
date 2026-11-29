@@ -142,9 +142,10 @@ void StoreForwardPlusPlusModule::noteRequesterActivity(NodeNum to)
 }
 
 void StoreForwardPlusPlusModule::queueItemFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester,
-                                                 NodeNum dest, const sfppsr::Scope &scope, pinsketch::Element id)
+                                                 NodeNum dest, const sfppsr::Scope &scope, pinsketch::Element id,
+                                                 meshtastic_PortNum port)
 {
-    queueEnumFrames(frames, requester, dest, scope, "item_frame", id);
+    queueEnumFrames(frames, requester, dest, scope, "item_frame", id, port);
 }
 
 // One new requester slot is an admission. A peer that has spent its share waits for the rolling
@@ -167,7 +168,7 @@ bool StoreForwardPlusPlusModule::admitRequester(NodeNum peer, uint32_t nowMs)
 
 void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester,
                                                  NodeNum dest, const sfppsr::Scope &scope, const char *type,
-                                                 pinsketch::Element id)
+                                                 pinsketch::Element id, meshtastic_PortNum port)
 {
     const uint32_t now = Time::getMillis();
 
@@ -228,6 +229,7 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
         out.scope = scope;
         out.type = type;
         out.id = id;
+        out.port = port;
         slot->queue.push_back(out);
     }
     slot->lastUsedMs = now;
@@ -292,7 +294,7 @@ bool StoreForwardPlusPlusModule::drainOneEnumFrame()
         }
 
         const EnumOutgoing &out = requester.queue.front();
-        const SendOutcome outcome = sendEnumMessage(out.msg, out.to, out.type, out.scope);
+        const SendOutcome outcome = sendEnumMessage(out.msg, out.to, out.type, out.scope, 0, out.port);
         if (outcome == SendOutcome::Sent) {
             consumeServeBudget(); // only a frame that went on air spends the window
             requester.queue.pop_front();

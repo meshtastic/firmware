@@ -534,6 +534,12 @@ void test_stealPortAndSignFramesConfig()
 
     TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: false\n"));
     TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: True\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_YES, portduino_config.sfpp_steal_port);
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: False\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
 }
 
 void setup()

@@ -5317,6 +5317,63 @@ void test_steal_port_modes_accept_frames_only_on_their_ports()
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
 }
 
+// An aware node answers on the port the request arrived on: item frames and listings both go back
+// the way they came, while adverts and unsolicited traffic stay on its own send port.
+void test_aware_replies_on_the_request_port()
+{
+    ingestAuthority(1);
+    const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+    const meshtastic_PortNum ports[] = {meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP,
+                                        meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP};
+    for (meshtastic_PortNum port : ports) {
+        takeSent();
+        meshtastic_MeshPacket item = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id);
+        item.decoded.portnum = port;
+        item.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        meshtastic_MeshPacket itemEnc = item;
+        itemEnc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(item, &itemEnc));
+        Time::setTestMillis(Time::getMillis() + 2000);
+        authority->runOnce();
+        bool itemFrame = false;
+        for (const auto &p : takeSent()) {
+            if (typeOf(p) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                continue;
+            itemFrame = true;
+            TEST_ASSERT_EQUAL(port, p.decoded.portnum);
+        }
+        TEST_ASSERT_TRUE_MESSAGE(itemFrame, "an aware node must answer an item request");
+
+        takeSent();
+        meshtastic_StoreForwardPlusPlus listing;
+        TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(listing));
+        meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
+        req.from = FOLLOWER_NODE;
+        req.to = AUTHORITY_NODE;
+        req.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        req.decoded.portnum = port;
+        req.decoded.payload.size = pb_encode_to_bytes(req.decoded.payload.bytes, sizeof(req.decoded.payload.bytes),
+                                                      &meshtastic_StoreForwardPlusPlus_msg, &listing);
+        meshtastic_MeshPacket reqEnc = req;
+        reqEnc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(req, &reqEnc));
+        Time::setTestMillis(Time::getMillis() + 2000);
+        authority->runOnce();
+        bool provide = false;
+        for (const auto &p : takeSent()) {
+            if (typeOf(p) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                continue;
+            provide = true;
+            TEST_ASSERT_EQUAL(port, p.decoded.portnum);
+        }
+        TEST_ASSERT_TRUE_MESSAGE(provide, "an aware node must answer a listing request");
+    }
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
 // In aware mode port 7 also carries ordinary compressed text; a payload that does not decode as
 // SF++ is left alone, never filed or answered.
 void test_aware_leaves_a_non_sfpp_port_7_payload_alone()
@@ -6055,6 +6112,7 @@ void setup()
     RUN_TEST(test_steal_port_modes_recognise_their_ports);
     RUN_TEST(test_steal_port_modes_want_only_their_ports);
     RUN_TEST(test_steal_port_modes_accept_frames_only_on_their_ports);
+    RUN_TEST(test_aware_replies_on_the_request_port);
     RUN_TEST(test_aware_leaves_a_non_sfpp_port_7_payload_alone);
     RUN_TEST(test_recoveredSignedOriginalIsVerified);
     RUN_TEST(test_recoveredUnsignedOriginalIsUnsigned);

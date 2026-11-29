@@ -129,7 +129,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // The scope's in-memory root picks the channel the frame goes out on.
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
     SendOutcome sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
-                                const sfppsr::Scope &scope, size_t sketchBytes = 0);
+                                const sfppsr::Scope &scope, size_t sketchBytes = 0,
+                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
                  int frameIndex, int frameTotal, size_t sketchBytes = 0);
     void handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
@@ -180,6 +181,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         sfppsr::Scope scope;
         const char *type;
         pinsketch::Element id = 0;
+        meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP; // the request's port, so a reply goes back the way it came
     };
     struct EnumRequester {
         NodeNum to = 0;
@@ -195,9 +197,11 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     };
     bool admitRequester(NodeNum peer, uint32_t nowMs);
     void queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
-                         const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0);
+                         const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0,
+                         meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     void queueItemFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
-                         const sfppsr::Scope &scope, pinsketch::Element id = 0);
+                         const sfppsr::Scope &scope, pinsketch::Element id = 0,
+                         meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     bool enumRequesterHasQueued(NodeNum to, pinsketch::Element id) const;
     void noteRequesterActivity(NodeNum to);
     bool drainOneEnumFrame();
