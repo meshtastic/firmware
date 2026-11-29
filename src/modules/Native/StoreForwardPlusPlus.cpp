@@ -155,11 +155,10 @@ void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp
 
     if (lo.root_hash_len != 0) {
         store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
-                                 RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.payload, lo.root_hash,
+                                 RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.root_hash,
                                  sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), mp->channel, senderCopy, authClass);
         enumWritesSinceAdvert++;
     }
-    store_.fillPayloadIfEmpty(lo);
 }
 
 ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshPacket &mp)
@@ -199,19 +198,16 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
 
         if (store_.isInDB(lo.message_hash, lo.message_hash_len)) {
             LOG_DEBUG("StoreForwardpp Found text message in archive DB");
-            // We may have this message already, but we may not have the payload.
-            store_.fillPayloadIfEmpty(lo);
             return ProcessMessage::CONTINUE;
         }
 
         if (lo.root_hash_len != 0) {
             store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
-                                     RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.payload, lo.root_hash,
+                                     RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.root_hash,
                                      sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), mp.channel, senderCopy,
                                      authClass);
             enumWritesSinceAdvert++;
         }
-        store_.fillPayloadIfEmpty(lo);
         return ProcessMessage::CONTINUE;
     }
 
@@ -442,7 +438,6 @@ StoreForwardPlusPlusModule::ingestTextPacket(const meshtastic_MeshPacket &mp, co
     lo.channel_hash = encrypted_meshpacket->channel;
     memcpy(lo.encrypted_bytes, encrypted_meshpacket->encrypted.bytes, encrypted_meshpacket->encrypted.size);
     lo.encrypted_len = encrypted_meshpacket->encrypted.size;
-    lo.payload = std::string((char *)mp.decoded.payload.bytes, mp.decoded.payload.size);
     sfppframe::messageHash(encrypted_meshpacket->encrypted.bytes, encrypted_meshpacket->encrypted.size, mp.to, mp.from, mp.id,
                            lo.message_hash);
     lo.message_hash_len = SFPP_HASH_SIZE;

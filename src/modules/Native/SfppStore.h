@@ -34,7 +34,6 @@ class SfppStore
         size_t message_hash_len = 0;
         uint8_t root_hash[SFPP_HASH_SIZE] = {0};
         size_t root_hash_len = 0;
-        std::string payload;
         bool validObject = true; // set this false when an object calculation fails, etc.
     };
 
@@ -120,7 +119,7 @@ class SfppStore
     };
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
-    static constexpr int kSchemaVersion = 8;
+    static constexpr int kSchemaVersion = 9;
 
     SfppStore() = default;
     ~SfppStore();
@@ -177,14 +176,12 @@ class SfppStore
     bool isInDB(const uint8_t *, size_t);
     bool isInScratch(uint8_t *, size_t);
     void removeFromScratch(const uint8_t *, size_t);
-    void updatePayload(uint8_t *, size_t, std::string);
-    void fillPayloadIfEmpty(const stored_object &lo);
     bool lookUpFullRootHash(uint8_t *partial_root_hash, size_t partial_root_hash_len, uint8_t *full_root_hash);
     uint32_t getScratchCount(uint8_t *, size_t);
     uint32_t pruneScratchQueue();
     bool insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
-                           const uint8_t *hash, const RowTime &time, const std::string &payload, const uint8_t *root_hash,
-                           uint32_t bucket, ChannelIndex channel, bool senderCopy = false, uint8_t authClass = AuthUnsigned,
+                           const uint8_t *hash, const RowTime &time, const uint8_t *root_hash, uint32_t bucket,
+                           ChannelIndex channel, bool senderCopy = false, uint8_t authClass = AuthUnsigned,
                            uint8_t authState = AuthStateActive, bool *becameDeliverable = nullptr);
     // Stores a recovered object in the given state. becameDeliverable is set when a new active row
     // was written or a held/hole row was upgraded by a verified copy, so the caller can deliver it.
@@ -259,9 +256,6 @@ class SfppStore
     sqlite3_stmt *checkDupMessageHash = nullptr;
     sqlite3_stmt *checkScratch = nullptr;
     sqlite3_stmt *removeScratch = nullptr;
-    sqlite3_stmt *updatePayloadStmt = nullptr;
-    sqlite3_stmt *payloadForHashStmt = nullptr;
-    sqlite3_stmt *getPayloadFromScratchStmt = nullptr;
     sqlite3_stmt *fromScratchStmt = nullptr;
     sqlite3_stmt *fromScratchByHashStmt = nullptr;
     sqlite3_stmt *getHashFromRootStmt = nullptr;

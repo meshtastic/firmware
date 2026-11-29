@@ -469,6 +469,56 @@ int storedAuthState(const std::string &dir, PacketId id)
     return state;
 }
 
+// True when the table carries a column of this name.
+bool tableHasColumn(const std::string &dir, const char *table, const char *column)
+{
+    sqlite3 *db = nullptr;
+    if (!openDb(dir, &db))
+        return true;
+    sqlite3_stmt *stmt = nullptr;
+    bool found = false;
+    const std::string sql = std::string("PRAGMA table_info(") + table + ");";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(stmt, 1);
+            if (name && strcmp(name, column) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return found;
+}
+
+// True when any stored field of the row contains the given text.
+bool rowHoldsText(const std::string &dir, PacketId id, const std::string &text)
+{
+    sqlite3 *db = nullptr;
+    if (!openDb(dir, &db))
+        return true;
+    sqlite3_stmt *stmt = nullptr;
+    bool holds = false;
+    if (sqlite3_prepare_v2(db, "select * from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const int columns = sqlite3_column_count(stmt);
+            for (int i = 0; i < columns && !holds; i++) {
+                const unsigned char *value = sqlite3_column_text(stmt, i);
+                const int length = sqlite3_column_bytes(stmt, i);
+                if (value && length > 0)
+                    holds = std::string((const char *)value, (size_t)length).find(text) != std::string::npos;
+            }
+        }
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return holds;
+}
+
 std::vector<meshtastic_MeshPacket> drainPhoneQueue()
 {
     std::vector<meshtastic_MeshPacket> out;
@@ -620,8 +670,8 @@ bool insertCanonRow(const std::string &dir, uint32_t id, const uint8_t *cipher, 
     sqlite3_stmt *stmt = nullptr;
     bool ok = sqlite3_prepare_v2(db,
                                  "insert into channel_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
-                                 "message_hash, payload, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
-                                 "values (?,?,?,?,?,?,?,?,?,?,0,0,0,?);",
+                                 "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
+                                 "values (?,?,?,?,?,?,?,?,?,0,0,0,?);",
                                  -1, &stmt, nullptr) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_int64(stmt, 1, (sqlite3_int64)NODENUM_BROADCAST);
@@ -630,11 +680,10 @@ bool insertCanonRow(const std::string &dir, uint32_t id, const uint8_t *cipher, 
         sqlite3_bind_blob(stmt, 4, root, SFPP_HASH_SIZE, SQLITE_STATIC);
         sqlite3_bind_blob(stmt, 5, cipher, (int)cipherLen, SQLITE_STATIC);
         sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, 7, "", 0, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)agedNow());
-        sqlite3_bind_int64(stmt, 9, (sqlite3_int64)shortId);
-        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
-        sqlite3_bind_int64(stmt, 11, (sqlite3_int64)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
+        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)agedNow());
+        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)shortId);
+        sqlite3_bind_int64(stmt, 9, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
+        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
         ok = sqlite3_step(stmt) == SQLITE_DONE;
     }
     if (stmt)
@@ -707,7 +756,7 @@ bool insertScratchRow(const std::string &dir, uint32_t to, uint32_t from, uint32
     sqlite3_stmt *stmt = nullptr;
     bool ok = sqlite3_prepare_v2(db,
                                  "insert into local_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
-                                 "message_hash, payload, rx_time) values (?,?,?,?,?,?,?,?);",
+                                 "message_hash, rx_time) values (?,?,?,?,?,?,?);",
                                  -1, &stmt, nullptr) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_int64(stmt, 1, (sqlite3_int64)to);
@@ -716,8 +765,7 @@ bool insertScratchRow(const std::string &dir, uint32_t to, uint32_t from, uint32
         sqlite3_bind_blob(stmt, 4, root, SFPP_HASH_SIZE, SQLITE_STATIC);
         sqlite3_bind_blob(stmt, 5, cipher, (int)len, SQLITE_STATIC);
         sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, 7, "", 0, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 8, (sqlite3_int64)agedNow());
+        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)agedNow());
         ok = sqlite3_step(stmt) == SQLITE_DONE;
     }
     if (stmt)
@@ -5620,6 +5668,29 @@ void test_compatible_receiver_delivers_unsigned_recovered()
     TEST_ASSERT_EQUAL_STRING_LEN("compatible unsigned", (const char *)phone[0].decoded.payload.bytes, 19);
 }
 
+// The archive serves the ciphertext it kept and the receiver recovers the delivered text from it;
+// neither store holds the plaintext.
+void test_recovered_text_is_served_from_ciphertext_with_no_plaintext_at_rest()
+{
+    const std::string text = "recovered from the cipher";
+    ingestText(authority, SENDER_NODE, BASE_ID, text.c_str());
+    TEST_ASSERT_FALSE(tableHasColumn(dirA, "channel_messages", "payload"));
+    TEST_ASSERT_FALSE(rowHoldsText(dirA, BASE_ID, text));
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    drainPhoneQueue();
+
+    TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
+    const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, phone.size());
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, phone[0].decoded.portnum);
+    TEST_ASSERT_EQUAL_STRING_LEN(text.c_str(), (const char *)phone[0].decoded.payload.bytes, text.size());
+    TEST_ASSERT_FALSE(tableHasColumn(dirB, "channel_messages", "payload"));
+    TEST_ASSERT_FALSE(rowHoldsText(dirB, BASE_ID, text));
+}
+
 // The opt-in Strict-only policy discards the content but keeps the hash, so the summary still matches
 // and the ID is never requested again.
 void test_verified_hole_counts_matched_and_is_not_requested()
@@ -6050,8 +6121,7 @@ void test_a_new_peer_advert_reopens_a_quarantined_hole()
     follower->testLedger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
-    TEST_ASSERT_TRUE(
-        follower->testStore().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
+    TEST_ASSERT_TRUE(follower->testStore().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
 
     // A different archive that holds the object advertises the same set; it must revive the hole.
     buildSecondFollowerFromCopy();
@@ -6404,6 +6474,7 @@ void setup()
     RUN_TEST(test_recoveredAeadOriginalIsAead);
     RUN_TEST(test_strict_receiver_holds_unsigned_recovered);
     RUN_TEST(test_compatible_receiver_delivers_unsigned_recovered);
+    RUN_TEST(test_recovered_text_is_served_from_ciphertext_with_no_plaintext_at_rest);
     RUN_TEST(test_verified_hole_counts_matched_and_is_not_requested);
     RUN_TEST(test_verified_copy_replaces_held_and_is_delivered);
     RUN_TEST(test_held_object_is_withheld_from_a_signed_only_requester);

@@ -1522,9 +1522,8 @@ void StoreForwardPlusPlusModule::promoteScratchMatches(const uint8_t *root_hash,
     for (const auto &row : matches) {
         const uint32_t fileBucket = bucket == sfppsr::kWholeSetBucket ? sfppsr::contentBucket(row.hash, SFPP_HASH_SIZE) : bucket;
         const int channel = channelIndexForRoot(root_hash, SFPP_HASH_SIZE);
-        store_.insertCanonObject(row.to, row.from, row.id, row.cipher.data(), row.cipher.size(), row.hash, row.time, "",
-                                 root_hash, fileBucket, channel < 0 ? 0 : (ChannelIndex)channel,
-                                 row.from == nodeDB->getNodeNum());
+        store_.insertCanonObject(row.to, row.from, row.id, row.cipher.data(), row.cipher.size(), row.hash, row.time, root_hash,
+                                 fileBucket, channel < 0 ? 0 : (ChannelIndex)channel, row.from == nodeDB->getNodeNum());
         store_.removeFromScratch(row.hash, SFPP_HASH_SIZE);
         const pinsketch::Element sid = sfppsr::shortId(row.hash, SFPP_HASH_SIZE);
         if (promoted) {

@@ -7,7 +7,8 @@
  * module directly against a throwaway sqlite store and drive its handlers.
  *
  * What is pinned:
- *   - a text message is ingested into channel_messages with its plaintext payload and wire hashes;
+ *   - a text message is ingested into channel_messages as its ciphertext and wire hashes, with no
+ *     plaintext at rest;
  *   - runOnce() announces the tip of that stored chain, and a LINK_REQUEST for the first link reads
  *     the stored ciphertext back out;
  *   - an old Store & Forward CLIENT_HISTORY (portnum 65) is not claimed and gets no reply.
@@ -290,7 +291,6 @@ struct StoredRow {
     std::vector<uint8_t> root;
     std::vector<uint8_t> encrypted;
     std::vector<uint8_t> messageHash;
-    std::string payload;
     uint32_t rxTime = 0;
     uint64_t shortId = 0;
     uint64_t checksum = 0;
@@ -312,7 +312,7 @@ bool readStoredRow(PacketId id, StoredRow &row)
     sqlite3_stmt *stmt = nullptr;
     bool found = false;
     if (sqlite3_prepare_v2(db,
-                           "select root_hash, encrypted_bytes, payload, rx_time, message_hash, short_id, checksum, bucket, "
+                           "select root_hash, encrypted_bytes, rx_time, message_hash, short_id, checksum, bucket, "
                            "time_basis, boot_id, age_margin from channel_messages where packet_id=? limit 1;",
                            -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, id);
@@ -323,18 +323,16 @@ bool readStoredRow(PacketId id, StoredRow &row)
             const uint8_t *enc = (const uint8_t *)sqlite3_column_blob(stmt, 1);
             int encLen = sqlite3_column_bytes(stmt, 1);
             row.encrypted.assign(enc, enc + encLen);
-            const unsigned char *text = sqlite3_column_text(stmt, 2);
-            row.payload.assign((const char *)text, sqlite3_column_bytes(stmt, 2));
-            row.rxTime = (uint32_t)sqlite3_column_int64(stmt, 3);
-            const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(stmt, 4);
-            int hashLen = sqlite3_column_bytes(stmt, 4);
+            row.rxTime = (uint32_t)sqlite3_column_int64(stmt, 2);
+            const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(stmt, 3);
+            int hashLen = sqlite3_column_bytes(stmt, 3);
             row.messageHash.assign(hash, hash + hashLen);
-            row.shortId = (uint64_t)sqlite3_column_int64(stmt, 5);
-            row.checksum = (uint64_t)sqlite3_column_int64(stmt, 6);
-            row.bucket = (uint32_t)sqlite3_column_int64(stmt, 7);
-            row.timeBasis = (uint8_t)sqlite3_column_int(stmt, 8);
-            row.bootId = (uint32_t)sqlite3_column_int64(stmt, 9);
-            row.ageMargin = (uint32_t)sqlite3_column_int64(stmt, 10);
+            row.shortId = (uint64_t)sqlite3_column_int64(stmt, 4);
+            row.checksum = (uint64_t)sqlite3_column_int64(stmt, 5);
+            row.bucket = (uint32_t)sqlite3_column_int64(stmt, 6);
+            row.timeBasis = (uint8_t)sqlite3_column_int(stmt, 7);
+            row.bootId = (uint32_t)sqlite3_column_int64(stmt, 8);
+            row.ageMargin = (uint32_t)sqlite3_column_int64(stmt, 9);
             found = true;
         }
     }
@@ -342,6 +340,62 @@ bool readStoredRow(PacketId id, StoredRow &row)
         sqlite3_finalize(stmt);
     sqlite3_close(db);
     return found;
+}
+
+// True when the table carries a column of this name.
+bool tableHasColumn(const char *table, const char *column)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return true;
+    }
+    sqlite3_stmt *stmt = nullptr;
+    bool found = false;
+    const std::string sql = std::string("PRAGMA table_info(") + table + ");";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(stmt, 1);
+            if (name && strcmp(name, column) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return found;
+}
+
+// True when any stored field of the row contains the given text.
+bool storedRowHoldsText(PacketId id, const std::string &text)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return true;
+    }
+    sqlite3_stmt *stmt = nullptr;
+    bool holds = false;
+    if (sqlite3_prepare_v2(db, "select * from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const int columns = sqlite3_column_count(stmt);
+            for (int i = 0; i < columns && !holds; i++) {
+                const unsigned char *value = sqlite3_column_text(stmt, i);
+                const int length = sqlite3_column_bytes(stmt, i);
+                if (value && length > 0)
+                    holds = std::string((const char *)value, (size_t)length).find(text) != std::string::npos;
+            }
+        }
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return holds;
 }
 
 uint32_t storedBucket(PacketId id)
@@ -489,11 +543,10 @@ void insertScratchRow(uint32_t to, uint32_t from, PacketId id, const uint8_t *ci
     sqlite3 *db = nullptr;
     TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
     sqlite3_stmt *stmt = nullptr;
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK,
-                          sqlite3_prepare_v2(db,
-                                             "insert into local_messages (destination, sender, packet_id, root_hash, "
-                                             "encrypted_bytes, message_hash, payload, rx_time) values (?, ?, ?, ?, ?, ?, '', ?);",
-                                             -1, &stmt, nullptr));
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(db,
+                                                        "insert into local_messages (destination, sender, packet_id, root_hash, "
+                                                        "encrypted_bytes, message_hash, rx_time) values (?, ?, ?, ?, ?, ?, ?);",
+                                                        -1, &stmt, nullptr));
     sqlite3_bind_int64(stmt, 1, (sqlite3_int64)to);
     sqlite3_bind_int64(stmt, 2, (sqlite3_int64)from);
     sqlite3_bind_int64(stmt, 3, (sqlite3_int64)id);
@@ -517,8 +570,8 @@ void insertRawCanonRow(PacketId id, const uint8_t *hash)
     TEST_ASSERT_EQUAL_INT(SQLITE_OK,
                           sqlite3_prepare_v2(db,
                                              "insert into channel_messages (destination, sender, packet_id, rx_time, root_hash, "
-                                             "encrypted_bytes, message_hash, payload, short_id, checksum, bucket) "
-                                             "values (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?);",
+                                             "encrypted_bytes, message_hash, short_id, checksum, bucket) "
+                                             "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
                                              -1, &stmt, nullptr));
     sqlite3_bind_int64(stmt, 1, NODENUM_BROADCAST);
     sqlite3_bind_int64(stmt, 2, REMOTE_NODE);
@@ -565,25 +618,6 @@ void setStoredMargin(PacketId id, uint32_t margin)
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db, "update channel_messages set age_margin=? where packet_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, margin);
-        sqlite3_bind_int64(stmt, 2, id);
-        sqlite3_step(stmt);
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-}
-
-void updateStoredPayload(PacketId id, const char *payload)
-{
-    sqlite3 *db = nullptr;
-    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return;
-    }
-    sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "update channel_messages set payload=? where packet_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, payload, -1, NULL);
         sqlite3_bind_int64(stmt, 2, id);
         sqlite3_step(stmt);
     }
@@ -860,19 +894,24 @@ void tearDown(void)
 
 // --- Archive store, announce and read-back ---
 
-// Proves handleReceived() ingests a broadcast text into channel_messages with the plaintext payload
-// and the hashes LINK_PROVIDE/ADVERT depend on. Without it a regression could leave the store empty
-// while every other suite still passed.
-void test_ingestStoresTextWithPayloadAndHashes()
+// Proves handleReceived() ingests a broadcast text into channel_messages as the ciphertext and the
+// hashes LINK_PROVIDE/ADVERT depend on, and that the decrypted text is never written to the store.
+void test_ingestStoresTextWithoutPlaintext()
 {
-    TEST_ASSERT_TRUE(ingestOneText("hello archive"));
+    const std::string text = "hello archive";
+    TEST_ASSERT_TRUE(ingestOneText(text.c_str()));
 
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
-    TEST_ASSERT_EQUAL_STRING("hello archive", row.payload.c_str());
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, row.root.size());
     TEST_ASSERT_TRUE(row.shortId != 0);
     TEST_ASSERT_TRUE(row.encrypted.size() > 0);
+    TEST_ASSERT_TRUE(row.messageHash.size() > 0);
+
+    TEST_ASSERT_FALSE(tableHasColumn("channel_messages", "payload"));
+    TEST_ASSERT_FALSE(tableHasColumn("local_messages", "payload"));
+    TEST_ASSERT_FALSE(tableHasColumn("direct_messages", "payload"));
+    TEST_ASSERT_FALSE(storedRowHoldsText(TEXT_ID, text));
 }
 
 // A text the router verified carries the router's own flag into the store: that flag, not any
@@ -934,7 +973,7 @@ void test_text_is_canonical_without_stratum0()
     TEST_ASSERT_EQUAL_UINT32(0, storedScratchRowCount(TEXT_ID));
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
-    TEST_ASSERT_EQUAL_STRING("canonical without a flag", row.payload.c_str());
+    TEST_ASSERT_TRUE(row.encrypted.size() > 0);
 }
 
 // The emitted config and the shipped config name no writer role.
@@ -1260,7 +1299,6 @@ void test_different_plaintexts_under_one_identity_are_not_merged()
     TEST_ASSERT_EQUAL_UINT32(1, storedRowCount(id));
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(id, row));
-    TEST_ASSERT_EQUAL_STRING("first content", row.payload.c_str());
     TEST_ASSERT_EQUAL_MEMORY(firstCopy.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
 }
 
@@ -1424,7 +1462,7 @@ void test_storeIsStampedAndKeptAcrossRestart()
 
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
-    TEST_ASSERT_EQUAL_STRING("kept across restart", row.payload.c_str());
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, row.messageHash.size());
     TEST_ASSERT_EQUAL_UINT(0, filesMovedAside().size());
 }
 
@@ -1932,7 +1970,6 @@ void test_mapping_column_keeps_its_stored_name()
     testSfpp = new TestSfppModule();
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
-    TEST_ASSERT_EQUAL_STRING("kept as stored", row.payload.c_str());
 }
 
 // The content summary is a function of the held objects, not of a local counter or arrival order:
@@ -2550,7 +2587,7 @@ void setup()
     initializeTestEnvironment();
 
     UNITY_BEGIN();
-    RUN_TEST(test_ingestStoresTextWithPayloadAndHashes);
+    RUN_TEST(test_ingestStoresTextWithoutPlaintext);
     RUN_TEST(test_liveCaptureMarksVerifiedText);
     RUN_TEST(test_liveCaptureMarksUnsignedText);
     RUN_TEST(test_liveCaptureMarksTooLongText);
