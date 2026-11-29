@@ -1373,7 +1373,8 @@ bool SfppStore::insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId,
     return true;
 }
 
-bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket)
+bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket,
+                                     uint8_t authClass)
 {
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
@@ -1386,7 +1387,7 @@ bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint
     if (!timeFromAge(replay.heardAgoS, time))
         return false;
     if (!insertCanonObject(replay.to, replay.from, replay.id, replay.ciphertext.data(), replay.ciphertext.size(), hash, time, "",
-                           root_hash, bucket))
+                           root_hash, bucket, false, authClass))
         return false;
     // The object is canonical now, so a scratch copy (a writer-missed offer) is no longer needed.
     removeFromScratch(hash, SFPP_HASH_SIZE);

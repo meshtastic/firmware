@@ -66,6 +66,13 @@ constexpr NodeNum SENDER_NODE = 0x55556666;
 constexpr NodeNum UNKNOWN_NODE = 0x88889999;
 constexpr PacketId BASE_ID = 0x1000;
 
+// The stored auth_class values, by number so the schema is pinned independently of the C++ enum.
+constexpr int kAuthVerified = 0;
+constexpr int kAuthAead = 1;
+constexpr int kAuthUnsigned = 2;
+constexpr int kAuthTooLong = 3;
+constexpr int kAuthUnverifiable = 4;
+
 // Rows older than the shared edge margin take part in a window comparison; fresh rows wait.
 constexpr uint32_t TEST_EPOCH = 1800000000;
 constexpr uint32_t TEST_AGE_S = 600;
@@ -116,6 +123,15 @@ void restoreAirTime()
 
 class TestNodeDB : public NodeDB
 {
+  public:
+    // An authoritative key for a peer, as a received NodeInfo would leave it.
+    void installPublicKey(NodeNum num, const uint8_t *pubKey)
+    {
+        meshtastic_NodeInfoLite *node = getOrCreateMeshNode(num);
+        TEST_ASSERT_NOT_NULL(node);
+        node->public_key.size = 32;
+        memcpy(node->public_key.bytes, pubKey, 32);
+    }
 };
 
 class TestRadio : public RadioInterface
@@ -257,6 +273,22 @@ meshtastic_MeshPacket makeEncryptedCopy(const meshtastic_MeshPacket &mp)
     return enc;
 }
 
+meshtastic_MeshPacket makeEncryptedCopyCCM(const meshtastic_MeshPacket &mp)
+{
+    uint8_t plain[256];
+    const size_t len = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &mp.decoded);
+
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = mp.from;
+    enc.to = mp.to;
+    enc.id = mp.id;
+    enc.channel = channels.getHash(0);
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    TEST_ASSERT_TRUE(crypto->encryptPacketCCM(channels.getKey(0), mp.from, mp.to, mp.id, len, plain, enc.encrypted.bytes));
+    enc.encrypted.size = len + CryptoEngine::AEAD_TAG_SIZE;
+    return enc;
+}
+
 meshtastic_MeshPacket ingestText(TestSfppModule *module, NodeNum from, PacketId id, const char *text)
 {
     meshtastic_MeshPacket mp = makeText(from, id, text, agedNow());
@@ -272,6 +304,20 @@ meshtastic_MeshPacket ingestOn(TestSfppModule *module, NodeNum node, PacketId id
     meshtastic_MeshPacket mp = makeText(SENDER_NODE, id, text, agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
     myNodeInfo.my_node_num = node;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
+    return mp;
+}
+
+// Ingests a live text carrying a real XEdDSA signature over its from/id/to and Data envelope, as
+// the router passes a verified text to the module.
+meshtastic_MeshPacket ingestSignedText(TestSfppModule *module, NodeNum from, PacketId id, const char *text)
+{
+    meshtastic_MeshPacket mp = makeText(from, id, text, agedNow());
+    TEST_ASSERT_TRUE(crypto->xeddsa_sign(mp.from, mp.id, mp.to, &mp.decoded, mp.decoded.xeddsa_signature.bytes));
+    mp.decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+    mp.xeddsa_signed = true;
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
     return mp;
 }
@@ -379,6 +425,26 @@ int64_t storedBucket(const std::string &dir, PacketId id)
         sqlite3_finalize(stmt);
     sqlite3_close(db);
     return bucket;
+}
+
+// The auth_class the row for this packet was stored with, or -1 when there is no row or column.
+int storedAuthClass(const std::string &dir, PacketId id)
+{
+    sqlite3 *db = nullptr;
+    if (!openDb(dir, &db))
+        return -1;
+    sqlite3_stmt *stmt = nullptr;
+    int authClass = -1;
+    if (sqlite3_prepare_v2(db, "select auth_class from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            authClass = sqlite3_column_int(stmt, 0);
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return authClass;
 }
 
 // The content bucket (first message-hash byte) a text would be filed under.
@@ -4928,6 +4994,119 @@ void test_strict_archive_declares_signed_only()
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(runAuthorityOnce()).signature_overhead);
 }
 
+// A recovered original whose inner XEdDSA signature verifies against the origin's authoritative key
+// is stored as verified, whatever the frame claimed about its origin.
+void test_recoveredSignedOriginalIsVerified()
+{
+    uint8_t priv[32], pub[32];
+    crypto->generateKeyPair(pub, priv);
+    testNodeDB->installPublicKey(SENDER_NODE, pub);
+    ingestSignedText(authority, SENDER_NODE, BASE_ID, "signed original");
+
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(kAuthVerified, storedAuthClass(dirB, BASE_ID));
+}
+
+// A recovered original with no inner signature is stored as unsigned; the archive's frame signature
+// attests its own send, not the original's authorship.
+void test_recoveredUnsignedOriginalIsUnsigned()
+{
+    ingestText(authority, SENDER_NODE, BASE_ID, "unsigned original");
+
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
+}
+
+// The sending archive's origin_verified claim is not trusted: the receiver verifies the inner Data
+// itself, and an unsigned original stays unsigned even when the frame says it was verified.
+void test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal()
+{
+    ingestText(authority, SENDER_NODE, BASE_ID, "unattested claim");
+
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "unattested claim", agedNow());
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(
+        sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, true, frames));
+    TEST_ASSERT_EQUAL_UINT(1, frames.size());
+    meshtastic_MeshPacket frame = meshtastic_MeshPacket_init_zero;
+    frame.from = AUTHORITY_NODE;
+    frame.to = NODENUM_BROADCAST;
+    frame.channel = 0;
+    frame.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    frame.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    frame.decoded.payload.size = pb_encode_to_bytes(frame.decoded.payload.bytes, sizeof(frame.decoded.payload.bytes),
+                                                    &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+
+    TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
+}
+
+// A recovered original whose signature cannot be checked because the origin's key is unknown is
+// unverifiable, not verified and not silently unsigned.
+void test_recoveredOriginalWithUnknownKeyIsUnverifiable()
+{
+    uint8_t priv[32], pub[32];
+    crypto->generateKeyPair(pub, priv); // generated but never installed: no authoritative key
+    ingestSignedText(authority, SENDER_NODE, BASE_ID, "keyless original");
+
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(kAuthUnverifiable, storedAuthClass(dirB, BASE_ID));
+}
+
+// An AES-CCM channel authenticates the original with its tag, so a recovered text is stored as aead
+// without any inner signature.
+void test_recoveredAeadOriginalIsAead()
+{
+    // A fresh store under the AEAD channel hash, so the root matches on both sides.
+    channelFile.channels[0].settings.use_aead = true;
+    channels.onConfigChanged();
+    TEST_ASSERT_TRUE(channels.isAEADEnabled(0));
+    delete authority;
+    std::remove(dbFile(dirA).c_str());
+    std::remove((dbFile(dirA) + "-journal").c_str());
+    portduino_config.sfpp_db_path = dirA + "/";
+    authority = new TestSfppModule();
+
+    meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "aead original", agedNow());
+    meshtastic_MeshPacket enc = makeEncryptedCopyCCM(mp);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(mp, &enc));
+
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(kAuthAead, storedAuthClass(dirB, BASE_ID));
+}
+
 // Only text is archived so far: a listing or item request for another class is not answered.
 void test_request_for_another_class_is_not_served()
 {
@@ -5314,6 +5493,11 @@ void setup()
     RUN_TEST(test_unanswered_advert_request_leaves_the_cooldown_free);
     RUN_TEST(test_declared_pacing_counts_queued_requesters);
     RUN_TEST(test_strict_archive_declares_signed_only);
+    RUN_TEST(test_recoveredSignedOriginalIsVerified);
+    RUN_TEST(test_recoveredUnsignedOriginalIsUnsigned);
+    RUN_TEST(test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal);
+    RUN_TEST(test_recoveredOriginalWithUnknownKeyIsUnverifiable);
+    RUN_TEST(test_recoveredAeadOriginalIsAead);
     RUN_TEST(test_hole_takes_its_listing_pages_age);
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_request_for_another_class_is_not_served);
@@ -5334,7 +5518,8 @@ void setup()
     RUN_TEST(test_advert_blocked_above_the_send_threshold);
     RUN_TEST(test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears);
     RUN_TEST(test_refused_serve_send_does_not_consume_the_serve_window);
-    UNITY_END();
+    sqlite3_shutdown();
+    exit(UNITY_END());
 }
 
 #else

@@ -62,6 +62,7 @@ class SfppStore
         AuthAead = 1,
         AuthUnsigned = 2,
         AuthTooLong = 3,
+        AuthUnverifiable = 4,
     };
 
     // One object per (root, from, id, to); a sender's copy may replace a relay's.
@@ -147,7 +148,7 @@ class SfppStore
     bool insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
                            const uint8_t *hash, const RowTime &time, const std::string &payload, const uint8_t *root_hash,
                            uint32_t bucket, bool senderCopy = false, uint8_t authClass = AuthUnsigned);
-    bool storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket);
+    bool storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket, uint8_t authClass);
 
     ChannelHash getChannelHashFromRoot(uint8_t *_root_hash, size_t);
     void addRootToMappings(ChannelHash, uint8_t *);

@@ -6,6 +6,7 @@
 #include "UptimeClock.h"
 #include "mesh/RadioInterface.h"
 
+#include <cstring>
 #include <pb_encode.h>
 #include <time.h>
 
@@ -53,6 +54,29 @@ static inline bool sfppDataFitsSignature(const meshtastic_Data &data)
     size_t encoded = 0;
     return pb_get_encoded_size(&encoded, &meshtastic_Data_msg, &sized) &&
            encoded + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN;
+}
+
+// Decrypts a channel ciphertext to its plaintext Data. The caller holds cryptLock.
+static inline bool sfppDecryptChannelCipher(ChannelIndex index, const std::vector<uint8_t> &cipher, uint32_t to, uint32_t from,
+                                            uint32_t id, uint8_t *plain, size_t &plainLen)
+{
+    if (cipher.empty() || cipher.size() > MAX_BLOCKSIZE || index >= channels.getNumChannels())
+        return false;
+    plainLen = cipher.size();
+    const CryptoKey key = channels.getKey(index);
+    if (key.length <= 0)
+        return false;
+    if (channels.isAEADEnabled(index)) {
+        if (plainLen <= MESHTASTIC_AEAD_OVERHEAD ||
+            !crypto->decryptPacketCCM(key, from, to, id, cipher.size(), cipher.data(), plain))
+            return false;
+        plainLen -= MESHTASTIC_AEAD_OVERHEAD;
+    } else {
+        memcpy(plain, cipher.data(), plainLen);
+        crypto->setKey(key);
+        crypto->decrypt(from, id, plainLen, plain);
+    }
+    return true;
 }
 
 #endif // has include sqlite3

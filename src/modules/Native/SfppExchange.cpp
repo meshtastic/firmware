@@ -631,6 +631,37 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
     setIntervalFromNow(10);
 }
 
+// The class of a recovered original, decided by the receiver's own decrypt and XEdDSA check, exactly
+// as the router treats a live packet. The sending archive's origin_verified claim is never used.
+static uint8_t sfppRecoveredAuthClass(ChannelIndex index, const sfppframe::Replay &replay)
+{
+    if (channels.isAEADEnabled(index))
+        return SfppStore::AuthAead;
+
+    uint8_t plain[MAX_BLOCKSIZE];
+    size_t plainLen = 0;
+    concurrency::LockGuard g(cryptLock);
+    if (!sfppDecryptChannelCipher(index, replay.ciphertext, replay.to, replay.from, replay.id, plain, plainLen))
+        return SfppStore::AuthUnverifiable;
+
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    if (!pb_decode_from_bytes(plain, plainLen, &meshtastic_Data_msg, &data))
+        return SfppStore::AuthUnverifiable;
+
+#if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
+    if (data.xeddsa_signature.size == XEDDSA_SIGNATURE_SIZE) {
+        meshtastic_NodeInfoLite_public_key_t key = {0, {0}};
+        if (nodeDB->copyPublicKeyAuthoritative(replay.from, key) &&
+            crypto->xeddsa_verify(key.bytes, replay.from, replay.id, replay.to, &data, data.xeddsa_signature.bytes))
+            return SfppStore::AuthVerified;
+        return SfppStore::AuthUnverifiable;
+    }
+#endif
+    if (data.xeddsa_signature.size != 0)
+        return SfppStore::AuthUnverifiable;
+    return sfppDataFitsSignature(data) ? SfppStore::AuthUnsigned : SfppStore::AuthTooLong;
+}
+
 void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
     if (t->bucket != 0)
@@ -689,8 +720,11 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (ledger_.find(root, shortId) == nullptr && probePeer == 0)
         return;
     const bool isNew = !store_.isInDB(hash, sizeof(hash));
-    if (isNew && !store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash))))
-        return;
+    if (isNew) {
+        const uint8_t authClass = sfppRecoveredAuthClass(mp.channel, replay);
+        if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass))
+            return;
+    }
     for (auto &entry : pulls_)
         if (isNew && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0 &&
             std::find(entry.ids.begin(), entry.ids.end(), shortId) != entry.ids.end())
