@@ -179,6 +179,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void expirePulls();
     void sendDuePull();
     uint32_t pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const;
+    uint32_t peerDrainMs(NodeNum peer, const uint8_t *root) const;
     void finishProbeId(const uint8_t *root, NodeNum peer, pinsketch::Element id);
 
     // Item frames are queued per requester and drained from runOnce() round-robin, so a 32-object
@@ -289,8 +290,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint32_t recovered = 0;
         uint32_t rx = 0;
         uint32_t rxBytes = 0;
+        std::deque<uint32_t> rxMs; // frames received in the last serve window, oldest first
     };
     std::vector<PullRequest> pulls_;
+    void notePullProgress(PullRequest &pull, NodeNum peer, const uint8_t *root);
     PullRequest *pullFrom(const uint8_t *root, NodeNum peer, bool listing);
     void endPull(size_t index, const char *result);
     void releasePull(size_t index);

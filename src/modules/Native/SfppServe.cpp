@@ -19,10 +19,6 @@
 #include <utility>
 #include <vector>
 
-// One-pacer budget, shared by every serving path: 30 frames in any rolling 10 min.
-static constexpr uint32_t kServeWindowMs = 10 * 60 * 1000;
-static constexpr uint8_t kServeWindowFrames = 30;
-
 // The rolling 10 min serve window gives each requester about two frames (30 over 16 slots). An
 // exchange spends two new slots, a listing and its item request, and a retry or serve-once re-ask
 // one more, so a peer gets four exchanges (eight admissions) per window and then waits for one to
@@ -235,8 +231,8 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
     slot->lastUsedMs = now;
 }
 
-// What one more requester would see: the drain shared round-robin with every requester already
-// queued, or the serve window's fair share, whichever is slower.
+// What one more requester would see between frames: the drain shared round-robin with every
+// requester already queued. The serve window's pauses are a protocol constant the requester models.
 uint32_t StoreForwardPlusPlusModule::perRequesterIntervalMs() const
 {
     uint32_t active = 0;
@@ -245,10 +241,7 @@ uint32_t StoreForwardPlusPlusModule::perRequesterIntervalMs() const
             active++;
     const uint32_t requesters = active + 1; // the requester that asked has not queued yet
     const uint64_t roundRobinMs = (uint64_t)enumDrainIntervalMs() * requesters;
-    const uint32_t fairShare = std::max<uint32_t>(1, kServeWindowFrames / requesters);
-    const uint64_t fairShareMs = (uint64_t)kServeWindowMs / fairShare;
-    const uint64_t interval = std::max(roundRobinMs, fairShareMs);
-    return interval > UINT32_MAX ? UINT32_MAX : (uint32_t)interval;
+    return roundRobinMs > UINT32_MAX ? UINT32_MAX : (uint32_t)roundRobinMs;
 }
 
 bool StoreForwardPlusPlusModule::drainOneEnumFrame()

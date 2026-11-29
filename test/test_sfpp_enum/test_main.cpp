@@ -4939,10 +4939,13 @@ void test_listing_deadline_is_capped_at_the_wire_limit()
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
 
     TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (255 + 1) * 2000 + 30000, follower->testPullDeadline(0));
+    // 255 pages at the 2 s pace, plus one serve-window pause for each full 30-frame budget.
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (255 + 1) * 2000 + 30000 + (255 / 30) * 10 * 60 * 1000,
+                             follower->testPullDeadline(0));
 }
 
-// A frame from the source is progress: it can move a request's deadline later, never sooner.
+// A frame from the source is progress: the next is due two pacer slots (plus airtime slack) after it,
+// so the deadline follows the reply and never moves back.
 void test_a_frame_never_shortens_a_deadline()
 {
     ingestAuthority(6);
@@ -4950,17 +4953,16 @@ void test_a_frame_never_shortens_a_deadline()
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
     driveToItemRequest(follower, FOLLOWER_NODE);
 
-    // The first frame extends the deadline for all four; the second arrives with three left, whose
-    // own deadline would be earlier, and must not pull the deadline back.
     std::vector<uint32_t> after;
     for (int i = 0; i < 8 && after.size() < 2; i++)
         for (const auto &out : drainAuthorityOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && after.size() < 2) {
                 TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
                 after.push_back(follower->testPullDeadline(0));
+                TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * 2000 + 10000, after.back());
             }
     TEST_ASSERT_EQUAL_UINT(2, after.size());
-    TEST_ASSERT_EQUAL_UINT32(after[0], after[1]);
+    TEST_ASSERT_TRUE(after[1] >= after[0]);
 }
 
 // A frame that can never go out (its root no longer derives from any channel) leaves the serving
@@ -5024,7 +5026,7 @@ void test_declared_pacing_lengthens_the_deadline()
     buildFollowerFromCopy();
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advertDeclaring(1, 3))); // 8 s per frame
     TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000, follower->testPullDeadline(0));
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000, follower->testPullDeadline(0)); // one listing page
 }
 
 // Listings go out oldest first with each page's youngest age, and a hole starts at that lower bound
@@ -5204,13 +5206,12 @@ void test_churning_requester_cannot_hold_the_last_slot_from_a_newcomer()
     TEST_ASSERT_TRUE(drainReaches(newcomer, 32));
 }
 
-// The declared pacing is the larger of the drain shared round-robin with the queued requesters and
-// the serve window's per-requester fair share (30 frames per 10 min). At the default 2 s drain the
-// fair share binds; at 20 s the round robin does.
+// The declared pacing is the drain shared round-robin with the queued requesters; the serve window's
+// pauses are modelled by the requester, not folded into the declaration.
 void test_declared_pacing_counts_queued_requesters()
 {
     ingestAuthority(3);
-    TEST_ASSERT_EQUAL_UINT32(20000, authority->testPerRequesterIntervalMs()); // 10 min / 30 frames, not the 2 s drain
+    TEST_ASSERT_EQUAL_UINT32(2000, authority->testPerRequesterIntervalMs()); // the bare 2 s drain
 
     portduino_config.sfpp_enum_drain_ms = 20000;
     TEST_ASSERT_EQUAL_UINT32(20000, authority->testPerRequesterIntervalMs());
@@ -6146,6 +6147,62 @@ void test_advert_keeps_its_interval_while_serving_and_pulling()
     TEST_ASSERT_TRUE(advertised);
 }
 
+// A reply larger than the serve budget pauses for the window to roll over and then completes: the
+// requester models the 30-frame budget, so the pause is not a stall and nothing is asked twice.
+void test_reply_larger_than_the_budget_completes_across_the_rollover()
+{
+    portduino_config.sfpp_max_ids_per_frame = 36;
+    ingestAuthority(36);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    for (size_t i = 0; i < perFrame; i++)
+        TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, shortIdFor(ingested[i].id, ingested[i].text), AUTHORITY_NODE, 0,
+                                                         Time::getMillis()));
+
+    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request[0]));
+
+    uint32_t frames = 0;
+    uint32_t reasks = 0;
+    for (uint32_t tick = 0; tick < 20 * 60 / 2 && frames < perFrame; tick++) {
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                frames++;
+            }
+        for (const auto &p : stepPuller(follower, FOLLOWER_NODE, 0))
+            if (typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                reasks++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(perFrame, frames);
+    TEST_ASSERT_EQUAL_UINT32(0, reasks);
+    TEST_ASSERT_EQUAL_UINT32(perFrame, readStore(dirB).count);
+}
+
+// One lost frame in the middle of a reply is noticed within two pacer slots plus airtime slack.
+void test_lost_frame_is_reasked_within_two_pacer_slots()
+{
+    ingestAuthority(4);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+
+    // The first frame arrives; the second is lost on air; the server has nothing more queued for us.
+    bool delivered = false;
+    for (int i = 0; i < 4; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && !delivered) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                delivered = true;
+            }
+    TEST_ASSERT_TRUE(delivered);
+    TEST_ASSERT_TRUE(follower->testPullDeadline(0) <= Time::getMillis() + 2 * 2000 + 10000);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6325,6 +6382,8 @@ void setup()
     RUN_TEST(test_evicted_row_is_not_advertised_and_opens_no_hole);
     RUN_TEST(test_not_held_reply_strikes_the_source_at_once);
     RUN_TEST(test_advert_keeps_its_interval_while_serving_and_pulling);
+    RUN_TEST(test_reply_larger_than_the_budget_completes_across_the_rollover);
+    RUN_TEST(test_lost_frame_is_reasked_within_two_pacer_slots);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

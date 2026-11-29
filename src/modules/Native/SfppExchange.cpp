@@ -27,12 +27,6 @@ static constexpr uint32_t kListingStaleMs = 5 * 60 * 1000;
 // Short IDs one collision probe may hold open; a larger shared set is quarantined without one.
 static constexpr size_t kProbeMax = 64;
 
-// A deadline only moves later: a frame is progress, never a reason to fail sooner.
-static uint32_t laterDeadline(uint32_t current, uint32_t proposed)
-{
-    return Throttle::deadlinePassedAt(proposed, current) ? proposed : current;
-}
-
 namespace
 {
 void formatRootHex(const uint8_t *root, size_t len, char out[9])
@@ -513,7 +507,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
-        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs(list.frameTotal - list.frameIndex, mp.from, root));
+        notePullProgress(*pull, mp.from, root);
     }
     logEnum("rx", "enum_prov", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), list.frameIndex,
             list.frameTotal);
@@ -614,7 +608,7 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
     const uint32_t nowMs = Time::getMillis();
     if (!missing.empty()) {
         // An overheard listing waits out the frames served to its requester, which we file as they pass.
-        const uint32_t delayMs = answeredUs ? 0 : pullDeadlineMs((uint32_t)missing.size(), peer, root) - nowMs;
+        const uint32_t delayMs = answeredUs ? 0 : pullDeadlineMs((uint32_t)missing.size() * kFramesPerObject, peer, root) - nowMs;
         for (pinsketch::Element id : missing)
             ledger_.noteHole(root, id, peer, ageOf(id), nowMs, delayMs);
         setIntervalFromNow(10);
@@ -787,7 +781,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
-        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs((uint32_t)pull->ids.size(), mp.from, root));
+        notePullProgress(*pull, mp.from, root);
     }
 
     sfppsr::Scope logScope;
@@ -968,14 +962,37 @@ bool StoreForwardPlusPlusModule::pullAllowed()
     return txAllowed(true);
 }
 
-// One frame per drain interval (the slower of ours and the server's declared pace), shared with another requester.
-uint32_t StoreForwardPlusPlusModule::pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const
+// The slower of our drain and the server's declared one, the interval between its frames to us.
+uint32_t StoreForwardPlusPlusModule::peerDrainMs(NodeNum peer, const uint8_t *root) const
 {
     uint32_t drainMs = enumDrainIntervalMs();
     for (const auto &entry : enumPeerScopes)
         if (entry.peer == peer && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0)
-            drainMs = std::max(drainMs, sfppsr::pacingCodeToDrainMs(entry.scope.pacingCode)); // the server's declared pacing
-    return Time::getMillis() + 2 * (frames + 1) * drainMs + kEnumRetryMs;
+            drainMs = std::max(drainMs, sfppsr::pacingCodeToDrainMs(entry.scope.pacingCode));
+    return drainMs;
+}
+
+// The whole reply at the declared pace, plus one serve-window pause for every full budget it spans.
+uint32_t StoreForwardPlusPlusModule::pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const
+{
+    const uint64_t paced = 2ull * (frames + 1) * peerDrainMs(peer, root) + kEnumRetryMs;
+    const uint64_t pauses = (uint64_t)(frames / kServeWindowFrames) * kServeWindowMs;
+    const uint64_t total = paced + pauses;
+    return Time::getMillis() + (uint32_t)std::min<uint64_t>(total, INT32_MAX);
+}
+
+// A frame arrived: the next is due within two pacer slots, or after the serve window rolls over when
+// the server has sent us a whole budget in the last window.
+void StoreForwardPlusPlusModule::notePullProgress(PullRequest &pull, NodeNum peer, const uint8_t *root)
+{
+    const uint32_t nowMs = Time::getMillis();
+    while (!pull.rxMs.empty() && Throttle::deadlinePassedAt(nowMs, pull.rxMs.front() + kServeWindowMs))
+        pull.rxMs.pop_front();
+    pull.rxMs.push_back(nowMs);
+    uint32_t pauseMs = 0;
+    if (pull.rxMs.size() >= kServeWindowFrames)
+        pauseMs = pull.rxMs.front() + kServeWindowMs - nowMs;
+    pull.deadlineMs = nowMs + pauseMs + 2 * peerDrainMs(peer, root) + kFrameSlackMs;
 }
 
 StoreForwardPlusPlusModule::PullRequest *StoreForwardPlusPlusModule::pullFrom(const uint8_t *root, NodeNum peer, bool listing)
@@ -1143,7 +1160,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
             ledger_.failed(due.root, id, nowMs);
         return;
     }
-    pull.deadlineMs = pullDeadlineMs((uint32_t)pull.ids.size(), due.peer, due.root);
+    pull.deadlineMs = pullDeadlineMs((uint32_t)pull.ids.size() * kFramesPerObject, due.peer, due.root);
     pull.asked = (uint32_t)pull.ids.size();
     enumLastDrainMs = nowMs;
     LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,

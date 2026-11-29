@@ -31,6 +31,14 @@ static constexpr size_t kEnumMaxRequesters = 16;
 static constexpr uint32_t kEnumRetryMs = 30 * 1000;
 static constexpr uint32_t kAdvertRetryMs = 60 * 1000; // after the gate refused an advert
 static constexpr uint32_t kEnumRequesterTtlMs = 30 * 60 * 1000;
+// One-pacer budget, shared by every serving path: 30 frames in any rolling 10 min. A requester
+// models it too, so a reply larger than the budget pauses rather than stalls.
+static constexpr uint32_t kServeWindowMs = 10 * 60 * 1000;
+static constexpr uint8_t kServeWindowFrames = 30;
+// Frames an object of unknown size is counted as: any text Meshtastic can send needs at most two.
+static constexpr uint32_t kFramesPerObject = 2;
+// Airtime and relay slack on top of two pacer slots before a reply counts as stalled.
+static constexpr uint32_t kFrameSlackMs = 10 * 1000;
 
 // A proper clock is NTP or better. Without one, a row's age carries an uncertainty at the newest
 // end; an unknown reboot gap widens it to the retention horizon, past which the row is already gone.
