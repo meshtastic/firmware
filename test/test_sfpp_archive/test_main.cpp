@@ -2062,32 +2062,91 @@ void test_evicted_hash_is_counted_matched_in_the_summary()
     TEST_ASSERT_EQUAL_UINT64(before.checksum(), after.checksum());
 }
 
-// The settled set is bounded, so a long run of evictions cannot grow it without limit.
-void test_tombstone_set_is_bounded()
+// The settled set has no fixed count cap: every eviction stays in the summary until retention
+// removes it, so a long run cannot lose an entry at an arbitrary count.
+void test_settled_entries_are_not_capped_at_a_hundred_and_twenty_eight()
 {
     constexpr uint32_t EPOCH = 1800000000;
     constexpr uint32_t WINDOW_S = 24 * 60 * 60;
     constexpr uint32_t MARGIN_S = 300;
     constexpr uint32_t ROWS = 150;
-    constexpr uint32_t SETTLED_BOUND = 128;
     setTestClock(RTCQualityNTP, EPOCH, 5000);
     recreateModule();
     setRowCap(1);
 
     for (uint32_t i = 0; i < ROWS; i++)
-        ingestAtAge(TEXT_ID + i, "bounded", 1000 + i * 10);
+        ingestAtAge(TEXT_ID + i, "uncapped settled", 1000 + i * 10);
 
     std::vector<uint8_t> root = mappingRoot();
     testSfpp->runOnce();
 
     TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
-    sfppsr::BucketSummary summary(8);
-    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(1 + SETTLED_BOUND, summary.count());
+    sfppsr::BucketSummary summary(256);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 256, WINDOW_S, MARGIN_S, summary));
+    TEST_ASSERT_EQUAL_UINT32(ROWS, summary.count());
 }
 
-// The settled set is in memory: a restart forgets an evicted row, so the summary loses it.
-void test_settled_row_is_forgotten_across_a_restart()
+// A settled entry is written to the archive only when the node has a proper clock; one made without
+// one stays in memory, so a restart cannot resurrect it with a guessed time.
+void test_only_settled_entries_made_with_good_time_survive_a_restart()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    TEST_ASSERT_TRUE(ingestOneText("settled root"));
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+
+    const pinsketch::Element goodId = 0x2001;
+    const pinsketch::Element badId = 0x2002;
+    const SfppStore::RowTime goodTime = testSfpp->testStore().nowTime();
+    testSfpp->testStore().settleHole(root.data(), root.size(), goodId, 11, SfppStore::SettledReason::Quarantined, goodTime);
+
+    setTestClock(RTCQualityNone, 0, 6000);
+    const SfppStore::RowTime badTime = testSfpp->testStore().nowTime();
+    testSfpp->testStore().settleHole(root.data(), root.size(), badId, 12, SfppStore::SettledReason::Quarantined, badTime);
+
+    setTestClock(RTCQualityNTP, EPOCH + 3600, 9600);
+    recreateModule();
+    TEST_ASSERT_TRUE(
+        testSfpp->testStore().hasSettledHole(root.data(), root.size(), goodId, SfppStore::SettledReason::Quarantined));
+    TEST_ASSERT_FALSE(
+        testSfpp->testStore().hasSettledHole(root.data(), root.size(), badId, SfppStore::SettledReason::Quarantined));
+}
+
+// Loading the persisted set drops anything already past the archive's retention, exactly as the row
+// trim would.
+void test_settled_entries_past_retention_are_dropped_at_load()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    const uint32_t retentionS = portduino_config.sfpp_retention_hours * 60 * 60;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    TEST_ASSERT_TRUE(ingestOneText("retention root"));
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+
+    const pinsketch::Element oldId = 0x2101;
+    const pinsketch::Element freshId = 0x2102;
+    SfppStore::RowTime now = testSfpp->testStore().nowTime();
+    SfppStore::RowTime old = now;
+    old.stamp -= retentionS + 60;
+    SfppStore::RowTime fresh = now;
+    fresh.stamp -= 600;
+    // The fresh one first, so the old one's own settle does not prune it before the restart.
+    testSfpp->testStore().settleHole(root.data(), root.size(), freshId, 22, SfppStore::SettledReason::Quarantined, fresh);
+    testSfpp->testStore().settleHole(root.data(), root.size(), oldId, 21, SfppStore::SettledReason::Quarantined, old);
+
+    recreateModule();
+    TEST_ASSERT_FALSE(
+        testSfpp->testStore().hasSettledHole(root.data(), root.size(), oldId, SfppStore::SettledReason::Quarantined));
+    TEST_ASSERT_TRUE(
+        testSfpp->testStore().hasSettledHole(root.data(), root.size(), freshId, SfppStore::SettledReason::Quarantined));
+}
+
+// With a proper clock the settled set is persisted: a restart keeps an evicted row settled, so the
+// summary still counts it.
+void test_evicted_row_stays_settled_across_a_restart()
 {
     constexpr uint32_t EPOCH = 1800000000;
     constexpr uint32_t WINDOW_S = 24 * 60 * 60;
@@ -2108,7 +2167,7 @@ void test_settled_row_is_forgotten_across_a_restart()
     recreateModule(); // restart on the same store file
     sfppsr::BucketSummary after(8);
     TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, after));
-    TEST_ASSERT_EQUAL_UINT32(1, after.count());
+    TEST_ASSERT_EQUAL_UINT32(2, after.count());
 }
 
 // A row stays out of the window while its own clock margin reaches past the far edge.
@@ -2271,8 +2330,10 @@ void setup()
     RUN_TEST(test_row_cap_evicts_the_oldest_rows);
     RUN_TEST(test_row_cap_is_off_by_default);
     RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
-    RUN_TEST(test_tombstone_set_is_bounded);
-    RUN_TEST(test_settled_row_is_forgotten_across_a_restart);
+    RUN_TEST(test_settled_entries_are_not_capped_at_a_hundred_and_twenty_eight);
+    RUN_TEST(test_only_settled_entries_made_with_good_time_survive_a_restart);
+    RUN_TEST(test_settled_entries_past_retention_are_dropped_at_load);
+    RUN_TEST(test_evicted_row_stays_settled_across_a_restart);
     RUN_TEST(test_window_summary_respects_a_widened_row_margin);
     RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
     RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);

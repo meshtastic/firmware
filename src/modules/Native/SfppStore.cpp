@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -75,7 +76,8 @@ SfppStore::~SfppStore()
         getObjectByShortIdStmt, deleteCanonStmt,        unindexedObjectsStmt,  setObjectIndexStmt,
         timeStateReadStmt,      timeStateWriteStmt,     restampChannelStmt,    restampScratchStmt,
         restampDirectStmt,      updateChannelTimeStmt,  updateScratchTimeStmt, updateDirectTimeStmt,
-        canonObjectRowsStmt,    canonStateByHashStmt,   authStatsStmt,
+        canonObjectRowsStmt,    canonStateByHashStmt,   authStatsStmt,         settledInsertStmt,
+        settledDeleteKeyStmt,   settledDeleteRowidStmt, settledLoadStmt,
     };
     for (sqlite3_stmt *stmt : statements) {
         if (stmt)
@@ -285,6 +287,30 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         LOG_ERROR("%s", err);
     sqlite3_free(err);
 
+    // Settled hashes and holes outlive a restart when the node had a proper clock when they settled.
+    // The three-part key is the same identity the in-memory set replaces on: root, short ID, reason.
+    res = sqlite3_exec(ppDb, "         \
+        CREATE TABLE IF NOT EXISTS     \
+        settled(                       \
+        root_hash BLOB NOT NULL,       \
+        message_hash BLOB,             \
+        short_id INT NOT NULL,         \
+        checksum INT NOT NULL,         \
+        rx_time INT NOT NULL,          \
+        time_basis INT NOT NULL DEFAULT 0, \
+        boot_id INT NOT NULL DEFAULT 0,    \
+        age_margin INT NOT NULL DEFAULT 0, \
+        reason INT NOT NULL,           \
+        PRIMARY KEY (root_hash, short_id, reason) \
+        );",
+                       NULL, NULL, &err);
+    if (res != SQLITE_OK) {
+        LOG_ERROR("Failed to create settled table: %s", sqlite3_errmsg(ppDb));
+    }
+    if (err != nullptr)
+        LOG_ERROR("%s", err);
+    sqlite3_free(err);
+
     sqlite3_exec(ppDb, ("PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";").c_str(), NULL, NULL, NULL);
 
     // prepared statements *should* make this faster.
@@ -427,9 +453,22 @@ void SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     sqlite3_prepare_v2(ppDb, "update direct_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", -1,
                        &updateDirectTimeStmt, NULL);
 
+    sqlite3_prepare_v2(ppDb,
+                       "INSERT OR REPLACE INTO settled (root_hash, message_hash, short_id, checksum, rx_time, time_basis, "
+                       "boot_id, age_margin, reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                       -1, &settledInsertStmt, NULL);
+    sqlite3_prepare_v2(ppDb, "DELETE FROM settled WHERE root_hash=? AND short_id=? AND reason=?;", -1, &settledDeleteKeyStmt,
+                       NULL);
+    sqlite3_prepare_v2(ppDb, "DELETE FROM settled WHERE rowid=?;", -1, &settledDeleteRowidStmt, NULL);
+    sqlite3_prepare_v2(ppDb,
+                       "select rowid, root_hash, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin, "
+                       "reason from settled;",
+                       -1, &settledLoadStmt, NULL);
+
     initTimeState();
     restampPreviousBoot();
     backfillSetIndex();
+    loadSettled();
 }
 
 void SfppStore::initTimeState()
@@ -729,6 +768,69 @@ void SfppStore::trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len)
         sqlite3_step(deleteCanonRowidStmt);
         sqlite3_reset(deleteCanonRowidStmt);
     }
+    pruneSettledByRetention();
+}
+
+void SfppStore::pruneSettledByRetention()
+{
+    const uint32_t retention = configuredRetentionS();
+    for (auto it = settled.begin(); it != settled.end();) {
+        if (storedAgeS(it->time) < retention) {
+            ++it;
+            continue;
+        }
+        forgetSettled(it->root, SFPP_HASH_SIZE, it->id, it->reason);
+        it = settled.erase(it);
+    }
+}
+
+size_t SfppStore::settledCeiling() const
+{
+    const uint32_t rows = portduino_config.sfpp_max_rows;
+    if (rows == 0)
+        return 0; // time retention is the only bound
+    // A tiny row cap evicts faster than retention removes settled entries. Eight times the cap,
+    // with a small floor, keeps the whole window for any normal cap while still refusing a runaway.
+    const uint64_t scaled = (uint64_t)rows * 8;
+    constexpr size_t floorCount = 1024;
+    return scaled > std::numeric_limits<size_t>::max() ? std::numeric_limits<size_t>::max()
+                                                       : (size_t)(scaled > floorCount ? scaled : floorCount);
+}
+
+void SfppStore::persistSettled(const SettledRow &row)
+{
+    // A guessed stamp would mis-age the entry after a restart, so a node without a proper clock
+    // keeps it in memory only.
+    if (getValidTime(RTCQualityNTP, true) == 0)
+        return;
+    sqlite3_reset(settledInsertStmt);
+    sqlite3_bind_blob(settledInsertStmt, 1, row.root, SFPP_HASH_SIZE, SQLITE_STATIC);
+    if (row.hasHash)
+        sqlite3_bind_blob(settledInsertStmt, 2, row.hash, SFPP_HASH_SIZE, SQLITE_STATIC);
+    else
+        sqlite3_bind_null(settledInsertStmt, 2);
+    sqlite3_bind_int64(settledInsertStmt, 3, (sqlite3_int64)row.id);
+    sqlite3_bind_int64(settledInsertStmt, 4, (sqlite3_int64)row.checksum);
+    sqlite3_bind_int64(settledInsertStmt, 5, (sqlite3_int64)row.time.stamp);
+    sqlite3_bind_int64(settledInsertStmt, 6, (sqlite3_int64)row.time.basis);
+    sqlite3_bind_int64(settledInsertStmt, 7, (sqlite3_int64)row.time.boot_id);
+    sqlite3_bind_int64(settledInsertStmt, 8, (sqlite3_int64)row.time.margin);
+    sqlite3_bind_int64(settledInsertStmt, 9, (sqlite3_int64)row.reason);
+    const int res = sqlite3_step(settledInsertStmt);
+    if (res != SQLITE_OK && res != SQLITE_DONE)
+        LOG_ERROR("StoreForwardpp cannot persist a settled entry: %s", sqlite3_errmsg(ppDb));
+    sqlite3_reset(settledInsertStmt);
+}
+
+void SfppStore::forgetSettled(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason)
+{
+    sqlite3_reset(settledDeleteKeyStmt);
+    sqlite3_bind_blob(settledDeleteKeyStmt, 1, root_hash, (int)(root_hash_len < SFPP_HASH_SIZE ? root_hash_len : SFPP_HASH_SIZE),
+                      SQLITE_STATIC);
+    sqlite3_bind_int64(settledDeleteKeyStmt, 2, (sqlite3_int64)id);
+    sqlite3_bind_int64(settledDeleteKeyStmt, 3, (sqlite3_int64)reason);
+    sqlite3_step(settledDeleteKeyStmt);
+    sqlite3_reset(settledDeleteKeyStmt);
 }
 
 void SfppStore::settleRow(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
@@ -741,8 +843,11 @@ void SfppStore::settleRow(const uint8_t *root_hash, size_t root_hash_len, const 
                                             memcmp(row.root, root_hash, root_hash_len) == 0;
                                  }),
                   settled.end());
-    // Bounded memory: the oldest settled entry goes when the set is full.
-    if (settled.size() >= kSettledMax) {
+    pruneSettledByRetention();
+    // Retention, not a fixed count, is the normal bound. The optional ceiling only guards a
+    // runaway; the oldest entry goes first, exactly as a row would.
+    const size_t ceiling = settledCeiling();
+    if (ceiling != 0 && settled.size() >= ceiling) {
         size_t oldest = 0;
         uint32_t oldestAge = rowAge(settled[0].time).age;
         for (size_t i = 1; i < settled.size(); i++) {
@@ -752,10 +857,12 @@ void SfppStore::settleRow(const uint8_t *root_hash, size_t root_hash_len, const 
                 oldest = i;
             }
         }
+        forgetSettled(settled[oldest].root, SFPP_HASH_SIZE, settled[oldest].id, settled[oldest].reason);
         settled.erase(settled.begin() + oldest);
     }
     SettledRow row = {};
     memcpy(row.root, root_hash, root_hash_len < SFPP_HASH_SIZE ? root_hash_len : SFPP_HASH_SIZE);
+    row.hasHash = hash != nullptr;
     if (hash)
         memcpy(row.hash, hash, SFPP_HASH_SIZE);
     row.id = id;
@@ -763,6 +870,7 @@ void SfppStore::settleRow(const uint8_t *root_hash, size_t root_hash_len, const 
     row.time = time;
     row.reason = reason;
     settled.push_back(row);
+    persistSettled(row);
 }
 
 void SfppStore::settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
@@ -785,6 +893,50 @@ void SfppStore::unsettleHole(const uint8_t *root_hash, size_t root_hash_len, pin
                                             memcmp(row.root, root_hash, root_hash_len) == 0;
                                  }),
                   settled.end());
+    forgetSettled(root_hash, root_hash_len, id, reason);
+}
+
+void SfppStore::loadSettled()
+{
+    settled.clear();
+    std::vector<sqlite3_int64> drop;
+    sqlite3_reset(settledLoadStmt);
+    while (sqlite3_step(settledLoadStmt) == SQLITE_ROW) {
+        const sqlite3_int64 rowid = sqlite3_column_int64(settledLoadStmt, 0);
+        const uint8_t *root = (const uint8_t *)sqlite3_column_blob(settledLoadStmt, 1);
+        const int rootLen = sqlite3_column_bytes(settledLoadStmt, 1);
+        if (root == nullptr || rootLen != (int)SFPP_HASH_SIZE) {
+            drop.push_back(rowid);
+            continue;
+        }
+        SettledRow row = {};
+        memcpy(row.root, root, SFPP_HASH_SIZE);
+        const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(settledLoadStmt, 2);
+        if (hash != nullptr && sqlite3_column_bytes(settledLoadStmt, 2) == (int)SFPP_HASH_SIZE) {
+            memcpy(row.hash, hash, SFPP_HASH_SIZE);
+            row.hasHash = true;
+        }
+        row.id = (pinsketch::Element)sqlite3_column_int64(settledLoadStmt, 3);
+        row.checksum = (uint64_t)sqlite3_column_int64(settledLoadStmt, 4);
+        row.time.stamp = (uint32_t)sqlite3_column_int64(settledLoadStmt, 5);
+        row.time.basis = (uint8_t)sqlite3_column_int(settledLoadStmt, 6);
+        row.time.boot_id = (uint32_t)sqlite3_column_int64(settledLoadStmt, 7);
+        row.time.margin = (uint32_t)sqlite3_column_int64(settledLoadStmt, 8);
+        row.reason = (SettledReason)sqlite3_column_int(settledLoadStmt, 9);
+        if (storedAgeS(row.time) >= configuredRetentionS()) {
+            drop.push_back(rowid);
+            continue;
+        }
+        settled.push_back(row);
+    }
+    sqlite3_reset(settledLoadStmt);
+
+    for (sqlite3_int64 rowid : drop) {
+        sqlite3_reset(settledDeleteRowidStmt);
+        sqlite3_bind_int64(settledDeleteRowidStmt, 1, rowid);
+        sqlite3_step(settledDeleteRowidStmt);
+        sqlite3_reset(settledDeleteRowidStmt);
+    }
 }
 
 bool SfppStore::hasSettledHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason) const

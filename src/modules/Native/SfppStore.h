@@ -187,21 +187,29 @@ class SfppStore
                                std::vector<ScratchRow> &matches, std::vector<std::vector<uint8_t>> &corrupt);
 
   private:
-    // Evicted hashes are kept briefly so a summary still matches the set they left.
-    static constexpr size_t kSettledMax = 128;
+    // Evicted and quarantined hashes are kept until retention ages them out, so a summary still
+    // matches the set they left. They persist when the node has a proper clock.
     struct SettledRow {
         uint8_t root[SFPP_HASH_SIZE];
         uint8_t hash[SFPP_HASH_SIZE];
+        bool hasHash = false;
         pinsketch::Element id;
         uint64_t checksum;
         RowTime time;
         SettledReason reason = SettledReason::Evicted;
     };
     std::vector<SettledRow> settled;
+    // Zero means no ceiling. Otherwise a runaway guard sized from the owner's row cap, never the
+    // old fixed count.
+    size_t settledCeiling() const;
     void settleRow(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id, uint64_t checksum,
                    SettledReason reason, const RowTime &time);
     void settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
                        uint64_t checksum, const RowTime &time);
+    void loadSettled();
+    void pruneSettledByRetention();
+    void persistSettled(const SettledRow &row);
+    void forgetSettled(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason);
 
     enum mapping_types {
         channel_mapping = 0,
@@ -262,6 +270,10 @@ class SfppStore
     sqlite3_stmt *scratchTimeRowsStmt = nullptr;
     sqlite3_stmt *deleteCanonRowidStmt = nullptr;
     sqlite3_stmt *deleteScratchRowidStmt = nullptr;
+    sqlite3_stmt *settledInsertStmt = nullptr;
+    sqlite3_stmt *settledDeleteKeyStmt = nullptr;
+    sqlite3_stmt *settledDeleteRowidStmt = nullptr;
+    sqlite3_stmt *settledLoadStmt = nullptr;
 
     uint32_t bootId = 0;
     uint32_t bootEpoch = 0;
