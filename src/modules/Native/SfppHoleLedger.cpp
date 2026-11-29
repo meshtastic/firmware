@@ -394,6 +394,16 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
 
 void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs)
 {
+    strikeSource(root, id, peer, nowMs, true);
+}
+
+void HoleLedger::notHeld(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs)
+{
+    strikeSource(root, id, peer, nowMs, false);
+}
+
+void HoleLedger::strikeSource(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs, bool againstPeer)
+{
     Hole *hole = findMutable(root, id);
     if (hole == nullptr)
         return;
@@ -401,7 +411,8 @@ void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t pee
     for (auto &source : hole->sources) {
         if (source.peer == peer && !source.struck) {
             source.struck = true;
-            notePeerStrike(peer, nowMs);
+            if (againstPeer)
+                notePeerStrike(peer, nowMs);
         }
         anyLeft = anyLeft || !source.struck;
     }

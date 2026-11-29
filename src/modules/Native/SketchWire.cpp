@@ -194,6 +194,7 @@ bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type t
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST:
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE:
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST:
+    case kNotHeldType:
         return true;
     default:
         return false; // includes the retired item provide (9) and retention checkpoint (12)
@@ -301,6 +302,14 @@ bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameI
     return writeShortIds(ids, out);
 }
 
+bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass)
+{
+    out = meshtastic_StoreForwardPlusPlus_init_default;
+    out.sfpp_message_type = kNotHeldType;
+    writeScope(out, contentClass);
+    return writeShortIds(ids, out);
+}
+
 bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out)
 {
     out = meshtastic_StoreForwardPlusPlus_init_default;
@@ -333,7 +342,8 @@ bool parseScope(const meshtastic_StoreForwardPlusPlus &in, Scope &out)
 bool parseShortIds(const meshtastic_StoreForwardPlusPlus &in, ShortIdList &out)
 {
     if (in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST &&
-        in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+        in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE &&
+        in.sfpp_message_type != kNotHeldType)
         return false;
     if (!parseScope(in, out.scope))
         return false;

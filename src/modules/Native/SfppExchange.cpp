@@ -1380,6 +1380,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     list.ids.erase(std::unique(list.ids.begin(), list.ids.end()), list.ids.end());
 
     const uint32_t ownW = configuredWindowHours() * 60 * 60;
+    std::vector<pinsketch::Element> notHeld;
     for (pinsketch::Element wanted : list.ids) {
         // Already queued for this requester: do not duplicate it, just refresh the entry.
         if (enumRequesterHasQueued(mp.from, wanted))
@@ -1430,14 +1431,51 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             served = true;
         }
 
-        if (served)
+        if (served) {
             noteServed(root, wanted, 0, mp.from);
-        else if (!withheld)
-            LOG_WARN("StoreForwardpp item request for an unknown short ID 0x%08x", wanted);
+        } else {
+            notHeld.push_back(wanted); // unknown, a content-less hole, or withheld from this requester
+            if (!withheld)
+                LOG_INFO("StoreForwardpp item request for an unknown short ID 0x%08x", wanted);
+        }
+    }
+
+    meshtastic_StoreForwardPlusPlus reply;
+    if (!notHeld.empty() && sfppsr::buildNotHeld(notHeld, reply)) {
+        sfppsr::Scope scope;
+        copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket);
+        queueEnumFrames({reply}, mp.from, mp.from, scope, "not_held", 0, mp.decoded.portnum);
     }
 
     if (anyEnumQueuePending())
         setIntervalFromNow(10); // the first frame goes on the next tick, not after a full drain interval
+}
+
+void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
+{
+    if (mp.to != nodeDB->getNodeNum())
+        return; // only the requester acts on it
+    sfppsr::ShortIdList list;
+    if (!sfppsr::parseShortIds(*t, list) || list.scope.contentClass != sfppsr::kTextClass)
+        return;
+    uint8_t root[SFPP_HASH_SIZE] = {0};
+    if (!rootForPacket(mp, root))
+        return;
+    PullRequest *pull = pullFrom(root, mp.from, false);
+    if (pull == nullptr)
+        return;
+    logEnum("rx", "not_held", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
+    const uint32_t nowMs = Time::getMillis();
+    for (pinsketch::Element id : list.ids) {
+        auto it = std::find(pull->ids.begin(), pull->ids.end(), id);
+        if (it == pull->ids.end())
+            continue;
+        pull->ids.erase(it);
+        pull->byOthers++; // not the source's to deliver: its loss sample counts only what it could serve
+        ledger_.notHeld(root, id, mp.from, nowMs);
+    }
+    if (pull->ids.empty())
+        endPull((size_t)(pull - pulls_.data()), "not_held");
 }
 
 void StoreForwardPlusPlusModule::promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket,

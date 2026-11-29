@@ -72,6 +72,11 @@ bool parseAdvertScope(uint32_t packed, AdvertScope &out);
 uint8_t storeSizeToCode(uint32_t storeSize);
 uint32_t codeToStoreSize(uint8_t code);
 
+// Placeholder type for the "not held" reply until the release wire assigns one: an addressed list
+// of the requested short IDs this archive cannot serve.
+constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kNotHeldType =
+    meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
+
 // One full listing frame.
 constexpr size_t kMaxShortIds = 40;
 
@@ -117,6 +122,8 @@ bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClas
 bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
                       meshtastic_StoreForwardPlusPlus &out, uint32_t youngestAgeS = 0, uint32_t contentClass = kTextClass);
 bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out);
+bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
+                  uint32_t contentClass = kTextClass);
 
 // Parse. False means the message must be discarded without an answer.
 bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out);

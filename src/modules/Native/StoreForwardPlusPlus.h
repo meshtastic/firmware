@@ -149,6 +149,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint8_t advertAnswerRoot[SFPP_HASH_SIZE] = {0};
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
+    // The source cannot serve these IDs: strike it for each without waiting out the pull deadline.
+    void handleNotHeld(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // The overhead this peer declared in its last advert, or UINT32_MAX when none was cached.
     uint32_t peerSignatureOverhead(NodeNum peer) const;
     // Hands a recovered original to the local phone once, when its row is deliverable.

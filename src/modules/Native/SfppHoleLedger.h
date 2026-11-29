@@ -114,6 +114,9 @@ class HoleLedger
     // mismatch). When every source is struck the hole is quarantined.
     void strike(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs);
 
+    // The source said it does not hold this ID: strike it for this hole only, not against the peer.
+    void notHeld(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs);
+
     // A quarantined hole counts as matched when summaries are compared.
     bool quarantined(const uint8_t *root, pinsketch::Element id) const;
 
@@ -139,6 +142,7 @@ class HoleLedger
     uint32_t ageS(const Hole &hole, uint32_t nowMs) const;
     bool evictOne(uint32_t nowMs);
     void sendTo(Hole &hole, SourceTry &source, DueRequest &out);
+    void strikeSource(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs, bool againstPeer);
 
     struct PeerRecord {
         uint32_t peer = 0;

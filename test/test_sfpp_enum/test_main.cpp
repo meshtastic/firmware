@@ -1486,7 +1486,8 @@ void test_oversizedItemRequestIsRefused()
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 }
 
-// An object request for a short ID that the bucket does not hold serves nothing and stores nothing.
+// An object request for a short ID the archive does not hold serves no object; it is answered with a
+// not-held reply naming the ID.
 void test_unknownShortIdRequestServesNothing()
 {
     ingestAuthority(8);
@@ -1509,7 +1510,12 @@ void test_unknownShortIdRequestServesNothing()
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
 
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
-    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // queued, never a burst
+    std::vector<meshtastic_MeshPacket> reply = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, reply.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, decodeSfpp(reply[0]).sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, reply[0].to);
+    TEST_ASSERT_TRUE(containsId(listedIds(reply), 0xDEADBEEF));
 }
 
 // --- advert and drain robustness ---
@@ -6044,6 +6050,31 @@ void test_evicted_row_is_not_advertised_and_opens_no_hole()
     TEST_ASSERT_NULL(follower->testLedger().find(root, evicted));
 }
 
+// A requester told "not held" strikes that source for the ID at once and, with no other source,
+// quarantines the hole instead of waiting out the pull deadline.
+void test_not_held_reply_strikes_the_source_at_once()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    constexpr pinsketch::Element kGhost = 0x0BADBEEF;
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, kGhost, AUTHORITY_NODE, 0, Time::getMillis()));
+
+    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request[0]));
+    std::vector<meshtastic_MeshPacket> reply = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, reply.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, decodeSfpp(reply[0]).sfpp_message_type);
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, reply[0]));
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, kGhost));
+    TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, Time::getMillis())); // not a strike against the peer
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6221,6 +6252,7 @@ void setup()
     RUN_TEST(test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears);
     RUN_TEST(test_refused_serve_send_does_not_consume_the_serve_window);
     RUN_TEST(test_evicted_row_is_not_advertised_and_opens_no_hole);
+    RUN_TEST(test_not_held_reply_strikes_the_source_at_once);
     sqlite3_shutdown();
     exit(UNITY_END());
 }
