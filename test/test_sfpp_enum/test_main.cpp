@@ -4815,7 +4815,8 @@ void test_oversized_collision_probe_is_quarantined()
     buildFollowerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    TEST_ASSERT_TRUE(insertExtraRow(dirB, 0x0BADC0DE)); // held only here: lists agree, checksums cannot
+    // A second object behind one of the authority's short IDs, held only here: lists agree, checksums cannot.
+    TEST_ASSERT_TRUE(insertExtraRow(dirB, shortIdFor(ingested[0].id, ingested[0].text)));
 
     const meshtastic_MeshPacket advert = runAuthorityOnce();
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
@@ -6228,6 +6229,30 @@ void test_request_for_a_verified_hole_reads_an_empty_blob_safely()
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
 }
 
+// A peer whose listing is a strict subset of our window is simply behind us: no collision probe, no
+// re-fetch of objects we hold, and no strike against it.
+void test_subset_peer_listing_is_not_a_collision()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    ingestOn(follower, FOLLOWER_NODE, 0x61000003, "follower extra"); // the follower holds one more
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, typeOf(listing[0]));
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, provides.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+
+    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
+    TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
+    TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, Time::getMillis()));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6411,6 +6436,7 @@ void setup()
     RUN_TEST(test_reply_larger_than_the_budget_completes_across_the_rollover);
     RUN_TEST(test_lost_frame_is_reasked_within_two_pacer_slots);
     RUN_TEST(test_request_for_a_verified_hole_reads_an_empty_blob_safely);
+    RUN_TEST(test_subset_peer_listing_is_not_a_collision);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

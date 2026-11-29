@@ -627,7 +627,11 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
     std::vector<pinsketch::Element> advertised;
     store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, advertised, nullptr, true);
     std::sort(advertised.begin(), advertised.end());
+    advertised.erase(std::unique(advertised.begin(), advertised.end()), advertised.end());
     if (!std::includes(advertised.begin(), advertised.end(), listed.begin(), listed.end()))
+        return;
+    // We hold servable objects the peer did not list: it is behind us, not hiding a collision.
+    if (advertised.size() != listed.size())
         return;
     if (!promoted.empty()) {
         // A promotion the peer's checksum does not confirm is a collision: undo it and fetch the peer's object.
@@ -922,7 +926,7 @@ bool StoreForwardPlusPlusModule::summaryMatchesPeer(const uint8_t *root, NodeNum
     const uint32_t ownW = configuredWindowHours() * 60 * 60;
     const uint32_t peerW = peerWindowSeconds(known->scope);
     for (uint32_t candidate : {peerW, std::min(ownW, peerW)}) {
-        const AgeWindow window = windowAges(candidate, kTimeMarginS);
+        const AgeWindow window = windowAges(candidate, kTimeMarginS, known->advertShift); // the cut the advert matched
         if (windowMatches(root, window.windowS, window.marginS, known->advertCount, known->advertChecksum))
             return true;
     }
