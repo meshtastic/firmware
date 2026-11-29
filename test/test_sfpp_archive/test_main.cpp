@@ -1730,6 +1730,29 @@ void test_v3StoreIsMovedAside()
         std::remove(f.c_str());
 }
 
+// A store written with the old mapping column name is renamed in place, so its rows survive.
+void test_old_mapping_column_is_renamed_in_place()
+{
+    TEST_ASSERT_TRUE(ingestOneText("kept through the rename"));
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+    delete testSfpp;
+    testSfpp = nullptr;
+
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
+    TEST_ASSERT_EQUAL_INT(
+        SQLITE_OK, sqlite3_exec(db, "ALTER TABLE mappings RENAME COLUMN mapping_type TO chain_type;", nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    testSfpp = new TestSfppModule();
+    TEST_ASSERT_EQUAL(root, mappingRoot());
+
+    StoredRow row;
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
+    TEST_ASSERT_EQUAL_STRING("kept through the rename", row.payload.c_str());
+}
+
 // The content summary is a function of the held objects, not of a local counter or arrival order:
 // two evaluations over the same holding agree.
 void test_content_summary_matches_for_the_same_holding()
@@ -2235,6 +2258,7 @@ void setup()
     RUN_TEST(test_futureLookingAgeIsRejected);
 
     RUN_TEST(test_v3StoreIsMovedAside);
+    RUN_TEST(test_old_mapping_column_is_renamed_in_place);
     RUN_TEST(test_retention_hours_trim_at_the_configured_age);
     RUN_TEST(test_window_summary_spans_content_buckets);
     RUN_TEST(test_window_summary_stops_at_window_and_margin);
