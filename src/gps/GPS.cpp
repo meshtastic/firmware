@@ -2329,8 +2329,21 @@ std::unique_ptr<GPS> GPS::createGps()
     LOG_DEBUG("Use " NMEA_MSG_GXGSA " for 3DFIX and PDOP");
 #endif
 
-    // Make sure the GPS is awake before performing any init.
-    new_gps->up();
+    // Power-saving trackers clear their stored position later in PositionModule.
+    const bool sleepyTracker =
+        config.power.is_power_saving && (config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER ||
+                                         config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER);
+    if (config.position.fixed_position && (localPosition.latitude_i != 0 || localPosition.longitude_i != 0) && !sleepyTracker) {
+        LOG_INFO("Using fixed position; skip GPS probe");
+        new_gps->disable();
+#ifdef PIN_GPS_SWITCH
+        // Only a later switch edge should re-enable the GPS.
+        lastState = digitalRead(PIN_GPS_SWITCH);
+#endif
+    } else {
+        // Make sure the GPS is awake before performing any init.
+        new_gps->up();
+    }
 
 #ifdef PIN_GPS_RESET
     if (GPS_RESET_IN_USE) {
