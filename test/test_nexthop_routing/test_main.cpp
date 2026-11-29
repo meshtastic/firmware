@@ -26,6 +26,9 @@
 #include "mesh/ReliableRouter.h"
 #include "modules/RepeatScalingModule.h"
 #include "modules/RoutingModule.h"
+#if HAS_TRAFFIC_MANAGEMENT
+#include "modules/TrafficManagementModule.h"
+#endif
 #include <cstdio>
 #include <cstring>
 #include <list>
@@ -484,7 +487,14 @@ void setUp(void)
     configureBehaviorChannels();
 }
 
-void tearDown(void) {}
+void tearDown(void)
+{
+#if HAS_TRAFFIC_MANAGEMENT
+    trafficManagementModule = nullptr;
+    moduleConfig.has_traffic_management = false;
+    moduleConfig.traffic_management = meshtastic_ModuleConfig_TrafficManagementConfig_init_zero;
+#endif
+}
 
 // ===========================================================================
 // Group 1 - resolveLastByte (M1)
@@ -1408,6 +1418,28 @@ void test_event_mode_hop_behavior(void)
 }
 #endif
 
+#if HAS_TRAFFIC_MANAGEMENT
+void test_opaque_relay_applies_tmm_unknown_threshold(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    moduleConfig.has_traffic_management = true;
+    moduleConfig.traffic_management = meshtastic_ModuleConfig_TrafficManagementConfig_init_zero;
+    moduleConfig.traffic_management.unknown_packet_threshold = 1;
+    TrafficManagementModule::s_testNowMs = 3600000;
+    TrafficManagementModule tmm;
+    trafficManagementModule = &tmm;
+
+    meshtastic_MeshPacket p1 = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    meshtastic_MeshPacket p2 = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p2.id = 0x0BADF00E; // distinct id so opaque dedup does not drop it
+
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p1));
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&p2));
+    TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT32(1, tmm.getStats().unknown_packet_drops);
+}
+#endif
+
 // ===========================================================================
 // Group 6 - perhapsCancelDupe transport gating for ROUTER_LATE and CLIENT_BASE
 //
@@ -1596,6 +1628,9 @@ void setup()
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
+#if HAS_TRAFFIC_MANAGEMENT
+    RUN_TEST(test_opaque_relay_applies_tmm_unknown_threshold);
+#endif
 
     int result = UNITY_END();
     airTimeFixture.reset();

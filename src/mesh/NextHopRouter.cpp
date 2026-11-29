@@ -62,6 +62,12 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
         return false;
     }
 
+#if HAS_TRAFFIC_MANAGEMENT
+    // Opaque frames never reach modules, so the unknown-packet threshold has to be applied here.
+    if (trafficManagementModule && trafficManagementModule->shouldDropOpaque(*p))
+        return false;
+#endif
+
     meshtastic_MeshPacket *relay = packetPool.allocCopy(*p);
     if (!relay)
         return false;
