@@ -134,17 +134,21 @@ void lateInitVariant()
 
     // Charger: 1S LiPo, 4.20 V (4.00 V in the warm region), on-board 10 kOhm NTC (ADCNTCRSEL reset value).
     // The charge current may only change with the charger disabled (Product Specification 6.2.3), and the charger
-    // is enabled only once every setting is in. No retry: after a failed write, this boot leaves the charger off.
-    const bool chargerOk =
-        npm1300Write(BCHARGER_BCHGENABLECLR, 1) && npm1300Write(BCHARGER_BCHGISETMSB, NPM1300_CHARGE_CURRENT_MA / 4) &&
-        npm1300Write(BCHARGER_BCHGISETLSB, (NPM1300_CHARGE_CURRENT_MA / 2) & 1) && npm1300Write(BCHARGER_BCHGVTERM, VTERM_4V20) &&
-        npm1300Write(BCHARGER_BCHGVTERMR, VTERM_4V00) && npm1300Write(BCHARGER_BCHGENABLESET, 1);
+    // is enabled only once every setting is in. No retry. A failed write after the disable leaves the charger off
+    // until the next boot. If the disable itself fails, the charger's state is unknown: an MCU-only reset does not
+    // reset the PMIC, so it may still be charging with the previous boot's settings.
+    const bool chargerDisabled = npm1300Write(BCHARGER_BCHGENABLECLR, 1);
+    const bool chargerOk = chargerDisabled && npm1300Write(BCHARGER_BCHGISETMSB, NPM1300_CHARGE_CURRENT_MA / 4) &&
+                           npm1300Write(BCHARGER_BCHGISETLSB, (NPM1300_CHARGE_CURRENT_MA / 2) & 1) &&
+                           npm1300Write(BCHARGER_BCHGVTERM, VTERM_4V20) && npm1300Write(BCHARGER_BCHGVTERMR, VTERM_4V00) &&
+                           npm1300Write(BCHARGER_BCHGENABLESET, 1);
 
     if (gnssOk && vbusOk && chargerOk)
         LOG_INFO("nPM1300: GNSS rail 3.3 V on GPIO0, USB input 500 mA, charger on at %d mA", NPM1300_CHARGE_CURRENT_MA);
     else
         LOG_WARN("nPM1300 (0x%x) did not acknowledge a write: GNSS rail %s, USB input limit %s, charger %s", NPM1300_ADDR,
-                 gnssOk ? "set" : "NOT set", vbusOk ? "set" : "NOT set", chargerOk ? "on" : "NOT enabled");
+                 gnssOk ? "set" : "NOT set", vbusOk ? "set" : "NOT set",
+                 chargerOk ? "on" : (chargerDisabled ? "off" : "state unknown"));
 
     new Npm1300VbusWatch(!vbusOk);
 }
