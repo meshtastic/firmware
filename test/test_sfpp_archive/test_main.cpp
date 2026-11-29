@@ -779,7 +779,7 @@ void setUp(void)
     portduino_config.sfpp_db_path = dbDir + "/";
     portduino_config.sfpp_enabled = true;
     portduino_config.sfpp_hops = 3;
-    portduino_config.sfpp_steal_port = false;
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
     portduino_config.sfpp_channel_stats = false;
     portduino_config.sfpp_retention_hours = 48;
     portduino_config.sfpp_window_hours = 24;

@@ -160,6 +160,13 @@ struct commandSensorConfig {
     float scale = 1.0f;
 };
 
+// Which port SF++ uses. aware sends on its own port but accepts the stolen text port too.
+enum sfpp_steal_port_mode {
+    SFPP_STEAL_PORT_NO = 0,
+    SFPP_STEAL_PORT_YES = 1,
+    SFPP_STEAL_PORT_AWARE = 2,
+};
+
 extern struct portduino_config_struct {
     // Lora
     std::map<lora_module_enum, std::string> loraModules = {{use_simradio, "sim"},  {use_autoconf, "auto"}, {use_rf95, "RF95"},
@@ -345,7 +352,8 @@ extern struct portduino_config_struct {
     // Store and Forward++
     std::string sfpp_db_path = "/var/lib/meshtasticd/";
     bool sfpp_enabled = false;
-    bool sfpp_steal_port = false;
+    sfpp_steal_port_mode sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    bool sfpp_sign_frames = true;
     int sfpp_hops = 3;
     sfpp_repair_mode sfpp_repair = SFPP_REPAIR_SKETCH;
     uint32_t sfpp_enum_interval = 60;    // minutes between advert ticks, enum only
@@ -840,7 +848,11 @@ extern struct portduino_config_struct {
             out << YAML::Key << "Enabled" << YAML::Value << sfpp_enabled;
             out << YAML::Key << "DBPath" << YAML::Value << sfpp_db_path;
             out << YAML::Key << "Hops" << YAML::Value << sfpp_hops;
-            out << YAML::Key << "StealPort" << YAML::Value << sfpp_steal_port;
+            out << YAML::Key << "StealPort" << YAML::Value
+                << (sfpp_steal_port == SFPP_STEAL_PORT_YES     ? "yes"
+                    : sfpp_steal_port == SFPP_STEAL_PORT_AWARE ? "aware"
+                                                               : "no");
+            out << YAML::Key << "SignFrames" << YAML::Value << sfpp_sign_frames;
             out << YAML::Key << "Repair" << YAML::Value << (sfpp_repair == SFPP_REPAIR_SKETCH ? "sketch" : "enum");
             out << YAML::Key << "EnumInterval" << YAML::Value << sfpp_enum_interval;
             out << YAML::Key << "EnumDrainMs" << YAML::Value << sfpp_enum_drain_ms;
@@ -885,3 +897,25 @@ extern struct portduino_config_struct {
     }
 #endif // !ARCH_PORTDUINO_WASM
 } portduino_config;
+
+// SF++ sends on its own port, or on the text-compressed port when it steals it. In aware mode it
+// sends on its own port but still recognises both.
+inline meshtastic_PortNum sfppSendPort()
+{
+    return portduino_config.sfpp_steal_port == SFPP_STEAL_PORT_YES ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
+                                                                   : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+}
+
+inline bool isSfppPort(meshtastic_PortNum portnum)
+{
+    switch (portduino_config.sfpp_steal_port) {
+    case SFPP_STEAL_PORT_YES:
+        return portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+    case SFPP_STEAL_PORT_AWARE:
+        return portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP ||
+               portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+    case SFPP_STEAL_PORT_NO:
+    default:
+        return portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    }
+}

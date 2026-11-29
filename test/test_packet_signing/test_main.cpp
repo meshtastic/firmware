@@ -49,6 +49,10 @@
 #include "modules/NodeInfoModule.h"
 #include "modules/RoutingModule.h"
 #include "mqtt/MQTT.h"
+#if ARCH_PORTDUINO
+#include "modules/Native/SketchWire.h"
+#include "platform/portduino/PortduinoGlue.h"
+#endif
 #include <ErriezCRC32.h>
 #include <cstdio>
 #include <cstring>
@@ -417,6 +421,10 @@ void tearDown(void)
     // suppression-window cases drive; the region and the AirTime swap are C14's duty-cycle setup.
     Time::useRealClock();
     Time::resetMonotonicForTests();
+#if ARCH_PORTDUINO
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    portduino_config.sfpp_sign_frames = true;
+#endif
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
     initRegion();
     if (c14SavedAirTime) {
@@ -1069,6 +1077,67 @@ void test_sfpp_unicast_is_signed(void)
     TEST_ASSERT_EQUAL_MESSAGE(XEDDSA_SIGNATURE_SIZE, p.decoded.xeddsa_signature.size, "an addressed SF++ frame must be signed");
     TEST_ASSERT_TRUE(p.xeddsa_signed);
 }
+
+#if ARCH_PORTDUINO
+static meshtastic_MeshPacket sfppItemRequestOn(meshtastic_PortNum port)
+{
+    meshtastic_StoreForwardPlusPlus request;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({7}, request));
+    meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, port, 0);
+    p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
+                                                &meshtastic_StoreForwardPlusPlus_msg, &request);
+    TEST_ASSERT_GREATER_THAN(0, p.decoded.payload.size);
+    return p;
+}
+
+// An addressed SF++ frame is signed under Strict on every port the node treats as SF++.
+void test_sfpp_addressed_frames_are_signed_on_each_recognised_port(void)
+{
+    struct Case {
+        sfpp_steal_port_mode mode;
+        meshtastic_PortNum port;
+    };
+    const Case cases[] = {
+        {SFPP_STEAL_PORT_NO, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP},
+        {SFPP_STEAL_PORT_YES, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP},
+        {SFPP_STEAL_PORT_AWARE, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP},
+        {SFPP_STEAL_PORT_AWARE, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP},
+    };
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, pub);
+    mockNodeDB->addNode(REMOTE_NODE);
+
+    for (const Case &c : cases) {
+        setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
+        portduino_config.sfpp_steal_port = c.mode;
+        portduino_config.sfpp_sign_frames = true;
+        meshtastic_MeshPacket p = sfppItemRequestOn(c.port);
+        TEST_ASSERT_EQUAL_MESSAGE(DECODE_SUCCESS, roundTrip(&p), "an addressed SF++ frame must be accepted under Strict");
+        TEST_ASSERT_EQUAL_MESSAGE(XEDDSA_SIGNATURE_SIZE, p.decoded.xeddsa_signature.size,
+                                  "an addressed SF++ frame the mode recognises must be signed");
+        TEST_ASSERT_TRUE(p.xeddsa_signed);
+    }
+}
+
+// SignFrames off: an addressed SF++ frame is never signed.
+void test_sfpp_addressed_frames_stay_unsigned_when_signing_is_off(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED);
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    portduino_config.sfpp_sign_frames = false;
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, pub);
+    mockNodeDB->addNode(REMOTE_NODE);
+
+    meshtastic_MeshPacket p = sfppItemRequestOn(meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(&p));
+    TEST_ASSERT_EQUAL_MESSAGE(0, p.decoded.xeddsa_signature.size, "SignFrames off must not sign an addressed SF++ frame");
+}
+#endif
 
 void test_B7_infrastructure_port_signing_matrix(void)
 {
@@ -2762,6 +2831,10 @@ void setup()
     RUN_TEST(test_B5_preset_signature_on_local_packet_cleared);
     RUN_TEST(test_B6_rich_shape_sweep_no_deadband);
     RUN_TEST(test_sfpp_unicast_is_signed);
+#if ARCH_PORTDUINO
+    RUN_TEST(test_sfpp_addressed_frames_are_signed_on_each_recognised_port);
+    RUN_TEST(test_sfpp_addressed_frames_stay_unsigned_when_signing_is_off);
+#endif
     RUN_TEST(test_B7_infrastructure_port_signing_matrix);
     RUN_TEST(test_B8_licensed_broadcast_and_unicast_are_signed);
     RUN_TEST(test_B9_licensed_unicast_never_uses_pki_encryption);

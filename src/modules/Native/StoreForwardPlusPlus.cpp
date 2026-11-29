@@ -26,10 +26,7 @@
 static uint8_t sfppLiveAuthClass(const meshtastic_MeshPacket &mp);
 
 StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
-    : ProtobufModule("StoreForwardpp",
-                     portduino_config.sfpp_steal_port ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
-                                                      : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP,
-                     &meshtastic_StoreForwardPlusPlus_msg),
+    : ProtobufModule("StoreForwardpp", sfppSendPort(), &meshtastic_StoreForwardPlusPlus_msg),
       concurrency::OSThread("StoreForwardpp")
 {
     uint8_t derived[SFPP_HASH_SIZE] = {0};
@@ -197,9 +194,7 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
         return ProcessMessage::CONTINUE;
     }
 
-    const meshtastic_PortNum sfppPort = portduino_config.sfpp_steal_port ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
-                                                                         : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
-    if (mp.decoded.portnum == sfppPort) {
+    if (isSfppPort(mp.decoded.portnum)) {
         meshtastic_StoreForwardPlusPlus scratch;
         if (pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, meshtastic_StoreForwardPlusPlus_fields,
                                  &scratch))

@@ -1269,10 +1269,15 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             const bool strictPolicy = config.security.packet_signature_policy ==
                                       meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
             const bool hamInPlaceOfPki = owner.is_licensed && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP;
+            const bool sfppSignable =
+#if ARCH_PORTDUINO
+                portduino_config.sfpp_sign_frames && isSfppPort(p->decoded.portnum);
+#else
+                p->decoded.portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+#endif
             const bool signableDestination = hamInPlaceOfPki || isBroadcast(p->to) ||
                                              p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
-                                             p->decoded.portnum == meshtastic_PortNum_POSITION_APP ||
-                                             p->decoded.portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+                                             p->decoded.portnum == meshtastic_PortNum_POSITION_APP || sfppSignable;
             if (signingPolicy && !channels.isAEADEnabled(p->channel) && !p->pki_encrypted && signableDestination &&
                 p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP) {
                 if (signedDataFits(&p->decoded)) {

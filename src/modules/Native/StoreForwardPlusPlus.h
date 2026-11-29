@@ -17,6 +17,7 @@
 #include "SketchIndex.h"
 #include "SketchWire.h"
 #include "mesh/generated/meshtastic/storeforward.pb.h"
+#include "platform/portduino/PortduinoGlue.h"
 
 #include <deque>
 #include <string>
@@ -72,9 +73,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         // An undecoded packet has no portnum; only the channel stats count it.
         if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
             return portduino_config.sfpp_channel_stats;
-        if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP ||
-            p->decoded.portnum == (portduino_config.sfpp_steal_port ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
-                                                                    : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP)) {
+        if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP || isSfppPort(p->decoded.portnum)) {
             return true;
         }
         return false;

@@ -208,7 +208,9 @@ class TestSfppModule : public StoreForwardPlusPlusModule
     using StoreForwardPlusPlusModule::handleReceived;
     using StoreForwardPlusPlusModule::handleReceivedProtobuf;
     using StoreForwardPlusPlusModule::runOnce;
+    using StoreForwardPlusPlusModule::wantPacket;
 
+    meshtastic_PortNum registeredPort() const { return ourPortNum; }
     bool promiscuous() const { return isPromiscuous; }
 
     ProcessMessage ingest(const meshtastic_MeshPacket &mp, const meshtastic_MeshPacket *encrypted)
@@ -1212,7 +1214,8 @@ void setUp(void)
 
     portduino_config.sfpp_enabled = true;
     portduino_config.sfpp_hops = 3;
-    portduino_config.sfpp_steal_port = false;
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    portduino_config.sfpp_sign_frames = true;
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
     portduino_config.sfpp_enum_interval = 1;
     portduino_config.sfpp_enum_drain_ms = 2000;
@@ -5125,6 +5128,143 @@ void test_strict_archive_declares_signed_only()
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(runAuthorityOnce()).signature_overhead);
 }
 
+// The module registers the port it sends SF++ on: its own, or the text-compressed port when stealing.
+void test_steal_port_modes_register_the_send_port()
+{
+    struct Case {
+        sfpp_steal_port_mode mode;
+        meshtastic_PortNum port;
+    };
+    const Case cases[] = {
+        {SFPP_STEAL_PORT_NO, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP},
+        {SFPP_STEAL_PORT_YES, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP},
+        {SFPP_STEAL_PORT_AWARE, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP},
+    };
+    for (const Case &c : cases) {
+        portduino_config.sfpp_steal_port = c.mode;
+        TestSfppModule *module = new TestSfppModule();
+        TEST_ASSERT_EQUAL(c.port, module->registeredPort());
+        delete module;
+    }
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
+// The helper recognises exactly the ports each mode receives on.
+void test_steal_port_modes_recognise_their_ports()
+{
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    TEST_ASSERT_TRUE(isSfppPort(meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP));
+    TEST_ASSERT_FALSE(isSfppPort(meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP));
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
+    TEST_ASSERT_FALSE(isSfppPort(meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP));
+    TEST_ASSERT_TRUE(isSfppPort(meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP));
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+    TEST_ASSERT_TRUE(isSfppPort(meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP));
+    TEST_ASSERT_TRUE(isSfppPort(meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP));
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
+// aware wants packets on both ports so the stolen-port frames still reach the module; yes wants
+// only port 7 and no only port 35.
+void test_steal_port_modes_want_only_their_ports()
+{
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    const meshtastic_PortNum own = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    const meshtastic_PortNum stolen = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    p.decoded.portnum = own;
+    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+    p.decoded.portnum = stolen;
+    TEST_ASSERT_FALSE(authority->wantPacket(&p));
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
+    p.decoded.portnum = own;
+    TEST_ASSERT_FALSE(authority->wantPacket(&p));
+    p.decoded.portnum = stolen;
+    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+    p.decoded.portnum = own;
+    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+    p.decoded.portnum = stolen;
+    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
+// A mode accepts an addressed SF++ frame only on the ports it recognises.
+void test_steal_port_modes_accept_frames_only_on_their_ports()
+{
+    ingestAuthority(1);
+    const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
+    struct Case {
+        sfpp_steal_port_mode mode;
+        meshtastic_PortNum port;
+        bool accepted;
+    };
+    const Case cases[] = {
+        {SFPP_STEAL_PORT_NO, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, true},
+        {SFPP_STEAL_PORT_NO, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP, false},
+        {SFPP_STEAL_PORT_YES, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP, true},
+        {SFPP_STEAL_PORT_YES, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, false},
+        {SFPP_STEAL_PORT_AWARE, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, true},
+        {SFPP_STEAL_PORT_AWARE, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP, true},
+    };
+    for (const Case &c : cases) {
+        portduino_config.sfpp_steal_port = c.mode;
+        takeSent();
+        meshtastic_MeshPacket request = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id);
+        request.decoded.portnum = c.port;
+        request.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        meshtastic_MeshPacket encrypted = request;
+        encrypted.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(request, &encrypted));
+        Time::setTestMillis(Time::getMillis() + 2000);
+        authority->runOnce();
+        bool served = false;
+        for (const auto &p : takeSent())
+            served = served || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
+        TEST_ASSERT_EQUAL_MESSAGE(c.accepted, served, "a mode accepts SF++ only on its own ports");
+    }
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
+// In aware mode port 7 also carries ordinary compressed text; a payload that does not decode as
+// SF++ is left alone, never filed or answered.
+void test_aware_leaves_a_non_sfpp_port_7_payload_alone()
+{
+    ingestAuthority(1);
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+    meshtastic_MeshPacket junk = meshtastic_MeshPacket_init_zero;
+    junk.from = FOLLOWER_NODE;
+    junk.to = AUTHORITY_NODE;
+    junk.id = 0x7A7A;
+    junk.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    junk.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    junk.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+    junk.decoded.payload.size = 8;
+    memset(junk.decoded.payload.bytes, 0xFF, junk.decoded.payload.size);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    takeSent();
+    meshtastic_MeshPacket encrypted = junk;
+    encrypted.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(junk, &encrypted));
+    Time::setTestMillis(Time::getMillis() + 2000);
+    authority->runOnce();
+    for (const auto &p : takeSent())
+        TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
+    std::vector<pinsketch::Element> held;
+    TEST_ASSERT_TRUE(readAllShortIds(dirA, held));
+    TEST_ASSERT_EQUAL_UINT(1, held.size()); // only the ingested text
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
 // A recovered original whose inner XEdDSA signature verifies against the origin's authoritative key
 // is stored as verified, whatever the frame claimed about its origin.
 void test_recoveredSignedOriginalIsVerified()
@@ -5827,6 +5967,11 @@ void setup()
     RUN_TEST(test_unanswered_advert_request_leaves_the_cooldown_free);
     RUN_TEST(test_declared_pacing_counts_queued_requesters);
     RUN_TEST(test_strict_archive_declares_signed_only);
+    RUN_TEST(test_steal_port_modes_register_the_send_port);
+    RUN_TEST(test_steal_port_modes_recognise_their_ports);
+    RUN_TEST(test_steal_port_modes_want_only_their_ports);
+    RUN_TEST(test_steal_port_modes_accept_frames_only_on_their_ports);
+    RUN_TEST(test_aware_leaves_a_non_sfpp_port_7_payload_alone);
     RUN_TEST(test_recoveredSignedOriginalIsVerified);
     RUN_TEST(test_recoveredUnsignedOriginalIsUnsigned);
     RUN_TEST(test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal);

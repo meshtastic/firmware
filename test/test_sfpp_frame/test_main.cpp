@@ -129,7 +129,11 @@ void setUp(void)
     portduino_config.sfpp_max_ids_per_frame = 40;
     portduino_config.sfpp_item_body_max = sfppframe::kMaxFrameBodyBytes;
 }
-void tearDown(void) {}
+void tearDown(void)
+{
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+    portduino_config.sfpp_sign_frames = true;
+}
 
 // --- Hash contract ---
 
@@ -506,6 +510,32 @@ void test_itemBodyMaxSplitsAndReassembles()
     TEST_ASSERT_TRUE(replay.ciphertext == data);
 }
 
+// StealPort takes no/yes/aware and still accepts the old booleans; SignFrames defaults on and can
+// be turned off.
+void test_stealPortAndSignFramesConfig()
+{
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
+    TEST_ASSERT_TRUE(portduino_config.sfpp_sign_frames);
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: yes\n  SignFrames: false\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_YES, portduino_config.sfpp_steal_port);
+    TEST_ASSERT_FALSE(portduino_config.sfpp_sign_frames);
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: aware\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_AWARE, portduino_config.sfpp_steal_port);
+    TEST_ASSERT_TRUE(portduino_config.sfpp_sign_frames); // reset to the default when absent
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: no\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: true\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_YES, portduino_config.sfpp_steal_port);
+
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: false\n"));
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -539,6 +569,7 @@ void setup()
 
     RUN_TEST(test_default_frames_change_only_by_the_age_encoding);
     RUN_TEST(test_itemBodyMaxSplitsAndReassembles);
+    RUN_TEST(test_stealPortAndSignFramesConfig);
 
     exit(UNITY_END());
 }
