@@ -186,14 +186,20 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
     slot->lastUsedMs = now;
 }
 
-// What one more requester would see: the drain, shared round-robin with every requester already queued.
+// What one more requester would see: the drain shared round-robin with every requester already
+// queued, or the serve window's fair share, whichever is slower.
 uint32_t StoreForwardPlusPlusModule::perRequesterIntervalMs() const
 {
     uint32_t active = 0;
     for (const auto &entry : enumTxQueues)
         if (!entry.queue.empty())
             active++;
-    return enumDrainIntervalMs() * (active + 1);
+    const uint32_t requesters = active + 1; // the requester that asked has not queued yet
+    const uint64_t roundRobinMs = (uint64_t)enumDrainIntervalMs() * requesters;
+    const uint32_t fairShare = std::max<uint32_t>(1, kServeWindowFrames / requesters);
+    const uint64_t fairShareMs = (uint64_t)kServeWindowMs / fairShare;
+    const uint64_t interval = std::max(roundRobinMs, fairShareMs);
+    return interval > UINT32_MAX ? UINT32_MAX : (uint32_t)interval;
 }
 
 bool StoreForwardPlusPlusModule::drainOneEnumFrame()

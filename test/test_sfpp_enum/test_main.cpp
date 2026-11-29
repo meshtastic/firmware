@@ -1471,7 +1471,7 @@ void test_lostItemFrameIsRetried()
     TEST_ASSERT_EQUAL_UINT(1, lost.size());
     // Do not deliver it; the follower still wants the object.
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 40000).size());            // past the deadline: failed
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 170000).size());           // past the deadline: failed
     std::vector<meshtastic_MeshPacket> retries = stepPuller(follower, FOLLOWER_NODE, 30000); // the backoff ends
     TEST_ASSERT_EQUAL_UINT(1, retries.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retries[0]).sfpp_message_type);
@@ -2788,7 +2788,7 @@ void test_overheard_item_cancels_the_in_flight_request()
     overheard.to = FOLLOWER2_NODE; // served to another requester
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, overheard));
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 45000).size());            // past the deadline: failed
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 240000).size());           // past the deadline: failed
     std::vector<meshtastic_MeshPacket> retries = stepPuller(follower, FOLLOWER_NODE, 30000); // the backoff ends
     TEST_ASSERT_EQUAL_UINT(1, retries.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retries[0]).sfpp_message_type);
@@ -4378,7 +4378,7 @@ void test_ledger_launches_only_a_due_hole()
     TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
 
     // The listing never arrives: past the progress deadline the request fails and backs off 30 s.
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 170 * 1000).size());
     TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, follower->testLedger().find(root, kListingHole)->state);
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 20 * 1000).size());
@@ -4430,7 +4430,7 @@ void test_stalled_exchange_suspends_and_resumes_with_frames()
     TEST_ASSERT_TRUE(deliveredOne);
     TEST_ASSERT_EQUAL_UINT32(before + 1, readBucket(dirB, kBucket).count);
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 90 * 1000).size()); // stalled, backing off
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 360 * 1000).size()); // stalled, backing off
     TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
     TEST_ASSERT_EQUAL_UINT(3, follower->testLedger().size());
     TEST_ASSERT_EQUAL_UINT32(before + 1, readBucket(dirB, kBucket).count); // kept, not abandoned
@@ -4822,12 +4822,16 @@ void test_unanswered_advert_request_leaves_the_cooldown_free()
     TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
 }
 
-// The declared pacing is what one more requester would see: the drain shared round-robin with every
-// requester already queued, not the bare drain.
+// The declared pacing is the larger of the drain shared round-robin with the queued requesters and
+// the serve window's per-requester fair share (30 frames per 10 min). At the default 2 s drain the
+// fair share binds; at 20 s the round robin does.
 void test_declared_pacing_counts_queued_requesters()
 {
     ingestAuthority(3);
-    TEST_ASSERT_EQUAL_UINT32(2000, authority->testPerRequesterIntervalMs());
+    TEST_ASSERT_EQUAL_UINT32(20000, authority->testPerRequesterIntervalMs()); // 10 min / 30 frames, not the 2 s drain
+
+    portduino_config.sfpp_enum_drain_ms = 20000;
+    TEST_ASSERT_EQUAL_UINT32(20000, authority->testPerRequesterIntervalMs());
 
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest(
@@ -4840,7 +4844,7 @@ void test_declared_pacing_counts_queued_requesters()
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
-    TEST_ASSERT_EQUAL_UINT32(2 * 2000, authority->testPerRequesterIntervalMs());
+    TEST_ASSERT_EQUAL_UINT32(2 * 20000, authority->testPerRequesterIntervalMs());
 
     // The advert an archive sends while serving declares the shared interval, not the bare drain.
     takeSent();
@@ -4849,8 +4853,13 @@ void test_declared_pacing_counts_queued_requesters()
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     sfppsr::Advert advert;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(sent[0]), advert));
-    TEST_ASSERT_EQUAL_UINT8(sfppsr::drainToPacingCode(2 * 2000), advert.storeScope.pacingCode);
-    TEST_ASSERT_NOT_EQUAL(sfppsr::drainToPacingCode(2000), advert.storeScope.pacingCode);
+    TEST_ASSERT_EQUAL_UINT8(sfppsr::drainToPacingCode(2 * 20000), advert.storeScope.pacingCode);
+    TEST_ASSERT_NOT_EQUAL(sfppsr::drainToPacingCode(20000), advert.storeScope.pacingCode);
+
+    // Above the top class the code saturates at 128 s, so the declaration is a lower bound.
+    portduino_config.sfpp_enum_drain_ms = 200000;
+    TEST_ASSERT_EQUAL_UINT32(2 * 200000, authority->testPerRequesterIntervalMs());
+    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(authority->testPerRequesterIntervalMs()));
 }
 
 // A Strict archive declares signed-only in its advert, and a follower keeps what each peer declared.
