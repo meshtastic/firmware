@@ -3550,6 +3550,27 @@ void test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown()
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
 }
 
+// A requester refused under serve-once that asks again has missed the overheard copy (bench T22: it
+// otherwise waited out the whole cooldown and read the archive as stalled), so its second ask is served.
+void test_requester_refused_under_serve_once_is_served_when_it_asks_again()
+{
+    portduino_config.sfpp_serve_cooldown_s = 900;
+    ingestAuthority(3);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
+    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // the first ask: its neighbour's copy should do
+    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4)); // asked again: it did not hear that copy
+    requestOneItemFrom(UNKNOWN_NODE, root, ids[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // a third requester is still refused once
+}
+
 // One listing per window per cooldown: the listing is broadcast, so a second requester's listing
 // request for the same window inside the cooldown queues nothing.
 void test_windowListedForOneRequesterIsNotListedAgainInTheCooldown()
@@ -5226,6 +5247,7 @@ void setup()
     RUN_TEST(test_item_frame_with_a_bucket_is_refused);
     RUN_TEST(test_item_frame_with_an_advert_field_is_refused);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
+    RUN_TEST(test_requester_refused_under_serve_once_is_served_when_it_asks_again);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);
     RUN_TEST(test_quietArchiveAdvertisesASketchSizedToItsWindow);
     RUN_TEST(test_decodeKnownToExceedTheSketchIsSkipped);
