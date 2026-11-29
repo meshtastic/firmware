@@ -5326,6 +5326,33 @@ void test_held_object_is_served_to_a_zero_declaring_requester()
     TEST_ASSERT_TRUE(itemFrame);
 }
 
+// A requester whose advert the holder never heard - a stranger, or one forgotten across a restart -
+// has no cached declaration. It is treated as signed-only, so a held row stays withheld; only a
+// cached 0 unlocks it.
+void test_held_object_is_withheld_without_a_cached_declaration()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestText(authority, SENDER_NODE, BASE_ID, "unheard held");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy(); // a fresh store, as after a restart: no peer scopes cached
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
+    TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID)); // held_undispensable
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, follower->testPeerSignatureOverhead(FOLLOWER2_NODE));
+
+    TEST_ASSERT_TRUE(
+        deliver(follower, FOLLOWER_NODE, itemRequestTo(FOLLOWER2_NODE, FOLLOWER_NODE, shortIdFor(BASE_ID, "unheard held"))));
+    takeSent();
+    Time::setTestMillis(Time::getMillis() + 2000);
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    follower->runOnce();
+    for (const auto &p : takeSent())
+        TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
+    TEST_ASSERT_EQUAL_UINT32(1, follower->testServeWithheldCount());
+}
+
 // Only text is archived so far: a listing or item request for another class is not answered.
 void test_request_for_another_class_is_not_served()
 {
@@ -5723,6 +5750,7 @@ void setup()
     RUN_TEST(test_verified_copy_replaces_held_and_is_delivered);
     RUN_TEST(test_held_object_is_withheld_from_a_signed_only_requester);
     RUN_TEST(test_held_object_is_served_to_a_zero_declaring_requester);
+    RUN_TEST(test_held_object_is_withheld_without_a_cached_declaration);
     RUN_TEST(test_hole_takes_its_listing_pages_age);
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_request_for_another_class_is_not_served);
