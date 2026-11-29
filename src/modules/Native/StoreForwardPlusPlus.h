@@ -142,6 +142,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t advertAnswerMs = 0; // last advert sent in answer to a request
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
+    // The overhead this peer declared in its last advert, or UINT32_MAX when none was cached.
+    uint32_t peerSignatureOverhead(NodeNum peer) const;
     // Hands a recovered original to the local phone once, when its row is deliverable.
     void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay);
 

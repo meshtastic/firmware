@@ -692,6 +692,14 @@ static bool sfppRecoveredData(ChannelIndex index, const sfppframe::Replay &repla
     return pb_decode_from_bytes(plain, plainLen, &meshtastic_Data_msg, &data);
 }
 
+uint32_t StoreForwardPlusPlusModule::peerSignatureOverhead(NodeNum peer) const
+{
+    for (const auto &entry : enumPeerScopes)
+        if (entry.peer == peer)
+            return entry.signatureOverhead;
+    return UINT32_MAX; // no declaration cached: not a 0-declaring peer
+}
+
 void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay)
 {
     meshtastic_Data data = meshtastic_Data_init_zero;
@@ -782,7 +790,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass, authState,
                                      &becameDeliverable))
         return;
-    if (becameDeliverable && (authClass == SfppStore::AuthVerified || authClass == SfppStore::AuthAead))
+    if (becameDeliverable)
         deliverRecovered(mp.channel, replay);
     for (auto &entry : pulls_)
         if (isNew && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0 &&
@@ -1304,8 +1312,15 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
         rows.erase(std::remove_if(rows.begin(), rows.end(),
                                   [&](const SfppStore::ObjectRow &row) { return store_.rowAge(row.time).age > ownW; }),
                    rows.end());
-        const bool served = !rows.empty();
+        bool served = false;
+        bool withheld = false;
         for (const auto &row : rows) {
+            if (row.authState == SfppStore::AuthStateHole)
+                continue; // verified hole: the content is gone
+            if (row.authState == SfppStore::AuthStateHeld && sfppStrictPolicy() && peerSignatureOverhead(mp.from) != 0) {
+                withheld = true;
+                continue;
+            }
             const uint32_t to = row.to;
             const uint32_t from = row.from;
             const uint32_t id = row.id;
@@ -1320,11 +1335,12 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket);
             // Addressed to the requester; every other archive on the channel overhears and files them.
             queueItemFrames(frames, mp.from, mp.from, scope, wanted);
+            served = true;
         }
 
         if (served)
             noteServed(root, wanted, 0, mp.from);
-        else
+        else if (!withheld)
             LOG_WARN("StoreForwardpp item request for an unknown short ID 0x%08x", wanted);
     }
 

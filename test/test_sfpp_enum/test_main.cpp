@@ -4943,6 +4943,21 @@ meshtastic_MeshPacket advertRequestTo(NodeNum to)
     return p;
 }
 
+meshtastic_MeshPacket itemRequestTo(NodeNum from, NodeNum to, pinsketch::Element id, uint8_t channel = 0)
+{
+    meshtastic_StoreForwardPlusPlus req;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({id}, req));
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = from;
+    p.to = to;
+    p.channel = channel;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
+    return p;
+}
+
 // An advert request addressed to one archive is answered by that archive only, not by every archive
 // that overhears it.
 void test_addressed_advert_request_is_answered_only_by_its_archive()
@@ -5161,6 +5176,25 @@ void test_strict_receiver_holds_unsigned_recovered()
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
 }
 
+// A Compatible receiver has no held state: it delivers a recovered unsigned original as before.
+void test_compatible_receiver_delivers_unsigned_recovered()
+{
+    ingestText(authority, SENDER_NODE, BASE_ID, "compatible unsigned");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    drainPhoneQueue();
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    TEST_ASSERT_EQUAL_INT(0, storedAuthState(dirB, BASE_ID)); // active
+    const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, phone.size());
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, phone[0].decoded.portnum);
+    TEST_ASSERT_EQUAL_STRING_LEN("compatible unsigned", (const char *)phone[0].decoded.payload.bytes, 19);
+}
+
 // The opt-in Strict-only policy discards the content but keeps the hash, so the summary still matches
 // and the ID is never requested again.
 void test_verified_hole_counts_matched_and_is_not_requested()
@@ -5228,6 +5262,65 @@ void test_verified_copy_replaces_held_and_is_delivered()
     const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
     TEST_ASSERT_EQUAL_UINT(1, phone.size());
     TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, phone[0].decoded.portnum);
+}
+
+// A Strict holder withholds a held row from a requester whose cached advert declared signed-only.
+void test_held_object_is_withheld_from_a_signed_only_requester()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestText(authority, SENDER_NODE, BASE_ID, "withheld held");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
+    TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+
+    TEST_ASSERT_TRUE(
+        deliver(follower, FOLLOWER_NODE, itemRequestTo(AUTHORITY_NODE, FOLLOWER_NODE, shortIdFor(BASE_ID, "withheld held"))));
+    takeSent();
+    Time::setTestMillis(Time::getMillis() + 2000);
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    follower->runOnce();
+    const std::vector<meshtastic_MeshPacket> sent = takeSent();
+    for (const auto &p : sent)
+        TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
+}
+
+// A 0-declaring requester may fetch the held row.
+void test_held_object_is_served_to_a_zero_declaring_requester()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestText(authority, SENDER_NODE, BASE_ID, "served held");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
+    TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID));
+
+    // Cache a 0 declaration for the requester while the advert is built under Compatible.
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
+    meshtastic_MeshPacket zeroAdvert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, zeroAdvert));
+    TEST_ASSERT_EQUAL_UINT32(0, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+
+    TEST_ASSERT_TRUE(
+        deliver(follower, FOLLOWER_NODE, itemRequestTo(AUTHORITY_NODE, FOLLOWER_NODE, shortIdFor(BASE_ID, "served held"))));
+    takeSent();
+    Time::setTestMillis(Time::getMillis() + 2000);
+    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    follower->runOnce();
+    bool itemFrame = false;
+    for (const auto &p : takeSent())
+        itemFrame = itemFrame || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
+    TEST_ASSERT_TRUE(itemFrame);
 }
 
 // Only text is archived so far: a listing or item request for another class is not answered.
@@ -5622,8 +5715,11 @@ void setup()
     RUN_TEST(test_recoveredOriginalWithUnknownKeyIsUnverifiable);
     RUN_TEST(test_recoveredAeadOriginalIsAead);
     RUN_TEST(test_strict_receiver_holds_unsigned_recovered);
+    RUN_TEST(test_compatible_receiver_delivers_unsigned_recovered);
     RUN_TEST(test_verified_hole_counts_matched_and_is_not_requested);
     RUN_TEST(test_verified_copy_replaces_held_and_is_delivered);
+    RUN_TEST(test_held_object_is_withheld_from_a_signed_only_requester);
+    RUN_TEST(test_held_object_is_served_to_a_zero_declaring_requester);
     RUN_TEST(test_hole_takes_its_listing_pages_age);
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_request_for_another_class_is_not_served);
