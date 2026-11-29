@@ -1746,7 +1746,9 @@ void test_old_mapping_column_is_renamed_in_place()
     sqlite3_close(db);
 
     testSfpp = new TestSfppModule();
-    TEST_ASSERT_EQUAL(root, mappingRoot());
+    const std::vector<uint8_t> after = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, after.size());
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(root.data(), after.data(), root.size());
 
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
