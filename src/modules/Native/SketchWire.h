@@ -25,14 +25,14 @@ namespace sfppsr
 
 // The derivation of hash, short-ID width, checksum domain and content bucket. A receiver discards a
 // version it does not implement; zero is invalid, not a default.
-constexpr uint32_t kDerivationVersion = 3; // 2: no bucket on the wire; 3: no root either
+constexpr uint32_t kDerivationVersion = 4; // 2: no bucket on the wire; 3: no root; 4: per content class
 
 // The largest sketch an advert may carry: a whole window in one frame.
 constexpr size_t kMaxSketchCapacity = 48;
 constexpr size_t kMaxSketchBytes = 4 * kMaxSketchCapacity;
 
 // The advert's own schema version, packed into the scope's low three bits. Zero is not a version.
-constexpr uint8_t kAdvertSchemaVersion = 2; // 2: no root on the wire
+constexpr uint8_t kAdvertSchemaVersion = 3; // 2: no root on the wire; 3: wider store size, pacing class
 
 // What an archive declares about its store: the schema it speaks, how long it retains, how much of
 // that retention the advert covers, and how many objects it holds.
@@ -40,12 +40,22 @@ struct AdvertScope {
     uint8_t version = kAdvertSchemaVersion;
     uint8_t retentionHours = 0;
     uint8_t windowEighths = 0;
-    uint16_t storeSize = 0;
+    uint32_t storeSize = 0;
+    uint8_t pacingCode = 0; // 0 unknown; c >= 1 serves at most one frame per 250 ms << c to a requester
 };
 
-// One 19-bit varint: bits 0-2 version, 3-9 retention hours, 10-12 window in eighths of the
-// retention (0 = all), 13-18 store size as a 3+3-bit minifloat.
-constexpr uint32_t kAdvertScopeMask = (1u << 19) - 1;
+// One 23-bit varint: bits 0-2 version, 3-9 retention hours, 10-12 window in eighths of the retention
+// (0 = all), 13-19 store size as a 4+3-bit minifloat, 20-22 pacing class.
+constexpr uint32_t kAdvertScopeMask = (1u << 23) - 1;
+
+// The pacing class for a drain interval, rounded up so the declared interval is never shorter.
+uint8_t drainToPacingCode(uint32_t drainMs);
+uint32_t pacingCodeToDrainMs(uint8_t code);
+
+// Content classes are portnums; the text class is the default and is never written on the wire.
+constexpr uint32_t kTextClass = 1;
+// Bit in archived_classes for a class, or 0 for one outside the fixed table.
+uint32_t archivedClassBit(uint32_t contentClass);
 
 // The whole-window set has no bucket index. Requests, listings and item frames carry none on the
 // wire; this reserved value names the whole window in memory only.
@@ -54,10 +64,10 @@ constexpr uint32_t kWholeSetBucket = 0xFFFFFFFFu;
 uint32_t packAdvertScope(const AdvertScope &scope);
 bool parseAdvertScope(uint32_t packed, AdvertScope &out);
 
-// The store-size minifloat: code 0-7 is 0-7 exactly, then (8 + mantissa) << (exponent - 1), so
-// 0-15 is exact and the steps are at most one eighth to a maximum of 960.
+// The store-size minifloat: code 0-7 is 0-7 exactly, then (8 + mantissa) << (exponent - 1); 0-15 is
+// exact and the steps are at most one eighth, to a maximum of 245,760.
 uint8_t storeSizeToCode(uint32_t storeSize);
-uint16_t codeToStoreSize(uint8_t code);
+uint32_t codeToStoreSize(uint8_t code);
 
 // One full listing frame.
 constexpr size_t kMaxShortIds = 40;
@@ -72,6 +82,7 @@ struct Scope {
     uint8_t rootPrefix[32] = {0};
     size_t rootPrefixLen = 0;
     uint32_t bucket = 0;
+    uint32_t contentClass = kTextClass;
 };
 
 struct Advert {
@@ -82,6 +93,7 @@ struct Advert {
     pinsketch::Sketch sketch;
     uint8_t frameIndex = 0;
     uint8_t frameTotal = 1;
+    uint32_t archivedClasses = 1; // bit 0, text, when absent
 };
 
 struct ShortIdList {
@@ -89,14 +101,18 @@ struct ShortIdList {
     std::vector<pinsketch::Element> ids;
     uint8_t frameIndex = 0;
     uint8_t frameTotal = 1;
+    uint32_t youngestAgeS = 0; // on a listing page, the age of its youngest object; 0 unknown
 };
 
 // Build. Each returns false rather than emitting a message that would be rejected on arrival.
-bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out);
-bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out);
-bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out);
+bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out,
+                       uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1);
+bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
+                      uint32_t contentClass = kTextClass);
+bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);
 bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
-                      meshtastic_StoreForwardPlusPlus &out);
+                      meshtastic_StoreForwardPlusPlus &out, uint32_t youngestAgeS = 0, uint32_t contentClass = kTextClass);
+bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out);
 
 // Parse. False means the message must be discarded without an answer.
 bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out);
@@ -107,7 +123,10 @@ bool parseScope(const meshtastic_StoreForwardPlusPlus &in, Scope &out);
 // types 0-6 that arrive carrying them, which is the other half of the overloading guard.
 bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg);
 
-// True for the six set-reconciliation types.
+// The class an advert request asks for; false when malformed.
+bool parseAdvertRequest(const meshtastic_StoreForwardPlusPlus &in, uint32_t &contentClass);
+
+// True for the set-reconciliation types.
 bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type type);
 
 } // namespace sfppsr

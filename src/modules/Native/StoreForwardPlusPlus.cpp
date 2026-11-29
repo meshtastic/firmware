@@ -233,6 +233,9 @@ bool StoreForwardPlusPlusModule::handleReceivedProtobuf(const meshtastic_MeshPac
         case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST:
             handleItemRequest(mp, t);
             break;
+        case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST:
+            handleAdvertRequest(mp, t);
+            break;
         case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME:
             handleItemFrame(mp, t);
             break;

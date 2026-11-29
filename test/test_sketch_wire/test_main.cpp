@@ -1,4 +1,5 @@
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
+#include "modules/Native/SfppFrame.h"
 #include "modules/Native/SketchWire.h"
 
 #include <unity.h>
@@ -245,22 +246,25 @@ static sfppsr::AdvertScope someScope()
     s.retentionHours = 48;
     s.windowEighths = 4;
     s.storeSize = 192;
+    s.pacingCode = 6;
     return s;
 }
 
-void test_scope_packs_the_19_bit_layout()
+void test_scope_packs_the_23_bit_layout()
 {
     const uint32_t packed = sfppsr::packAdvertScope(someScope());
 
-    // Version 2 in bits 0-2, retention 48 in 3-9, window 4 in 10-12, store size code 44 in 13-18.
-    TEST_ASSERT_EQUAL_HEX32(0x59182u, packed);
+    // Version 3 in bits 0-2, retention 48 in 3-9, window 4 in 10-12, store size code 44 in 13-19,
+    // pacing class 6 in 20-22.
+    TEST_ASSERT_EQUAL_HEX32(0x659183u, packed);
 
     sfppsr::AdvertScope heard;
     TEST_ASSERT_TRUE(sfppsr::parseAdvertScope(packed, heard));
     TEST_ASSERT_EQUAL_UINT8(sfppsr::kAdvertSchemaVersion, heard.version);
     TEST_ASSERT_EQUAL_UINT8(48, heard.retentionHours);
     TEST_ASSERT_EQUAL_UINT8(4, heard.windowEighths);
-    TEST_ASSERT_EQUAL_UINT16(192, heard.storeSize);
+    TEST_ASSERT_EQUAL_UINT32(192, heard.storeSize);
+    TEST_ASSERT_EQUAL_UINT8(6, heard.pacingCode);
 }
 
 void test_scope_version_zero_is_invalid()
@@ -297,9 +301,9 @@ void test_scope_retention_and_window_ranges()
     scope.retentionHours = 0;
     TEST_ASSERT_FALSE(sfppsr::parseAdvertScope(sfppsr::packAdvertScope(scope), heard));
 
-    // Nothing above the nineteen bits belongs to the schema.
+    // Nothing above the twenty-three bits belongs to the schema.
     const uint32_t packed = sfppsr::packAdvertScope(someScope());
-    TEST_ASSERT_FALSE(sfppsr::parseAdvertScope(packed | (1u << 19), heard));
+    TEST_ASSERT_FALSE(sfppsr::parseAdvertScope(packed | (1u << 23), heard));
     TEST_ASSERT_FALSE(sfppsr::parseAdvertScope(packed | (1u << 31), heard));
 }
 
@@ -309,18 +313,84 @@ void test_store_size_minifloat_is_exact_to_fifteen()
         TEST_ASSERT_EQUAL_UINT16(size, sfppsr::codeToStoreSize(sfppsr::storeSizeToCode(size)));
 }
 
-void test_store_size_minifloat_steps_to_nine_sixty()
+void test_store_size_minifloat_steps_to_the_largest_code()
 {
-    TEST_ASSERT_EQUAL_UINT16(960, sfppsr::codeToStoreSize(63));
-    TEST_ASSERT_EQUAL_UINT8(63, sfppsr::storeSizeToCode(960));
-    TEST_ASSERT_EQUAL_UINT8(63, sfppsr::storeSizeToCode(2000)); // clamped to the largest code
+    TEST_ASSERT_EQUAL_UINT32(245760, sfppsr::codeToStoreSize(127));
+    TEST_ASSERT_EQUAL_UINT8(127, sfppsr::storeSizeToCode(245760));
+    TEST_ASSERT_EQUAL_UINT8(127, sfppsr::storeSizeToCode(1000000));                         // clamped to the largest code
+    TEST_ASSERT_EQUAL_UINT32(2048, sfppsr::codeToStoreSize(sfppsr::storeSizeToCode(2000))); // within an eighth
 
-    uint16_t previous = sfppsr::codeToStoreSize(0);
-    for (uint8_t code = 1; code < 64; code++) {
-        const uint16_t size = sfppsr::codeToStoreSize(code);
-        TEST_ASSERT_GREATER_THAN_UINT16(previous, size);
+    uint32_t previous = sfppsr::codeToStoreSize(0);
+    for (uint8_t code = 1; code < 128; code++) {
+        const uint32_t size = sfppsr::codeToStoreSize(code);
+        TEST_ASSERT_GREATER_THAN_UINT32(previous, size);
         previous = size;
     }
+}
+
+// The pacing class rounds a drain interval up, so a server never declares itself faster than it is.
+void test_pacing_class_rounds_the_drain_up()
+{
+    TEST_ASSERT_EQUAL_UINT32(0, sfppsr::pacingCodeToDrainMs(0)); // unknown
+    TEST_ASSERT_EQUAL_UINT8(1, sfppsr::drainToPacingCode(100));
+    TEST_ASSERT_EQUAL_UINT8(3, sfppsr::drainToPacingCode(2000));
+    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(20000)); // 32 s, the slowest class
+    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(60000));
+    for (uint32_t drain : {100u, 500u, 1500u, 2000u, 9000u, 20000u})
+        TEST_ASSERT_TRUE(sfppsr::pacingCodeToDrainMs(sfppsr::drainToPacingCode(drain)) >= drain || drain > 32000);
+}
+
+// Text is the absent content class on every message, so a text-only archive pays nothing for classes;
+// another class round-trips, and the archived-class mask names the fixed table.
+void test_content_class_is_absent_for_text_and_round_trips()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(msg));
+    TEST_ASSERT_EQUAL_UINT32(0, msg.content_class);
+    Scope scope;
+    TEST_ASSERT_TRUE(sfppsr::parseScope(msg, scope));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kTextClass, scope.contentClass);
+
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({7, 9}, msg, 67));
+    TEST_ASSERT_EQUAL_UINT32(67, msg.content_class);
+    ShortIdList list;
+    TEST_ASSERT_TRUE(sfppsr::parseShortIds(msg, list));
+    TEST_ASSERT_EQUAL_UINT32(67, list.scope.contentClass);
+
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
+    TEST_ASSERT_EQUAL_UINT32(0, msg.archived_classes);
+    Advert heard;
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(1, heard.archivedClasses);
+    const uint32_t mask = sfppsr::archivedClassBit(1) | sfppsr::archivedClassBit(67);
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg, sfppsr::kTextClass, mask));
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(mask, heard.archivedClasses);
+    TEST_ASSERT_EQUAL_UINT32(0, sfppsr::archivedClassBit(35)); // outside the table: requestable, not advertised
+}
+
+void test_advert_request_round_trips_its_class()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildAdvertRequest(3, msg));
+    uint32_t contentClass = 0;
+    TEST_ASSERT_TRUE(sfppsr::parseAdvertRequest(msg, contentClass));
+    TEST_ASSERT_EQUAL_UINT32(3, contentClass);
+    TEST_ASSERT_TRUE(sfppsr::buildAdvertRequest(sfppsr::kTextClass, msg));
+    TEST_ASSERT_TRUE(sfppsr::parseAdvertRequest(msg, contentClass));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kTextClass, contentClass);
+}
+
+// A listing page carries its youngest object's age; one past the 14-bit range is refused.
+void test_listing_page_carries_its_youngest_age()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide({5, 6, 7}, 0, 1, msg, 3600));
+    ShortIdList list;
+    TEST_ASSERT_TRUE(sfppsr::parseShortIds(msg, list));
+    TEST_ASSERT_EQUAL_UINT32(sfppframe::decodeAge14(sfppframe::encodeAge14(3600)), list.youngestAgeS);
+    msg.age = sfppframe::kMaxAge14 + 1;
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, list));
 }
 
 // An advert carrying the old per-bucket shape sets sr_version and puts a content count in field 9.
@@ -504,12 +574,16 @@ void setup()
     RUN_TEST(test_fieldsBelongingToAnotherTypeAreRefused);
 
     // Packed advert scope
-    RUN_TEST(test_scope_packs_the_19_bit_layout);
+    RUN_TEST(test_scope_packs_the_23_bit_layout);
     RUN_TEST(test_scope_version_zero_is_invalid);
     RUN_TEST(test_scope_retention_and_window_ranges);
     RUN_TEST(test_anUnknownScopeVersionIsRefused);
     RUN_TEST(test_store_size_minifloat_is_exact_to_fifteen);
-    RUN_TEST(test_store_size_minifloat_steps_to_nine_sixty);
+    RUN_TEST(test_store_size_minifloat_steps_to_the_largest_code);
+    RUN_TEST(test_pacing_class_rounds_the_drain_up);
+    RUN_TEST(test_content_class_is_absent_for_text_and_round_trips);
+    RUN_TEST(test_advert_request_round_trips_its_class);
+    RUN_TEST(test_listing_page_carries_its_youngest_age);
     RUN_TEST(test_largest_advert_sketch_fits_one_payload);
     RUN_TEST(test_advert_scope_round_trips_in_field_nine);
     RUN_TEST(test_legacy_bucket_advert_is_not_parseable);

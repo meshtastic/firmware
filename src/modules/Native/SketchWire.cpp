@@ -1,4 +1,5 @@
 #include "SketchWire.h"
+#include "SfppFrame.h"
 
 #include "platform/portduino/PortduinoGlue.h"
 
@@ -17,24 +18,24 @@ size_t maxShortIdsPerFrame()
     return configured;
 }
 
-uint16_t codeToStoreSize(uint8_t code)
+uint32_t codeToStoreSize(uint8_t code)
 {
-    const uint8_t exponent = (code >> 3) & 0x7u;
+    const uint8_t exponent = (code >> 3) & 0xFu;
     const uint8_t mantissa = code & 0x7u;
     if (exponent == 0)
         return mantissa;
-    return (uint16_t)((8u + mantissa) << (exponent - 1));
+    return (8u + mantissa) << (exponent - 1);
 }
 
 uint8_t storeSizeToCode(uint32_t storeSize)
 {
-    const uint16_t largest = codeToStoreSize(63);
+    const uint32_t largest = codeToStoreSize(127);
     if (storeSize >= largest)
-        return 63;
+        return 127;
 
     uint8_t best = 0;
     uint32_t bestDistance = UINT32_MAX;
-    for (uint8_t code = 0; code < 64; code++) {
+    for (uint8_t code = 0; code < 128; code++) {
         const uint32_t value = codeToStoreSize(code);
         const uint32_t distance = value > storeSize ? value - storeSize : storeSize - value;
         if (distance < bestDistance) {
@@ -49,10 +50,34 @@ uint8_t storeSizeToCode(uint32_t storeSize)
     return best;
 }
 
+uint8_t drainToPacingCode(uint32_t drainMs)
+{
+    for (uint8_t code = 1; code < 7; code++)
+        if (pacingCodeToDrainMs(code) >= drainMs)
+            return code;
+    return 7;
+}
+
+uint32_t pacingCodeToDrainMs(uint8_t code)
+{
+    return code == 0 ? 0 : 250u << code;
+}
+
+uint32_t archivedClassBit(uint32_t contentClass)
+{
+    static const uint32_t table[] = {1, 3,  4, 67,
+                                     8, 10, 66}; // text, position, nodeinfo, telemetry, waypoint, detection, range test
+    for (uint32_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+        if (table[i] == contentClass)
+            return 1u << i;
+    return 0;
+}
+
 uint32_t packAdvertScope(const AdvertScope &scope)
 {
     return ((uint32_t)scope.version & 0x7u) | (((uint32_t)scope.retentionHours & 0x7Fu) << 3) |
-           (((uint32_t)scope.windowEighths & 0x7u) << 10) | (((uint32_t)storeSizeToCode(scope.storeSize) & 0x3Fu) << 13);
+           (((uint32_t)scope.windowEighths & 0x7u) << 10) | (((uint32_t)storeSizeToCode(scope.storeSize) & 0x7Fu) << 13) |
+           (((uint32_t)scope.pacingCode & 0x7u) << 20);
 }
 
 bool parseAdvertScope(uint32_t packed, AdvertScope &out)
@@ -68,7 +93,8 @@ bool parseAdvertScope(uint32_t packed, AdvertScope &out)
     if (scope.retentionHours == 0)
         return false;
     scope.windowEighths = (packed >> 10) & 0x7u;
-    scope.storeSize = codeToStoreSize((packed >> 13) & 0x3Fu);
+    scope.storeSize = codeToStoreSize((packed >> 13) & 0x7Fu);
+    scope.pacingCode = (packed >> 20) & 0x7u;
     out = scope;
     return true;
 }
@@ -76,9 +102,15 @@ bool parseAdvertScope(uint32_t packed, AdvertScope &out)
 namespace
 {
 
-void writeScope(meshtastic_StoreForwardPlusPlus &out)
+void writeScope(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass)
 {
     out.sr_version = kDerivationVersion;
+    out.content_class = contentClass == kTextClass ? 0 : contentClass; // text is the absent field
+}
+
+uint32_t readContentClass(const meshtastic_StoreForwardPlusPlus &in)
+{
+    return in.content_class == 0 ? kTextClass : in.content_class;
 }
 
 uint32_t packFrame(uint8_t index, uint8_t total)
@@ -115,6 +147,7 @@ bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
 
     scope = Scope();
     scope.bucket = kWholeSetBucket;
+    scope.contentClass = readContentClass(in);
     return true;
 }
 
@@ -157,6 +190,7 @@ bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type t
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST:
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST:
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE:
+    case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST:
         return true;
     default:
         return false; // includes the retired item provide (9) and retention checkpoint (12)
@@ -168,7 +202,8 @@ bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg)
     return msg.sr_version != 0 || msg.sr_count != 0 || msg.sr_frame != 0 || msg.sr_checksum != 0 || msg.sr_short_ids_count != 0;
 }
 
-bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out)
+bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out,
+                       uint32_t contentClass, uint32_t archivedClasses)
 {
     const uint32_t packed = packAdvertScope(storeScope);
     AdvertScope checked;
@@ -188,6 +223,8 @@ bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summa
     out.sr_checksum = summary.checksum();
     summary.sketch().serialize(out.message.bytes);
     out.message.size = sketchBytes;
+    out.content_class = contentClass == kTextClass ? 0 : contentClass;
+    out.archived_classes = archivedClasses == 1 ? 0 : archivedClasses; // text only is the absent field
     return true;
 }
 
@@ -218,40 +255,62 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
 
     out.scope = Scope();
     out.scope.bucket = kWholeSetBucket;
+    out.scope.contentClass = readContentClass(in);
     out.storeScope = storeScope;
     out.count = in.sr_count;
     out.checksum = in.sr_checksum;
+    out.archivedClasses = in.archived_classes == 0 ? 1 : in.archived_classes;
     return true;
 }
 
-bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out)
+bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass)
 {
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
-    writeScope(out);
+    writeScope(out, contentClass);
     return writeShortIds(ids, out);
 }
 
-bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out)
+bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass)
 {
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST;
-    writeScope(out);
+    writeScope(out, contentClass);
     return true;
 }
 
 bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameIndex, uint8_t frameTotal,
-                      meshtastic_StoreForwardPlusPlus &out)
+                      meshtastic_StoreForwardPlusPlus &out, uint32_t youngestAgeS, uint32_t contentClass)
 {
     if (frameTotal == 0 || frameIndex >= frameTotal)
         return false;
 
     out = meshtastic_StoreForwardPlusPlus_init_default;
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE;
-    writeScope(out);
+    writeScope(out, contentClass);
     if (frameTotal > 1)
         out.sr_frame = packFrame(frameIndex, frameTotal);
+    out.age = sfppframe::encodeAge14(youngestAgeS);
     return writeShortIds(ids, out);
+}
+
+bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out)
+{
+    out = meshtastic_StoreForwardPlusPlus_init_default;
+    out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST;
+    writeScope(out, contentClass);
+    return true;
+}
+
+bool parseAdvertRequest(const meshtastic_StoreForwardPlusPlus &in, uint32_t &contentClass)
+{
+    if (in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST)
+        return false;
+    Scope scope;
+    if (!parseScope(in, scope) || in.sr_short_ids_count != 0 || in.message.size != 0)
+        return false;
+    contentClass = scope.contentClass;
+    return true;
 }
 
 bool parseScope(const meshtastic_StoreForwardPlusPlus &in, Scope &out)
@@ -275,6 +334,9 @@ bool parseShortIds(const meshtastic_StoreForwardPlusPlus &in, ShortIdList &out)
         return false;
     if (!readFrame(in, out.frameIndex, out.frameTotal))
         return false;
+    if (in.age > sfppframe::kMaxAge14)
+        return false;
+    out.youngestAgeS = sfppframe::decodeAge14((uint16_t)in.age);
 
     return readShortIds(in, out.ids);
 }

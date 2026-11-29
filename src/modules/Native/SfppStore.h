@@ -101,8 +101,9 @@ class SfppStore
 
     bool buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS, uint32_t marginS,
                             sfppsr::BucketSummary &out);
+    // agesS, when given, receives each ID's age in seconds, aligned with out.
     bool collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
-                          std::vector<pinsketch::Element> &out);
+                          std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS = nullptr);
     // Held plus settled IDs: the set a summary compares, and the set a hole is measured against.
     void collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                                std::vector<pinsketch::Element> &out);

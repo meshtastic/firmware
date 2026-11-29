@@ -902,9 +902,11 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
 }
 
 bool SfppStore::collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
-                                 std::vector<pinsketch::Element> &out)
+                                 std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS)
 {
     out.clear();
+    if (agesS)
+        agesS->clear();
     sqlite3_reset(windowIdsStmt);
     sqlite3_bind_int(windowIdsStmt, 1, root_hash_len);
     sqlite3_bind_blob(windowIdsStmt, 2, root_hash, root_hash_len, NULL);
@@ -914,9 +916,12 @@ bool SfppStore::collectWindowIds(const uint8_t *root_hash, size_t root_hash_len,
         t.basis = (uint8_t)sqlite3_column_int(windowIdsStmt, 2);
         t.boot_id = (uint32_t)sqlite3_column_int64(windowIdsStmt, 3);
         t.margin = (uint32_t)sqlite3_column_int64(windowIdsStmt, 4);
-        if (!rowWithinWindow(rowAge(t), windowS, marginS))
+        const RowAge age = rowAge(t);
+        if (!rowWithinWindow(age, windowS, marginS))
             continue;
         out.push_back((pinsketch::Element)sqlite3_column_int64(windowIdsStmt, 0));
+        if (agesS)
+            agesS->push_back(age.age);
     }
     sqlite3_reset(windowIdsStmt);
 

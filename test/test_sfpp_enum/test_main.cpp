@@ -69,6 +69,7 @@ constexpr PacketId BASE_ID = 0x1000;
 // Rows older than the shared edge margin take part in a window comparison; fresh rows wait.
 constexpr uint32_t TEST_EPOCH = 1800000000;
 constexpr uint32_t TEST_AGE_S = 600;
+constexpr uint32_t kTestAgeSlackS = 60; // the edge margin and clock steps a stored age may lose
 
 uint32_t agedNow()
 {
@@ -4127,8 +4128,8 @@ void test_refused_item_request_releases_every_hole()
     TEST_ASSERT_EQUAL_UINT(2, decodeSfpp(retry[0]).sr_short_ids_count);
 }
 
-// A listing's first deadline follows the peer's declared store size. The size travels as a minifloat
-// that saturates at 960, so even a claimed 65,535 rows gives 25 pages, well inside the 255-page cap.
+// A listing's first deadline follows the peer's declared store size, but never past the 255 pages a
+// listing can have, however large a size the advert claims.
 void test_listing_deadline_is_capped_at_the_wire_limit()
 {
     ingestAuthority(1);
@@ -4150,7 +4151,7 @@ void test_listing_deadline_is_capped_at_the_wire_limit()
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
 
     TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (960 / 40 + 1 + 1) * 2000 + 30000, follower->testPullDeadline(0));
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (255 + 1) * 2000 + 30000, follower->testPullDeadline(0));
 }
 
 // A frame from the source is progress: it can move a request's deadline later, never sooner.
@@ -4203,6 +4204,113 @@ void test_pull_for_a_root_no_longer_served_is_forgotten()
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
     TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
     TEST_ASSERT_NULL(follower->testLedger().find(root, kListingHole));
+}
+
+// An advert for one unheld object from a hand-built scope, so a test can choose what it declares.
+meshtastic_MeshPacket advertDeclaring(uint32_t storeSize, uint8_t pacingCode)
+{
+    sfppsr::BucketSummary summary(4);
+    summary.add(0x1234, 0x5678);
+    sfppsr::AdvertScope storeScope;
+    storeScope.retentionHours = 48;
+    storeScope.storeSize = storeSize;
+    storeScope.pacingCode = pacingCode;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, summary, msg));
+    meshtastic_MeshPacket advert = meshtastic_MeshPacket_init_zero;
+    advert.from = AUTHORITY_NODE;
+    advert.to = NODENUM_BROADCAST;
+    advert.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    advert.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    advert.decoded.payload.size = pb_encode_to_bytes(advert.decoded.payload.bytes, sizeof(advert.decoded.payload.bytes),
+                                                     &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    return advert;
+}
+
+// A server that declares a slower pace than ours gets a deadline sized to its pace, not ours.
+void test_declared_pacing_lengthens_the_deadline()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advertDeclaring(1, 5))); // 8 s per frame
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000, follower->testPullDeadline(0));
+}
+
+// Listings go out oldest first with each page's youngest age, and a hole starts at that lower bound
+// instead of at zero, so it ages out with the object.
+void test_hole_takes_its_listing_pages_age()
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    followerHearsAdvertMissing(5, 2, root);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, provides.size());
+    TEST_ASSERT_TRUE(decodeSfpp(provides[0]).age != 0);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+
+    const sfppledger::Hole *hole = follower->testLedger().find(root, shortIdFor(ingested[4].id, ingested[4].text));
+    TEST_ASSERT_NOT_NULL(hole);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TEST_AGE_S - kTestAgeSlackS, hole->ageAtSeenS);
+}
+
+// An advert request is answered with one broadcast advert, and not again inside the listing
+// cooldown, whoever asks.
+void test_advert_request_is_answered_once_per_cooldown()
+{
+    portduino_config.sfpp_listing_cooldown_s = 900;
+    ingestAuthority(3);
+    meshtastic_StoreForwardPlusPlus req;
+    TEST_ASSERT_TRUE(sfppsr::buildAdvertRequest(sfppsr::kTextClass, req));
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = FOLLOWER_NODE;
+    p.to = NODENUM_BROADCAST;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
+
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
+    std::vector<meshtastic_MeshPacket> answer = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, answer.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer[0]));
+
+    p.from = FOLLOWER2_NODE;
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    Time::setTestMillis(Time::getMillis() + 901 * 1000);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
+    TEST_ASSERT_EQUAL_UINT(1, takeSent().size());
+}
+
+// Only text is archived so far: a listing or item request for another class is not answered.
+void test_request_for_another_class_is_not_served()
+{
+    ingestAuthority(3);
+    for (bool listing : {true, false}) {
+        meshtastic_StoreForwardPlusPlus req;
+        if (listing)
+            TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(req, 67));
+        else
+            TEST_ASSERT_TRUE(sfppsr::buildItemRequest({shortIdFor(ingested[0].id, ingested[0].text)}, req, 67));
+        req.encapsulated_to = AUTHORITY_NODE;
+        meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+        p.from = FOLLOWER_NODE;
+        p.to = listing ? NODENUM_BROADCAST : AUTHORITY_NODE;
+        p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+        p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
+                                                    &meshtastic_StoreForwardPlusPlus_msg, &req);
+        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
+        uint32_t served = 0;
+        for (int i = 0; i < 4; i++)
+            for (const auto &out : drainAuthorityOne(2000))
+                if (typeOf(out) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
+                    served++;
+        TEST_ASSERT_EQUAL_UINT32(0, served);
+    }
 }
 
 // A source that answers our item request with an object that is not a text under the channel's
@@ -4346,6 +4454,10 @@ void setup()
     RUN_TEST(test_a_frame_never_shortens_a_deadline);
     RUN_TEST(test_dropped_serve_frame_spends_no_budget);
     RUN_TEST(test_pull_for_a_root_no_longer_served_is_forgotten);
+    RUN_TEST(test_declared_pacing_lengthens_the_deadline);
+    RUN_TEST(test_hole_takes_its_listing_pages_age);
+    RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
+    RUN_TEST(test_request_for_another_class_is_not_served);
     RUN_TEST(test_hash_mismatch_strikes_its_source);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);

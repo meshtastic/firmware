@@ -268,7 +268,8 @@ void StoreForwardPlusPlusModule::advertiseWindow(uint8_t *root_hash, size_t root
         storeScope.windowEighths = (uint8_t)eighths;
     }
     const uint32_t storeSize = store_.countCanonObjects(root_hash, root_hash_len);
-    storeScope.storeSize = (uint16_t)(storeSize > 0xFFFF ? 0xFFFF : storeSize);
+    storeScope.storeSize = storeSize;
+    storeScope.pacingCode = sfppsr::drainToPacingCode(enumDrainIntervalMs());
 
     // Build over the window a receiver reconstructs from the scope, not the unquantized config.
     const AgeWindow window = windowAges(peerWindowSeconds(storeScope), kTimeMarginS);
@@ -305,6 +306,8 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
 
+    if (advert.scope.contentClass != sfppsr::kTextClass)
+        return; // only text is archived so far
     rememberPeerScope(mp.from, root, advert.storeScope);
     for (auto &entry : enumPeerScopes) {
         if (entry.peer == mp.from && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
@@ -422,6 +425,8 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
     sfppsr::ShortIdList list;
     if (!sfppsr::parseShortIds(*t, list))
         return;
+    if (list.scope.contentClass != sfppsr::kTextClass)
+        return; // only text is archived so far
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (!rootForPacket(mp, root))
         return;
@@ -435,7 +440,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
-        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs(list.frameTotal - list.frameIndex));
+        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs(list.frameTotal - list.frameIndex, mp.from, root));
     }
     logEnum("rx", "enum_prov", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), list.frameIndex,
             list.frameTotal);
@@ -453,6 +458,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
         page->seenCount = 0;
         memset(page->seen, 0, sizeof(page->seen));
         page->ids.clear();
+        page->ages.clear();
     }
     if (!page) {
         if (listings_.size() >= kListingsMax)
@@ -470,10 +476,12 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
     page->seen[list.frameIndex] = true;
     page->seenCount++;
     page->ids.insert(page->ids.end(), list.ids.begin(), list.ids.end());
+    page->ages.insert(page->ages.end(), list.ids.size(), list.youngestAgeS);
     if (page->seenCount < page->total)
         return;
 
     std::vector<pinsketch::Element> listed = std::move(page->ids);
+    const std::vector<uint32_t> ages = std::move(page->ages);
     listings_.erase(listings_.begin() + (page - listings_.data()));
 
     // A completed listing from a source fills the listing hole, ours or overheard.
@@ -486,7 +494,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
             }
     }
     const bool answeredUs = pull != nullptr;
-    onListingComplete(root, mp.from, listed, answeredUs);
+    onListingComplete(root, mp.from, listed, ages, answeredUs);
     if (answeredUs) {
         for (size_t i = 0; i < pulls_.size(); i++)
             if (pulls_[i].listing && pulls_[i].peer == mp.from && memcmp(pulls_[i].root, root, SFPP_HASH_SIZE) == 0) {
@@ -497,8 +505,19 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
 }
 
 void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed,
-                                                   bool answeredUs)
+                                                   const std::vector<uint32_t> &ages, bool answeredUs)
 {
+    std::vector<std::pair<pinsketch::Element, uint32_t>> listedAge;
+    for (size_t i = 0; i < listed.size() && i < ages.size(); i++)
+        listedAge.push_back({listed[i], ages[i]});
+    std::sort(listedAge.begin(), listedAge.end());
+    auto ageOf = [&](pinsketch::Element id) {
+        auto it = std::lower_bound(listedAge.begin(), listedAge.end(), std::make_pair(id, (uint32_t)0));
+        uint32_t age = 0;
+        for (; it != listedAge.end() && it->first == id; ++it)
+            age = std::max(age, it->second); // every page's youngest age is a lower bound; take the tightest
+        return age;
+    };
     std::sort(listed.begin(), listed.end());
     listed.erase(std::unique(listed.begin(), listed.end()), listed.end());
     const SharedWindow window = sharedWindowWith(peer, root);
@@ -522,9 +541,9 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
     const uint32_t nowMs = Time::getMillis();
     if (!missing.empty()) {
         // An overheard listing waits out the frames served to its requester, which we file as they pass.
-        const uint32_t delayMs = answeredUs ? 0 : pullDeadlineMs((uint32_t)missing.size()) - nowMs;
+        const uint32_t delayMs = answeredUs ? 0 : pullDeadlineMs((uint32_t)missing.size(), peer, root) - nowMs;
         for (pinsketch::Element id : missing)
-            ledger_.noteHole(root, id, peer, 0, nowMs, delayMs);
+            ledger_.noteHole(root, id, peer, ageOf(id), nowMs, delayMs);
         setIntervalFromNow(10);
         return;
     }
@@ -575,7 +594,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
-        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs((uint32_t)pull->ids.size()));
+        pull->deadlineMs = laterDeadline(pull->deadlineMs, pullDeadlineMs((uint32_t)pull->ids.size(), mp.from, root));
     }
 
     sfppsr::Scope logScope;
@@ -707,10 +726,14 @@ bool StoreForwardPlusPlusModule::pullAllowed()
     return txAllowed(true);
 }
 
-// The server paces one frame per drain interval, shared round-robin with another requester.
-uint32_t StoreForwardPlusPlusModule::pullDeadlineMs(uint32_t frames) const
+// One frame per drain interval (the slower of ours and the server's declared pace), shared with another requester.
+uint32_t StoreForwardPlusPlusModule::pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const
 {
-    return Time::getMillis() + 2 * (frames + 1) * enumDrainIntervalMs() + kEnumRetryMs;
+    uint32_t drainMs = enumDrainIntervalMs();
+    for (const auto &entry : enumPeerScopes)
+        if (entry.peer == peer && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0)
+            drainMs = std::max(drainMs, sfppsr::pacingCodeToDrainMs(entry.scope.pacingCode)); // the server's declared pacing
+    return Time::getMillis() + 2 * (frames + 1) * drainMs + kEnumRetryMs;
 }
 
 StoreForwardPlusPlusModule::PullRequest *StoreForwardPlusPlusModule::pullFrom(const uint8_t *root, NodeNum peer, bool listing)
@@ -826,7 +849,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
         for (const auto &entry : enumPeerScopes)
             if (entry.peer == due.peer && memcmp(entry.root, due.root, SFPP_HASH_SIZE) == 0)
                 pages = std::min<uint32_t>(entry.scope.storeSize / sfppsr::maxShortIdsPerFrame() + 1, 255); // wire limit
-        pull.deadlineMs = pullDeadlineMs(pages);
+        pull.deadlineMs = pullDeadlineMs(pages, due.peer, due.root);
         enumLastDrainMs = nowMs;
         pulls_.push_back(pull);
         LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=listing peer=0x%08x", rootHex, due.peer);
@@ -861,7 +884,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
             ledger_.failed(due.root, id, nowMs);
         return;
     }
-    pull.deadlineMs = pullDeadlineMs((uint32_t)pull.ids.size());
+    pull.deadlineMs = pullDeadlineMs((uint32_t)pull.ids.size(), due.peer, due.root);
     enumLastDrainMs = nowMs;
     LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,
              (unsigned)pull.ids.size());
@@ -916,6 +939,8 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     sfppsr::Scope scope;
     if (!sfppsr::parseScope(*t, scope))
         return;
+    if (scope.contentClass != sfppsr::kTextClass)
+        return; // only text is archived so far
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (!rootForPacket(mp, root))
@@ -925,6 +950,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     logEnum("rx", "enum_req", scope, mp.decoded.payload.size, mp.from, -1, 0, 1);
 
     std::vector<pinsketch::Element> ids;
+    std::vector<uint32_t> ages;
     const bool wholeWindow = scope.bucket == sfppsr::kWholeSetBucket;
     bool haveIds = false;
     uint32_t listedWindowS = 0;
@@ -944,14 +970,26 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
             return; // the broadcast listing already went out for another requester
         }
         const AgeWindow window = windowAges(listedWindowS, kTimeMarginS);
-        haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids);
+        haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids, &ages);
     } else {
         haveIds = store_.collectBucketIds(root, SFPP_HASH_SIZE, scope.bucket, ids);
     }
     if (!haveIds)
         return;
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    // Oldest first, so each page's youngest age bounds every object on it closely.
+    std::vector<std::pair<uint32_t, pinsketch::Element>> byAge;
+    for (size_t i = 0; i < ids.size(); i++)
+        byAge.push_back({i < ages.size() ? ages[i] : 0, ids[i]});
+    std::sort(byAge.begin(), byAge.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    ids.clear();
+    ages.clear();
+    for (const auto &entry : byAge) {
+        if (std::find(ids.begin(), ids.end(), entry.second) != ids.end())
+            continue;
+        ids.push_back(entry.second);
+        ages.push_back(entry.first);
+    }
 
     const size_t perFrame = sfppsr::maxShortIdsPerFrame();
     const size_t total = (ids.size() + perFrame - 1) / perFrame;
@@ -963,8 +1001,9 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         const size_t begin = i * perFrame;
         const size_t end = std::min(begin + perFrame, ids.size());
         std::vector<pinsketch::Element> slice(ids.begin() + begin, ids.begin() + end);
+        const uint32_t youngest = ages.empty() ? 0 : ages[end - 1];
         meshtastic_StoreForwardPlusPlus msg;
-        if (!sfppsr::buildEnumProvide(slice, (uint8_t)i, (uint8_t)total, msg))
+        if (!sfppsr::buildEnumProvide(slice, (uint8_t)i, (uint8_t)total, msg, youngest))
             continue;
         frames.push_back(msg);
     }
@@ -977,6 +1016,23 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     }
 }
 
+// Answered with one broadcast advert for the class, at most once per listing cooldown whoever asks.
+void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
+{
+    uint32_t contentClass = 0;
+    if (portduino_config.sfpp_enum_listen_only || !sfppsr::parseAdvertRequest(*t, contentClass))
+        return;
+    if (contentClass != sfppsr::kTextClass)
+        return; // only text is archived so far
+    uint8_t root[SFPP_HASH_SIZE] = {0};
+    if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
+        return;
+    if (advertAnswerMs != 0 && !Throttle::hasElapsed(advertAnswerMs, portduino_config.sfpp_listing_cooldown_s * 1000))
+        return;
+    advertAnswerMs = Time::getMillis();
+    advertiseWindow(root, SFPP_HASH_SIZE);
+}
+
 void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
     if (portduino_config.sfpp_enum_listen_only || mp.to != nodeDB->getNodeNum())
@@ -985,6 +1041,8 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     sfppsr::ShortIdList list;
     if (!sfppsr::parseShortIds(*t, list))
         return;
+    if (list.scope.contentClass != sfppsr::kTextClass)
+        return; // only text is archived so far
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (!rootForPacket(mp, root))

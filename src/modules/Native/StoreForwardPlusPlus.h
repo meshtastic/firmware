@@ -122,7 +122,11 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                          uint32_t windowS, uint32_t marginS);
     void handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    void onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed, bool answeredUs);
+    // ages[i] is a lower bound on listed[i]'s age (its page's youngest object), 0 when unknown.
+    void onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed,
+                           const std::vector<uint32_t> &ages, bool answeredUs);
+    void handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
+    uint32_t advertAnswerMs = 0; // last advert sent in answer to a request
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
 
@@ -139,7 +143,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void pumpLedger();
     void expirePulls();
     void sendDuePull();
-    uint32_t pullDeadlineMs(uint32_t frames) const;
+    uint32_t pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const;
     void finishProbeId(const uint8_t *root, NodeNum peer, pinsketch::Element id);
 
     // Item frames are queued per requester and drained from runOnce() round-robin, so a 32-object
@@ -248,6 +252,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         uint8_t seenCount;
         bool seen[255];
         std::vector<pinsketch::Element> ids;
+        std::vector<uint32_t> ages; // each ID's page's youngest age
         uint32_t heardMs;
     };
     std::vector<ListingAssembly> listings_;
