@@ -925,6 +925,45 @@ void test_B3_local_oversized_broadcast_not_signed(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, p.decoded.xeddsa_signature.size, "oversized broadcast must not be signed");
 }
 
+// B3b: a Strict sender refuses a broadcast it cannot sign instead of sending it unsigned, which
+// every Strict peer would drop. The gate is exact: Data + the 66-byte signature field + the 16-byte
+// header fits at 173 bytes of encoded Data and not at 174.
+void test_B3b_strict_refuses_a_broadcast_it_cannot_sign(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, pub);
+
+    size_t under = 0, at = 0, over = 0;
+    for (size_t n = 1; n <= 232; n++) {
+        meshtastic_MeshPacket probe = makeDecoded(LOCAL_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, n);
+        probe.decoded.has_bitfield = true; // perhapsEncode stamps this on our own packets
+        const size_t base = encodedDataSize(&probe.decoded);
+        if (base == 172)
+            under = n;
+        else if (base == 173)
+            at = n;
+        else if (base == 174)
+            over = n;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(under != 0 && at != 0 && over != 0, "fixture must find the three Data sizes at the gate");
+
+    for (const size_t n : {under, at}) {
+        meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, n);
+        TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NONE, perhapsEncode(&p), "a signable broadcast must still send");
+        TEST_ASSERT_EQUAL_MESSAGE(XEDDSA_SIGNATURE_SIZE, p.decoded.xeddsa_signature.size, "and must be signed");
+        TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, p.which_payload_variant);
+    }
+
+    meshtastic_MeshPacket tooBig = makeDecoded(LOCAL_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, over);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_TOO_LARGE, perhapsEncode(&tooBig),
+                              "Strict must refuse a broadcast its signature cannot cover");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_decoded_tag, tooBig.which_payload_variant,
+                              "a refused packet must not be encrypted or sent");
+}
+
 // B4: F2 regression sweep - every broadcast payload size that fits a LoRa frame unsigned must
 // still be deliverable: signing steps aside exactly when the signed encoding stops fitting,
 // never producing TOO_LARGE (the old heuristic dead-banded payloads 167-168). Because the first
@@ -2718,6 +2757,7 @@ void setup()
     RUN_TEST(test_B1_local_broadcast_is_signed);
     RUN_TEST(test_B2_local_unicast_not_signed);
     RUN_TEST(test_B3_local_oversized_broadcast_not_signed);
+    RUN_TEST(test_B3b_strict_refuses_a_broadcast_it_cannot_sign);
     RUN_TEST(test_B4_all_broadcast_sizes_deliverable_no_deadband);
     RUN_TEST(test_B5_preset_signature_on_local_packet_cleared);
     RUN_TEST(test_B6_rich_shape_sweep_no_deadband);

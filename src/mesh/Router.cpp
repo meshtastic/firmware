@@ -1260,20 +1260,28 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             // NodeInfo, position and SF++ frames are signed even when unicast: they are PKI-excluded, so a signature
             // is their only authentication (and Strict drops them unsigned); a NodeInfo carries the key used for PKI. Ham mode
             // has no PKI, so it signs the unicasts PKI would otherwise cover; an ack carries its ack proof instead (AckProof.h).
-            // A traceroute is never signed: every hop rewrites it. Use the exact encoded size: signing then
-            // failing TOO_LARGE would break packets deliverable unsigned.
+            // A traceroute is never signed: every hop rewrites it. Use the exact encoded size: Balanced
+            // steps aside when the signature does not fit so a deliverable unsigned packet is never
+            // refused; Strict would have every Strict peer drop that unsigned broadcast, so it refuses
+            // with TOO_LARGE instead of sending it.
             const bool signingPolicy = config.security.packet_signature_policy !=
                                        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
+            const bool strictPolicy = config.security.packet_signature_policy ==
+                                      meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
             const bool hamInPlaceOfPki = owner.is_licensed && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP;
             const bool signableDestination = hamInPlaceOfPki || isBroadcast(p->to) ||
                                              p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
                                              p->decoded.portnum == meshtastic_PortNum_POSITION_APP ||
                                              p->decoded.portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
             if (signingPolicy && !channels.isAEADEnabled(p->channel) && !p->pki_encrypted && signableDestination &&
-                p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && signedDataFits(&p->decoded)) {
-                if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
-                    p->decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
-                    LOG_TRACE("XEdDSA signed packet 0x%08x", p->id);
+                p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP) {
+                if (signedDataFits(&p->decoded)) {
+                    if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
+                        p->decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+                        LOG_TRACE("XEdDSA signed packet 0x%08x", p->id);
+                    }
+                } else if (strictPolicy && isBroadcast(p->to)) {
+                    return meshtastic_Routing_Error_TOO_LARGE;
                 }
             }
 #endif

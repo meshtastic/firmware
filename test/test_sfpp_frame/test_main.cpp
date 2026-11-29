@@ -9,6 +9,8 @@
  */
 
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
+#include "mesh/CryptoEngine.h"
+#include "mesh/RadioInterface.h"
 #include "modules/Native/SfppFrame.h"
 #include "platform/portduino/PortduinoGlue.h"
 
@@ -412,6 +414,26 @@ void test_frame_version_three_is_required()
 }
 
 // --- Size bound ---
+
+// A body at the cap still leaves room for the 66-byte signature field and the 16-byte mesh header;
+// one byte more would not fit. The cap is the signature budget, not a second constant.
+void test_bodyAtTheCapStillFitsTheSignatureBudget(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(168, (uint32_t)sfppframe::kMaxFrameBodyBytes);
+
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    data.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    data.payload.size = sfppframe::kMaxFrameBodyBytes;
+    data.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+    size_t encoded = 0;
+    TEST_ASSERT_TRUE(pb_get_encoded_size(&encoded, &meshtastic_Data_msg, &data));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(MAX_LORA_PAYLOAD_LEN, (uint32_t)(encoded + MESHTASTIC_HEADER_LENGTH));
+
+    data.payload.size = sfppframe::kMaxFrameBodyBytes + 1;
+    TEST_ASSERT_TRUE(pb_get_encoded_size(&encoded, &meshtastic_Data_msg, &data));
+    TEST_ASSERT_GREATER_THAN_UINT32(MAX_LORA_PAYLOAD_LEN, (uint32_t)(encoded + MESHTASTIC_HEADER_LENGTH));
+}
+
 void test_everyFrameBodyStaysWithin168Bytes()
 {
     for (size_t len : {40u, 220u, 500u}) {
@@ -507,6 +529,7 @@ void setup()
     RUN_TEST(test_lruEvictsLeastRecentlyUsed);
     RUN_TEST(test_lruIsWrapSafeNearUint32Max);
 
+    RUN_TEST(test_bodyAtTheCapStillFitsTheSignatureBudget);
     RUN_TEST(test_everyFrameBodyStaysWithin168Bytes);
     RUN_TEST(test_oversizedMessageIsRefused);
 

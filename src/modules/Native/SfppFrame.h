@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mesh/CryptoEngine.h"
+#include "mesh/RadioInterface.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
 
 #include <cstddef>
@@ -22,8 +24,13 @@
 namespace sfppframe
 {
 
-// R-sign: encoded body + routing header must leave room for the signature.
-constexpr size_t kMaxFrameBodyBytes = 168;
+// R-sign: the signed Data envelope around one frame body - the portnum field (tag plus one-byte
+// value), the payload field's tag and two-byte length, and the signature field's tag and length.
+// With the 64-byte signature and the 16-byte mesh header this leaves a 168-byte body in the frame.
+constexpr size_t kFrameDataEnvelopeBytes = 2 + 1 + 2 + 2;
+constexpr size_t kMaxFrameBodyBytes =
+    MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - XEDDSA_SIGNATURE_SIZE - kFrameDataEnvelopeBytes;
+static_assert(kMaxFrameBodyBytes == 168, "a signed item frame must use exactly the LoRa payload budget");
 
 // The configured item-frame body limit, clamped to the range the YAML knob accepts.
 constexpr size_t kMinFrameBodyBytes = 48;
