@@ -1062,7 +1062,6 @@ void setUp(void)
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
     portduino_config.sfpp_enum_interval = 1;
     portduino_config.sfpp_enum_drain_ms = 2000;
-    portduino_config.sfpp_scratch_sweep = 5;
     portduino_config.sfpp_enum_listen_only = false;
     // Storm controls off: the cases below pin the per-requester paths; the storm tests turn them on.
     portduino_config.sfpp_serve_cooldown_s = 0;

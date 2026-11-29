@@ -553,9 +553,8 @@ SfppStore::RowAge SfppStore::rowAge(const RowTime &t) const
     return a;
 }
 
-// Restamps rows written by an earlier boot. The age at that boot's last observed second is kept;
-// a known gap is added, and an unknown one only widens the margin. A module restart in the same
-// boot (uptime did not go backwards) keeps its stamps as they are.
+// Restamps an earlier boot's rows: their age at its last second, plus a known gap or a wider
+// margin for an unknown one. A restart within the same boot keeps its stamps.
 void SfppStore::restampPreviousBoot()
 {
     const uint32_t nowUptime = sfppUptimeSecs();
@@ -787,15 +786,6 @@ bool SfppStore::isSettledHash(const uint8_t *root_hash, size_t root_hash_len, co
 {
     for (const auto &row : settled) {
         if (memcmp(row.root, root_hash, root_hash_len) == 0 && memcmp(row.hash, hash, SFPP_HASH_SIZE) == 0)
-            return true;
-    }
-    return false;
-}
-
-bool SfppStore::isSettledShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id) const
-{
-    for (const auto &row : settled) {
-        if (row.id == id && memcmp(row.root, root_hash, root_hash_len) == 0)
             return true;
     }
     return false;

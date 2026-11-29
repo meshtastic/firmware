@@ -137,10 +137,8 @@ void StoreForwardPlusPlusModule::queueEnumFrames(const std::vector<meshtastic_St
     }
     if (slot == nullptr) {
         if (enumTxQueues.size() >= kEnumMaxRequesters) {
-            // A full table still admits a newcomer by reclaiming the slot idle longest, but only when
-            // that slot has nothing left to send: a requester whose frames are merely waiting their
-            // turn is busy, however long it has been quiet. Reclaim only once the empty slot has gone
-            // a whole drain interval without a request from it or a frame to it.
+            // A full table admits a newcomer only by reclaiming an empty slot that has gone a whole
+            // drain interval without a request or a frame; queued frames keep a slot busy.
             auto idle = enumTxQueues.end();
             for (auto it = enumTxQueues.begin(); it != enumTxQueues.end(); ++it) {
                 if (!it->queue.empty())

@@ -20,17 +20,8 @@
 #include <deque>
 #include <string>
 
-/**
- * Store and forward ++ module (content model).
- *
- * The archive stores texts under the root derived from the channel. Each object is filed in the
- * content bucket named by the first byte of its message hash; a bucket is summarised by its short
- * IDs, their XOR checksum and their count.
- *
- * A node advertises a bucket with a scope and summary, fetches the difference from a peer, and
- * stores the missing objects. The store is content-addressed: there is no chain, tip or authority.
- * Only text messages on the primary channel are archived.
- */
+// Store and forward ++: archives keep a channel's recent broadcast texts and reconcile them by
+// advertising a sketch of their window; a hole ledger schedules every request for what is missing.
 class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForwardPlusPlus>, private concurrency::OSThread
 {
   public:

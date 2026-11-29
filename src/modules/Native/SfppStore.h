@@ -107,7 +107,6 @@ class SfppStore
     void collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                                std::vector<pinsketch::Element> &out);
     bool isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const;
-    bool isSettledShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id) const;
     uint32_t countCanonObjects(const uint8_t *root_hash, size_t root_hash_len);
     std::vector<ObjectRow> collectWindowObjectsByShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id,
                                                          uint32_t windowS, uint32_t marginS);

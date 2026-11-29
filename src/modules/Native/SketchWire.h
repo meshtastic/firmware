@@ -23,9 +23,8 @@
 namespace sfppsr
 {
 
-// Which derivation produced the fields: hash, short-ID width, checksum domain and content-bucket
-// derivation. A receiver that does not implement the stated version discards the message rather
-// than parsing it under its own rules. Zero is invalid, not a default.
+// The derivation of hash, short-ID width, checksum domain and content bucket. A receiver discards a
+// version it does not implement; zero is invalid, not a default.
 constexpr uint32_t kDerivationVersion = 3; // 2: no bucket on the wire; 3: no root either
 
 // The largest sketch an advert may carry: a whole window in one frame.

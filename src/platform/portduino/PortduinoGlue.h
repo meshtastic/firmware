@@ -350,7 +350,6 @@ extern struct portduino_config_struct {
     sfpp_repair_mode sfpp_repair = SFPP_REPAIR_SKETCH;
     uint32_t sfpp_enum_interval = 60;    // minutes between advert ticks, enum only
     uint32_t sfpp_enum_drain_ms = 20000; // milliseconds between queued item frames, enum only
-    uint32_t sfpp_scratch_sweep = 5;     // minutes between writer-missed scratch sweeps, enum only
     bool sfpp_enum_listen_only = false;
     bool sfpp_channel_stats = false;
     uint32_t sfpp_serve_cooldown_s = 900;   // 0 = serve an object to every requester
@@ -844,7 +843,6 @@ extern struct portduino_config_struct {
             out << YAML::Key << "Repair" << YAML::Value << (sfpp_repair == SFPP_REPAIR_SKETCH ? "sketch" : "enum");
             out << YAML::Key << "EnumInterval" << YAML::Value << sfpp_enum_interval;
             out << YAML::Key << "EnumDrainMs" << YAML::Value << sfpp_enum_drain_ms;
-            out << YAML::Key << "ScratchSweep" << YAML::Value << sfpp_scratch_sweep;
             out << YAML::Key << "EnumListenOnly" << YAML::Value << sfpp_enum_listen_only;
             out << YAML::Key << "ChannelStats" << YAML::Value << sfpp_channel_stats;
             out << YAML::Key << "ServeCooldownS" << YAML::Value << sfpp_serve_cooldown_s;

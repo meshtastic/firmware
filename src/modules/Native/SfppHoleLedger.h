@@ -56,9 +56,8 @@ class HoleLedger
     // Short ID 0 is not a representable short ID; a hole with it stands for a whole listing.
     static constexpr pinsketch::Element kListingId = 0;
 
-    // Records a missing object, or adds a source to a known one. Never resets a backoff and never
-    // schedules anything by itself; a new hole is first due after delayMs. A new source reopens a
-    // quarantined hole once. False when the ledger is full of holes that cannot be evicted.
+    // Records a missing object or a new source for it, first due after delayMs; never resets a backoff.
+    // A new source reopens a quarantined hole once. False when full of holes that cannot be evicted.
     bool noteHole(const uint8_t *root, pinsketch::Element id, uint32_t source, uint32_t ageS, uint32_t nowMs,
                   uint32_t delayMs = 0);
 

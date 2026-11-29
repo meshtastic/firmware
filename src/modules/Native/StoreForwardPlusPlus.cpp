@@ -1,6 +1,3 @@
-// ideas:
-// Track the nodenums we've gotten SFPP traffic from, to build a network graph
-// store nodes, packet counts, and hops away in a new peers table
 
 #if __has_include("sqlite3.h")
 

@@ -87,9 +87,8 @@ bool buildFrame(const uint8_t *hash, const uint8_t *slice, size_t len, uint32_t 
     return true;
 }
 
-// Encoded size grows with the slice, so the first length that fails bounds every later one. The
-// metadata is sized at its worst case so every archive splits the same message identically, even
-// though the frame that finally carries it may be a few bytes smaller.
+// The first slice length that fails bounds every later one. Metadata is sized at its worst case so
+// every archive splits a message identically.
 size_t maxSliceFor(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint32_t frameField,
                    bool withMeta, size_t fieldLimit, size_t bodyLimit)
 {

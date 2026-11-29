@@ -70,11 +70,6 @@ void BucketSummary::add(const uint8_t *objectId, size_t len)
     add(shortId(objectId, len), checksumContribution(objectId, len));
 }
 
-void BucketSummary::remove(const uint8_t *objectId, size_t len)
-{
-    remove(shortId(objectId, len), checksumContribution(objectId, len));
-}
-
 void BucketSummary::add(pinsketch::Element id, uint64_t contribution)
 {
     if (id == 0)
@@ -83,19 +78,6 @@ void BucketSummary::add(pinsketch::Element id, uint64_t contribution)
         members.add(id);
     checksumAccumulator ^= contribution;
     objects++;
-}
-
-void BucketSummary::remove(pinsketch::Element id, uint64_t contribution)
-{
-    auto it = multiplicity.find(id);
-    if (it == multiplicity.end() || it->second == 0)
-        return;
-    checksumAccumulator ^= contribution;
-    objects--;
-    if (--it->second == 0) {
-        multiplicity.erase(it);
-        members.add(id); // toggle the last holder out of the sketch
-    }
 }
 
 bool BucketSummary::difference(const pinsketch::Sketch &peer, std::vector<pinsketch::Element> &out) const

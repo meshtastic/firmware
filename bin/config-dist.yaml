@@ -303,7 +303,6 @@ StoreAndForward:
 #  Repair: sketch # Repair path: sketch (default) or enum (short-ID enumeration)
 #  EnumInterval: 60 # Minutes between enumeration advert ticks (enum only, minimum 1)
 #  EnumDrainMs: 20000 # Milliseconds between queued enumeration item frames (enum only, minimum 100)
-#  ScratchSweep: 5 # Minutes between writer-missed scratch sweeps (enum only, minimum 1)
 #  EnumListenOnly: false # Accept overheard adverts/objects, never send anything
 #  ChannelStats: false # Log hourly counts of heard texts per channel hash, and of packets this node cannot decode
 #  ServeCooldownS: 900 # An object served to one requester is not served to another for this long (0 = off)

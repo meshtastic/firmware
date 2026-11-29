@@ -331,9 +331,8 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
             return;
     }
 
-    // Learning IDs never sends: a decoded difference becomes holes, and the ledger asks for them.
-    // Decode only against a set that covers the peer's interval, which needs the peer's window
-    // inside ours. Otherwise the advert's sketch reaches past what we hold; list the shared set.
+    // A decoded difference becomes holes; the ledger asks. Decode only when the peer's window is
+    // inside ours, else the sketch reaches past what we hold and the shared set is listed.
     if (peerW <= ownW && portduino_config.sfpp_repair == SFPP_REPAIR_SKETCH) {
         const AgeWindow window = windowAges(peerW, kTimeMarginS);
         sfppsr::BucketSummary peerLocal(capacity);

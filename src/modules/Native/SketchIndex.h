@@ -56,18 +56,14 @@ class BucketSummary
     // Ingest and retention. Both identifiers are derived here; the store keeps them so a reload
     // does not rehash.
     void add(const uint8_t *objectId, size_t len);
-    void remove(const uint8_t *objectId, size_t len);
-
     void add(pinsketch::Element id, uint64_t contribution);
-    void remove(pinsketch::Element id, uint64_t contribution);
 
     uint32_t count() const { return objects; }
     uint64_t checksum() const { return checksumAccumulator; }
     const pinsketch::Sketch &sketch() const { return members; }
 
-    // Recovers the symmetric difference against a peer's sketch of the same bucket. False when the
-    // two differ by more than the capacity, which is the signal to escalate to enumeration. A true
-    // return is not proof of anything until the objects arrive and the checksums match.
+    // The symmetric difference against a peer's sketch of the same set; false past the capacity. A true
+    // return proves nothing until the objects arrive and the checksums match.
     bool difference(const pinsketch::Sketch &peer, std::vector<pinsketch::Element> &out) const;
 
     void clear();
