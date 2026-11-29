@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+static uint8_t sfppLiveAuthClass(const meshtastic_MeshPacket &mp);
+
 StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
     : ProtobufModule("StoreForwardpp",
                      portduino_config.sfpp_steal_port ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
@@ -137,11 +139,12 @@ void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp
     if (lo.from == 0)
         lo.from = nodeDB->getNodeNum();
     const bool senderCopy = lo.from == nodeDB->getNodeNum() || mp->relay_node == nodeDB->getLastByteOfNodeNum(lo.from);
+    const uint8_t authClass = sfppLiveAuthClass(*mp);
 
     if (lo.root_hash_len != 0) {
         store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
                                  RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.payload, lo.root_hash,
-                                 sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), senderCopy);
+                                 sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), senderCopy, authClass);
         enumWritesSinceAdvert++;
     }
     store_.fillPayloadIfEmpty(lo);
@@ -180,6 +183,7 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
     if (mp.decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && mp.to == NODENUM_BROADCAST) {
         stored_object lo = ingestTextPacket(mp, currentEncrypted);
         const bool senderCopy = mp.relay_node == nodeDB->getLastByteOfNodeNum(lo.from);
+        const uint8_t authClass = sfppLiveAuthClass(mp);
 
         if (store_.isInDB(lo.message_hash, lo.message_hash_len)) {
             LOG_DEBUG("StoreForwardpp Found text message in archive DB");
@@ -191,7 +195,7 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
         if (lo.root_hash_len != 0) {
             store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
                                      RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.payload, lo.root_hash,
-                                     sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), senderCopy);
+                                     sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), senderCopy, authClass);
             enumWritesSinceAdvert++;
         }
         store_.fillPayloadIfEmpty(lo);
@@ -390,6 +394,17 @@ bool StoreForwardPlusPlusModule::cipherIsChannelText(ChannelIndex index, const s
     meshtastic_Data data = meshtastic_Data_init_zero;
     return pb_decode_from_bytes(plain, plainLen, &meshtastic_Data_msg, &data) &&
            data.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP;
+}
+
+// How a live capture was authenticated, from the router's verified flag, the channel's AEAD status
+// and the sender-side size rule. Never read an inbound signature field to decide this.
+static uint8_t sfppLiveAuthClass(const meshtastic_MeshPacket &mp)
+{
+    if (mp.xeddsa_signed)
+        return SfppStore::AuthVerified;
+    if (channels.isAEADEnabled(mp.channel))
+        return SfppStore::AuthAead;
+    return sfppDataFitsSignature(mp.decoded) ? SfppStore::AuthUnsigned : SfppStore::AuthTooLong;
 }
 
 int StoreForwardPlusPlusModule::channelIndexForRoot(const uint8_t *prefix, size_t prefixLen)

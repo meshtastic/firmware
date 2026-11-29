@@ -4,7 +4,9 @@
 
 #include "StoreForwardPlusPlus.h"
 #include "UptimeClock.h"
+#include "mesh/RadioInterface.h"
 
+#include <pb_encode.h>
 #include <time.h>
 
 // SF++ ages rows by uptime, and Linux millis() follows the wall clock (an NTP step moved it by years on the bench),
@@ -40,6 +42,17 @@ static inline uint32_t enumDrainIntervalMs()
 {
     const uint32_t configured = portduino_config.sfpp_enum_drain_ms;
     return configured < kEnumDrainMinMs ? kEnumDrainMinMs : configured;
+}
+
+// The exact sender-side fit rule: the encoded Data with a 64-byte signature plus the MeshPacket header
+// still fits a LoRa frame. Data that fails it could not have been signed by any sender.
+static inline bool sfppDataFitsSignature(const meshtastic_Data &data)
+{
+    meshtastic_Data sized = data;
+    sized.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+    size_t encoded = 0;
+    return pb_get_encoded_size(&encoded, &meshtastic_Data_msg, &sized) &&
+           encoded + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN;
 }
 
 #endif // has include sqlite3

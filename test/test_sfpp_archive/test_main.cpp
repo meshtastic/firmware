@@ -56,6 +56,12 @@ constexpr NodeNum REMOTE_NODE = 0x33334444;
 constexpr PacketId TEXT_ID = 0x01020304;
 constexpr uint32_t LEGACY_RETENTION_S = 48 * 60 * 60;
 
+// The stored auth_class values, by number so the schema is pinned independently of the C++ enum.
+constexpr int kAuthVerified = 0;
+constexpr int kAuthAead = 1;
+constexpr int kAuthUnsigned = 2;
+constexpr int kAuthTooLong = 3;
+
 class TestNodeDB : public NodeDB
 {
 };
@@ -333,6 +339,29 @@ uint32_t storedBucket(PacketId id)
         sqlite3_finalize(stmt);
     sqlite3_close(db);
     return bucket;
+}
+
+// The auth_class the row for this packet was stored with, or -1 when there is no row or column.
+int storedAuthClass(PacketId id)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_stmt *stmt = nullptr;
+    int authClass = -1;
+    if (sqlite3_prepare_v2(db, "select auth_class from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, id);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            authClass = sqlite3_column_int(stmt, 0);
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return authClass;
 }
 
 std::vector<uint8_t> mappingRoot();
@@ -809,6 +838,56 @@ void test_ingestStoresTextWithPayloadAndHashes()
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, row.root.size());
     TEST_ASSERT_TRUE(row.shortId != 0);
     TEST_ASSERT_TRUE(row.encrypted.size() > 0);
+}
+
+// A text the router verified carries the router's own flag into the store: that flag, not any
+// inbound signature field, is the capture-time evidence.
+void test_liveCaptureMarksVerifiedText()
+{
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, TEXT_ID, "verified live", now);
+    mp.xeddsa_signed = true;
+    mp.decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
+    TEST_ASSERT_EQUAL_INT(kAuthVerified, storedAuthClass(TEXT_ID));
+}
+
+// A short non-AEAD text with no verified signature is unsigned, not too long.
+void test_liveCaptureMarksUnsignedText()
+{
+    TEST_ASSERT_TRUE(ingestOneText("unsigned live"));
+    TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(TEXT_ID));
+}
+
+// A non-AEAD Data that cannot fit a 64-byte signature is too_long: no sender could have signed it.
+void test_liveCaptureMarksTooLongText()
+{
+    const std::string text(200, 'x');
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, TEXT_ID, text.c_str(), now);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
+    TEST_ASSERT_EQUAL_INT(kAuthTooLong, storedAuthClass(TEXT_ID));
+}
+
+// An AES-CCM channel's tag authenticates the text whatever its length, so an overlong Data is aead,
+// not too_long.
+void test_liveAeadOverlongTextIsAeadNotTooLong()
+{
+    channelFile.channels[0].settings.use_aead = true;
+    channels.onConfigChanged();
+    TEST_ASSERT_TRUE(channels.isAEADEnabled(0));
+
+    const std::string text(200, 'a');
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, TEXT_ID, text.c_str(), now);
+    meshtastic_MeshPacket enc = makeEncryptedCopyCCM(mp);
+
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
+    TEST_ASSERT_EQUAL_INT(kAuthAead, storedAuthClass(TEXT_ID));
 }
 
 // Every archive stores the channel texts it hears directly, with no writer role to opt into.
@@ -2091,6 +2170,10 @@ void setup()
 
     UNITY_BEGIN();
     RUN_TEST(test_ingestStoresTextWithPayloadAndHashes);
+    RUN_TEST(test_liveCaptureMarksVerifiedText);
+    RUN_TEST(test_liveCaptureMarksUnsignedText);
+    RUN_TEST(test_liveCaptureMarksTooLongText);
+    RUN_TEST(test_liveAeadOverlongTextIsAeadNotTooLong);
     RUN_TEST(test_text_is_canonical_without_stratum0);
     RUN_TEST(test_default_config_has_no_stratum0);
     RUN_TEST(test_archive_keeps_one_object_for_two_ciphertexts);
@@ -2141,7 +2224,8 @@ void setup()
     RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
     RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);
     RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
-    UNITY_END();
+    sqlite3_shutdown();
+    exit(UNITY_END());
 }
 
 #endif // ARCH_PORTDUINO && !ARCH_PORTDUINO_WASM && !MESHTASTIC_EXCLUDE_SFPP

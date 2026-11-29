@@ -55,6 +55,15 @@ class SfppStore
         uint32_t estimate_epoch = 0;
     };
 
+    // How the original was authenticated when it entered the store. The wire carries no class; each
+    // row's is the local evidence at capture or recovery.
+    enum AuthClass : uint8_t {
+        AuthVerified = 0,
+        AuthAead = 1,
+        AuthUnsigned = 2,
+        AuthTooLong = 3,
+    };
+
     // One object per (root, from, id, to); a sender's copy may replace a relay's.
     struct IdentityHit {
         uint8_t hash[SFPP_HASH_SIZE];
@@ -88,7 +97,7 @@ class SfppStore
     };
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
-    static constexpr int kSchemaVersion = 5;
+    static constexpr int kSchemaVersion = 6;
 
     SfppStore() = default;
     ~SfppStore();
@@ -137,7 +146,7 @@ class SfppStore
     uint32_t pruneScratchQueue();
     bool insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
                            const uint8_t *hash, const RowTime &time, const std::string &payload, const uint8_t *root_hash,
-                           uint32_t bucket, bool senderCopy = false);
+                           uint32_t bucket, bool senderCopy = false, uint8_t authClass = AuthUnsigned);
     bool storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket);
 
     ChannelHash getChannelHashFromRoot(uint8_t *_root_hash, size_t);
@@ -178,7 +187,8 @@ class SfppStore
     void restampPreviousBoot();
     void backfillSetIndex();
     bool findIdentityCopy(uint32_t to, uint32_t from, uint32_t id, const uint8_t *root_hash, IdentityHit &hit);
-    bool replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash, const uint8_t *cipher, size_t cipherLen);
+    bool replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash, const uint8_t *cipher, size_t cipherLen,
+                             uint8_t authClass = AuthUnsigned);
 
     sqlite3 *ppDb = nullptr;
     sqlite3_stmt *canon_insert_stmt = nullptr;
