@@ -607,10 +607,16 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
 
     const uint32_t nowMs = sfppNowMs();
     if (!missing.empty()) {
-        // An overheard listing waits out the frames served to its requester, which we file as they pass.
-        const uint32_t delayMs = answeredUs ? 0 : pullDeadlineMs((uint32_t)missing.size() * kFramesPerObject, peer, root) - nowMs;
+        if (!answeredUs) {
+            // An overheard listing only names another source for holes we already have: anyone can
+            // send one, so it must not open holes on every archive that hears it.
+            for (pinsketch::Element id : missing)
+                if (ledger_.find(root, id) != nullptr)
+                    ledger_.noteHole(root, id, peer, ageOf(id), nowMs);
+            return;
+        }
         for (pinsketch::Element id : missing)
-            ledger_.noteHole(root, id, peer, ageOf(id), nowMs, delayMs);
+            ledger_.noteHole(root, id, peer, ageOf(id), nowMs);
         setIntervalFromNow(10);
         return;
     }

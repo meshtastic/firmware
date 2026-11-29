@@ -72,6 +72,8 @@ bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t s
     for (const auto &known : hole->sources)
         if (known.peer == source)
             return true;
+    if (hole->sources.size() >= kMaxSourcesPerHole)
+        return true; // enough sources to try; a spoofed sender cannot grow the list without bound
     SourceTry added;
     added.peer = source;
     hole->sources.push_back(added);

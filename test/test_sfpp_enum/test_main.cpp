@@ -1810,6 +1810,11 @@ void test_addressedFramesServeAnOverhearingListenOnlyFollower()
     buildSecondFollowerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
     TEST_ASSERT_TRUE(deleteBucket(dirC, kBucket));
+    // An overheard listing opens no hole, so seed the holes a listen-only archive knows it lacks.
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    for (const auto &t : ingested)
+        TEST_ASSERT_TRUE(follower2->testLedger().noteHole(root, shortIdFor(t.id, t.text), AUTHORITY_NODE, 0, Time::getMillis()));
 
     meshtastic_MeshPacket advert = runAuthorityOnce();
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
@@ -3045,9 +3050,10 @@ void test_recovered_text_to_one_node_is_not_filed()
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(direct.encrypted.bytes, direct.encrypted.size, FOLLOWER2_NODE, SENDER_NODE, 0x7300, hash);
     const uint32_t id = sfppsr::shortId(hash, sizeof(hash));
-    // An overheard listing names it, so only the filing check stands between it and the store.
-    std::vector<pinsketch::Element> ids{id};
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(nullptr, ids, 0, 1, 0, 1)));
+    // A hole names it, so only the filing check stands between it and the store.
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirB, root));
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, id, UNKNOWN_NODE, 0, Time::getMillis()));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = UNKNOWN_NODE;
     mp.to = NODENUM_BROADCAST;
@@ -3079,9 +3085,10 @@ void test_recovered_no_lora_broadcast_text_is_not_filed()
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(noLora.encrypted.bytes, noLora.encrypted.size, NODENUM_BROADCAST_NO_LORA, SENDER_NODE, 0x7301, hash);
     const uint32_t id = sfppsr::shortId(hash, sizeof(hash));
-    // An overheard listing names it, so only the filing check stands between it and the store.
-    std::vector<pinsketch::Element> ids{id};
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(nullptr, ids, 0, 1, 0, 1)));
+    // A hole names it, so only the filing check stands between it and the store.
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirB, root));
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, id, UNKNOWN_NODE, 0, Time::getMillis()));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = UNKNOWN_NODE;
     mp.to = NODENUM_BROADCAST;
@@ -4722,9 +4729,9 @@ void test_pull_retry_option_and_park_are_gone()
     TEST_ASSERT_EQUAL(std::string::npos, sfppBlock(portduino_config.emit_yaml()).find("PullRetry"));
 }
 
-// A listing overheard for another archive notes delayed holes; frames served to that archive fill
-// them as they pass, and only what they did not carry is asked for after the delay.
-void test_overheard_listing_creates_delayed_holes()
+// A listing overheard for another archive opens no hole: anyone can send one, so it only names a
+// further source for a hole this archive already has.
+void test_overheard_listing_opens_no_hole()
 {
     ingestAuthority(6);
     buildFollowerFromCopy();
@@ -4741,25 +4748,25 @@ void test_overheard_listing_creates_delayed_holes()
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
     TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, provides[0]));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_EQUAL_UINT(3, follower2->testLedger().size());
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower2, FOLLOWER2_NODE).size()); // delayed
+    TEST_ASSERT_EQUAL_UINT(0, follower2->testLedger().size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower2, FOLLOWER2_NODE).size());
+}
 
-    std::vector<meshtastic_MeshPacket> wanted = stepPuller(follower, FOLLOWER_NODE);
-    TEST_ASSERT_EQUAL_UINT(1, wanted.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, wanted[0]));
-    for (int i = 0; i < 16; i++)
-        for (const auto &out : drainAuthorityOne(2000))
-            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
-                TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, out)); // overheard
-            }
-    TEST_ASSERT_EQUAL_UINT(1, follower2->testLedger().size());
-
-    std::vector<meshtastic_MeshPacket> late = stepPuller(follower2, FOLLOWER2_NODE, 60 * 1000);
-    TEST_ASSERT_EQUAL_UINT(1, late.size());
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(late[0]));
-    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, late[0].to);
-    TEST_ASSERT_EQUAL_UINT(1, decodeSfpp(late[0]).sr_short_ids_count);
+// One forged listing page from a sender nobody asked opens no hole.
+void test_forged_listing_page_opens_no_hole()
+{
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirB, root));
+    std::vector<pinsketch::Element> ids;
+    for (uint32_t i = 1; i <= 30; i++)
+        ids.push_back(0x5A000000 + i);
+    meshtastic_MeshPacket page = buildWholeWindowListingPage(root, ids, 0, ids.size(), 0, 1);
+    page.from = UNKNOWN_NODE;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, page));
+    TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
 }
 
 // A refusal at the utilisation gate is not an attempt: the hole stays due and keeps its count.
@@ -6341,7 +6348,8 @@ void setup()
     RUN_TEST(test_stalled_exchange_suspends_and_resumes_with_frames);
     RUN_TEST(test_hole_is_dropped_only_past_the_window);
     RUN_TEST(test_pull_retry_option_and_park_are_gone);
-    RUN_TEST(test_overheard_listing_creates_delayed_holes);
+    RUN_TEST(test_overheard_listing_opens_no_hole);
+    RUN_TEST(test_forged_listing_page_opens_no_hole);
     RUN_TEST(test_gate_refusal_is_not_an_attempt);
     RUN_TEST(test_refused_pull_send_is_not_an_attempt);
     RUN_TEST(test_oversized_collision_probe_is_quarantined);

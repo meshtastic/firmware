@@ -56,6 +56,7 @@ class HoleLedger
     static constexpr uint16_t kDemoteStrikes = 2;
     // Unanswered requests after which the only source of a hole is struck and the hole quarantined.
     static constexpr uint16_t kSoleSourceAttempts = 4;
+    static constexpr size_t kMaxSourcesPerHole = 8;
 
     explicit HoleLedger(size_t capacity = kDefaultCapacity, uint32_t baseBackoffMs = kBaseBackoffMs,
                         uint32_t maxBackoffMs = kMaxBackoffMs)
