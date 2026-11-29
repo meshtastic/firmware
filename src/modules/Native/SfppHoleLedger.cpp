@@ -199,14 +199,17 @@ HoleLedger::PeerRecord *HoleLedger::peerRecord(uint32_t peer)
     for (auto &record : peers_)
         if (record.peer == peer)
             return &record;
-    if (peers_.size() >= capacity_) { // bounded with the ledger: prefer a record with no demotion to forget
-        auto victim = peers_.end();
-        for (auto it = peers_.begin(); it != peers_.end(); ++it)
-            if (!it->demoted && (victim == peers_.end() || it->lastStrikeMs < victim->lastStrikeMs))
+    if (peers_.size() >= capacity_ && !peers_.empty()) { // keep a spent budget and a demotion when another record can go
+        auto rank = [](const PeerRecord &record) {
+            return (record.windowSet && record.used > 0 ? 2 : 0) + (record.demoted ? 1 : 0);
+        };
+        auto victim = peers_.begin();
+        for (auto it = peers_.begin() + 1; it != peers_.end(); ++it) {
+            const int rankHere = rank(*it);
+            const int rankBest = rank(*victim);
+            if (rankHere < rankBest || (rankHere == rankBest && it->lastStrikeMs < victim->lastStrikeMs))
                 victim = it;
-        if (victim == peers_.end())
-            victim = std::min_element(peers_.begin(), peers_.end(),
-                                      [](const PeerRecord &a, const PeerRecord &b) { return a.lastStrikeMs < b.lastStrikeMs; });
+        }
         peers_.erase(victim);
     }
     PeerRecord fresh;
@@ -232,9 +235,15 @@ uint32_t HoleLedger::decayedStrikes(const PeerRecord &record, uint32_t nowMs) co
 void HoleLedger::notePeerStrike(uint32_t peer, uint32_t nowMs)
 {
     PeerRecord *record = peerRecord(peer);
-    const uint32_t strikes = decayedStrikes(*record, nowMs);
-    record->strikes = strikes < 0xFFFF ? (uint16_t)(strikes + 1) : 0xFFFF;
-    record->lastStrikeMs = nowMs;
+    const uint32_t decayed = record->strikes == 0 ? 0 : (nowMs - record->lastStrikeMs) / kStrikeDecayMs;
+    const uint32_t left = record->strikes > decayed ? record->strikes - decayed : 0;
+    if (left == 0) {
+        record->lastStrikeMs = nowMs; // nothing to decay: the next strike starts a fresh hour
+        record->strikes = 1;
+    } else {
+        record->lastStrikeMs += decayed * kStrikeDecayMs; // keep the fractional hour for the next decay
+        record->strikes = left < 0xFFFF ? (uint16_t)(left + 1) : 0xFFFF;
+    }
     record->demoted = record->strikes >= kDemoteStrikes;
 }
 

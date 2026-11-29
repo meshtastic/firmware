@@ -3128,6 +3128,40 @@ void test_a_request_spends_one_unit_of_budget()
                             follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
 }
 
+// A strike keeps its fractional hour: a second strike 15 minutes after the first does not restart
+// the decay clock, so the first strike still decays an hour after it landed.
+void test_strike_decay_keeps_fractional_hours()
+{
+    using L = sfppledger::HoleLedger;
+    L ledger;
+    const uint32_t peer = FOLLOWER_NODE;
+    const uint32_t quarter = L::kStrikeDecayMs / 4;
+    ledger.noteHole(kLedgerRoot, 1, peer, 0, 0);
+    ledger.strike(kLedgerRoot, 1, peer, 0);
+    ledger.noteHole(kLedgerRoot, 2, peer, 0, quarter);
+    ledger.strike(kLedgerRoot, 2, peer, quarter);
+    TEST_ASSERT_TRUE(ledger.isDemoted(peer, quarter));            // two strikes, so it is below the measured peers
+    TEST_ASSERT_FALSE(ledger.isDemoted(peer, L::kStrikeDecayMs)); // the first strike's hour has passed
+    TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow >> 1, ledger.peerBudgetLeft(peer, L::kStrikeDecayMs));
+}
+
+// Eviction keeps a peer that has spent its window budget while an unspent record can go instead.
+void test_eviction_keeps_a_peer_with_a_spent_budget()
+{
+    using L = sfppledger::HoleLedger;
+    L ledger(2);
+    const uint32_t spent = FOLLOWER_NODE;
+    const uint32_t other = FOLLOWER2_NODE;
+    ledger.chargePeer(spent, 0);
+    TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow - 1, ledger.peerBudgetLeft(spent, 0));
+    ledger.setPeerLoss(other, 10, true);
+    ledger.noteHole(kLedgerRoot, 1, other, 0, 1000);
+    ledger.strike(kLedgerRoot, 1, other, 1000); // struck later, but its budget is untouched
+
+    ledger.setPeerLoss(UNKNOWN_NODE, 10, true); // full: the unspent record goes, not the spent one
+    TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow - 1, ledger.peerBudgetLeft(spent, 0));
+}
+
 // --- peer loss measurement ---
 
 // Adverts every 60 s, then a 180 s gap: two adverts were missed, so the inbound loss rises from zero.
@@ -4509,6 +4543,7 @@ void test_refused_pull_send_is_not_an_attempt()
 {
     uint8_t root[SFPP_HASH_SIZE];
     followerHearsAdvertMissing(5, 2, root);
+    const uint8_t budget = follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis());
     testRouter->rejectNext = 1;
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
     TEST_ASSERT_EQUAL_UINT(1, testRouter->rejected);
@@ -4516,10 +4551,12 @@ void test_refused_pull_send_is_not_an_attempt()
     const sfppledger::Hole *hole = follower->testLedger().find(root, kListingHole);
     TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
+    TEST_ASSERT_EQUAL_UINT8(budget, follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
 
     std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
     TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().find(root, kListingHole)->attempts);
+    TEST_ASSERT_EQUAL_UINT8(budget - 1, follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
 }
 
 // A shared set too large to probe for a hidden collision is quarantined at once: the listing
@@ -4659,10 +4696,12 @@ void test_pull_for_a_root_no_longer_served_is_forgotten()
 {
     uint8_t root[SFPP_HASH_SIZE];
     followerHearsAdvertMissing(5, 2, root);
+    const uint8_t budget = follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis());
     changePrimaryKey();
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
     TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
     TEST_ASSERT_NULL(follower->testLedger().find(root, kListingHole));
+    TEST_ASSERT_EQUAL_UINT8(budget, follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
 }
 
 // An advert for one unheld object from a hand-built scope, so a test can choose what it declares.
@@ -5155,6 +5194,8 @@ void setup()
     RUN_TEST(test_ledger_bounds_evict_quarantined_first);
     RUN_TEST(test_peer_advertising_unserved_ids_gets_a_reduced_budget);
     RUN_TEST(test_a_request_spends_one_unit_of_budget);
+    RUN_TEST(test_strike_decay_keeps_fractional_hours);
+    RUN_TEST(test_eviction_keeps_a_peer_with_a_spent_budget);
     RUN_TEST(test_missed_adverts_estimate_inbound_loss);
     RUN_TEST(test_one_close_pair_does_not_set_the_cadence);
     RUN_TEST(test_a_slower_cadence_is_learned);
