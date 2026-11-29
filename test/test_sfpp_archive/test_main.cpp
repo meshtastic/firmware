@@ -2060,6 +2060,31 @@ void test_tombstone_set_is_bounded()
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(1 + SETTLED_BOUND, summary.count());
 }
 
+// The settled set is in memory: a restart forgets an evicted row, so the summary loses it.
+void test_settled_row_is_forgotten_across_a_restart()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60;
+    constexpr uint32_t MARGIN_S = 300;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    setRowCap(1);
+    ingestAtAge(TEXT_ID, "kept", 1000);
+    ingestAtAge(TEXT_ID + 1, "evicted", 2000);
+
+    std::vector<uint8_t> root = mappingRoot();
+    testSfpp->runOnce(); // the cap evicts the older row and settles it
+    TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+    sfppsr::BucketSummary before(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, before));
+    TEST_ASSERT_EQUAL_UINT32(2, before.count());
+
+    recreateModule(); // restart on the same store file
+    sfppsr::BucketSummary after(8);
+    TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, after));
+    TEST_ASSERT_EQUAL_UINT32(1, after.count());
+}
+
 // A row stays out of the window while its own clock margin reaches past the far edge.
 void test_window_summary_respects_a_widened_row_margin()
 {
@@ -2220,6 +2245,7 @@ void setup()
     RUN_TEST(test_row_cap_is_off_by_default);
     RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
     RUN_TEST(test_tombstone_set_is_bounded);
+    RUN_TEST(test_settled_row_is_forgotten_across_a_restart);
     RUN_TEST(test_window_summary_respects_a_widened_row_margin);
     RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
     RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);

@@ -4770,6 +4770,57 @@ void test_refused_item_request_releases_every_hole()
     TEST_ASSERT_EQUAL_UINT(2, decodeSfpp(retry[0]).sr_short_ids_count);
 }
 
+// A hole offered by two archives keeps both sources when the item request to one is refused.
+void test_refused_item_request_keeps_the_other_source()
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    followerHearsAdvertMissing(5, 2, root);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, provides.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+
+    const pinsketch::Element id = shortIdFor(ingested[4].id, ingested[4].text);
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, id, FOLLOWER2_NODE, 0, Time::getMillis()));
+
+    testRouter->rejectNext = 1;
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    for (uint32_t n = 4; n <= 5; n++) {
+        const sfppledger::Hole *hole = follower->testLedger().find(root, shortIdFor(ingested[n - 1].id, ingested[n - 1].text));
+        TEST_ASSERT_NOT_NULL(hole);
+        TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
+        TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
+    }
+    const sfppledger::Hole *two = follower->testLedger().find(root, id);
+    TEST_ASSERT_NOT_NULL(two);
+    TEST_ASSERT_EQUAL_UINT(2, two->sources.size());
+    for (const auto &source : two->sources) {
+        TEST_ASSERT_FALSE(source.struck);
+        TEST_ASSERT_EQUAL_UINT(0, source.attempts);
+    }
+}
+
+// A due pull the real gate refuses is not an attempt: the hole stays open, and it goes once the
+// channel clears.
+void test_gate_refuses_a_due_pull_and_it_goes_when_the_channel_clears()
+{
+    uint8_t root[SFPP_HASH_SIZE];
+    followerHearsAdvertMissing(5, 2, root);
+    setChannelUtil(45);
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    const sfppledger::Hole *hole = follower->testLedger().find(root, kListingHole);
+    TEST_ASSERT_NOT_NULL(hole);
+    TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
+
+    setChannelUtil(20);
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().find(root, kListingHole)->attempts);
+}
+
 // A listing's first deadline follows the peer's declared store size, but never past the 255 pages a
 // listing can have, however large a size the advert claims.
 void test_listing_deadline_is_capped_at_the_wire_limit()
@@ -5730,6 +5781,8 @@ void setup()
     RUN_TEST(test_refused_pull_send_is_not_an_attempt);
     RUN_TEST(test_oversized_collision_probe_is_quarantined);
     RUN_TEST(test_refused_item_request_releases_every_hole);
+    RUN_TEST(test_refused_item_request_keeps_the_other_source);
+    RUN_TEST(test_gate_refuses_a_due_pull_and_it_goes_when_the_channel_clears);
     RUN_TEST(test_listing_deadline_is_capped_at_the_wire_limit);
     RUN_TEST(test_a_frame_never_shortens_a_deadline);
     RUN_TEST(test_dropped_serve_frame_spends_no_budget);
