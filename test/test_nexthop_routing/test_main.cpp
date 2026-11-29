@@ -2,7 +2,7 @@
 //   M1 - NodeDB::resolveLastByte / resolveUniqueLastByte (ambiguity-aware last-byte resolution)
 //   M2 - NextHopRouter::getNextHop strict-neighbor gate + Router::shouldDecrementHopLimit favorite check
 //   M3 - NextHopRouter route-health freshness / failure decay
-//   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in for favorited direct neighbors
+//   M4 - FloodingRouter/NextHopRouter CLIENT_BASE direct vs. indirect duplicate handling (favorites-free)
 // Also: perhapsRebroadcast() caches a relay's portnum in RepeatScalingModule only once the radio queue
 // takes the copy, so a declined relay cannot evict the cache entry of a packet still queued.
 //
@@ -94,6 +94,7 @@ class NextHopRouterTestShim : public NextHopRouter
 {
   public:
     using FloodingRouter::perhapsCancelDupe;
+    using FloodingRouter::perhapsHandleUpgradedPacket;
     using NextHopRouter::clearRouteHealth;
     using NextHopRouter::findRouteHealth;
     using NextHopRouter::getNextHop;
@@ -146,6 +147,9 @@ class NextHopRouterTestShim : public NextHopRouter
 
     bool filterViaFlooding(const meshtastic_MeshPacket *p) { return FloodingRouter::shouldFilterReceived(p); }
     bool filterViaNextHop(const meshtastic_MeshPacket *p) { return NextHopRouter::shouldFilterReceived(p); }
+    void hearPacketForTest(const meshtastic_MeshPacket *p) { wasSeenRecently(p); }
+    bool wasHeardFromSenderForTest(PacketId id, NodeNum sender) { return wasHeardFromSender(id, sender); }
+    bool handleUpgradedForTest(const meshtastic_MeshPacket *p) { return perhapsHandleUpgradedPacket(p); }
 
     void clearPendingForTest()
     {
@@ -193,11 +197,56 @@ class MockRadioInterface : public RadioInterface
 
     void clampToLateRebroadcastWindow(NodeNum, PacketId) override { clampCount++; }
 
+    void clampToFillInWindow(NodeNum, PacketId, bool reducedPower) override
+    {
+        fillInClampCount++;
+        lastFillInReducedPower = reducedPower;
+    }
+
+    bool updatePendingFillInHopStart(NodeNum, PacketId, uint8_t candidateHopStart) override
+    {
+        fillInUpgradeCallCount++;
+        lastFillInUpgradeHopStart = candidateHopStart;
+        return acceptFillInUpgrade;
+    }
+
+    bool removePendingTXPacket(NodeNum, PacketId, uint32_t) override
+    {
+        removePendingCount++;
+        return removePendingResult;
+    }
+
     bool findInTxQueue(NodeNum, PacketId) override { return inTxQueue; }
+
+    void reset()
+    {
+        sendCount = 0;
+        cancelCount = 0;
+        clampCount = 0;
+        fillInClampCount = 0;
+        lastFillInReducedPower = false;
+        fillInUpgradeCallCount = 0;
+        lastFillInUpgradeHopStart = 0;
+        acceptFillInUpgrade = false;
+        removePendingCount = 0;
+        removePendingResult = false;
+        inTxQueue = false;
+        declineAll = false;
+        lastHopLimit = 0;
+        lastHopStart = 0;
+        sentNextHops.clear();
+    }
 
     int sendCount = 0;
     uint32_t cancelCount = 0;
     uint32_t clampCount = 0;
+    uint32_t fillInClampCount = 0;
+    bool lastFillInReducedPower = false;
+    uint32_t fillInUpgradeCallCount = 0;
+    uint8_t lastFillInUpgradeHopStart = 0;
+    bool acceptFillInUpgrade = false;
+    uint32_t removePendingCount = 0;
+    bool removePendingResult = false;
     bool inTxQueue = false;
     bool declineAll = false;
     uint8_t lastHopLimit = 0;
@@ -277,6 +326,12 @@ class DupeQueueRadioInterface : public RadioInterface
 
     void clampToLateRebroadcastWindow(NodeNum, PacketId) override { clampCount++; }
 
+    void clampToFillInWindow(NodeNum, PacketId, bool reducedPower) override
+    {
+        fillInClampCount++;
+        lastFillInReducedPower = reducedPower;
+    }
+
     uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
     {
         (void)totalPacketLen;
@@ -286,6 +341,8 @@ class DupeQueueRadioInterface : public RadioInterface
 
     uint32_t cancelCount = 0;
     uint32_t clampCount = 0;
+    uint32_t fillInClampCount = 0;
+    bool lastFillInReducedPower = false;
 };
 
 class ReliableRouterTestShim : public ReliableRouter
@@ -826,149 +883,229 @@ void test_hoplimit_preserve_favorite_router_of_unknown_distance(void)
 }
 
 // ===========================================================================
-// Group 4b - CLIENT_BASE duplicate handling for favorited direct neighbors (M4)
+// Group 4b - CLIENT_BASE direct vs. indirect duplicate handling (M4)
 //
-// A CLIENT_BASE exists to serve weaker nodes that often hear only the base. When the base hears
-// an outdoor node relay a broadcast first, it used to cancel its own relay, and a favorited
-// neighbor that cannot hear that outdoor node never got the packet. perhapsCancelDupe() must now
-// move the relay to the late window instead, and cancel only when the duplicate was relayed by
-// the favorite itself, resolved unambiguously from its last byte. Regressions guarded: favorites
-// silently starved of channel traffic again (fill-in lost), or every broadcast relayed even when
-// the favorite already has it (cancel lost), or the behavior leaking into other roles or DMs.
+// Favorites play NO role in CLIENT_BASE duplicate/timing decisions (favorites only preserve zero-cost
+// hops from favorited routers in Router::shouldDecrementHopLimit). Instead, broadcasts and targeted
+// DMs follow the same two rules when a LoRa duplicate arrives while the packet is queued:
+//   - Direct first-hop (wasHeardFromSender == true): never cancel; clamp to late window at FULL
+//     power with normal hop_limit (`clampToLateRebroadcastWindow`).
+//   - Indirect (wasHeardFromSender == false): never cancel; convert to late zero-hop fill-in at
+//     -6 dB TX power (`clampToFillInWindow(..., reducedPower=true)`).
+// Incoming packets with hop_limit == 0 die naturally and are never queued. Opaque frames and upgraded
+// duplicates preserve the same direct vs. indirect distinction. Regressions guarded: favorites
+// changing duplicate behavior, DMs being cancelled instead of treated identically to broadcasts,
+// zero-hop arrivals being relayed, indirect fill-ins running at full power or getting reverted by
+// upgraded indirect duplicates, and direct-from-sender bit being lost after subsequent relayed copies.
 // ===========================================================================
 
-static constexpr NodeNum kFavoriteNeighbor = 0x000033CC; // last byte 0xCC
-static constexpr uint8_t kOutdoorRelay = 0x44;
+static PacketId nextClientBaseTestId = 0x88000001;
 
-static meshtastic_MeshPacket makeDupeHeardFrom(uint8_t relay, NodeNum to = NODENUM_BROADCAST)
+static meshtastic_MeshPacket makeClientBasePacket(NodeNum from, NodeNum to, uint8_t hopStart, uint8_t hopLimit,
+                                                  uint8_t relay, PacketId id = 0)
 {
     meshtastic_MeshPacket p = makeRebroadcastCandidate(to);
+    p.from = from;
+    p.id = id ? id : nextClientBaseTestId++;
+    p.hop_start = hopStart;
+    p.hop_limit = hopLimit;
     p.relay_node = relay;
-    p.hop_limit = 2;
     p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
     return p;
 }
 
-void test_clientBase_outdoor_dupe_fills_in_for_favorite_neighbor(void)
+static void assertClientBaseDirectDupeClampsFullPower(NodeNum to)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
     DupeQueueRadioInterface *radio = installDupeQueueIface();
 
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    // 1st RX arrived directly from sender (hop_limit == hop_start) -> recorded as heard from sender
+    meshtastic_MeshPacket firstRx = makeClientBasePacket(kRemoteNode, to, 5, 5, kRemoteNode & 0xFF);
+    shim->hearPacketForTest(&firstRx);
+
+    // 2nd RX relayed by another node over LoRa
+    meshtastic_MeshPacket dupe = makeClientBasePacket(kRemoteNode, to, 5, 4, 0x44, firstRx.id);
     shim->perhapsCancelDupe(&dupe);
 
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->cancelCount, "relay must not be dropped while the favorite may lack it");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->clampCount, "relay must move to the late window");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->cancelCount, "direct packets on CLIENT_BASE must never cancel");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->clampCount, "direct dupes must clamp late at full power");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->fillInClampCount, "direct dupes must not drop to reduced fill-in");
 }
 
-void test_clientBase_dupe_relayed_by_favorite_cancels(void)
+static void assertClientBaseIndirectDupeFillsInReduced(NodeNum to, bool favoriteSender)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    if (favoriteSender)
+        mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
     DupeQueueRadioInterface *radio = installDupeQueueIface();
 
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(0xCC);
+    // 1st RX arrived via an outdoor relayer (hop_limit < hop_start)
+    meshtastic_MeshPacket firstRx = makeClientBasePacket(kRemoteNode, to, 5, 4, 0x44);
+    shim->hearPacketForTest(&firstRx);
+
+    // 2nd RX relayed by another outdoor node
+    meshtastic_MeshPacket dupe = makeClientBasePacket(kRemoteNode, to, 5, 3, 0x55, firstRx.id);
     shim->perhapsCancelDupe(&dupe);
 
-    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
-    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->cancelCount, "indirect packets on CLIENT_BASE must never cancel");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->clampCount, "indirect dupes must use fill-in, not full-power late");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->fillInClampCount, "indirect dupes must enter fill-in window");
+    TEST_ASSERT_TRUE_MESSAGE(radio->lastFillInReducedPower, "indirect fill-in must request -6 dB power");
 }
 
-// One favorite relaying the packet says nothing about the other, so the base must still fill in.
-// Both NodeDB orders, so the outcome cannot depend on which favorite the scan meets first.
-static constexpr NodeNum kSecondFavoriteNeighbor = 0x000066DD; // last byte 0xDD
+void test_client_base_direct_broadcast_clamps_full_power_on_dupe(void)
+{
+    assertClientBaseDirectDupeClampsFullPower(NODENUM_BROADCAST);
+}
 
-static void expectFillInWhenOneOfTwoFavoritesRelayed(NodeNum firstAdded, NodeNum secondAdded)
+void test_client_base_direct_dm_clamps_full_power_on_dupe(void)
+{
+    assertClientBaseDirectDupeClampsFullPower(0x00007777);
+}
+
+void test_client_base_indirect_broadcast_fills_in_reduced_power(void)
+{
+    assertClientBaseIndirectDupeFillsInReduced(NODENUM_BROADCAST, /*favoriteSender=*/false);
+}
+
+void test_client_base_indirect_dm_fills_in_reduced_power(void)
+{
+    assertClientBaseIndirectDupeFillsInReduced(0x00007777, /*favoriteSender=*/false);
+}
+
+void test_client_base_indirect_favorite_fills_in_reduced_power(void)
+{
+    // Favorites do not bypass indirect -6 dB fill-in behavior on CLIENT_BASE
+    assertClientBaseIndirectDupeFillsInReduced(NODENUM_BROADCAST, /*favoriteSender=*/true);
+}
+
+void test_client_base_zero_hop_arrival_dies(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(firstAdded, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
-    mockNodeDB->addNode(secondAdded, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
-    DupeQueueRadioInterface *radio = installDupeQueueIface();
+    MockRadioInterface *mockIface = installMockIface();
 
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(0xCC); // relayed by kFavoriteNeighbor only
-    shim->perhapsCancelDupe(&dupe);
-
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->cancelCount, "the other favorite may still lack the packet");
-    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
+    meshtastic_MeshPacket bcastZero = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 3, 0, 0x44);
+    meshtastic_MeshPacket dmZero = makeClientBasePacket(kRemoteNode, 0x00007777, 3, 0, 0x44);
+    TEST_ASSERT_FALSE(shim->perhapsRebroadcast(&bcastZero));
+    TEST_ASSERT_FALSE(shim->perhapsRebroadcast(&dmZero));
+    TEST_ASSERT_EQUAL_INT(0, mockIface->sendCount);
 }
 
-void test_clientBase_one_of_two_favorites_relayed_fills_in(void)
-{
-    expectFillInWhenOneOfTwoFavoritesRelayed(kFavoriteNeighbor, kSecondFavoriteNeighbor);
-}
-
-void test_clientBase_one_of_two_favorites_relayed_fills_in_reversed(void)
-{
-    expectFillInWhenOneOfTwoFavoritesRelayed(kSecondFavoriteNeighbor, kFavoriteNeighbor);
-}
-
-void test_clientBase_ambiguous_favorite_byte_fills_in(void)
-{
-    // A non-favorite neighbor shares 0xCC, so the duplicate does not prove the favorite has the packet.
-    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
-    mockNodeDB->addNode(0x000055CC, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/false);
-    DupeQueueRadioInterface *radio = installDupeQueueIface();
-
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(0xCC);
-    shim->perhapsCancelDupe(&dupe);
-
-    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCount);
-    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
-}
-
-void test_clientBase_distant_favorite_keeps_cancel(void)
-{
-    // Favorited routers far away (e.g. for hop preservation) are not served by our fill-in.
-    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kFavoriteNeighbor, 2, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
-    DupeQueueRadioInterface *radio = installDupeQueueIface();
-
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
-    shim->perhapsCancelDupe(&dupe);
-
-    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
-    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
-}
-
-void test_clientBase_self_favorite_keeps_cancel(void)
+void test_client_base_upgraded_indirect_dupe_keeps_fillin_and_tightens_hop_start(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kLocalNode, 0, true, 0, meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, /*favorite=*/true);
-    DupeQueueRadioInterface *radio = installDupeQueueIface();
+    MockRadioInterface *mockIface = installMockIface();
+    mockIface->acceptFillInUpgrade = true;
 
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
-    shim->perhapsCancelDupe(&dupe);
+    // 1st RX arrived 2 hops out (hop_start=5, hop_limit=3) -> indirect
+    meshtastic_MeshPacket firstRx = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 3, 0x44);
+    shim->hearPacketForTest(&firstRx);
 
-    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
-    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+    // Better indirect relay arrives (1 hop out: hop_start=5, hop_limit=4); hops to indoor = (5-4)+1 = 2
+    meshtastic_MeshPacket upgradedIndirect = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 4, 0x55, firstRx.id);
+    TEST_ASSERT_TRUE(shim->handleUpgradedForTest(&upgradedIndirect));
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->fillInUpgradeCallCount);
+    TEST_ASSERT_EQUAL_UINT8(2, mockIface->lastFillInUpgradeHopStart);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockIface->removePendingCount,
+                                     "upgraded indirect dupe must not drop an active fill-in packet");
 }
 
-void test_clientBase_direct_message_keeps_cancel(void)
+void test_client_base_upgraded_direct_copy_replaces_fillin(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
-    DupeQueueRadioInterface *radio = installDupeQueueIface();
+    MockRadioInterface *mockIface = installMockIface();
+    mockIface->acceptFillInUpgrade = true;
+    mockIface->removePendingResult = false; // stop before reprocessPacket() since payload is dummy encrypted bytes
 
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay, /*to=*/0x00007777);
-    shim->perhapsCancelDupe(&dupe);
+    meshtastic_MeshPacket firstRx = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 3, 0x44);
+    shim->hearPacketForTest(&firstRx);
 
-    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
-    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+    // Now the direct copy from sender arrives (wasSeenRecently runs in shouldFilterReceived before upgrade)
+    meshtastic_MeshPacket directCopy = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 5, kRemoteNode & 0xFF, firstRx.id);
+    shim->hearPacketForTest(&directCopy);
+    TEST_ASSERT_TRUE(shim->wasHeardFromSenderForTest(firstRx.id, kRemoteNode));
+
+    (void)shim->handleUpgradedForTest(&directCopy);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockIface->fillInUpgradeCallCount,
+                                     "direct copy must upgrade out of indirect fill-in mode");
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->removePendingCount);
 }
 
-void test_client_role_ignores_favorite_neighbor(void)
+void test_client_base_opaque_direct_and_indirect_dupes(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    MockRadioInterface *mockIface = installMockIface();
+
+    // Direct opaque DM: 1st RX direct -> queued; non-LoRa dupe ignored; LoRa dupe clamps full power
+    meshtastic_MeshPacket directOpaque = makeClientBasePacket(kRemoteNode, 0x00007777, 4, 4, kRemoteNode & 0xFF);
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&directOpaque));
+
+    meshtastic_MeshPacket directMqttDupe = makeClientBasePacket(kRemoteNode, 0x00007777, 4, 3, 0x44, directOpaque.id);
+    directMqttDupe.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&directMqttDupe));
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
+
+    meshtastic_MeshPacket directLoraDupe = makeClientBasePacket(kRemoteNode, 0x00007777, 4, 3, 0x44, directOpaque.id);
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&directLoraDupe));
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->clampCount);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->fillInClampCount);
+
+    // Indirect opaque broadcast: 1st RX relayed -> queued; LoRa dupe clamps into -6 dB fill-in
+    mockIface->reset();
+    meshtastic_MeshPacket indirectOpaque = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 4, 3, 0x44);
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&indirectOpaque));
+
+    meshtastic_MeshPacket indirectLoraDupe = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 4, 2, 0x55, indirectOpaque.id);
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&indirectLoraDupe));
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->fillInClampCount);
+    TEST_ASSERT_TRUE(mockIface->lastFillInReducedPower);
+}
+
+void test_client_base_packet_history_was_heard_from_sender(void)
+{
+    // Direct first-hop sets bit; subsequent relayed copy preserves it
+    const PacketId directThenRelayId = nextClientBaseTestId++;
+    meshtastic_MeshPacket directPkt = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 7, 7, kRemoteNode & 0xFF, directThenRelayId);
+    meshtastic_MeshPacket relayedPkt = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 7, 6, 0x44, directThenRelayId);
+    shim->hearPacketForTest(&directPkt);
+    TEST_ASSERT_TRUE(shim->wasHeardFromSenderForTest(directThenRelayId, kRemoteNode));
+    shim->hearPacketForTest(&relayedPkt);
+    TEST_ASSERT_TRUE(shim->wasHeardFromSenderForTest(directThenRelayId, kRemoteNode));
+
+    // Relayed first, direct second -> upgrades to direct
+    const PacketId relayThenDirectId = nextClientBaseTestId++;
+    meshtastic_MeshPacket r1 = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 7, 6, 0x44, relayThenDirectId);
+    meshtastic_MeshPacket d2 = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 7, 7, kRemoteNode & 0xFF, relayThenDirectId);
+    shim->hearPacketForTest(&r1);
+    TEST_ASSERT_FALSE(shim->wasHeardFromSenderForTest(relayThenDirectId, kRemoteNode));
+    shim->hearPacketForTest(&d2);
+    TEST_ASSERT_TRUE(shim->wasHeardFromSenderForTest(relayThenDirectId, kRemoteNode));
+
+    // Legacy hop_start == 0 stays false, and favorite-router zero-cost hop (7/6) stays indirect
+    const PacketId legacyId = nextClientBaseTestId++;
+    meshtastic_MeshPacket legacyPkt = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 0, 3, 0x44, legacyId);
+    shim->hearPacketForTest(&legacyPkt);
+    TEST_ASSERT_FALSE(shim->wasHeardFromSenderForTest(legacyId, kRemoteNode));
+
+    const PacketId zeroCostId = nextClientBaseTestId++;
+    meshtastic_MeshPacket zeroCostRelay = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 7, 6, 0x55, zeroCostId);
+    shim->hearPacketForTest(&zeroCostRelay);
+    TEST_ASSERT_FALSE(shim->wasHeardFromSenderForTest(zeroCostId, kRemoteNode));
+}
+
+void test_client_role_keeps_cancel_on_dupe(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
-    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
     DupeQueueRadioInterface *radio = installDupeQueueIface();
 
-    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    meshtastic_MeshPacket dupe = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 5, 4, 0x44);
     shim->perhapsCancelDupe(&dupe);
 
     TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
     TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->fillInClampCount);
 }
 
 // ===========================================================================
@@ -1419,29 +1556,35 @@ void test_router_late_ignores_non_lora_dupes(void)
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
 }
 
-void test_client_base_favorite_clamps_on_lora_dupe(void)
+void test_client_base_clamps_on_lora_dupe(void)
 {
     MockRadioInterface *mockIface = installMockIface();
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
 
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
-    p.from = kRemoteNode;
-    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
-    shim->perhapsCancelDupe(&p);
+    meshtastic_MeshPacket direct = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 3, 3, kRemoteNode & 0xFF);
+    shim->hearPacketForTest(&direct);
+    meshtastic_MeshPacket directDupe = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 3, 2, 0x44, direct.id);
+    shim->perhapsCancelDupe(&directDupe);
 
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
     TEST_ASSERT_EQUAL_UINT32(1, mockIface->clampCount);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->fillInClampCount);
+
+    meshtastic_MeshPacket indirectDupe = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 3, 2, 0x44);
+    shim->perhapsCancelDupe(&indirectDupe);
+
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->clampCount);
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->fillInClampCount);
+    TEST_ASSERT_TRUE(mockIface->lastFillInReducedPower);
 }
 
-void test_client_base_favorite_ignores_non_lora_dupes(void)
+void test_client_base_ignores_non_lora_dupes(void)
 {
     MockRadioInterface *mockIface = installMockIface();
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
 
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
-    p.from = kRemoteNode;
+    meshtastic_MeshPacket p = makeClientBasePacket(kRemoteNode, NODENUM_BROADCAST, 3, 2, 0x44);
     p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
     shim->perhapsCancelDupe(&p);
 
@@ -1450,6 +1593,7 @@ void test_client_base_favorite_ignores_non_lora_dupes(void)
 
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->fillInClampCount);
 }
 
 // ===========================================================================
@@ -1554,20 +1698,22 @@ void setup()
     printf("\n=== perhapsCancelDupe transport gating ===\n");
     RUN_TEST(test_router_late_clamps_on_lora_dupe);
     RUN_TEST(test_router_late_ignores_non_lora_dupes);
-    RUN_TEST(test_client_base_favorite_clamps_on_lora_dupe);
-    RUN_TEST(test_client_base_favorite_ignores_non_lora_dupes);
+    RUN_TEST(test_client_base_clamps_on_lora_dupe);
+    RUN_TEST(test_client_base_ignores_non_lora_dupes);
 
     // These replace the suite's capture radio, so they run after every test that reads nextHopRadio.
-    printf("\n=== CLIENT_BASE favorite fill-in (M4) ===\n");
-    RUN_TEST(test_clientBase_outdoor_dupe_fills_in_for_favorite_neighbor);
-    RUN_TEST(test_clientBase_dupe_relayed_by_favorite_cancels);
-    RUN_TEST(test_clientBase_one_of_two_favorites_relayed_fills_in);
-    RUN_TEST(test_clientBase_one_of_two_favorites_relayed_fills_in_reversed);
-    RUN_TEST(test_clientBase_ambiguous_favorite_byte_fills_in);
-    RUN_TEST(test_clientBase_distant_favorite_keeps_cancel);
-    RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
-    RUN_TEST(test_clientBase_direct_message_keeps_cancel);
-    RUN_TEST(test_client_role_ignores_favorite_neighbor);
+    printf("\n=== CLIENT_BASE direct/indirect duplicate handling (M4) ===\n");
+    RUN_TEST(test_client_base_direct_broadcast_clamps_full_power_on_dupe);
+    RUN_TEST(test_client_base_direct_dm_clamps_full_power_on_dupe);
+    RUN_TEST(test_client_base_indirect_broadcast_fills_in_reduced_power);
+    RUN_TEST(test_client_base_indirect_dm_fills_in_reduced_power);
+    RUN_TEST(test_client_base_indirect_favorite_fills_in_reduced_power);
+    RUN_TEST(test_client_base_zero_hop_arrival_dies);
+    RUN_TEST(test_client_base_upgraded_indirect_dupe_keeps_fillin_and_tightens_hop_start);
+    RUN_TEST(test_client_base_upgraded_direct_copy_replaces_fillin);
+    RUN_TEST(test_client_base_opaque_direct_and_indirect_dupes);
+    RUN_TEST(test_client_base_packet_history_was_heard_from_sender);
+    RUN_TEST(test_client_role_keeps_cancel_on_dupe);
 
     int result = UNITY_END();
     airTimeFixture.reset();

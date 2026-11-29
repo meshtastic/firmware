@@ -356,6 +356,7 @@ template <typename T> bool LR11x0Interface<T>::init()
     }
 
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         boundBusyWait();
         startReceive(); // start receiving
     }
@@ -363,15 +364,31 @@ template <typename T> bool LR11x0Interface<T>::init()
     return res == RADIOLIB_ERR_NONE;
 }
 
-template <typename T> int16_t LR11x0Interface<T>::applyOutputPower()
+template <typename T> int8_t LR11x0Interface<T>::clipChipOutputPower(int8_t targetDbm)
+{
+    int8_t clipped = targetDbm;
+#ifdef LR11X0_FORCE_HP_PA
+    lora.checkOutputPower(targetDbm, &clipped, true);
+#else
+    lora.checkOutputPower(targetDbm, &clipped);
+#endif
+    return clipped;
+}
+
+template <typename T> int16_t LR11x0Interface<T>::applyRuntimeTxPower(int8_t targetDbm)
 {
 #ifdef LR11X0_FORCE_HP_PA
     // The board reaches its sub-GHz antenna only through the high-power PA, but RadioLib picks the
     // low-power PA at 14 dBm and below. The high-power PA's lower limit is -9 dBm.
-    return lora.setOutputPower(power < -9 ? (int8_t)-9 : power, true);
+    return lora.setOutputPower(targetDbm < -9 ? (int8_t)-9 : targetDbm, true);
 #else
-    return lora.setOutputPower(power);
+    return lora.setOutputPower(targetDbm);
 #endif
+}
+
+template <typename T> int16_t LR11x0Interface<T>::applyOutputPower()
+{
+    return applyRuntimeTxPower(power);
 }
 
 template <typename T> int16_t LR11x0Interface<T>::programModemParams()
@@ -424,6 +441,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         LOG_ERROR("LR11x0 setOutputPower(%d) %s%d", power, radioLibErr, err);
         return err;
     }
+    noteProgrammedTxPower(power);
 
     // Apply RX gain mode - valid in STDBY, matches resetAGC() pattern
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
@@ -468,6 +486,8 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("LR11x0 re-init failed %s%d", radioLibErr, res);
+    else
+        noteProgrammedTxPower(power);
     return res == RADIOLIB_ERR_NONE;
 }
 

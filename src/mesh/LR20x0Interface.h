@@ -134,6 +134,9 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     bool rxArmedContinuous = false;
     bool resumeRunningReceive() override;
 
+    int8_t clipChipOutputPower(int8_t targetDbm) override;
+    int16_t applyRuntimeTxPower(int8_t targetDbm) override;
+
     /** Recover a chip that lost its runtime state via the same full begin() the band-hop path uses */
     bool recoverChipStateLoss() override { return fullBegin(getFreq()); }
 };

@@ -13,8 +13,11 @@
 #include "error.h"
 #include "main.h"
 #include "mesh-pb-constants.h"
+#include <algorithm>
 #include <pb_decode.h>
 #include <pb_encode.h>
+
+static_assert(RadioInterface::MAX_FILLIN_TAGS >= MAX_TX_QUEUE + 2, "fillInTags must cover txQueue + in-flight packets");
 
 #if ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -311,7 +314,10 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
     LOG_TRACE("txGood=%d,txRelay=%d,rxGood=%d,rxBad=%d", txGood, txRelay, rxGood, rxBad);
     const meshtastic_MeshPacket *prevFront = txQueue.getFront();
     bool dropped = false;
-    ErrorCode res = txQueue.enqueue(p, &dropped) ? ERRNO_OK : ERRNO_UNKNOWN;
+    meshtastic_MeshPacket *evicted = nullptr;
+    ErrorCode res = txQueue.enqueue(p, &dropped, &evicted) ? ERRNO_OK : ERRNO_UNKNOWN;
+    if (evicted)
+        releaseEvictedPacket(evicted);
 
     if (dropped) {
         txDrop++;
@@ -372,6 +378,7 @@ bool RadioLibInterface::cancelSending(NodeNum from, PacketId id)
 {
     auto p = txQueue.remove(from, id);
     if (p) {
+        clearFillInPacket(p);
         RadioTxHooks::packetReleased(this, p);
         packetPool.release(p); // free the packet we just removed
     }
@@ -677,6 +684,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
                     // than transmit it, and move on to the next queued packet.
                     meshtastic_MeshPacket *bad = txQueue.dequeue();
                     LOG_DEBUG("Drop Tx packet 0x%08x, refused before transmit", bad->id);
+                    clearFillInPacket(bad);
                     RadioTxHooks::packetReleased(this, bad);
                     packetPool.release(bad);
                     setTransmitDelay();
@@ -786,6 +794,15 @@ void RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay, bool allo
     }
 }
 
+void RadioLibInterface::releaseEvictedPacket(meshtastic_MeshPacket *evicted)
+{
+    if (!evicted)
+        return;
+    clearFillInPacket(evicted);
+    RadioTxHooks::packetReleased(this, evicted);
+    packetPool.release(evicted);
+}
+
 /**
  * If the packet is not already in the late rebroadcast window, move it there
  */
@@ -794,23 +811,60 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
     // Look for non-late packets only, so we don't do this twice!
     meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false);
     if (p) {
-        if (shouldRebroadcastEarlyLikeRouter(p)) {
-            // Keep the early slot, a late relay would defeat its purpose
-            if (!txQueue.enqueue(p))
-                packetPool.release(p);
-            return;
-        }
         p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
         bool dropped = false;
-        if (txQueue.enqueue(p, &dropped)) {
+        meshtastic_MeshPacket *evicted = nullptr;
+        if (txQueue.enqueue(p, &dropped, &evicted)) {
             LOG_TRACE("Move queued packet to late rebroadcast window %ums from now", (uint32_t)(p->tx_after - millis()));
         } else {
+            clearFillInPacket(p);
+            RadioTxHooks::packetReleased(this, p);
             packetPool.release(p);
         }
+        if (evicted)
+            releaseEvictedPacket(evicted);
         if (dropped) {
             txDrop++;
         }
     }
+}
+
+void RadioLibInterface::clampToFillInWindow(NodeNum from, PacketId id, bool reducedPower)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false);
+    if (p) {
+        if (p->hop_start > 0) {
+            const uint8_t hopsToIndoor = p->hop_start >= p->hop_limit ? (p->hop_start - p->hop_limit) : 1;
+            p->hop_start = std::clamp<uint8_t>(hopsToIndoor, 1, HOP_MAX);
+        }
+        p->hop_limit = 0;
+        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+        markFillInPacket(p, reducedPower);
+        bool dropped = false;
+        meshtastic_MeshPacket *evicted = nullptr;
+        if (txQueue.enqueue(p, &dropped, &evicted)) {
+            LOG_TRACE("Move queued packet to fill-in window %ums from now (reduced=%d)", (uint32_t)(p->tx_after - millis()),
+                      reducedPower ? 1 : 0);
+        } else {
+            clearFillInPacket(p);
+            RadioTxHooks::packetReleased(this, p);
+            packetPool.release(p);
+        }
+        if (evicted)
+            releaseEvictedPacket(evicted);
+        if (dropped)
+            txDrop++;
+    }
+}
+
+bool RadioLibInterface::updatePendingFillInHopStart(NodeNum from, PacketId id, uint8_t candidateHopStart)
+{
+    meshtastic_MeshPacket *queued = txQueue.getPacketFromQueue(from, id);
+    if (!queued || !isFillInPacket(queued))
+        return false;
+    if (candidateHopStart > 0 && (queued->hop_start == 0 || candidateHopStart < queued->hop_start))
+        queued->hop_start = std::clamp<uint8_t>(candidateHopStart, 1, HOP_MAX);
+    return true;
 }
 
 /**
@@ -822,6 +876,7 @@ bool RadioLibInterface::removePendingTXPacket(NodeNum from, PacketId id, uint32_
     meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, hop_limit_lt);
     if (p) {
         LOG_DEBUG_RADIO("Drop pending-TX packet 0x%08x, hop limit %d", p->id, p->hop_limit);
+        clearFillInPacket(p);
         RadioTxHooks::packetReleased(this, p);
         packetPool.release(p);
         return true;
@@ -852,8 +907,10 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
 #endif
     // Keep this behind `if (p)`: completeSending() also runs on every setStandby(), where a hook
     // undoing its own pre-TX switch would recurse back through reconfigure().
-    if (p)
+    if (p) {
+        clearFillInPacket(p);
         RadioTxHooks::packetReleased(this, p);
+    }
     return p;
 }
 
@@ -1553,6 +1610,7 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
     if (disabled || !config.lora.tx_enabled) {
         LOG_WARN("Drop Tx packet: LoRa Tx disabled");
         // Never reaches completeSending(), so any per-packet radio state has to be released here.
+        clearFillInPacket(txp);
         RadioTxHooks::packetReleased(this, txp);
         packetPool.release(txp);
         // We got here through isChannelActive(), which left the chip in standby for a transmit that is
@@ -1561,6 +1619,13 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         return false;
     } else {
         configHardwareForSend(); // must be after setStandby
+        bool wantReduced = false;
+        (void)isFillInPacket(txp, &wantReduced);
+        const int8_t targetPower = wantReduced ? fillInPower : power;
+        if (programmedTxPowerValid && targetPower != programmedTxPower) {
+            if (applyRuntimeTxPower(targetPower) == RADIOLIB_ERR_NONE)
+                programmedTxPower = targetPower;
+        }
 
         size_t numbytes = beginSending(txp);
 

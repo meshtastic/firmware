@@ -142,7 +142,21 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX128x re-init failed %s%d", radioLibErr, res);
+    else
+        noteProgrammedTxPower(power);
     return res == RADIOLIB_ERR_NONE;
+}
+
+template <typename T> int8_t SX128xInterface<T>::clipChipOutputPower(int8_t targetDbm)
+{
+    int8_t clipped = targetDbm;
+    lora.checkOutputPower(targetDbm, &clipped);
+    return clipped;
+}
+
+template <typename T> int16_t SX128xInterface<T>::applyRuntimeTxPower(int8_t targetDbm)
+{
+    return lora.setOutputPower(targetDbm);
 }
 
 template <typename T> int16_t SX128xInterface<T>::programModemParams()
@@ -186,11 +200,12 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
 
     limitPower(SX128X_MAX_POWER);
 
-    err = lora.setOutputPower(power);
+    err = applyRuntimeTxPower(power);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128X setOutputPower(%d) %s%d", power, radioLibErr, err);
         return err;
     }
+    noteProgrammedTxPower(power);
 
     return RADIOLIB_ERR_NONE;
 }

@@ -219,7 +219,33 @@ bool RF95Interface::reinitChip()
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("RF95 re-init failed %s%d", radioLibErr, res);
+    else
+        noteProgrammedTxPower(power);
     return res == RADIOLIB_ERR_NONE;
+}
+
+int8_t RF95Interface::clipChipOutputPower(int8_t targetDbm)
+{
+    if (!lora)
+        return targetDbm;
+    int8_t clipped = targetDbm;
+#ifdef USE_RF95_RFO
+    lora->checkOutputPower(targetDbm, &clipped, true);
+#else
+    lora->checkOutputPower(targetDbm, &clipped, false);
+#endif
+    return clipped;
+}
+
+int16_t RF95Interface::applyRuntimeTxPower(int8_t targetDbm)
+{
+    if (!lora)
+        return RADIOLIB_ERR_UNKNOWN;
+#ifdef USE_RF95_RFO
+    return lora->setOutputPower(targetDbm, true);
+#else
+    return lora->setOutputPower(targetDbm);
+#endif
 }
 
 void RF95Interface::clearRadioIsr()
@@ -279,15 +305,12 @@ int16_t RF95Interface::programModemParams()
         power = 17;
 #endif
 
-#ifdef USE_RF95_RFO
-    err = lora->setOutputPower(power, true);
-#else
-    err = lora->setOutputPower(power);
-#endif
+    err = applyRuntimeTxPower(power);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("RF95 setOutputPower(%d) %s%d", power, radioLibErr, err);
         return err;
     }
+    noteProgrammedTxPower(power);
 
     return RADIOLIB_ERR_NONE;
 }

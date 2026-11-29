@@ -9,6 +9,7 @@
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
 #include "modules/TraceRouteModule.h"
 #endif
+#include <algorithm>
 
 FloodingRouter::FloodingRouter() {}
 
@@ -81,6 +82,17 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p)
         if (passesRoutingAuthGate(const_cast<meshtastic_MeshPacket *>(p)) != RoutingAuthVerdict::ACCEPT)
             return true;
 
+        if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && !wasHeardFromSender(p->id, getFrom(p))) {
+            const uint8_t candidateHopStart =
+                (p->hop_start > 0 && p->hop_start >= p->hop_limit)
+                    ? std::clamp<uint8_t>(static_cast<uint8_t>((p->hop_start - p->hop_limit) + 1), 1, HOP_MAX)
+                    : 0;
+            if (iface->updatePendingFillInHopStart(getFrom(p), p->id, candidateHopStart)) {
+                rxDupe++;
+                return true;
+            }
+        }
+
         // If we overhear a duplicate copy of the packet with more hops left than the one we are waiting to
         // rebroadcast, then remove the packet currently sitting in the TX queue and use this one instead.
         uint8_t dropThreshold = p->hop_limit; // remove queued packets that have fewer hops remaining
@@ -127,18 +139,12 @@ bool FloodingRouter::reprocessPacket(const meshtastic_MeshPacket *p)
 
 bool FloodingRouter::roleAllowsCancelingDupe(const meshtastic_MeshPacket *p)
 {
+    (void)p;
     if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
-        config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
-        // ROUTER, ROUTER_LATE should never cancel relaying a packet (i.e. we should always rebroadcast),
-        // even if we've heard another station rebroadcast it already.
+        config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE ||
+        config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE) {
+        // ROUTER, ROUTER_LATE, and CLIENT_BASE never cancel a queued relay on a duplicate over RF.
         return false;
-    }
-
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE) {
-        // CLIENT_BASE: if the packet is from or to a favorited node,
-        // we should act like a ROUTER and should never cancel a rebroadcast (i.e. we should always rebroadcast),
-        // even if we've heard another station rebroadcast it already.
-        return !nodeDB->isFromOrToFavoritedNode(*p);
     }
 
     // All other roles (such as CLIENT) should cancel a rebroadcast if they hear another station's rebroadcast.
@@ -153,11 +159,7 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
 
     // Only a duplicate of a packet we still have queued can cancel anything, or take a tracker slot
     if (roleAllowsCancelingDupe(p) && findInTxQueue(p->from, p->id)) {
-        if (favoriteMayHaveMissedBroadcast(p)) {
-            // The relayer we just heard may be out of our favorite's range, so fill in late instead of dropping
-            if (iface)
-                iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
-        } else if (!repeatScalingModule || repeatScalingModule->shouldCancelDupe(p)) {
+        if (!repeatScalingModule || repeatScalingModule->shouldCancelDupe(p)) {
             // Without the module, cancel on the first duplicate
             // cancel rebroadcast of this message *if* there was already one, unless we're a router!
             if (Router::cancelSending(p->from, p->id))
@@ -167,32 +169,12 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
     if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE && iface) {
         iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
     }
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && iface && nodeDB &&
-        nodeDB->isFromOrToFavoritedNode(*p)) {
-        iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && iface) {
+        if (wasHeardFromSender(p->id, getFrom(p)))
+            iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+        else
+            iface->clampToFillInWindow(getFrom(p), p->id, /*reducedPower=*/true);
     }
-}
-
-bool FloodingRouter::favoriteMayHaveMissedBroadcast(const meshtastic_MeshPacket *p)
-{
-    if (config.device.role != meshtastic_Config_DeviceConfig_Role_CLIENT_BASE || !isBroadcast(p->to) || !nodeDB)
-        return false;
-
-    const NodeNum self = nodeDB->getNodeNum();
-    for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
-        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNodeByIndex(i);
-        if (!node || node->num == self || !nodeInfoLiteIsFavorite(node) || !node->has_hops_away || node->hops_away != 0)
-            continue;
-
-        const uint8_t relayer = nodeDB->getLastByteOfNodeNum(node->num);
-        NodeNum resolved = 0;
-        // A colliding relay byte can't prove this favorite has the packet, so it counts as missed
-        const bool favoriteRelayed =
-            p->relay_node == relayer && nodeDB->resolveUniqueLastByte(relayer, false, &resolved) && resolved == node->num;
-        if (!favoriteRelayed)
-            return true;
-    }
-    return false;
 }
 
 bool FloodingRouter::isRebroadcaster()

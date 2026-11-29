@@ -106,11 +106,14 @@ ErrorCode TransparentRadio::send(meshtastic_MeshPacket *p)
         return ERRNO_SHOULD_RELEASE;
 
     bool dropped = false;
-    if (!txQueue.enqueue(p, &dropped)) {
+    meshtastic_MeshPacket *evicted = nullptr;
+    if (!txQueue.enqueue(p, &dropped, &evicted)) {
         txDrop++;
         packetPool.release(p);
         return ERRNO_UNKNOWN;
     }
+    if (evicted)
+        releaseFrame(evicted);
     if (dropped)
         txDrop++;
     if (txQueue.getFront() != scheduledPacket)
@@ -148,21 +151,62 @@ void TransparentRadio::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
         return;
     p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
     bool dropped = false;
-    if (!txQueue.enqueue(p, &dropped)) {
+    meshtastic_MeshPacket *evicted = nullptr;
+    if (!txQueue.enqueue(p, &dropped, &evicted)) {
         txDrop++;
         releaseFrame(p);
         return;
     }
+    if (evicted)
+        releaseFrame(evicted);
     if (dropped)
         txDrop++;
     if (txQueue.getFront() == p) // its due time moved; any other front is picked up by serviceTxQueue()
         scheduleTx();
 }
 
+void TransparentRadio::clampToFillInWindow(NodeNum from, PacketId id, bool reducedPower)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false);
+    if (!p)
+        return;
+    if (p->hop_start > 0) {
+        const uint8_t hopsToIndoor = p->hop_start >= p->hop_limit ? (p->hop_start - p->hop_limit) : 1;
+        p->hop_start = std::clamp<uint8_t>(hopsToIndoor, 1, HOP_MAX);
+    }
+    p->hop_limit = 0;
+    p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+    markFillInPacket(p, reducedPower);
+    bool dropped = false;
+    meshtastic_MeshPacket *evicted = nullptr;
+    if (!txQueue.enqueue(p, &dropped, &evicted)) {
+        txDrop++;
+        releaseFrame(p);
+        return;
+    }
+    if (evicted)
+        releaseFrame(evicted);
+    if (dropped)
+        txDrop++;
+    if (txQueue.getFront() == p) // its due time moved; any other front is picked up by serviceTxQueue()
+        scheduleTx();
+}
+
+bool TransparentRadio::updatePendingFillInHopStart(NodeNum from, PacketId id, uint8_t candidateHopStart)
+{
+    meshtastic_MeshPacket *queued = txQueue.getPacketFromQueue(from, id);
+    if (!queued || !isFillInPacket(queued))
+        return false;
+    if (candidateHopStart > 0 && (queued->hop_start == 0 || candidateHopStart < queued->hop_start))
+        queued->hop_start = std::clamp<uint8_t>(candidateHopStart, 1, HOP_MAX);
+    return true;
+}
+
 void TransparentRadio::releaseFrame(meshtastic_MeshPacket *p)
 {
     if (p == scheduledPacket) // its address can come back from the pool as a different packet
         scheduledPacket = nullptr;
+    clearFillInPacket(p);
     RadioTxHooks::packetReleased(this, p);
     packetPool.release(p);
 }

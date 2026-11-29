@@ -251,12 +251,26 @@ template <typename T> bool LR20x0Interface<T>::init()
     }
 
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         boundBusyWait();
         startReceive(); // start receiving
     }
 
     lr20x0LastFreqMHz = getFreq();
     return res == RADIOLIB_ERR_NONE;
+}
+
+template <typename T> int8_t LR20x0Interface<T>::clipChipOutputPower(int8_t targetDbm)
+{
+    int8_t clipped = targetDbm;
+    lora.checkOutputPower(targetDbm, &clipped);
+    return clipped;
+}
+
+template <typename T> int16_t LR20x0Interface<T>::applyRuntimeTxPower(int8_t targetDbm)
+{
+    selectLfPaTable(getFreq());
+    return lora.setOutputPower(targetDbm);
 }
 
 template <typename T> bool LR20x0Interface<T>::reconfigure()
@@ -351,6 +365,8 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
             LOG_ERROR("LR20x0 setOutputPower %d dBm @ %.3f MHz %s%d", power, freq, radioLibErr, err);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             standbySuccess = false;
+        } else {
+            noteProgrammedTxPower(power);
         }
 
         // Warn-only, as in LR11x0: a rejected gain mode is cosmetic and not a lost-state signature, so
@@ -462,6 +478,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             return false;
         }
 
+        noteProgrammedTxPower(power);
         return true;
     }
 }
