@@ -436,6 +436,11 @@ void handleFsDeleteStatic(HTTPRequest *req, HTTPResponse *res)
 
     if (params->getQueryParameter("delete", paramValDelete)) {
         std::string pathDelete = "/" + paramValDelete;
+        // Restrict deletions to /static/ to prevent wiping device prefs or other LittleFS files
+        if (pathDelete.rfind("/static/", 0) != 0) {
+            writeAll(res, "{\"status\":\"Error\"}");
+            return;
+        }
         bool removed;
         {
             concurrency::LockGuard g(spiLock);
@@ -626,8 +631,12 @@ void handleFormUpload(HTTPRequest *req, HTTPResponse *res)
             return;
         }
 
-        // You should check file name validity and all that, but we skip that to make the core
-        // concepts of the body parser functionality easier to understand.
+        // Reject filenames containing path separators or dot-components to prevent traversal attacks
+        if (filename.find('/') != std::string::npos || filename.find("..") != std::string::npos) {
+            LOG_WARN("handleFormUpload: rejected unsafe filename '%s'", filename.c_str());
+            res->println("<p>Invalid filename.</p>");
+            return;
+        }
         std::string pathname = "/static/" + filename;
 
         // spiLock covers filesystem calls only: the body is read from a socket, and on a shared-bus Ethernet board
@@ -1566,8 +1575,22 @@ void handleJsonSend(HTTPRequest *req, HTTPResponse *res)
         size_t p = body.find(k);
         if (p == std::string::npos) return "";
         p += k.size();
-        size_t e = body.find('"', p);
-        return e == std::string::npos ? "" : body.substr(p, e - p);
+        // Scan for closing quote, respecting backslash escapes
+        std::string val;
+        while (p < body.size() && body[p] != '"') {
+            if (body[p] == '\\' && p + 1 < body.size()) {
+                char esc = body[p + 1];
+                if (esc == '"' || esc == '\\' || esc == '/')  val += esc;
+                else if (esc == 'n') val += '\n';
+                else if (esc == 'r') val += '\r';
+                else if (esc == 't') val += '\t';
+                else { val += '\\'; val += esc; }
+                p += 2;
+            } else {
+                val += body[p++];
+            }
+        }
+        return val;
     };
     auto jsonNum = [&](const char *key, long def) -> long {
         std::string k = std::string("\"") + key + "\":";
