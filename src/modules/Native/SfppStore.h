@@ -79,6 +79,13 @@ class SfppStore
         uint8_t hash[SFPP_HASH_SIZE];
     };
 
+    // Why a hash is settled: deliberately gone, or a hole no source can serve.
+    enum class SettledReason : uint8_t { Evicted, Quarantined, Poisoned };
+    struct SettledRef {
+        uint8_t root[SFPP_HASH_SIZE];
+        pinsketch::Element id;
+    };
+
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
     static constexpr int kSchemaVersion = 5;
 
@@ -108,6 +115,10 @@ class SfppStore
     void collectWindowKnownIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                                std::vector<pinsketch::Element> &out);
     bool isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const;
+    void settleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, uint64_t checksum,
+                    SettledReason reason, const RowTime &time);
+    void unsettleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason);
+    void collectSettledQuarantined(std::vector<SettledRef> &out) const;
     uint32_t countCanonObjects(const uint8_t *root_hash, size_t root_hash_len);
     std::vector<ObjectRow> collectWindowObjectsByShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id,
                                                          uint32_t windowS, uint32_t marginS);
@@ -145,8 +156,11 @@ class SfppStore
         pinsketch::Element id;
         uint64_t checksum;
         RowTime time;
+        SettledReason reason = SettledReason::Evicted;
     };
     std::vector<SettledRow> settled;
+    void settleRow(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id, uint64_t checksum,
+                   SettledReason reason, const RowTime &time);
     void settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
                        uint64_t checksum, const RowTime &time);
 

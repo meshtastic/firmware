@@ -78,6 +78,7 @@ bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t s
     if (hole->state == HoleState::Quarantined && !hole->revived) {
         hole->state = HoleState::Open;
         hole->revived = true;
+        hole->settled = false;
         hole->nextRetryMs = nowMs + backoffMs(hole->attempts); // the same backoff, not a reset
     }
     return true;
@@ -356,6 +357,37 @@ bool HoleLedger::quarantined(const uint8_t *root, pinsketch::Element id) const
 {
     const Hole *hole = find(root, id);
     return hole != nullptr && hole->state == HoleState::Quarantined;
+}
+
+bool HoleLedger::reviveQuarantinedOnSummary(const uint8_t *root, pinsketch::Element id, uint32_t nowMs)
+{
+    Hole *hole = findMutable(root, id);
+    if (hole == nullptr || hole->state != HoleState::Quarantined || hole->revivedOnSummary)
+        return false;
+    hole->state = HoleState::Open;
+    hole->revivedOnSummary = true;
+    hole->attempts = 0;
+    for (auto &source : hole->sources) {
+        source.struck = false;
+        source.attempts = 0;
+    }
+    hole->nextRetryMs = nowMs; // a changed summary is a genuinely new difference
+    return true;
+}
+
+bool HoleLedger::takeUnsettledQuarantined(uint32_t nowMs, DueRequest &out)
+{
+    for (auto &hole : holes_) {
+        if (hole.state != HoleState::Quarantined || hole.settled || hole.id == kListingId)
+            continue;
+        hole.settled = true;
+        memcpy(out.root, hole.root, SFPP_HASH_SIZE);
+        out.id = hole.id;
+        out.peer = hole.sources.empty() ? 0 : hole.sources.front().peer;
+        out.ageS = ageS(hole, nowMs);
+        return true;
+    }
+    return false;
 }
 
 void HoleLedger::expire(uint32_t nowMs, uint32_t windowS)

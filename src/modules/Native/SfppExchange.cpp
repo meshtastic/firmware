@@ -325,15 +325,16 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     if (advert.scope.contentClass != sfppsr::kTextClass)
         return; // only text is archived so far
     rememberPeerScope(mp.from, root, advert.storeScope);
+    bool summaryChanged = false;
     for (auto &entry : enumPeerScopes) {
         if (entry.peer == mp.from && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
+            summaryChanged = !entry.summaryKnown || entry.advertCount != advert.count || entry.advertChecksum != advert.checksum;
             entry.advertCount = advert.count;
             entry.advertChecksum = advert.checksum;
             entry.summaryKnown = true;
             entry.signatureOverhead = advert.signatureOverhead;
         }
     }
-
     logEnum("rx", "advert", advert.scope, mp.decoded.payload.size, mp.from, -1, 0, 1, t->message.size);
     if (portduino_config.sfpp_enum_listen_only)
         return; // listen-only: never request
@@ -406,6 +407,11 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     // The listing itself is a hole, unless this peer's difference is already being worked.
     if (ledger_.hasHolesFrom(root, mp.from))
         return;
+    // A changed summary is a new difference, not the one that was quarantined: list once more.
+    if (summaryChanged && ledger_.reviveQuarantinedOnSummary(root, sfppledger::HoleLedger::kListingId, Time::getMillis())) {
+        setIntervalFromNow(10);
+        return;
+    }
     if (ledger_.noteHole(root, sfppledger::HoleLedger::kListingId, mp.from, 0, Time::getMillis()))
         setIntervalFromNow(10);
 }
@@ -988,6 +994,41 @@ void StoreForwardPlusPlusModule::pumpLedger()
     expirePulls();
     ledger_.expire(Time::getMillis(), configuredWindowHours() * 60 * 60);
     sendDuePull();
+    settleQuarantinedHoles();
+}
+
+void StoreForwardPlusPlusModule::settleQuarantinedHoles()
+{
+    const uint32_t nowMs = Time::getMillis();
+    sfppledger::DueRequest due;
+    while (ledger_.takeUnsettledQuarantined(nowMs, due)) {
+        // Fold the hole into the local set as matched. The peer's advert checksum less the local
+        // checksum is the missing contribution when this hole is the only difference.
+        const SharedWindow window = sharedWindowWith(due.peer, due.root);
+        uint64_t contribution = 0;
+        for (const auto &entry : enumPeerScopes) {
+            if (entry.peer != due.peer || memcmp(entry.root, due.root, SFPP_HASH_SIZE) != 0 || !entry.summaryKnown)
+                continue;
+            sfppsr::BucketSummary local(8);
+            if (store_.buildWindowSummary(due.root, SFPP_HASH_SIZE, 8, window.windowS, window.marginS, local))
+                contribution = entry.advertChecksum ^ local.checksum();
+            break;
+        }
+        SfppStore::RowTime time = store_.nowTime();
+        if (time.stamp > due.ageS)
+            time.stamp -= due.ageS;
+        else
+            time.stamp = 0;
+        time.margin = 0;
+        store_.settleHole(due.root, SFPP_HASH_SIZE, due.id, contribution, SfppStore::SettledReason::Quarantined, time);
+    }
+
+    // A hole a new source revived is no longer settled; a listing hole has no settled entry.
+    std::vector<SfppStore::SettledRef> quarantined;
+    store_.collectSettledQuarantined(quarantined);
+    for (const auto &ref : quarantined)
+        if (!ledger_.quarantined(ref.root, ref.id))
+            store_.unsettleHole(ref.root, SFPP_HASH_SIZE, ref.id, SfppStore::SettledReason::Quarantined);
 }
 
 void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)

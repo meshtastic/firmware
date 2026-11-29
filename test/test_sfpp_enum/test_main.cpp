@@ -4354,6 +4354,18 @@ void test_oversized_collision_probe_is_quarantined()
     TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
     TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
+
+    // A changed peer summary is a new difference: the listing hole revives once.
+    ingestAuthority(1);
+    const meshtastic_MeshPacket changed = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, changed));
+    std::vector<meshtastic_MeshPacket> revived = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, revived.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(revived[0]).sfpp_message_type);
+
+    // The same changed summary is absorbed; the revival happens once.
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, changed));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
 }
 
 // An item request the radio refuses releases every hole it carried: none stays in flight and none
@@ -4693,6 +4705,31 @@ void test_hash_mismatch_strikes_its_source()
     TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 60 * 1000).size()); // never asked again
+
+    // The quarantined ID is settled into the comparison, so the same advert agrees.
+    constexpr uint32_t WINDOW_S = 24 * 60 * 60 - 300;
+    constexpr uint32_t MARGIN_S = 300;
+    sfppsr::BucketSummary settled(8);
+    TEST_ASSERT_TRUE(follower->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, MARGIN_S, settled));
+    TEST_ASSERT_EQUAL_UINT32(3, settled.count());
+
+    const meshtastic_MeshPacket again = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, again));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().size()); // no new listing hole
+
+    // A new source revives the hole once, and the settled entry leaves with it.
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, wantedId, FOLLOWER2_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, wantedId));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 0).size());
+    sfppsr::BucketSummary revived(8);
+    TEST_ASSERT_TRUE(follower->testStore().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, MARGIN_S, revived));
+    TEST_ASSERT_EQUAL_UINT32(2, revived.count());
+
+    // Due after the backoff, the revived hole asks the new source exactly once.
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE, 60 * 1000);
+    TEST_ASSERT_EQUAL_UINT(1, retry.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retry[0]).sfpp_message_type);
 }
 
 void setup()

@@ -699,9 +699,16 @@ void SfppStore::trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len)
     }
 }
 
-void SfppStore::settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
-                              uint64_t checksum, const RowTime &time)
+void SfppStore::settleRow(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
+                          uint64_t checksum, SettledReason reason, const RowTime &time)
 {
+    // Re-settling the same reason replaces the entry instead of counting it twice.
+    settled.erase(std::remove_if(settled.begin(), settled.end(),
+                                 [&](const SettledRow &row) {
+                                     return row.id == id && row.reason == reason &&
+                                            memcmp(row.root, root_hash, root_hash_len) == 0;
+                                 }),
+                  settled.end());
     // Bounded memory: the oldest settled entry goes when the set is full.
     if (settled.size() >= kSettledMax) {
         size_t oldest = 0;
@@ -717,11 +724,48 @@ void SfppStore::settleEvicted(const uint8_t *root_hash, size_t root_hash_len, co
     }
     SettledRow row = {};
     memcpy(row.root, root_hash, root_hash_len < SFPP_HASH_SIZE ? root_hash_len : SFPP_HASH_SIZE);
-    memcpy(row.hash, hash, SFPP_HASH_SIZE);
+    if (hash)
+        memcpy(row.hash, hash, SFPP_HASH_SIZE);
     row.id = id;
     row.checksum = checksum;
     row.time = time;
+    row.reason = reason;
     settled.push_back(row);
+}
+
+void SfppStore::settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
+                              uint64_t checksum, const RowTime &time)
+{
+    settleRow(root_hash, root_hash_len, hash, id, checksum, SettledReason::Evicted, time);
+}
+
+void SfppStore::settleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, uint64_t checksum,
+                           SettledReason reason, const RowTime &time)
+{
+    settleRow(root_hash, root_hash_len, nullptr, id, checksum, reason, time);
+}
+
+void SfppStore::unsettleHole(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id, SettledReason reason)
+{
+    settled.erase(std::remove_if(settled.begin(), settled.end(),
+                                 [&](const SettledRow &row) {
+                                     return row.id == id && row.reason == reason &&
+                                            memcmp(row.root, root_hash, root_hash_len) == 0;
+                                 }),
+                  settled.end());
+}
+
+void SfppStore::collectSettledQuarantined(std::vector<SettledRef> &out) const
+{
+    out.clear();
+    for (const auto &row : settled) {
+        if (row.reason != SettledReason::Quarantined)
+            continue;
+        SettledRef ref = {};
+        memcpy(ref.root, row.root, SFPP_HASH_SIZE);
+        ref.id = row.id;
+        out.push_back(ref);
+    }
 }
 
 bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
@@ -785,7 +829,8 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
 bool SfppStore::isSettledHash(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash) const
 {
     for (const auto &row : settled) {
-        if (memcmp(row.root, root_hash, root_hash_len) == 0 && memcmp(row.hash, hash, SFPP_HASH_SIZE) == 0)
+        if (row.reason == SettledReason::Evicted && memcmp(row.root, root_hash, root_hash_len) == 0 &&
+            memcmp(row.hash, hash, SFPP_HASH_SIZE) == 0)
             return true;
     }
     return false;

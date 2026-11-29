@@ -30,7 +30,9 @@ struct Hole {
     uint32_t nextRetryMs = 0;
     HoleState state = HoleState::Open;
     uint32_t inFlightPeer = 0;
-    bool revived = false; // a quarantined hole reopens for a new source once
+    bool revived = false;          // a quarantined hole reopens for a new source once
+    bool revivedOnSummary = false; // a listing hole reopens once for a changed peer summary
+    bool settled = false;          // the store already counts this quarantined hole as matched
 };
 
 // The request the ledger wants sent now.
@@ -38,6 +40,7 @@ struct DueRequest {
     uint8_t root[SFPP_HASH_SIZE] = {0};
     pinsketch::Element id = 0;
     uint32_t peer = 0;
+    uint32_t ageS = 0;
 };
 
 class HoleLedger
@@ -103,6 +106,13 @@ class HoleLedger
 
     // A quarantined hole counts as matched when summaries are compared.
     bool quarantined(const uint8_t *root, pinsketch::Element id) const;
+
+    // Hands out each newly quarantined object hole once so the store can settle it. A listing hole
+    // has no ID to settle.
+    bool takeUnsettledQuarantined(uint32_t nowMs, DueRequest &out);
+
+    // Reopens a quarantined listing hole once when its peer advertises a different summary.
+    bool reviveQuarantinedOnSummary(const uint8_t *root, pinsketch::Element id, uint32_t nowMs);
 
     // Drops holes whose object has aged past the window; there is no attempt limit.
     void expire(uint32_t nowMs, uint32_t windowS);
