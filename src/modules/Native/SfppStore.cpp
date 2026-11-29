@@ -1301,7 +1301,8 @@ std::vector<SfppStore::ObjectRow> SfppStore::collectWindowObjectsByShortId(const
         const uint8_t *enc = (const uint8_t *)sqlite3_column_blob(windowObjectByShortIdStmt, 3);
         const int encLen = sqlite3_column_bytes(windowObjectByShortIdStmt, 3);
         row.time = t;
-        row.cipher.assign(enc, enc + encLen);
+        if (enc != nullptr && encLen > 0) // a verified hole keeps a zero-length blob, which reads as null
+            row.cipher.assign(enc, enc + encLen);
         row.authClass = (uint8_t)sqlite3_column_int(windowObjectByShortIdStmt, 8);
         row.authState = (uint8_t)sqlite3_column_int(windowObjectByShortIdStmt, 9);
         rows.push_back(std::move(row));
@@ -1422,43 +1423,6 @@ void SfppStore::updatePayload(uint8_t *message_hash_bytes, size_t message_hash_l
         LOG_WARN("StoreForwardpp updatePayloadStmt step error %u, %s", res, _error_mesg);
     }
     sqlite3_reset(updatePayloadStmt);
-}
-
-SfppStore::stored_object SfppStore::getFromScratch(uint8_t *message_hash_bytes, size_t hash_len)
-{
-    stored_object lo;
-
-    sqlite3_bind_int(fromScratchByHashStmt, 1, hash_len);
-    sqlite3_bind_blob(fromScratchByHashStmt, 2, message_hash_bytes, hash_len, NULL);
-    auto res = sqlite3_step(fromScratchByHashStmt);
-    if (res != SQLITE_ROW && res != SQLITE_OK) {
-        const char *_error_mesg = sqlite3_errmsg(ppDb);
-        LOG_WARN("StoreForwardpp fromScratchByHashStmt step error %u, %s", res, _error_mesg);
-    }
-    lo.to = sqlite3_column_int(fromScratchByHashStmt, 0);
-    lo.from = sqlite3_column_int(fromScratchByHashStmt, 1);
-    lo.id = sqlite3_column_int(fromScratchByHashStmt, 2);
-
-    uint8_t *encrypted_bytes = (uint8_t *)sqlite3_column_blob(fromScratchByHashStmt, 3);
-    lo.encrypted_len = sqlite3_column_bytes(fromScratchByHashStmt, 3);
-    memcpy(lo.encrypted_bytes, encrypted_bytes, lo.encrypted_len);
-
-    uint8_t *message_hash = (uint8_t *)sqlite3_column_blob(fromScratchByHashStmt, 4);
-    lo.message_hash_len = sqlite3_column_bytes(fromScratchByHashStmt, 4);
-    memcpy(lo.message_hash, message_hash, SFPP_HASH_SIZE);
-
-    lo.rx_time = sqlite3_column_int(fromScratchByHashStmt, 5);
-
-    uint8_t *root_hash = (uint8_t *)sqlite3_column_blob(fromScratchByHashStmt, 6);
-    lo.root_hash_len = SFPP_HASH_SIZE;
-    memcpy(lo.root_hash, root_hash, SFPP_HASH_SIZE);
-    lo.payload =
-        std::string((char *)sqlite3_column_text(fromScratchByHashStmt, 7), sqlite3_column_bytes(fromScratchByHashStmt, 7));
-    lo.time_basis = (uint8_t)sqlite3_column_int(fromScratchByHashStmt, 8);
-    lo.boot_id = (uint32_t)sqlite3_column_int64(fromScratchByHashStmt, 9);
-    lo.age_margin = (uint32_t)sqlite3_column_int64(fromScratchByHashStmt, 10);
-    sqlite3_reset(fromScratchByHashStmt);
-    return lo;
 }
 
 bool SfppStore::lookUpFullRootHash(uint8_t *partial_root_hash, size_t partial_root_hash_len, uint8_t *full_root_hash)
@@ -1810,7 +1774,8 @@ std::vector<SfppStore::ObjectRow> SfppStore::collectObjectsByShortId(const uint8
         row.time.basis = (uint8_t)sqlite3_column_int(getObjectByShortIdStmt, 6);
         row.time.boot_id = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 7);
         row.time.margin = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 8);
-        row.cipher.assign(enc, enc + encLen);
+        if (enc != nullptr && encLen > 0)
+            row.cipher.assign(enc, enc + encLen);
         row.authClass = (uint8_t)sqlite3_column_int(getObjectByShortIdStmt, 9);
         row.authState = (uint8_t)sqlite3_column_int(getObjectByShortIdStmt, 10);
         rows.push_back(std::move(row));

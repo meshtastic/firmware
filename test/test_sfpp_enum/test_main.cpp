@@ -6203,6 +6203,24 @@ void test_lost_frame_is_reasked_within_two_pacer_slots()
     TEST_ASSERT_TRUE(follower->testPullDeadline(0) <= Time::getMillis() + 2 * 2000 + 10000);
 }
 
+// A request for an ID whose only row is a content-less verified hole reads its zero-length blob safely
+// and serves no frame; the requester is told the ID is not held.
+void test_request_for_a_verified_hole_reads_an_empty_blob_safely()
+{
+    ingestAuthority(1);
+    uint8_t hash[SFPP_HASH_SIZE];
+    for (size_t i = 0; i < sizeof(hash); i++)
+        hash[i] = (uint8_t)(0x40 + i);
+    const uint32_t shortId = sfppsr::shortId(hash, sizeof(hash));
+    TEST_ASSERT_TRUE(insertCanonRow(dirA, 0x4242, hash, 0, hash, shortId)); // empty ciphertext
+    TEST_ASSERT_TRUE(execBound(dirA, "update channel_messages set auth_state=2 where packet_id=?;", 0x4242));
+
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, shortId)));
+    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -6384,6 +6402,7 @@ void setup()
     RUN_TEST(test_advert_keeps_its_interval_while_serving_and_pulling);
     RUN_TEST(test_reply_larger_than_the_budget_completes_across_the_rollover);
     RUN_TEST(test_lost_frame_is_reasked_within_two_pacer_slots);
+    RUN_TEST(test_request_for_a_verified_hole_reads_an_empty_blob_safely);
     sqlite3_shutdown();
     exit(UNITY_END());
 }

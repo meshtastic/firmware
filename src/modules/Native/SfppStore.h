@@ -177,7 +177,6 @@ class SfppStore
     void removeFromScratch(const uint8_t *, size_t);
     void updatePayload(uint8_t *, size_t, std::string);
     void fillPayloadIfEmpty(const stored_object &lo);
-    stored_object getFromScratch(uint8_t *, size_t);
     bool lookUpFullRootHash(uint8_t *partial_root_hash, size_t partial_root_hash_len, uint8_t *full_root_hash);
     uint32_t getScratchCount(uint8_t *, size_t);
     uint32_t pruneScratchQueue();
