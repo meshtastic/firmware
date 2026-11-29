@@ -173,6 +173,8 @@ class SfppStore
     void initTimeState();
     void writeTimeState();
     uint32_t estimateEpochNow() const;
+    // The age a retention trim uses: rowAge(), or a previous boot's epoch row dated from its last epoch.
+    uint32_t storedAgeS(const RowTime &t) const;
     void restampPreviousBoot();
     void backfillSetIndex();
     bool findIdentityCopy(uint32_t to, uint32_t from, uint32_t id, const uint8_t *root_hash, IdentityHit &hit);

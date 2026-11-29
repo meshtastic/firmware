@@ -1724,6 +1724,15 @@ void ingestAtAge(PacketId id, const char *text, uint32_t ageS)
     setStoredRxTime(id, getValidTime(RTCQualityNTP, true) - ageS);
 }
 
+// Ingests a text at a known uptime age, for a store that has no clock.
+void ingestUptimeAtAge(PacketId id, const char *text, uint32_t ageS)
+{
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, text, 0);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
+    setStoredRxTime(id, Time::getMillis() / 1000 - ageS);
+}
+
 // A configured retention shorter than the default bounds the trim: a row past 24 h is dropped.
 void test_retention_hours_trim_at_the_configured_age()
 {
@@ -1972,7 +1981,6 @@ void test_tombstone_set_is_bounded()
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(1 + SETTLED_BOUND, summary.count());
 }
 
-
 // A row stays out of the window while its own clock margin reaches past the far edge.
 void test_window_summary_respects_a_widened_row_margin()
 {
@@ -2028,6 +2036,51 @@ void test_window_summary_excludes_a_row_with_no_time_reference()
 
     testSfpp->testStore().trimCanonByRetention(root.data(), root.size());
     TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+}
+
+// A row with no clock reference is still trimmed at the retention horizon from when it was stored: a
+// restart without a clock dates a previous boot's epoch row from the last epoch the store saw.
+void test_undatable_row_is_trimmed_at_its_stored_age()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t RETENTION_S = 48 * 60 * 60;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    ingestAtAge(TEXT_ID, "undatable old", RETENTION_S + 100);
+    ingestAtAge(TEXT_ID + 1, "undatable fresh", 100);
+
+    setTestClock(RTCQualityNone, 0, 0); // restart with no clock: the epoch row has no current reference
+    recreateModule();
+    std::vector<uint8_t> root = mappingRoot();
+    testSfpp->testStore().trimCanonByRetention(root.data(), root.size());
+
+    StoredRow row;
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID, row));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, row));
+}
+
+// A row no clock can date is evicted before a row that still has an age, even when it is younger.
+void test_undatable_row_is_evicted_before_datable_rows()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+    recreateModule();
+    setRowCap(2);                           // before the rows, so the reload cannot move the root under them
+    ingestAtAge(TEXT_ID, "undatable", 100); // an epoch row
+
+    setTestClock(RTCQualityNone, 0, 3000); // restart with no clock
+    recreateModule();
+    ingestUptimeAtAge(TEXT_ID + 1, "uptime old", 1000);
+    ingestUptimeAtAge(TEXT_ID + 2, "uptime older", 2000);
+
+    std::vector<uint8_t> root = mappingRoot();
+    testSfpp->testStore().trimCanonByRetention(root.data(), root.size());
+    testSfpp->testStore().enforceRowCap(root.data(), root.size());
+
+    StoredRow row;
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID, row)); // dateless, evicted first
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, row));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 2, row));
 }
 
 void loop() {}
@@ -2086,6 +2139,8 @@ void setup()
     RUN_TEST(test_tombstone_set_is_bounded);
     RUN_TEST(test_window_summary_respects_a_widened_row_margin);
     RUN_TEST(test_window_summary_excludes_a_row_with_no_time_reference);
+    RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);
+    RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
     UNITY_END();
 }
 

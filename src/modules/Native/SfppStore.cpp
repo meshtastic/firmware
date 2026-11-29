@@ -560,6 +560,17 @@ SfppStore::RowAge SfppStore::rowAge(const RowTime &t) const
     return a;
 }
 
+uint32_t SfppStore::storedAgeS(const RowTime &t) const
+{
+    const RowAge a = rowAge(t);
+    if (a.has_reference || t.basis != kTimeBasisEpoch || prevLastEpoch == 0)
+        return a.age;
+    // No clock now, but this row was stored before the last epoch this store saw: age it from there.
+    uint32_t age = prevLastEpoch > t.stamp ? prevLastEpoch - t.stamp : 0;
+    const uint32_t nowUptime = sfppUptimeSecs();
+    return age > UINT32_MAX - nowUptime ? UINT32_MAX : age + nowUptime;
+}
+
 // Restamps an earlier boot's rows: their age at its last second, plus a known gap or a wider
 // margin for an unknown one. A restart within the same boot keeps its stamps.
 void SfppStore::restampPreviousBoot()
@@ -693,7 +704,7 @@ void SfppStore::trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len)
         t.basis = (uint8_t)sqlite3_column_int64(canonTimeRowsStmt, 2);
         t.boot_id = (uint32_t)sqlite3_column_int64(canonTimeRowsStmt, 3);
         t.margin = (uint32_t)sqlite3_column_int64(canonTimeRowsStmt, 4);
-        if (rowAge(t).age >= configuredRetentionS())
+        if (storedAgeS(t) >= configuredRetentionS())
             drop.push_back(rowid);
     }
     sqlite3_reset(canonTimeRowsStmt);
@@ -798,6 +809,7 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
         uint64_t checksum;
         RowTime time;
         uint32_t age;
+        bool dateless;
     };
     std::vector<Candidate> rows;
 
@@ -816,7 +828,9 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
         row.time.basis = (uint8_t)sqlite3_column_int(canonObjectRowsStmt, 5);
         row.time.boot_id = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 6);
         row.time.margin = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 7);
-        row.age = rowAge(row.time).age;
+        const RowAge age = rowAge(row.time);
+        row.age = age.age;
+        row.dateless = !age.has_reference && row.time.basis == kTimeBasisEpoch && age.age == 0;
         rows.push_back(row);
     }
     sqlite3_reset(canonObjectRowsStmt);
@@ -825,6 +839,8 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
         return false;
 
     std::sort(rows.begin(), rows.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.dateless != b.dateless)
+            return a.dateless; // a row no clock can date goes before any row that still has an age
         if (a.age != b.age)
             return a.age > b.age;
         return a.rowid < b.rowid;
