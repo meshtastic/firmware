@@ -1455,13 +1455,16 @@ void test_opaque_relay_originator_retransmission_not_double_counted(void)
     p2.id = 0x0BADF101;
     meshtastic_MeshPacket p3 = makeRebroadcastCandidate(NODENUM_BROADCAST);
     p3.id = 0x0BADF102;
+    meshtastic_MeshPacket p4 = makeRebroadcastCandidate(NODENUM_BROADCAST); // retransmission of rejected p3
+    p4.id = 0x0BADF102;
 
     TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p1));
     TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p2));
     TEST_ASSERT_FALSE(shim->relayOpaquePacket(&p3));
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&p4));
     TEST_ASSERT_EQUAL_INT(2, mockIface->sendCount);
-    TEST_ASSERT_EQUAL_UINT32(1, tmm.getStats().unknown_packet_drops);
-    TEST_ASSERT_EQUAL_UINT32(2, tmm.getStats().packets_inspected);
+    TEST_ASSERT_EQUAL_UINT32(2, tmm.getStats().unknown_packet_drops);
+    TEST_ASSERT_EQUAL_UINT32(3, tmm.getStats().packets_inspected);
 }
 #endif
 

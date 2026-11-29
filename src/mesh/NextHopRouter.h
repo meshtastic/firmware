@@ -155,9 +155,9 @@ class NextHopRouter : public FloodingRouter
      */
     virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) override;
     bool relayOpaquePacket(const meshtastic_MeshPacket *p) override;
-    // Dedup helper for relayOpaquePacket: true if (from,id) is already recorded; otherwise records it
-    // (round-robin eviction) and returns false. Pure function of the table - no clock.
-    bool opaqueWasSeenRecently(NodeNum from, PacketId id);
+    // Dedup helpers for relayOpaquePacket: pure lookup + ring-buffer record. Pure function of the table - no clock.
+    bool opaqueWasSeenRecently(NodeNum from, PacketId id) const;
+    void recordOpaqueSeen(NodeNum from, PacketId id);
 
     /**
      * Look for packets we need to relay
