@@ -776,8 +776,9 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (replay.heardAgoS > configuredWindowHours() * 60 * 60)
         return;
 
-    // Filed only if it is what live capture takes: a broadcast text under this channel's key.
-    if (!isBroadcast(replay.to) || !cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
+    // Filed only if it is what live capture takes: a NODENUM_BROADCAST text under this channel's key.
+    if (replay.to != NODENUM_BROADCAST ||
+        !cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
         LOG_WARN("SFPP-ENUM refusing an object from 0x%08x that is not a text on this channel", mp.from);
         // Served to us by a source we asked: it is poisoned for every ID of that request.
         if (pull && mp.to == nodeDB->getNodeNum()) {

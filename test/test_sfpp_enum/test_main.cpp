@@ -3005,6 +3005,40 @@ void test_recovered_text_to_one_node_is_not_filed()
     TEST_ASSERT_FALSE_MESSAGE(containsId(held, id), "a text to one node must not be filed");
 }
 
+// Live capture takes only NODENUM_BROADCAST. A recovered object addressed to the no-LoRa broadcast -
+// which isBroadcast also accepts - must not be filed, or recovery files what capture would not.
+void test_recovered_no_lora_broadcast_text_is_not_filed()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+    const meshtastic_MeshPacket noLora = makeEncryptedCopy([] {
+        meshtastic_MeshPacket mp = makeText(SENDER_NODE, 0x7301, "no lora", agedNow());
+        mp.to = NODENUM_BROADCAST_NO_LORA;
+        return mp;
+    }());
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(sfppframe::split(noLora.encrypted.bytes, noLora.encrypted.size, NODENUM_BROADCAST_NO_LORA, SENDER_NODE,
+                                      0x7301, 0, false, frames));
+    TEST_ASSERT_EQUAL_UINT(1, frames.size());
+    uint8_t hash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(noLora.encrypted.bytes, noLora.encrypted.size, NODENUM_BROADCAST_NO_LORA, SENDER_NODE, 0x7301, hash);
+    const uint32_t id = sfppsr::shortId(hash, sizeof(hash));
+    // An overheard listing names it, so only the filing check stands between it and the store.
+    std::vector<pinsketch::Element> ids{id};
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(nullptr, ids, 0, 1, 0, 1)));
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = UNKNOWN_NODE;
+    mp.to = NODENUM_BROADCAST;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+    std::vector<pinsketch::Element> held;
+    TEST_ASSERT_TRUE(readAllShortIds(dirB, held));
+    TEST_ASSERT_FALSE_MESSAGE(containsId(held, id), "a no-LoRa broadcast must not be filed");
+}
+
 // An archive files an object only if it is a text under the channel's key. A peer that holds a text
 // encrypted under another key (as an archive with the old 1-byte-hash rule could) serves it under
 // the primary's root; the follower files the real text it asked for and refuses that one.
@@ -5721,6 +5755,7 @@ void setup()
     RUN_TEST(test_itemRequestOnAnotherChannelIsNotAnswered);
     RUN_TEST(test_objectEncryptedUnderAnotherKeyIsRefused);
     RUN_TEST(test_recovered_text_to_one_node_is_not_filed);
+    RUN_TEST(test_recovered_no_lora_broadcast_text_is_not_filed);
     RUN_TEST(test_hole_survives_attempts_until_its_window);
     RUN_TEST(test_backoff_doubles_to_the_cap);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
