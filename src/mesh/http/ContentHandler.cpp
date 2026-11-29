@@ -812,9 +812,9 @@ void handleReport(HTTPRequest *req, HTTPResponse *res)
 
     // radio
     out += ",\"radio\":{\"frequency\":";
-    out += jsonNum(RadioLibInterface::instance->getFreq());
+    out += RadioLibInterface::instance ? jsonNum(RadioLibInterface::instance->getFreq()) : "0";
     out += ",\"lora_channel\":";
-    out += jsonNum((int)RadioLibInterface::instance->getChannelNum() + 1);
+    out += RadioLibInterface::instance ? jsonNum((int)RadioLibInterface::instance->getChannelNum() + 1) : "0";
     out += "}";
 
     // wifi
@@ -823,6 +823,12 @@ void handleReport(HTTPRequest *req, HTTPResponse *res)
     out += ",\"rssi\":";
     out += jsonNum(WiFi.RSSI());
     out += "}";
+
+    // firmware version and hardware model
+    out += ",\"firmware_version\":";
+    out += jsonEscape(optstr(APP_VERSION));
+    out += ",\"hw_model\":";
+    out += jsonNum((int)HW_VENDOR);
 
     out += "},\"status\":\"ok\"}";
 

@@ -277,9 +277,12 @@ void esp32Setup()
 
     nvs_stats_t nvs_stats;
     auto res = nvs_get_stats(NULL, &nvs_stats);
-    assert(res == ESP_OK);
-    LOG_DEBUG("NVS: UsedEntries %d, FreeEntries %d, AllEntries %d, NameSpaces %d", nvs_stats.used_entries, nvs_stats.free_entries,
-              nvs_stats.total_entries, nvs_stats.namespace_count);
+    if (res != ESP_OK) {
+        LOG_WARN("NVS stats unavailable (err=0x%x), continuing", (int)res);
+    } else {
+        LOG_DEBUG("NVS: UsedEntries %d, FreeEntries %d, AllEntries %d, NameSpaces %d", nvs_stats.used_entries, nvs_stats.free_entries,
+                  nvs_stats.total_entries, nvs_stats.namespace_count);
+    }
 
     LOG_DEBUG("Setup Preferences in Flash Storage");
 
