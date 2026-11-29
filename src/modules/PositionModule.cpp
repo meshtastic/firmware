@@ -12,6 +12,9 @@
 #include "UptimeClock.h"
 #include "airtime.h"
 #include "configuration.h"
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+#include "input/InputBroker.h"
+#endif
 #include "gps/GPSLog.h"
 #include "gps/GeoCoord.h"
 #include "gps/RTC.h"
@@ -520,10 +523,20 @@ uint32_t PositionModule::groundSpeedKmhToCmPerSec(uint32_t kmh)
 int32_t PositionModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
-        sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
-        LOG_DEBUG("Sleep %ims, then wake to send position", nightyNightMs);
-        doDeepSleep(nightyNightMs, false, false);
+        // Deep sleep reboots, so wait while the user is typing or reading; recent input holds off for the screen timeout
+        bool userActive = false;
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+        userActive = inputBroker && inputBroker->hadInputWithinMs(
+                                        Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs));
+#endif
+        if (userActive) {
+            LOG_DEBUG("Hold off sleep, user input is recent");
+        } else {
+            sleepOnNextExecution = false;
+            uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
+            LOG_DEBUG("Sleep %ims, then wake to send position", nightyNightMs);
+            doDeepSleep(nightyNightMs, false, false);
+        }
     }
 
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
