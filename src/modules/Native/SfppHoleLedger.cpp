@@ -106,7 +106,8 @@ bool HoleLedger::nextDue(uint32_t nowMs, DueRequest &out)
             anyUnstruck = true;
             if (peerBudgetLeft(candidate.peer, nowMs) == 0)
                 continue;
-            if (source == nullptr || candidate.attempts < source->attempts)
+            if (source == nullptr || rankedLoss(candidate.peer) < rankedLoss(source->peer) ||
+                (rankedLoss(candidate.peer) == rankedLoss(source->peer) && candidate.attempts < source->attempts))
                 source = &candidate;
         }
         if (!anyUnstruck) {
@@ -235,6 +236,19 @@ uint32_t HoleLedger::peerReadyAt(uint32_t peer, uint32_t nowMs) const
     return findPeer(peer)->windowStartMs + kPeerWindowMs;
 }
 
+void HoleLedger::setPeerLoss(uint32_t peer, uint8_t lossPercent, bool rated)
+{
+    PeerRecord *record = peerRecord(peer);
+    record->lossPercent = lossPercent > 100 ? 100 : lossPercent;
+    record->rated = rated;
+}
+
+uint8_t HoleLedger::rankedLoss(uint32_t peer) const
+{
+    const PeerRecord *record = findPeer(peer);
+    return record != nullptr && record->rated ? record->lossPercent : 50;
+}
+
 void HoleLedger::chargePeer(uint32_t peer, uint32_t nowMs)
 {
     PeerRecord *record = peerRecord(peer);
@@ -296,7 +310,9 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
     const uint32_t peer = hole->inFlightPeer;
     hole->state = HoleState::Open;
     hole->inFlightPeer = 0;
-    hole->nextRetryMs = nowMs + backoffMs(hole->attempts);
+    const PeerRecord *record = findPeer(peer);
+    const uint32_t loss = record != nullptr && record->rated ? record->lossPercent : 0;
+    hole->nextRetryMs = nowMs + (uint32_t)((uint64_t)backoffMs(hole->attempts) * (100 + loss) / 100);
     bool otherLeft = false;
     SourceTry *asked = nullptr;
     for (auto &source : hole->sources) {

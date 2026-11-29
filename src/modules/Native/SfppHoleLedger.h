@@ -79,6 +79,10 @@ class HoleLedger
     void chargePeer(uint32_t peer, uint32_t nowMs);
     // Requests this peer may still be sent in the current window.
     uint8_t peerBudgetLeft(uint32_t peer, uint32_t nowMs) const;
+
+    // The peer's measured loss: sources are asked lowest loss first (an unrated peer counts as 50%),
+    // and a failed request backs off longer from a lossier peer, up to twice as long.
+    void setPeerLoss(uint32_t peer, uint8_t lossPercent, bool rated);
     bool anyInFlight() const;
     // True when this peer is a source of an open or in-flight hole under this root.
     bool hasHolesFrom(const uint8_t *root, uint32_t peer) const;
@@ -120,12 +124,15 @@ class HoleLedger
         uint32_t windowStartMs = 0;
         bool windowSet = false;
         uint8_t used = 0;
+        uint8_t lossPercent = 0;
+        bool rated = false;
     };
     PeerRecord *peerRecord(uint32_t peer);
     const PeerRecord *findPeer(uint32_t peer) const;
     void notePeerStrike(uint32_t peer, uint32_t nowMs);
     // When this peer's budget next has room: nowMs when it has some now.
     uint32_t peerReadyAt(uint32_t peer, uint32_t nowMs) const;
+    uint8_t rankedLoss(uint32_t peer) const;
     std::vector<PeerRecord> peers_;
 
     size_t capacity_;

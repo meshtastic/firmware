@@ -3101,6 +3101,102 @@ void test_a_request_spends_one_unit_of_budget()
                             follower->testLedger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
 }
 
+// --- peer loss measurement ---
+
+// Adverts every 60 s, then a 180 s gap: two adverts were missed, so the inbound loss rises from zero.
+void test_missed_adverts_estimate_inbound_loss()
+{
+    sfpplink::PeerLinks links;
+    for (uint32_t t = 0; t <= 180; t += 60)
+        links.noteAdvert(FOLLOWER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, links.find(FOLLOWER_NODE)->inboundLoss);
+    links.noteAdvert(FOLLOWER_NODE, 360 * 1000); // three intervals: one heard, two missed
+    TEST_ASSERT_EQUAL_UINT16(6, links.find(FOLLOWER_NODE)->inboundSamples);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.0f / 6.0f, links.find(FOLLOWER_NODE)->inboundLoss);
+    TEST_ASSERT_EQUAL_UINT8(33, links.lossPercent(FOLLOWER_NODE));
+}
+
+// Two requests answered in full and two not at all: half the round trips were lost.
+void test_request_reply_ratio_estimates_round_trip_loss()
+{
+    sfpplink::PeerLinks links;
+    links.noteExchange(FOLLOWER_NODE, 4, 4);
+    links.noteExchange(FOLLOWER_NODE, 1, 0);
+    links.noteExchange(FOLLOWER_NODE, 4, 4);
+    links.noteExchange(FOLLOWER_NODE, 3, 0);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, links.find(FOLLOWER_NODE)->roundTripLoss);
+    links.noteExchange(FOLLOWER_NODE, 4, 2); // half of one request arrived
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, links.find(FOLLOWER_NODE)->roundTripLoss);
+}
+
+// The average is a running mean for the first eight samples, then each sample moves it an eighth,
+// so old behaviour decays rather than counting for ever.
+void test_loss_average_decays_with_samples()
+{
+    sfpplink::PeerLinks links;
+    for (int i = 0; i < 20; i++)
+        links.noteExchange(FOLLOWER_NODE, 1, 1);
+    links.noteExchange(FOLLOWER_NODE, 1, 0);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.125f, links.find(FOLLOWER_NODE)->roundTripLoss);
+    for (int i = 0; i < 40; i++)
+        links.noteExchange(FOLLOWER_NODE, 1, 1);
+    TEST_ASSERT_TRUE(links.find(FOLLOWER_NODE)->roundTripLoss < 0.001f);
+}
+
+// A peer heard twice is not rated; a third sample rates it.
+void test_two_samples_do_not_rate_a_peer()
+{
+    sfpplink::PeerLinks links;
+    links.noteExchange(FOLLOWER_NODE, 1, 0);
+    links.noteExchange(FOLLOWER_NODE, 1, 0);
+    TEST_ASSERT_FALSE(links.rated(FOLLOWER_NODE));
+    TEST_ASSERT_EQUAL_UINT8(0, links.lossPercent(FOLLOWER_NODE));
+    links.noteExchange(FOLLOWER_NODE, 1, 0);
+    TEST_ASSERT_TRUE(links.rated(FOLLOWER_NODE));
+    TEST_ASSERT_EQUAL_UINT8(100, links.lossPercent(FOLLOWER_NODE));
+}
+
+// A hole is asked of its lowest-loss source first, even when that source has been asked more; an
+// unrated source counts as middling.
+void test_sources_are_ordered_by_loss()
+{
+    sfppledger::HoleLedger ledger;
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, UNKNOWN_NODE, 0, 0);
+    ledger.setPeerLoss(FOLLOWER_NODE, 80, true);
+    ledger.setPeerLoss(FOLLOWER2_NODE, 10, true);
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+    ledger.failed(kLedgerRoot, 5, 0);
+    TEST_ASSERT_TRUE(ledger.nextDue(10 * 60 * 1000, due));
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer); // still the best, though asked once already
+    ledger.failed(kLedgerRoot, 5, 10 * 60 * 1000);      // second failure with others left: struck
+    TEST_ASSERT_TRUE(ledger.nextDue(20 * 60 * 1000, due));
+    TEST_ASSERT_EQUAL_UINT32(UNKNOWN_NODE, due.peer); // unrated (50%) before the 80% one
+}
+
+// A failed request backs off in proportion to the source's measured loss, up to twice as long.
+void test_backoff_scales_with_loss()
+{
+    sfppledger::HoleLedger ledger(8, 1000, 8000);
+    ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    ledger.failed(kLedgerRoot, 7, 0);
+    TEST_ASSERT_EQUAL_UINT32(1000, ledger.find(kLedgerRoot, 7)->nextRetryMs); // unrated: the plain backoff
+
+    ledger.setPeerLoss(FOLLOWER_NODE, 100, true);
+    TEST_ASSERT_TRUE(ledger.nextDue(1000, due));
+    ledger.failed(kLedgerRoot, 7, 1000);
+    TEST_ASSERT_EQUAL_UINT32(1000 + 2 * 2000, ledger.find(kLedgerRoot, 7)->nextRetryMs);
+    ledger.setPeerLoss(FOLLOWER_NODE, 50, true);
+    TEST_ASSERT_TRUE(ledger.nextDue(5000, due));
+    ledger.failed(kLedgerRoot, 7, 5000);
+    TEST_ASSERT_EQUAL_UINT32(5000 + 4000 * 3 / 2, ledger.find(kLedgerRoot, 7)->nextRetryMs);
+}
+
 // Item frames carry no bucket; a frame that still does is from an older build and is not filed,
 // while the same frame without it is.
 void test_item_frame_with_a_bucket_is_refused()
@@ -4466,6 +4562,12 @@ void setup()
     RUN_TEST(test_ledger_bounds_evict_quarantined_first);
     RUN_TEST(test_peer_advertising_unserved_ids_gets_a_reduced_budget);
     RUN_TEST(test_a_request_spends_one_unit_of_budget);
+    RUN_TEST(test_missed_adverts_estimate_inbound_loss);
+    RUN_TEST(test_request_reply_ratio_estimates_round_trip_loss);
+    RUN_TEST(test_loss_average_decays_with_samples);
+    RUN_TEST(test_two_samples_do_not_rate_a_peer);
+    RUN_TEST(test_sources_are_ordered_by_loss);
+    RUN_TEST(test_backoff_scales_with_loss);
     RUN_TEST(test_item_frame_with_a_bucket_is_refused);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);

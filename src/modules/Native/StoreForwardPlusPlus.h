@@ -11,6 +11,7 @@
 #include "Router.h"
 #include "SfppFrame.h"
 #include "SfppHoleLedger.h"
+#include "SfppPeerLink.h"
 #include "SfppStore.h"
 #include "SinglePortModule.h"
 #include "SketchIndex.h"
@@ -35,6 +36,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
     uint32_t testSketchSkips() const { return enumSketchSkips; }
     const sfppledger::HoleLedger &testLedger() const { return ledger_; }
+    const sfpplink::PeerLinks &testPeerLinks() const { return peerLinks_; }
     size_t testPullsInFlight() const { return pulls_.size(); }
     uint32_t testPullDeadline(size_t index) const { return pulls_[index].deadlineMs; }
     size_t testServeWindowUsed() const { return serveWindowSends.size(); }
@@ -225,6 +227,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t enumSketchSkips = 0; // decodes skipped as known to exceed the sketch
 
     sfppledger::HoleLedger ledger_;
+    sfpplink::PeerLinks peerLinks_;
+    void notePeerLink(NodeNum peer); // hands the peer's measured loss to the ledger
     // One request in flight: a listing or up to a frame of item IDs, failed when its progress
     // deadline passes with no frame from that peer for it.
     struct PullRequest {
@@ -232,6 +236,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         NodeNum peer;
         bool listing;
         std::vector<pinsketch::Element> ids; // item IDs still awaited
+        uint32_t asked = 0;                  // item IDs the request named
         uint32_t deadlineMs;
         uint32_t recovered = 0;
         uint32_t rx = 0;

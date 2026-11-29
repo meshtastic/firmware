@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <utility>
 #include <vector>
@@ -306,6 +307,8 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
 
+    peerLinks_.noteAdvert(mp.from, Time::getMillis());
+    notePeerLink(mp.from);
     if (advert.scope.contentClass != sfppsr::kTextClass)
         return; // only text is archived so far
     rememberPeerScope(mp.from, root, advert.storeScope);
@@ -747,11 +750,24 @@ StoreForwardPlusPlusModule::PullRequest *StoreForwardPlusPlusModule::pullFrom(co
 void StoreForwardPlusPlusModule::endPull(size_t index, const char *result)
 {
     const PullRequest &pull = pulls_[index];
+    // A poisoned source is struck already; anything else is a sample of how much of the request arrived.
+    if (strcmp(result, "poisoned") != 0) {
+        if (pull.listing)
+            peerLinks_.noteExchange(pull.peer, 1, pull.rx > 0 ? 1 : 0);
+        else
+            peerLinks_.noteExchange(pull.peer, pull.asked, pull.asked - (uint32_t)std::min<size_t>(pull.ids.size(), pull.asked));
+        notePeerLink(pull.peer);
+    }
     char rootHex[9];
     formatRootHex(pull.root, SFPP_HASH_SIZE, rootHex);
     LOG_INFO("SFPP-ENUM exchange end role=puller root=%s kind=%s result=%s peer=0x%08x recovered=%u rx=%u rx_bytes=%u", rootHex,
              pull.listing ? "listing" : "items", result, pull.peer, pull.recovered, pull.rx, pull.rxBytes);
     pulls_.erase(pulls_.begin() + index);
+}
+
+void StoreForwardPlusPlusModule::notePeerLink(NodeNum peer)
+{
+    ledger_.setPeerLoss(peer, peerLinks_.lossPercent(peer), peerLinks_.rated(peer));
 }
 
 void StoreForwardPlusPlusModule::finishProbeId(const uint8_t *root, NodeNum peer, pinsketch::Element id)
@@ -885,6 +901,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
         return;
     }
     pull.deadlineMs = pullDeadlineMs((uint32_t)pull.ids.size(), due.peer, due.root);
+    pull.asked = (uint32_t)pull.ids.size();
     enumLastDrainMs = nowMs;
     LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,
              (unsigned)pull.ids.size());
