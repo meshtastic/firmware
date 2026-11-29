@@ -33,6 +33,8 @@ class PeerLinks
     static constexpr uint32_t kMinGapMs = 60 * 1000;
     // Gaps needed before misses are counted.
     static constexpr uint8_t kMinGaps = 3;
+    // Misses counted for one gap at most: a peer that was away is not branded lossy for good.
+    static constexpr uint32_t kMaxMissesPerGap = 8;
 
     // An advert from this peer: once its cadence is known, a gap of n cadences counts n - 1 missed adverts.
     void noteAdvert(uint32_t peer, uint32_t nowMs);

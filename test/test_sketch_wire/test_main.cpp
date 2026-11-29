@@ -370,6 +370,24 @@ void test_signature_overhead_round_trips_and_only_narrows()
     TEST_ASSERT_EQUAL_UINT32(200, heard.signatureOverhead);
 }
 
+// The versions just before the current ones are refused, not read under the new rules: a request at the
+// previous derivation and an advert with the previous scope schema.
+void test_previous_versions_are_refused()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    Scope scope;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(msg));
+    msg.sr_version = sfppsr::kDerivationVersion - 1;
+    TEST_ASSERT_FALSE(sfppsr::parseScope(msg, scope));
+
+    sfppsr::AdvertScope old = aStoreScope();
+    old.version = sfppsr::kAdvertSchemaVersion - 1;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
+    msg.scope = sfppsr::packAdvertScope(old);
+    Advert heard;
+    TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, heard));
+}
+
 // Advert-only fields on a request or listing mean the message was built for another reader.
 void test_advert_only_fields_are_refused_elsewhere()
 {
@@ -634,6 +652,7 @@ void setup()
     RUN_TEST(test_pacing_class_rounds_the_interval_up);
     RUN_TEST(test_signature_overhead_round_trips_and_only_narrows);
     RUN_TEST(test_advert_only_fields_are_refused_elsewhere);
+    RUN_TEST(test_previous_versions_are_refused);
     RUN_TEST(test_content_class_is_absent_for_text_and_round_trips);
     RUN_TEST(test_advert_request_round_trips_its_class);
     RUN_TEST(test_listing_page_carries_its_youngest_age);

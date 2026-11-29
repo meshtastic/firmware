@@ -59,8 +59,9 @@ void PeerLinks::noteAdvert(uint32_t peer, uint32_t nowMs)
                 link->gapCount++;
             link->baseIntervalMs = link->gapCount >= kMinGaps ? medianGap(*link) : 0;
         }
-        if (link->baseIntervalMs > 0) {
-            const uint32_t intervals = std::max<uint32_t>(1, (gap + link->baseIntervalMs / 2) / link->baseIntervalMs);
+        if (link->baseIntervalMs > 0 && gap >= kMinGapMs) { // an extra advert is no sample either way
+            const uint32_t intervals = std::min<uint32_t>(
+                kMaxMissesPerGap + 1, std::max<uint32_t>(1, (gap + link->baseIntervalMs / 2) / link->baseIntervalMs));
             fold(link->inboundLoss, link->inboundSamples, 0.0f, 1);             // the advert that arrived
             fold(link->inboundLoss, link->inboundSamples, 1.0f, intervals - 1); // the ones that did not
         }

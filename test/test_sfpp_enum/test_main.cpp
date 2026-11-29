@@ -3279,6 +3279,27 @@ void test_item_frame_with_a_bucket_is_refused()
     assertConverged();
 }
 
+// An item frame carrying an advert-only field was built for another reader; it is not filed.
+void test_item_frame_with_an_advert_field_is_refused()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    driveToItemRequest(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, frames.size());
+    meshtastic_StoreForwardPlusPlus frame = decodeSfpp(frames[0]);
+
+    meshtastic_MeshPacket marked = frames[0];
+    frame.signature_overhead = sfppsr::kXeddsaSignatureOverhead;
+    marked.decoded.payload.size = pb_encode_to_bytes(marked.decoded.payload.bytes, sizeof(marked.decoded.payload.bytes),
+                                                     &meshtastic_StoreForwardPlusPlus_msg, &frame);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, marked));
+    TEST_ASSERT_EQUAL_UINT32(2, readBucket(dirB, kBucket).count);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frames[0]));
+    assertConverged();
+}
+
 // --- storm controls ---
 
 // Serve-once: an object served to one requester is not served to another inside the cooldown (its
@@ -3859,10 +3880,11 @@ void test_window_edges_follow_the_quantum_and_margin()
 }
 
 // An advert sent just before a quantum edge and heard just after it names the previous quantum's set;
-// a follower holding the same rows matches it one quantum back instead of pulling.
+// a follower holding the same rows matches it one quantum back instead of pulling. The edge is also an
+// hour edge, where a whole-hour cut would see the fresh row jump in.
 void test_advert_across_a_quantum_edge_still_matches()
 {
-    setTestEpoch(TEST_EPOCH + 290);
+    setTestEpoch(TEST_EPOCH + 3590);
     ingestAuthority(3);
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 300));  // too fresh for the sender's cut
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 900));  // inside on both sides
@@ -3871,7 +3893,7 @@ void test_advert_across_a_quantum_edge_still_matches()
     TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(advert).sr_count);
 
     buildFollowerFromCopy();
-    setTestEpoch(TEST_EPOCH + 310); // the next quantum: the fresh row is now inside the follower's own cut
+    setTestEpoch(TEST_EPOCH + 3610); // the next quantum: the fresh row is now inside the follower's own cut
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
     TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
@@ -3998,6 +4020,21 @@ void test_advert_blocked_between_polite_and_send_thresholds()
     testRouter->sent.clear();
     authority->runOnce();
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+}
+
+// An advert the polite gate refused is tried again a minute later, not a whole advert interval later,
+// and goes out once the channel quietens.
+void test_refused_advert_is_retried_soon()
+{
+    portduino_config.sfpp_enum_interval = 10;
+    ingestAuthority(2);
+    setChannelUtil(30);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    TEST_ASSERT_EQUAL_INT32(60 * 1000, authority->runOnce());
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    setChannelUtil(20);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runAuthorityOnce()).sfpp_message_type);
 }
 
 // A serve send between 25% and 40% goes out; only the polite advert check is narrower.
@@ -4561,6 +4598,16 @@ void test_declared_pacing_counts_queued_requesters()
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
     TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
     TEST_ASSERT_EQUAL_UINT32(2 * 2000, authority->testPerRequesterIntervalMs());
+
+    // The advert an archive sends while serving declares the shared interval, not the bare drain.
+    takeSent();
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    std::vector<meshtastic_MeshPacket> sent = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    sfppsr::Advert advert;
+    TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(sent[0]), advert));
+    TEST_ASSERT_EQUAL_UINT8(sfppsr::drainToPacingCode(2 * 2000), advert.storeScope.pacingCode);
+    TEST_ASSERT_NOT_EQUAL(sfppsr::drainToPacingCode(2000), advert.storeScope.pacingCode);
 }
 
 // A Strict archive declares signed-only in its advert, and a follower keeps what each peer declared.
@@ -4728,6 +4775,7 @@ void setup()
     RUN_TEST(test_sources_are_ordered_by_loss);
     RUN_TEST(test_backoff_scales_with_loss);
     RUN_TEST(test_item_frame_with_a_bucket_is_refused);
+    RUN_TEST(test_item_frame_with_an_advert_field_is_refused);
     RUN_TEST(test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown);
     RUN_TEST(test_windowListedForOneRequesterIsNotListedAgainInTheCooldown);
     RUN_TEST(test_quietArchiveAdvertisesASketchSizedToItsWindow);
@@ -4777,6 +4825,7 @@ void setup()
     RUN_TEST(test_null_airtime_leaves_sfpp_ungated);
     RUN_TEST(test_advert_sends_below_the_polite_threshold);
     RUN_TEST(test_advert_blocked_between_polite_and_send_thresholds);
+    RUN_TEST(test_refused_advert_is_retried_soon);
     RUN_TEST(test_serve_send_allowed_between_polite_and_send_thresholds);
     RUN_TEST(test_advert_blocked_above_the_send_threshold);
     RUN_TEST(test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears);
