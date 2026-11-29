@@ -3104,16 +3104,71 @@ void test_a_request_spends_one_unit_of_budget()
 // --- peer loss measurement ---
 
 // Adverts every 60 s, then a 180 s gap: two adverts were missed, so the inbound loss rises from zero.
+// Nothing is counted until three gaps have shown the cadence.
 void test_missed_adverts_estimate_inbound_loss()
 {
     sfpplink::PeerLinks links;
-    for (uint32_t t = 0; t <= 180; t += 60)
+    for (uint32_t t = 0; t <= 300; t += 60)
         links.noteAdvert(FOLLOWER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_UINT32(60 * 1000, links.find(FOLLOWER_NODE)->baseIntervalMs);
+    TEST_ASSERT_EQUAL_UINT16(3, links.find(FOLLOWER_NODE)->inboundSamples);
     TEST_ASSERT_EQUAL_FLOAT(0.0f, links.find(FOLLOWER_NODE)->inboundLoss);
-    links.noteAdvert(FOLLOWER_NODE, 360 * 1000); // three intervals: one heard, two missed
+    links.noteAdvert(FOLLOWER_NODE, 480 * 1000); // three intervals: one heard, two missed
     TEST_ASSERT_EQUAL_UINT16(6, links.find(FOLLOWER_NODE)->inboundSamples);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.0f / 6.0f, links.find(FOLLOWER_NODE)->inboundLoss);
     TEST_ASSERT_EQUAL_UINT8(33, links.lossPercent(FOLLOWER_NODE));
+}
+
+// An extra advert soon after a regular one (an answer to a request, or a retry) is not the peer's
+// cadence, so the regular gaps after it are not read as missed adverts.
+void test_one_close_pair_does_not_set_the_cadence()
+{
+    sfpplink::PeerLinks links;
+    for (uint32_t t = 0; t <= 2400; t += 600)
+        links.noteAdvert(FOLLOWER_NODE, t * 1000);
+    links.noteAdvert(FOLLOWER_NODE, 2410 * 1000); // 10 s later
+    for (uint32_t t = 3000; t <= 6000; t += 600)
+        links.noteAdvert(FOLLOWER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_UINT32(600 * 1000, links.find(FOLLOWER_NODE)->baseIntervalMs);
+    TEST_ASSERT_EQUAL_UINT8(0, links.lossPercent(FOLLOWER_NODE));
+}
+
+// A peer that slows its adverts is re-learned from its recent gaps, not rated lossy for ever.
+void test_a_slower_cadence_is_learned()
+{
+    sfpplink::PeerLinks links;
+    uint32_t t = 0;
+    for (; t <= 600; t += 60)
+        links.noteAdvert(FOLLOWER_NODE, t * 1000);
+    for (int i = 0; i < 30; i++, t += 180)
+        links.noteAdvert(FOLLOWER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_UINT32(180 * 1000, links.find(FOLLOWER_NODE)->baseIntervalMs);
+    TEST_ASSERT_TRUE(links.lossPercent(FOLLOWER_NODE) < 10);
+}
+
+// The object a request asked for arrives from another archive first: the asked peer delivered
+// nothing, but it was not given the chance, so the request is no sample of its loss either way.
+void test_objects_from_another_source_do_not_rate_the_asked_peer()
+{
+    portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, requests.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, frames.size());
+    meshtastic_MeshPacket overheard = frames[0];
+    overheard.from = UNKNOWN_NODE;
+    overheard.to = FOLLOWER2_NODE;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, overheard));
+
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    const sfpplink::PeerLink *link = follower->testPeerLinks().find(AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(link == nullptr || link->roundTripSamples == 0);
 }
 
 // Two requests answered in full and two not at all: half the round trips were lost.
@@ -4664,6 +4719,9 @@ void setup()
     RUN_TEST(test_peer_advertising_unserved_ids_gets_a_reduced_budget);
     RUN_TEST(test_a_request_spends_one_unit_of_budget);
     RUN_TEST(test_missed_adverts_estimate_inbound_loss);
+    RUN_TEST(test_one_close_pair_does_not_set_the_cadence);
+    RUN_TEST(test_a_slower_cadence_is_learned);
+    RUN_TEST(test_objects_from_another_source_do_not_rate_the_asked_peer);
     RUN_TEST(test_request_reply_ratio_estimates_round_trip_loss);
     RUN_TEST(test_loss_average_decays_with_samples);
     RUN_TEST(test_two_samples_do_not_rate_a_peer);

@@ -687,6 +687,11 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
         const size_t before = entry.ids.size();
         for (pinsketch::Element id : done)
             entry.ids.erase(std::remove(entry.ids.begin(), entry.ids.end(), id), entry.ids.end());
+        const uint32_t filled = (uint32_t)(before - entry.ids.size());
+        if (entry.peer == mp.from)
+            entry.fromPeer += filled;
+        else
+            entry.byOthers += filled;
         if (before != 0 && entry.ids.empty())
             endPull(i, "complete");
     }
@@ -771,8 +776,8 @@ void StoreForwardPlusPlusModule::endPull(size_t index, const char *result)
     if (strcmp(result, "poisoned") != 0) {
         if (pull.listing)
             peerLinks_.noteExchange(pull.peer, 1, pull.rx > 0 ? 1 : 0);
-        else
-            peerLinks_.noteExchange(pull.peer, pull.asked, pull.asked - (uint32_t)std::min<size_t>(pull.ids.size(), pull.asked));
+        else // only what the asked peer delivered, out of what no one else filled first
+            peerLinks_.noteExchange(pull.peer, pull.asked - std::min(pull.byOthers, pull.asked), pull.fromPeer);
         notePeerLink(pull.peer);
     }
     char rootHex[9];

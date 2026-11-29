@@ -247,6 +247,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
         bool listing;
         std::vector<pinsketch::Element> ids; // item IDs still awaited
         uint32_t asked = 0;                  // item IDs the request named
+        uint32_t fromPeer = 0;               // of those, filled by objects the asked peer sent
+        uint32_t byOthers = 0;               // of those, filled first by another source
         uint32_t deadlineMs;
         uint32_t recovered = 0;
         uint32_t rx = 0;
