@@ -145,6 +145,63 @@ jobs:
           pio_env: ${{ matrix.check.board }}
           pio_target: check
 
+  check-native:
+    # No native env is in the check matrix (every native env is board_level=extra),
+    # so the ARCH_PORTDUINO branches are never analysed. `pio check -e native`
+    # abandons every file at a #error, so call cppcheck directly.
+    if: contains(fromJSON('["pull_request", "workflow_dispatch"]'), github.event_name)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: cppcheck 2.20.1
+        run: |
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt"
+          wget -q https://github.com/pioarduino/cppcheck-build/releases/download/2.20.1/cppcheck-linux-x64.tar.gz
+          echo "dd3200855145ba1337e0495f7b48304f9b4e31630533c64f810b6c74f148a09d  cppcheck-linux-x64.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/opt/cppcheck-2.20"
+          tar -xzf cppcheck-linux-x64.tar.gz -C "$HOME/.local/opt/cppcheck-2.20"
+          wget -q https://deb.debian.org/debian/pool/main/p/pcre3/libpcre3_8.39-15_amd64.deb
+          dpkg-deb -x libpcre3_8.39-15_amd64.deb "$HOME/.local/opt/cppcheck-2.20/lib"
+          cat > "$HOME/.local/bin/cppcheck" <<'EOF'
+          #!/bin/sh
+          base="$HOME/.local/opt/cppcheck-2.20"
+          LD_LIBRARY_PATH="$base/lib/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH
+          exec "$base/cppcheck" "$@"
+          EOF
+          chmod +x "$HOME/.local/bin/cppcheck"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cppcheck" --version
+      - run: pip install -U platformio && pio pkg install -e native
+      - name: Changed sources
+        id: changed
+        if: github.event_name == 'pull_request'
+        run: |
+          base='${{ github.event.pull_request.base.sha }}'
+          git diff --name-only --diff-filter=ACMR -M "$base"...HEAD -- 'src' > /tmp/changed.txt
+          grep -E '^src/.*\.cpp$' /tmp/changed.txt | while read -r f; do
+            [[ -f $f ]] && echo "$f"
+          done > /tmp/cpp.txt
+          # A changed header can break an unchanged .cpp: add its direct includers.
+          while read -r h; do
+            git grep -l -F -e "$(basename "$h")" -- 'src/**/*.cpp' || true
+          done < <(grep -E '^src/.*\.h$' /tmp/changed.txt) >> /tmp/cpp.txt
+          sort -u /tmp/cpp.txt -o /tmp/cpp.txt
+          echo "count=$(wc -l < /tmp/cpp.txt)" >> "$GITHUB_OUTPUT"
+      - name: cppcheck native
+        if: github.event_name == 'workflow_dispatch' || steps.changed.outputs.count != '0'
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            ./bin/check-native.sh /tmp/cpp.txt
+          else
+            ./bin/check-native.sh --all
+          fi
+
   build:
     needs: [setup, version]
     strategy:
@@ -247,7 +304,7 @@ jobs:
   ci-gate:
     # Consumed in PRs and Merge Queue
     if: contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && !cancelled()
-    needs: [build, check]
+    needs: [build, check, check-native]
     runs-on: ubuntu-slim
     steps:
       - name: Verify build and check results
@@ -265,6 +322,13 @@ jobs:
             success | skipped) ;;
             *)
               echo "::error::One or more checks failed or were cancelled (${{ needs.check.result }})."
+              exit 1
+              ;;
+          esac
+          case "${{ needs.check-native.result }}" in
+            success | skipped) ;;
+            *)
+              echo "::error::Native cppcheck failed or was cancelled (${{ needs.check-native.result }})."
               exit 1
               ;;
           esac
