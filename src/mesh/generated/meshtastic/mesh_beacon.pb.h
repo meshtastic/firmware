@@ -15,7 +15,10 @@
 /* Custom LoRa modulation, for a mesh that runs no modem preset.
  Values use the units of the matching Config.LoRaConfig fields. */
 typedef struct _meshtastic_CustomModem {
-    /* Bandwidth in kHz, as Config.LoRaConfig.bandwidth (31 means 31.25, 62 means 62.5). */
+    /* Bandwidth as Config.LoRaConfig.bandwidth, which is an encoded value rather than literal kHz:
+ 8 means 7.8, 10 means 10.4, 16 means 15.6, 21 means 20.8, 31 means 31.25, 42 means 41.7,
+ 62 means 62.5, 200 means 203.125, 400 means 406.25, 800 means 812.5, 1600 means 1625.
+ Other values are taken as kHz. */
     uint32_t bandwidth;
     /* Spreading factor, as Config.LoRaConfig.spread_factor. */
     uint32_t spread_factor;
@@ -26,7 +29,8 @@ typedef struct _meshtastic_CustomModem {
 /* Payload for MESH_BEACON_APP packets.
  Periodically broadcast by nodes in beacon mode.
  Listeners deliver the text message to the local inbox and cache any offered
- channel/preset for the client app to act on - the firmware never auto-applies them. */
+ channel, modulation and frequency for the client app to act on - the firmware never
+ auto-applies them. */
 typedef struct _meshtastic_MeshBeacon {
     /* Human-readable beacon message. Max 100 bytes enforced by firmware on send. */
     char message[61];
@@ -34,7 +38,7 @@ typedef struct _meshtastic_MeshBeacon {
  A client app may offer to switch the user to this channel; firmware never applies it automatically. */
     bool has_offer_channel;
     meshtastic_ChannelSettings offer_channel;
-    /* Optional region being advertised alongside offer_preset. */
+    /* Optional region being advertised alongside offer_preset or offer_custom_modem. */
     meshtastic_Config_LoRaConfig_RegionCode offer_region;
     /* Optional modem preset being advertised.
  Combined with offer_region, tells a client "there is a mesh on this preset/region".

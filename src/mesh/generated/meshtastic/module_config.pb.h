@@ -518,7 +518,8 @@ typedef struct _meshtastic_ModuleConfig_MeshBeaconConfig {
     char broadcast_message[61];
     /* Optional channel (name + PSK) to advertise in the MeshBeacon offer_channel field.
  Firmware clears id, channel_num and module_settings, which describe a node's own copy of a
- channel rather than the channel a listener joins. use_aead is kept: joiners need it. */
+ channel rather than the channel a listener joins. use_aead, uplink_enabled and
+ downlink_enabled are kept. */
     bool has_broadcast_offer_channel;
     meshtastic_ChannelSettings broadcast_offer_channel;
     /* Optional region to advertise in the MeshBeacon offer_region field. */
