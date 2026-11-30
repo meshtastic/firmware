@@ -8,7 +8,6 @@
 #include "SPILock.h"
 #include "SafeFile.h"
 #include "TelemetrySensor.h"
-#include "Throttle.h"
 #include <float.h> // FLT_MAX
 #include <pb_decode.h>
 #include <pb_encode.h>
@@ -649,6 +648,7 @@ uint32_t SENXXSensor::wakeUpInternal()
     delay(50); // From Sensirion Datasheet
 
     pmMeasureStarted = millis();
+    pnThresholdPolled = false;
     state = SENXX_MEASUREMENT;
     return SENXX_PM_WARMUP_MS_1;
 }
@@ -1057,13 +1057,13 @@ int32_t SENXXSensor::pendingForReadyMs()
         }
 
         // Get PN values to check if we are above or below threshold, once per measurement: polling again
-        // on every call would keep the next read inside SENXX_POLL_INTERVAL forever. Polled in this
-        // measurement = polled after its first warm-up; unsigned ages, so it holds however long it runs.
-        const bool pnPolled =
-            lastDataPoll && Throttle::isWithinTimespanMs(lastDataPoll, sincePmMeasureStarted - SENXX_PM_WARMUP_MS_1 + 1);
-        if (!pnPolled) {
+        // on every call would keep the next read inside SENXX_POLL_INTERVAL forever. Kept apart from
+        // senxxmeasurement, which a differential read from getMetrics() can overwrite
+        if (!pnThresholdPolled) {
             if (readPNValues(true)) {
                 lastDataPoll = now;
+                pnThresholdPolled = true;
+                pN4p0Cumulative = senxxmeasurement.pN4p0;
             } else if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
                 // Unknown concentration: retry, and never read before the full warm-up
                 return min((uint32_t)SENXX_POLL_INTERVAL, SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted);
@@ -1071,7 +1071,7 @@ int32_t SENXXSensor::pendingForReadyMs()
         }
 
         // If the reading is low (the threshold is in #/cm3) and second warmUp hasn't passed we return to come back later
-        if ((senxxmeasurement.pN4p0 / 100) < SENXX_PN4P0_CONC_THD && sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
+        if ((pN4p0Cumulative / 100) < SENXX_PN4P0_CONC_THD && sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
             state = SENXX_MEASUREMENT_2;
             // Report how many seconds are pending to cover the first warm up period
             return max(SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted, pendingPollMs(now));
