@@ -2843,6 +2843,24 @@ void test_clock_follows_the_test_clock()
     TEST_ASSERT_FALSE(clock.elapsed(123456 - 4999, 5000));
 }
 
+// elapsed() compares a difference, so a deadline set just before the 32-bit millis wrap still
+// elapses just after it.
+void test_clock_elapsed_across_a_32_bit_wrap()
+{
+    constexpr uint32_t SINCE_MS = 0xFFFFF000u;
+    constexpr uint32_t INTERVAL_MS = 5000;
+    Time::resetMonotonicForTests();
+    SfppClock clock;
+    Time::setTestMillis(SINCE_MS);
+    TEST_ASSERT_FALSE(clock.elapsed(SINCE_MS, INTERVAL_MS));
+    Time::setTestMillis(0x00000387u); // 4999 ms after SINCE_MS, across the wrap
+    TEST_ASSERT_FALSE(clock.elapsed(SINCE_MS, INTERVAL_MS));
+    Time::setTestMillis(0x00000388u); // exactly 5000 ms
+    TEST_ASSERT_TRUE(clock.elapsed(SINCE_MS, INTERVAL_MS));
+    Time::setTestMillis(0x00000500u);
+    TEST_ASSERT_TRUE(clock.elapsed(SINCE_MS, INTERVAL_MS));
+}
+
 // The wall seam keeps the two RTC thresholds apart: a proper clock stamps rows, device time only ages.
 void test_clock_wall_reads_follow_the_rtc_quality()
 {
@@ -3117,6 +3135,7 @@ void setup()
     RUN_TEST(test_sfpp_schedule_clock_is_monotonic);
     RUN_TEST(test_clock_reads_the_kernel_timebases);
     RUN_TEST(test_clock_follows_the_test_clock);
+    RUN_TEST(test_clock_elapsed_across_a_32_bit_wrap);
     RUN_TEST(test_clock_wall_reads_follow_the_rtc_quality);
     RUN_TEST(test_unopenable_database_disables_sfpp_and_keeps_running);
     RUN_TEST(test_read_only_database_disables_sfpp_and_keeps_running);
