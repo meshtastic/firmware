@@ -259,7 +259,6 @@ class SfppStore
     sqlite3_stmt *checkScratch = nullptr;
     sqlite3_stmt *removeScratch = nullptr;
     sqlite3_stmt *fromScratchStmt = nullptr;
-    sqlite3_stmt *fromScratchByHashStmt = nullptr;
     sqlite3_stmt *getHashFromRootStmt = nullptr;
     sqlite3_stmt *addRootToMappingsStmt = nullptr;
     sqlite3_stmt *getFullRootHashStmt = nullptr;

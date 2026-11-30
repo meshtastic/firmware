@@ -73,51 +73,17 @@ SfppStore::~SfppStore()
 void SfppStore::closeStore()
 {
     sqlite3_stmt **statements[] = {
-        &canon_insert_stmt,
-        &scratch_insert_stmt,
-        &identityCanonStmt,
-        &identityScratchStmt,
-        &replaceCanonCopyStmt,
-        &replaceScratchCopyStmt,
-        &checkDupMessageHash,
-        &checkScratch,
-        &removeScratch,
-        &fromScratchStmt,
-        &fromScratchByHashStmt,
-        &getHashFromRootStmt,
-        &addRootToMappingsStmt,
-        &getFullRootHashStmt,
-        &getScratchCountStmt,
-        &scratchTimeRowsStmt,
-        &deleteScratchRowidStmt,
-        &canonTimeRowsStmt,
-        &deleteCanonRowidStmt,
-        &bucketSummaryStmt,
-        &bucketIdsStmt,
-        &windowSummaryStmt,
-        &windowIdsStmt,
-        &countCanonObjectsStmt,
-        &windowObjectByShortIdStmt,
-        &getObjectByShortIdStmt,
-        &deleteCanonStmt,
-        &unindexedObjectsStmt,
-        &setObjectIndexStmt,
-        &timeStateReadStmt,
-        &timeStateWriteStmt,
-        &restampChannelStmt,
-        &restampScratchStmt,
-        &restampDirectStmt,
-        &updateChannelTimeStmt,
-        &updateScratchTimeStmt,
-        &updateDirectTimeStmt,
-        &canonObjectRowsStmt,
-        &canonStateByHashStmt,
-        &authStatsStmt,
-        &settledInsertStmt,
-        &settledDeleteKeyStmt,
-        &settledDeleteRowidStmt,
-        &settledLoadStmt,
-        &cipherForHashStmt,
+        &canon_insert_stmt,      &scratch_insert_stmt,    &identityCanonStmt,     &identityScratchStmt,
+        &replaceCanonCopyStmt,   &replaceScratchCopyStmt, &checkDupMessageHash,   &checkScratch,
+        &removeScratch,          &fromScratchStmt,        &getHashFromRootStmt,   &addRootToMappingsStmt,
+        &getFullRootHashStmt,    &getScratchCountStmt,    &scratchTimeRowsStmt,   &deleteScratchRowidStmt,
+        &canonTimeRowsStmt,      &deleteCanonRowidStmt,   &bucketSummaryStmt,     &bucketIdsStmt,
+        &windowSummaryStmt,      &windowIdsStmt,          &countCanonObjectsStmt, &windowObjectByShortIdStmt,
+        &getObjectByShortIdStmt, &deleteCanonStmt,        &unindexedObjectsStmt,  &setObjectIndexStmt,
+        &timeStateReadStmt,      &timeStateWriteStmt,     &restampChannelStmt,    &restampScratchStmt,
+        &restampDirectStmt,      &updateChannelTimeStmt,  &updateScratchTimeStmt, &updateDirectTimeStmt,
+        &canonObjectRowsStmt,    &canonStateByHashStmt,   &authStatsStmt,         &settledInsertStmt,
+        &settledDeleteKeyStmt,   &settledDeleteRowidStmt, &settledLoadStmt,       &cipherForHashStmt,
     };
     for (sqlite3_stmt **stmt : statements) {
         if (*stmt)
@@ -420,11 +386,6 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     prepare("select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, root_hash, \
         time_basis, boot_id, age_margin from local_messages where root_hash=? order by rx_time asc;", // earliest first
             &fromScratchStmt);
-
-    prepare("select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, root_hash, \
-        time_basis, boot_id, age_margin from local_messages \
-        where substr(message_hash,1,?)=? order by rx_time asc LIMIT 1;", // earliest first
-            &fromScratchByHashStmt);
 
     prepare("SELECT COUNT(*) from channel_messages where substr(message_hash,1,?)=?", &checkDupMessageHash);
 
@@ -1445,16 +1406,17 @@ bool SfppStore::lookUpFullRootHash(uint8_t *partial_root_hash, size_t partial_ro
     printBytes("StoreForwardpp partial_root_hash", partial_root_hash, partial_root_hash_len);
     sqlite3_bind_int(getFullRootHashStmt, 1, partial_root_hash_len);
     sqlite3_bind_blob(getFullRootHashStmt, 2, partial_root_hash, partial_root_hash_len, NULL);
-    sqlite3_step(getFullRootHashStmt);
-    uint8_t *tmp_root_hash = (uint8_t *)sqlite3_column_blob(getFullRootHashStmt, 0);
-    if (tmp_root_hash) {
-        LOG_DEBUG("StoreForwardpp Found full root hash!");
-        memcpy(full_root_hash, tmp_root_hash, SFPP_HASH_SIZE);
-        sqlite3_reset(getFullRootHashStmt);
-        return true;
+    bool found = false;
+    if (sqlite3_step(getFullRootHashStmt) == SQLITE_ROW) {
+        const uint8_t *tmp_root_hash = (const uint8_t *)sqlite3_column_blob(getFullRootHashStmt, 0);
+        if (tmp_root_hash != nullptr && sqlite3_column_bytes(getFullRootHashStmt, 0) == (int)SFPP_HASH_SIZE) {
+            LOG_DEBUG("StoreForwardpp Found full root hash!");
+            memcpy(full_root_hash, tmp_root_hash, SFPP_HASH_SIZE);
+            found = true;
+        }
     }
     sqlite3_reset(getFullRootHashStmt);
-    return false;
+    return found;
 }
 
 uint32_t SfppStore::getScratchCount(uint8_t *root_hash, size_t root_hash_len)
@@ -1805,7 +1767,7 @@ void SfppStore::collectScratchMatches(const uint8_t *root_hash, uint32_t bucket,
     sqlite3_bind_blob(fromScratchStmt, 1, root_hash, SFPP_HASH_SIZE, NULL);
     while (sqlite3_step(fromScratchStmt) == SQLITE_ROW) {
         const uint8_t *stored = (const uint8_t *)sqlite3_column_blob(fromScratchStmt, 4);
-        if (stored == nullptr)
+        if (stored == nullptr || sqlite3_column_bytes(fromScratchStmt, 4) != (int)SFPP_HASH_SIZE)
             continue;
         const uint8_t *cipher = (const uint8_t *)sqlite3_column_blob(fromScratchStmt, 3);
         const int cipherLen = sqlite3_column_bytes(fromScratchStmt, 3);

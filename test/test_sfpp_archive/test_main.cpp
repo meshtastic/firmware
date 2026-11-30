@@ -2619,6 +2619,62 @@ void test_failed_statement_prepare_disables_sfpp()
     TEST_ASSERT_FALSE(testSfpp->testStore().usable());
 }
 
+// A mapping row whose root blob is shorter than a full hash is refused instead of copying past it.
+void test_lookup_of_a_short_root_blob_is_refused()
+{
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
+    sqlite3_stmt *stmt = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(db,
+                                                        "insert into mappings (chain_type, identifier, root_hash) "
+                                                        "values (0, 0, ?);",
+                                                        -1, &stmt, nullptr));
+    uint8_t partial[4] = {0x11, 0x22, 0x33, 0x44};
+    const uint8_t shortRoot[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    sqlite3_bind_blob(stmt, 1, shortRoot, sizeof(shortRoot), SQLITE_STATIC);
+    TEST_ASSERT_EQUAL_INT(SQLITE_DONE, sqlite3_step(stmt));
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+
+    uint8_t full[SFPP_HASH_SIZE] = {0};
+    TEST_ASSERT_FALSE(testSfpp->testStore().lookUpFullRootHash(partial, sizeof(partial), full));
+}
+
+// A scratch row whose stored hash is shorter than a full hash is skipped instead of comparing or
+// copying past the blob.
+void test_scratch_reader_skips_a_short_stored_hash()
+{
+    const std::vector<uint8_t> root(SFPP_HASH_SIZE, 0xAB);
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
+    sqlite3_stmt *stmt = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK,
+                          sqlite3_prepare_v2(db,
+                                             "insert into local_messages (destination, sender, packet_id, root_hash, "
+                                             "encrypted_bytes, message_hash, rx_time, time_basis, boot_id, age_margin) "
+                                             "values (?, ?, ?, ?, ?, ?, ?, 0, 0, 0);",
+                                             -1, &stmt, nullptr));
+    const uint8_t cipher[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+    const uint8_t shortHash[4] = {0x01, 0x02, 0x03, 0x04};
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)NODENUM_BROADCAST);
+    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)REMOTE_NODE);
+    sqlite3_bind_int64(stmt, 3, 0x4242);
+    sqlite3_bind_blob(stmt, 4, root.data(), (int)root.size(), SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 5, cipher, sizeof(cipher), SQLITE_STATIC);
+    sqlite3_bind_blob(stmt, 6, shortHash, sizeof(shortHash), SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 7, (sqlite3_int64)Time::getMillis() / 1000);
+    TEST_ASSERT_EQUAL_INT(SQLITE_DONE, sqlite3_step(stmt));
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+
+    std::vector<SfppStore::ScratchRow> matches;
+    std::vector<std::vector<uint8_t>> corrupt;
+    std::vector<pinsketch::Element> ids;
+    testSfpp->testStore().collectScratchMatches(root.data(), 0, ids, matches, corrupt);
+    TEST_ASSERT_TRUE(matches.empty());
+    TEST_ASSERT_TRUE(corrupt.empty());
+}
+
 // Without a clock, a recovered object older than this OS boot is kept as its age when the boot began,
 // not refused as implausible.
 void test_object_older_than_the_boot_is_dated_without_a_clock()
@@ -2728,6 +2784,8 @@ void setup()
     RUN_TEST(test_unwritable_store_disables_sfpp_when_the_schema_cannot_be_stamped);
     RUN_TEST(test_failed_table_create_disables_sfpp);
     RUN_TEST(test_failed_statement_prepare_disables_sfpp);
+    RUN_TEST(test_lookup_of_a_short_root_blob_is_refused);
+    RUN_TEST(test_scratch_reader_skips_a_short_stored_hash);
     RUN_TEST(test_object_older_than_the_boot_is_dated_without_a_clock);
     RUN_TEST(test_boot_relative_settled_entry_on_disk_is_not_loaded);
     sqlite3_shutdown();
