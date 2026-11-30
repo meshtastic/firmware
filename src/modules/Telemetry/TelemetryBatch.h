@@ -5,6 +5,7 @@
 #include "mesh/mesh-pb-constants.h"
 #include <memory>
 #include <new>
+#include <pb_encode.h>
 
 // TelemetryRecordHistory batches of stored readings, for SENSOR nodes that publish in bulk.
 
@@ -152,11 +153,14 @@ uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel 
         previousUntimed = untimed;
     }
 
+    // Sized first: encoding a batch that does not fit logs an error for each reading dropped
     for (; taken > 0; taken--) {
         batch->readings_count = taken;
+        size_t size = 0;
+        if (!pb_get_encoded_size(&size, &meshtastic_TelemetryRecordHistory_msg, batch.get()) || size > bufSize)
+            continue;
         encodedSize = pb_encode_to_bytes(buf, bufSize, &meshtastic_TelemetryRecordHistory_msg, batch.get());
-        if (encodedSize > 0)
-            return taken;
+        return encodedSize > 0 ? taken : 0;
     }
     return 0;
 }
