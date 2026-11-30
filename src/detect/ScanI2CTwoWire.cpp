@@ -1272,8 +1272,8 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                 }
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
                 if (addr.address != ADS1X15_ADDR_ALT1 && detectSTS3X(i2cBus, (uint8_t)addr.address)) {
-                    type = SHTXX;
-                    logFoundDevice("SHTXX (STS3x)", (uint8_t)addr.address);
+                    type = STS3X;
+                    logFoundDevice("STS3x", (uint8_t)addr.address);
                 }
 #endif
                 break;

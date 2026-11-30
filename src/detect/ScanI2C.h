@@ -119,6 +119,7 @@ class ScanI2C
         BMM350,
         LSM6DSOX,
         CW2217,
+        STS3X, // temperature-only Sensirion, read by SHTXXSensor; its own type so an SHT3x keeps the SHTXX slot
     } DeviceType;
 
     // typedef uint8_t DeviceAddress;

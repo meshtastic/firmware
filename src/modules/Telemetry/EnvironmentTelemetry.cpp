@@ -398,6 +398,8 @@ void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #if __has_include(<SHTSensor.h>)
     // TODO Can we scan for multiple sensors connected on the same bus?
     addSensor<SHTXXSensor>(i2cScanner, ScanI2C::DeviceType::SHTXX);
+    // Added after SHTXX so that, with both on the bus, the SHTxx temperature sent with its humidity wins
+    addSensor<SHTXXSensor>(i2cScanner, ScanI2C::DeviceType::STS3X);
 #endif
 #if __has_include(<Adafruit_DS248x.h>)
     addSensor<DS248XSensor>(i2cScanner, ScanI2C::DeviceType::DS248X);

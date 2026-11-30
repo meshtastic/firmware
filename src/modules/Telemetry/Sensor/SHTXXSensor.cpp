@@ -190,7 +190,8 @@ AdminMessageHandleResult SHTXXSensor::handleAdminMessage(const meshtastic_MeshPa
             this->setAccuracy(newAccuracy);
         }
 
-        result = AdminMessageHandleResult::HANDLED;
+        // The sensor loop stops at the first handler, so an STS3x passes it on to an SHTxx behind it on the bus
+        result = sts3x ? AdminMessageHandleResult::NOT_HANDLED : AdminMessageHandleResult::HANDLED;
         break;
 
     default:
