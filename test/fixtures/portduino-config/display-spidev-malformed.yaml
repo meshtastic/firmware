@@ -1,4 +1,4 @@
-# FAULT: spidev is not spidevB.C, so the SPI bus number silently stays 0.
+# FAULT: spidev is not spidevB.C, so the display cannot open it.
 Lora:
   Module: sim
 Display:

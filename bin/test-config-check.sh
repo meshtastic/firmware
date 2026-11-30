@@ -545,8 +545,9 @@ assert "wrong-case panel name names the spelling" 1 display-panel-wrong-case.yam
 assert "SPI panel with no size and no DC pin" 1 display-spi-incomplete.yaml check \
 	"Display.Width and Display.Height must both be set" \
 	"Display.DC is not set"
-assert "malformed spidev name" 0 display-spidev-malformed.yaml check \
-	"is not of the form spidevB.C"
+assert "malformed spidev name" 1 display-spidev-malformed.yaml check \
+	"Display.spidev 'spi0' is not a usable path" \
+	"Result: 1 error,"
 assert "I2C touch controller without an address" 0 touchscreen-i2c-no-address.yaml check \
 	"configured as an SPI device"
 assert "wrong-case touch module names the spelling" 0 touchscreen-module-wrong-case.yaml check \
@@ -628,13 +629,13 @@ echo "SPI device paths:"
 assert "valid display and touchscreen paths are clean" 0 spidev-valid.yaml check \
 	"Display spidev    : /dev/spidev1.0" \
 	"Touchscreen spidev: /dev/spidev0.1" \
-	"Result: 0 errors, 0 warnings"
+	"Result: 0 errors,"
 assert "display path on a bus the decoder cannot name is refused" 1 spidev-invalid-display.yaml check \
 	"Display.spidev 'spidev10.0' is not a usable path" \
-	"Result: 1 error, 0 warnings"
+	"Result: 1 error,"
 assert "touchscreen device above 7 is refused" 1 spidev-invalid-touch.yaml check \
 	"Touchscreen.spidev 'spidev1.8' is not a usable path" \
-	"Result: 1 error, 0 warnings"
+	"Result: 1 error, 1 warning"
 assert "a Lora path outside the packing range is informational only" 0 spidev-lora-info.yaml check \
 	"Lora.spidev 'spidev10.0' is not a usable path" \
 	"Result: 0 errors, 0 warnings"

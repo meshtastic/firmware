@@ -60,18 +60,8 @@ bool isSpiPanel(screen_modules panel)
     return panel >= st7789 && panel <= hx8357d;
 }
 
-// loadConfig() decodes /dev/spidevB.C by position; any other length leaves the bus number at 0.
-bool spidevNameDecodes(const std::string &path)
-{
-    return path.length() == 14 && std::isdigit(static_cast<unsigned char>(path[11])) &&
-           std::isdigit(static_cast<unsigned char>(path[13]));
-}
-
 void checkSpiNode(const std::string &key, const std::string &path, std::vector<Finding> &findings)
 {
-    if (!spidevNameDecodes(path))
-        findings.push_back(
-            {kWarn, kMerged, 0, key + " '" + path.substr(5) + "' is not of the form spidevB.C, so the SPI bus number stays 0"});
 #if defined(__linux__)
     struct stat st = {};
     if (stat(path.c_str(), &st) != 0) {

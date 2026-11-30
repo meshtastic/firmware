@@ -5,6 +5,9 @@ Lora:
   spidev: spidev9.7
 Display:
   Panel: ILI9488
+  Width: 480
+  Height: 320
+  DC: 24
   spidev: spidev1.0
 Touchscreen:
   Module: XPT2046
