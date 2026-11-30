@@ -269,14 +269,19 @@ uint32_t MeshBeaconModule::offerFrequencySlot(const meshtastic_ModuleConfig_Mesh
 meshtastic_Config_LoRaConfig MeshBeaconModule::homeLoraConfig()
 {
     meshtastic_Config_LoRaConfig lora = config.lora;
-    if (radioSwitched) { // the switch's restore puts exactly these back
-        lora.modem_preset = originalModemPreset;
-        lora.channel_num = originalLoraChannel;
-        lora.region = originalRegion;
-        lora.override_frequency = originalOverrideFrequency;
-        lora.tx_power = originalTxPower;
-        lora.bandwidth = originalBandwidth;
-        lora.use_preset = originalUsePreset;
+    if (radioSwitched) {
+        // Only fields still as the switch left them: anything else is an edit made while the beacon held the radio.
+        const auto restore = [](auto &live, auto installed, auto home) {
+            if (live == installed)
+                live = home;
+        };
+        restore(lora.modem_preset, switchedTo.preset, originalModemPreset);
+        restore(lora.channel_num, switchedTo.slot, (uint32_t)originalLoraChannel);
+        restore(lora.region, switchedTo.region, originalRegion);
+        restore(lora.override_frequency, switchedTo.overrideFrequency, originalOverrideFrequency);
+        restore(lora.tx_power, switchedTo.txPower, originalTxPower);
+        restore(lora.bandwidth, switchedTo.bandwidth, originalBandwidth);
+        restore(lora.use_preset, switchedTo.usePreset, originalUsePreset);
     }
     return lora;
 }
