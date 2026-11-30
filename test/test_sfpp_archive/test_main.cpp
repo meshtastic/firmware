@@ -626,29 +626,6 @@ void setStoredMargin(PacketId id, uint32_t margin)
     sqlite3_close(db);
 }
 
-// Rewrites a row's stamp and basis, so a test can place it on a time base ingest cannot reach.
-void setStoredTimeBasis(PacketId id, uint8_t basis, uint32_t stamp, uint32_t bootId)
-{
-    sqlite3 *db = nullptr;
-    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return;
-    }
-    sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "update channel_messages set time_basis=?, rx_time=?, boot_id=? where packet_id=?;", -1, &stmt,
-                           nullptr) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, basis);
-        sqlite3_bind_int64(stmt, 2, stamp);
-        sqlite3_bind_int64(stmt, 3, bootId);
-        sqlite3_bind_int64(stmt, 4, id);
-        sqlite3_step(stmt);
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-}
-
 // Rewrites a row's authentication class and state, as recovery would.
 void setStoredAuth(PacketId id, uint8_t authClass, uint8_t authState)
 {
@@ -2099,6 +2076,34 @@ void ingestUptimeAtAge(PacketId id, const char *text, uint32_t ageS)
     setStoredRxTime(id, Time::getMillis() / 1000 - ageS);
 }
 
+// Ingests a text claiming the given receive time, so the store derives the age and base on its own.
+void ingestAtRx(PacketId id, const char *text, uint32_t rxTime)
+{
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, text, rxTime);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
+}
+
+// Files a recovered object heard the given age ago, as an item frame would. A heard age past the
+// current uptime lands on the age base, which plain ingest cannot reach.
+void recoverAtAge(PacketId id, const char *text, uint32_t heardAgoS)
+{
+    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, text, 0);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    sfppframe::Replay replay;
+    replay.to = mp.to;
+    replay.from = mp.from;
+    replay.id = mp.id;
+    replay.heardAgoS = heardAgoS;
+    replay.ciphertext.assign(enc.encrypted.bytes, enc.encrypted.bytes + enc.encrypted.size);
+    uint8_t hash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
+    std::vector<uint8_t> root = mappingRoot();
+    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
+    TEST_ASSERT_TRUE(testSfpp->testStore().storeRecoveredObject(replay, root.data(), sfppsr::contentBucket(hash, SFPP_HASH_SIZE),
+                                                                SfppStore::AuthUnsigned, SfppStore::AuthStateActive, 0));
+}
+
 // A configured retention shorter than the default bounds the trim: a row past 24 h is dropped.
 void test_retention_hours_trim_at_the_configured_age()
 {
@@ -2256,7 +2261,8 @@ void test_age_at_the_retention_plus_margin_bound()
 }
 
 // The store's age model, summaries, settled set and retention are pinned together: rows on all
-// three time bases, two evicted by the cap, one quarantined and one matched settled entry.
+// three time bases reach the store through its own ingest paths, two are evicted by the cap, one is
+// quarantined and one matched settled entry.
 void test_store_rows_across_time_bases_and_settled_reasons()
 {
     constexpr uint32_t EPOCH = 1800000000;
@@ -2264,36 +2270,37 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     constexpr uint32_t MARGIN_S = 300;
     setTestClock(RTCQualityNTP, EPOCH, 5000);
     recreateModule();
-    setRowCap(3);
+    setRowCap(4);
 
-    for (uint32_t i = 0; i < 5; i++) {
-        char text[24];
-        snprintf(text, sizeof(text), "basis %u", i);
-        ingestAtAge(TEXT_ID + i, text, 600 + i * 300);
-    }
+    // Four epoch rows, each already carrying its age on the wire.
+    const uint32_t epochAges[] = {600, 900, 7000, 8000};
+    const char *epochTexts[] = {"epoch fresh", "epoch fresh two", "epoch old", "epoch oldest"};
+    for (uint32_t i = 0; i < 4; i++)
+        ingestAtRx(TEXT_ID + i, epochTexts[i], EPOCH - epochAges[i]);
+
+    // One uptime row: the same ingest path with no wall clock and a receive time on the boot base.
+    setTestClock(RTCQualityNone, 0, 5000);
+    ingestAtRx(TEXT_ID + 4, "uptime base", 3800);
+
+    // One age-basis row: recovered as heard longer ago than this boot has run.
+    recoverAtAge(TEXT_ID + 5, "age base", 5500);
+    setTestClock(RTCQualityNTP, EPOCH, 5000);
+
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    // One row on the uptime base (age 1000) and one on the age base (age 5100 at this uptime).
-    setTestClock(RTCQualityNone, 0, 5000);
-    const SfppStore::RowTime bootTime = testSfpp->testStore().nowTime();
-    TEST_ASSERT_EQUAL_UINT8(kTimeBasisUptime, bootTime.basis);
-    setStoredTimeBasis(TEXT_ID + 3, kTimeBasisUptime, 4000, bootTime.boot_id);
-    setStoredTimeBasis(TEXT_ID + 4, kTimeBasisAge, 100, 0);
-    setTestClock(RTCQualityNTP, EPOCH, 5000);
-
-    // The cap evicts the oldest two: the age row, then the 1200 s epoch row.
-    StoredRow evictedAgeRow;
-    StoredRow evictedEpochRow;
-    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 4, evictedAgeRow));
-    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 2, evictedEpochRow));
+    // The cap evicts the oldest two: the 8000 s and 7000 s epoch rows.
+    StoredRow evictedOldest;
+    StoredRow evictedNext;
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 3, evictedOldest));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 2, evictedNext));
     TEST_ASSERT_TRUE(testSfpp->testStore().enforceRowCap(root.data(), root.size()));
-    TEST_ASSERT_EQUAL_UINT32(3, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
+    TEST_ASSERT_EQUAL_UINT32(4, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
     StoredRow gone;
-    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID + 4, gone));
+    TEST_ASSERT_FALSE(readStoredRow(TEXT_ID + 3, gone));
     TEST_ASSERT_FALSE(readStoredRow(TEXT_ID + 2, gone));
-    TEST_ASSERT_TRUE(testSfpp->testStore().isSettledHash(root.data(), root.size(), evictedAgeRow.messageHash.data()));
-    TEST_ASSERT_TRUE(testSfpp->testStore().isSettledHash(root.data(), root.size(), evictedEpochRow.messageHash.data()));
+    TEST_ASSERT_TRUE(testSfpp->testStore().isSettledHash(root.data(), root.size(), evictedOldest.messageHash.data()));
+    TEST_ASSERT_TRUE(testSfpp->testStore().isSettledHash(root.data(), root.size(), evictedNext.messageHash.data()));
 
     // One quarantined hole and one matched alias, both inside the window.
     const pinsketch::Element quarantinedId = 0x3101;
@@ -2314,14 +2321,14 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     TEST_ASSERT_EQUAL_UINT(1, quarantined.size());
     TEST_ASSERT_EQUAL_UINT32(quarantinedId, quarantined[0].id);
 
-    // The advert is the servable set: the three the cap kept, on two time bases.
+    // The advert is the servable set: the four the cap kept, on all three time bases.
     sfppsr::BucketSummary advert(16);
     TEST_ASSERT_TRUE(testSfpp->testStore().buildAdvertSummary(root.data(), root.size(), 16, WINDOW_S, MARGIN_S, advert));
     sfppsr::BucketSummary expectedAdvert(16);
     std::vector<pinsketch::Element> expectedIds;
-    const PacketId kept[] = {TEXT_ID, TEXT_ID + 1, TEXT_ID + 3};
-    const uint32_t keptAges[] = {600, 900, 1000};
-    for (size_t i = 0; i < 3; i++) {
+    const PacketId kept[] = {TEXT_ID, TEXT_ID + 1, TEXT_ID + 4, TEXT_ID + 5};
+    const uint32_t keptAges[] = {600, 900, 1200, 5500};
+    for (size_t i = 0; i < 4; i++) {
         StoredRow row;
         TEST_ASSERT_TRUE(readStoredRow(kept[i], row));
         expectedAdvert.add(row.messageHash.data(), row.messageHash.size());
@@ -2334,16 +2341,15 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     sfppsr::BucketSummary window(16);
     TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 16, WINDOW_S, MARGIN_S, window));
     sfppsr::BucketSummary expectedWindow = expectedAdvert;
-    expectedWindow.add(sfppsr::shortId(evictedAgeRow.messageHash.data(), evictedAgeRow.messageHash.size()),
-                       evictedAgeRow.checksum);
-    expectedWindow.add(sfppsr::shortId(evictedEpochRow.messageHash.data(), evictedEpochRow.messageHash.size()),
-                       evictedEpochRow.checksum);
+    expectedWindow.add(sfppsr::shortId(evictedOldest.messageHash.data(), evictedOldest.messageHash.size()),
+                       evictedOldest.checksum);
+    expectedWindow.add(sfppsr::shortId(evictedNext.messageHash.data(), evictedNext.messageHash.size()), evictedNext.checksum);
     expectedWindow.add(quarantinedId, 0xABC);
     expectedWindow.add(matchedId, 0xDEF);
     TEST_ASSERT_EQUAL_UINT32(expectedWindow.count(), window.count());
     TEST_ASSERT_EQUAL_UINT64(expectedWindow.checksum(), window.checksum());
 
-    // Each collected ID carries the age its base works out to.
+    // Each collected ID carries the age its base works out to, the age-basis row included.
     std::vector<pinsketch::Element> ids;
     std::vector<uint32_t> collectedAges;
     TEST_ASSERT_TRUE(testSfpp->testStore().collectWindowIds(root.data(), root.size(), WINDOW_S, MARGIN_S, ids, &collectedAges));
@@ -2357,7 +2363,7 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     // Auth stats count the class for an active row and the state for a held one.
     setStoredAuth(TEXT_ID, SfppStore::AuthVerified, SfppStore::AuthStateActive);
     setStoredAuth(TEXT_ID + 1, SfppStore::AuthAead, SfppStore::AuthStateActive);
-    setStoredAuth(TEXT_ID + 3, SfppStore::AuthUnsigned, SfppStore::AuthStateHeld);
+    setStoredAuth(TEXT_ID + 4, SfppStore::AuthUnsigned, SfppStore::AuthStateHeld);
     const SfppStore::AuthStats stats = testSfpp->testStore().authStats(root.data(), root.size());
     TEST_ASSERT_EQUAL_UINT32(1, stats.verified);
     TEST_ASSERT_EQUAL_UINT32(1, stats.aead);
@@ -2381,7 +2387,7 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     edge.has_reference = false;
     TEST_ASSERT_FALSE(SfppStore::withinWindow(edge, WINDOW_S, MARGIN_S));
 
-    // A shorter retention trims the row past it; the cap result above stays.
+    // A shorter retention trims the rows past it; the cap result above stays.
     portduino_config.sfpp_retention_hours = 1;
     setStoredRxTime(TEXT_ID, EPOCH - 2 * 60 * 60);
     testSfpp->testStore().trimCanonByRetention(root.data(), root.size());
