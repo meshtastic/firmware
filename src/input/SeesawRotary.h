@@ -16,7 +16,7 @@ class SeesawRotary : public Observable<const InputEvent *>, public concurrency::
   public:
     const char *_originName;
     bool init();
-    SeesawRotary(const char *name);
+    explicit SeesawRotary(const char *name);
     int32_t runOnce() override;
 
   private:
