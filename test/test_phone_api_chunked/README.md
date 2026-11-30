@@ -8,11 +8,13 @@ It compares negotiated config replies with ordinary replies and compares the
 small-frame encoder with nanopb at the size boundaries. A test-only encoder
 adapter exists solely to supply exact byte totals.
 
-Only BLE needs chunking and the firmware allows one BLE connection, so there is a
-single file-scope slot. A `TYPE_BLE` client allocates it on its first valid chunk
-start; any other client's chunked request is ignored and never allocates, and its
-replies are never chunked. `close()` (and so the destructor) frees the slot. The
-feature compiles out on builds without Bluetooth or with
+Only BLE needs chunking, so there is a single file-scope slot. It is keyed by
+the `PhoneAPI` object, not the connection, which relies on an invariant kept
+outside `PhoneAPI.cpp`: one phone-API client at a time on the BLE transport,
+with `close()` called between clients. A `TYPE_BLE` client allocates it on its
+first valid chunk start; any other client's chunked request is ignored and never
+allocates, and its replies are never chunked. `close()` (and so the destructor)
+frees the slot. The feature compiles out on builds without Bluetooth or with
 `-DMESHTASTIC_EXCLUDE_CHUNKED_PHONEAPI=1` (see `HAS_CHUNKED_PHONEAPI` in
 `configuration.h`).
 
