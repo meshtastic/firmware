@@ -79,14 +79,15 @@ bool NodeDB::migrateLegacyNodeDatabase()
     const size_t maxToMigrate = std::min<size_t>(legacyDb.nodes.size(), MAX_NUM_NODES);
     nodeDatabase.nodes.reserve(maxToMigrate);
     size_t posCount = 0, telCount = 0;
-    // Satellites go only to the MAX_SATELLITE_NODES freshest legacy nodes (by last_heard) plus index 0, which is self,
-    // so the upgrade boot holds at most the cap plus self rather than one entry per legacy node
+    const NodeNum self = getNodeNum();
+    // Satellites go only to the MAX_SATELLITE_NODES freshest legacy nodes (by last_heard) plus self, wherever
+    // the file placed our row, so the upgrade boot holds at most the cap plus self rather than one entry per legacy node
     // Node 0 and broadcast can never own a satellite, so they neither rank nor take a slot
     [[maybe_unused]] auto usableKey = [](NodeNum n) { return n != 0 && !isBroadcast(n); };
     [[maybe_unused]] auto freshestFor = [&](auto hasPayload) {
         std::vector<uint32_t> heard;
-        for (size_t i = 1; i < maxToMigrate; ++i)
-            if (usableKey(legacyDb.nodes[i].num) && hasPayload(legacyDb.nodes[i]))
+        for (size_t i = 0; i < maxToMigrate; ++i)
+            if (legacyDb.nodes[i].num != self && usableKey(legacyDb.nodes[i].num) && hasPayload(legacyDb.nodes[i]))
                 heard.push_back(legacyDb.nodes[i].last_heard);
         return freshestAdmission(heard, MAX_SATELLITE_NODES);
     };
@@ -140,11 +141,13 @@ bool NodeDB::migrateLegacyNodeDatabase()
             }
             nodeDatabase.nodes.push_back(slim);
 #if !MESHTASTIC_EXCLUDE_POSITIONDB
-            if (legacy.has_position && usableKey(legacy.num) && (i == 0 || positionAdmission.admit(legacy.last_heard)))
+            if (legacy.has_position && usableKey(legacy.num) &&
+                (legacy.num == self || positionAdmission.admit(legacy.last_heard)))
                 nodePositions[legacy.num] = legacy.position;
 #endif
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
-            if (legacy.has_device_metrics && usableKey(legacy.num) && (i == 0 || telemetryAdmission.admit(legacy.last_heard)))
+            if (legacy.has_device_metrics && usableKey(legacy.num) &&
+                (legacy.num == self || telemetryAdmission.admit(legacy.last_heard)))
                 nodeTelemetry[legacy.num] = legacy.device_metrics;
 #endif
         }

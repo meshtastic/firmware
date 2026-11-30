@@ -585,6 +585,61 @@ static void test_fullBootLadder_persistsMigratedV25(void)
 #endif
 }
 
+// Self keeps its satellites wherever its legacy row sits, not only at index 0: the cap's
+// freshest peers must not push our own position and metrics out of the bounded migration.
+static void test_selfSatellites_surviveAwayFromRowZero(void)
+{
+#if !MESHTASTIC_EXCLUDE_POSITIONDB || !MESHTASTIC_EXCLUDE_TELEMETRYDB
+    const NodeNum self = db->getNodeNum();
+    const int peers = MAX_SATELLITE_NODES + 1; // one more than the cap, all fresher than self
+#if defined(ARCH_PORTDUINO)
+    const int savedMaxNodes = portduino_config.MaxNodes;
+    portduino_config.MaxNodes = peers + 1; // let the whole fixture fit the hot store
+#endif
+
+    std::vector<meshtastic_NodeInfoLite_Legacy> nodes;
+    nodes.reserve(peers + 1);
+    for (int i = 0; i < peers; i++) {
+        auto p = makeLegacyNode(0xF1000000u + i, 10000u + i);
+        giveLegacyUser(p, "Peer", "PR");
+        p.has_position = true;
+        p.position.latitude_i = 1000 + i;
+        p.has_device_metrics = true;
+        p.device_metrics.has_battery_level = true;
+        p.device_metrics.battery_level = 50;
+        nodes.push_back(p);
+    }
+    auto me = makeLegacyNode(self, 1);
+    giveLegacyUser(me, "Self", "SE");
+    me.has_position = true;
+    me.position.latitude_i = 424242;
+    me.position.longitude_i = -424242;
+    me.has_device_metrics = true;
+    me.device_metrics.has_battery_level = true;
+    me.device_metrics.battery_level = 99;
+    nodes.insert(nodes.begin() + 1, me); // row 0 is a peer, so the old index-0 exemption cannot pass this
+
+    writeLegacyNodesFile(24, nodes);
+    coldBoot();
+
+#if !MESHTASTIC_EXCLUDE_POSITIONDB
+    meshtastic_PositionLite pos;
+    TEST_ASSERT_TRUE_MESSAGE(db->copyNodePosition(self, pos), "self position must survive the bounded migration");
+    TEST_ASSERT_EQUAL_INT32(424242, pos.latitude_i);
+    TEST_ASSERT_EQUAL_INT32(-424242, pos.longitude_i);
+#endif
+#if !MESHTASTIC_EXCLUDE_TELEMETRYDB
+    meshtastic_DeviceMetrics dm;
+    TEST_ASSERT_TRUE_MESSAGE(db->copyNodeTelemetry(self, dm), "self telemetry must survive the bounded migration");
+    TEST_ASSERT_EQUAL_UINT32(99, dm.battery_level);
+#endif
+
+#if defined(ARCH_PORTDUINO)
+    portduino_config.MaxNodes = savedMaxNodes;
+#endif
+#endif
+}
+
 NDBM_TEST_ENTRY void setup()
 {
     initializeTestEnvironment();
@@ -613,6 +668,7 @@ NDBM_TEST_ENTRY void setup()
     RUN_TEST(test_freshestAdmission_keepsTheCapFreshest);
     RUN_TEST(test_freshestAdmission_boundsTiesAtTheCutoff);
     RUN_TEST(test_fullBootLadder_persistsMigratedV25);
+    RUN_TEST(test_selfSatellites_surviveAwayFromRowZero);
 
     exit(UNITY_END());
 }
