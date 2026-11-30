@@ -1482,6 +1482,15 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     // A request names no window, so serve the interval this archive and the requester both cover.
     const SharedWindow shared = sharedWindowWith(mp.from, root);
     std::vector<pinsketch::Element> notHeld;
+    // Collect the item frames so the not-held reply can be queued ahead of them: it must reach the
+    // requester before the pull deadline even when the same request also serves objects.
+    struct PendingItemFrames {
+        std::vector<meshtastic_StoreForwardPlusPlus> frames;
+        pinsketch::Element id;
+    };
+    std::vector<PendingItemFrames> pendingItems;
+    sfppsr::Scope itemScope;
+    copyScopeRoot(root, SFPP_HASH_SIZE, itemScope, list.scope.bucket);
     for (pinsketch::Element wanted : list.ids) {
         // Already queued for this requester: do not duplicate it, just refresh the entry.
         if (enumRequesterHasQueued(mp.from, wanted))
@@ -1530,10 +1539,8 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             if (!sfppframe::split(cipher.data(), cipher.size(), to, from, id, heardAgo, false, frames))
                 continue;
 
-            sfppsr::Scope scope;
-            copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket);
             // Addressed to the requester; every other archive on the channel overhears and files them.
-            queueItemFrames(frames, mp.from, mp.from, scope, wanted, mp.decoded.portnum);
+            pendingItems.push_back({frames, wanted});
             served = true;
         }
 
@@ -1547,11 +1554,10 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     }
 
     meshtastic_StoreForwardPlusPlus reply;
-    if (!notHeld.empty() && sfppsr::buildNotHeld(notHeld, reply)) {
-        sfppsr::Scope scope;
-        copyScopeRoot(root, SFPP_HASH_SIZE, scope, list.scope.bucket);
-        queueEnumFrames({reply}, mp.from, mp.from, scope, "not_held", 0, mp.decoded.portnum);
-    }
+    if (!notHeld.empty() && sfppsr::buildNotHeld(notHeld, reply))
+        queueEnumFrames({reply}, mp.from, mp.from, itemScope, "not_held", 0, mp.decoded.portnum);
+    for (const auto &item : pendingItems)
+        queueItemFrames(item.frames, mp.from, mp.from, itemScope, item.id, mp.decoded.portnum);
 
     if (anyEnumQueuePending())
         setIntervalFromNow(10); // the first frame goes on the next tick, not after a full drain interval

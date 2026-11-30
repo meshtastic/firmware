@@ -1609,6 +1609,41 @@ void test_unknownShortIdRequestServesNothing()
     TEST_ASSERT_TRUE(containsId(listedIds(reply), 0xDEADBEEF));
 }
 
+// A mixed request is answered with the not-held reply ahead of the item frames queued for the same
+// request, so the refusal is not stranded behind the whole object reply.
+void test_not_held_reply_precedes_item_frames_in_a_mixed_request()
+{
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const pinsketch::Element servedId = shortIdFor(ingested[0].id, ingested[0].text);
+    constexpr pinsketch::Element kGhost = 0x0BADBEEF;
+
+    meshtastic_StoreForwardPlusPlus req;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({servedId, kGhost}, req));
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = FOLLOWER_NODE;
+    mp.to = AUTHORITY_NODE;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &req);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+
+    std::vector<meshtastic_MeshPacket> first = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, first.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(first[0]));
+    TEST_ASSERT_TRUE(containsId(listedIds(first), kGhost));
+
+    bool sawItem = false;
+    for (int i = 0; i < 8 && !sawItem; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                sawItem = true;
+    TEST_ASSERT_TRUE(sawItem);
+}
+
 // --- advert and drain robustness ---
 
 // The advert carries no root: a receiver takes it from the channel the advert was decoded on.
@@ -6603,12 +6638,11 @@ void insertBulkRows(const std::string &dir, uint32_t count, uint32_t firstId)
     TEST_ASSERT_TRUE(openDb(dir, &db));
     sqlite3_stmt *stmt = nullptr;
     TEST_ASSERT_EQUAL(
-        SQLITE_OK,
-        sqlite3_prepare_v2(db,
-                           "insert into channel_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
-                           "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
-                           "values (?,?,?,?,?,?,?,?,?,0,0,0,?);",
-                           -1, &stmt, nullptr));
+        SQLITE_OK, sqlite3_prepare_v2(db,
+                                      "insert into channel_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
+                                      "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
+                                      "values (?,?,?,?,?,?,?,?,?,0,0,0,?);",
+                                      -1, &stmt, nullptr));
     const uint8_t cipher[4] = {0xDE, 0xAD, 0xBE, 0xEF};
     for (uint32_t i = 0; i < count; i++) {
         uint8_t hash[SFPP_HASH_SIZE] = {0};
@@ -6868,6 +6902,7 @@ void setup()
     RUN_TEST(test_unknownScopeAdvertIsDropped);
     RUN_TEST(test_oversizedItemRequestIsRefused);
     RUN_TEST(test_unknownShortIdRequestServesNothing);
+    RUN_TEST(test_not_held_reply_precedes_item_frames_in_a_mixed_request);
     RUN_TEST(test_advert_carries_no_root);
     RUN_TEST(test_firstItemFrameDrainsOnNextStep);
     RUN_TEST(test_rejectedItemFrameIsRequeued);
