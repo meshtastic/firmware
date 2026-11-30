@@ -2450,8 +2450,8 @@ static void test_listener_storesCustomOffer(void)
 
 /**
  * The clamps that keep a beacon config inside a PKC remote-admin response: undefined flag bits cleared, the interval
- * capped at 7 days, and the offered channel's id, channel_num and module_settings dropped. use_aead, uplink_enabled,
- * downlink_enabled, name and PSK are what a joiner needs, so they stay.
+ * capped at 7 days, and the offered channel's id, channel_num and module_settings dropped. use_aead, name and PSK
+ * are what a joiner needs, so they stay; uplink_enabled and downlink_enabled are left as the operator set them.
  */
 static void test_adminValidation_clampsForAdminBudget(void)
 {

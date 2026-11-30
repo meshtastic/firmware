@@ -273,9 +273,7 @@ meshtastic_Config_LoRaConfig MeshBeaconModule::homeLoraConfig()
 {
     meshtastic_Config_LoRaConfig lora = config.lora;
     if (radioSwitched) {
-        // Only fields still as the switch left them: anything else is an edit made while the beacon held the radio.
-        // Until the switch's post-reconfigure values are captured, restore unconditionally, as the switch has not
-        // finished applying and switchedTo still describes the previous switch.
+        // As the restore does: keep an edit made mid-switch. Before switchedTo is captured, restore every field.
         const bool captured = switchedToCaptured;
         const auto restore = [captured](auto &live, auto installed, auto home) {
             if (!captured || live == installed)
