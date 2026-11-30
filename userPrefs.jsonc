@@ -90,7 +90,7 @@
   // "USERPREFS_MESH_BEACON_LISTEN_ENABLED": "true", // Accept incoming beacons (default: on)
   //   "USERPREFS_MESH_BEACON_BROADCAST_ENABLED": "true",           // Periodically broadcast beacons from this node
   //   "USERPREFS_MESH_BEACON_MESSAGE": "Join us on NarrowSlow!!!", // Text payload included in every beacon broadcast
-  //   "USERPREFS_MESH_BEACON_INTERVAL_SECS": "3600",               // Broadcast interval in seconds (min 3600 = 1 hour, max 604800 = 7 days)
+  //   "USERPREFS_MESH_BEACON_INTERVAL_SECS": "3600",               // Broadcast interval in seconds (min 3600 = 1 hour, max 864000 = 10 days)
   //   "USERPREFS_MESH_BEACON_OFFER_PRESET": "meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW", // Modem preset advertised in the beacon payload (listeners can adopt this)
   //   "USERPREFS_MESH_BEACON_OFFER_REGION": "meshtastic_Config_LoRaConfig_RegionCode_EU_N_868",     // Region advertised in the beacon payload
   // "USERPREFS_MESH_BEACON_OFFER_CHANNEL_NAME": "'MyChannel'",   // Channel name advertised in the beacon payload

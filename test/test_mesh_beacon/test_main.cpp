@@ -504,7 +504,7 @@ static void test_adminValidation_intervalTooLow_isClamped(void)
 }
 
 /**
- * Verify an interval above the minimum is kept up to the 7-day cap, and clamped to the cap above it.
+ * Verify an interval above the minimum is kept up to the 10-day cap, and clamped to the cap above it.
  * Important to confirm the one-sided lower clamp is bounded, so a stored interval always fits the
  * remote-admin budget.
  */
@@ -519,7 +519,7 @@ static void test_adminValidation_intervalTooHigh_isCapped(void)
 
     TEST_ASSERT_EQUAL_UINT32(86400, moduleConfig.mesh_beacon.broadcast_interval_secs);
 
-    bcfg.broadcast_interval_secs = 999999; // above the 7-day cap
+    bcfg.broadcast_interval_secs = 999999; // above the 10-day cap
 
     testAdmin->handleSetModuleConfig(makeBeaconModuleConfig(bcfg));
 
@@ -2450,7 +2450,7 @@ static void test_listener_storesCustomOffer(void)
 
 /**
  * The clamps that keep a beacon config inside a PKC remote-admin response: undefined flag bits cleared, the interval
- * capped at 7 days, and the offered channel's id, channel_num and module_settings dropped. use_aead, name and PSK
+ * capped at 10 days, and the offered channel's id, channel_num and module_settings dropped. use_aead, name and PSK
  * are what a joiner needs, so they stay; uplink_enabled and downlink_enabled are left as the operator set them.
  */
 static void test_adminValidation_clampsForAdminBudget(void)

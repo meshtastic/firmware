@@ -527,7 +527,7 @@ typedef struct _meshtastic_ModuleConfig_MeshBeaconConfig {
     /* Optional modem preset to advertise in the MeshBeacon offer_preset field. */
     bool has_broadcast_offer_preset;
     meshtastic_Config_LoRaConfig_ModemPreset broadcast_offer_preset;
-    /* How often to broadcast, in seconds. Min 3600 (1 h), max 604800 (7 days), default 3600. */
+    /* How often to broadcast, in seconds. Min 3600 (1 h), max 864000 (10 days), default 3600. */
     uint32_t broadcast_interval_secs;
     /* Broadcast destination list.
  The broadcaster sends one beacon copy per distinct destination, in sequence, temporarily
