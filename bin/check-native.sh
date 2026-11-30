@@ -20,8 +20,11 @@ if ((all)); then
       grep -v '^src/platform/portduino/wasm/' | grep -v '^src/nimble/' | grep -v '^src/mesh/wifi/' |
       grep -v '^src/mesh/http/' | grep -v '^src/mesh/eth/' | grep -v '^src/modules/esp32/' | sort -u
   )
+  filter=("${src[@]}")
 else
-  mapfile -t src < <(grep -E '^src/.*\.(cpp|h)$' "$list" | while read -r f; do [[ -f $f ]] && echo "$f"; done)
+  mapfile -t filter < <(grep -E '^src/.*\.(cpp|h)$' "$list" | while read -r f; do [[ -f $f ]] && echo "$f"; done)
+  mapfile -t src < <(printf '%s\n' "${filter[@]}" | grep -E '\.cpp$' || true)
+  (( ${#src[@]} )) || src=("${filter[@]}")
 fi
 (( ${#src[@]} )) || { echo "RESULT: CLEAN (no files)"; exit 0; }
 tmp=$(mktemp -d)
@@ -59,7 +62,7 @@ grep -E ": [a-z]+ $ID:" "$tmp/out" > "$tmp/abandoned"
 grep -E ': (error|warning|style|performance|portability) ' "$tmp/out" |
   grep -Ev ": [a-z]+ $ID:" > "$tmp/defects"
 : > "$tmp/report"
-for f in "${src[@]}"; do grep -F "$f:" "$tmp/defects" >> "$tmp/report" || true; done
+for f in "${filter[@]}"; do grep -F "$f:" "$tmp/defects" >> "$tmp/report" || true; done
 sort -u "$tmp/report"
 if (( $(wc -l < "$tmp/report") > 0 )); then
   echo "RESULT: $(wc -l < "$tmp/report") defect(s); $(wc -l < "$tmp/abandoned") not analysed"
