@@ -1812,9 +1812,9 @@ void NodeDB::installDefaultModuleConfig()
 #ifdef USERPREFS_MESH_BEACON_LEGACY_SPLIT
     BEACON_APPLY_FLAG(USERPREFS_MESH_BEACON_LEGACY_SPLIT, meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT);
 #endif
-#ifdef USERPREFS_MESH_BEACON_OFFER_RADIO_SETTINGS
-    BEACON_APPLY_FLAG(USERPREFS_MESH_BEACON_OFFER_RADIO_SETTINGS,
-                      meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_RADIO_SETTINGS);
+#ifdef USERPREFS_MESH_BEACON_OFFER_OWN_SETTINGS
+    BEACON_APPLY_FLAG(USERPREFS_MESH_BEACON_OFFER_OWN_SETTINGS,
+                      meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS);
 #endif
 #undef BEACON_APPLY_FLAG
 // Per-preset broadcast targets (up to 4). Each TARGET_<N>_* key bumps broadcast_targets_count as needed.

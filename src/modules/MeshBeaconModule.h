@@ -13,7 +13,7 @@
 #define MESH_BEACON_FLAG_LISTEN_ENABLED meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LISTEN_ENABLED
 #define MESH_BEACON_FLAG_BROADCAST_ENABLED meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_BROADCAST_ENABLED
 #define MESH_BEACON_FLAG_LEGACY_SPLIT meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT
-#define MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_RADIO_SETTINGS
+#define MESH_BEACON_FLAG_OFFER_OWN_SETTINGS meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS
 
 // Sidecar entry pairing a packet ID with target radio settings for beacon TX. The channel is not here:
 // the packet is addressed at its channel-table index, so perhapsEncode() keys it like any other packet.
@@ -115,8 +115,8 @@ class MeshBeaconModule
 
     /** Copy the offer into an outgoing beacon, with offer_frequency_slot only where a receiver could not derive it. */
     static void fillOffer(meshtastic_MeshBeacon &beacon, const meshtastic_ModuleConfig_MeshBeaconConfig &bcfg);
-    /** Fill the offer's region, modulation and frequency from this radio's own LoRa config (FLAG_OFFER_RADIO_SETTINGS). */
-    static void fillRadioOffer(meshtastic_MeshBeacon &beacon);
+    /** Fill the offer's region, modulation and frequency from this radio's own LoRa config (FLAG_OFFER_OWN_SETTINGS). */
+    static void fillOwnSettingsOffer(meshtastic_MeshBeacon &beacon);
 
   protected:
     // The name a beacon channel transmits under: its own, or for a blank-named channel the target preset's.

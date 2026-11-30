@@ -142,7 +142,7 @@ typedef enum _meshtastic_ModuleConfig_MeshBeaconConfig_Flags {
  broadcast_offer_region, broadcast_offer_preset and broadcast_offer_frequency_slot. On
  custom settings (Config.LoRaConfig.use_preset false) the offer carries them as
  MeshBeacon.offer_custom_modem, with offer_frequency_slot or offer_override_frequency. */
-    meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_RADIO_SETTINGS = 8
+    meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS = 8
 } meshtastic_ModuleConfig_MeshBeaconConfig_Flags;
 
 /* Struct definitions */
@@ -643,8 +643,8 @@ extern "C" {
 #define _meshtastic_ModuleConfig_CannedMessageConfig_InputEventChar_ARRAYSIZE ((meshtastic_ModuleConfig_CannedMessageConfig_InputEventChar)(meshtastic_ModuleConfig_CannedMessageConfig_InputEventChar_BACK+1))
 
 #define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_MIN meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_NONE
-#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_MAX meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_RADIO_SETTINGS
-#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_ARRAYSIZE ((meshtastic_ModuleConfig_MeshBeaconConfig_Flags)(meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_RADIO_SETTINGS+1))
+#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_MAX meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS
+#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_ARRAYSIZE ((meshtastic_ModuleConfig_MeshBeaconConfig_Flags)(meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS+1))
 
 
 
