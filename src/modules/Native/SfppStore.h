@@ -5,6 +5,7 @@
 #include "Channels.h"
 #include "SfppRowTime.h"
 #include "sfpp/SfppFrame.h"
+#include "sfpp/SfppHash.h"
 #include "sfpp/SketchIndex.h"
 #include "sqlite3.h"
 
@@ -13,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#define SFPP_HASH_SIZE 16
 #define SFPP_SHORT_HASH_SIZE 8
 
 // Owns the archive database: its handle, prepared statements and row operations.

@@ -1,4 +1,3 @@
-#if __has_include("sqlite3.h") // SFPP_HASH_SIZE comes with the store
 #include "SfppHoleLedger.h"
 #include "mesh/Throttle.h"
 
@@ -7,6 +6,44 @@
 
 namespace sfppledger
 {
+
+LedgerHoleRecord HoleLedger::toRecord(const Hole &hole) const
+{
+    LedgerHoleRecord record;
+    memcpy(record.root, hole.root, SFPP_HASH_SIZE);
+    record.id = hole.id;
+    record.firstSeenMs = hole.firstSeenMs;
+    record.ageAtSeenS = hole.ageAtSeenS;
+    record.sources.reserve(hole.sources.size());
+    for (const auto &source : hole.sources) {
+        LedgerSourceRecord saved;
+        saved.peer = source.peer;
+        saved.attempts = source.attempts;
+        saved.struck = source.struck;
+        record.sources.push_back(saved);
+    }
+    record.attempts = hole.attempts;
+    record.nextRetryMs = hole.nextRetryMs;
+    record.state = hole.state;
+    record.inFlightPeer = hole.inFlightPeer;
+    record.revived = hole.revived;
+    record.revivedOnSummary = hole.revivedOnSummary;
+    return record;
+}
+
+void HoleLedger::persistHole(const Hole &hole)
+{
+    if (store_ == nullptr || !persistent_)
+        return;
+    store_->saveHole(toRecord(hole));
+}
+
+void HoleLedger::dropStoredHole(const Hole &hole)
+{
+    if (store_ == nullptr || !persistent_)
+        return;
+    store_->dropHole(hole.root, hole.id);
+}
 
 Hole *HoleLedger::findMutable(const uint8_t *root, pinsketch::Element id)
 {
@@ -82,6 +119,7 @@ bool HoleLedger::noteHole(const uint8_t *root, pinsketch::Element id, uint32_t s
         hole->revived = true;
         hole->nextRetryMs = nowMs + backoffMs(hole->attempts); // the same backoff, not a reset
     }
+    persistHole(*hole);
     return true;
 }
 
@@ -356,9 +394,14 @@ void HoleLedger::filled(const uint8_t *root, pinsketch::Element id)
 
 void HoleLedger::forget(const uint8_t *root, pinsketch::Element id)
 {
-    holes_.erase(std::remove_if(holes_.begin(), holes_.end(),
-                                [&](const Hole &hole) { return hole.id == id && memcmp(hole.root, root, SFPP_HASH_SIZE) == 0; }),
-                 holes_.end());
+    for (auto it = holes_.begin(); it != holes_.end();) {
+        if (it->id == id && memcmp(it->root, root, SFPP_HASH_SIZE) == 0) {
+            dropStoredHole(*it);
+            it = holes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t nowMs)
@@ -392,6 +435,7 @@ void HoleLedger::failed(const uint8_t *root, pinsketch::Element id, uint32_t now
         hole->state = HoleState::Quarantined;
         hole->nextRetryMs = nowMs + maxBackoffMs_;
     }
+    persistHole(*hole);
 }
 
 void HoleLedger::strike(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs)
@@ -427,6 +471,7 @@ void HoleLedger::strikeSource(const uint8_t *root, pinsketch::Element id, uint32
         hole->state = HoleState::Quarantined;
         hole->nextRetryMs = nowMs + maxBackoffMs_;
     }
+    persistHole(*hole);
 }
 
 bool HoleLedger::quarantined(const uint8_t *root, pinsketch::Element id) const
@@ -448,6 +493,7 @@ bool HoleLedger::reviveQuarantinedOnSummary(const uint8_t *root, pinsketch::Elem
         source.attempts = 0;
     }
     hole->nextRetryMs = nowMs; // a changed summary is a genuinely new difference
+    persistHole(*hole);
     return true;
 }
 
@@ -478,10 +524,14 @@ void HoleLedger::sourcesFor(const uint8_t *root, pinsketch::Element id, std::vec
 
 void HoleLedger::expire(uint32_t nowMs, uint32_t windowS)
 {
-    holes_.erase(std::remove_if(holes_.begin(), holes_.end(), [&](const Hole &hole) { return ageS(hole, nowMs) > windowS; }),
-                 holes_.end());
+    for (auto it = holes_.begin(); it != holes_.end();) {
+        if (ageS(*it, nowMs) > windowS) {
+            dropStoredHole(*it);
+            it = holes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 } // namespace sfppledger
-
-#endif

@@ -1,8 +1,7 @@
 #pragma once
 // The hole ledger: one entry per object this archive knows it is missing, and the only thing that
 // schedules requests for them. Adverts and listings add holes and sources; they never send.
-#if __has_include("sqlite3.h") // SFPP_HASH_SIZE comes with the store
-#include "SfppStore.h"
+#include "SfppLedgerStore.h"
 #include "sfpp/PinSketch.h"
 
 #include <cstdint>
@@ -11,8 +10,6 @@
 
 namespace sfppledger
 {
-
-enum class HoleState : uint8_t { Open, InFlight, Quarantined };
 
 struct SourceTry {
     uint32_t peer = 0;
@@ -59,10 +56,15 @@ class HoleLedger
     static constexpr size_t kMaxSourcesPerHole = 8;
 
     explicit HoleLedger(size_t capacity = kDefaultCapacity, uint32_t baseBackoffMs = kBaseBackoffMs,
-                        uint32_t maxBackoffMs = kMaxBackoffMs)
-        : capacity_(capacity), baseBackoffMs_(baseBackoffMs), maxBackoffMs_(maxBackoffMs)
+                        uint32_t maxBackoffMs = kMaxBackoffMs, LedgerStore *store = nullptr)
+        : capacity_(capacity), baseBackoffMs_(baseBackoffMs), maxBackoffMs_(maxBackoffMs), store_(store)
     {
     }
+
+#ifdef PIO_UNIT_TESTING
+    // Attaches a store without enabling persistence, so a test can prove the hooks stay inert.
+    void testAttachStore(LedgerStore *store) { store_ = store; }
+#endif
 
     // Short ID 0 is not a representable short ID; a hole with it stands for a whole listing.
     static constexpr pinsketch::Element kListingId = 0;
@@ -144,6 +146,10 @@ class HoleLedger
     bool evictOne(uint32_t nowMs);
     void sendTo(Hole &hole, SourceTry &source, DueRequest &out);
     void strikeSource(const uint8_t *root, pinsketch::Element id, uint32_t peer, uint32_t nowMs, bool againstPeer);
+    // Persistence hooks; both are inert while no store is attached or persistence is off.
+    void persistHole(const Hole &hole);
+    void dropStoredHole(const Hole &hole);
+    LedgerHoleRecord toRecord(const Hole &hole) const;
 
     struct PeerRecord {
         uint32_t peer = 0;
@@ -169,6 +175,8 @@ class HoleLedger
     uint16_t rankedSamples(uint32_t peer) const;
     std::vector<PeerRecord> peers_;
 
+    LedgerStore *store_ = nullptr;
+    bool persistent_ = false;
     size_t capacity_;
     uint32_t baseBackoffMs_;
     uint32_t maxBackoffMs_;
@@ -176,5 +184,3 @@ class HoleLedger
 };
 
 } // namespace sfppledger
-
-#endif

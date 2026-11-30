@@ -3302,6 +3302,82 @@ void test_oldRootIsNotServedAfterAPrimaryKeyChange()
 
 const uint8_t kLedgerRoot[SFPP_HASH_SIZE] = {0xA1, 0xB2, 0xC3, 0xD4};
 
+class CountingLedgerStore : public sfppledger::LedgerStore
+{
+  public:
+    bool loadHoles(std::vector<sfppledger::LedgerHoleRecord> &) override
+    {
+        loads++;
+        return false;
+    }
+    void saveHole(const sfppledger::LedgerHoleRecord &) override { saves++; }
+    void dropHole(const uint8_t *, pinsketch::Element) override { drops++; }
+
+    int loads = 0;
+    int saves = 0;
+    int drops = 0;
+};
+
+bool tableExists(const std::string &dir, const char *name)
+{
+    sqlite3 *db = nullptr;
+    if (!openDb(dir, &db))
+        return false;
+    sqlite3_stmt *stmt = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "select count(*) from sqlite_master where type='table' and name=?;", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            found = sqlite3_column_int(stmt, 0) > 0;
+    }
+    if (stmt)
+        sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return found;
+}
+
+// The persistence seam stays inert: every ledger mutation runs with a store attached, and the store
+// is never asked to load, save or drop anything.
+void test_ledger_store_seam_is_inert()
+{
+    CountingLedgerStore fake;
+    sfppledger::HoleLedger ledger(8, 1000, 8000, &fake);
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0));
+    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    ledger.filled(kLedgerRoot, 2);
+    ledger.reviveQuarantinedOnSummary(kLedgerRoot, 1, 5000);
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(0, due));
+    ledger.failed(kLedgerRoot, 3, 0);
+    ledger.notHeld(kLedgerRoot, 3, FOLLOWER_NODE, 0);
+    ledger.expire(1000000, 0);
+
+    TEST_ASSERT_EQUAL_INT(0, fake.loads);
+    TEST_ASSERT_EQUAL_INT(0, fake.saves);
+    TEST_ASSERT_EQUAL_INT(0, fake.drops);
+}
+
+// An exchange mutates the ledger with a store attached, and the archive still has no holes table.
+void test_exchange_writes_no_holes_table()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    CountingLedgerStore fake;
+    follower->testLedger().testAttachStore(&fake);
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+
+    TEST_ASSERT_EQUAL_INT(0, fake.loads);
+    TEST_ASSERT_EQUAL_INT(0, fake.saves);
+    TEST_ASSERT_EQUAL_INT(0, fake.drops);
+    TEST_ASSERT_FALSE(tableExists(dirB, "holes"));
+}
+
 // A hole whose only source never answers is quarantined after a bounded number of attempts instead
 // of being asked until it ages out of the window; expiry still drops it past the window.
 void test_sole_silent_source_is_quarantined()
@@ -7156,6 +7232,8 @@ void setup()
     RUN_TEST(test_recovered_text_to_one_node_is_not_filed);
     RUN_TEST(test_recovered_no_lora_broadcast_text_is_not_filed);
     RUN_TEST(test_sole_silent_source_is_quarantined);
+    RUN_TEST(test_ledger_store_seam_is_inert);
+    RUN_TEST(test_exchange_writes_no_holes_table);
     RUN_TEST(test_backoff_doubles_to_the_cap);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);
