@@ -32,7 +32,7 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
                              size_t sketchBytes, meshtastic_PortNum port,
                              SfppSendLane lane) { return sendEnumMessage(msg, to, type, scope, sketchBytes, port, lane); }),
       puller_(
-          store_, ledger_, peerLinks_,
+          store_, ledger_, peerState_.links(),
           [this](const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, const sfppsr::Scope &scope,
                  size_t sketchBytes, meshtastic_PortNum port,
                  SfppSendLane lane) { return sendEnumMessage(msg, to, type, scope, sketchBytes, port, lane); },
@@ -55,14 +55,16 @@ SfppPuller::Host StoreForwardPlusPlusModule::pullHost()
     host.pullAllowed = [this]() { return pullAllowed(); };
     host.pacerFree = [this](uint32_t nowMs) { return server_.pacerFree(nowMs); };
     host.notePacerUsed = [this](uint32_t nowMs) { server_.notePacerUsed(nowMs); };
-    host.peerDrainMs = [this](NodeNum peer, const uint8_t *root) { return peerDrainMs(peer, root); };
+    host.peerDrainMs = [this](NodeNum peer, const uint8_t *root) {
+        return peerState_.drainMs(peer, root, enumDrainIntervalMs());
+    };
     host.sharedWindow = [this](NodeNum peer, const uint8_t *root) {
-        const SharedWindow window = sharedWindowWith(peer, root);
+        const SharedWindow window = peerState_.sharedWindow(peer, root, configuredWindowHours() * 60 * 60, kTimeMarginS);
         return SfppPuller::SharedWindow{window.windowS, window.marginS};
     };
     host.summaryMatchesPeer = [this](const uint8_t *root, NodeNum peer) { return summaryMatchesPeer(root, peer); };
     host.notePeerDifference = [this](NodeNum peer, const uint8_t *root, uint32_t difference) {
-        notePeerDifference(peer, root, difference);
+        peerState_.noteDifference(peer, root, difference);
     };
     host.promoteScratch = [this](const uint8_t *root, uint32_t bucket, std::vector<pinsketch::Element> &ids,
                                  std::vector<SfppPuller::PromotedRow> *promoted) {
@@ -70,21 +72,19 @@ SfppPuller::Host StoreForwardPlusPlusModule::pullHost()
     };
     host.holdsInWindow = [this](const uint8_t *root, pinsketch::Element id) { return holdsInWindow(root, id); };
     host.wakeSoon = [this]() { setIntervalFromNow(10); };
-    host.notePeerLink = [this](NodeNum peer) { notePeerLink(peer); };
+    host.notePeerLink = [this](NodeNum peer) { peerState_.noteLink(peer, ledger_); };
     host.peerAdvert = [this](NodeNum peer, const uint8_t *root) {
         SfppPuller::PeerAdvert out;
-        for (const auto &entry : enumPeerScopes) {
-            if (entry.peer != peer || memcmp(entry.root, root, SFPP_HASH_SIZE) != 0)
-                continue;
+        const EnumPeerScope *entry = peerState_.scopeFor(peer, root);
+        if (entry != nullptr) {
             out.found = true;
-            out.summaryKnown = entry.summaryKnown;
-            out.windowS = peerWindowSeconds(entry.scope);
-            out.storeSize = entry.scope.storeSize;
-            out.advertCount = entry.advertCount;
-            out.advertChecksum = entry.advertChecksum;
-            out.advertShift = entry.advertShift;
-            out.sketch = entry.advertSketch;
-            break;
+            out.summaryKnown = entry->summaryKnown;
+            out.windowS = peerWindowSeconds(entry->scope);
+            out.storeSize = entry->scope.storeSize;
+            out.advertCount = entry->advertCount;
+            out.advertChecksum = entry->advertChecksum;
+            out.advertShift = entry->advertShift;
+            out.sketch = entry->advertSketch;
         }
         return out;
     };

@@ -12,6 +12,7 @@
 #include "SfppClock.h"
 #include "SfppHoleLedger.h"
 #include "SfppPeerLink.h"
+#include "SfppPeerState.h"
 #include "SfppPuller.h"
 #include "SfppServer.h"
 #include "SfppStore.h"
@@ -43,7 +44,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testSketchSkips() const { return enumSketchSkips; }
     sfppledger::HoleLedger &testLedger() { return ledger_; }
     const sfppledger::HoleLedger &testLedger() const { return ledger_; }
-    const sfpplink::PeerLinks &testPeerLinks() const { return peerLinks_; }
+    const sfpplink::PeerLinks &testPeerLinks() const { return peerState_.links(); }
     size_t testPullsInFlight() const { return puller_.pullCount(); }
     uint32_t testPullDeadline(size_t index) const { return puller_.pullDeadline(index); }
     using TestQueuedFrame = SfppServer::QueuedFrame;
@@ -51,13 +52,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     size_t testQueueLength(NodeNum requester) const { return server_.queueLength(requester); }
     size_t testServeWindowUsed() const { return server_.windowUsed(); }
     uint32_t testPerRequesterIntervalMs() const { return server_.declaredIntervalMs(); }
-    uint32_t testPeerSignatureOverhead(NodeNum peer) const
-    {
-        for (const auto &entry : enumPeerScopes)
-            if (entry.peer == peer)
-                return entry.signatureOverhead;
-        return UINT32_MAX;
-    }
+    uint32_t testPeerSignatureOverhead(NodeNum peer) const { return peerState_.signatureOverhead(peer); }
     uint32_t testPeerWindowS(NodeNum peer, const uint8_t *root) const;
     uint32_t testPeerDrainMs(NodeNum peer, const uint8_t *root) const;
     uint32_t testPeerDifference(NodeNum peer, const uint8_t *root) const;
@@ -143,7 +138,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len,
                                 meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     static uint32_t ownSignatureOverhead();
-    void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
     // The scope's in-memory root picks the channel the frame goes out on.
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
     SendOutcome sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type,
@@ -168,25 +162,17 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // The source cannot serve these IDs: strike it for each without waiting out the pull deadline.
     void handleNotHeld(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    // The overhead this peer declared in its last advert, or UINT32_MAX when none was cached.
-    uint32_t peerSignatureOverhead(NodeNum peer) const;
     // Hands a recovered original to the local phone once, when its row is deliverable.
     void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay);
     // One INFO line per channel on an advert tick: row counts by class and state.
     void logAuthSummary(ChannelIndex index, const uint8_t *root, size_t root_len);
 
     // --- The pull side: the hole ledger schedules every request ---
-    struct SharedWindow {
-        uint32_t windowS;
-        uint32_t marginS;
-    };
-    SharedWindow sharedWindowWith(NodeNum peer, const uint8_t *root) const;
     bool summaryMatchesPeer(const uint8_t *root, NodeNum peer);
     bool windowMatches(const uint8_t *root, uint32_t windowS, uint32_t marginS, uint32_t count, uint64_t checksum,
                        bool *knownOnly = nullptr);
     bool holdsInWindow(const uint8_t *root, pinsketch::Element id);
     bool pullAllowed();
-    uint32_t peerDrainMs(NodeNum peer, const uint8_t *root) const;
     SfppPuller::Host pullHost();
 
     // A scratch row whose short ID the peer also holds is already "held"; move it into
@@ -242,30 +228,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t lastWithheldLogMs = 0;
 
     sfppledger::HoleLedger ledger_;
-    sfpplink::PeerLinks peerLinks_;
+    SfppPeerState peerState_{clock_};
     SfppServer server_;
     SfppPuller puller_;
-    void notePeerLink(NodeNum peer); // hands the peer's measured loss to the ledger
     uint32_t testPullRefusals_ = 0;
-
-    // What each peer last declared about its store: schema, retention, window and size.
-    struct EnumPeerScope {
-        uint8_t root[SFPP_HASH_SIZE];
-        NodeNum peer;
-        sfppsr::AdvertScope scope;
-        uint32_t heardMs;
-        uint32_t lastDifference = 0; // the last difference observed with this peer, 0 when unknown
-        uint32_t advertCount = 0;    // the summary its last advert carried
-        uint64_t advertChecksum = 0;
-        pinsketch::Sketch advertSketch; // the set that summary describes, to verify a fold
-        int advertShift = 0;            // the quantum shift that aligned the advert's window
-        bool summaryKnown = false;
-        uint32_t signatureOverhead = 0; // from its last advert: 0 accepts unsigned
-    };
-    void notePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
-    uint32_t peerDifference(NodeNum peer, const uint8_t *root) const;
-
-    std::vector<EnumPeerScope> enumPeerScopes;
 };
 
 extern StoreForwardPlusPlusModule *storeForwardPlusPlusModule;
