@@ -12,60 +12,6 @@
 #include <string>
 #include <time.h>
 
-// SF++ ages rows by seconds since the operating system booted (suspend included where a boot clock
-// exists), so a daemon restart within one OS boot keeps every uptime stamp valid; a test clock wins.
-static inline uint32_t sfppUptimeSecs()
-{
-#ifdef PIO_UNIT_TESTING
-    if (Time::useTestClock.load(std::memory_order_relaxed))
-        return Time::getUptimeSecs();
-#endif
-    struct timespec ts;
-#ifdef CLOCK_BOOTTIME
-    clock_gettime(CLOCK_BOOTTIME, &ts);
-#else
-    clock_gettime(CLOCK_MONOTONIC, &ts); // no boot clock on this platform; suspend gaps are not counted
-#endif
-    return (uint32_t)ts.tv_sec;
-}
-
-// The kernel's identity for this OS boot, empty when it cannot be read: uptime stamps from another
-// boot are never treated as this one's.
-static inline std::string sfppOsBootId()
-{
-    FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
-    if (f == nullptr)
-        return "";
-    char id[64] = {0};
-    const bool read = fgets(id, sizeof(id), f) != nullptr;
-    fclose(f);
-    if (!read)
-        return "";
-    std::string out(id);
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
-        out.pop_back();
-    return out;
-}
-
-// Every SF++ deadline and window runs on the monotonic clock: on Linux Time::getMillis() is the wall
-// clock, so an NTP step would move them all at once. A unit test's clock still wins.
-static inline uint32_t sfppNowMs()
-{
-#ifdef PIO_UNIT_TESTING
-    if (Time::useTestClock.load(std::memory_order_relaxed))
-        return Time::getMillis();
-#endif
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
-}
-
-// True once intervalMs has passed since sinceMs on the monotonic clock; wrap-safe like Throttle.
-static inline bool sfppElapsed(uint32_t sinceMs, uint32_t intervalMs)
-{
-    return (uint32_t)(sfppNowMs() - sinceMs) >= intervalMs;
-}
-
 // One item frame per drain keeps the radio's 16-entry TX queue from overflowing on a large request.
 static constexpr uint32_t kEnumDrainMinMs = 100;
 static constexpr size_t kEnumTxQueueMax = 256;

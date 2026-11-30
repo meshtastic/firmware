@@ -2,6 +2,7 @@
 
 #include "SfppRowTime.h"
 
+#include "SfppClock.h"
 #include "SfppInternal.h"
 #include "SfppStore.h"
 
@@ -55,7 +56,7 @@ void SfppStore::initTimeState()
 {
     prevBootId = prevLastUptime = prevLastEpoch = 0;
     prevOsBoot.clear();
-    osBoot = sfppOsBootId();
+    osBoot = clock_.osBootId();
     sqlite3_reset(timeStateReadStmt);
     if (sqlite3_step(timeStateReadStmt) == SQLITE_ROW) {
         prevBootId = (uint32_t)sqlite3_column_int64(timeStateReadStmt, 0);
@@ -70,8 +71,8 @@ void SfppStore::initTimeState()
     bootId = prevBootId == UINT32_MAX ? 1 : prevBootId + 1;
     if (bootId == 0)
         bootId = 1;
-    bootEpoch = getValidTime(RTCQualityNTP, false);
-    lastSeenUptime = sfppUptimeSecs();
+    bootEpoch = clock_.wallNowS();
+    lastSeenUptime = clock_.uptimeSecs();
     lastSeenEpoch = bootEpoch;
     writeTimeState();
 }
@@ -90,8 +91,8 @@ void SfppStore::writeTimeState()
 
 void SfppStore::updateTimeState()
 {
-    const uint32_t nowUptime = sfppUptimeSecs();
-    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, false);
+    const uint32_t nowUptime = clock_.uptimeSecs();
+    const uint32_t nowEpoch = clock_.wallNowS();
     if (nowEpoch) {
         lastSeenEpoch = nowEpoch;
         // A clock that arrived after boot still pins the boot start for ageing epoch rows.
@@ -104,14 +105,14 @@ void SfppStore::updateTimeState()
 
 uint32_t SfppStore::estimateEpochNow() const
 {
-    const uint32_t proper = getValidTime(RTCQualityNTP, false);
+    const uint32_t proper = clock_.wallNowS();
     if (proper)
         return proper;
     // Mesh/device time may age an existing epoch but never stamps a new row.
-    const uint32_t rough = getValidTime(RTCQualityDevice, false);
+    const uint32_t rough = clock_.epochNowS();
     if (rough)
         return rough;
-    const uint32_t nowUptime = sfppUptimeSecs();
+    const uint32_t nowUptime = clock_.uptimeSecs();
     if (bootEpoch > 0)
         return bootEpoch + nowUptime;
     if (lastSeenEpoch > 0)
@@ -123,13 +124,13 @@ SfppStore::RowTime SfppStore::nowTime() const
 {
     // Every stamp and window is UTC, so a host timezone change cannot move a row's age.
     RowTime t;
-    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, false);
+    const uint32_t nowEpoch = clock_.wallNowS();
     if (nowEpoch) {
         t.basis = kTimeBasisEpoch;
         t.stamp = nowEpoch;
     } else {
         t.basis = kTimeBasisUptime;
-        t.stamp = sfppUptimeSecs();
+        t.stamp = clock_.uptimeSecs();
         t.boot_id = bootId;
     }
     return t;
@@ -158,7 +159,7 @@ SfppStore::RowAge SfppStore::rowAge(const RowTime &t) const
 {
     RowAge a;
     a.margin = kTimeMarginS + t.margin;
-    const uint32_t nowUptime = sfppUptimeSecs();
+    const uint32_t nowUptime = clock_.uptimeSecs();
 
     if (t.basis == kTimeBasisEpoch) {
         a.has_epoch = true;
@@ -214,7 +215,7 @@ uint32_t SfppStore::storedAgeS(const RowTime &t) const
         return a.age;
     // No clock now, but this row was stored before the last epoch this store saw: age it from there.
     uint32_t age = prevLastEpoch > t.stamp ? prevLastEpoch - t.stamp : 0;
-    const uint32_t nowUptime = sfppUptimeSecs();
+    const uint32_t nowUptime = clock_.uptimeSecs();
     return age > UINT32_MAX - nowUptime ? UINT32_MAX : age + nowUptime;
 }
 
@@ -222,7 +223,7 @@ uint32_t SfppStore::storedAgeS(const RowTime &t) const
 // margin for an unknown one. A restart within the same boot keeps its stamps.
 void SfppStore::restampPreviousBoot()
 {
-    const uint32_t nowUptime = sfppUptimeSecs();
+    const uint32_t nowUptime = clock_.uptimeSecs();
     // A daemon restart within the same OS boot keeps its uptime base; a new OS boot never does.
     const bool continuousBoot = prevLastUptime > 0 && nowUptime >= prevLastUptime && prevOsBoot == osBoot;
     const bool downKnown = bootEpoch > 0 && prevLastEpoch > 0 && bootEpoch >= prevLastEpoch;
@@ -296,7 +297,7 @@ void SfppStore::restampPreviousBoot()
 // the 48 h trim cannot mistake an uptime stamp for an ancient epoch.
 void SfppStore::healBootRelativeTimestamps()
 {
-    const uint32_t nowEpoch = getValidTime(RTCQualityNTP, false);
+    const uint32_t nowEpoch = clock_.wallNowS();
     if (nowEpoch == 0)
         return;
 

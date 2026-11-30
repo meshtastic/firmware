@@ -9,6 +9,7 @@
 #include "Channels.h"
 #include "ProtobufModule.h"
 #include "Router.h"
+#include "SfppClock.h"
 #include "SfppHoleLedger.h"
 #include "SfppPeerLink.h"
 #include "SfppStore.h"
@@ -110,7 +111,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     using RowAge = SfppStore::RowAge;
     using IdentityHit = SfppStore::IdentityHit;
 
-    SfppStore store_;
+    SfppClock clock_;
+    SfppStore store_{clock_};
 
     bool linkIsFresh(const stored_object &lo) const;
 

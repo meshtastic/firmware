@@ -16,6 +16,8 @@
 
 #define SFPP_SHORT_HASH_SIZE 8
 
+class SfppClock;
+
 // Owns the archive database: its handle, prepared statements and row operations.
 class SfppStore
 {
@@ -109,7 +111,7 @@ class SfppStore
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
     static constexpr int kSchemaVersion = 9;
 
-    SfppStore() = default;
+    explicit SfppStore(const SfppClock &clock) : clock_(clock) {}
     ~SfppStore();
 
     // False when the database cannot be opened or built; the store is then closed and unusable.
@@ -188,6 +190,8 @@ class SfppStore
                                std::vector<ScratchRow> &matches, std::vector<std::vector<uint8_t>> &corrupt);
 
   private:
+    const SfppClock &clock_;
+
     // Evicted, quarantined and matched hashes are kept until retention ages them out, so a summary
     // still matches the set they left. They persist when the node has a proper clock.
     struct SettledRow {

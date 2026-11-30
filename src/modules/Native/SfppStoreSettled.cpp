@@ -1,5 +1,6 @@
 #if __has_include("sqlite3.h")
 
+#include "SfppClock.h"
 #include "SfppInternal.h"
 #include "SfppStore.h"
 
@@ -45,7 +46,7 @@ void SfppStore::persistSettled(const SettledRow &row)
 {
     // Only an epoch stamp ages correctly after a restart (the settled table is not restamped), so an
     // uptime- or age-based entry, or any entry made without a proper clock, stays in memory only.
-    if (row.time.basis != kTimeBasisEpoch || getValidTime(RTCQualityNTP, false) == 0)
+    if (row.time.basis != kTimeBasisEpoch || clock_.wallNowS() == 0)
         return;
     sqlite3_reset(settledInsertStmt);
     sqlite3_bind_blob(settledInsertStmt, 1, row.root, SFPP_HASH_SIZE, SQLITE_STATIC);

@@ -82,7 +82,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     pumpLedger();
 
     // Adverts keep their own schedule: a backlog, a due hole or a pull in flight never silences them.
-    const uint32_t nowMs = sfppNowMs();
+    const uint32_t nowMs = clock_.monoNowMs();
     if (advertAnswerPending) {
         advertAnswerPending = false;
         if (advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE, advertAnswerPort) == SendOutcome::Sent) {
@@ -98,7 +98,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         nextAdvertMs = nowMs + (refused ? std::min<uint32_t>(advertMs, kAdvertRetryMs) : advertMs);
     }
 
-    const uint32_t afterMs = sfppNowMs();
+    const uint32_t afterMs = clock_.monoNowMs();
     uint32_t wait = Throttle::deadlinePassedAt(afterMs, nextAdvertMs) ? 0 : nextAdvertMs - afterMs;
     if (anyEnumQueuePending())
         wait = std::min(wait, enumDrainIntervalMs());
@@ -345,12 +345,12 @@ void StoreForwardPlusPlusModule::reportChannelStats()
     static constexpr uint32_t kChannelStatsPeriodMs = 60 * 60 * 1000;
     if (!portduino_config.sfpp_channel_stats)
         return;
-    const uint32_t nowMs = sfppNowMs();
+    const uint32_t nowMs = clock_.monoNowMs();
     if (channelStatsStartMs == 0) {
         channelStatsStartMs = nowMs;
         return;
     }
-    if (!sfppElapsed(channelStatsStartMs, kChannelStatsPeriodMs))
+    if (!clock_.elapsed(channelStatsStartMs, kChannelStatsPeriodMs))
         return;
 
     auto list = [](const uint32_t (&counts)[256]) {

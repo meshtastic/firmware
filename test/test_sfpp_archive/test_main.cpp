@@ -29,6 +29,7 @@
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
+#include "modules/Native/SfppClock.h"
 #include "modules/Native/SfppInternal.h"
 #include "modules/Native/StoreForwardPlusPlus.h"
 #include "modules/RoutingModule.h"
@@ -2708,9 +2709,62 @@ void test_sfpp_schedule_clock_is_monotonic()
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const uint32_t monotonicMs = (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
-    const uint32_t sfppMs = sfppNowMs();
+    const uint32_t sfppMs = SfppClock().monoNowMs();
     Time::setTestMillis(testNow);
     TEST_ASSERT_TRUE((uint32_t)(sfppMs - monotonicMs) < 1000);
+}
+
+// The seam's monotonic and boot reads are the same kernel timebases the free helpers used.
+void test_clock_reads_the_kernel_timebases()
+{
+    const uint32_t testNow = Time::getMillis();
+    Time::useRealClock();
+    SfppClock clock;
+    struct timespec mono;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    const uint32_t monoMs = (uint32_t)((uint64_t)mono.tv_sec * 1000u + (uint64_t)mono.tv_nsec / 1000000u);
+    const uint32_t seamMs = clock.monoNowMs();
+    struct timespec boot;
+#ifdef CLOCK_BOOTTIME
+    clock_gettime(CLOCK_BOOTTIME, &boot);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &boot);
+#endif
+    const uint32_t bootS = (uint32_t)boot.tv_sec;
+    const uint32_t seamUptime = clock.uptimeSecs();
+    Time::setTestMillis(testNow);
+    TEST_ASSERT_TRUE((uint32_t)(seamMs - monoMs) < 1000);
+    TEST_ASSERT_TRUE((uint32_t)(seamUptime - bootS) <= 1);
+}
+
+// The seam follows the test clock, so no timestamp or deadline in a test reads the real time.
+void test_clock_follows_the_test_clock()
+{
+    Time::resetMonotonicForTests();
+    Time::setTestMillis(123456);
+    SfppClock clock;
+    TEST_ASSERT_EQUAL_UINT32(123456, clock.monoNowMs());
+    TEST_ASSERT_EQUAL_UINT32(123, clock.uptimeSecs());
+    TEST_ASSERT_TRUE(clock.elapsed(123456 - 5001, 5000));
+    TEST_ASSERT_FALSE(clock.elapsed(123456 - 4999, 5000));
+}
+
+// The wall seam keeps the two RTC thresholds apart: a proper clock stamps rows, device time only ages.
+void test_clock_wall_reads_follow_the_rtc_quality()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    SfppClock clock;
+    setTestClock(RTCQualityNone, 0, 5000);
+    TEST_ASSERT_EQUAL_UINT32(0, clock.wallNowS());
+    TEST_ASSERT_EQUAL_UINT32(0, clock.epochNowS());
+
+    setTestClock(RTCQualityDevice, EPOCH, 5000);
+    TEST_ASSERT_EQUAL_UINT32(0, clock.wallNowS());
+    TEST_ASSERT_EQUAL_UINT32(EPOCH, clock.epochNowS());
+
+    setTestClock(RTCQualityNTP, EPOCH + 60, 5000);
+    TEST_ASSERT_EQUAL_UINT32(EPOCH + 60, clock.wallNowS());
+    TEST_ASSERT_EQUAL_UINT32(EPOCH + 60, clock.epochNowS());
 }
 
 // A database that cannot be opened turns SF++ off instead of stopping the daemon: the module is
@@ -2965,6 +3019,9 @@ void setup()
     RUN_TEST(test_undatable_row_is_trimmed_at_its_stored_age);
     RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
     RUN_TEST(test_sfpp_schedule_clock_is_monotonic);
+    RUN_TEST(test_clock_reads_the_kernel_timebases);
+    RUN_TEST(test_clock_follows_the_test_clock);
+    RUN_TEST(test_clock_wall_reads_follow_the_rtc_quality);
     RUN_TEST(test_unopenable_database_disables_sfpp_and_keeps_running);
     RUN_TEST(test_read_only_database_disables_sfpp_and_keeps_running);
     RUN_TEST(test_unwritable_store_disables_sfpp_when_the_schema_cannot_be_stamped);
