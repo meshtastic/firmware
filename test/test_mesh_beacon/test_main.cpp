@@ -2194,6 +2194,57 @@ static void test_radioOffer_overrideFrequency_sendsOverride(void)
 }
 
 /**
+ * A preset radio with an override frequency offers the preset plus the override, never a slot, and does not add
+ * this radio's local crystal correction to the advertised frequency.
+ */
+static void test_radioOffer_presetWithOverride_sendsOverride(void)
+{
+    resetConfigUS();
+    config.lora.override_frequency = 918.5f;
+    config.lora.frequency_offset = 0.5f; // this radio's crystal, not the mesh's frequency
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.flags = MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS;
+    strncpy(moduleConfig.mesh_beacon.broadcast_message, "hi", sizeof(moduleConfig.mesh_beacon.broadcast_message) - 1);
+
+    MeshBeaconBroadcastModuleTestShim bcast;
+    bcast.sendBeacon();
+
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+    const meshtastic_MeshBeacon b = decodeSentBeacon(0);
+    TEST_ASSERT_TRUE(b.has_offer_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, b.offer_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, b.offer_region);
+    TEST_ASSERT_FALSE_MESSAGE(b.has_offer_frequency_slot, "an override frequency replaces the slot");
+    TEST_ASSERT_TRUE(b.has_offer_override_frequency);
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 918.5f, b.offer_override_frequency);
+}
+
+/**
+ * An override frequency whose channel would spill past the lower edge of the region's band is withheld too.
+ */
+static void test_radioOffer_overrideBelowBand_withholdsOffer(void)
+{
+    resetConfigUS();
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 125;
+    config.lora.spread_factor = 8;
+    config.lora.coding_rate = 5;
+    config.lora.override_frequency = 901.9f; // -62.5 kHz runs past US's 902.0 MHz edge
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.flags = MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS;
+    strncpy(moduleConfig.mesh_beacon.broadcast_message, "hello", sizeof(moduleConfig.mesh_beacon.broadcast_message) - 1);
+
+    MeshBeaconBroadcastModuleTestShim bcast;
+    bcast.sendBeacon();
+
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_PortNum_TEXT_MESSAGE_APP, mockRouter->sentPackets[0].decoded.portnum,
+                              "with the offer withheld only the text remains");
+}
+
+/**
  * An override frequency whose channel would spill past the region's band edge is not advertised: the offer is
  * withheld whole and only the text goes out, as for a pinned slot the region lacks.
  */
@@ -2252,12 +2303,50 @@ static void test_radioOffer_presetRadio_slotOnlyWhenPinned(void)
 }
 
 /**
+ * With the flag set the combined payload is rebuilt each send, so a LoRa change that never touches the beacon
+ * config still appears in the next beacon.
+ */
+static void test_radioOffer_rebuildsCacheWithoutConfigWrite(void)
+{
+    resetConfigUS();
+    installTestPrimaryChannel("", kHomePsk, sizeof(kHomePsk));
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.flags = MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS;
+    strncpy(moduleConfig.mesh_beacon.broadcast_message, "hi", sizeof(moduleConfig.mesh_beacon.broadcast_message) - 1);
+
+    MeshBeaconBroadcastModuleTestShim bcast;
+    bcast.sendBeacon();
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_TRUE(decodeSentBeacon(0).has_offer_preset);
+
+    // No beacon config write, and no invalidateCache(): the flag must force a rebuild from config.lora.
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 125;
+    config.lora.spread_factor = 8;
+    config.lora.coding_rate = 5;
+
+    bcast.sendBeacon();
+
+    TEST_ASSERT_EQUAL_UINT32(2, mockRouter->sentPackets.size());
+    const meshtastic_MeshBeacon b = decodeSentBeacon(1);
+    TEST_ASSERT_TRUE_MESSAGE(b.has_offer_custom_modem, "a LoRa change with no beacon write must still be offered");
+    TEST_ASSERT_EQUAL_UINT32(125, b.offer_custom_modem.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32(8, b.offer_custom_modem.spread_factor);
+}
+
+/**
  * While a beacon switch holds the radio on a target's preset, config.lora describes the target. The offer must
  * still describe the home radio, which is what homeLoraConfig() returns.
  */
 static void test_radioOffer_whileSwitched_usesHomeSettings(void)
 {
     resetConfig();
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 62;
+    config.lora.spread_factor = 7;
+    config.lora.coding_rate = 5;
+    config.lora.channel_num = 4;
+    config.lora.override_frequency = 869.5f; // EU_868, inside the band with 62.5 kHz either side
     installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
 
     ReentrantRadioInterface radio;
@@ -2268,11 +2357,62 @@ static void test_radioOffer_whileSwitched_usesHomeSettings(void)
     TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt), "beacon switch should have applied");
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset);
 
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, MeshBeaconModule::homeLoraConfig().modem_preset,
+    const meshtastic_Config_LoRaConfig home = MeshBeaconModule::homeLoraConfig();
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, home.modem_preset,
                               "the home config must read through the switch");
+    TEST_ASSERT_FALSE(home.use_preset);
+    TEST_ASSERT_EQUAL_UINT32(4, home.channel_num);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_868, home.region);
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 869.5f, home.override_frequency);
+    TEST_ASSERT_EQUAL_UINT32(62, home.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32(7, home.spread_factor);
+    TEST_ASSERT_EQUAL_UINT32(5, home.coding_rate);
+
+    meshtastic_MeshBeacon offer = meshtastic_MeshBeacon_init_zero;
+    MeshBeaconModule::fillRadioOffer(offer);
+    TEST_ASSERT_TRUE_MESSAGE(offer.has_offer_custom_modem, "the offer built during a switch must describe the home radio");
+    TEST_ASSERT_EQUAL_UINT32(62, offer.offer_custom_modem.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32(7, offer.offer_custom_modem.spread_factor);
+    TEST_ASSERT_EQUAL_UINT32(5, offer.offer_custom_modem.coding_rate);
+    TEST_ASSERT_TRUE(offer.has_offer_override_frequency);
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 869.5f, offer.offer_override_frequency);
 
     MeshBeaconModule::clearTargetRadioSettings(&pkt);
     TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_FALSE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL_UINT32(4, config.lora.channel_num);
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 869.5f, config.lora.override_frequency);
+    TEST_ASSERT_EQUAL_UINT32(62, config.lora.bandwidth);
+}
+
+/**
+ * A home edit made while the beacon holds the radio survives the offer and the restore, matching the switch
+ * restore's edit-aware rule.
+ */
+static void test_radioOffer_whileSwitched_keepsHomeEdit(void)
+{
+    resetConfig();
+    config.lora.channel_num = 4; // the home pin
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+
+    ReentrantRadioInterface radio;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0x5EED00A2;
+    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt));
+
+    // An operator edit while the switch holds the radio: the live value no longer matches what it installed.
+    config.lora.channel_num = 9;
+
+    const meshtastic_Config_LoRaConfig home = MeshBeaconModule::homeLoraConfig();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(9, home.channel_num, "an edit made mid-switch must survive homeLoraConfig()");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, home.modem_preset,
+                              "an untouched field still reads home");
+
+    MeshBeaconModule::clearTargetRadioSettings(&pkt);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(9, config.lora.channel_num, "the restore must keep the edit too");
 }
 
 /** A received custom offer is kept for the client: its modem and its override frequency. */
@@ -2310,8 +2450,8 @@ static void test_listener_storesCustomOffer(void)
 
 /**
  * The clamps that keep a beacon config inside a PKC remote-admin response: undefined flag bits cleared, the interval
- * capped at 7 days, and the offered channel's id, channel_num and module_settings dropped. use_aead, name and PSK
- * are what a joiner needs, so they stay.
+ * capped at 7 days, and the offered channel's id, channel_num and module_settings dropped. use_aead, uplink_enabled,
+ * downlink_enabled, name and PSK are what a joiner needs, so they stay.
  */
 static void test_adminValidation_clampsForAdminBudget(void)
 {
@@ -2329,6 +2469,8 @@ static void test_adminValidation_clampsForAdminBudget(void)
     bcfg.broadcast_offer_channel.module_settings.position_precision = 32;
     bcfg.broadcast_offer_channel.module_settings.is_muted = true;
     bcfg.broadcast_offer_channel.use_aead = true;
+    bcfg.broadcast_offer_channel.uplink_enabled = true;
+    bcfg.broadcast_offer_channel.downlink_enabled = true;
 
     MeshBeaconModule::sanitizeConfig(bcfg);
 
@@ -2340,6 +2482,8 @@ static void test_adminValidation_clampsForAdminBudget(void)
     TEST_ASSERT_EQUAL_UINT32(0, bcfg.broadcast_offer_channel.channel_num);
     TEST_ASSERT_FALSE(bcfg.broadcast_offer_channel.has_module_settings);
     TEST_ASSERT_TRUE_MESSAGE(bcfg.broadcast_offer_channel.use_aead, "joiners need use_aead");
+    TEST_ASSERT_TRUE_MESSAGE(bcfg.broadcast_offer_channel.uplink_enabled, "uplink_enabled is kept");
+    TEST_ASSERT_TRUE_MESSAGE(bcfg.broadcast_offer_channel.downlink_enabled, "downlink_enabled is kept");
     TEST_ASSERT_EQUAL_STRING("Mesh", bcfg.broadcast_offer_channel.name);
     TEST_ASSERT_EQUAL_UINT32(1, bcfg.broadcast_offer_channel.psk.size);
 }
@@ -2760,9 +2904,13 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_listener_storesOfferFrequencySlot);
     RUN_TEST(test_radioOffer_customSettings_sendsModemAndSlot);
     RUN_TEST(test_radioOffer_overrideFrequency_sendsOverride);
+    RUN_TEST(test_radioOffer_presetWithOverride_sendsOverride);
     RUN_TEST(test_radioOffer_overrideOutOfBand_withholdsOffer);
+    RUN_TEST(test_radioOffer_overrideBelowBand_withholdsOffer);
     RUN_TEST(test_radioOffer_presetRadio_slotOnlyWhenPinned);
+    RUN_TEST(test_radioOffer_rebuildsCacheWithoutConfigWrite);
     RUN_TEST(test_radioOffer_whileSwitched_usesHomeSettings);
+    RUN_TEST(test_radioOffer_whileSwitched_keepsHomeEdit);
     RUN_TEST(test_listener_storesCustomOffer);
     RUN_TEST(test_adminValidation_clampsForAdminBudget);
     RUN_TEST(test_adminValidation_frequencySlots);
