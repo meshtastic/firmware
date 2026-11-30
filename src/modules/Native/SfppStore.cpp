@@ -485,7 +485,9 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     if (!ok)
         return failOpen("cannot prepare the statements");
     // Stamped only once the schema and every statement are known good.
-    sqlite3_exec(ppDb, ("PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";").c_str(), NULL, NULL, NULL);
+    if (sqlite3_exec(ppDb, ("PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";").c_str(), NULL, NULL, NULL) !=
+        SQLITE_OK)
+        return failOpen("cannot stamp the schema version");
     usable_ = true;
 
     initTimeState();

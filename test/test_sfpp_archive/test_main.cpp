@@ -2547,6 +2547,78 @@ void test_unopenable_database_disables_sfpp_and_keeps_running()
     TEST_ASSERT_EQUAL_UINT(0, testRouter->sent.size());
 }
 
+// A database file that cannot be written opens read-only; SF++ turns off instead of writing into it
+// or stopping the daemon.
+void test_read_only_database_disables_sfpp_and_keeps_running()
+{
+    delete testSfpp;
+    testSfpp = nullptr;
+    TEST_ASSERT_EQUAL_INT(0, chmod(dbFile().c_str(), 0444));
+    testSfpp = new TestSfppModule();
+    TEST_ASSERT_FALSE(testSfpp->testStore().usable());
+    TEST_ASSERT_EQUAL_INT(0, chmod(dbFile().c_str(), 0644));
+
+    meshtastic_MeshPacket text = meshtastic_MeshPacket_init_zero;
+    text.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    text.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    TEST_ASSERT_FALSE(testSfpp->wantPacket(&text));
+    testRouter->sent.clear();
+    testSfpp->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, testRouter->sent.size());
+}
+
+// A store whose directory cannot be written opens but cannot record its schema version; SF++ turns
+// off rather than running against an unversioned store.
+void test_unwritable_store_disables_sfpp_when_the_schema_cannot_be_stamped()
+{
+    delete testSfpp;
+    testSfpp = nullptr;
+    TEST_ASSERT_EQUAL_INT(0, chmod(dbDir.c_str(), 0555));
+    testSfpp = new TestSfppModule();
+    TEST_ASSERT_FALSE(testSfpp->testStore().usable());
+    TEST_ASSERT_EQUAL_INT(0, chmod(dbDir.c_str(), 0700));
+}
+
+// A table that cannot be created turns SF++ off instead of leaving a half-built store stamped current.
+void test_failed_table_create_disables_sfpp()
+{
+    delete testSfpp;
+    testSfpp = nullptr;
+    std::remove(dbFile().c_str());
+    std::remove((dbFile() + "-journal").c_str());
+
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
+    const std::string sql = "create table base(a); create index channel_messages on base(a); pragma user_version = " +
+                            std::to_string(StoreForwardPlusPlusModule::kSchemaVersion) + ";";
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    testSfpp = new TestSfppModule();
+    TEST_ASSERT_FALSE(testSfpp->testStore().usable());
+}
+
+// A statement that cannot be prepared turns SF++ off rather than turning every later use into a
+// silent no-op.
+void test_failed_statement_prepare_disables_sfpp()
+{
+    delete testSfpp;
+    testSfpp = nullptr;
+    std::remove(dbFile().c_str());
+    std::remove((dbFile() + "-journal").c_str());
+
+    sqlite3 *db = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
+    const std::string sql =
+        "create table settled(bogus int); pragma user_version = " + std::to_string(StoreForwardPlusPlusModule::kSchemaVersion) +
+        ";";
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    testSfpp = new TestSfppModule();
+    TEST_ASSERT_FALSE(testSfpp->testStore().usable());
+}
+
 // Without a clock, a recovered object older than this OS boot is kept as its age when the boot began,
 // not refused as implausible.
 void test_object_older_than_the_boot_is_dated_without_a_clock()
@@ -2652,6 +2724,10 @@ void setup()
     RUN_TEST(test_undatable_row_is_evicted_before_datable_rows);
     RUN_TEST(test_sfpp_schedule_clock_is_monotonic);
     RUN_TEST(test_unopenable_database_disables_sfpp_and_keeps_running);
+    RUN_TEST(test_read_only_database_disables_sfpp_and_keeps_running);
+    RUN_TEST(test_unwritable_store_disables_sfpp_when_the_schema_cannot_be_stamped);
+    RUN_TEST(test_failed_table_create_disables_sfpp);
+    RUN_TEST(test_failed_statement_prepare_disables_sfpp);
     RUN_TEST(test_object_older_than_the_boot_is_dated_without_a_clock);
     RUN_TEST(test_boot_relative_settled_entry_on_disk_is_not_loaded);
     sqlite3_shutdown();
