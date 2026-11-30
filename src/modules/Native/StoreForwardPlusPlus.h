@@ -49,6 +49,17 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     const sfpplink::PeerLinks &testPeerLinks() const { return peerLinks_; }
     size_t testPullsInFlight() const { return puller_.pullCount(); }
     uint32_t testPullDeadline(size_t index) const { return puller_.pullDeadline(index); }
+    struct TestQueuedFrame {
+        NodeNum requester;
+        NodeNum to;
+        std::string type;
+        pinsketch::Element id;
+        meshtastic_PortNum port;
+        SfppSendLane lane;
+        uint32_t windowS;
+    };
+    std::vector<TestQueuedFrame> testQueuedFrames() const;
+    size_t testQueueLength(NodeNum requester) const;
     size_t testServeWindowUsed() const { return serveWindowSends.size(); }
     uint32_t testPerRequesterIntervalMs() const { return perRequesterIntervalMs(); }
     uint32_t testPeerSignatureOverhead(NodeNum peer) const

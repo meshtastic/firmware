@@ -27,6 +27,25 @@ static constexpr uint8_t kAdmissionsPerPeer = 8;
 static constexpr uint32_t kAdmissionWindowMs = kServeWindowMs;
 static constexpr size_t kEnumAdmissionsMax = 256;
 
+#ifdef PIO_UNIT_TESTING
+std::vector<StoreForwardPlusPlusModule::TestQueuedFrame> StoreForwardPlusPlusModule::testQueuedFrames() const
+{
+    std::vector<TestQueuedFrame> out;
+    for (const auto &requester : enumTxQueues)
+        for (const auto &entry : requester.queue)
+            out.push_back({requester.to, entry.to, entry.type, entry.id, entry.port, entry.lane, entry.windowS});
+    return out;
+}
+
+size_t StoreForwardPlusPlusModule::testQueueLength(NodeNum requester) const
+{
+    for (const auto &entry : enumTxQueues)
+        if (entry.to == requester)
+            return entry.queue.size();
+    return 0;
+}
+#endif
+
 bool StoreForwardPlusPlusModule::serveBudgetAvailable(SfppSendLane lane)
 {
     while (!serveWindowSends.empty() && clock_.elapsed(serveWindowSends.front().atMs, kServeWindowMs))

@@ -7165,6 +7165,143 @@ void test_fair_share_survives_a_second_burst()
     TEST_ASSERT_GREATER_THAN_UINT32(0, nextWindow);
 }
 
+// The drain trace: two requesters, a listing, a serve-once refusal and retry, with the advert lane
+// already spent. Pins each send's type, requester, ID, lane and port, the queue lengths after every
+// tick and the declared per-requester interval at each point.
+void test_drain_trace_pins_order_lanes_and_interval()
+{
+    portduino_config.sfpp_enum_interval = 24 * 60; // no scheduled advert inside the trace
+    portduino_config.sfpp_serve_cooldown_s = 900;
+    portduino_config.sfpp_enum_drain_ms = 2000;
+    ingestAuthority(8);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(8, ids.size());
+
+    // Spend the advert lane: ten adverts, then only the reserved reply share can go on air.
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(runAuthorityOnce()));
+    takeSent();
+    for (uint32_t i = 1; i < kAdvertLaneFrames; i++) {
+        Time::setTestMillis(Time::getMillis() + 1000);
+        authority->testAdvertNow();
+        testRouter->sent.clear();
+        authority->runOnce();
+        std::vector<meshtastic_MeshPacket> sent = takeSent();
+        TEST_ASSERT_EQUAL_UINT(1, sent.size());
+        TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(sent[0]));
+    }
+    TEST_ASSERT_EQUAL_UINT(kAdvertLaneFrames, authority->testServeWindowUsed());
+
+    // A has four item frames and one listing; B has two item frames. The request serves its IDs in
+    // sorted order, so derive the expected sequence from a sorted copy.
+    std::vector<pinsketch::Element> sorted = ids;
+    std::sort(sorted.begin(), sorted.end());
+    const std::vector<pinsketch::Element> aIds(sorted.begin(), sorted.begin() + 4);
+    const std::vector<pinsketch::Element> bIds(sorted.begin() + 4, sorted.begin() + 6);
+    requestItemsFrom(FOLLOWER_NODE, aIds);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE)));
+    requestItemsFrom(FOLLOWER2_NODE, bIds);
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    struct Sent {
+        const char *type;
+        NodeNum requester;
+        pinsketch::Element id;
+        SfppSendLane lane;
+        meshtastic_PortNum port;
+    };
+    std::vector<Sent> trace;
+    std::vector<uint32_t> intervals;
+    std::vector<std::pair<size_t, size_t>> lengths;
+
+    auto sameFrame = [](const auto &x, const auto &y) {
+        return x.requester == y.requester && x.to == y.to && x.type == y.type && x.id == y.id && x.port == y.port &&
+               x.lane == y.lane && x.windowS == y.windowS;
+    };
+    auto tick = [&](const char *type, NodeNum requester, pinsketch::Element id, SfppSendLane lane, meshtastic_PortNum port,
+                    size_t aLen, size_t bLen) {
+        const auto before = authority->testQueuedFrames();
+        size_t active = 0;
+        for (NodeNum peer : {FOLLOWER_NODE, FOLLOWER2_NODE})
+            if (authority->testQueueLength(peer) > 0)
+                active++;
+        intervals.push_back(authority->testPerRequesterIntervalMs());
+        TEST_ASSERT_EQUAL_UINT32(2000 * (active + 1), intervals.back());
+
+        Time::setTestMillis(Time::getMillis() + 2000);
+        authority->testAdvertNow(); // the spent advert lane must refuse this tick's advert
+        testRouter->sent.clear();
+        authority->runOnce();
+        const std::vector<meshtastic_MeshPacket> sent = takeSent();
+        const auto after = authority->testQueuedFrames();
+
+        std::vector<meshtastic_MeshPacket> frames;
+        for (const auto &p : sent)
+            if (typeOf(p) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
+                frames.push_back(p);
+        TEST_ASSERT_EQUAL_UINT(sent.size(), frames.size());
+        TEST_ASSERT_EQUAL_UINT(1, frames.size());
+        TEST_ASSERT_EQUAL_UINT(before.size(), after.size() + 1);
+
+        const StoreForwardPlusPlusModule::TestQueuedFrame *removed = nullptr;
+        for (const auto &candidate : before) {
+            size_t was = 0;
+            size_t now = 0;
+            for (const auto &entry : before)
+                if (sameFrame(entry, candidate))
+                    was++;
+            for (const auto &entry : after)
+                if (sameFrame(entry, candidate))
+                    now++;
+            if (was > now) {
+                removed = &candidate;
+                break;
+            }
+        }
+        TEST_ASSERT_NOT_NULL(removed);
+        TEST_ASSERT_TRUE(removed->type == type);
+        TEST_ASSERT_EQUAL_UINT32(requester, removed->requester);
+        TEST_ASSERT_EQUAL_UINT32(id, removed->id);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(lane), static_cast<int>(removed->lane));
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(port), static_cast<int>(removed->port));
+
+        const meshtastic_StoreForwardPlusPlus frame = decodeSfpp(frames[0]);
+        const meshtastic_StoreForwardPlusPlus_SFPP_message_type expectedType =
+            strcmp(type, "enum_prov") == 0 ? meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE
+                                           : meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
+        TEST_ASSERT_EQUAL(expectedType, frame.sfpp_message_type);
+        TEST_ASSERT_EQUAL_UINT32(removed->to, frames[0].to);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(port), static_cast<int>(frames[0].decoded.portnum));
+
+        trace.push_back({type, requester, id, lane, port});
+        lengths.push_back({authority->testQueueLength(FOLLOWER_NODE), authority->testQueueLength(FOLLOWER2_NODE)});
+        TEST_ASSERT_EQUAL_UINT(aLen, lengths.back().first);
+        TEST_ASSERT_EQUAL_UINT(bLen, lengths.back().second);
+    };
+
+    tick("item_frame", FOLLOWER_NODE, aIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 4, 2);
+    tick("item_frame", FOLLOWER2_NODE, bIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 4, 1);
+    tick("item_frame", FOLLOWER_NODE, aIds[1], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 3, 1);
+    tick("item_frame", FOLLOWER2_NODE, bIds[1], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 3, 0);
+    tick("item_frame", FOLLOWER_NODE, aIds[2], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 2, 0);
+    tick("item_frame", FOLLOWER_NODE, aIds[3], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 1, 0);
+    tick("enum_prov", FOLLOWER_NODE, 0, SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 0, 0);
+
+    // A second requester asking an object already served to another is refused once; its second ask
+    // consumes that one refusal and is served.
+    requestItemsFrom(FOLLOWER2_NODE, {aIds[0]});
+    TEST_ASSERT_EQUAL_UINT(0, authority->testQueueLength(FOLLOWER2_NODE));
+    requestItemsFrom(FOLLOWER2_NODE, {aIds[0]});
+    TEST_ASSERT_EQUAL_UINT(1, authority->testQueueLength(FOLLOWER2_NODE));
+    tick("item_frame", FOLLOWER2_NODE, aIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 0, 0);
+
+    const uint32_t expectedIntervals[] = {6000, 6000, 6000, 6000, 4000, 4000, 4000, 4000};
+    TEST_ASSERT_EQUAL_UINT(sizeof(expectedIntervals) / sizeof(expectedIntervals[0]), intervals.size());
+    for (size_t i = 0; i < intervals.size(); i++)
+        TEST_ASSERT_EQUAL_UINT32(expectedIntervals[i], intervals[i]);
+    TEST_ASSERT_EQUAL_UINT(8, trace.size());
+}
+
 // The pull trace for a three-object difference listed over two pages, one of which the source can
 // no longer serve. Pins the request kinds, deadlines, pull end and ledger outcome.
 void test_pull_trace_pages_not_held_and_deadlines()
@@ -7503,6 +7640,7 @@ void setup()
     RUN_TEST(test_advert_spends_the_serving_budget);
     RUN_TEST(test_advert_lane_is_reserved_under_a_full_reply_backlog);
     RUN_TEST(test_fair_share_survives_a_second_burst);
+    RUN_TEST(test_drain_trace_pins_order_lanes_and_interval);
     RUN_TEST(test_over_share_request_is_deferred_and_its_hole_is_not_quarantined);
     RUN_TEST(test_one_id_over_share_request_waits_for_the_next_window);
     RUN_TEST(test_busy_source_serving_another_requester_still_pauses_the_retry);
