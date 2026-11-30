@@ -121,6 +121,9 @@ constexpr size_t FILES_MANIFEST_MAX_COUNT = 64;
 // Chunked client API: small-MTU BLE clients such as Garmin Connect IQ, whose public BLE API limits a write to
 // 20 bytes, send ToRadio split into ClientApiChunkedPayload frames and opt in to FromRadio being split the same way.
 // Frames arrive in order over a reliable link, so there are no offsets: just a total in the first frame, then data.
+// Outbound frames are a fixed 20 bytes whatever ATT MTU was negotiated, so a full-size FromRadio takes about 35 reads.
+// Deliberate: the Garmin Connect IQ client this targets writes at most 20 bytes and reads at most 22, consistent with the
+// default 23-byte ATT MTU. Sizing frames to the negotiated MTU is a possible follow-up.
 constexpr size_t MAX_CHUNKED_FROMRADIO_PACKET_SIZE = 20;
 constexpr uint16_t CHUNKED_FROMRADIO_FIRST_BYTES = 12;
 constexpr uint16_t CHUNKED_FROMRADIO_NEXT_BYTES = 15;
@@ -142,8 +145,10 @@ struct ChunkedClient {
     uint8_t out[MAX_TO_FROM_RADIO_SIZE];
 };
 
-// Only BLE needs chunking and the firmware allows one BLE connection, so there is a single slot. It is heap-allocated
-// on the first chunked write and freed by close(), so nothing is reserved until a BLE client actually chunks.
+// Only BLE needs chunking, so there is a single slot, keyed by the PhoneAPI object rather than the connection. That
+// relies on an invariant kept outside this file: one phone-API client at a time on the BLE transport, with close()
+// called between clients. The slot is heap-allocated on the first chunked write and freed by close(), so nothing is
+// reserved until a BLE client actually chunks.
 // Kept file-scope, like the auth slots, not a PhoneAPI member.
 static ChunkedClient *g_chunked = nullptr;
 static concurrency::Lock g_chunkedMutex;
@@ -757,6 +762,10 @@ bool PhoneAPI::checkConnectionTimeout()
 // BLE stacks drop a write identical to the previous one, but consecutive chunk frames can legitimately repeat
 // (runs of zero bytes, for instance), so a repeated chunked_payload write is let through. Shared by the BLE receive
 // callbacks; normal ToRadio decoding remains the validation boundary.
+// Known limitation: a chunk write that the stack genuinely redelivers is not detected, as there is no sequence number.
+// Depending on which frame repeats, the transfer restarts (first frame), a single-frame message is handled twice, a
+// repeated last frame is ignored, or a repeated middle frame overruns or ends at the wrong boundary and will normally
+// fail to decode.
 bool PhoneAPI::shouldProcessToRadio(const uint8_t *data, size_t len, const uint8_t *previous)
 {
     if (!data || !previous || !len || len > MAX_TO_FROM_RADIO_SIZE)
@@ -804,8 +813,11 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
     {
         concurrency::LockGuard guard(&g_chunkedMutex);
         auto *slot = findChunkedClient_LH(this);
-        if (slot && slot->dispatchBytes && slot->dispatchBytes != buf)
+        if (slot && slot->dispatchBytes && slot->dispatchBytes != buf) {
+            // Cannot happen today, as each BLE stack serialises writes; logged so it is visible if that changes.
+            LOG_DEBUG("Chunked: refuse ToRadio while a reassembled message is being handled");
             return false;
+        }
     }
 #endif
     powerFSM.trigger(EVENT_CONTACT_FROM_PHONE); // As long as the phone keeps talking to us, don't let the radio go to sleep
@@ -841,8 +853,11 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
         {
             concurrency::LockGuard guard(&g_chunkedMutex);
             // A fresh plain handshake may be a legacy client reusing the transport; a reassembled one keeps opt-in.
-            if (auto *slot = findChunkedClient_LH(this); slot && !slot->dispatchBytes)
+            // The rule is documented with FromRadio.chunked_payload in mesh.proto.
+            if (auto *slot = findChunkedClient_LH(this); slot && !slot->dispatchBytes) {
+                LOG_DEBUG("Chunked: unchunked want_config_id, drop chunked opt-in");
                 freeChunkedClient_LH();
+            }
         }
 #endif
             config_nonce = toRadioScratch.want_config_id;
