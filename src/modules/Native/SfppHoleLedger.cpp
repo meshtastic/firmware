@@ -45,6 +45,51 @@ void HoleLedger::dropStoredHole(const Hole &hole)
     store_->dropHole(hole.root, hole.id);
 }
 
+void HoleLedger::attachStore(LedgerStore *store)
+{
+    store_ = store;
+    persistent_ = store != nullptr;
+    if (persistent_)
+        loadStoredHoles();
+}
+
+// An in-flight request does not outlive the process that sent it: the hole comes back open and due.
+void HoleLedger::loadStoredHoles()
+{
+    std::vector<LedgerHoleRecord> records;
+    if (!store_->loadHoles(records))
+        return;
+    for (const auto &record : records) {
+        if (holes_.size() >= capacity_)
+            break;
+        Hole hole;
+        memcpy(hole.root, record.root, SFPP_HASH_SIZE);
+        hole.id = record.id;
+        hole.firstSeenMs = record.firstSeenMs;
+        hole.ageAtSeenS = record.ageAtSeenS;
+        hole.sources.reserve(record.sources.size());
+        for (const auto &saved : record.sources) {
+            SourceTry source;
+            source.peer = saved.peer;
+            source.attempts = saved.attempts;
+            source.struck = saved.struck;
+            hole.sources.push_back(source);
+        }
+        hole.attempts = record.attempts;
+        hole.nextRetryMs = record.nextRetryMs;
+        if (record.state == HoleState::InFlight) {
+            hole.state = HoleState::Open;
+            hole.inFlightPeer = 0;
+        } else {
+            hole.state = record.state;
+            hole.inFlightPeer = record.inFlightPeer;
+        }
+        hole.revived = record.revived;
+        hole.revivedOnSummary = record.revivedOnSummary;
+        holes_.push_back(hole);
+    }
+}
+
 Hole *HoleLedger::findMutable(const uint8_t *root, pinsketch::Element id)
 {
     for (auto &hole : holes_)
@@ -86,6 +131,7 @@ bool HoleLedger::evictOne(uint32_t nowMs)
         victim = oldestIn(HoleState::Open);
     if (victim == holes_.end())
         return false;
+    dropStoredHole(*victim);
     holes_.erase(victim);
     return true;
 }
@@ -162,6 +208,7 @@ bool HoleLedger::nextDue(uint32_t nowMs, DueRequest &out)
         }
         if (!anyUnstruck) {
             due->state = HoleState::Quarantined;
+            persistHole(*due);
             return false;
         }
         if (source == nullptr) {
@@ -182,6 +229,7 @@ void HoleLedger::sendTo(Hole &hole, SourceTry &source, DueRequest &out)
     memcpy(out.root, hole.root, SFPP_HASH_SIZE);
     out.id = hole.id;
     out.peer = source.peer;
+    persistHole(hole);
 }
 
 bool HoleLedger::nextDueFrom(uint32_t nowMs, const uint8_t *root, uint32_t peer, DueRequest &out)
@@ -385,6 +433,7 @@ void HoleLedger::release(const uint8_t *root, pinsketch::Element id)
         hole->attempts--;
     hole->state = HoleState::Open;
     hole->inFlightPeer = 0;
+    persistHole(*hole);
 }
 
 void HoleLedger::filled(const uint8_t *root, pinsketch::Element id)

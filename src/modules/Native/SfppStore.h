@@ -3,6 +3,7 @@
 #if __has_include("sqlite3.h")
 
 #include "Channels.h"
+#include "SfppLedgerStore.h"
 #include "SfppRowTime.h"
 #include "sfpp/SfppFrame.h"
 #include "sfpp/SfppHash.h"
@@ -19,7 +20,7 @@
 class SfppClock;
 
 // Owns the archive database: its handle, prepared statements and row operations.
-class SfppStore
+class SfppStore : public sfppledger::LedgerStore
 {
   public:
     struct stored_object {
@@ -109,7 +110,7 @@ class SfppStore
     };
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
-    static constexpr int kSchemaVersion = 9;
+    static constexpr int kSchemaVersion = 10;
 
     explicit SfppStore(const SfppClock &clock) : clock_(clock) {}
     ~SfppStore();
@@ -117,6 +118,11 @@ class SfppStore
     // False when the database cannot be opened or built; the store is then closed and unusable.
     bool openStore(const uint8_t *derivedRoot, bool haveDerived);
     bool usable() const { return usable_; }
+
+    // The hole ledger's persistence seam; rows are written only while the archive has good time.
+    bool loadHoles(std::vector<sfppledger::LedgerHoleRecord> &out) override;
+    void saveHole(const sfppledger::LedgerHoleRecord &record) override;
+    void dropHole(const uint8_t *root, pinsketch::Element id) override;
 
     void updateTimeState();
     RowTime nowTime() const;
@@ -285,6 +291,13 @@ class SfppStore
     sqlite3_stmt *settledDeleteKeyStmt = nullptr;
     sqlite3_stmt *settledDeleteRowidStmt = nullptr;
     sqlite3_stmt *settledLoadStmt = nullptr;
+    sqlite3_stmt *holesInsertStmt = nullptr;
+    sqlite3_stmt *holesDeleteStmt = nullptr;
+    sqlite3_stmt *holesDeleteRowidStmt = nullptr;
+    sqlite3_stmt *holesLoadStmt = nullptr;
+    sqlite3_stmt *holeSourcesDeleteStmt = nullptr;
+    sqlite3_stmt *holeSourceInsertStmt = nullptr;
+    sqlite3_stmt *holeSourcesLoadStmt = nullptr;
 
     uint32_t bootId = 0;
     uint32_t bootEpoch = 0;

@@ -61,9 +61,16 @@ class HoleLedger
     {
     }
 
+    // Attaches the archive store and restores the holes it saved; a null store stays in memory.
+    void attachStore(LedgerStore *store);
+
 #ifdef PIO_UNIT_TESTING
     // Attaches a store without enabling persistence, so a test can prove the hooks stay inert.
-    void testAttachStore(LedgerStore *store) { store_ = store; }
+    void testAttachStore(LedgerStore *store)
+    {
+        store_ = store;
+        persistent_ = false;
+    }
 #endif
 
     // Short ID 0 is not a representable short ID; a hole with it stands for a whole listing.
@@ -149,6 +156,7 @@ class HoleLedger
     // Persistence hooks; both are inert while no store is attached or persistence is off.
     void persistHole(const Hole &hole);
     void dropStoredHole(const Hole &hole);
+    void loadStoredHoles();
     LedgerHoleRecord toRecord(const Hole &hole) const;
 
     struct PeerRecord {

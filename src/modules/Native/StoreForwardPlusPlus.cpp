@@ -45,6 +45,7 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
         disable(); // no store: SF++ stays off, the rest of the node runs on
         return;
     }
+    ledger_.attachStore(&store_);
     this->setInterval(15 * 1000);
 }
 

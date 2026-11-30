@@ -59,6 +59,8 @@ void SfppStore::closeStore()
         &restampDirectStmt,      &updateChannelTimeStmt,  &updateScratchTimeStmt, &updateDirectTimeStmt,
         &canonObjectRowsStmt,    &canonStateByHashStmt,   &authStatsStmt,         &settledInsertStmt,
         &settledDeleteKeyStmt,   &settledDeleteRowidStmt, &settledLoadStmt,       &cipherForHashStmt,
+        &holesInsertStmt,        &holesDeleteStmt,        &holesDeleteRowidStmt,  &holesLoadStmt,
+        &holeSourcesDeleteStmt,  &holeSourceInsertStmt,   &holeSourcesLoadStmt,
     };
     for (sqlite3_stmt **stmt : statements) {
         if (*stmt)
@@ -288,6 +290,51 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         LOG_ERROR("%s", err);
     sqlite3_free(err);
 
+    // The hole ledger's rows, with their sources beside them. A hole is stored as the wall time it
+    // was first seen; its monotonic stamps are translated when it is saved and loaded.
+    res = sqlite3_exec(ppDb, "         \
+        CREATE TABLE IF NOT EXISTS     \
+        holes(                         \
+        root_hash BLOB NOT NULL,       \
+        short_id INT NOT NULL,         \
+        first_seen INT NOT NULL,       \
+        age_at_seen INT NOT NULL,      \
+        attempts INT NOT NULL,         \
+        next_retry INT NOT NULL,       \
+        state INT NOT NULL,            \
+        in_flight_peer INT NOT NULL,   \
+        revived INT NOT NULL,          \
+        revived_on_summary INT NOT NULL, \
+        PRIMARY KEY (root_hash, short_id) \
+        );",
+                       NULL, NULL, &err);
+    if (res != SQLITE_OK) {
+        LOG_ERROR("Failed to create holes table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
+    }
+    if (err != nullptr)
+        LOG_ERROR("%s", err);
+    sqlite3_free(err);
+
+    res = sqlite3_exec(ppDb, "         \
+        CREATE TABLE IF NOT EXISTS     \
+        hole_sources(                  \
+        root_hash BLOB NOT NULL,       \
+        short_id INT NOT NULL,         \
+        peer INT NOT NULL,             \
+        attempts INT NOT NULL,         \
+        struck INT NOT NULL,           \
+        PRIMARY KEY (root_hash, short_id, peer) \
+        );",
+                       NULL, NULL, &err);
+    if (res != SQLITE_OK) {
+        LOG_ERROR("Failed to create hole sources table: %s", sqlite3_errmsg(ppDb));
+        ok = false;
+    }
+    if (err != nullptr)
+        LOG_ERROR("%s", err);
+    sqlite3_free(err);
+
     if (!ok)
         return failOpen("cannot create the tables");
 
@@ -417,6 +464,20 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     prepare("select rowid, root_hash, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin, "
             "reason from settled;",
             &settledLoadStmt);
+
+    prepare("INSERT OR REPLACE INTO holes (root_hash, short_id, first_seen, age_at_seen, attempts, next_retry, state, "
+            "in_flight_peer, revived, revived_on_summary) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            &holesInsertStmt);
+    prepare("DELETE FROM holes WHERE root_hash=? AND short_id=?;", &holesDeleteStmt);
+    prepare("DELETE FROM holes WHERE rowid=?;", &holesDeleteRowidStmt);
+    prepare("select rowid, root_hash, short_id, first_seen, age_at_seen, attempts, next_retry, state, in_flight_peer, "
+            "revived, revived_on_summary from holes order by rowid;",
+            &holesLoadStmt);
+    prepare("DELETE FROM hole_sources WHERE root_hash=? AND short_id=?;", &holeSourcesDeleteStmt);
+    prepare("INSERT OR REPLACE INTO hole_sources (root_hash, short_id, peer, attempts, struck) VALUES(?, ?, ?, ?, ?);",
+            &holeSourceInsertStmt);
+    prepare("select peer, attempts, struck from hole_sources where root_hash=? and short_id=? order by rowid;",
+            &holeSourcesLoadStmt);
 
     if (!ok)
         return failOpen("cannot prepare the statements");

@@ -3318,24 +3318,37 @@ class CountingLedgerStore : public sfppledger::LedgerStore
     int drops = 0;
 };
 
-bool tableExists(const std::string &dir, const char *name)
+int countTableRows(const std::string &dir, const char *name)
 {
     sqlite3 *db = nullptr;
     if (!openDb(dir, &db))
-        return false;
+        return -1;
     sqlite3_stmt *stmt = nullptr;
-    bool found = false;
-    if (sqlite3_prepare_v2(db, "select count(*) from sqlite_master where type='table' and name=?;", -1, &stmt, nullptr) ==
-        SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            found = sqlite3_column_int(stmt, 0) > 0;
-    }
+    int count = -1;
+    const std::string sql = "select count(*) from " + std::string(name) + ";";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW)
+        count = sqlite3_column_int(stmt, 0);
     if (stmt)
         sqlite3_finalize(stmt);
     sqlite3_close(db);
-    return found;
+    return count;
 }
+
+class RecordingLedgerStore : public sfppledger::LedgerStore
+{
+  public:
+    bool loadHoles(std::vector<sfppledger::LedgerHoleRecord> &out) override
+    {
+        out = seeded;
+        return true;
+    }
+    void saveHole(const sfppledger::LedgerHoleRecord &record) override { saved.push_back(record); }
+    void dropHole(const uint8_t *, pinsketch::Element) override { drops++; }
+
+    std::vector<sfppledger::LedgerHoleRecord> seeded;
+    std::vector<sfppledger::LedgerHoleRecord> saved;
+    int drops = 0;
+};
 
 // The persistence seam stays inert: every ledger mutation runs with a store attached, and the store
 // is never asked to load, save or drop anything.
@@ -3360,8 +3373,8 @@ void test_ledger_store_seam_is_inert()
     TEST_ASSERT_EQUAL_INT(0, fake.drops);
 }
 
-// An exchange mutates the ledger with a store attached, and the archive still has no holes table.
-void test_exchange_writes_no_holes_table()
+// An exchange mutates the ledger with an inert store attached, and the archive writes no hole.
+void test_exchange_leaves_the_hole_table_empty()
 {
     ingestAuthority(1);
     buildFollowerFromCopy();
@@ -3375,7 +3388,116 @@ void test_exchange_writes_no_holes_table()
     TEST_ASSERT_EQUAL_INT(0, fake.loads);
     TEST_ASSERT_EQUAL_INT(0, fake.saves);
     TEST_ASSERT_EQUAL_INT(0, fake.drops);
-    TEST_ASSERT_FALSE(tableExists(dirB, "holes"));
+    TEST_ASSERT_EQUAL_INT(0, countTableRows(dirB, "holes"));
+    follower->testLedger().testAttachStore(nullptr);
+}
+
+// Each mutation the ledger had left unhooked writes through the seam: a request in flight, a
+// quarantine decided by nextDue, a released request, and an eviction at capacity.
+void test_every_hole_mutation_reaches_the_store()
+{
+    using L = sfppledger::HoleLedger;
+
+    RecordingLedgerStore fake;
+    L ledger(8, 1000, 8000);
+    ledger.attachStore(&fake);
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 1000));
+    const size_t afterNote = fake.saved.size();
+
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(2000, due));
+    TEST_ASSERT_EQUAL_UINT(afterNote + 1, fake.saved.size());
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::InFlight, fake.saved.back().state);
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, fake.saved.back().inFlightPeer);
+
+    ledger.release(kLedgerRoot, 1);
+    TEST_ASSERT_EQUAL_UINT(afterNote + 2, fake.saved.size());
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, fake.saved.back().state);
+    TEST_ASSERT_EQUAL_UINT16(0, fake.saved.back().attempts);
+
+    RecordingLedgerStore seeded;
+    sfppledger::LedgerHoleRecord record;
+    memcpy(record.root, kLedgerRoot, SFPP_HASH_SIZE);
+    record.id = 9;
+    record.sources.push_back({FOLLOWER_NODE, 0, true});
+    record.state = sfppledger::HoleState::Open;
+    seeded.seeded.push_back(record);
+    L quarantining(8, 1000, 8000);
+    quarantining.attachStore(&seeded);
+    TEST_ASSERT_EQUAL_UINT(1, quarantining.size());
+    TEST_ASSERT_FALSE(quarantining.nextDue(5000, due));
+    TEST_ASSERT_EQUAL_UINT(1, seeded.saved.size());
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Quarantined, seeded.saved.back().state);
+
+    RecordingLedgerStore small;
+    L evicting(1, 1000, 8000);
+    evicting.attachStore(&small);
+    TEST_ASSERT_TRUE(evicting.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(evicting.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_EQUAL_INT(1, small.drops);
+    TEST_ASSERT_EQUAL_UINT(1, evicting.size());
+    TEST_ASSERT_NULL(evicting.find(kLedgerRoot, 1));
+}
+
+// A good-time archive restores its holes, sources, attempts and quarantine across a reopen. A
+// request that was in flight when the process died comes back open and due, with its attempt kept.
+void test_holes_survive_a_reopen()
+{
+    using L = sfppledger::HoleLedger;
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+
+    L &ledger = follower->testLedger();
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 100, now));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 200, now));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 200, now));
+    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, now);
+    ledger.strike(kLedgerRoot, 2, FOLLOWER2_NODE, now);
+    TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 2));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(ledger.nextDue(now, due));
+    TEST_ASSERT_EQUAL_UINT32(1, due.id);
+
+    delete follower;
+    follower = nullptr;
+    portduino_config.sfpp_db_path = dirB + "/";
+    follower = new TestSfppModule();
+
+    const L &restored = follower->testLedger();
+    TEST_ASSERT_EQUAL_UINT(2, restored.size());
+    const sfppledger::Hole *inflight = restored.find(kLedgerRoot, 1);
+    TEST_ASSERT_NOT_NULL(inflight);
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, inflight->state);
+    TEST_ASSERT_EQUAL_UINT32(0, inflight->inFlightPeer);
+    TEST_ASSERT_EQUAL_UINT16(1, inflight->attempts);
+    TEST_ASSERT_EQUAL_UINT32(100, inflight->ageAtSeenS);
+    TEST_ASSERT_EQUAL_UINT(1, inflight->sources.size());
+    TEST_ASSERT_EQUAL_UINT16(1, inflight->sources[0].attempts);
+    const sfppledger::Hole *quarantined = restored.find(kLedgerRoot, 2);
+    TEST_ASSERT_NOT_NULL(quarantined);
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Quarantined, quarantined->state);
+    TEST_ASSERT_EQUAL_UINT(2, quarantined->sources.size());
+    TEST_ASSERT_TRUE(quarantined->sources[0].struck);
+    TEST_ASSERT_TRUE(quarantined->sources[1].struck);
+}
+
+// A clockless archive never writes its holes, so a reopen starts with an empty ledger.
+void test_clockless_archive_starts_with_no_holes()
+{
+    resetRTCStateForTests();
+    portduino_config.sfpp_db_path = dirB + "/";
+    follower = new TestSfppModule();
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, Time::getMillis()));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(follower->testLedger().nextDue(Time::getMillis(), due));
+    TEST_ASSERT_EQUAL_INT(0, countTableRows(dirB, "holes"));
+
+    delete follower;
+    follower = nullptr;
+    portduino_config.sfpp_db_path = dirB + "/";
+    follower = new TestSfppModule();
+    TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
 }
 
 // A hole whose only source never answers is quarantined after a bounded number of attempts instead
@@ -7699,7 +7821,10 @@ void setup()
     RUN_TEST(test_recovered_no_lora_broadcast_text_is_not_filed);
     RUN_TEST(test_sole_silent_source_is_quarantined);
     RUN_TEST(test_ledger_store_seam_is_inert);
-    RUN_TEST(test_exchange_writes_no_holes_table);
+    RUN_TEST(test_exchange_leaves_the_hole_table_empty);
+    RUN_TEST(test_every_hole_mutation_reaches_the_store);
+    RUN_TEST(test_holes_survive_a_reopen);
+    RUN_TEST(test_clockless_archive_starts_with_no_holes);
     RUN_TEST(test_backoff_doubles_to_the_cap);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);
