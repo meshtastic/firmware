@@ -640,8 +640,21 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
     std::set_intersection(listed.begin(), listed.end(), advertised.begin(), advertised.end(), std::back_inserter(probeList));
     if (probeList.empty())
         return;
-    // We hold servable objects the peer did not list: it is behind us, not hiding a collision.
-    if (advertised.size() != probeList.size())
+    // Count objects, not unique short IDs: a hidden second object behind a shared ID still needs the
+    // probe. The peer is behind only when both sides carry one object per listed ID and it lists a
+    // strict subset of ours.
+    uint32_t peerObjects = (uint32_t)listed.size();
+    for (const auto &entry : enumPeerScopes) {
+        if (entry.peer == peer && entry.summaryKnown && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
+            peerObjects = entry.advertCount;
+            break;
+        }
+    }
+    sfppsr::BucketSummary ownSummary(4);
+    store_.buildAdvertSummary(root, SFPP_HASH_SIZE, 4, window.windowS, window.marginS, ownSummary);
+    const bool peerHasHidden = peerObjects > listed.size();
+    const bool ownHasHidden = ownSummary.count() > advertised.size();
+    if (!peerHasHidden && !ownHasHidden && probeList.size() < advertised.size())
         return;
     if (!promoted.empty()) {
         // A promotion the peer's checksum does not confirm is a collision: undo it and fetch the peer's object.

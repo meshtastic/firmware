@@ -6663,6 +6663,30 @@ void test_subset_peer_listing_is_not_a_collision()
     TEST_ASSERT_FALSE(follower->testLedger().isDemoted(AUTHORITY_NODE, Time::getMillis()));
 }
 
+// A peer that lists fewer unique IDs is not simply behind when it carries a second object behind a
+// shared short ID: its object count matches, so the shared ID is still probed.
+void test_subset_peer_with_a_hidden_object_is_probed()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const pinsketch::Element shared = shortIdFor(ingested[0].id, ingested[0].text);
+
+    ingestOn(follower, FOLLOWER_NODE, 0x61000004, "follower extra"); // the follower advertises two IDs
+    TEST_ASSERT_TRUE(insertExtraRow(dirA, shared));                  // the peer hides a second object
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    for (const auto &out : drainAuthorityOne(2000))
+        if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+
+    TEST_ASSERT_NOT_NULL(follower->testLedger().find(root, shared));
+}
+
 // Adds fabricated canonical rows under the store's root, so a listing can be made huge without
 // ingesting thousands of real texts.
 void insertBulkRows(const std::string &dir, uint32_t count, uint32_t firstId)
@@ -7112,6 +7136,7 @@ void setup()
     RUN_TEST(test_lost_frame_is_reasked_within_two_pacer_slots);
     RUN_TEST(test_request_for_a_verified_hole_reads_an_empty_blob_safely);
     RUN_TEST(test_subset_peer_listing_is_not_a_collision);
+    RUN_TEST(test_subset_peer_with_a_hidden_object_is_probed);
     RUN_TEST(test_long_drain_outlives_the_requester_ttl);
     RUN_TEST(test_listing_over_255_pages_is_signalled);
     RUN_TEST(test_listing_that_overflows_the_queue_is_signalled);
