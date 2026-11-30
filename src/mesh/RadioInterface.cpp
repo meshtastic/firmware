@@ -251,7 +251,7 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
+    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range (outdated comment)
     return 2 * packetAirtime + 2 * (pow_of_2(CWmax) + CWmax) * slotTimeMsec + PROCESSING_TIME_MSEC;
     //Max possible delay is always max delay
 }
@@ -277,7 +277,9 @@ uint8_t RadioInterface::getCWsize(float snr)
     // The maximum value for a LoRa SNR
     const int32_t SNR_MAX = 10;
 
-    return map(snr, SNR_MIN, SNR_MAX, CWmax, CWmin);
+    float clampedSNR = snr < SNR_MIN ? SNR_MIN : (snr > SNR_MAX ? SNR_MAX : snr);
+
+    return map(clampedSNR, SNR_MIN, SNR_MAX, CWmax, CWmin);
     // This will make High quality signals have a lower value in the 3-8 CW range instead of high quality signals having the high value they do now.
 }
 
@@ -308,8 +310,8 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 /** The delay to use when we want to flood a message */
 uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
-    //  high SNR = large CW size (Long Delay)
-    //  low SNR = small CW size (Short Delay)
+    //  high SNR = large CW size that has beginning unusable
+    //  low SNR = large CW size that has full range usable
     float snr = p->rx_snr;
     uint32_t delay = 0;
     uint8_t CWsize = getCWsize(snr);
