@@ -33,6 +33,9 @@ static struct {
     uint32_t bandwidth;
     bool usePreset;
 } switchedTo;
+// False until the switch has captured switchedTo after reconfigure(); homeLoraConfig() falls back to the
+// unconditional home restore while a switch is mid-apply.
+static bool switchedToCaptured = false;
 
 static MeshBeaconModule_TargetRadioSettings targetRadioSettings[8];
 
@@ -271,8 +274,11 @@ meshtastic_Config_LoRaConfig MeshBeaconModule::homeLoraConfig()
     meshtastic_Config_LoRaConfig lora = config.lora;
     if (radioSwitched) {
         // Only fields still as the switch left them: anything else is an edit made while the beacon held the radio.
-        const auto restore = [](auto &live, auto installed, auto home) {
-            if (live == installed)
+        // Until the switch's post-reconfigure values are captured, restore unconditionally, as the switch has not
+        // finished applying and switchedTo still describes the previous switch.
+        const bool captured = switchedToCaptured;
+        const auto restore = [captured](auto &live, auto installed, auto home) {
+            if (!captured || live == installed)
                 live = home;
         };
         restore(lora.modem_preset, switchedTo.preset, originalModemPreset);
@@ -547,6 +553,7 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
             switchDepth = 0;
         }
         switchDepth++;
+        switchedToCaptured = false; // config.lora is about to change; switchedTo is not valid for this switch yet
 
         LOG_INFO("Beacon: switch #%u radio for packet 0x%08x to preset=%d slot=%u region=%d", switchDepth, p->id, targetPreset,
                  targetSlot, targetRegion);
@@ -571,6 +578,7 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
         // After reconfigure(): applyModemConfig() clamps tx_power and an over-wide custom bandwidth in place.
         switchedTo = {config.lora.modem_preset, config.lora.channel_num, config.lora.region,    config.lora.override_frequency,
                       config.lora.tx_power,     config.lora.bandwidth,   config.lora.use_preset};
+        switchedToCaptured = true;
         return true;
 
     } else if (radioSwitched) { // s is null here: either no packet, or one carrying no target
@@ -602,6 +610,7 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
             nodeDB->refreshCommittedLoraSlot();
         }
         radioSwitched = false; // cleared before reconfigure(), so the flag never lags the radio it describes
+        switchedToCaptured = false;
         switchDepth = 0;
         switchedForId = 0;
         iface->reconfigure();
