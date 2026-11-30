@@ -322,7 +322,13 @@ void MeshBeaconModule::fillOffer(meshtastic_MeshBeacon &beacon, const meshtastic
     // Withheld whole, not advertised on a substitute slot: a receiver that joins the derived slot would
     // land on a different mesh from the one the operator described.
     if (!offerSlotUsable(bcfg)) {
-        LOG_WARN("Beacon: offer slot %u not in the offered region, offer withheld", bcfg.broadcast_offer_frequency_slot);
+        if (bcfg.flags & MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS) {
+            const meshtastic_Config_LoRaConfig lora = homeLoraConfig();
+            LOG_WARN("Beacon: offer override %.3f outside region %d band, offer withheld", (double)lora.override_frequency,
+                     lora.region);
+        } else {
+            LOG_WARN("Beacon: offer slot %u not in the offered region, offer withheld", bcfg.broadcast_offer_frequency_slot);
+        }
         return;
     }
     if (bcfg.has_broadcast_offer_channel) {
