@@ -130,7 +130,7 @@ std::string findLetterSibling(const std::string &path, const std::string &resolv
         const std::string candidate = kByIdDir + name;
         if (realPathOf(candidate) == resolved)
             continue;
-        if (probeInputDevice(candidate, false).hasLetters)
+        if (probeInputDevice(candidate, false, false).hasLetters)
             return candidate;
     }
     return "";
@@ -155,7 +155,7 @@ std::string octal(unsigned mode)
 
 } // namespace
 
-InputFacts probeInputDevice(const std::string &path, bool tryGrab)
+InputFacts probeInputDevice(const std::string &path, bool tryGrab, bool findSiblings)
 {
     InputFacts facts;
 #if defined(__linux__)
@@ -218,7 +218,7 @@ InputFacts probeInputDevice(const std::string &path, bool tryGrab)
 
     if (isBareEventNode(path))
         facts.stableAlias = findStableAlias(facts.resolved);
-    if (facts.capsKnown && !facts.hasLetters)
+    if (findSiblings && facts.capsKnown && !facts.hasLetters)
         facts.letterSibling = findLetterSibling(path, facts.resolved);
 #else
     (void)path;

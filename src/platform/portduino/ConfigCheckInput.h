@@ -38,7 +38,7 @@ struct InputFacts {
     bool callerInGroup = false;
 };
 
-InputFacts probeInputDevice(const std::string &path, bool tryGrab);
+InputFacts probeInputDevice(const std::string &path, bool tryGrab, bool findSiblings = true);
 
 std::vector<Finding> judgeInputDevice(InputRole role, const std::string &key, const std::string &path, const InputFacts &facts);
 
