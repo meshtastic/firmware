@@ -8,6 +8,7 @@
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "modules/Telemetry/Sensor/INAFamily.h"
+#include "modules/Telemetry/Sensor/INAFamilySensor.h"
 #include <cmath>
 #include <cstdlib>
 #include <unity.h>
@@ -128,6 +129,20 @@ void test_ina219_multiplier_applies_to_environment_current()
     assertNear(10000.0f, inaScaleCurrent(scaled, 1000.0f));
 }
 
+// Before runOnce() assigns a bus, every accessor must fail closed instead of dereferencing wire.
+void test_absent_bus_reads_fail_closed()
+{
+    const float shunt[3] = {INA219_SHUNT_R, INA219_SHUNT_R, INA219_SHUNT_R};
+    INAFamilySensor sensor(meshtastic_TelemetrySensorType_INA260, "INA260", INA260_CHIP, shunt, 0, 0);
+
+    TEST_ASSERT_EQUAL_UINT16(0, sensor.getBusVoltageMv());
+    TEST_ASSERT_EQUAL_INT16(0, sensor.getCurrentMa());
+
+    meshtastic_Telemetry measurement = {};
+    measurement.which_variant = meshtastic_Telemetry_power_metrics_tag;
+    TEST_ASSERT_FALSE(sensor.getMetrics(&measurement));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -144,6 +159,7 @@ void setup()
     RUN_TEST(test_ina228_sign_extension_at_20_bits);
     RUN_TEST(test_ina3221_all_three_channels);
     RUN_TEST(test_ina219_multiplier_applies_to_environment_current);
+    RUN_TEST(test_absent_bus_reads_fail_closed);
     exit(UNITY_END());
 }
 

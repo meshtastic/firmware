@@ -46,6 +46,8 @@ bool INAFamilySensor::reset()
 
 bool INAFamilySensor::readReg(uint8_t reg, uint8_t bytes, uint32_t &out)
 {
+    if (!wire)
+        return false;
     wire->beginTransmission(address);
     wire->write(reg);
     if (wire->endTransmission() != 0)
