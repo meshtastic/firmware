@@ -17,7 +17,7 @@
 #include "TestUtil.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
-#include "modules/Native/SfppFrame.h"
+#include "sfpp/SfppFrame.h"
 
 #include <cstring>
 #include <pb_encode.h>

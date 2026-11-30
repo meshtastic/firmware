@@ -1,7 +1,7 @@
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
-#include "modules/Native/SfppFrame.h"
-#include "modules/Native/SketchWire.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include "sfpp/SfppFrame.h"
+#include "sfpp/SketchWire.h"
 
 #include <pb_encode.h>
 

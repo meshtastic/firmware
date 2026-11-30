@@ -1,5 +1,5 @@
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
-#include "modules/Native/PinSketch.h"
+#include "sfpp/PinSketch.h"
 
 #include <set>
 #include <unity.h>

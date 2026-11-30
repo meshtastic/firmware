@@ -12,8 +12,8 @@
 #include "mesh/CryptoEngine.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
-#include "modules/Native/SfppFrame.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include "sfpp/SfppFrame.h"
 
 #include <cstdio>
 #include <cstring>

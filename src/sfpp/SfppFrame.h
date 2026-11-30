@@ -1,9 +1,9 @@
 #pragma once
 
+#include "SfppWireLimits.h"
 #include "mesh/CryptoEngine.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
-#include "sfpp/SfppWireLimits.h"
 
 #include <cstddef>
 #include <cstdint>

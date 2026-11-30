@@ -9,15 +9,15 @@
 #include "Channels.h"
 #include "ProtobufModule.h"
 #include "Router.h"
-#include "SfppFrame.h"
 #include "SfppHoleLedger.h"
 #include "SfppPeerLink.h"
 #include "SfppStore.h"
 #include "SinglePortModule.h"
-#include "SketchIndex.h"
-#include "SketchWire.h"
 #include "mesh/generated/meshtastic/storeforward.pb.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include "sfpp/SfppFrame.h"
+#include "sfpp/SketchIndex.h"
+#include "sfpp/SketchWire.h"
 
 #include <deque>
 #include <string>

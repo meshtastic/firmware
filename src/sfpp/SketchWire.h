@@ -1,8 +1,8 @@
 #pragma once
 
+#include "SfppWireLimits.h"
 #include "SketchIndex.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
-#include "sfpp/SfppWireLimits.h"
 
 #include <cstddef>
 #include <cstdint>

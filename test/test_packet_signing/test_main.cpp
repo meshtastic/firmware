@@ -50,8 +50,8 @@
 #include "modules/RoutingModule.h"
 #include "mqtt/MQTT.h"
 #if ARCH_PORTDUINO
-#include "modules/Native/SketchWire.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include "sfpp/SketchWire.h"
 #endif
 #include <ErriezCRC32.h>
 #include <cstdio>

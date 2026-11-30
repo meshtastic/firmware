@@ -3,8 +3,8 @@
 #if __has_include("sqlite3.h")
 
 #include "Channels.h"
-#include "SfppFrame.h"
-#include "SketchIndex.h"
+#include "sfpp/SfppFrame.h"
+#include "sfpp/SketchIndex.h"
 #include "sqlite3.h"
 
 #include <cstddef>

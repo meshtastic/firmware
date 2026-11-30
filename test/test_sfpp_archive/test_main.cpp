@@ -29,10 +29,10 @@
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
-#include "modules/Native/SfppFrame.h"
 #include "modules/Native/SfppInternal.h"
 #include "modules/Native/StoreForwardPlusPlus.h"
 #include "modules/RoutingModule.h"
+#include "sfpp/SfppFrame.h"
 #include "support/MockMeshService.h"
 
 #include <algorithm>

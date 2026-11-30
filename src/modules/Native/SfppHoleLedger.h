@@ -2,8 +2,8 @@
 // The hole ledger: one entry per object this archive knows it is missing, and the only thing that
 // schedules requests for them. Adverts and listings add holes and sources; they never send.
 #if __has_include("sqlite3.h") // SFPP_HASH_SIZE comes with the store
-#include "PinSketch.h"
 #include "SfppStore.h"
+#include "sfpp/PinSketch.h"
 
 #include <cstdint>
 #include <deque>

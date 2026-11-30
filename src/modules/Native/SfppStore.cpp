@@ -3,7 +3,6 @@
 #include "MeshService.h"
 #include "RTC.h"
 #include "SHA256.h"
-#include "SfppFrame.h"
 #include "SfppInternal.h"
 #include "StoreForwardPlusPlus.h"
 #include "UptimeClock.h"
@@ -12,6 +11,7 @@
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
+#include "sfpp/SfppFrame.h"
 
 #include <algorithm>
 #include <cstdio>

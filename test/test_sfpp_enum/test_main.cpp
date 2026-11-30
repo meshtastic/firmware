@@ -35,14 +35,14 @@
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
-#include "modules/Native/SfppFrame.h"
 #include "modules/Native/SfppHoleLedger.h"
 #include "modules/Native/SfppInternal.h"
-#include "modules/Native/SketchIndex.h"
-#include "modules/Native/SketchWire.h"
 #include "modules/Native/StoreForwardPlusPlus.h"
 #include "modules/RoutingModule.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include "sfpp/SfppFrame.h"
+#include "sfpp/SketchIndex.h"
+#include "sfpp/SketchWire.h"
 #include "support/MockMeshService.h"
 
 #include <algorithm>
