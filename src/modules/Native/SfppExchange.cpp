@@ -514,6 +514,7 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
         notePullProgress(*pull, mp.from, root);
+        noteInboundReply(mp.from);
     }
     logEnum("rx", "enum_prov", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), list.frameIndex,
             list.frameTotal);
@@ -829,6 +830,8 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
         notePullProgress(*pull, mp.from, root);
+        // While we are pulling from this peer, a frame to any requester shows it is busy, not silent.
+        noteInboundReply(mp.from);
     }
 
     sfppsr::Scope logScope;
@@ -1019,15 +1022,36 @@ uint32_t StoreForwardPlusPlusModule::peerDrainMs(NodeNum peer, const uint8_t *ro
     return drainMs;
 }
 
-// Reply frames heard from a peer in the last window, with the same clock and prune as the deadline.
+// Frames from a peer while a pull to it is active, in the last window, with the same clock and
+// prune as the deadline. A frame addressed to another requester still shows the peer is busy.
 void StoreForwardPlusPlusModule::noteInboundReply(NodeNum from)
 {
     const uint32_t nowMs = sfppNowMs();
     while (!recentReplyFrames.empty() && Throttle::deadlinePassedAt(nowMs, recentReplyFrames.front().atMs + kServeWindowMs))
         recentReplyFrames.pop_front();
+    auto eraseOldestOf = [&](NodeNum peer) {
+        for (auto it = recentReplyFrames.begin(); it != recentReplyFrames.end(); ++it) {
+            if (it->from == peer) {
+                recentReplyFrames.erase(it);
+                return true;
+            }
+        }
+        return false;
+    };
+    // Keep each peer's own bounded history so a flood from one sender cannot push another's records
+    // out of the deque.
+    static constexpr size_t kPerPeerReplyFramesMax = (size_t)kServeReplyFrames * 2;
+    size_t mine = 0;
+    for (const auto &entry : recentReplyFrames)
+        if (entry.from == from)
+            mine++;
+    while (mine >= kPerPeerReplyFramesMax && eraseOldestOf(from))
+        mine--;
     static constexpr size_t kRecentReplyFramesMax = 256;
-    if (recentReplyFrames.size() >= kRecentReplyFramesMax)
-        recentReplyFrames.pop_front();
+    while (recentReplyFrames.size() >= kRecentReplyFramesMax) {
+        if (!eraseOldestOf(from))
+            return; // full of other peers: drop this frame rather than evict their history
+    }
     recentReplyFrames.push_back({from, nowMs});
 }
 

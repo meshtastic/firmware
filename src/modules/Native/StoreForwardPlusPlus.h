@@ -322,8 +322,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void releasePull(size_t index);
     void settlePullSend(SendOutcome outcome);
     uint32_t testPullRefusals_ = 0;
-    // Reply frames heard from a peer in the last window, so a fresh request's deadline knows when
-    // that peer's reply budget rolls over even when the new request has only one ID.
+    // Frames from a peer while our pull to it is active, in the last window, so a fresh request's
+    // deadline knows when that peer's reply budget rolls over even when the new request has only
+    // one ID; a frame to another requester still counts because the peer is busy, not silent.
     struct InboundReply {
         NodeNum from;
         uint32_t atMs;

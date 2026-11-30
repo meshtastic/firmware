@@ -230,9 +230,6 @@ bool StoreForwardPlusPlusModule::handleReceivedProtobuf(const meshtastic_MeshPac
         mp.to != nodeDB->getNodeNum())
         return true;
     expirePulls(); // a stalled request fails before this frame is read
-    if (t->sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME ||
-        t->sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
-        noteInboundReply(mp.from);
     // Item frames are not a set-reconciliation type, so they are named explicitly.
     const bool srType = sfppsr::isSetReconciliationType(t->sfpp_message_type) ||
                         t->sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;

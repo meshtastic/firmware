@@ -5215,6 +5215,34 @@ void test_declared_pacing_lengthens_the_deadline()
     TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000, follower->testPullDeadline(0)); // one listing page
 }
 
+// Frames a peer sends that answer no pull of ours neither earn a window pause nor lengthen a later
+// request's deadline.
+void test_unsolicited_frames_do_not_lengthen_a_pull_deadline()
+{
+    ingestAuthority(5);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
+
+    meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
+    msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
+    msg.bucket = 1; // not the wire shape: it answers no pull and is dropped unread
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = AUTHORITY_NODE;
+    p.to = FOLLOWER_NODE;
+    p.channel = 0;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    for (int i = 0; i < kServeReplyFrames; i++)
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    // One listing page, with no pause for the frames that answered nothing.
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 2000 + 30000, follower->testPullDeadline(0));
+}
+
 // Listings go out oldest first with each page's youngest age, and a hole starts at that lower bound
 // instead of at zero, so it ages out with the object.
 void test_hole_takes_its_listing_pages_age()
@@ -5560,6 +5588,90 @@ void test_one_id_over_share_request_waits_for_the_next_window()
             }
     TEST_ASSERT_EQUAL_UINT32(1, deferred);
     TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, id));
+}
+
+// A source busy serving another requester is still busy with us: its frames to that requester count
+// while our pull is active, so a later one-ID request waits for the window instead of striking it.
+void test_busy_source_serving_another_requester_still_pauses_the_retry()
+{
+    constexpr uint32_t kOtherFrames = kServeReplyFrames;
+    ingestAuthority(kOtherFrames + 2);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const pinsketch::Element ourId = shortIdFor(ingested[kOtherFrames].id, ingested[kOtherFrames].text);
+    const pinsketch::Element nextId = shortIdFor(ingested[kOtherFrames + 1].id, ingested[kOtherFrames + 1].text);
+
+    // Create our one-ID pull but keep its request off the authority: its first window belongs to
+    // the other requester, whose frames we overhear while this pull is active.
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, ourId, AUTHORITY_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> ours = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, ours.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(ours[0]));
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+
+    // The other requester spends the whole reply budget on the first window.
+    meshtastic_StoreForwardPlusPlus req;
+    std::vector<pinsketch::Element> other;
+    for (uint32_t i = 0; i < kOtherFrames; i++)
+        other.push_back(shortIdFor(ingested[i].id, ingested[i].text));
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(other, req));
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = FOLLOWER2_NODE;
+    mp.to = AUTHORITY_NODE;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &req);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+
+    uint32_t heard = 0;
+    for (int tick = 0; tick < 2 * kOtherFrames && heard < kOtherFrames; tick++) {
+        for (const auto &out : drainAuthorityOne(2000)) {
+            if (typeOf(out) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                continue;
+            TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, out.to);
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out)); // overheard, answers the other requester
+            heard++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(kOtherFrames, heard);
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+
+    // The authority then serves our one object, ending the first pull.
+    meshtastic_MeshPacket enc =
+        makeEncryptedCopy(makeText(SENDER_NODE, ingested[kOtherFrames].id, ingested[kOtherFrames].text, 0));
+    std::vector<meshtastic_StoreForwardPlusPlus> frames;
+    TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, NODENUM_BROADCAST, SENDER_NODE,
+                                      ingested[kOtherFrames].id, TEST_AGE_S, false, frames));
+    for (const auto &frame : frames) {
+        meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+        p.from = AUTHORITY_NODE;
+        p.to = FOLLOWER_NODE;
+        p.channel = 0;
+        p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+        p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
+                                                    &meshtastic_StoreForwardPlusPlus_msg, &frame);
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+    }
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+
+    // A fresh one-ID request in the same window must wait for that window to roll over.
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, nextId, AUTHORITY_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> next = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, next.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(next[0]));
+    TEST_ASSERT_GREATER_THAN_UINT32(Time::getMillis() + kServeWindowMs / 2, follower->testPullDeadline(0));
+
+    // Ten bare retries would strike the source before the window rolls; the pause outlasts them.
+    for (int tick = 0; tick < 10; tick++) {
+        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 50 * 1000))
+            if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
+                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request)); // no frame: budget is spent
+    }
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, nextId));
 }
 
 // The declared pacing is the drain shared round-robin with the queued requesters; the serve window's
@@ -7114,6 +7226,7 @@ void setup()
     RUN_TEST(test_dropped_serve_frame_spends_no_budget);
     RUN_TEST(test_pull_for_a_root_no_longer_served_is_forgotten);
     RUN_TEST(test_declared_pacing_lengthens_the_deadline);
+    RUN_TEST(test_unsolicited_frames_do_not_lengthen_a_pull_deadline);
     RUN_TEST(test_addressed_advert_request_is_answered_only_by_its_archive);
     RUN_TEST(test_unanswered_advert_request_leaves_the_cooldown_free);
     RUN_TEST(test_requested_advert_is_not_held_by_a_pull);
@@ -7180,6 +7293,7 @@ void setup()
     RUN_TEST(test_fair_share_survives_a_second_burst);
     RUN_TEST(test_over_share_request_is_deferred_and_its_hole_is_not_quarantined);
     RUN_TEST(test_one_id_over_share_request_waits_for_the_next_window);
+    RUN_TEST(test_busy_source_serving_another_requester_still_pauses_the_retry);
     sqlite3_shutdown();
     exit(UNITY_END());
 }
