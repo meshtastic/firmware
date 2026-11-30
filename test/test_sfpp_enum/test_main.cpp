@@ -7165,6 +7165,138 @@ void test_fair_share_survives_a_second_burst()
     TEST_ASSERT_GREATER_THAN_UINT32(0, nextWindow);
 }
 
+// The pull trace for a three-object difference listed over two pages, one of which the source can
+// no longer serve. Pins the request kinds, deadlines, pull end and ledger outcome.
+void test_pull_trace_pages_not_held_and_deadlines()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const pinsketch::Element deletedShort = shortIdFor(ingested[1].id, ingested[1].text);
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    const meshtastic_StoreForwardPlusPlus listingMsg = decodeSfpp(listing[0]);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, listingMsg.sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, listingMsg.encapsulated_to);
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 2000 + 30000, follower->testPullDeadline(0));
+    const sfppledger::Hole *listingHole = follower->testLedger().find(root, kListingHole);
+    TEST_ASSERT_NOT_NULL(listingHole);
+    TEST_ASSERT_EQUAL_UINT(1, listingHole->attempts);
+
+    // Two scripted pages of this peer's listing; the first page alone must not launch a request.
+    std::vector<pinsketch::Element> ids = {shortIdFor(ingested[0].id, ingested[0].text),
+                                           shortIdFor(ingested[1].id, ingested[1].text),
+                                           shortIdFor(ingested[2].id, ingested[2].text)};
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 0, 2, 0, 2)));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 2, 1, 1, 2)));
+
+    // The completed listing ends the listing pull and asks for all three objects in one frame.
+    std::vector<meshtastic_MeshPacket> items = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, items.size());
+    const meshtastic_StoreForwardPlusPlus itemMsg = decodeSfpp(items[0]);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, itemMsg.sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(3, itemMsg.sr_short_ids_count);
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (3 * 2 + 1) * 2000 + 30000, follower->testPullDeadline(0));
+    TEST_ASSERT_EQUAL_UINT(3, follower->testLedger().size());
+    TEST_ASSERT_NULL(follower->testLedger().find(root, kListingHole));
+
+    // The authority loses one object after listing: it answers that ID as not-held.
+    TEST_ASSERT_TRUE(deleteIngested(dirA, 2));
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, items[0]));
+    std::vector<meshtastic_MeshPacket> replies = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, replies.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(replies.front()));
+    const meshtastic_StoreForwardPlusPlus notHeld = decodeSfpp(replies.front());
+    TEST_ASSERT_EQUAL_UINT32(1, notHeld.sr_short_ids_count);
+    TEST_ASSERT_EQUAL_UINT32(deletedShort, notHeld.sr_short_ids[0]);
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, replies.front()));
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight()); // two objects still awaited
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, deletedShort));
+
+    // The two surviving objects arrive; the pull ends on the last and leaves only the quarantine.
+    uint32_t frames = 0;
+    for (uint32_t i = 0; i < 40 && follower->testPullsInFlight() > 0; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                frames++;
+            }
+    TEST_ASSERT_EQUAL_UINT(2, frames);
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, follower->testLedger().size());
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, deletedShort));
+    assertConverged();
+}
+
+// The probe trace for a genuine short-ID collision: the listings agree, the checksum does not, so
+// the shared IDs are requested once and the far object resolves the probe.
+void test_probe_trace_finishes_with_the_collided_object()
+{
+    ingestAuthority(1);
+    CollisionCandidate held;
+    CollisionCandidate missingObject;
+    makeCandidate(kCollisionACipher, kCollisionAId, held);
+    makeCandidate(kCollisionBCipher, kCollisionBId, missingObject);
+    TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
+    TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(listing[0]).sfpp_message_type);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+
+    std::vector<meshtastic_MeshPacket> pages;
+    for (uint32_t i = 0; i < 8 && pages.empty(); i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+                pages.push_back(out);
+    TEST_ASSERT_EQUAL_UINT(1, pages.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, pages[0]));
+
+    // Every listed short ID is held, but the checksum differs: the shared IDs are probed.
+    std::vector<meshtastic_MeshPacket> probe = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, probe.size());
+    const meshtastic_StoreForwardPlusPlus probeMsg = decodeSfpp(probe[0]);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, probeMsg.sfpp_message_type);
+    TEST_ASSERT_TRUE(probeMsg.sr_short_ids_count >= 1);
+    bool probesShared = false;
+    for (uint32_t i = 0; i < probeMsg.sr_short_ids_count; i++)
+        probesShared = probesShared || probeMsg.sr_short_ids[i] == held.shortId;
+    TEST_ASSERT_TRUE(probesShared);
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+    const sfppledger::Hole *hole = follower->testLedger().find(root, held.shortId);
+    TEST_ASSERT_NOT_NULL(hole);
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::InFlight, hole->state);
+
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, probe[0]));
+    uint32_t frames = 0;
+    for (uint32_t i = 0; i < 40 && follower->testPullsInFlight() > 0; i++)
+        for (const auto &out : drainAuthorityOne(2000))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
+                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                frames++;
+            }
+    TEST_ASSERT_GREATER_THAN_UINT32(0, frames);
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    TEST_ASSERT_NULL(follower->testLedger().find(root, held.shortId));
+    TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id));
+    assertConverged();
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -7286,6 +7418,8 @@ void setup()
     RUN_TEST(test_row_stamp_is_utc_not_local_time);
     RUN_TEST(test_advert_across_a_quantum_edge_still_matches);
     RUN_TEST(test_advert_does_not_launch_a_request);
+    RUN_TEST(test_pull_trace_pages_not_held_and_deadlines);
+    RUN_TEST(test_probe_trace_finishes_with_the_collided_object);
     RUN_TEST(test_ledger_launches_only_a_due_hole);
     RUN_TEST(test_backoff_survives_repeated_adverts);
     RUN_TEST(test_stalled_exchange_suspends_and_resumes_with_frames);
