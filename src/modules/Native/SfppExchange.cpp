@@ -46,7 +46,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
 {
     if (portduino_config.sfpp_enum_listen_only)
         return SendOutcome::Dropped; // listen-only: accept overheard traffic, never transmit
-    if (!serveBudgetAvailable(lane))
+    if (!server_.budgetAvailable(lane))
         return SendOutcome::Refused; // the whole archive budget is spent for this window
 
     int ids = -1;
@@ -98,7 +98,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
         return SendOutcome::Refused;
     }
 
-    consumeServeBudget(lane); // every kind of SF++ frame spends the one rolling window
+    server_.consume(lane); // every kind of SF++ frame spends the one rolling window
     logEnum("tx", type, scope, payloadBytes, to, ids, frameIndex, frameTotal, sketchBytes);
     return SendOutcome::Sent;
 }
@@ -165,7 +165,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     }
     const uint32_t storeSize = store_.countCanonObjects(root_hash, root_hash_len);
     storeScope.storeSize = storeSize;
-    storeScope.pacingCode = sfppsr::drainToPacingCode(perRequesterIntervalMs());
+    storeScope.pacingCode = sfppsr::drainToPacingCode(server_.declaredIntervalMs());
 
     // Build over the window a receiver reconstructs from the scope, not the unquantized config.
     const AgeWindow window = windowAges(clock_, peerWindowSeconds(storeScope), kTimeMarginS);
@@ -666,12 +666,12 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
             }
         }
         listedWindowS = std::min(ownW, peerW);
-        if (enumRequesterHasListing(mp.from, root, listedWindowS)) {
+        if (server_.hasListing(mp.from, root, listedWindowS)) {
             LOG_INFO("SFPP-ENUM listing_already_queued requester=0x%08x window=%u", mp.from, listedWindowS);
-            noteRequesterActivity(mp.from); // a repeat request refreshes the requester, not the pages
+            server_.noteActivity(mp.from); // a repeat request refreshes the requester, not the pages
             return;
         }
-        if (servedToAnother(root, 0, listedWindowS, mp.from, portduino_config.sfpp_listing_cooldown_s)) {
+        if (server_.servedToAnother(root, 0, listedWindowS, mp.from, portduino_config.sfpp_listing_cooldown_s)) {
             LOG_INFO("SFPP-ENUM listing_cooldown skip requester=0x%08x window=%u", mp.from, listedWindowS);
             return; // the broadcast listing already went out for another requester
         }
@@ -720,15 +720,15 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
     }
     if (!frames.empty()) {
         // Broadcast, so every archive behind on this bucket can use the listing; paced per requester.
-        const QueueResult queued =
-            queueEnumFrames(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov", 0, mp.decoded.portnum, listedWindowS);
-        if (queued == QueueResult::Truncated) {
+        const SfppServer::QueueResult queued = server_.queue(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov", 0,
+                                                             mp.decoded.portnum, listedWindowS, SfppSendLane::Reply);
+        if (queued == SfppServer::QueueResult::Truncated) {
             signalListingTooLarge(mp, root, scope);
             return;
         }
-        if (queued == QueueResult::Queued) {
+        if (queued == SfppServer::QueueResult::Queued) {
             if (wholeWindow)
-                noteServed(root, 0, listedWindowS, mp.from);
+                server_.noteServed(root, 0, listedWindowS, mp.from);
             setIntervalFromNow(10);
         }
     }
@@ -783,7 +783,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     if (!rootForPacket(mp, root))
         return;
 
-    noteRequesterActivity(mp.from); // a re-request refreshes the requester's entry
+    server_.noteActivity(mp.from); // a re-request refreshes the requester's entry
     logEnum("rx", "item_req", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
 
     // An ID named twice in one request is one ask, so it cannot spend a serve-once refusal on itself.
@@ -804,9 +804,9 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
     copyScopeRoot(root, SFPP_HASH_SIZE, itemScope, list.scope.bucket);
     for (pinsketch::Element wanted : list.ids) {
         // Already queued for this requester: do not duplicate it, just refresh the entry.
-        if (enumRequesterHasQueued(mp.from, wanted))
+        if (server_.hasQueued(mp.from, wanted))
             continue;
-        if (servedToAnother(root, wanted, 0, mp.from, portduino_config.sfpp_serve_cooldown_s)) {
+        if (server_.servedToAnother(root, wanted, 0, mp.from, portduino_config.sfpp_serve_cooldown_s)) {
             LOG_INFO("SFPP-ENUM serve_once skip id=0x%08x requester=0x%08x", wanted, mp.from);
             continue; // already served to another requester; its neighbours overheard and filed it
         }
@@ -856,7 +856,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
         }
 
         if (served) {
-            noteServed(root, wanted, 0, mp.from);
+            server_.noteServed(root, wanted, 0, mp.from);
         } else {
             notHeld.push_back(wanted); // unknown, a content-less hole, or withheld from this requester
             if (!withheld)
@@ -866,11 +866,12 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
 
     meshtastic_StoreForwardPlusPlus reply;
     if (!notHeld.empty() && sfppsr::buildNotHeld(notHeld, reply))
-        queueEnumFrames({reply}, mp.from, mp.from, itemScope, "not_held", 0, mp.decoded.portnum);
+        server_.queue({reply}, mp.from, mp.from, itemScope, "not_held", 0, mp.decoded.portnum, 0, SfppSendLane::Reply);
     for (const auto &item : pendingItems)
-        queueItemFrames(item.frames, mp.from, mp.from, itemScope, item.id, mp.decoded.portnum);
+        server_.queue(item.frames, mp.from, mp.from, itemScope, "item_frame", item.id, mp.decoded.portnum, 0,
+                      SfppSendLane::Reply);
 
-    if (anyEnumQueuePending())
+    if (server_.anyPending())
         setIntervalFromNow(10); // the first frame goes on the next tick, not after a full drain interval
 }
 

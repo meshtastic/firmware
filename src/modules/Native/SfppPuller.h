@@ -6,6 +6,7 @@
 #include "SfppClock.h"
 #include "SfppHoleLedger.h"
 #include "SfppPeerLink.h"
+#include "SfppServer.h"
 #include "SfppStore.h"
 #include "mesh/MeshTypes.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
@@ -19,11 +20,6 @@
 #include <deque>
 #include <functional>
 #include <vector>
-
-enum class SfppSendLane : uint8_t;
-
-// Sent went on air; Dropped never will; Refused may go later.
-enum class SfppSendOutcome : uint8_t { Sent, Dropped, Refused };
 
 class SfppPuller
 {

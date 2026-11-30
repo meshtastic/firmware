@@ -13,6 +13,7 @@
 #include "SfppHoleLedger.h"
 #include "SfppPeerLink.h"
 #include "SfppPuller.h"
+#include "SfppServer.h"
 #include "SfppStore.h"
 #include "SinglePortModule.h"
 #include "mesh/generated/meshtastic/storeforward.pb.h"
@@ -23,10 +24,6 @@
 
 #include <deque>
 #include <string>
-
-// Every SF++ send spends one rolling archive budget. A lane reserves a share of the window so a
-// serve backlog cannot starve control traffic; a client lane and a text-first rule extend this shape.
-enum class SfppSendLane : uint8_t { Advert = 0, Reply = 1, Request = 2, Count = 3 };
 
 // Store and forward ++: archives keep a channel's recent broadcast texts and reconcile them by
 // advertising a sketch of their window; a hole ledger schedules every request for what is missing.
@@ -49,19 +46,11 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     const sfpplink::PeerLinks &testPeerLinks() const { return peerLinks_; }
     size_t testPullsInFlight() const { return puller_.pullCount(); }
     uint32_t testPullDeadline(size_t index) const { return puller_.pullDeadline(index); }
-    struct TestQueuedFrame {
-        NodeNum requester;
-        NodeNum to;
-        std::string type;
-        pinsketch::Element id;
-        meshtastic_PortNum port;
-        SfppSendLane lane;
-        uint32_t windowS;
-    };
-    std::vector<TestQueuedFrame> testQueuedFrames() const;
-    size_t testQueueLength(NodeNum requester) const;
-    size_t testServeWindowUsed() const { return serveWindowSends.size(); }
-    uint32_t testPerRequesterIntervalMs() const { return perRequesterIntervalMs(); }
+    using TestQueuedFrame = SfppServer::QueuedFrame;
+    std::vector<TestQueuedFrame> testQueuedFrames() const { return server_.queuedFrames(); }
+    size_t testQueueLength(NodeNum requester) const { return server_.queueLength(requester); }
+    size_t testServeWindowUsed() const { return server_.windowUsed(); }
+    uint32_t testPerRequesterIntervalMs() const { return server_.declaredIntervalMs(); }
     uint32_t testPeerSignatureOverhead(NodeNum peer) const
     {
         for (const auto &entry : enumPeerScopes)
@@ -75,7 +64,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool testAdvertAnswerPending() const { return advertAnswerPending; }
     // Makes the scheduled advert due on the next tick, as if its interval had passed.
     void testAdvertNow() { advertScheduled = false; }
-    size_t testRequesterSlots() const { return enumTxQueues.size(); }
+    size_t testRequesterSlots() const { return server_.slotCount(); }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
 #endif
@@ -148,7 +137,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len,
                                 meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     static uint32_t ownSignatureOverhead();
-    uint32_t perRequesterIntervalMs() const;
     void rememberPeerScope(NodeNum peer, const uint8_t *root_hash, const sfppsr::AdvertScope &scope);
     // The scope's in-memory root picks the channel the frame goes out on.
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
@@ -169,6 +157,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint8_t advertAnswerRoot[SFPP_HASH_SIZE] = {0};
     meshtastic_PortNum advertAnswerPort = meshtastic_PortNum_UNKNOWN_APP;
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
+    // Tell a requester its window cannot be listed in one request instead of cutting the pages.
+    void signalListingTooLarge(const meshtastic_MeshPacket &mp, const uint8_t *root, const sfppsr::Scope &scope);
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // The source cannot serve these IDs: strike it for each without waiting out the pull deadline.
     void handleNotHeld(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
@@ -192,56 +182,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool pullAllowed();
     uint32_t peerDrainMs(NodeNum peer, const uint8_t *root) const;
     SfppPuller::Host pullHost();
-
-    // Item frames are queued per requester and drained from runOnce() round-robin, so a 32-object
-    // request cannot overflow the radio's 16-entry TX queue and one requester cannot starve another.
-    struct EnumOutgoing {
-        meshtastic_StoreForwardPlusPlus msg;
-        NodeNum to;
-        sfppsr::Scope scope;
-        const char *type;
-        pinsketch::Element id = 0;
-        uint32_t windowS = 0;                                     // the window a listing page covers, 0 for an object
-        meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP; // the request's port, so a reply goes back the way it came
-        SfppSendLane lane = SfppSendLane::Reply;
-    };
-    // Whether the whole reply fitted the per-requester queue: a truncated listing must be signalled,
-    // not silently cut, and a refusal for a full table is not a size problem.
-    enum class QueueResult : uint8_t { Queued, Truncated, Refused };
-    struct EnumRequester {
-        NodeNum to = 0;
-        uint32_t lastUsedMs = 0;
-        std::deque<EnumOutgoing> queue;
-    };
-    // The per-requester fair share outlives its queue, so a requester that empties and asks again
-    // inside the same window keeps what it has already sent.
-    struct RequesterShare {
-        NodeNum to = 0;
-        uint32_t windowStartMs = 0;
-        uint8_t sentInWindow = 0;
-    };
-    struct EnumAdmission {
-        NodeNum peer;
-        uint32_t atMs;
-    };
-    bool admitRequester(NodeNum peer, uint32_t nowMs);
-    QueueResult queueEnumFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
-                                const sfppsr::Scope &scope, const char *type, pinsketch::Element id = 0,
-                                meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP, uint32_t windowS = 0,
-                                SfppSendLane lane = SfppSendLane::Reply);
-    void queueItemFrames(const std::vector<meshtastic_StoreForwardPlusPlus> &frames, NodeNum requester, NodeNum dest,
-                         const sfppsr::Scope &scope, pinsketch::Element id = 0,
-                         meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
-    bool enumRequesterHasQueued(NodeNum to, pinsketch::Element id) const;
-    bool enumRequesterHasListing(NodeNum to, const uint8_t *root, uint32_t windowS) const;
-    // Tell a requester its window cannot be listed in one request instead of cutting the pages.
-    void signalListingTooLarge(const meshtastic_MeshPacket &mp, const uint8_t *root, const sfppsr::Scope &scope);
-    void noteRequesterActivity(NodeNum to);
-    bool drainOneEnumFrame();
-    bool serveBudgetAvailable(SfppSendLane lane = SfppSendLane::Reply);
-    bool consumeServeBudget(SfppSendLane lane = SfppSendLane::Reply);
-    bool anyEnumQueuePending() const;
-    RequesterShare &shareFor(NodeNum to, uint32_t nowMs);
 
     // A scratch row whose short ID the peer also holds is already "held"; move it into
     // the bucket and drop it from the fetch list instead of re-fetching it.
@@ -297,6 +237,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     sfppledger::HoleLedger ledger_;
     sfpplink::PeerLinks peerLinks_;
+    SfppServer server_;
     SfppPuller puller_;
     void notePeerLink(NodeNum peer); // hands the peer's measured loss to the ledger
     uint32_t testPullRefusals_ = 0;
@@ -318,35 +259,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void notePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
     uint32_t peerDifference(NodeNum peer, const uint8_t *root) const;
 
-    // Serve-once: an object or a window listing served or queued to one requester is not sent to
-    // another inside the cooldown; the first serve was overheard and filed by its neighbours. A
-    // requester refused that way and asking again missed the overheard copy: it is served once more.
-    enum class ServeMark : uint8_t { Served, Refused, Retried };
-    struct RecentServe {
-        uint8_t root[SFPP_HASH_SIZE];
-        pinsketch::Element id; // the short ID, or 0 for a listing
-        uint32_t windowS;      // the listed window, or 0 for an object
-        NodeNum to;
-        uint32_t atMs;
-        ServeMark mark;
-    };
-    std::deque<RecentServe> recentServes;
-    bool servedToAnother(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester, uint32_t cooldownS);
-    void noteServed(const uint8_t *root, pinsketch::Element id, uint32_t windowS, NodeNum requester,
-                    ServeMark mark = ServeMark::Served);
     std::vector<EnumPeerScope> enumPeerScopes;
-
-    std::vector<EnumRequester> enumTxQueues;
-    std::deque<EnumAdmission> enumAdmissions;
-    std::deque<RequesterShare> requesterShares;
-    size_t enumQueueCursor = 0;
-    uint32_t enumLastDrainMs = 0;
-    // Rolling 10 min of every SF++ send, by lane: the one archive-wide transmission budget.
-    struct ServeSpend {
-        uint32_t atMs;
-        SfppSendLane lane;
-    };
-    std::deque<ServeSpend> serveWindowSends;
 };
 
 extern StoreForwardPlusPlusModule *storeForwardPlusPlusModule;

@@ -28,6 +28,9 @@ static uint8_t sfppLiveAuthClass(const meshtastic_MeshPacket &mp);
 StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
     : ProtobufModule("StoreForwardpp", sfppSendPort(), &meshtastic_StoreForwardPlusPlus_msg),
       concurrency::OSThread("StoreForwardpp"),
+      server_(clock_, [this](const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, const sfppsr::Scope &scope,
+                             size_t sketchBytes, meshtastic_PortNum port,
+                             SfppSendLane lane) { return sendEnumMessage(msg, to, type, scope, sketchBytes, port, lane); }),
       puller_(
           store_, ledger_, peerLinks_,
           [this](const meshtastic_StoreForwardPlusPlus &msg, NodeNum to, const char *type, const sfppsr::Scope &scope,
@@ -50,8 +53,8 @@ SfppPuller::Host StoreForwardPlusPlusModule::pullHost()
 {
     SfppPuller::Host host;
     host.pullAllowed = [this]() { return pullAllowed(); };
-    host.pacerFree = [this](uint32_t) { return enumLastDrainMs == 0 || clock_.elapsed(enumLastDrainMs, enumDrainIntervalMs()); };
-    host.notePacerUsed = [this](uint32_t nowMs) { enumLastDrainMs = nowMs; };
+    host.pacerFree = [this](uint32_t nowMs) { return server_.pacerFree(nowMs); };
+    host.notePacerUsed = [this](uint32_t nowMs) { server_.notePacerUsed(nowMs); };
     host.peerDrainMs = [this](NodeNum peer, const uint8_t *root) { return peerDrainMs(peer, root); };
     host.sharedWindow = [this](NodeNum peer, const uint8_t *root) {
         const SharedWindow window = sharedWindowWith(peer, root);
@@ -126,7 +129,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         return (int32_t)advertMs;
     }
     // Serving and pulling share the pacer slot; the ledger is the only thing that sends a request.
-    drainOneEnumFrame();
+    server_.drainOne(clock_.monoNowMs());
     puller_.pump();
 
     // Adverts keep their own schedule: a backlog, a due hole or a pull in flight never silences them.
@@ -148,7 +151,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
 
     const uint32_t afterMs = clock_.monoNowMs();
     uint32_t wait = Throttle::deadlinePassedAt(afterMs, nextAdvertMs) ? 0 : nextAdvertMs - afterMs;
-    if (anyEnumQueuePending())
+    if (server_.anyPending())
         wait = std::min(wait, enumDrainIntervalMs());
     if (puller_.pullInFlight())
         wait = std::min<uint32_t>(wait, 5 * 1000); // watch the progress deadlines
