@@ -51,9 +51,17 @@ void CannedMessageStore::load()
     // In case we're reloading
     messages.clear();
 
+#ifdef FSCom
+    {
+        concurrency::LockGuard guard(spiLock);
+        if (!FSCom.exists(cannedMessagesConfigFile))
+            return;
+    }
+#endif
+
     // Attempt to load the bulk canned message data from flash
     meshtastic_CannedMessageModuleConfig cannedMessageModuleConfig;
-    LoadFileResult result = nodeDB->loadProto("/prefs/cannedConf.proto", meshtastic_CannedMessageModuleConfig_size,
+    LoadFileResult result = nodeDB->loadProto(cannedMessagesConfigFile, meshtastic_CannedMessageModuleConfig_size,
                                               sizeof(meshtastic_CannedMessageModuleConfig),
                                               &meshtastic_CannedMessageModuleConfig_msg, &cannedMessageModuleConfig);
 
@@ -146,7 +154,7 @@ void CannedMessageStore::handleGet(meshtastic_AdminMessage *response)
     std::string merged;
     if (!messages.empty()) { // Don't run if no messages: error on pop_back with size=0
         merged.reserve(201);
-        for (std::string &s : messages) {
+        for (const std::string &s : messages) {
             merged += s;
             merged += '|';
         }

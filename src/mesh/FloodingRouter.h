@@ -64,7 +64,7 @@ class FloodingRouter : public Router
     bool perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p);
 
     /* Call when we receive a packet that needs some reprocessing, but afterwards should be filtered */
-    void reprocessPacket(const meshtastic_MeshPacket *p);
+    bool reprocessPacket(const meshtastic_MeshPacket *p);
 
     // Return false for roles like ROUTER which should always rebroadcast even when we've heard another rebroadcast of
     // the same packet
@@ -72,6 +72,9 @@ class FloodingRouter : public Router
 
     /* Call when receiving a duplicate packet to check whether we should cancel a packet in the Tx queue */
     void perhapsCancelDupe(const meshtastic_MeshPacket *p);
+
+    // CLIENT_BASE: true while a favorited direct neighbor has not been heard relaying this broadcast itself
+    bool favoriteMayHaveMissedBroadcast(const meshtastic_MeshPacket *p);
 
     // Return true if we are a rebroadcaster
     bool isRebroadcaster();

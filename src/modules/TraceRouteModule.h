@@ -7,6 +7,7 @@
 #if HAS_SCREEN
 #include "OLEDDisplayUi.h"
 #endif
+#include <vector>
 
 #define ROUTE_SIZE sizeof(((meshtastic_RouteDiscovery *)0)->route) / sizeof(((meshtastic_RouteDiscovery *)0)->route[0])
 
@@ -35,20 +36,27 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     virtual bool wantUIFrame() override { return shouldDraw(); }
     virtual Observable<const UIFrameEvent *> *getUIFrameObservable() override { return this; }
 
-    void processUpgradedPacket(const meshtastic_MeshPacket &mp);
+    /* Add this node's hop to a RouteDiscovery payload in place, before the packet is dispatched to modules or relayed.
+       Traceroute is the one module allowed to rewrite a relayed payload: the protocol needs each hop to add itself.
+       Called by the Router; a no-op for anything but a decoded TRACEROUTE_APP packet. */
+    void updateRoute(meshtastic_MeshPacket &p);
 
   protected:
     bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_RouteDiscovery *r) override;
 
     virtual meshtastic_MeshPacket *allocReply() override;
 
-    /* Called before rebroadcasting a RouteDiscovery payload in order to update
-       the route array containing the IDs of nodes this packet went through */
-    void alterReceivedProtobuf(meshtastic_MeshPacket &p, meshtastic_RouteDiscovery *r) override;
-
     virtual int32_t runOnce() override;
 
+    /* Update the route array of a decoded RouteDiscovery with this node's hop and re-encode it into p */
+    void updateRoute(meshtastic_MeshPacket &p, meshtastic_RouteDiscovery *r);
+
   private:
+    void setResultText(const String &text);
+    void clearResultLines();
+#if HAS_SCREEN
+    void rebuildResultLines(OLEDDisplay *display);
+#endif
     // Call to add unknown hops (e.g. when a node couldn't decrypt it) to the route based on hopStart and current hopLimit
     void insertUnknownHops(meshtastic_MeshPacket &p, meshtastic_RouteDiscovery *r, bool isTowardsDestination);
 
@@ -56,7 +64,7 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     void appendMyIDandSNR(meshtastic_RouteDiscovery *r, float snr, bool isTowardsDestination, bool SNRonly);
 
     // Update next-hops in the routing table based on the returned route
-    void updateNextHops(meshtastic_MeshPacket &p, meshtastic_RouteDiscovery *r);
+    void updateNextHops(const meshtastic_MeshPacket &p, meshtastic_RouteDiscovery *r);
 
     // Helper to update next-hop for a single node
     void maybeSetNextHop(NodeNum target, uint8_t nextHopByte);
@@ -74,6 +82,8 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     unsigned long trackingTimeoutMs = 10000;
     String bannerText;
     String resultText;
+    std::vector<String> resultLines;
+    bool resultLinesDirty = false;
     NodeNum tracingNode = 0;
     bool initialized = false;
 };
