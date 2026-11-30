@@ -58,6 +58,12 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                 return entry.signatureOverhead;
         return UINT32_MAX;
     }
+    uint32_t testPeerWindowS(NodeNum peer, const uint8_t *root) const;
+    uint32_t testPeerDrainMs(NodeNum peer, const uint8_t *root) const;
+    uint32_t testPeerDifference(NodeNum peer, const uint8_t *root) const;
+    void testPeerSharedWindow(NodeNum peer, const uint8_t *root, uint32_t &windowS, uint32_t &marginS) const;
+    void testRememberPeerScope(NodeNum peer, const uint8_t *root, const sfppsr::AdvertScope &scope);
+    void testNotePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
     uint32_t testHeldUndispensableCount() const { return heldUndispensableCount; }
     uint32_t testVerifiedHoleCount() const { return verifiedHoleCount; }
     uint32_t testServeWithheldCount() const { return serveWithheldCount; }

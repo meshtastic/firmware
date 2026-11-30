@@ -927,4 +927,42 @@ void StoreForwardPlusPlusModule::promoteScratchMatches(const uint8_t *root_hash,
     }
 }
 
+#ifdef PIO_UNIT_TESTING
+uint32_t StoreForwardPlusPlusModule::testPeerWindowS(NodeNum peer, const uint8_t *root) const
+{
+    for (const auto &entry : enumPeerScopes)
+        if (entry.peer == peer && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0)
+            return peerWindowSeconds(entry.scope);
+    return UINT32_MAX;
+}
+
+uint32_t StoreForwardPlusPlusModule::testPeerDrainMs(NodeNum peer, const uint8_t *root) const
+{
+    return peerDrainMs(peer, root);
+}
+
+uint32_t StoreForwardPlusPlusModule::testPeerDifference(NodeNum peer, const uint8_t *root) const
+{
+    return peerDifference(peer, root);
+}
+
+void StoreForwardPlusPlusModule::testPeerSharedWindow(NodeNum peer, const uint8_t *root, uint32_t &windowS,
+                                                      uint32_t &marginS) const
+{
+    const SharedWindow window = sharedWindowWith(peer, root);
+    windowS = window.windowS;
+    marginS = window.marginS;
+}
+
+void StoreForwardPlusPlusModule::testRememberPeerScope(NodeNum peer, const uint8_t *root, const sfppsr::AdvertScope &scope)
+{
+    rememberPeerScope(peer, root, scope);
+}
+
+void StoreForwardPlusPlusModule::testNotePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference)
+{
+    notePeerDifference(peer, root, difference);
+}
+#endif
+
 #endif // has include sqlite3

@@ -5806,6 +5806,103 @@ void test_strict_archive_declares_signed_only()
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(runAuthorityOnce()).signature_overhead);
 }
 
+// The peer cache keys a declared scope by peer and root, reports the signature overhead root-blind,
+// evicts oldest-first, and feeds the ledger the measured link loss; the window and drain follow the scope.
+void test_peer_state_cache_window_link_and_ledger_input()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestAuthority(2);
+    buildFollowerFromCopy();
+    const meshtastic_MeshPacket authorityAdvert = runAuthorityOnce();
+
+    uint8_t root[SFPP_HASH_SIZE] = {0};
+    TEST_ASSERT_TRUE(readMappingRoot(dirB, root));
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, authorityAdvert));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+    TEST_ASSERT_EQUAL_UINT32(24 * 60 * 60, follower->testPeerWindowS(AUTHORITY_NODE, root));
+    TEST_ASSERT_EQUAL_UINT32(2000, follower->testPeerDrainMs(AUTHORITY_NODE, root));
+
+    // A second root for the same peer: the window is per root, the overhead is root-blind.
+    uint8_t otherRoot[SFPP_HASH_SIZE];
+    for (size_t i = 0; i < sizeof(otherRoot); i++)
+        otherRoot[i] = (uint8_t)(0xA0 + i);
+    sfppsr::AdvertScope otherScope;
+    otherScope.retentionHours = 12;
+    otherScope.windowEighths = 0;
+    otherScope.pacingCode = 4;
+    follower->testRememberPeerScope(AUTHORITY_NODE, otherRoot, otherScope);
+    TEST_ASSERT_EQUAL_UINT32(12 * 60 * 60, follower->testPeerWindowS(AUTHORITY_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(16000, follower->testPeerDrainMs(AUTHORITY_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+
+    uint32_t windowS = 0;
+    uint32_t marginS = 0;
+    follower->testPeerSharedWindow(AUTHORITY_NODE, otherRoot, windowS, marginS);
+    const AgeWindow expected = windowAges(SfppClock{}, 12 * 60 * 60, kTimeMarginS);
+    TEST_ASSERT_EQUAL_UINT32(expected.windowS, windowS);
+    TEST_ASSERT_EQUAL_UINT32(expected.marginS, marginS);
+
+    follower->testNotePeerDifference(AUTHORITY_NODE, otherRoot, 7);
+    TEST_ASSERT_EQUAL_UINT32(7, follower->testPeerDifference(AUTHORITY_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(0, follower->testPeerDifference(AUTHORITY_NODE, root));
+
+    // Adverts drive the link cadence: a steady peer is rated lossless, one missed gap is not.
+    portduino_config.sfpp_enum_listen_only = true;
+    struct AdvertAt {
+        uint32_t s;
+        NodeNum from;
+    };
+    const AdvertAt adverts[] = {{0, AUTHORITY_NODE},    {0, UNKNOWN_NODE},      {600, AUTHORITY_NODE},  {600, UNKNOWN_NODE},
+                                {1200, AUTHORITY_NODE}, {1200, UNKNOWN_NODE},   {1800, AUTHORITY_NODE}, {2400, AUTHORITY_NODE},
+                                {2400, UNKNOWN_NODE},   {3000, AUTHORITY_NODE}, {3000, UNKNOWN_NODE},   {3600, AUTHORITY_NODE},
+                                {3600, UNKNOWN_NODE}};
+    for (const AdvertAt &at : adverts) {
+        Time::setTestMillis(1000 + at.s * 1000);
+        meshtastic_MeshPacket advert = authorityAdvert;
+        advert.from = at.from;
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    }
+    const sfpplink::PeerLink *steady = follower->testPeerLinks().find(AUTHORITY_NODE);
+    const sfpplink::PeerLink *gapped = follower->testPeerLinks().find(UNKNOWN_NODE);
+    TEST_ASSERT_NOT_NULL(steady);
+    TEST_ASSERT_NOT_NULL(gapped);
+    TEST_ASSERT_EQUAL_UINT32(600 * 1000, steady->baseIntervalMs);
+    TEST_ASSERT_EQUAL_UINT32(600 * 1000, gapped->baseIntervalMs);
+    TEST_ASSERT_EQUAL_UINT16(4, steady->inboundSamples);
+    TEST_ASSERT_EQUAL_UINT16(4, gapped->inboundSamples);
+    TEST_ASSERT_EQUAL_UINT8(0, follower->testPeerLinks().lossPercent(AUTHORITY_NODE));
+    TEST_ASSERT_EQUAL_UINT8(25, follower->testPeerLinks().lossPercent(UNKNOWN_NODE));
+
+    // The same hole offered by both peers is asked of the lossless one, whichever was added first.
+    const uint32_t now = Time::getMillis();
+    const pinsketch::Element sharedId = 0x5A5A5A5A;
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, sharedId, UNKNOWN_NODE, 0, now));
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, sharedId, AUTHORITY_NODE, 0, now));
+    sfppledger::DueRequest due;
+    TEST_ASSERT_TRUE(follower->testLedger().nextDue(now, due));
+    TEST_ASSERT_EQUAL_UINT32(sharedId, due.id);
+    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, due.peer);
+
+    // The cache holds sixteen peer/root pairs and forgets the oldest first.
+    for (uint32_t i = 0; i < 14; i++) {
+        uint8_t syntheticRoot[SFPP_HASH_SIZE];
+        for (size_t b = 0; b < sizeof(syntheticRoot); b++)
+            syntheticRoot[b] = (uint8_t)(0xC0 + i);
+        follower->testRememberPeerScope(0x90000000u + i, syntheticRoot, otherScope);
+    }
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, follower->testPeerWindowS(AUTHORITY_NODE, root));
+    TEST_ASSERT_EQUAL_UINT32(12 * 60 * 60, follower->testPeerWindowS(AUTHORITY_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(0, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+
+    uint8_t lastRoot[SFPP_HASH_SIZE];
+    for (size_t b = 0; b < sizeof(lastRoot); b++)
+        lastRoot[b] = (uint8_t)(0xE0 + b);
+    follower->testRememberPeerScope(0x91000000u, lastRoot, otherScope);
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, follower->testPeerWindowS(AUTHORITY_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, follower->testPeerSignatureOverhead(AUTHORITY_NODE));
+}
+
 // The module registers the port it sends SF++ on: its own, or the text-compressed port when stealing.
 void test_steal_port_modes_register_the_send_port()
 {
@@ -7581,6 +7678,7 @@ void setup()
     RUN_TEST(test_requested_advert_is_not_held_by_a_pull);
     RUN_TEST(test_declared_pacing_counts_queued_requesters);
     RUN_TEST(test_strict_archive_declares_signed_only);
+    RUN_TEST(test_peer_state_cache_window_link_and_ledger_input);
     RUN_TEST(test_steal_port_modes_register_the_send_port);
     RUN_TEST(test_steal_port_modes_recognise_their_ports);
     RUN_TEST(test_steal_port_modes_want_only_their_ports);
