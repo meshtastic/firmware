@@ -3,7 +3,6 @@
 #if __has_include("sqlite3.h")
 
 #include "StoreForwardPlusPlus.h"
-#include "UptimeClock.h"
 #include "mesh/RadioInterface.h"
 
 #include <algorithm>
@@ -11,7 +10,6 @@
 #include <cstring>
 #include <pb_encode.h>
 #include <string>
-#include <time.h>
 
 // --- Helpers shared by the exchange and the puller ---
 

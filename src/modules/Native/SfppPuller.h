@@ -82,8 +82,10 @@ class SfppPuller
     // Expire, send a due request, then settle the quarantined holes a peer's sketch proves.
     void pump();
     bool pullInFlight() const { return !pulls_.empty(); }
+#ifdef PIO_UNIT_TESTING
     size_t pullCount() const { return pulls_.size(); }
     uint32_t pullDeadline(size_t index) const { return pulls_[index].deadlineMs; }
+#endif
 
     // A frame arrived for a pull: count it, push the deadline out and pause a spent reply window.
     // Returns true when this frame answers a pull of ours.

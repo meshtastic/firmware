@@ -6,7 +6,6 @@
 #include "mesh/Throttle.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <utility>
