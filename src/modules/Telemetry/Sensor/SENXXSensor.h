@@ -42,12 +42,10 @@ Time after which the co2 sensor in some SEN6X variants give stable data
 #define SENXX_VOC_VALID_DATE 1514764800
 
 /*
-Time after which the sensor can go to sleep, as the warmup period has passed
-and the VOCs sensor will is allowed to stop (although needs to recover the state
-each time)
+Time after which a SEN6X with VOC can stop, as the warmup period has passed (it needs
+to recover the state each time). SEN54/55 go to RHT/Gas-only mode instead, which keeps
+the gas engine running.
 Note: for Testing 5' is enough. Sensirion recommends 1h
-This can be bypassed completely if switching to low-power RHT/Gas mode and setting
-SENXX_VOC_STATE_WARMUP_S 0
 */
 #define SENXX_VOC_STATE_WARMUP_S 3600
 #define SENXX_VOC_STATE_BUFFER_SIZE 8
@@ -254,6 +252,8 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     uint8_t getMeasurements();
     bool readPNValues(bool cumulative);
     bool readValues();
+    // Mode a sensor is already in (e.g. kept through deep sleep): measuring, RHT/Gas only, or idle
+    SENXXState runningMode();
 
     // Actual wakeUp() logic, factored out so handleAdminMessage() can resume
     // measurement after a calibration pause without nesting a second I2C-clock
@@ -295,6 +295,8 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     uint8_t vocState[SENXX_VOC_STATE_BUFFER_SIZE]{};
     uint32_t vocTime = 0;
     bool vocValid = false;
+    // The VOC/NOx engine was found running at init, so its state is not restored over it
+    bool gasEngineKept = false;
 
     bool vocStateFromSensor();
     bool vocStateToSensor();

@@ -319,7 +319,8 @@ bool SENXXSensor::idle(bool checkState)
                 }
             }
 
-            if (!(vocStateStable() && vocValid)) {
+            // SEN54/55 keep the gas engine running in RHT/Gas-only mode, so only SEN6X waits for it to settle
+            if (isSen6xFamily() && !(vocStateStable() && vocValid)) {
                 return true;
             }
         }
@@ -334,10 +335,6 @@ bool SENXXSensor::idle(bool checkState)
     // SEN6X has no low-power "RHT/Gas only" mode - it must always fully stop.
     // Within SEN5X, models without gas sensing (SEN50) also fully stop; SEN54/SEN55
     // instead switch to the RHT/Gas-only mode to keep the VOC engine warm.
-    // TODO - Decide if for variants with VOC/NOx sensor, the device will be kept on to avoid messing
-    // up with the engine. In principle, since we are giving the VOC state, the algorithm should work fine,
-    // however, from tests, we don't see the same.
-    // Recommendation: if it has VOC / NOx, suggest NOT to use oneShot mode
     if (isSen6xFamily() || !hasVOC) {
         if (!sendCommand(SENXX_STOP_MEASUREMENT)) {
             LOG_ERROR("%s: Error stopping measurement", sensorName);
@@ -606,8 +603,8 @@ void SENXXSensor::reconcileTimeDependentState(uint32_t now)
         saveState();
     }
 
-    // Restore the saved VOC state only if it is valid and recent
-    if (hasVOC && vocValid && vocStateRecent(now)) {
+    // Restore the saved VOC state only if it is valid and recent, and the gas engine was not kept running
+    if (hasVOC && !gasEngineKept && vocValid && vocStateRecent(now)) {
         vocStateToSensor();
     }
 }
@@ -721,15 +718,23 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
     delay(50); // without this there is an error on the deviceReset function
 
-    if (!sendCommand(SENXX_RESET)) {
-        LOG_ERROR("%s: error resetting device", sensorName);
-        return false;
-    }
-    delay(200); // From Sensirion Datasheet
-
     if (!findModel()) {
         LOG_ERROR("%s: error finding sensor model", sensorName);
         return false;
+    }
+
+    // A sensor still measuring from before a reboot (e.g. deep sleep) is kept running: a reset would restart
+    // the VOC/NOx algorithms
+    SENXXState running = runningMode();
+    gasEngineKept = hasVOC && running != SENXX_IDLE;
+    if (running == SENXX_IDLE) {
+        if (!sendCommand(SENXX_RESET)) {
+            LOG_ERROR("%s: error resetting device", sensorName);
+            return false;
+        }
+        delay(200); // From Sensirion Datasheet
+    } else {
+        LOG_INFO("%s: kept running (%s)", sensorName, running == SENXX_RHTGAS_ONLY ? "RHT/Gas only" : "measuring");
     }
 
     // Check the firmware version
@@ -764,11 +769,34 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     // mid-cycle. pendingForReadyMs() will poll it to completion once the scheduler starts.
     rhtGasMeasureStarted = millis();
     if (state != SENXX_CLEANING) {
-        idle(false);
+        if (running == SENXX_MEASUREMENT && (!oneShotMode || (isSen6xFamily() && hasVOC))) {
+            // Continuous mode, or a SEN6X keeping its gas engine on: PM is already warm
+            state = SENXX_MEASUREMENT;
+            pmMeasureStarted = millis() - SENXX_PM_WARMUP_MS_2;
+        } else if (running == SENXX_RHTGAS_ONLY && oneShotMode) {
+            state = SENXX_RHTGAS_ONLY;
+        } else {
+            idle(false);
+        }
     }
 
     initI2CSensor();
     return true;
+}
+
+SENXXSensor::SENXXState SENXXSensor::runningMode()
+{
+    // Measured values are only readable while measuring; PM is unknown in RHT/Gas-only mode
+    if (!readValues()) {
+        return SENXX_IDLE;
+    }
+    if (senxxmeasurement.pM2p5 != UINT16_MAX) {
+        return SENXX_MEASUREMENT;
+    }
+    if (senxxmeasurement.humidity != FLT_MAX) {
+        return SENXX_RHTGAS_ONLY;
+    }
+    return SENXX_IDLE;
 }
 
 bool SENXXSensor::readValues()
@@ -1174,12 +1202,13 @@ bool SENXXSensor::getMetrics(meshtastic_Telemetry *measurement)
             }
         }
 
-        if (hasVOC && senxxmeasurement.vocIndex != FLT_MAX) {
+        // VOC/NOx indexes range 1-500; 0 means the gas algorithm has no output yet
+        if (hasVOC && senxxmeasurement.vocIndex != FLT_MAX && senxxmeasurement.vocIndex >= 1) {
             measurement->variant.air_quality_metrics.has_pm_voc_idx = true;
             measurement->variant.air_quality_metrics.pm_voc_idx = senxxmeasurement.vocIndex;
         }
 
-        if (hasNOx && senxxmeasurement.noxIndex != FLT_MAX) {
+        if (hasNOx && senxxmeasurement.noxIndex != FLT_MAX && senxxmeasurement.noxIndex >= 1) {
             measurement->variant.air_quality_metrics.has_pm_nox_idx = true;
             measurement->variant.air_quality_metrics.pm_nox_idx = senxxmeasurement.noxIndex;
         }
