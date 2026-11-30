@@ -10,7 +10,7 @@
 #define NEOPIXEL_DATA 48
 #define NEOPIXEL_TYPE (NEO_GRB + NEO_KHZ800)
 
-// On-board temperature sensor (0x4A) and 6-axis IMU (0x6B)
+// Sensirion STS3x temperature sensor (0x4A) and QMI8658 IMU (0x6B)
 #define I2C_SDA 5
 #define I2C_SCL 4
 
