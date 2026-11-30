@@ -16,6 +16,7 @@ class ScanI2C
         RTC_PCF8563,
         RTC_PCF85063,
         RTC_RX8130CE,
+        RTC_YSN8900E,
         CARDKB,
         TDECKKB,
         BBQ10KB,
@@ -116,6 +117,9 @@ class ScanI2C
         ES8311,
         ES7243E,
         INA228,
+        BMM350,
+        LSM6DSOX,
+        CW2217,
     } DeviceType;
 
     // typedef uint8_t DeviceAddress;

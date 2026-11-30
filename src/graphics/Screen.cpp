@@ -22,6 +22,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "Screen.h"
 #include "NodeDB.h"
+#include "PowerFSM.h"
 #include "PowerMon.h"
 #include "ScreenMirror.h"
 #include "Throttle.h"
@@ -50,6 +51,7 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #include "draw/MessageRenderer.h"
 #include "draw/NodeListRenderer.h"
 #include "draw/NotificationRenderer.h"
+#include "draw/PowerBankPage.h"
 #include "draw/UIRenderer.h"
 #include "graphics/TFTColorRegions.h"
 #include "modules/CannedMessageModule.h"
@@ -133,12 +135,7 @@ static uint32_t targetFramerate = IDLE_FRAMERATE;
 static inline void prepareFrameColorRegions()
 {
 #if GRAPHICS_TFT_COLORING_ENABLED
-    clearTFTColorRegions();
-    // Full-frame FrameMono inversion for themes that need it (e.g. light themes).
-    if (isThemeFullFrameInvert()) {
-        setAndRegisterTFTColorRole(TFTColorRole::FrameMono, getThemeBodyFg(), getThemeBodyBg(), 0, 0, screen->getWidth(),
-                                   screen->getHeight());
-    }
+    resetTFTColorRegions(screen->getWidth(), screen->getHeight());
 #endif
 }
 #endif
@@ -1019,6 +1016,10 @@ void Screen::setup()
 #endif
     if (inputBroker)
         inputObserver.observe(inputBroker);
+#if HAS_POWERBANK
+    if (powerBank && powerBank->hasDetail())
+        powerBankObserver.observe(&powerBank->attentionRequested);
+#endif
 
     // Load persisted messages into RAM
     messageStore.loadFromFlash();
@@ -1096,6 +1097,30 @@ void Screen::forceDisplay(bool forceUiUpdate)
 
 static uint32_t lastScreenTransition;
 
+void Screen::applyQuarterTurns()
+{
+#if HAS_SCREEN_AUTO_ROTATE && USE_TFTDISPLAY
+    const int8_t turns = pendingQuarterTurns.exchange(-1);
+    if (turns < 0)
+        return;
+    auto *tft = static_cast<TFTDisplay *>(dispdev);
+    if (tft->getQuarterTurns() == turns)
+        return;
+    tft->setQuarterTurns(turns);
+    displayWidth = dispdev->width();
+    displayHeight = dispdev->height();
+    graphics::currentResolution = graphics::determineScreenResolution(displayHeight, displayWidth);
+    // Messages are wrapped to the old width
+    graphics::MessageRenderer::clearMessageCache();
+#if HAS_TOUCHSCREEN
+    // A finger down during the turn moved between frames: no swipe from it
+    if (touchScreenImpl1)
+        touchScreenImpl1->ignoreCurrentContact();
+#endif
+    setFastFramerate();
+#endif
+}
+
 int32_t Screen::runOnce()
 {
     // If we don't have a screen, don't ever spend any CPU for us.
@@ -1124,6 +1149,10 @@ int32_t Screen::runOnce()
 
         lastFrameIndex = currentFrameIndex;
     }
+
+#if HAS_SCREEN_AUTO_ROTATE && USE_TFTDISPLAY
+    applyQuarterTurns();
+#endif
 
     menuHandler::handleMenuSwitch(dispdev);
 
@@ -1533,6 +1562,18 @@ void Screen::setFrames(FrameFocus focus)
         indicatorIcons.push_back(icon_system);
         PUSH_FRAME_TITLE("System");
     }
+#if HAS_POWERBANK
+    if (powerBank && powerBank->hasDetail()) {
+        fsi.positions.powerBank = numframes;
+#if USE_POWER_BANK_GRAPHIC_PAGE
+        normalFrames[numframes++] = graphics::PowerBankPage::drawGraphicFrame;
+#else
+        normalFrames[numframes++] = graphics::PowerBankPage::drawFrame;
+#endif
+        indicatorIcons.push_back(icon_power_bank);
+        PUSH_FRAME_TITLE("Power");
+    }
+#endif
 #if !defined(DISPLAY_CLOCK_FRAME)
     if (!hiddenFrames.clock) {
         fsi.positions.clock = numframes;
@@ -2033,6 +2074,8 @@ void Screen::logFrameChange(const char *reason, uint8_t targetIdx)
         name = "nodelist_bearings";
     else if (targetIdx == p.system)
         name = "system";
+    else if (targetIdx == p.powerBank)
+        name = "powerBank";
     else if (targetIdx == p.gps)
         name = "gps";
     else if (targetIdx == p.lora)
@@ -2407,6 +2450,13 @@ int Screen::handleInputEvent(const InputEvent *event)
                            this->ui->getUiState()->currentFrame >= framesetInfo.positions.firstFavorite &&
                            this->ui->getUiState()->currentFrame <= framesetInfo.positions.lastFavorite) {
                     menuHandler::favoriteBaseMenu();
+                } else if ((this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_location ||
+                            this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_bearings) &&
+                           config.display.bearings_view_radar) {
+                    // Bearings/distance frame is being drawn as a radar - use the
+                    // radar-specific options menu (zoom, heading, favorites filter,
+                    // Tracking View picker).
+                    menuHandler::radarBearingsMenu();
                 } else if (this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_nodes ||
                            this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_location ||
                            this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_lastheard ||
@@ -2462,6 +2512,24 @@ bool Screen::isGamesFrameShown()
 {
     return framesetInfo.positions.games != 255 && ui && ui->getUiState()->currentFrame == framesetInfo.positions.games;
 }
+
+#if HAS_POWERBANK
+int Screen::handlePowerBankAttention(const PowerBank *)
+{
+    // Leave a menu, a banner or a module that holds the buttons alone; the press is ignored, not queued.
+    if (!ui || !showingNormalScreen || isInteractionBusy() || NotificationRenderer::isOverlayBannerShowing() ||
+        menuHandler::menuQueue != menuHandler::MenuNone || framesetInfo.positions.powerBank == 255)
+        return 0;
+    powerFSM.trigger(EVENT_INPUT); // turns the screen on, or restarts its timeout so the page stays up
+    ui->switchToFrame(framesetInfo.positions.powerBank);
+#ifdef USERPREFS_UI_TEST_LOG
+    logFrameChange("powerbank", framesetInfo.positions.powerBank);
+#endif
+    lastScreenTransition = millis();
+    setFastFramerate();
+    return 0;
+}
+#endif
 
 void Screen::showHomeFrame()
 {
