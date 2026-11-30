@@ -2415,6 +2415,69 @@ static void test_ownSettingsOffer_whileSwitched_keepsHomeEdit(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(9, config.lora.channel_num, "the restore must keep the edit too");
 }
 
+/**
+ * A multi-target run switches twice before it restores. An operator edit made between the two switches must survive:
+ * the second switch adopts it as home, so neither the restore nor homeLoraConfig() puts the pre-edit value back.
+ */
+static void test_beaconSwitch_secondSwitch_keepsHomeEdit(void)
+{
+    resetConfigUS();
+    config.lora.channel_num = 4; // the home pin
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+
+    ReentrantRadioInterface radio;
+    meshtastic_MeshPacket first = meshtastic_MeshPacket_init_zero;
+    first.id = 0x5EED00B1;
+    meshtastic_MeshPacket second = meshtastic_MeshPacket_init_zero;
+    second.id = 0x5EED00B2;
+    MeshBeaconModule::setTargetRadioSettings(&first, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
+    MeshBeaconModule::setTargetRadioSettings(&second, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, 0, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
+
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &first));
+    config.lora.channel_num = 9; // an operator edit while the first switch holds the radio
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &second));
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(9, MeshBeaconModule::homeLoraConfig().channel_num,
+                                     "the edit must read as home during the second switch");
+
+    MeshBeaconModule::clearTargetRadioSettings(&first);
+    MeshBeaconModule::clearTargetRadioSettings(&second);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(9, config.lora.channel_num, "the restore must keep the edit");
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+}
+
+/**
+ * A blank-named primary is named after the home preset, also while a beacon switch holds the radio on a target's
+ * preset. Otherwise the offer's own slot is hashed from the target's name, and a slot the receiver would derive
+ * anyway (US LongFast, slot 20) goes on the air as if it were pinned.
+ */
+static void test_ownSettingsOffer_whileSwitched_usesHomeName(void)
+{
+    resetConfigUS();
+    installTestPrimaryChannel("", kHomePsk, sizeof(kHomePsk));
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.flags = MESH_BEACON_FLAG_OFFER_OWN_SETTINGS;
+
+    ReentrantRadioInterface radio;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0x5EED00B3;
+    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt));
+
+    meshtastic_MeshBeacon b = meshtastic_MeshBeacon_init_zero;
+    MeshBeaconModule::fillOffer(b, moduleConfig.mesh_beacon);
+    TEST_ASSERT_TRUE(b.has_offer_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, b.offer_preset);
+    TEST_ASSERT_FALSE_MESSAGE(b.has_offer_frequency_slot, "the home slot is derivable, so it must not be sent mid-switch");
+
+    MeshBeaconModule::clearTargetRadioSettings(&pkt);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+}
+
 /** A received custom offer is kept for the client: its modem and its override frequency. */
 static void test_listener_storesCustomOffer(void)
 {
@@ -2911,6 +2974,8 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_ownSettingsOffer_rebuildsCacheWithoutConfigWrite);
     RUN_TEST(test_ownSettingsOffer_whileSwitched_usesHomeSettings);
     RUN_TEST(test_ownSettingsOffer_whileSwitched_keepsHomeEdit);
+    RUN_TEST(test_beaconSwitch_secondSwitch_keepsHomeEdit);
+    RUN_TEST(test_ownSettingsOffer_whileSwitched_usesHomeName);
     RUN_TEST(test_listener_storesCustomOffer);
     RUN_TEST(test_adminValidation_clampsForAdminBudget);
     RUN_TEST(test_adminValidation_frequencySlots);

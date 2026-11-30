@@ -381,7 +381,10 @@ void MeshBeaconModule::fillOwnSettingsOffer(meshtastic_MeshBeacon &beacon)
         beacon.offer_override_frequency = lora.override_frequency;
         return;
     }
-    const uint32_t slot = RadioInterface::resolveFrequencySlot(lora, channels.getName(channels.getPrimaryIndex()));
+    // A blank primary is named after the home preset; channels.getName() would read the target's mid-switch.
+    char homeName[sizeof(meshtastic_ChannelSettings::name)];
+    beaconChannelName(channels.getByIndex(channels.getPrimaryIndex()).settings, lora.modem_preset, homeName, lora.use_preset);
+    const uint32_t slot = RadioInterface::resolveFrequencySlot(lora, homeName);
     // A receiver can derive a preset mesh's slot from the offered name, but never a custom mesh's.
     bool sendSlot = !lora.use_preset;
     if (!sendSlot) {
@@ -548,6 +551,19 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
             originalBandwidth = config.lora.bandwidth;
             originalUsePreset = config.lora.use_preset;
             switchDepth = 0;
+        } else if (switchApplied) {
+            // A second switch before the restore: adopt a home edit made since the first, as the restore would keep it.
+            const auto adopt = [](auto &home, auto live, auto installed) {
+                if (live != installed)
+                    home = live;
+            };
+            adopt(originalModemPreset, config.lora.modem_preset, switchedTo.preset);
+            adopt(originalLoraChannel, config.lora.channel_num, switchedTo.slot);
+            adopt(originalRegion, config.lora.region, switchedTo.region);
+            adopt(originalOverrideFrequency, config.lora.override_frequency, switchedTo.overrideFrequency);
+            adopt(originalTxPower, config.lora.tx_power, switchedTo.txPower);
+            adopt(originalBandwidth, config.lora.bandwidth, switchedTo.bandwidth);
+            adopt(originalUsePreset, config.lora.use_preset, switchedTo.usePreset);
         }
         switchDepth++;
         switchApplied = false; // config.lora is about to change; switchedTo does not describe this switch yet
