@@ -266,8 +266,39 @@ uint32_t MeshBeaconModule::offerFrequencySlot(const meshtastic_ModuleConfig_Mesh
     return RadioInterface::resolveFrequencySlot(probe, name);
 }
 
+meshtastic_Config_LoRaConfig MeshBeaconModule::homeLoraConfig()
+{
+    meshtastic_Config_LoRaConfig lora = config.lora;
+    if (radioSwitched) { // the switch's restore puts exactly these back
+        lora.modem_preset = originalModemPreset;
+        lora.channel_num = originalLoraChannel;
+        lora.region = originalRegion;
+        lora.override_frequency = originalOverrideFrequency;
+        lora.tx_power = originalTxPower;
+        lora.bandwidth = originalBandwidth;
+        lora.use_preset = originalUsePreset;
+    }
+    return lora;
+}
+
+// The whole channel, centre +/- half the bandwidth, inside the region's band.
+static bool overrideFrequencyInBand(const meshtastic_Config_LoRaConfig &lora)
+{
+    const RegionInfo *r = getRegion(lora.region);
+    if (r->code == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
+        return false;
+    const float bwKHz =
+        lora.use_preset ? modemPresetToBwKHz(lora.modem_preset, r->wideLora) : clampBandwidthKHz(bwCodeToKHz(lora.bandwidth));
+    const float half = bwKHz / 2000;
+    return lora.override_frequency - half >= r->freqStart && lora.override_frequency + half <= r->freqEnd;
+}
+
 bool MeshBeaconModule::offerSlotUsable(const meshtastic_ModuleConfig_MeshBeaconConfig &bcfg)
 {
+    if (bcfg.flags & MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS) {
+        const meshtastic_Config_LoRaConfig lora = homeLoraConfig();
+        return lora.override_frequency == 0 || overrideFrequencyInBand(lora);
+    }
     if (!bcfg.has_broadcast_offer_frequency_slot || bcfg.broadcast_offer_frequency_slot == 0)
         return true;
     meshtastic_Config_LoRaConfig probe = config.lora;
@@ -297,8 +328,14 @@ void MeshBeaconModule::fillOffer(meshtastic_MeshBeacon &beacon, const meshtastic
         // not a security boundary.  Operators who want a private channel must
         // distribute the PSK out-of-band and leave offer_channel unset.
     }
-    beacon.has_offer_preset = bcfg.has_broadcast_offer_preset;
-    beacon.offer_preset = bcfg.broadcast_offer_preset;
+    if (bcfg.flags & MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS) {
+        fillRadioOffer(beacon);
+        return;
+    }
+    if (bcfg.has_broadcast_offer_preset) {
+        beacon.has_offer_preset = true;
+        beacon.offer_preset = bcfg.broadcast_offer_preset;
+    }
     beacon.offer_region = bcfg.broadcast_offer_region;
 
     // Spend bytes on a slot only where a receiver could not work it out from what the offer already says.
@@ -307,6 +344,43 @@ void MeshBeaconModule::fillOffer(meshtastic_MeshBeacon &beacon, const meshtastic
     if (advertised != derived) {
         beacon.has_offer_frequency_slot = true;
         beacon.offer_frequency_slot = advertised;
+    }
+}
+
+void MeshBeaconModule::fillRadioOffer(meshtastic_MeshBeacon &beacon)
+{
+    const meshtastic_Config_LoRaConfig lora = homeLoraConfig();
+    beacon.offer_region = lora.region;
+    if (lora.use_preset) {
+        beacon.has_offer_preset = true;
+        beacon.offer_preset = lora.modem_preset;
+    } else {
+        beacon.has_offer_custom_modem = true;
+        beacon.offer_custom_modem.bandwidth = lora.bandwidth;
+        beacon.offer_custom_modem.spread_factor = lora.spread_factor;
+        beacon.offer_custom_modem.coding_rate = lora.coding_rate;
+    }
+
+    // The nominal frequency only: frequency_offset corrects this radio's own crystal, not the mesh's.
+    if (lora.override_frequency != 0) {
+        beacon.has_offer_override_frequency = true;
+        beacon.offer_override_frequency = lora.override_frequency;
+        return;
+    }
+    const uint32_t slot = RadioInterface::resolveFrequencySlot(lora, channels.getName(channels.getPrimaryIndex()));
+    // A receiver can derive a preset mesh's slot from the offered name, but never a custom mesh's.
+    bool send = !lora.use_preset;
+    if (!send) {
+        char name[sizeof(meshtastic_ChannelSettings::name)] = "";
+        if (beacon.has_offer_channel)
+            beaconChannelName(beacon.offer_channel, lora.modem_preset, name);
+        meshtastic_Config_LoRaConfig probe = lora;
+        probe.channel_num = 0;
+        send = slot != RadioInterface::resolveFrequencySlot(probe, name);
+    }
+    if (send) {
+        beacon.has_offer_frequency_slot = true;
+        beacon.offer_frequency_slot = slot;
     }
 }
 
@@ -340,6 +414,18 @@ void MeshBeaconModule::sanitizeConfig(meshtastic_ModuleConfig_MeshBeaconConfig &
     // 0 means unset/use default.
     if (bcfg.broadcast_interval_secs != 0 && bcfg.broadcast_interval_secs < default_mesh_beacon_min_broadcast_interval_secs)
         bcfg.broadcast_interval_secs = default_mesh_beacon_min_broadcast_interval_secs;
+    if (bcfg.broadcast_interval_secs > default_mesh_beacon_max_broadcast_interval_secs)
+        bcfg.broadcast_interval_secs = default_mesh_beacon_max_broadcast_interval_secs;
+    // Bounded so the config always fits a PKC remote-admin response.
+    bcfg.flags &= MESH_BEACON_FLAG_LISTEN_ENABLED | MESH_BEACON_FLAG_BROADCAST_ENABLED | MESH_BEACON_FLAG_LEGACY_SPLIT |
+                  MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS;
+    // A node's own copy of a channel, not the channel a listener joins; use_aead stays, joiners need it.
+    if (bcfg.has_broadcast_offer_channel) {
+        bcfg.broadcast_offer_channel.id = 0;
+        bcfg.broadcast_offer_channel.channel_num = 0;
+        bcfg.broadcast_offer_channel.has_module_settings = false;
+        bcfg.broadcast_offer_channel.module_settings = meshtastic_ModuleSettings_init_zero;
+    }
 
     // Region before preset, so a bad region cannot reject a good preset.
     if (bcfg.broadcast_offer_region != meshtastic_Config_LoRaConfig_RegionCode_UNSET &&
@@ -600,7 +686,8 @@ void MeshBeaconBroadcastModule::sendBeacon()
     uint32_t derivedOfferSlot = 0;
     const bool offerSlotOnAir =
         bcfg.has_broadcast_offer_frequency_slot && offerFrequencySlot(bcfg, &derivedOfferSlot) != derivedOfferSlot;
-    const bool hasRadioContent = (bcfg.has_broadcast_offer_preset || bcfg.has_broadcast_offer_channel || offerSlotOnAir ||
+    const bool hasRadioContent = ((bcfg.flags & MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS) || bcfg.has_broadcast_offer_preset ||
+                                  bcfg.has_broadcast_offer_channel || offerSlotOnAir ||
                                   (bcfg.broadcast_offer_region != meshtastic_Config_LoRaConfig_RegionCode_UNSET)) &&
                                  offerSlotUsable(bcfg);
 
@@ -645,7 +732,8 @@ void MeshBeaconBroadcastModule::sendBeacon()
         if (offerSize == 0)
             LOG_WARN("Beacon: offer encode failed, skip");
     }
-    if (sendCombined && payloadCacheDirty)
+    // The radio's own settings can change without a beacon config write, so that offer is rebuilt every time.
+    if (sendCombined && (payloadCacheDirty || (bcfg.flags & MESH_BEACON_FLAG_OFFER_RADIO_SETTINGS)))
         rebuildCache();
 
     // ── Per-target loop ──────────────────────────────────────────────────────
@@ -886,8 +974,9 @@ bool MeshBeaconListenerModule::wantPacket(const meshtastic_MeshPacket *p)
 
 bool MeshBeaconListenerModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_MeshBeacon *b)
 {
-    const bool hasOfferContent = b && (b->has_offer_channel || b->offer_region != meshtastic_Config_LoRaConfig_RegionCode_UNSET ||
-                                       b->has_offer_preset || b->has_offer_frequency_slot);
+    const bool hasOfferContent =
+        b && (b->has_offer_channel || b->offer_region != meshtastic_Config_LoRaConfig_RegionCode_UNSET || b->has_offer_preset ||
+              b->has_offer_frequency_slot || b->has_offer_custom_modem || b->has_offer_override_frequency);
     const pb_size_t msgLen = b ? (pb_size_t)strnlen(b->message, sizeof(b->message) - 1) : 0;
     const bool hasText = msgLen > 0;
     if (!b || (!hasText && !hasOfferContent))
@@ -910,12 +999,18 @@ bool MeshBeaconListenerModule::handleReceivedProtobuf(const meshtastic_MeshPacke
         if (b->has_offer_channel)
             lastReceivedOffer.channel = b->offer_channel;
         lastReceivedOffer.region = b->offer_region;
+        lastReceivedOffer.has_preset = b->has_offer_preset;
         lastReceivedOffer.preset = b->offer_preset;
+        lastReceivedOffer.has_custom_modem = b->has_offer_custom_modem;
+        lastReceivedOffer.custom_modem = b->has_offer_custom_modem ? b->offer_custom_modem : meshtastic_CustomModem{};
         lastReceivedOffer.has_frequency_slot = b->has_offer_frequency_slot;
         lastReceivedOffer.frequency_slot = b->has_offer_frequency_slot ? b->offer_frequency_slot : 0;
+        lastReceivedOffer.has_override_frequency = b->has_offer_override_frequency;
+        lastReceivedOffer.override_frequency = b->has_offer_override_frequency ? b->offer_override_frequency : 0;
         lastReceivedOffer.received_at =
             getValidTime(RTCQualityFromNet); // 0 if no RTC fix yet - consumers must not treat 0 as valid
-        LOG_INFO("Beacon: stored offer from 0x%08x (preset=%d)", mp.from, b->offer_preset);
+        LOG_INFO("Beacon: stored offer from 0x%08x (preset=%d custom=%d)", mp.from,
+                 lastReceivedOffer.has_preset ? (int)lastReceivedOffer.preset : -1, lastReceivedOffer.has_custom_modem);
     }
 
     notifyObservers(&mp);
