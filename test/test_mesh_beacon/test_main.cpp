@@ -504,19 +504,26 @@ static void test_adminValidation_intervalTooLow_isClamped(void)
 }
 
 /**
- * Verify an interval above the minimum is stored as-is without modification.
- * Important to confirm the clamp is one-sided (lower bound only, no upper bound enforced).
+ * Verify an interval above the minimum is kept up to the 7-day cap, and clamped to the cap above it.
+ * Important to confirm the one-sided lower clamp is bounded, so a stored interval always fits the
+ * remote-admin budget.
  */
-static void test_adminValidation_intervalTooHigh_isPreserved(void)
+static void test_adminValidation_intervalTooHigh_isCapped(void)
 {
     resetConfig();
 
     meshtastic_ModuleConfig_MeshBeaconConfig bcfg = meshtastic_ModuleConfig_MeshBeaconConfig_init_zero;
-    bcfg.broadcast_interval_secs = 999999;
+    bcfg.broadcast_interval_secs = 86400; // one day: inside the cap
 
     testAdmin->handleSetModuleConfig(makeBeaconModuleConfig(bcfg));
 
-    TEST_ASSERT_EQUAL_UINT32(999999, moduleConfig.mesh_beacon.broadcast_interval_secs);
+    TEST_ASSERT_EQUAL_UINT32(86400, moduleConfig.mesh_beacon.broadcast_interval_secs);
+
+    bcfg.broadcast_interval_secs = 999999; // above the 7-day cap
+
+    testAdmin->handleSetModuleConfig(makeBeaconModuleConfig(bcfg));
+
+    TEST_ASSERT_EQUAL_UINT32(default_mesh_beacon_max_broadcast_interval_secs, moduleConfig.mesh_beacon.broadcast_interval_secs);
 }
 
 /**
@@ -2663,7 +2670,7 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_adminValidation_targetChannelIndexInRange_isPreserved);
     RUN_TEST(test_adminValidation_messageTooLong_isTruncatedToField);
     RUN_TEST(test_adminValidation_intervalTooLow_isClamped);
-    RUN_TEST(test_adminValidation_intervalTooHigh_isPreserved);
+    RUN_TEST(test_adminValidation_intervalTooHigh_isCapped);
     RUN_TEST(test_adminValidation_intervalZero_isNotClamped);
     RUN_TEST(test_adminValidation_longFastOfferPreset_isPreserved);
     RUN_TEST(test_adminValidation_validSave_invalidatesCache);
