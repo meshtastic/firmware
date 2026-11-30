@@ -2438,6 +2438,58 @@ void test_store_stamps_the_time_basis_of_each_row()
     TEST_ASSERT_EQUAL_UINT32(0, ageRow.ageMargin);
 }
 
+// Each basis ages through rowAge with the same fixed margin, and its estimate_epoch is the clock
+// minus the row's age: an epoch row keeps its stamp, an uptime row counts from this boot, and an
+// age row adds its age at boot to this boot's uptime.
+void test_store_row_age_margin_and_estimate_for_each_basis()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t UPTIME_S = 5000;
+    constexpr uint32_t EPOCH_AGE_S = 600;
+    constexpr uint32_t UPTIME_AGE_S = 1200;
+    constexpr uint32_t BOOT_AGE_S = 5500;
+
+    setTestClock(RTCQualityNTP, EPOCH, UPTIME_S);
+    recreateModule();
+    ingestAtRx(TEXT_ID, "epoch age", EPOCH - EPOCH_AGE_S);
+
+    setTestClock(RTCQualityNone, 0, UPTIME_S);
+    ingestAtRx(TEXT_ID + 1, "uptime age", UPTIME_S - UPTIME_AGE_S);
+    recoverAtAge(TEXT_ID + 2, "boot age", BOOT_AGE_S);
+    setTestClock(RTCQualityNTP, EPOCH, UPTIME_S);
+
+    StoredRow epochRow;
+    StoredRow uptimeRow;
+    StoredRow ageRow;
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, epochRow));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, uptimeRow));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 2, ageRow));
+
+    const SfppStore::RowAge epochAge = testSfpp->testStore().rowAge(
+        SfppStore::RowTime{epochRow.rxTime, epochRow.timeBasis, epochRow.bootId, epochRow.ageMargin});
+    TEST_ASSERT_EQUAL_UINT32(EPOCH_AGE_S, epochAge.age);
+    TEST_ASSERT_EQUAL_UINT32(kTimeMarginS, epochAge.margin);
+    TEST_ASSERT_TRUE(epochAge.has_epoch);
+    TEST_ASSERT_TRUE(epochAge.has_reference);
+    TEST_ASSERT_EQUAL_UINT32(EPOCH - EPOCH_AGE_S, epochAge.estimate_epoch);
+
+    const SfppStore::RowAge uptimeAge = testSfpp->testStore().rowAge(
+        SfppStore::RowTime{uptimeRow.rxTime, uptimeRow.timeBasis, uptimeRow.bootId, uptimeRow.ageMargin});
+    TEST_ASSERT_EQUAL_UINT32(UPTIME_AGE_S, uptimeAge.age);
+    TEST_ASSERT_EQUAL_UINT32(kTimeMarginS, uptimeAge.margin);
+    TEST_ASSERT_FALSE(uptimeAge.has_epoch);
+    TEST_ASSERT_TRUE(uptimeAge.has_reference);
+    TEST_ASSERT_EQUAL_UINT32(EPOCH - UPTIME_AGE_S, uptimeAge.estimate_epoch);
+
+    const SfppStore::RowAge bootAge =
+        testSfpp->testStore().rowAge(SfppStore::RowTime{ageRow.rxTime, ageRow.timeBasis, ageRow.bootId, ageRow.ageMargin});
+    TEST_ASSERT_EQUAL_UINT32(BOOT_AGE_S, bootAge.age);
+    TEST_ASSERT_EQUAL_UINT32(kTimeMarginS, bootAge.margin);
+    TEST_ASSERT_FALSE(bootAge.has_epoch);
+    TEST_ASSERT_TRUE(bootAge.has_reference);
+    TEST_ASSERT_EQUAL_UINT32(EPOCH - BOOT_AGE_S, bootAge.estimate_epoch);
+}
+
 // --- row cap ---
 
 // The owner's cap keeps the newest rows and evicts the oldest first.
@@ -3049,6 +3101,7 @@ void setup()
     RUN_TEST(test_age_at_the_retention_plus_margin_bound);
     RUN_TEST(test_store_rows_across_time_bases_and_settled_reasons);
     RUN_TEST(test_store_stamps_the_time_basis_of_each_row);
+    RUN_TEST(test_store_row_age_margin_and_estimate_for_each_basis);
     RUN_TEST(test_row_cap_evicts_the_oldest_rows);
     RUN_TEST(test_row_cap_is_off_by_default);
     RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
