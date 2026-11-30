@@ -21,116 +21,6 @@
 #include <utility>
 #include <vector>
 
-// Listings assembled at once, and how long a partial one is kept.
-static constexpr size_t kListingsMax = 4;
-static constexpr uint32_t kListingStaleMs = 5 * 60 * 1000;
-// Short IDs one collision probe may hold open; a larger shared set is quarantined without one.
-static constexpr size_t kProbeMax = 64;
-
-namespace
-{
-void formatRootHex(const uint8_t *root, size_t len, char out[9])
-{
-    const size_t n = len < 4 ? len : 4;
-    for (size_t i = 0; i < n; i++)
-        snprintf(out + 2 * i, 3, "%02x", (unsigned)root[i]);
-    out[2 * n] = '\0';
-}
-
-// The in-memory scope of a frame: its root picks the channel it goes out on.
-void copyScopeRoot(const uint8_t *root, size_t rootLen, sfppsr::Scope &scope, uint32_t bucket)
-{
-    scope = sfppsr::Scope();
-    size_t n = rootLen;
-    if (n > sizeof(scope.rootPrefix))
-        n = sizeof(scope.rootPrefix);
-    if (n > rootLen)
-        n = rootLen;
-    scope.rootPrefixLen = n;
-    memcpy(scope.rootPrefix, root, n);
-    scope.bucket = bucket;
-}
-
-// The elapsed-time window an advert covers, and the sketch capacity that follows its writes.
-static uint32_t configuredRetentionHours()
-{
-    uint32_t hours = portduino_config.sfpp_retention_hours;
-    if (hours < 1)
-        hours = 1;
-    if (hours > 72)
-        hours = 72;
-    return hours;
-}
-
-static uint32_t configuredWindowHours()
-{
-    const uint32_t retention = configuredRetentionHours();
-    uint32_t hours = portduino_config.sfpp_window_hours;
-    if (hours < 1)
-        hours = 1;
-    if (hours > retention)
-        hours = retention;
-    return hours;
-}
-
-// The age interval a window comparison uses. With an epoch clock the interval is anchored to the
-// current 300 s quantum so two archives compare the same absolute set; without one it stays relative.
-struct AgeWindow {
-    uint32_t windowS;
-    uint32_t marginS;
-};
-static constexpr uint32_t kWindowQuantumS = 300;
-
-// shift -1 anchors to the previous quantum and +1 to the next, for an advert that crossed a boundary.
-static AgeWindow windowAges(const SfppClock &clock, uint32_t windowS, uint32_t marginS, int shift = 0)
-{
-    if (windowS <= marginS)
-        return {windowS, 0};
-    const uint32_t now = clock.wallNowS();
-    if (now == 0)
-        return {windowS - marginS, marginS};
-    const int64_t offset = (int64_t)(now % kWindowQuantumS) - (int64_t)shift * kWindowQuantumS;
-    const int64_t nearS = std::max<int64_t>(0, offset + marginS);
-    const int64_t farS = std::max<int64_t>(nearS, offset + windowS - marginS);
-    return {(uint32_t)farS, (uint32_t)nearS};
-}
-
-// The window a peer declared in its advert scope, decoded from the retention and eighths.
-static uint32_t peerWindowSeconds(const sfppsr::AdvertScope &scope)
-{
-    uint32_t retention = scope.retentionHours;
-    if (retention < 1)
-        retention = configuredRetentionHours();
-    if (retention > 72)
-        retention = 72;
-    uint32_t hours = retention;
-    if (scope.windowEighths != 0) {
-        hours = ((uint32_t)scope.windowEighths * retention + 7) / 8;
-        if (hours < 1)
-            hours = 1;
-        if (hours > retention)
-            hours = retention;
-    }
-    return hours * 60 * 60;
-}
-
-// Window-aware: at least the window's own count up to the signed ceiling, so a quiet archive with a large window
-// still advertises a sketch that can carry a real difference. Write-driven is the older rule.
-static uint32_t advertCapacity(uint32_t writes, uint32_t windowCount)
-{
-    uint32_t capacity = (writes * 3 + 1) / 2; // ceil(1.5 x writes)
-    const uint32_t ceiling = (uint32_t)sfppsr::maxAdvertCapacity();
-    if (portduino_config.sfpp_window_capacity)
-        capacity = std::max(writes, std::min<uint32_t>(windowCount, ceiling));
-    if (capacity < 4)
-        capacity = 4;
-    if (capacity > ceiling)
-        capacity = ceiling;
-    return capacity;
-}
-
-} // namespace
-
 // --- Arm C: detector + short-ID enumeration ---
 
 void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes,
@@ -424,7 +314,8 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
             enumSketchSkips++;
             LOG_INFO("SFPP-ENUM sketch_decode result=skipped peer=0x%08x own=%u capacity=%u", mp.from, own, capacity);
         }
-        if (gap <= capacity && !knownOver && noteSketchHoles(advert, peerLocal, root, mp.from, window.windowS, window.marginS))
+        if (gap <= capacity && !knownOver &&
+            puller_.noteAdvertDifference(advert, peerLocal, root, mp.from, window.windowS, window.marginS))
             return;
     }
 
@@ -438,59 +329,6 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     }
     if (ledger_.noteHole(root, sfppledger::HoleLedger::kListingId, mp.from, 0, clock_.monoNowMs()))
         setIntervalFromNow(10);
-}
-
-bool StoreForwardPlusPlusModule::noteSketchHoles(const sfppsr::Advert &advert, sfppsr::BucketSummary &local, const uint8_t *root,
-                                                 NodeNum peer, uint32_t windowS, uint32_t marginS)
-{
-    char rootHex[9];
-    formatRootHex(root, SFPP_HASH_SIZE, rootHex);
-    auto logDecode = [&](const char *result, size_t decoded, size_t promoted, size_t missing) {
-        LOG_INFO("SFPP-ENUM sketch_decode result=%s root=%s capacity=%u decoded=%u promoted=%u missing=%u", result, rootHex,
-                 (unsigned)advert.sketch.capacity(), (unsigned)decoded, (unsigned)promoted, (unsigned)missing);
-    };
-
-    std::vector<pinsketch::Element> difference;
-    if (!local.difference(advert.sketch, difference)) {
-        logDecode("fail", 0, 0, 0);
-        return false;
-    }
-
-    std::vector<pinsketch::Element> advertised;
-    store_.collectWindowIds(root, SFPP_HASH_SIZE, windowS, marginS, advertised, nullptr, true);
-    std::sort(advertised.begin(), advertised.end());
-    advertised.erase(std::unique(advertised.begin(), advertised.end()), advertised.end());
-    std::vector<pinsketch::Element> own;
-    store_.collectWindowKnownIds(root, SFPP_HASH_SIZE, windowS, marginS, own);
-    std::sort(own.begin(), own.end());
-    own.erase(std::unique(own.begin(), own.end()), own.end());
-
-    // The decoded set is the symmetric difference of the two advertised sets; the peer's side of it,
-    // less what we already know (settled or held as a hole), is what to fetch.
-    std::vector<pinsketch::Element> peerOnly;
-    std::set_difference(difference.begin(), difference.end(), advertised.begin(), advertised.end(), std::back_inserter(peerOnly));
-    std::vector<pinsketch::Element> missing;
-    std::set_difference(peerOnly.begin(), peerOnly.end(), own.begin(), own.end(), std::back_inserter(missing));
-
-    // Cheap cardinality check: a wrong over-capacity decode names IDs the peer does not hold, and
-    // its own-only and peer-only counts will not reconstruct the advertised count.
-    const size_t ownOnly = difference.size() - peerOnly.size();
-    if (ownOnly > local.count() || advert.count != local.count() - (uint32_t)ownOnly + (uint32_t)peerOnly.size()) {
-        logDecode("bad_checksum", difference.size(), 0, missing.size());
-        return false;
-    }
-    notePeerDifference(peer, root, (uint32_t)difference.size());
-
-    // A peer ID we already hold in scratch needs no fetch; promote it into the store.
-    const size_t missingBefore = missing.size();
-    promoteScratchMatches(root, sfppsr::kWholeSetBucket, missing);
-    const uint32_t nowMs = clock_.monoNowMs();
-    for (pinsketch::Element id : missing)
-        ledger_.noteHole(root, id, peer, 0, nowMs);
-    logDecode("ok", difference.size(), missingBefore - missing.size(), missing.size());
-    if (!missing.empty())
-        setIntervalFromNow(10);
-    return true;
 }
 
 void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -508,199 +346,9 @@ void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &
     if (list.frameTotal == 0 || list.frameIndex >= list.frameTotal)
         return;
 
-    const uint32_t nowMs = clock_.monoNowMs();
-    PullRequest *pull = pullFrom(root, mp.from, true);
-    if (pull) {
-        pull->rx++;
-        pull->rxBytes += mp.decoded.payload.size;
-        notePullProgress(*pull, mp.from, root);
-        noteInboundReply(mp.from);
-    }
     logEnum("rx", "enum_prov", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), list.frameIndex,
             list.frameTotal);
-
-    ListingAssembly *page = nullptr;
-    for (auto &entry : listings_) {
-        if (entry.peer == mp.from && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
-            page = &entry;
-            break;
-        }
-    }
-    if (page && (page->total != list.frameTotal || clock_.elapsed(page->heardMs, kListingStaleMs))) {
-        // A different framing or a stale record restarts the assembly.
-        page->total = list.frameTotal;
-        page->seenCount = 0;
-        memset(page->seen, 0, sizeof(page->seen));
-        page->ids.clear();
-        page->ages.clear();
-    }
-    if (!page) {
-        if (listings_.size() >= kListingsMax)
-            listings_.erase(listings_.begin());
-        ListingAssembly entry = {};
-        memcpy(entry.root, root, SFPP_HASH_SIZE);
-        entry.peer = mp.from;
-        entry.total = list.frameTotal;
-        listings_.push_back(entry);
-        page = &listings_.back();
-    }
-    page->heardMs = nowMs;
-    if (page->seen[list.frameIndex])
-        return;
-    page->seen[list.frameIndex] = true;
-    page->seenCount++;
-    page->ids.insert(page->ids.end(), list.ids.begin(), list.ids.end());
-    page->ages.insert(page->ages.end(), list.ids.size(), list.youngestAgeS);
-    if (page->seenCount < page->total)
-        return;
-
-    std::vector<pinsketch::Element> listed = std::move(page->ids);
-    const std::vector<uint32_t> ages = std::move(page->ages);
-    listings_.erase(listings_.begin() + (page - listings_.data()));
-
-    // A completed listing from a source fills the listing hole, ours or overheard.
-    const sfppledger::Hole *hole = ledger_.find(root, sfppledger::HoleLedger::kListingId);
-    if (hole && hole->state != sfppledger::HoleState::Quarantined) {
-        for (const auto &source : hole->sources)
-            if (source.peer == mp.from) {
-                ledger_.filled(root, sfppledger::HoleLedger::kListingId);
-                break;
-            }
-    }
-    const bool answeredUs = pull != nullptr;
-    onListingComplete(root, mp.from, listed, ages, answeredUs);
-    if (answeredUs) {
-        for (size_t i = 0; i < pulls_.size(); i++)
-            if (pulls_[i].listing && pulls_[i].peer == mp.from && memcmp(pulls_[i].root, root, SFPP_HASH_SIZE) == 0) {
-                endPull(i, "listed");
-                break;
-            }
-    }
-}
-
-void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed,
-                                                   const std::vector<uint32_t> &ages, bool answeredUs)
-{
-    std::vector<std::pair<pinsketch::Element, uint32_t>> listedAge;
-    for (size_t i = 0; i < listed.size() && i < ages.size(); i++)
-        listedAge.push_back({listed[i], ages[i]});
-    std::sort(listedAge.begin(), listedAge.end());
-    auto ageOf = [&](pinsketch::Element id) {
-        auto it = std::lower_bound(listedAge.begin(), listedAge.end(), std::make_pair(id, (uint32_t)0));
-        uint32_t age = 0;
-        for (; it != listedAge.end() && it->first == id; ++it)
-            age = std::max(age, it->second); // every page's youngest age is a lower bound; take the tightest
-        return age;
-    };
-    std::sort(listed.begin(), listed.end());
-    listed.erase(std::unique(listed.begin(), listed.end()), listed.end());
-    const SharedWindow window = sharedWindowWith(peer, root);
-    std::vector<pinsketch::Element> own;
-    store_.collectWindowKnownIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, own);
-    std::sort(own.begin(), own.end());
-    own.erase(std::unique(own.begin(), own.end()), own.end());
-    std::vector<pinsketch::Element> missing;
-    std::set_difference(listed.begin(), listed.end(), own.begin(), own.end(), std::back_inserter(missing));
-    std::vector<pinsketch::Element> ownOnly;
-    std::set_difference(own.begin(), own.end(), listed.begin(), listed.end(), std::back_inserter(ownOnly));
-    notePeerDifference(peer, root, (uint32_t)(missing.size() + ownOnly.size()));
-    std::vector<PromotedRow> promoted;
-    promoteScratchMatches(root, sfppsr::kWholeSetBucket, missing, &promoted);
-
-    char rootHex[9];
-    formatRootHex(root, SFPP_HASH_SIZE, rootHex);
-    LOG_INFO("SFPP-ENUM listing root=%s peer=0x%08x ids=%u missing=%u answered=%d", rootHex, peer, (unsigned)listed.size(),
-             (unsigned)missing.size(), answeredUs ? 1 : 0);
-
-    const uint32_t nowMs = clock_.monoNowMs();
-    if (answeredUs) {
-        // A listing names what its sender can serve now. If it names an object this peer went quiet
-        // on and we quarantined, ask that source once more instead of excluding it for good.
-        for (pinsketch::Element id : listed) {
-            const sfppledger::Hole *hole = ledger_.find(root, id);
-            if (hole == nullptr || hole->state != sfppledger::HoleState::Quarantined)
-                continue;
-            for (const auto &source : hole->sources)
-                if (source.peer == peer) {
-                    ledger_.reviveQuarantinedOnSummary(root, id, nowMs);
-                    break;
-                }
-        }
-    }
-    if (!missing.empty()) {
-        if (!answeredUs) {
-            // An overheard listing only names another source for holes we already have: anyone can
-            // send one, so it must not open holes on every archive that hears it.
-            for (pinsketch::Element id : missing)
-                if (ledger_.find(root, id) != nullptr)
-                    ledger_.noteHole(root, id, peer, ageOf(id), nowMs);
-            return;
-        }
-        for (pinsketch::Element id : missing)
-            ledger_.noteHole(root, id, peer, ageOf(id), nowMs);
-        setIntervalFromNow(10);
-        return;
-    }
-    if (!answeredUs || listed.empty() || summaryMatchesPeer(root, peer))
-        return;
-    // A listed ID we know only as settled or as a content-less hole is a known difference, not a
-    // hidden second object behind a shared ID.
-    std::vector<pinsketch::Element> advertised;
-    store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, advertised, nullptr, true);
-    std::sort(advertised.begin(), advertised.end());
-    advertised.erase(std::unique(advertised.begin(), advertised.end()), advertised.end());
-    // A listed ID we know only as settled or as a content-less hole is a known difference, but the
-    // advertised IDs beside it still need the collision probe.
-    std::vector<pinsketch::Element> probeList;
-    std::set_intersection(listed.begin(), listed.end(), advertised.begin(), advertised.end(), std::back_inserter(probeList));
-    if (probeList.empty())
-        return;
-    // Count objects, not unique short IDs: a hidden second object behind a shared ID still needs the
-    // probe. The peer is behind only when both sides carry one object per listed ID and it lists a
-    // strict subset of ours.
-    uint32_t peerObjects = (uint32_t)listed.size();
-    for (const auto &entry : enumPeerScopes) {
-        if (entry.peer == peer && entry.summaryKnown && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0) {
-            peerObjects = entry.advertCount;
-            break;
-        }
-    }
-    sfppsr::BucketSummary ownSummary(4);
-    store_.buildAdvertSummary(root, SFPP_HASH_SIZE, 4, window.windowS, window.marginS, ownSummary);
-    const bool peerHasHidden = peerObjects > listed.size();
-    const bool ownHasHidden = ownSummary.count() > advertised.size();
-    if (!peerHasHidden && !ownHasHidden && probeList.size() < advertised.size())
-        return;
-    if (!promoted.empty()) {
-        // A promotion the peer's checksum does not confirm is a collision: undo it and fetch the peer's object.
-        LOG_INFO("SFPP-ENUM promotion_undone root=%s peer=0x%08x rows=%u", rootHex, peer, (unsigned)promoted.size());
-        for (const auto &row : promoted) {
-            store_.deleteCanon(row.hash);
-            ledger_.noteHole(root, row.id, peer, 0, nowMs);
-        }
-        setIntervalFromNow(10);
-        return;
-    }
-
-    // Every listed ID is held but the checksum differs: a short ID may hide a second object. Ask for
-    // every object the shared IDs name; if the checksum still differs, the difference is quarantined.
-    if (probes_.size() + probeList.size() > kProbeMax) {
-        LOG_INFO("SFPP-ENUM collision_quarantined root=%s peer=0x%08x ids=%u (too many to probe)", rootHex, peer,
-                 (unsigned)probeList.size());
-        ledger_.noteHole(root, sfppledger::HoleLedger::kListingId, peer, 0, nowMs);
-        ledger_.strike(root, sfppledger::HoleLedger::kListingId, peer, nowMs);
-        return;
-    }
-    LOG_INFO("SFPP-ENUM collision_probe root=%s peer=0x%08x ids=%u", rootHex, peer, (unsigned)probeList.size());
-    for (pinsketch::Element id : probeList) {
-        ProbeId probe;
-        memcpy(probe.root, root, SFPP_HASH_SIZE);
-        probe.peer = peer;
-        probe.id = id;
-        probes_.push_back(probe);
-        ledger_.noteHole(root, id, peer, 0, nowMs);
-    }
-    setIntervalFromNow(10);
+    puller_.noteListingPage(mp, list, root);
 }
 
 // The class of a recovered original, decided by the receiver's own decrypt and XEdDSA check, exactly
@@ -825,14 +473,8 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
 
-    PullRequest *pull = pullFrom(root, mp.from, false);
-    if (pull) {
-        pull->rx++;
-        pull->rxBytes += mp.decoded.payload.size;
-        notePullProgress(*pull, mp.from, root);
-        // While we are pulling from this peer, a frame to any requester shows it is busy, not silent.
-        noteInboundReply(mp.from);
-    }
+    // While we are pulling from this peer, a frame to any requester shows it is busy, not silent.
+    const bool answeredPull = puller_.noteFrameProgress(mp.from, root, false, mp.decoded.payload.size);
 
     sfppsr::Scope logScope;
     copyScopeRoot(root, SFPP_HASH_SIZE, logScope, sfppsr::kWholeSetBucket);
@@ -852,12 +494,8 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
         !cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
         LOG_WARN("SFPP-ENUM refusing an object from 0x%08x that is not a text on this channel", mp.from);
         // Served to us by a source we asked: it is poisoned for every ID of that request.
-        if (pull && mp.to == nodeDB->getNodeNum()) {
-            const uint32_t nowMs = clock_.monoNowMs();
-            for (pinsketch::Element id : pull->ids)
-                ledger_.strike(root, id, mp.from, nowMs);
-            endPull((size_t)(pull - pulls_.data()), "poisoned");
-        }
+        if (answeredPull && mp.to == nodeDB->getNodeNum())
+            puller_.strikePull(mp.from, root, "poisoned");
         return;
     }
 
@@ -868,10 +506,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     const pinsketch::Element shortId = sfppsr::shortId(hash, sizeof(hash));
 
     // Filled by any source, wherever the frame was addressed.
-    NodeNum probePeer = 0;
-    for (const auto &probe : probes_)
-        if (probe.id == shortId && memcmp(probe.root, root, SFPP_HASH_SIZE) == 0)
-            probePeer = probe.peer;
+    const NodeNum probePeer = puller_.probePeerFor(root, shortId);
     uint8_t storedState = SfppStore::AuthStateActive;
     const bool hasStoredState = store_.canonState(hash, sizeof(hash), storedState);
     const bool upgradeCandidate = hasStoredState && storedState != SfppStore::AuthStateActive;
@@ -900,42 +535,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     }
     if (becameDeliverable)
         deliverRecovered(mp.channel, replay);
-    for (auto &entry : pulls_)
-        if (isNew && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0 &&
-            std::find(entry.ids.begin(), entry.ids.end(), shortId) != entry.ids.end())
-            entry.recovered++;
-
-    std::vector<pinsketch::Element> done;
-    if (probePeer != 0) {
-        // A probed ID may name several objects, so it stays open until the checksum agrees or the
-        // source goes quiet.
-        if (!summaryMatchesPeer(root, probePeer))
-            return;
-        for (const auto &probe : probes_)
-            if (probe.peer == probePeer && memcmp(probe.root, root, SFPP_HASH_SIZE) == 0)
-                done.push_back(probe.id);
-        for (pinsketch::Element id : done)
-            finishProbeId(root, probePeer, id);
-    } else {
-        ledger_.filled(root, shortId);
-        done.push_back(shortId);
-    }
-
-    for (size_t i = pulls_.size(); i-- > 0;) {
-        PullRequest &entry = pulls_[i];
-        if (entry.listing || memcmp(entry.root, root, SFPP_HASH_SIZE) != 0)
-            continue;
-        const size_t before = entry.ids.size();
-        for (pinsketch::Element id : done)
-            entry.ids.erase(std::remove(entry.ids.begin(), entry.ids.end(), id), entry.ids.end());
-        const uint32_t filled = (uint32_t)(before - entry.ids.size());
-        if (entry.peer == mp.from)
-            entry.fromPeer += filled;
-        else
-            entry.byOthers += filled;
-        if (before != 0 && entry.ids.empty())
-            endPull(i, "complete");
-    }
+    puller_.noteObjectStored(root, mp.from, shortId, isNew, probePeer);
 }
 
 // --- The pull side: the hole ledger schedules every request ---
@@ -1024,355 +624,12 @@ uint32_t StoreForwardPlusPlusModule::peerDrainMs(NodeNum peer, const uint8_t *ro
 
 // Frames from a peer while a pull to it is active, in the last window, with the same clock and
 // prune as the deadline. A frame addressed to another requester still shows the peer is busy.
-void StoreForwardPlusPlusModule::noteInboundReply(NodeNum from)
-{
-    const uint32_t nowMs = clock_.monoNowMs();
-    while (!recentReplyFrames.empty() && Throttle::deadlinePassedAt(nowMs, recentReplyFrames.front().atMs + kServeWindowMs))
-        recentReplyFrames.pop_front();
-    auto eraseOldestOf = [&](NodeNum peer) {
-        for (auto it = recentReplyFrames.begin(); it != recentReplyFrames.end(); ++it) {
-            if (it->from == peer) {
-                recentReplyFrames.erase(it);
-                return true;
-            }
-        }
-        return false;
-    };
-    // Keep each peer's own bounded history so a flood from one sender cannot push another's records
-    // out of the deque.
-    static constexpr size_t kPerPeerReplyFramesMax = (size_t)kServeReplyFrames * 2;
-    size_t mine = 0;
-    for (const auto &entry : recentReplyFrames)
-        if (entry.from == from)
-            mine++;
-    while (mine >= kPerPeerReplyFramesMax && eraseOldestOf(from))
-        mine--;
-    static constexpr size_t kRecentReplyFramesMax = 256;
-    while (recentReplyFrames.size() >= kRecentReplyFramesMax) {
-        if (!eraseOldestOf(from))
-            return; // full of other peers: drop this frame rather than evict their history
-    }
-    recentReplyFrames.push_back({from, nowMs});
-}
-
-// How long a peer's spent reply budget holds a fresh request back, even one too small to earn a
-// pause of its own: the oldest of the last window's frames has to age out before it can send more.
-uint32_t StoreForwardPlusPlusModule::replyWindowPauseMs(NodeNum peer, uint32_t nowMs) const
-{
-    uint32_t oldest = 0;
-    size_t count = 0;
-    bool have = false;
-    for (const auto &entry : recentReplyFrames) {
-        if (entry.from != peer || Throttle::deadlinePassedAt(nowMs, entry.atMs + kServeWindowMs))
-            continue;
-        count++;
-        if (!have || (int32_t)(entry.atMs - oldest) < 0) {
-            oldest = entry.atMs;
-            have = true;
-        }
-    }
-    if (count < kServeReplyFrames)
-        return 0;
-    const uint32_t rollMs = oldest + kServeWindowMs;
-    return Throttle::deadlinePassedAt(nowMs, rollMs) ? 0 : rollMs - nowMs;
-}
-
-// The whole reply at the declared pace, plus one serve-window pause for every full reply budget it
-// spans, plus any wait already owed from frames heard in the current window.
-uint32_t StoreForwardPlusPlusModule::pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const
-{
-    const uint32_t nowMs = clock_.monoNowMs();
-    const uint64_t paced = 2ull * (frames + 1) * peerDrainMs(peer, root) + kEnumRetryMs;
-    const uint64_t pauses = (uint64_t)(frames / kServeReplyFrames) * kServeWindowMs;
-    const uint64_t total = paced + pauses + replyWindowPauseMs(peer, nowMs);
-    return nowMs + (uint32_t)std::min<uint64_t>(total, INT32_MAX);
-}
-
-// A frame arrived: the next is due within two pacer slots, or after the serve window rolls over when
-// the server has sent us a whole reply budget in the last window.
-void StoreForwardPlusPlusModule::notePullProgress(PullRequest &pull, NodeNum peer, const uint8_t *root)
-{
-    const uint32_t nowMs = clock_.monoNowMs();
-    while (!pull.rxMs.empty() && Throttle::deadlinePassedAt(nowMs, pull.rxMs.front() + kServeWindowMs))
-        pull.rxMs.pop_front();
-    pull.rxMs.push_back(nowMs);
-    uint32_t pauseMs = 0;
-    if (pull.rxMs.size() >= kServeReplyFrames)
-        pauseMs = pull.rxMs.front() + kServeWindowMs - nowMs;
-    pull.deadlineMs = nowMs + pauseMs + 2 * peerDrainMs(peer, root) + kFrameSlackMs;
-}
-
-StoreForwardPlusPlusModule::PullRequest *StoreForwardPlusPlusModule::pullFrom(const uint8_t *root, NodeNum peer, bool listing)
-{
-    for (auto &pull : pulls_)
-        if (pull.peer == peer && pull.listing == listing && memcmp(pull.root, root, SFPP_HASH_SIZE) == 0)
-            return &pull;
-    return nullptr;
-}
-
-void StoreForwardPlusPlusModule::endPull(size_t index, const char *result)
-{
-    const PullRequest &pull = pulls_[index];
-    // A poisoned source is struck already; anything else is a sample of how much of the request arrived.
-    if (strcmp(result, "poisoned") != 0) {
-        if (pull.listing)
-            peerLinks_.noteExchange(pull.peer, 1, pull.rx > 0 ? 1 : 0);
-        else // only what the asked peer delivered, out of what no one else filled first
-            peerLinks_.noteExchange(pull.peer, pull.asked - std::min(pull.byOthers, pull.asked), pull.fromPeer);
-        notePeerLink(pull.peer);
-        if (pull.listing ? pull.rx > 0 : pull.fromPeer > 0)
-            ledger_.notePeerServed(pull.peer); // a filed object, not a frame refused after it arrived
-    }
-    char rootHex[9];
-    formatRootHex(pull.root, SFPP_HASH_SIZE, rootHex);
-    LOG_INFO("SFPP-ENUM exchange end role=puller root=%s kind=%s result=%s peer=0x%08x recovered=%u rx=%u rx_bytes=%u", rootHex,
-             pull.listing ? "listing" : "items", result, pull.peer, pull.recovered, pull.rx, pull.rxBytes);
-    pulls_.erase(pulls_.begin() + index);
-}
 
 void StoreForwardPlusPlusModule::notePeerLink(NodeNum peer)
 {
     const sfpplink::PeerLink *link = peerLinks_.find(peer);
     const uint16_t samples = link == nullptr ? 0 : (uint16_t)(link->inboundSamples + link->roundTripSamples);
     ledger_.setPeerLoss(peer, peerLinks_.lossPercent(peer), peerLinks_.rated(peer), samples);
-}
-
-void StoreForwardPlusPlusModule::finishProbeId(const uint8_t *root, NodeNum peer, pinsketch::Element id)
-{
-    uint8_t probeRoot[SFPP_HASH_SIZE];
-    memcpy(probeRoot, root, SFPP_HASH_SIZE); // root may point into an entry erased below
-    probes_.erase(std::remove_if(probes_.begin(), probes_.end(),
-                                 [&](const ProbeId &probe) {
-                                     return probe.id == id && probe.peer == peer &&
-                                            memcmp(probe.root, probeRoot, SFPP_HASH_SIZE) == 0;
-                                 }),
-                  probes_.end());
-    ledger_.filled(probeRoot, id);
-    for (const auto &probe : probes_)
-        if (probe.peer == peer && memcmp(probe.root, probeRoot, SFPP_HASH_SIZE) == 0)
-            return; // the probe is still running
-    if (summaryMatchesPeer(probeRoot, peer))
-        return;
-    char rootHex[9];
-    formatRootHex(probeRoot, SFPP_HASH_SIZE, rootHex);
-    LOG_INFO("SFPP-ENUM collision_suspected root=%s peer=0x%08x", rootHex, peer);
-    const uint32_t nowMs = clock_.monoNowMs();
-    ledger_.noteHole(probeRoot, sfppledger::HoleLedger::kListingId, peer, 0, nowMs);
-    ledger_.strike(probeRoot, sfppledger::HoleLedger::kListingId, peer, nowMs);
-}
-
-void StoreForwardPlusPlusModule::expirePulls()
-{
-    const uint32_t nowMs = clock_.monoNowMs();
-    for (size_t i = 0; i < pulls_.size();) {
-        PullRequest &pull = pulls_[i];
-        if (!Throttle::deadlinePassedAt(nowMs, pull.deadlineMs)) {
-            i++;
-            continue;
-        }
-        if (pull.listing)
-            ledger_.failed(pull.root, sfppledger::HoleLedger::kListingId, nowMs);
-        const std::vector<pinsketch::Element> ids = pull.ids;
-        const NodeNum peer = pull.peer;
-        uint8_t root[SFPP_HASH_SIZE];
-        memcpy(root, pull.root, SFPP_HASH_SIZE);
-        endPull(i, "stalled");
-        for (pinsketch::Element id : ids) {
-            bool probe = false;
-            for (const auto &entry : probes_)
-                probe = probe || (entry.id == id && entry.peer == peer && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0);
-            if (probe)
-                finishProbeId(root, peer, id); // the source went quiet: it has served all it has
-            else
-                ledger_.failed(root, id, nowMs);
-        }
-    }
-}
-
-bool StoreForwardPlusPlusModule::ledgerDueNow() const
-{
-    uint32_t dueAt = 0;
-    return ledger_.nextDueAt(dueAt, clock_.monoNowMs()) && Throttle::deadlinePassedAt(clock_.monoNowMs(), dueAt);
-}
-
-void StoreForwardPlusPlusModule::sendDuePull()
-{
-    if (portduino_config.sfpp_enum_listen_only)
-        return;
-    const uint32_t nowMs = clock_.monoNowMs();
-    // One request per pacer slot, shared with the item drain on this node.
-    if (enumLastDrainMs != 0 && !clock_.elapsed(enumLastDrainMs, enumDrainIntervalMs()))
-        return;
-    if (!ledgerDueNow() || !pullAllowed())
-        return; // a gate refusal leaves the hole due
-
-    sfppledger::DueRequest due;
-    bool found = false;
-    for (int tries = 0; tries < 8 && !found && ledgerDueNow(); tries++)
-        found = ledger_.nextDue(nowMs, due); // a hole whose sources are all struck is quarantined instead
-    if (!found)
-        return;
-
-    sfppsr::Scope scope;
-    copyScopeRoot(due.root, SFPP_HASH_SIZE, scope, sfppsr::kWholeSetBucket);
-    PullRequest pull;
-    memcpy(pull.root, due.root, SFPP_HASH_SIZE);
-    pull.peer = due.peer;
-    pull.listing = due.id == sfppledger::HoleLedger::kListingId;
-    char rootHex[9];
-    formatRootHex(due.root, SFPP_HASH_SIZE, rootHex);
-    meshtastic_StoreForwardPlusPlus msg;
-
-    if (pull.listing) {
-        if (!sfppsr::buildEnumRequest(msg)) {
-            ledger_.failed(due.root, due.id, nowMs);
-            return;
-        }
-        uint32_t pages = 8;
-        for (const auto &entry : enumPeerScopes)
-            if (entry.peer == due.peer && memcmp(entry.root, due.root, SFPP_HASH_SIZE) == 0)
-                pages = std::min<uint32_t>(entry.scope.storeSize / sfppwire::maxShortIdsPerFrame(sfppWireLimits()) + 1,
-                                           255); // wire limit
-        pull.deadlineMs = pullDeadlineMs(pages, due.peer, due.root);
-        enumLastDrainMs = nowMs;
-        pulls_.push_back(pull);
-        LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=listing peer=0x%08x", rootHex, due.peer);
-        // Broadcast so every archive hears the listing it asks for; only the named peer answers.
-        msg.encapsulated_to = due.peer;
-        settlePullSend(
-            sendEnumMessage(msg, NODENUM_BROADCAST, "enum_req", scope, 0, meshtastic_PortNum_UNKNOWN_APP, SfppSendLane::Request));
-        return;
-    }
-
-    // This source's due holes, up to a frame of IDs; one already held is closed instead.
-    auto isProbe = [&](pinsketch::Element id) {
-        for (const auto &probe : probes_)
-            if (probe.id == id && probe.peer == due.peer && memcmp(probe.root, due.root, SFPP_HASH_SIZE) == 0)
-                return true;
-        return false;
-    };
-    const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
-    auto take = [&](pinsketch::Element id) {
-        if (!isProbe(id) && holdsInWindow(due.root, id))
-            ledger_.filled(due.root, id);
-        else
-            pull.ids.push_back(id);
-    };
-    take(due.id);
-    sfppledger::DueRequest more;
-    while (pull.ids.size() < perFrame && ledger_.nextDueFrom(nowMs, due.root, due.peer, more))
-        take(more.id);
-    if (pull.ids.empty())
-        return;
-    if (!sfppsr::buildItemRequest(pull.ids, msg)) {
-        for (pinsketch::Element id : pull.ids)
-            ledger_.failed(due.root, id, nowMs);
-        return;
-    }
-    pull.deadlineMs = pullDeadlineMs((uint32_t)pull.ids.size() * kFramesPerObject, due.peer, due.root);
-    pull.asked = (uint32_t)pull.ids.size();
-    enumLastDrainMs = nowMs;
-    LOG_INFO("SFPP-ENUM exchange begin role=puller root=%s kind=items peer=0x%08x ids=%u", rootHex, due.peer,
-             (unsigned)pull.ids.size());
-    pulls_.push_back(pull);
-    settlePullSend(sendEnumMessage(msg, due.peer, "item_req", scope, 0, meshtastic_PortNum_UNKNOWN_APP, SfppSendLane::Request));
-}
-
-// The pull just queued: a refusal is not an attempt (its holes are due again); a frame that can
-// never go out (no channel derives its root any more) forgets its holes.
-void StoreForwardPlusPlusModule::settlePullSend(SendOutcome outcome)
-{
-    if (pulls_.empty())
-        return;
-    if (outcome == SendOutcome::Sent) {
-        ledger_.chargePeer(pulls_.back().peer, clock_.monoNowMs()); // one request, however many holes it carries
-        return;
-    }
-    const size_t index = pulls_.size() - 1;
-    if (outcome == SendOutcome::Refused) {
-        releasePull(index);
-        return;
-    }
-    const PullRequest pull = pulls_[index];
-    pulls_.erase(pulls_.begin() + index);
-    if (pull.listing)
-        ledger_.forget(pull.root, sfppledger::HoleLedger::kListingId);
-    for (pinsketch::Element id : pull.ids)
-        ledger_.forget(pull.root, id);
-}
-
-// A refused send is not an attempt: its holes are due again at the next pacer slot.
-void StoreForwardPlusPlusModule::releasePull(size_t index)
-{
-    const PullRequest pull = pulls_[index];
-    pulls_.erase(pulls_.begin() + index);
-    if (pull.listing)
-        ledger_.release(pull.root, sfppledger::HoleLedger::kListingId);
-    for (pinsketch::Element id : pull.ids)
-        ledger_.release(pull.root, id);
-}
-
-void StoreForwardPlusPlusModule::pumpLedger()
-{
-    expirePulls();
-    ledger_.expire(clock_.monoNowMs(), configuredWindowHours() * 60 * 60);
-    sendDuePull();
-    settleQuarantinedHoles();
-}
-
-void StoreForwardPlusPlusModule::settleQuarantinedHoles()
-{
-    const uint32_t nowMs = clock_.monoNowMs();
-    auto knownScope = [&](uint32_t peer, const uint8_t *root) -> const EnumPeerScope * {
-        for (const auto &entry : enumPeerScopes)
-            if (entry.peer == peer && entry.summaryKnown && memcmp(entry.root, root, SFPP_HASH_SIZE) == 0)
-                return &entry;
-        return nullptr;
-    };
-
-    std::vector<sfppledger::DueRequest> pending;
-    ledger_.collectQuarantined(nowMs, pending);
-    std::vector<uint32_t> sources;
-    std::vector<pinsketch::Element> difference;
-    for (const auto &due : pending) {
-        if (store_.hasSettledHole(due.root, SFPP_HASH_SIZE, due.id, SfppStore::SettledReason::Quarantined))
-            continue; // already folded
-        ledger_.sourcesFor(due.root, due.id, sources);
-        for (uint32_t peer : sources) {
-            const EnumPeerScope *known = knownScope(peer, due.root);
-            if (known == nullptr || known->advertSketch.capacity() == 0)
-                continue;
-            const uint32_t ownW = configuredWindowHours() * 60 * 60;
-            const uint32_t peerW = peerWindowSeconds(known->scope);
-            if (peerW > ownW)
-                continue; // its advert covers more than we compare, so one XOR is not one object
-            const AgeWindow window = windowAges(clock_, peerW, kTimeMarginS, known->advertShift);
-            const uint32_t capacity = known->advertSketch.capacity();
-            sfppsr::BucketSummary local(capacity);
-            store_.buildWindowSummary(due.root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
-            if (local.count() + 1 != known->advertCount)
-                continue;
-            difference.clear();
-            if (!local.difference(known->advertSketch, difference) || difference.size() != 1 || difference[0] != due.id)
-                continue; // another difference rides along; settling now would hide it
-            SfppStore::RowTime time = store_.nowTime();
-            if (time.stamp > due.ageS)
-                time.stamp -= due.ageS;
-            else
-                time.stamp = 0;
-            time.margin = 0;
-            store_.settleHole(due.root, SFPP_HASH_SIZE, due.id, known->advertChecksum ^ local.checksum(),
-                              SfppStore::SettledReason::Quarantined, time);
-            break;
-        }
-    }
-
-    // A hole a new source revived is no longer settled; a listing hole has no settled entry.
-    std::vector<SfppStore::SettledRef> quarantined;
-    store_.collectSettledQuarantined(quarantined);
-    for (const auto &ref : quarantined)
-        if (!ledger_.quarantined(ref.root, ref.id))
-            store_.unsettleHole(ref.root, SFPP_HASH_SIZE, ref.id, SfppStore::SettledReason::Quarantined);
 }
 
 void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -1628,35 +885,19 @@ void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, 
         return;
     if (t->sr_short_ids_count == 0) {
         // A refusal with no IDs: the window is too large to list, so stop waiting for its pages.
-        PullRequest *pull = pullFrom(root, mp.from, true);
-        if (pull == nullptr)
+        if (!puller_.releaseListing(root, mp.from))
             return;
         sfppsr::Scope logScope;
         copyScopeRoot(root, SFPP_HASH_SIZE, logScope, sfppsr::kWholeSetBucket);
         logEnum("rx", "listing_too_large", logScope, mp.decoded.payload.size, mp.from, 0, 0, 1);
-        const size_t index = (size_t)(pull - pulls_.data());
-        releasePull(index); // the peer answered; this is not a lost frame against it
-        ledger_.forget(root, sfppledger::HoleLedger::kListingId);
         return;
     }
     sfppsr::ShortIdList list;
     if (!sfppsr::parseShortIds(*t, list) || list.scope.contentClass != sfppsr::kTextClass)
         return;
-    PullRequest *pull = pullFrom(root, mp.from, false);
-    if (pull == nullptr)
+    if (!puller_.noteNotHeld(root, mp.from, list.ids))
         return;
     logEnum("rx", "not_held", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
-    const uint32_t nowMs = clock_.monoNowMs();
-    for (pinsketch::Element id : list.ids) {
-        auto it = std::find(pull->ids.begin(), pull->ids.end(), id);
-        if (it == pull->ids.end())
-            continue;
-        pull->ids.erase(it);
-        pull->byOthers++; // not the source's to deliver: its loss sample counts only what it could serve
-        ledger_.notHeld(root, id, mp.from, nowMs);
-    }
-    if (pull->ids.empty())
-        endPull((size_t)(pull - pulls_.data()), "not_held");
 }
 
 void StoreForwardPlusPlusModule::promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket,

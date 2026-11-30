@@ -12,6 +12,7 @@
 #include "SfppClock.h"
 #include "SfppHoleLedger.h"
 #include "SfppPeerLink.h"
+#include "SfppPuller.h"
 #include "SfppStore.h"
 #include "SinglePortModule.h"
 #include "mesh/generated/meshtastic/storeforward.pb.h"
@@ -32,6 +33,8 @@ enum class SfppSendLane : uint8_t { Advert = 0, Reply = 1, Request = 2, Count = 
 class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForwardPlusPlus>, private concurrency::OSThread
 {
   public:
+    // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
+    using SendOutcome = SfppSendOutcome;
 #ifdef PIO_UNIT_TESTING
     void testPromoteScratchMatches(const uint8_t *root, uint32_t bucket, std::vector<pinsketch::Element> &ids)
     {
@@ -44,8 +47,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     sfppledger::HoleLedger &testLedger() { return ledger_; }
     const sfppledger::HoleLedger &testLedger() const { return ledger_; }
     const sfpplink::PeerLinks &testPeerLinks() const { return peerLinks_; }
-    size_t testPullsInFlight() const { return pulls_.size(); }
-    uint32_t testPullDeadline(size_t index) const { return pulls_[index].deadlineMs; }
+    size_t testPullsInFlight() const { return puller_.pullCount(); }
+    uint32_t testPullDeadline(size_t index) const { return puller_.pullDeadline(index); }
     size_t testServeWindowUsed() const { return serveWindowSends.size(); }
     uint32_t testPerRequesterIntervalMs() const { return perRequesterIntervalMs(); }
     uint32_t testPeerSignatureOverhead(NodeNum peer) const
@@ -131,7 +134,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     // --- Arm C: detector + short-ID enumeration (StoreAndForward.Repair = enum) ---
 
-    enum class SendOutcome : uint8_t { Sent, Dropped, Refused };
     SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len,
                                 meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
     static uint32_t ownSignatureOverhead();
@@ -146,15 +148,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
                  int frameIndex, int frameTotal, size_t sketchBytes = 0);
     void handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    // Decodes the advert's sketch against the peer's window and notes what we lack; false when it
-    // does not decode to a believable difference.
-    bool noteSketchHoles(const sfppsr::Advert &advert, sfppsr::BucketSummary &local, const uint8_t *root, NodeNum peer,
-                         uint32_t windowS, uint32_t marginS);
     void handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    // ages[i] is a lower bound on listed[i]'s age (its page's youngest object), 0 when unknown.
-    void onListingComplete(const uint8_t *root, NodeNum peer, std::vector<pinsketch::Element> &listed,
-                           const std::vector<uint32_t> &ages, bool answeredUs);
     void handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     uint32_t advertAnswerMs = 0;  // last advert sent in answer to a request
     bool advertScheduled = false; // false until the first advert: the first tick sends one
@@ -184,14 +179,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                        bool *knownOnly = nullptr);
     bool holdsInWindow(const uint8_t *root, pinsketch::Element id);
     bool pullAllowed();
-    bool ledgerDueNow() const;
-    void pumpLedger();
-    void settleQuarantinedHoles();
-    void expirePulls();
-    void sendDuePull();
-    uint32_t pullDeadlineMs(uint32_t frames, NodeNum peer, const uint8_t *root) const;
     uint32_t peerDrainMs(NodeNum peer, const uint8_t *root) const;
-    void finishProbeId(const uint8_t *root, NodeNum peer, pinsketch::Element id);
+    SfppPuller::Host pullHost();
 
     // Item frames are queued per requester and drained from runOnce() round-robin, so a 32-object
     // request cannot overflow the radio's 16-entry TX queue and one requester cannot starve another.
@@ -245,10 +234,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     // A scratch row whose short ID the peer also holds is already "held"; move it into
     // the bucket and drop it from the fetch list instead of re-fetching it.
-    struct PromotedRow {
-        pinsketch::Element id;
-        uint8_t hash[SFPP_HASH_SIZE];
-    };
+    using PromotedRow = SfppPuller::PromotedRow;
     void promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket, std::vector<pinsketch::Element> &ids,
                                std::vector<PromotedRow> *promoted = nullptr);
 
@@ -300,62 +286,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     sfppledger::HoleLedger ledger_;
     sfpplink::PeerLinks peerLinks_;
+    SfppPuller puller_;
     void notePeerLink(NodeNum peer); // hands the peer's measured loss to the ledger
-    // One request in flight: a listing or up to a frame of item IDs, failed when its progress
-    // deadline passes with no frame from that peer for it.
-    struct PullRequest {
-        uint8_t root[SFPP_HASH_SIZE];
-        NodeNum peer;
-        bool listing;
-        std::vector<pinsketch::Element> ids; // item IDs still awaited
-        uint32_t asked = 0;                  // item IDs the request named
-        uint32_t fromPeer = 0;               // of those, filled by objects the asked peer sent
-        uint32_t byOthers = 0;               // of those, filled first by another source
-        uint32_t deadlineMs;
-        uint32_t recovered = 0;
-        uint32_t rx = 0;
-        uint32_t rxBytes = 0;
-        std::deque<uint32_t> rxMs; // frames received in the last serve window, oldest first
-    };
-    std::vector<PullRequest> pulls_;
-    void notePullProgress(PullRequest &pull, NodeNum peer, const uint8_t *root);
-    PullRequest *pullFrom(const uint8_t *root, NodeNum peer, bool listing);
-    void endPull(size_t index, const char *result);
-    void releasePull(size_t index);
-    void settlePullSend(SendOutcome outcome);
     uint32_t testPullRefusals_ = 0;
-    // Frames from a peer while our pull to it is active, in the last window, so a fresh request's
-    // deadline knows when that peer's reply budget rolls over even when the new request has only
-    // one ID; a frame to another requester still counts because the peer is busy, not silent.
-    struct InboundReply {
-        NodeNum from;
-        uint32_t atMs;
-    };
-    std::deque<InboundReply> recentReplyFrames;
-    void noteInboundReply(NodeNum from);
-    uint32_t replyWindowPauseMs(NodeNum peer, uint32_t nowMs) const;
-
-    // Listing pages from one lister, assembled whether they answer us or another archive.
-    struct ListingAssembly {
-        uint8_t root[SFPP_HASH_SIZE];
-        NodeNum peer;
-        uint8_t total;
-        uint8_t seenCount;
-        bool seen[255];
-        std::vector<pinsketch::Element> ids;
-        std::vector<uint32_t> ages; // each ID's page's youngest age
-        uint32_t heardMs;
-    };
-    std::vector<ListingAssembly> listings_;
-
-    // Shared short IDs being probed for a hidden collision: when the last resolves and the
-    // checksum still differs, the difference is quarantined.
-    struct ProbeId {
-        uint8_t root[SFPP_HASH_SIZE];
-        NodeNum peer;
-        pinsketch::Element id;
-    };
-    std::vector<ProbeId> probes_;
 
     // What each peer last declared about its store: schema, retention, window and size.
     struct EnumPeerScope {
