@@ -2396,6 +2396,48 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     TEST_ASSERT_EQUAL_UINT32(2, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
 }
 
+// Every row keeps the time base its stamp came from: epoch rows wall time, uptime rows this boot's
+// stamp and boot id, and rows older than the boot their age when it began.
+void test_store_stamps_the_time_basis_of_each_row()
+{
+    constexpr uint32_t EPOCH = 1800000000;
+    constexpr uint32_t UPTIME_S = 5000;
+    constexpr uint32_t EPOCH_AGE_S = 600;
+    constexpr uint32_t UPTIME_STAMP_S = 3800;
+    constexpr uint32_t AGE_AT_BOOT_S = 500;
+
+    setTestClock(RTCQualityNTP, EPOCH, UPTIME_S);
+    recreateModule();
+    ingestAtRx(TEXT_ID, "epoch basis", EPOCH - EPOCH_AGE_S);
+
+    setTestClock(RTCQualityNone, 0, UPTIME_S);
+    ingestAtRx(TEXT_ID + 1, "uptime basis", UPTIME_STAMP_S);
+    recoverAtAge(TEXT_ID + 2, "age basis", UPTIME_S + AGE_AT_BOOT_S);
+    setTestClock(RTCQualityNTP, EPOCH, UPTIME_S);
+
+    StoredRow epochRow;
+    StoredRow uptimeRow;
+    StoredRow ageRow;
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, epochRow));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, uptimeRow));
+    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 2, ageRow));
+
+    TEST_ASSERT_EQUAL_UINT8(kTimeBasisEpoch, epochRow.timeBasis);
+    TEST_ASSERT_EQUAL_UINT32(EPOCH - EPOCH_AGE_S, epochRow.rxTime);
+    TEST_ASSERT_EQUAL_UINT32(0, epochRow.bootId);
+    TEST_ASSERT_EQUAL_UINT32(0, epochRow.ageMargin);
+
+    TEST_ASSERT_EQUAL_UINT8(kTimeBasisUptime, uptimeRow.timeBasis);
+    TEST_ASSERT_EQUAL_UINT32(UPTIME_STAMP_S, uptimeRow.rxTime);
+    TEST_ASSERT_TRUE(uptimeRow.bootId != 0);
+    TEST_ASSERT_EQUAL_UINT32(0, uptimeRow.ageMargin);
+
+    TEST_ASSERT_EQUAL_UINT8(kTimeBasisAge, ageRow.timeBasis);
+    TEST_ASSERT_EQUAL_UINT32(AGE_AT_BOOT_S, ageRow.rxTime);
+    TEST_ASSERT_EQUAL_UINT32(0, ageRow.bootId);
+    TEST_ASSERT_EQUAL_UINT32(0, ageRow.ageMargin);
+}
+
 // --- row cap ---
 
 // The owner's cap keeps the newest rows and evicts the oldest first.
@@ -3006,6 +3048,7 @@ void setup()
     RUN_TEST(test_store_size_counts_rows_not_just_the_window);
     RUN_TEST(test_age_at_the_retention_plus_margin_bound);
     RUN_TEST(test_store_rows_across_time_bases_and_settled_reasons);
+    RUN_TEST(test_store_stamps_the_time_basis_of_each_row);
     RUN_TEST(test_row_cap_evicts_the_oldest_rows);
     RUN_TEST(test_row_cap_is_off_by_default);
     RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
