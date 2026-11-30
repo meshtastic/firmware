@@ -80,9 +80,8 @@ bool NodeDB::migrateLegacyNodeDatabase()
     nodeDatabase.nodes.reserve(maxToMigrate);
     size_t posCount = 0, telCount = 0;
     const NodeNum self = getNodeNum();
-    // Satellites go only to the MAX_SATELLITE_NODES freshest legacy nodes (by last_heard) plus self, wherever
-    // the file placed our row, so the upgrade boot holds at most the cap plus self rather than one entry per legacy node
-    // Node 0 and broadcast can never own a satellite, so they neither rank nor take a slot
+    // Satellites go only to the MAX_SATELLITE_NODES freshest legacy peers plus self wherever it sits,
+    // so the upgrade boot holds at most the cap plus self; node 0 and broadcast never rank or take a slot.
     [[maybe_unused]] auto usableKey = [](NodeNum n) { return n != 0 && !isBroadcast(n); };
     [[maybe_unused]] auto freshestFor = [&](auto hasPayload) {
         std::vector<uint32_t> heard;

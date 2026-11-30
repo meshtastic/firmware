@@ -2866,9 +2866,8 @@ void NodeDB::loadFromDisk()
                  nodeDatabase.nodes.size(), posCount, telCount, envCount, statusCount);
     }
 
-    // Left UNTRIMMED on purpose: trim/demote/satellite-cap/self-pin/rewrite all
-    // run in nodeDBSelfCare() once getNodeNum() is valid (still 0 here on a cold
-    // boot, so we could only assume index 0 == self - the very bug being fixed).
+    // Left UNTRIMMED on purpose: trim/demote/satellite-cap/self-pin/rewrite all run
+    // in nodeDBSelfCare(), which pins self wherever the loaded file placed it.
 #if WARM_NODE_COUNT > 0
     // Load the warm tier so its on-disk snapshot is available before the node DB
     // is exercised (and before nodeDBSelfCare() demotes any overflow into it).
