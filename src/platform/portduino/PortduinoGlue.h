@@ -12,6 +12,8 @@
 #include "LR11x0Interface.h"
 #include "Module.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include "sfpp/SfppPortPolicy.h"
+#include "sfpp/SfppWireLimits.h"
 #ifndef ARCH_PORTDUINO_WASM
 // The browser (WASM) node configures the radio via the wasm_set_lora_* setters
 // instead of a YAML file, so it has no yaml-cpp dependency. Everything that uses
@@ -900,22 +902,30 @@ extern struct portduino_config_struct {
 
 // SF++ sends on its own port, or on the text-compressed port when it steals it. In aware mode it
 // sends on its own port but still recognises both.
+inline sfppport::SfppPortPolicy sfppPortPolicy()
+{
+    switch (portduino_config.sfpp_steal_port) {
+    case SFPP_STEAL_PORT_YES:
+        return {sfppport::SfppPortMode::Steal};
+    case SFPP_STEAL_PORT_AWARE:
+        return {sfppport::SfppPortMode::Aware};
+    case SFPP_STEAL_PORT_NO:
+    default:
+        return {sfppport::SfppPortMode::Own};
+    }
+}
+
 inline meshtastic_PortNum sfppSendPort()
 {
-    return portduino_config.sfpp_steal_port == SFPP_STEAL_PORT_YES ? meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP
-                                                                   : meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    return sfppPortPolicy().sendPort();
 }
 
 inline bool isSfppPort(meshtastic_PortNum portnum)
 {
-    switch (portduino_config.sfpp_steal_port) {
-    case SFPP_STEAL_PORT_YES:
-        return portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
-    case SFPP_STEAL_PORT_AWARE:
-        return portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP ||
-               portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
-    case SFPP_STEAL_PORT_NO:
-    default:
-        return portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
-    }
+    return sfppPortPolicy().accepts(portnum);
+}
+
+inline sfppwire::WireLimits sfppWireLimits()
+{
+    return {portduino_config.sfpp_item_body_max, portduino_config.sfpp_max_ids_per_frame};
 }

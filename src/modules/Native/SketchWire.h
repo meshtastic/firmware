@@ -2,6 +2,7 @@
 
 #include "SketchIndex.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include "sfpp/SfppWireLimits.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -81,13 +82,8 @@ uint32_t codeToStoreSize(uint8_t code);
 constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kNotHeldType =
     meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
 
-// One full listing frame.
-constexpr size_t kMaxShortIds = 40;
-
-// The configured short IDs per listing or item-request frame, clamped to the range the YAML knob
-// accepts and to what a signed frame body holds. Parsing still accepts up to kMaxShortIds.
-constexpr size_t kMinShortIdsPerFrame = 4;
-size_t maxShortIdsPerFrame();
+using sfppwire::kMaxShortIds;
+using sfppwire::kMinShortIdsPerFrame;
 
 // In memory only: the root names the channel a frame is sent on, and never goes on the wire.
 struct Scope {

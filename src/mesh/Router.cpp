@@ -1196,9 +1196,7 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
            p->decoded.portnum != meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP &&
 #if ARCH_PORTDUINO
            // In yes/aware, port 7 carries SF++ and stays channel-encrypted, so PKC never wraps it.
-           !((portduino_config.sfpp_steal_port == SFPP_STEAL_PORT_YES ||
-              portduino_config.sfpp_steal_port == SFPP_STEAL_PORT_AWARE) &&
-             p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP) &&
+           !(sfppPortPolicy().stealsText() && p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP) &&
 #endif
            // We allow Key Verification messages to be sent without a known destination key, since the point of those messages is
            // to exchange keys. The first exchange (no usable key yet) falls through to channel encryption; the follow-on packet

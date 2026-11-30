@@ -2,7 +2,6 @@
 
 #include "SHA256.h"
 #include "mesh/Throttle.h"
-#include "platform/portduino/PortduinoGlue.h"
 
 #include <algorithm>
 #include <cstring>
@@ -110,15 +109,25 @@ size_t maxSliceFor(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t 
 
 } // namespace
 
-size_t maxFrameBodyBytes()
+} // namespace sfppframe
+
+namespace sfppwire
 {
-    const uint32_t configured = portduino_config.sfpp_item_body_max;
+
+size_t maxFrameBodyBytes(const WireLimits &limits)
+{
+    const size_t configured = limits.itemBodyMax;
     if (configured < kMinFrameBodyBytes)
         return kMinFrameBodyBytes;
     if (configured > kMaxFrameBodyBytes)
         return kMaxFrameBodyBytes;
     return configured;
 }
+
+} // namespace sfppwire
+
+namespace sfppframe
+{
 
 void messageHash(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint8_t out[kMessageHashBytes])
 {
@@ -131,7 +140,7 @@ void messageHash(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t fr
 }
 
 bool split(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint32_t heardAgoS,
-           bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out)
+           bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out, const sfppwire::WireLimits &limits)
 {
     if (ciphertext == nullptr || len == 0)
         return false;
@@ -141,7 +150,7 @@ bool split(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, ui
 
     meshtastic_StoreForwardPlusPlus probe = meshtastic_StoreForwardPlusPlus_init_default;
     const size_t fieldLimit = sizeof(probe.message.bytes);
-    const size_t bodyLimit = maxFrameBodyBytes();
+    const size_t bodyLimit = sfppwire::maxFrameBodyBytes(limits);
 
     // A message that fits one frame carries no frame field at all, so try that shape first. The
     // envelope is sized at its worst case here too, so the decision is the same for every archive.

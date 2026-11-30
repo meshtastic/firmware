@@ -3007,7 +3007,7 @@ void test_split_or_fallback_skips_requested_and_held_items()
 
     const meshtastic_MeshPacket advert = runAuthorityOnce();
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     const uint32_t requestFrames = (missing + (uint32_t)perFrame - 1) / (uint32_t)perFrame;
     TEST_ASSERT_GREATER_THAN_UINT32(1, requestFrames);
     std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(follower, FOLLOWER_NODE, requestFrames);
@@ -6719,7 +6719,7 @@ void test_reply_larger_than_the_budget_completes_across_the_rollover()
     Time::setTestMillis(Time::getMillis() + kServeWindowMs);
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     for (size_t i = 0; i < perFrame; i++)
         TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, shortIdFor(ingested[i].id, ingested[i].text), AUTHORITY_NODE, 0,
                                                          Time::getMillis()));
@@ -6910,7 +6910,7 @@ void test_long_drain_outlives_the_requester_ttl()
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     TEST_ASSERT_EQUAL_UINT(100, ids.size());
-    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     for (size_t begin = 0; begin < ids.size(); begin += perFrame) {
         const size_t end = std::min(begin + perFrame, ids.size());
         requestItemsFrom(FOLLOWER_NODE, std::vector<pinsketch::Element>(ids.begin() + begin, ids.begin() + end));

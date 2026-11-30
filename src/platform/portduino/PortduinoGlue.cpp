@@ -13,8 +13,8 @@
 #include "api/ServerAPI.h"
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
-#include "modules/Native/SfppFrame.h"
 #include "modules/Telemetry/Sensor/CommandSensorFields.h"
+#include "sfpp/SfppWireLimits.h"
 #include <ErriezCRC32.h>
 #include <Utility.h>
 #include <algorithm>
@@ -1631,11 +1631,11 @@ bool loadConfig(const char *configPath)
             if (portduino_config.sfpp_max_ids_per_frame > 40)
                 portduino_config.sfpp_max_ids_per_frame = 40;
             portduino_config.sfpp_item_body_max =
-                (yamlConfig["StoreAndForward"]["ItemBodyMax"]).as<uint32_t>(sfppframe::kMaxFrameBodyBytes);
-            if (portduino_config.sfpp_item_body_max < sfppframe::kMinFrameBodyBytes)
-                portduino_config.sfpp_item_body_max = sfppframe::kMinFrameBodyBytes;
-            if (portduino_config.sfpp_item_body_max > sfppframe::kMaxFrameBodyBytes)
-                portduino_config.sfpp_item_body_max = sfppframe::kMaxFrameBodyBytes;
+                (yamlConfig["StoreAndForward"]["ItemBodyMax"]).as<uint32_t>(sfppwire::kMaxFrameBodyBytes);
+            if (portduino_config.sfpp_item_body_max < sfppwire::kMinFrameBodyBytes)
+                portduino_config.sfpp_item_body_max = sfppwire::kMinFrameBodyBytes;
+            if (portduino_config.sfpp_item_body_max > sfppwire::kMaxFrameBodyBytes)
+                portduino_config.sfpp_item_body_max = sfppwire::kMaxFrameBodyBytes;
             portduino_config.sfpp_retention_hours = (yamlConfig["StoreAndForward"]["RetentionHours"]).as<uint32_t>(48);
             if (portduino_config.sfpp_retention_hours < 1)
                 portduino_config.sfpp_retention_hours = 1;

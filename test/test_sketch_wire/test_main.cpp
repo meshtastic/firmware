@@ -652,10 +652,35 @@ void test_largest_advert_and_fullest_listing_page_fit_signed()
     TEST_ASSERT_GREATER_THAN_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(advert));
 
     portduino_config.sfpp_max_ids_per_frame = sfppsr::kMaxShortIds;
-    const std::vector<Element> ids(sfppsr::maxShortIdsPerFrame(), 0xFFFFFFFFu);
+    const std::vector<Element> ids(sfppwire::maxShortIdsPerFrame(sfppWireLimits()), 0xFFFFFFFFu);
     meshtastic_StoreForwardPlusPlus page;
     TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(ids, 254, 255, page, sfppframe::kMaxAgeS, 0xFFFFu));
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(page));
+}
+
+// The sender's limits clamp in one place: body 48..166 bytes, short IDs 4..40 and then the signed
+// page ceiling. The defaults are the widest values; parsing is not narrowed by any of this.
+void test_wire_limits_clamp_the_sender_not_the_parser()
+{
+    const sfppwire::WireLimits defaults;
+    TEST_ASSERT_EQUAL_UINT32(sfppwire::kMaxFrameBodyBytes, (uint32_t)defaults.itemBodyMax);
+    TEST_ASSERT_EQUAL_UINT32(sfppwire::kMaxShortIds, (uint32_t)defaults.maxIdsPerFrame);
+    TEST_ASSERT_EQUAL_UINT32(166, (uint32_t)sfppwire::maxFrameBodyBytes(defaults));
+
+    TEST_ASSERT_EQUAL_UINT32(48, (uint32_t)sfppwire::maxFrameBodyBytes({0, 40}));
+    TEST_ASSERT_EQUAL_UINT32(48, (uint32_t)sfppwire::maxFrameBodyBytes({47, 40}));
+    TEST_ASSERT_EQUAL_UINT32(48, (uint32_t)sfppwire::maxFrameBodyBytes({48, 40}));
+    TEST_ASSERT_EQUAL_UINT32(166, (uint32_t)sfppwire::maxFrameBodyBytes({166, 40}));
+    TEST_ASSERT_EQUAL_UINT32(166, (uint32_t)sfppwire::maxFrameBodyBytes({167, 40}));
+    TEST_ASSERT_EQUAL_UINT32(166, (uint32_t)sfppwire::maxFrameBodyBytes({SIZE_MAX, 40}));
+
+    TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)sfppwire::maxShortIdsPerFrame({166, 0}));
+    TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)sfppwire::maxShortIdsPerFrame({166, 4}));
+    TEST_ASSERT_EQUAL_UINT32(8, (uint32_t)sfppwire::maxShortIdsPerFrame({166, 8}));
+    const size_t pageCeiling = sfppwire::maxShortIdsPerFrame({166, sfppwire::kMaxShortIds});
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(4, (uint32_t)pageCeiling);
+    TEST_ASSERT_LESS_THAN_UINT32(40, (uint32_t)pageCeiling);
+    TEST_ASSERT_EQUAL_UINT32(pageCeiling, (uint32_t)sfppwire::maxShortIdsPerFrame({166, 1000}));
 }
 
 void setup()
@@ -705,6 +730,7 @@ void setup()
     RUN_TEST(test_advert_scope_round_trips_in_field_nine);
     RUN_TEST(test_legacy_bucket_advert_is_not_parseable);
     RUN_TEST(test_largest_advert_and_fullest_listing_page_fit_signed);
+    RUN_TEST(test_wire_limits_clamp_the_sender_not_the_parser);
 
     exit(UNITY_END());
 }

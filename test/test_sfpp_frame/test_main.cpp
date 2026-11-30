@@ -101,7 +101,8 @@ std::vector<meshtastic_StoreForwardPlusPlus> split(const std::vector<uint8_t> &d
                                                    uint32_t heardAgoS = 7, bool originVerified = true)
 {
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(data.data(), data.size(), to, kFrom, kId, heardAgoS, originVerified, frames));
+    TEST_ASSERT_TRUE(
+        sfppframe::split(data.data(), data.size(), to, kFrom, kId, heardAgoS, originVerified, frames, sfppWireLimits()));
     return frames;
 }
 

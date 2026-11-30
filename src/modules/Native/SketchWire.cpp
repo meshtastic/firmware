@@ -1,8 +1,6 @@
 #include "SketchWire.h"
 #include "SfppFrame.h"
 
-#include "platform/portduino/PortduinoGlue.h"
-
 #include <algorithm>
 #include <cstring>
 #include <pb_encode.h>
@@ -63,16 +61,26 @@ size_t maxAdvertCapacity()
     return capacity;
 }
 
-size_t maxShortIdsPerFrame()
+} // namespace sfppsr
+
+namespace sfppwire
 {
-    const uint32_t configured = portduino_config.sfpp_max_ids_per_frame;
-    const size_t limit = signedShortIdsPerFrame();
+
+size_t maxShortIdsPerFrame(const WireLimits &limits)
+{
+    const size_t configured = limits.maxIdsPerFrame;
+    const size_t limit = sfppsr::signedShortIdsPerFrame();
     if (configured < kMinShortIdsPerFrame)
         return kMinShortIdsPerFrame;
     if (configured > limit)
         return limit;
     return configured;
 }
+
+} // namespace sfppwire
+
+namespace sfppsr
+{
 
 uint32_t codeToStoreSize(uint8_t code)
 {

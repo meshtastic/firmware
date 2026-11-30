@@ -3,6 +3,7 @@
 #include "mesh/CryptoEngine.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include "sfpp/SfppWireLimits.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -24,16 +25,9 @@
 namespace sfppframe
 {
 
-// Signed Data around a body: portnum, payload tag + 2-byte length, the bitfield every originated packet
-// carries, signature tag + length. With the 64-byte signature and 16-byte header, 166 bytes remain.
-constexpr size_t kFrameDataEnvelopeBytes = 2 + 1 + 2 + 2 + 2;
-constexpr size_t kMaxFrameBodyBytes =
-    MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - XEDDSA_SIGNATURE_SIZE - kFrameDataEnvelopeBytes;
-static_assert(kMaxFrameBodyBytes == 166, "a signed item frame must use exactly the LoRa payload budget");
-
-// The configured item-frame body limit, clamped to the range the YAML knob accepts.
-constexpr size_t kMinFrameBodyBytes = 48;
-size_t maxFrameBodyBytes();
+using sfppwire::kFrameDataEnvelopeBytes;
+using sfppwire::kMaxFrameBodyBytes;
+using sfppwire::kMinFrameBodyBytes;
 
 // Any text Meshtastic can send needs at most two; four is the margin.
 constexpr uint8_t kMaxFrames = 4;
@@ -73,7 +67,8 @@ void messageHash(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t fr
 // Splits ciphertext into at most kMaxFrames ITEM_FRAMEs, each with an encoded body <= kMaxFrameBodyBytes.
 // False when the ciphertext cannot be split that small, so no frame is emitted half-sized.
 bool split(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint32_t heardAgoS,
-           bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out);
+           bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out,
+           const sfppwire::WireLimits &limits = sfppwire::WireLimits{});
 
 // Fixed pool of reassembly slots, least-recently-used on eviction. The caller supplies nowMs so it needs no clock.
 // The deadline defaults to 120 s (four advertised pacings).

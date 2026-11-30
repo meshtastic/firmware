@@ -1231,7 +1231,8 @@ void StoreForwardPlusPlusModule::sendDuePull()
         uint32_t pages = 8;
         for (const auto &entry : enumPeerScopes)
             if (entry.peer == due.peer && memcmp(entry.root, due.root, SFPP_HASH_SIZE) == 0)
-                pages = std::min<uint32_t>(entry.scope.storeSize / sfppsr::maxShortIdsPerFrame() + 1, 255); // wire limit
+                pages = std::min<uint32_t>(entry.scope.storeSize / sfppwire::maxShortIdsPerFrame(sfppWireLimits()) + 1,
+                                           255); // wire limit
         pull.deadlineMs = pullDeadlineMs(pages, due.peer, due.root);
         enumLastDrainMs = nowMs;
         pulls_.push_back(pull);
@@ -1250,7 +1251,7 @@ void StoreForwardPlusPlusModule::sendDuePull()
                 return true;
         return false;
     };
-    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     auto take = [&](pinsketch::Element id) {
         if (!isProbe(id) && holdsInWindow(due.root, id))
             ledger_.filled(due.root, id);
@@ -1442,7 +1443,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         ages.push_back(entry.first);
     }
 
-    const size_t perFrame = sfppsr::maxShortIdsPerFrame();
+    const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     const size_t total = (ids.size() + perFrame - 1) / perFrame;
     if (total == 0)
         return;
@@ -1591,7 +1592,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
             const SfppStore::RowAge storedAge = store_.rowAge(row.time);
             const uint32_t heardAgo = storedAge.age > UINT32_MAX - row.time.margin ? UINT32_MAX : storedAge.age + row.time.margin;
             std::vector<meshtastic_StoreForwardPlusPlus> frames;
-            if (!sfppframe::split(cipher.data(), cipher.size(), to, from, id, heardAgo, false, frames))
+            if (!sfppframe::split(cipher.data(), cipher.size(), to, from, id, heardAgo, false, frames, sfppWireLimits()))
                 continue;
 
             // Addressed to the requester; every other archive on the channel overhears and files them.
