@@ -21,7 +21,7 @@ class SeesawRotary : public Observable<const InputEvent *>, public concurrency::
 
   private:
     Adafruit_seesaw ss;
-    int32_t encoder_position;
+    int32_t encoder_position = 0;
     bool wasPressed = false;
 };
 
