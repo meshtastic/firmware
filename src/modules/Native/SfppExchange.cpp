@@ -634,10 +634,14 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
     store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, advertised, nullptr, true);
     std::sort(advertised.begin(), advertised.end());
     advertised.erase(std::unique(advertised.begin(), advertised.end()), advertised.end());
-    if (!std::includes(advertised.begin(), advertised.end(), listed.begin(), listed.end()))
+    // A listed ID we know only as settled or as a content-less hole is a known difference, but the
+    // advertised IDs beside it still need the collision probe.
+    std::vector<pinsketch::Element> probeList;
+    std::set_intersection(listed.begin(), listed.end(), advertised.begin(), advertised.end(), std::back_inserter(probeList));
+    if (probeList.empty())
         return;
     // We hold servable objects the peer did not list: it is behind us, not hiding a collision.
-    if (advertised.size() != listed.size())
+    if (advertised.size() != probeList.size())
         return;
     if (!promoted.empty()) {
         // A promotion the peer's checksum does not confirm is a collision: undo it and fetch the peer's object.
@@ -652,15 +656,15 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
 
     // Every listed ID is held but the checksum differs: a short ID may hide a second object. Ask for
     // every object the shared IDs name; if the checksum still differs, the difference is quarantined.
-    if (probes_.size() + listed.size() > kProbeMax) {
+    if (probes_.size() + probeList.size() > kProbeMax) {
         LOG_INFO("SFPP-ENUM collision_quarantined root=%s peer=0x%08x ids=%u (too many to probe)", rootHex, peer,
-                 (unsigned)listed.size());
+                 (unsigned)probeList.size());
         ledger_.noteHole(root, sfppledger::HoleLedger::kListingId, peer, 0, nowMs);
         ledger_.strike(root, sfppledger::HoleLedger::kListingId, peer, nowMs);
         return;
     }
-    LOG_INFO("SFPP-ENUM collision_probe root=%s peer=0x%08x ids=%u", rootHex, peer, (unsigned)listed.size());
-    for (pinsketch::Element id : listed) {
+    LOG_INFO("SFPP-ENUM collision_probe root=%s peer=0x%08x ids=%u", rootHex, peer, (unsigned)probeList.size());
+    for (pinsketch::Element id : probeList) {
         ProbeId probe;
         memcpy(probe.root, root, SFPP_HASH_SIZE);
         probe.peer = peer;

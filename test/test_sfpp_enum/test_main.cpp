@@ -6469,6 +6469,41 @@ void test_evicted_row_is_not_advertised_and_opens_no_hole()
     TEST_ASSERT_NULL(follower->testLedger().find(root, evicted));
 }
 
+// A listing that names a known-but-unadvertised ID still probes the advertised IDs beside it: one
+// known difference must not hide a collision in the rest of the page.
+void test_known_unadvertised_id_does_not_skip_the_advertised_probe()
+{
+    ingestAuthority(4);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    const pinsketch::Element evicted = shortIdFor(ingested[0].id, ingested[0].text);
+    const pinsketch::Element advertised = shortIdFor(ingested[1].id, ingested[1].text);
+
+    portduino_config.sfpp_max_rows = 3;
+    TEST_ASSERT_TRUE(follower->testStore().enforceRowCap(root, SFPP_HASH_SIZE)); // one row becomes settled
+    portduino_config.sfpp_max_rows = 0;
+    // Make the known set differ from the peer's, inside the window, so the listing reaches the
+    // collision check rather than being taken as a new missing object.
+    SfppStore::RowTime settledTime;
+    TEST_ASSERT_TRUE(follower->testStore().timeFromAge(TEST_AGE_S, settledTime));
+    follower->testStore().settleHole(root, SFPP_HASH_SIZE, evicted, 0x5EED5EEDULL, SfppStore::SettledReason::Evicted,
+                                     settledTime);
+
+    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    for (const auto &out : drainAuthorityOne(2000))
+        if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+
+    TEST_ASSERT_NOT_NULL(follower->testLedger().find(root, advertised));
+    TEST_ASSERT_NULL(follower->testLedger().find(root, evicted)); // still only known, not probed
+}
+
 // A requester told "not held" strikes that source for the ID at once and, with no other source,
 // quarantines the hole instead of waiting out the pull deadline.
 void test_not_held_reply_strikes_the_source_at_once()
@@ -7070,6 +7105,7 @@ void setup()
     RUN_TEST(test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears);
     RUN_TEST(test_refused_serve_send_does_not_consume_the_serve_window);
     RUN_TEST(test_evicted_row_is_not_advertised_and_opens_no_hole);
+    RUN_TEST(test_known_unadvertised_id_does_not_skip_the_advertised_probe);
     RUN_TEST(test_not_held_reply_strikes_the_source_at_once);
     RUN_TEST(test_advert_keeps_its_interval_while_serving_and_pulling);
     RUN_TEST(test_reply_larger_than_the_budget_completes_across_the_rollover);
