@@ -612,6 +612,20 @@ void StoreForwardPlusPlusModule::onListingComplete(const uint8_t *root, NodeNum 
              (unsigned)missing.size(), answeredUs ? 1 : 0);
 
     const uint32_t nowMs = sfppNowMs();
+    if (answeredUs) {
+        // A listing names what its sender can serve now. If it names an object this peer went quiet
+        // on and we quarantined, ask that source once more instead of excluding it for good.
+        for (pinsketch::Element id : listed) {
+            const sfppledger::Hole *hole = ledger_.find(root, id);
+            if (hole == nullptr || hole->state != sfppledger::HoleState::Quarantined)
+                continue;
+            for (const auto &source : hole->sources)
+                if (source.peer == peer) {
+                    ledger_.reviveQuarantinedOnSummary(root, id, nowMs);
+                    break;
+                }
+        }
+    }
     if (!missing.empty()) {
         if (!answeredUs) {
             // An overheard listing only names another source for holes we already have: anyone can

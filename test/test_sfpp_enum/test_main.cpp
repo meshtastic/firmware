@@ -6447,6 +6447,38 @@ void test_a_new_peer_advert_reopens_a_quarantined_hole()
     TEST_ASSERT_TRUE(newSource);
 }
 
+// A source we quarantine after it goes quiet is asked again when its later listing names the object:
+// one lossy stretch must not exclude it for good.
+void test_a_listing_from_a_quiet_source_revives_its_object()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text);
+
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, wantedId, AUTHORITY_NODE, 0, now));
+    follower->testLedger().strike(root, wantedId, AUTHORITY_NODE, now);
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
+
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, typeOf(listing[0]));
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    for (const auto &out : drainAuthorityOne(2000))
+        if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, wantedId));
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, retry.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(retry[0]));
+    TEST_ASSERT_TRUE(containsId(listedIds(retry), wantedId));
+}
+
 // An evicted row stays known to its archive but is never advertised: the archive cannot serve it, so
 // a peer that lacks it must not be told it exists.
 void test_evicted_row_is_not_advertised_and_opens_no_hole()
@@ -7116,6 +7148,7 @@ void setup()
     RUN_TEST(test_quarantined_hole_settles_at_the_shifted_cut);
     RUN_TEST(test_an_unknown_summary_does_not_revive_a_quarantined_listing);
     RUN_TEST(test_a_new_peer_advert_reopens_a_quarantined_hole);
+    RUN_TEST(test_a_listing_from_a_quiet_source_revives_its_object);
     RUN_TEST(test_store_size_declares_the_cap);
     RUN_TEST(test_tombstone_suppresses_a_request);
     RUN_TEST(test_resurrection_is_suppressed);
