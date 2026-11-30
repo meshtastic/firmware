@@ -3,6 +3,7 @@
 #if __has_include("sqlite3.h")
 
 #include "Channels.h"
+#include "SfppRowTime.h"
 #include "sfpp/SfppFrame.h"
 #include "sfpp/SketchIndex.h"
 #include "sqlite3.h"
@@ -37,22 +38,9 @@ class SfppStore
         bool validObject = true; // set this false when an object calculation fails, etc.
     };
 
-    // Time model. A row carries its stamp, its basis and (for a boot stamp) the boot that wrote it.
-    // Everything that ages a row goes through rowAge() so the bases are never compared raw.
-    struct RowTime {
-        uint32_t stamp = 0;
-        uint8_t basis = 0;
-        uint32_t boot_id = 0;
-        uint32_t margin = 0;
-    };
-    struct RowAge {
-        uint32_t age = 0;
-        uint32_t margin = 0;
-        bool has_epoch = false;
-        bool has_reference = true; // false when no clock can date the row at all
-        uint32_t epoch = 0;
-        uint32_t estimate_epoch = 0;
-    };
+    // Time model; the value types and pure age helpers live in SfppRowTime.h.
+    using RowTime = sfpptime::RowTime;
+    using RowAge = sfpptime::RowAge;
 
     // How the original was authenticated when it entered the store. The wire carries no class; each
     // row's is the local evidence at capture or recovery.
