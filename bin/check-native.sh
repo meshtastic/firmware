@@ -56,6 +56,7 @@ grep -q arrayIndexOutOfBounds "$tmp/canary.out" && grep -q nullPointer "$tmp/can
 jobs=()
 (( ${#src[@]} > 1 )) && jobs=(-j"${CPPCHECK_JOBS:-2}")
 nice -n 10 "$CC" "${jobs[@]}" "${args[@]}" "${src[@]}" > "$tmp/out" 2>&1
+status=$?
 grep -q '^cppcheck: error:' "$tmp/out" && { cat "$tmp/out"; exit 2; }
 ID='(preprocessorErrorDirective|syntaxError|toomanyconfigs|internalAstError|unknownMacro)'
 grep -E ": [a-z]+ $ID:" "$tmp/out" > "$tmp/abandoned"
@@ -71,5 +72,9 @@ fi
 if (( $(wc -l < "$tmp/abandoned") > 0 )); then
   cat "$tmp/abandoned"
   echo "RESULT: NOT ANALYSED"; exit 3
+fi
+if ((status != 0)) && [[ ! -s "$tmp/defects" && ! -s "$tmp/abandoned" ]]; then
+  cat "$tmp/out"
+  echo "RESULT: cppcheck exited $status without a recognised diagnostic"; exit 2
 fi
 echo "RESULT: CLEAN (${#src[@]} file(s))"
