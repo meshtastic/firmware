@@ -74,6 +74,10 @@ def collect(paths):
                 continue
             entries = cases.setdefault(suite, [])
             for case in node.iter("testcase"):
+                # PlatformIO writes a suite-level <testcase> named after the suite when the test
+                # program errors; it is the run's status, not a test, and carries no source file.
+                if case.get("name") == node.get("name") and case.get("file") is None:
+                    continue
                 entries.append((case.get("name", "?"), case.get("file")))
     return cases
 
