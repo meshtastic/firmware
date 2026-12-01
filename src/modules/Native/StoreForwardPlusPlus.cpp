@@ -176,12 +176,6 @@ bool StoreForwardPlusPlusModule::txAllowed(bool polite) const
     return airTime->isTxAllowedChannelUtil(polite) && airTime->isTxAllowedAirUtil();
 }
 
-bool StoreForwardPlusPlusModule::buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket,
-                                                    sfppsr::BucketSummary &out)
-{
-    return store_.buildBucketSummary(root_hash, root_hash_len, bucket, out);
-}
-
 bool StoreForwardPlusPlusModule::linkIsFresh(const stored_object &lo) const
 {
     RowTime t;
@@ -212,8 +206,8 @@ void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp
 
     if (lo.root_hash_len != 0) {
         store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
-                                 RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.root_hash,
-                                 sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), mp->channel, senderCopy, authClass);
+                                 RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.root_hash, mp->channel,
+                                 senderCopy, authClass);
         enumWritesSinceAdvert++;
     }
 }
@@ -260,9 +254,8 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
 
         if (lo.root_hash_len != 0) {
             store_.insertCanonObject(lo.to, lo.from, lo.id, lo.encrypted_bytes, lo.encrypted_len, lo.message_hash,
-                                     RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.root_hash,
-                                     sfppsr::contentBucket(lo.message_hash, lo.message_hash_len), mp.channel, senderCopy,
-                                     authClass);
+                                     RowTime{lo.rx_time, lo.time_basis, lo.boot_id, lo.age_margin}, lo.root_hash, mp.channel,
+                                     senderCopy, authClass);
             enumWritesSinceAdvert++;
         }
         return ProcessMessage::CONTINUE;

@@ -103,9 +103,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     virtual int32_t runOnce() override;
 
-    // Summarises one content bucket: its short IDs, their XOR checksum and their count.
-    bool buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, sfppsr::BucketSummary &out);
-
   private:
     using stored_object = SfppStore::stored_object;
     using RowTime = SfppStore::RowTime;

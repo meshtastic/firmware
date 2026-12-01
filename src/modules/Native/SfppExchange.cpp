@@ -457,8 +457,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     const uint8_t authClass = sfppRecoveredAuthClass(mp.channel, replay);
     const uint8_t authState = sfppRecoveredState(authClass);
     bool becameDeliverable = false;
-    if (!store_.storeRecoveredObject(replay, root, sfppsr::contentBucket(hash, sizeof(hash)), authClass, authState, mp.channel,
-                                     &becameDeliverable))
+    if (!store_.storeRecoveredObject(replay, root, authClass, authState, mp.channel, &becameDeliverable))
         return;
     if (authState != SfppStore::AuthStateActive && (!hasStoredState || storedState != authState)) {
         if (authState == SfppStore::AuthStateHeld)
@@ -560,29 +559,21 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
 
     std::vector<pinsketch::Element> ids;
     std::vector<uint32_t> ages;
-    const bool wholeWindow = scope.bucket == sfppsr::kWholeSetBucket;
-    bool haveIds = false;
-    uint32_t listedWindowS = 0;
-    if (wholeWindow) {
-        // List only the interval the requester and this archive both cover.
-        const uint32_t ownW = configuredWindowHours() * 60 * 60;
-        const uint32_t peerW = peerState_.peerWindowS(mp.from, root);
-        listedWindowS = std::min(ownW, peerW);
-        if (server_.hasListing(mp.from, root, listedWindowS)) {
-            LOG_INFO("SFPP-ENUM listing_already_queued requester=0x%08x window=%u", mp.from, listedWindowS);
-            server_.noteActivity(mp.from); // a repeat request refreshes the requester, not the pages
-            return;
-        }
-        if (server_.servedToAnother(root, 0, listedWindowS, mp.from, portduino_config.sfpp_listing_cooldown_s)) {
-            LOG_INFO("SFPP-ENUM listing_cooldown skip requester=0x%08x window=%u", mp.from, listedWindowS);
-            return; // the broadcast listing already went out for another requester
-        }
-        const AgeWindow window = windowAges(clock_, listedWindowS, kTimeMarginS);
-        haveIds = store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids, &ages, true);
-    } else {
-        haveIds = store_.collectBucketIds(root, SFPP_HASH_SIZE, scope.bucket, ids);
+    // List only the interval the requester and this archive both cover.
+    const uint32_t ownW = configuredWindowHours() * 60 * 60;
+    const uint32_t peerW = peerState_.peerWindowS(mp.from, root);
+    const uint32_t listedWindowS = std::min(ownW, peerW);
+    if (server_.hasListing(mp.from, root, listedWindowS)) {
+        LOG_INFO("SFPP-ENUM listing_already_queued requester=0x%08x window=%u", mp.from, listedWindowS);
+        server_.noteActivity(mp.from); // a repeat request refreshes the requester, not the pages
+        return;
     }
-    if (!haveIds)
+    if (server_.servedToAnother(root, 0, listedWindowS, mp.from, portduino_config.sfpp_listing_cooldown_s)) {
+        LOG_INFO("SFPP-ENUM listing_cooldown skip requester=0x%08x window=%u", mp.from, listedWindowS);
+        return; // the broadcast listing already went out for another requester
+    }
+    const AgeWindow window = windowAges(clock_, listedWindowS, kTimeMarginS);
+    if (!store_.collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids, &ages, true))
         return;
     // Oldest first, so each page's youngest age bounds every object on it closely.
     std::vector<std::pair<uint32_t, pinsketch::Element>> byAge;
@@ -629,8 +620,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
             return;
         }
         if (queued == SfppServer::QueueResult::Queued) {
-            if (wholeWindow)
-                server_.noteServed(root, 0, listedWindowS, mp.from);
+            server_.noteServed(root, 0, listedWindowS, mp.from);
             setIntervalFromNow(10);
         }
     }
@@ -713,11 +703,9 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
         }
 
         // A short ID can name more than one stored object; serve every one so a collided pair
-        // cannot hide behind a single row. The whole-window sentinel has no bucket to key on.
+        // cannot hide behind a single row.
         std::vector<SfppStore::ObjectRow> rows =
-            list.scope.bucket == sfppsr::kWholeSetBucket
-                ? store_.collectWindowObjectsByShortId(root, SFPP_HASH_SIZE, wanted, shared.windowS, shared.marginS)
-                : store_.collectObjectsByShortId(root, list.scope.bucket, wanted);
+            store_.collectWindowObjectsByShortId(root, SFPP_HASH_SIZE, wanted, shared.windowS, shared.marginS);
         rows.erase(std::remove_if(rows.begin(), rows.end(),
                                   [&](const SfppStore::ObjectRow &row) {
                                       return !SfppStore::withinWindow(store_.rowAge(row.time), shared.windowS, shared.marginS);

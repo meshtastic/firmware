@@ -6,40 +6,6 @@
 #include <utility>
 #include <vector>
 
-bool SfppStore::buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, sfppsr::BucketSummary &out)
-{
-    out.clear();
-
-    sqlite3_reset(bucketSummaryStmt);
-    sqlite3_bind_int(bucketSummaryStmt, 1, root_hash_len);
-    sqlite3_bind_blob(bucketSummaryStmt, 2, root_hash, root_hash_len, NULL);
-    sqlite3_bind_int(bucketSummaryStmt, 3, (int)bucket);
-
-    while (sqlite3_step(bucketSummaryStmt) == SQLITE_ROW) {
-        out.add((pinsketch::Element)sqlite3_column_int64(bucketSummaryStmt, 0),
-                (uint64_t)sqlite3_column_int64(bucketSummaryStmt, 1));
-    }
-    sqlite3_reset(bucketSummaryStmt);
-
-    return out.count() > 0;
-}
-
-bool SfppStore::collectBucketIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket,
-                                 std::vector<pinsketch::Element> &out)
-{
-    out.clear();
-    sqlite3_reset(bucketIdsStmt);
-    sqlite3_bind_int(bucketIdsStmt, 1, root_hash_len);
-    sqlite3_bind_blob(bucketIdsStmt, 2, root_hash, root_hash_len, NULL);
-    sqlite3_bind_int(bucketIdsStmt, 3, (int)bucket);
-
-    while (sqlite3_step(bucketIdsStmt) == SQLITE_ROW)
-        out.push_back((pinsketch::Element)sqlite3_column_int64(bucketIdsStmt, 0));
-    sqlite3_reset(bucketIdsStmt);
-
-    return !out.empty();
-}
-
 bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
                                    uint32_t marginS, sfppsr::BucketSummary &out, bool includeMatched)
 {

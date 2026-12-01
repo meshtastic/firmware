@@ -48,19 +48,15 @@ SfppStore::~SfppStore()
 void SfppStore::closeStore()
 {
     sqlite3_stmt **statements[] = {
-        &canon_insert_stmt,      &identityCanonStmt,      &replaceCanonCopyStmt,
-        &checkDupMessageHash,    &getHashFromRootStmt,    &addRootToMappingsStmt,
-        &getFullRootHashStmt,    &canonTimeRowsStmt,      &deleteCanonRowidStmt,
-        &bucketSummaryStmt,      &bucketIdsStmt,          &windowSummaryStmt,
-        &windowIdsStmt,          &countCanonObjectsStmt,  &windowObjectByShortIdStmt,
-        &getObjectByShortIdStmt, &deleteCanonStmt,        &unindexedObjectsStmt,
-        &setObjectIndexStmt,     &timeStateReadStmt,      &timeStateWriteStmt,
-        &restampChannelStmt,     &updateChannelTimeStmt,  &canonObjectRowsStmt,
-        &canonStateByHashStmt,   &authStatsStmt,          &settledInsertStmt,
-        &settledDeleteKeyStmt,   &settledDeleteRowidStmt, &settledLoadStmt,
-        &cipherForHashStmt,      &holesInsertStmt,        &holesDeleteStmt,
-        &holesDeleteRowidStmt,   &holesLoadStmt,          &holeSourcesDeleteStmt,
-        &holeSourceInsertStmt,   &holeSourcesLoadStmt,    &maintenanceTimeRowsStmt,
+        &canon_insert_stmt,      &identityCanonStmt,    &replaceCanonCopyStmt,    &checkDupMessageHash,
+        &addRootToMappingsStmt,  &getFullRootHashStmt,  &canonTimeRowsStmt,       &deleteCanonRowidStmt,
+        &windowSummaryStmt,      &windowIdsStmt,        &countCanonObjectsStmt,   &windowObjectByShortIdStmt,
+        &deleteCanonStmt,        &unindexedObjectsStmt, &setObjectIndexStmt,      &timeStateReadStmt,
+        &timeStateWriteStmt,     &restampChannelStmt,   &updateChannelTimeStmt,   &canonObjectRowsStmt,
+        &canonStateByHashStmt,   &authStatsStmt,        &settledInsertStmt,       &settledDeleteKeyStmt,
+        &settledDeleteRowidStmt, &settledLoadStmt,      &cipherForHashStmt,       &holesInsertStmt,
+        &holesDeleteStmt,        &holesDeleteRowidStmt, &holesLoadStmt,           &holeSourcesDeleteStmt,
+        &holeSourceInsertStmt,   &holeSourcesLoadStmt,  &maintenanceTimeRowsStmt,
     };
     for (sqlite3_stmt **stmt : statements) {
         if (*stmt)
@@ -298,31 +294,21 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     // prepared statements *should* make this faster.
     prepare("INSERT INTO channel_messages (destination, sender, packet_id, root_hash, \
-        encrypted_bytes, message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket, \
-        auth_class, auth_state) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+        encrypted_bytes, message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, \
+        auth_class, auth_state) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
             &canon_insert_stmt);
 
     prepare("select message_hash, auth_state, auth_class, rx_time, time_basis, boot_id, age_margin "
             "from channel_messages where sender=? and packet_id=? and destination=? "
             "and substr(root_hash,1,?)=? order by rowid limit 1;",
             &identityCanonStmt);
-    prepare("update channel_messages set encrypted_bytes=?, message_hash=?, short_id=?, checksum=?, bucket=?, "
+    prepare("update channel_messages set encrypted_bytes=?, message_hash=?, short_id=?, checksum=?, "
             "auth_class=?, auth_state=? where message_hash=?;",
             &replaceCanonCopyStmt);
-
-    // Both identifiers are stored beside the object, so summarising a bucket never rehashes and a
-    // restart costs a query rather than a pass over the store.
-    prepare("select short_id, checksum from channel_messages \
-        where substr(root_hash,1,?)=? and bucket=? and short_id is not null;",
-            &bucketSummaryStmt);
 
     prepare("select message_hash from channel_messages where short_id is null limit 128;", &unindexedObjectsStmt);
 
     prepare("update channel_messages set short_id=?, checksum=? where message_hash=?;", &setObjectIndexStmt);
-
-    prepare("select short_id from channel_messages \
-        where substr(root_hash,1,?)=? and bucket=? and short_id is not null order by short_id;",
-            &bucketIdsStmt);
 
     // Whole-window queries span every content bucket. The age is applied after the read because the
     // stamps have several bases and only rowAge() can compare them.
@@ -340,15 +326,9 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         age_margin, auth_class, auth_state from channel_messages where substr(root_hash,1,?)=? and short_id=?;",
             &windowObjectByShortIdStmt);
 
-    prepare("select destination, sender, packet_id, encrypted_bytes, message_hash, rx_time, \
-        time_basis, boot_id, age_margin, auth_class, auth_state from channel_messages where substr(root_hash,1,?)=? and bucket=? and short_id=?;",
-            &getObjectByShortIdStmt);
-
     prepare("delete from channel_messages where message_hash=?;", &deleteCanonStmt);
 
     prepare("SELECT COUNT(*) from channel_messages where substr(message_hash,1,?)=?", &checkDupMessageHash);
-
-    prepare("select identifier from mappings where substr(root_hash,1,?)=?;", &getHashFromRootStmt);
 
     prepare("INSERT OR REPLACE INTO mappings (chain_type, identifier, root_hash) VALUES(?, ?, ?);", &addRootToMappingsStmt);
 
@@ -842,19 +822,17 @@ bool SfppStore::replaceIdentityCopy(const IdentityHit &hit, const uint8_t *hash,
     sqlite3_bind_blob(replaceCanonCopyStmt, 2, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
     sqlite3_bind_int64(replaceCanonCopyStmt, 3, (sqlite3_int64)sfppsr::shortId(hash, SFPP_HASH_SIZE));
     sqlite3_bind_int64(replaceCanonCopyStmt, 4, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
-    sqlite3_bind_int(replaceCanonCopyStmt, 5, (int)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
-    sqlite3_bind_int(replaceCanonCopyStmt, 6, (int)authClass);
-    sqlite3_bind_int(replaceCanonCopyStmt, 7, (int)authState);
-    sqlite3_bind_blob(replaceCanonCopyStmt, 8, hit.hash, SFPP_HASH_SIZE, SQLITE_STATIC);
+    sqlite3_bind_int(replaceCanonCopyStmt, 5, (int)authClass);
+    sqlite3_bind_int(replaceCanonCopyStmt, 6, (int)authState);
+    sqlite3_bind_blob(replaceCanonCopyStmt, 7, hit.hash, SFPP_HASH_SIZE, SQLITE_STATIC);
     const int res = sqlite3_step(replaceCanonCopyStmt);
     sqlite3_reset(replaceCanonCopyStmt);
     return res == SQLITE_OK || res == SQLITE_DONE;
 }
 
 bool SfppStore::insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
-                                  const uint8_t *hash, const RowTime &time, const uint8_t *root_hash, uint32_t bucket,
-                                  ChannelIndex channel, bool senderCopy, uint8_t authClass, uint8_t authState,
-                                  bool *becameDeliverable)
+                                  const uint8_t *hash, const RowTime &time, const uint8_t *root_hash, ChannelIndex channel,
+                                  bool senderCopy, uint8_t authClass, uint8_t authState, bool *becameDeliverable)
 {
     if (becameDeliverable)
         *becameDeliverable = false;
@@ -926,9 +904,8 @@ bool SfppStore::insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId,
     sqlite3_bind_int64(canon_insert_stmt, 10, (sqlite3_int64)time.basis);
     sqlite3_bind_int64(canon_insert_stmt, 11, (sqlite3_int64)time.boot_id);
     sqlite3_bind_int64(canon_insert_stmt, 12, (sqlite3_int64)time.margin);
-    sqlite3_bind_int(canon_insert_stmt, 13, (int)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
-    sqlite3_bind_int(canon_insert_stmt, 14, (int)authClass);
-    sqlite3_bind_int(canon_insert_stmt, 15, (int)authState);
+    sqlite3_bind_int(canon_insert_stmt, 13, (int)authClass);
+    sqlite3_bind_int(canon_insert_stmt, 14, (int)authState);
 
     const int res = sqlite3_step(canon_insert_stmt);
     sqlite3_reset(canon_insert_stmt);
@@ -941,8 +918,8 @@ bool SfppStore::insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId,
     return true;
 }
 
-bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint32_t bucket,
-                                     uint8_t authClass, uint8_t authState, ChannelIndex channel, bool *becameDeliverable)
+bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint8_t *root_hash, uint8_t authClass,
+                                     uint8_t authState, ChannelIndex channel, bool *becameDeliverable)
 {
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
@@ -954,20 +931,10 @@ bool SfppStore::storeRecoveredObject(const sfppframe::Replay &replay, const uint
     static const uint8_t emptyCipher = 0;
     const uint8_t *cipher = keepContent ? replay.ciphertext.data() : &emptyCipher;
     const size_t cipherLen = keepContent ? replay.ciphertext.size() : 0;
-    if (!insertCanonObject(replay.to, replay.from, replay.id, cipher, cipherLen, hash, time, root_hash, bucket, channel, false,
-                           authClass, authState, becameDeliverable))
+    if (!insertCanonObject(replay.to, replay.from, replay.id, cipher, cipherLen, hash, time, root_hash, channel, false, authClass,
+                           authState, becameDeliverable))
         return false;
     return true;
-}
-
-ChannelHash SfppStore::getChannelHashFromRoot(uint8_t *_root_hash, size_t _root_hash_len)
-{
-    sqlite3_bind_int(getHashFromRootStmt, 1, _root_hash_len);
-    sqlite3_bind_blob(getHashFromRootStmt, 2, _root_hash, _root_hash_len, NULL);
-    sqlite3_step(getHashFromRootStmt);
-    ChannelHash tmp_hash = (ChannelHash)sqlite3_column_int(getHashFromRootStmt, 0);
-    sqlite3_reset(getHashFromRootStmt);
-    return tmp_hash;
 }
 
 void SfppStore::addRootToMappings(ChannelHash _ch_hash, uint8_t *_root_hash)
@@ -987,49 +954,6 @@ void SfppStore::deleteCanon(const uint8_t *message_hash)
     sqlite3_bind_blob(deleteCanonStmt, 1, message_hash, SFPP_HASH_SIZE, SQLITE_STATIC);
     sqlite3_step(deleteCanonStmt);
     sqlite3_reset(deleteCanonStmt);
-}
-
-bool SfppStore::bucketHoldsShortId(const uint8_t *root_hash, uint32_t bucket, pinsketch::Element id)
-{
-    sqlite3_reset(getObjectByShortIdStmt);
-    sqlite3_bind_int(getObjectByShortIdStmt, 1, SFPP_HASH_SIZE);
-    sqlite3_bind_blob(getObjectByShortIdStmt, 2, root_hash, SFPP_HASH_SIZE, SQLITE_STATIC);
-    sqlite3_bind_int(getObjectByShortIdStmt, 3, (int)bucket);
-    sqlite3_bind_int64(getObjectByShortIdStmt, 4, (sqlite3_int64)id);
-    const bool held = sqlite3_step(getObjectByShortIdStmt) == SQLITE_ROW;
-    sqlite3_reset(getObjectByShortIdStmt);
-    return held;
-}
-
-std::vector<SfppStore::ObjectRow> SfppStore::collectObjectsByShortId(const uint8_t *root_hash, uint32_t bucket,
-                                                                     pinsketch::Element id)
-{
-    std::vector<ObjectRow> rows;
-    sqlite3_reset(getObjectByShortIdStmt);
-    sqlite3_bind_int(getObjectByShortIdStmt, 1, SFPP_HASH_SIZE);
-    sqlite3_bind_blob(getObjectByShortIdStmt, 2, root_hash, SFPP_HASH_SIZE, NULL);
-    sqlite3_bind_int(getObjectByShortIdStmt, 3, (int)bucket);
-    sqlite3_bind_int64(getObjectByShortIdStmt, 4, (sqlite3_int64)id);
-
-    while (sqlite3_step(getObjectByShortIdStmt) == SQLITE_ROW) {
-        ObjectRow row;
-        row.to = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 0);
-        row.from = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 1);
-        row.id = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 2);
-        const uint8_t *enc = (const uint8_t *)sqlite3_column_blob(getObjectByShortIdStmt, 3);
-        const int encLen = sqlite3_column_bytes(getObjectByShortIdStmt, 3);
-        row.time.stamp = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 5);
-        row.time.basis = (uint8_t)sqlite3_column_int(getObjectByShortIdStmt, 6);
-        row.time.boot_id = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 7);
-        row.time.margin = (uint32_t)sqlite3_column_int64(getObjectByShortIdStmt, 8);
-        if (enc != nullptr && encLen > 0)
-            row.cipher.assign(enc, enc + encLen);
-        row.authClass = (uint8_t)sqlite3_column_int(getObjectByShortIdStmt, 9);
-        row.authState = (uint8_t)sqlite3_column_int(getObjectByShortIdStmt, 10);
-        rows.push_back(std::move(row));
-    }
-    sqlite3_reset(getObjectByShortIdStmt);
-    return rows;
 }
 
 #endif // has include sqlite3

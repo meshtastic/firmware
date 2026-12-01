@@ -403,17 +403,18 @@ bool deleteObject(const std::string &dir, const uint8_t hash[SFPP_HASH_SIZE])
 bool deleteNewest(const std::string &dir, uint32_t bucket, uint32_t count)
 {
     return execBound(dir,
-                     "delete from channel_messages where rowid in (select rowid from channel_messages where bucket=? "
-                     "order by rowid desc limit ?);",
+                     "delete from channel_messages where rowid in (select rowid from channel_messages where "
+                     "hex(substr(message_hash,1,1))=printf('%02X', ?) order by rowid desc limit ?);",
                      bucket, count);
 }
 
 bool deleteBucket(const std::string &dir, uint32_t bucket)
 {
-    return execBound(dir, "delete from channel_messages where bucket=?;", bucket);
+    return execBound(dir, "delete from channel_messages where hex(substr(message_hash,1,1))=printf('%02X', ?);", bucket);
 }
 
-// The content bucket the store filed a packet under, or -1 when it is not stored.
+// The content bucket (first message-hash byte) a stored packet was filed under, or -1 when it is not
+// stored. Ingest no longer writes the legacy bucket column.
 int64_t storedBucket(const std::string &dir, PacketId id)
 {
     sqlite3 *db = nullptr;
@@ -421,10 +422,14 @@ int64_t storedBucket(const std::string &dir, PacketId id)
         return -1;
     sqlite3_stmt *stmt = nullptr;
     int64_t bucket = -1;
-    if (sqlite3_prepare_v2(db, "select bucket from channel_messages where packet_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "select hex(substr(message_hash,1,1)) from channel_messages where packet_id=?;", -1, &stmt,
+                           nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            bucket = sqlite3_column_int64(stmt, 0);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char *hex = sqlite3_column_text(stmt, 0);
+            if (hex)
+                bucket = (int64_t)strtoul((const char *)hex, nullptr, 16);
+        }
     }
     if (stmt)
         sqlite3_finalize(stmt);
@@ -585,8 +590,7 @@ struct IngestedText {
 std::vector<IngestedText> ingested; // the authority's texts in insertion order
 PacketId nextTextId = BASE_ID;
 
-// The authority ingests `count` texts, each with a packet ID chosen so it lands in `bucket`, and the
-// stored row's bucket column is checked rather than assumed.
+// The authority ingests `count` texts, each tagged with `bucket` as the test's partition tag.
 void ingestIntoBucket(uint32_t bucket, uint32_t count)
 {
     for (uint32_t i = 0; i < count; i++) {
@@ -782,7 +786,8 @@ struct BucketView {
     uint64_t checksum = 0;
 };
 
-// One content bucket's count and XOR checksum; a negative bucket reads the whole store.
+// One content bucket's count and XOR checksum, bucketed by the stored hash; a negative bucket reads
+// the whole store. The legacy bucket column is not written on ingest or recovery.
 BucketView readBucket(const std::string &dir, int64_t bucket)
 {
     BucketView view;
@@ -790,12 +795,14 @@ BucketView readBucket(const std::string &dir, int64_t bucket)
     if (!openDb(dir, &db))
         return view;
     sqlite3_stmt *stmt = nullptr;
-    const char *sql = bucket < 0 ? "select short_id, checksum from channel_messages where short_id is not null;"
-                                 : "select short_id, checksum from channel_messages where bucket=? and short_id is not null;";
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
-        if (bucket >= 0)
-            sqlite3_bind_int64(stmt, 1, (sqlite3_int64)bucket);
+    if (sqlite3_prepare_v2(db, "select short_id, checksum, message_hash from channel_messages where short_id is not null;", -1,
+                           &stmt, nullptr) == SQLITE_OK) {
         while (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (bucket >= 0) {
+                const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(stmt, 2);
+                if (hash == nullptr || sqlite3_column_bytes(stmt, 2) <= 0 || hash[0] != (uint8_t)bucket)
+                    continue;
+            }
             view.count++;
             view.checksum ^= (uint64_t)sqlite3_column_int64(stmt, 1);
         }
@@ -860,9 +867,10 @@ bool readShortIds(const std::string &dir, uint32_t bucket, std::vector<pinsketch
     if (!openDb(dir, &db))
         return false;
     sqlite3_stmt *stmt = nullptr;
-    bool ok =
-        sqlite3_prepare_v2(db, "select short_id from channel_messages where bucket=? and short_id is not null order by rowid;",
-                           -1, &stmt, nullptr) == SQLITE_OK;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "select short_id from channel_messages where "
+                                 "hex(substr(message_hash,1,1))=printf('%02X', ?) and short_id is not null order by rowid;",
+                                 -1, &stmt, nullptr) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_int64(stmt, 1, (sqlite3_int64)bucket);
         while (sqlite3_step(stmt) == SQLITE_ROW)
@@ -4441,8 +4449,10 @@ bool buildLegacyBucketAdvertFromDir(const std::string &dir, uint32_t bucket, mes
     if (!openDb(dir, &db))
         return false;
     sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "select short_id, checksum from channel_messages where bucket=? and short_id is not null;", -1,
-                           &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db,
+                           "select short_id, checksum from channel_messages where "
+                           "hex(substr(message_hash,1,1))=printf('%02X', ?) and short_id is not null;",
+                           -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, (sqlite3_int64)bucket);
         while (sqlite3_step(stmt) == SQLITE_ROW)
             summary.add((pinsketch::Element)sqlite3_column_int64(stmt, 0), (uint64_t)sqlite3_column_int64(stmt, 1));

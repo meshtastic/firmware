@@ -130,7 +130,6 @@ class TestRoutingModule : public RoutingModule
 class TestSfppModule : public StoreForwardPlusPlusModule
 {
   public:
-    using StoreForwardPlusPlusModule::buildBucketSummary;
     using StoreForwardPlusPlusModule::handleReceived;
     using StoreForwardPlusPlusModule::handleReceivedProtobuf;
     using StoreForwardPlusPlusModule::runOnce;
@@ -399,28 +398,6 @@ bool storedRowHoldsText(PacketId id, const std::string &text)
     return holds;
 }
 
-uint32_t storedBucket(PacketId id)
-{
-    sqlite3 *db = nullptr;
-    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return 0;
-    }
-    sqlite3_stmt *stmt = nullptr;
-    uint32_t bucket = 0;
-    if (sqlite3_prepare_v2(db, "select bucket from channel_messages where packet_id=? limit 1;", -1, &stmt, nullptr) ==
-        SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, id);
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            bucket = (uint32_t)sqlite3_column_int64(stmt, 0);
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    return bucket;
-}
-
 // The auth_class the row for this packet was stored with, or -1 when there is no row or column.
 int storedAuthClass(PacketId id)
 {
@@ -458,29 +435,6 @@ uint32_t storedRowCount(PacketId id)
     uint32_t count = 0;
     if (sqlite3_prepare_v2(db, "select count(*) from channel_messages where packet_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, id);
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            count = (uint32_t)sqlite3_column_int64(stmt, 0);
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    return count;
-}
-
-uint32_t storedRowCountInBucket(PacketId id, uint32_t bucket)
-{
-    sqlite3 *db = nullptr;
-    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return 0;
-    }
-    sqlite3_stmt *stmt = nullptr;
-    uint32_t count = 0;
-    if (sqlite3_prepare_v2(db, "select count(*) from channel_messages where packet_id=? and bucket=?;", -1, &stmt, nullptr) ==
-        SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, id);
-        sqlite3_bind_int64(stmt, 2, bucket);
         if (sqlite3_step(stmt) == SQLITE_ROW)
             count = (uint32_t)sqlite3_column_int64(stmt, 0);
     }
@@ -959,42 +913,6 @@ void test_archive_keeps_one_object_for_two_ciphertexts()
     TEST_ASSERT_TRUE(readStoredRow(id, row));
     TEST_ASSERT_EQUAL_UINT(sender.encrypted.size, row.encrypted.size());
     TEST_ASSERT_EQUAL_MEMORY(sender.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
-}
-
-// Replacing the hash moves the row out of the relay's content bucket into the sender's.
-void test_sender_copy_moves_the_content_bucket()
-{
-    const PacketId id = TEXT_ID + 0x201;
-    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, "bucket move", getValidTime(RTCQualityNTP, true));
-
-    meshtastic_MeshPacket sender = makeEncryptedCopy(mp);
-    uint8_t senderHash[SFPP_HASH_SIZE];
-    sfppframe::messageHash(sender.encrypted.bytes, sender.encrypted.size, mp.to, mp.from, id, senderHash);
-    const uint32_t senderBucket = sfppsr::contentBucket(senderHash, SFPP_HASH_SIZE);
-
-    meshtastic_MeshPacket relay = makeEncryptedCopy(mp);
-    uint32_t relayBucket = senderBucket;
-    uint8_t relayHash[SFPP_HASH_SIZE];
-    for (uint16_t i = 0; i < 256 && relayBucket == senderBucket; i++) {
-        relay = makeEncryptedCopy(mp);
-        relay.encrypted.bytes[1] ^= (uint8_t)i;
-        sfppframe::messageHash(relay.encrypted.bytes, relay.encrypted.size, mp.to, mp.from, id, relayHash);
-        relayBucket = sfppsr::contentBucket(relayHash, SFPP_HASH_SIZE);
-    }
-    TEST_ASSERT_NOT_EQUAL_UINT32(senderBucket, relayBucket);
-
-    mp.relay_node = 0x5b;
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &relay));
-    TEST_ASSERT_EQUAL_UINT32(relayBucket, storedBucket(id));
-
-    mp.relay_node = nodeDB->getLastByteOfNodeNum(REMOTE_NODE);
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &sender));
-
-    StoredRow row;
-    TEST_ASSERT_TRUE(readStoredRow(id, row));
-    TEST_ASSERT_EQUAL_UINT32(senderBucket, row.bucket);
-    TEST_ASSERT_EQUAL_MEMORY(sender.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
-    TEST_ASSERT_EQUAL_UINT32(0, storedRowCountInBucket(id, relayBucket));
 }
 
 // A relay's later copy never displaces the sender's copy.
@@ -1542,16 +1460,6 @@ void test_two_channels_sharing_a_hash_keep_two_mappings()
 
 // The root rule changes the store's identity, so the schema stamp moves to 2 and a v1 store is
 // moved aside whole rather than served under the new root.
-// The row is filed under the first byte of its message hash, the content bucket.
-void test_stored_row_carries_the_content_bucket()
-{
-    TEST_ASSERT_TRUE(ingestOneText("bucket me"));
-
-    StoredRow row;
-    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
-    TEST_ASSERT_EQUAL_UINT32(row.messageHash[0], storedBucket(TEXT_ID));
-}
-
 void test_versionOneStoreIsMovedAside()
 {
     TEST_ASSERT_TRUE(ingestOneText("from version one"));
@@ -1898,68 +1806,6 @@ void test_mapping_column_keeps_its_stored_name()
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
 }
 
-// The content summary is a function of the held objects, not of a local counter or arrival order:
-// two evaluations over the same holding agree.
-void test_content_summary_matches_for_the_same_holding()
-{
-    // Two archives hold the same text; one also holds a row in another bucket. A counter-keyed
-    // summary would select different rows, the content summary must not.
-    TEST_ASSERT_TRUE(ingestOneText("same holding"));
-    StoredRow target;
-    TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, target));
-    const uint32_t bucket = target.bucket;
-
-    PacketId paddingId = TEXT_ID + 1;
-    uint32_t paddingBucket = bucket;
-    for (int i = 0; i < 32 && paddingBucket == bucket; i++, paddingId++) {
-        meshtastic_MeshPacket mp = makeText(REMOTE_NODE, paddingId, "padding", getValidTime(RTCQualityNTP, true));
-        meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-        uint8_t hash[SFPP_HASH_SIZE];
-        sfppframe::messageHash(enc.encrypted.bytes, enc.encrypted.size, mp.to, mp.from, mp.id, hash);
-        paddingBucket = sfppsr::contentBucket(hash, SFPP_HASH_SIZE);
-        if (paddingBucket != bucket)
-            TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &enc));
-    }
-    TEST_ASSERT_TRUE(bucket != paddingBucket);
-
-    char tmpl[] = "/tmp/meshtastic-sfpp-b-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    TEST_ASSERT_NOT_NULL(dir);
-    const std::string secondDir = dir;
-    const std::string savedPath = portduino_config.sfpp_db_path;
-    portduino_config.sfpp_db_path = secondDir + "/";
-    TestSfppModule *secondModule = new TestSfppModule();
-    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, TEXT_ID, "same holding", getValidTime(RTCQualityNTP, true));
-    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, secondModule->ingest(mp, &enc));
-
-    const std::vector<uint8_t> root = mappingRoot();
-    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
-
-    sfppsr::BucketSummary a(4);
-    sfppsr::BucketSummary b(4);
-    TEST_ASSERT_TRUE(testSfpp->buildBucketSummary(root.data(), root.size(), bucket, a));
-    TEST_ASSERT_TRUE(secondModule->buildBucketSummary(root.data(), root.size(), bucket, b));
-    TEST_ASSERT_EQUAL_UINT32(1, a.count());
-    TEST_ASSERT_EQUAL_UINT32(a.count(), b.count());
-    TEST_ASSERT_EQUAL_UINT64(a.checksum(), b.checksum());
-
-    sfppsr::AdvertScope storeScope;
-    storeScope.retentionHours = 48;
-    meshtastic_StoreForwardPlusPlus advertA = meshtastic_StoreForwardPlusPlus_init_zero;
-    meshtastic_StoreForwardPlusPlus advertB = meshtastic_StoreForwardPlusPlus_init_zero;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, a, advertA));
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, b, advertB));
-    TEST_ASSERT_EQUAL_UINT32(advertA.message.size, advertB.message.size);
-    TEST_ASSERT_EQUAL_MEMORY(advertA.message.bytes, advertB.message.bytes, advertA.message.size);
-
-    delete secondModule;
-    portduino_config.sfpp_db_path = savedPath;
-    std::remove((secondDir + "/storeforwardpp.db").c_str());
-    std::remove((secondDir + "/storeforwardpp.db-journal").c_str());
-    rmdir(secondDir.c_str());
-}
-
 // --- whole-window store queries ---
 
 // Ingests a text and moves its stamp back by the given age, so the window queries see a known age.
@@ -2004,8 +1850,8 @@ void recoverAtAge(PacketId id, const char *text, uint32_t heardAgoS)
     sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
-    TEST_ASSERT_TRUE(testSfpp->testStore().storeRecoveredObject(replay, root.data(), sfppsr::contentBucket(hash, SFPP_HASH_SIZE),
-                                                                SfppStore::AuthUnsigned, SfppStore::AuthStateActive, 0));
+    TEST_ASSERT_TRUE(
+        testSfpp->testStore().storeRecoveredObject(replay, root.data(), SfppStore::AuthUnsigned, SfppStore::AuthStateActive, 0));
 }
 
 // A configured retention shorter than the default bounds the trim: a row past 24 h is dropped.
@@ -2028,8 +1874,8 @@ void test_retention_hours_trim_at_the_configured_age()
     TEST_ASSERT_FALSE(readStoredRow(TEXT_ID, row));
 }
 
-// One summary covers every content bucket inside the window, not one bucket at a time.
-void test_window_summary_spans_content_buckets()
+// One summary covers every stored row inside the window.
+void test_window_summary_counts_all_rows()
 {
     constexpr uint32_t EPOCH = 1800000000;
     constexpr uint32_t WINDOW_S = 24 * 60 * 60;
@@ -2044,15 +1890,6 @@ void test_window_summary_spans_content_buckets()
 
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
-
-    std::vector<uint32_t> buckets;
-    for (PacketId id : ids) {
-        StoredRow row;
-        TEST_ASSERT_TRUE(readStoredRow(id, row));
-        if (std::find(buckets.begin(), buckets.end(), row.bucket) == buckets.end())
-            buckets.push_back(row.bucket);
-    }
-    TEST_ASSERT_TRUE(buckets.size() >= 2);
 
     sfppsr::BucketSummary summary(8);
     TEST_ASSERT_TRUE(testSfpp->testStore().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
@@ -2944,7 +2781,6 @@ void setup()
     RUN_TEST(test_text_is_canonical_without_stratum0);
     RUN_TEST(test_default_config_has_no_stratum0);
     RUN_TEST(test_archive_keeps_one_object_for_two_ciphertexts);
-    RUN_TEST(test_sender_copy_moves_the_content_bucket);
     RUN_TEST(test_relay_copy_does_not_replace_the_sender_copy);
     RUN_TEST(test_identity_collision_never_adds_a_second_row);
     RUN_TEST(test_recovered_item_with_the_same_identity_is_one_object);
@@ -2963,8 +2799,6 @@ void setup()
     RUN_TEST(test_stale_mapping_moves_the_store_aside);
     RUN_TEST(test_channel_change_moves_the_v2_store_aside);
     RUN_TEST(test_two_channels_sharing_a_hash_keep_two_mappings);
-    RUN_TEST(test_stored_row_carries_the_content_bucket);
-    RUN_TEST(test_content_summary_matches_for_the_same_holding);
     RUN_TEST(test_versionOneStoreIsMovedAside);
     RUN_TEST(test_noClockIngestAndServe);
     RUN_TEST(test_meshTimeOnlyIngestStaysBootRelative);
@@ -2981,7 +2815,7 @@ void setup()
     RUN_TEST(test_v3StoreIsMovedAside);
     RUN_TEST(test_mapping_column_keeps_its_stored_name);
     RUN_TEST(test_retention_hours_trim_at_the_configured_age);
-    RUN_TEST(test_window_summary_spans_content_buckets);
+    RUN_TEST(test_window_summary_counts_all_rows);
     RUN_TEST(test_window_summary_stops_at_window_and_margin);
     RUN_TEST(test_window_ids_match_the_summary);
     RUN_TEST(test_store_size_counts_rows_not_just_the_window);
