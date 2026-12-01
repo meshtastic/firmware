@@ -112,8 +112,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SfppClock clock_;
     SfppStore store_{clock_};
 
-    bool linkIsFresh(const stored_object &lo) const;
-
     // Opt-in per-channel traffic counts, logged hourly: broadcast texts by channel hash, and packets
     // this node cannot decode by their wire hash. Counts only, never content.
     void countChannelTraffic(const meshtastic_MeshPacket &mp);
@@ -182,19 +180,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Takes the decrypted MeshPacket and the encrypted packet copy, and builds a stored object.
     // Generates a message hash, but does not set the commit hash
     stored_object ingestTextPacket(const meshtastic_MeshPacket &, const meshtastic_MeshPacket *);
-
-    uint32_t rebroadcastTimeout = 3600; // Messages older than this (in seconds) will not be rebroadcast
-    bool doing_split_send = false;
-    stored_object split_link_out;
-
-    bool doing_split_receive = false;
-    stored_object split_link_in;
-
-    bool did_announce_last = false;
-
-    uint32_t texts_rebroadcast = 0;
-    uint32_t sent_from_scratch = 0;
-    uint32_t received_from_scratch = 0;
 
     // Enumeration (arm C) state.
     sfppframe::Reassembler enumReassembler{16};

@@ -176,15 +176,6 @@ bool StoreForwardPlusPlusModule::txAllowed(bool polite) const
     return airTime->isTxAllowedChannelUtil(polite) && airTime->isTxAllowedAirUtil();
 }
 
-bool StoreForwardPlusPlusModule::linkIsFresh(const stored_object &lo) const
-{
-    RowTime t;
-    t.stamp = lo.rx_time;
-    t.basis = kTimeBasisEpoch; // the wire's rxtime is an epoch claim; an unusable one counts as stale
-    const RowAge age = store_.rowAge(t);
-    return age.age + age.margin <= rebroadcastTimeout;
-}
-
 void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp, const meshtastic_MeshPacket *p_encrypted)
 {
     if (!store_.usable())
