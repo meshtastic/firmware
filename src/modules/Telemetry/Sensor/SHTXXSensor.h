@@ -12,8 +12,6 @@ class SHTXXSensor : public TelemetrySensor
     SHTSensor sht;
     SHTSensor::SHTAccuracy accuracy{};
     bool setAccuracy(SHTSensor::SHTAccuracy newAccuracy);
-    bool sts3x = false; // temperature-only STS3x at 0x4A/0x4B, which arduino-sht does not know
-    bool readSts3x(float &temperature);
 
   public:
     SHTXXSensor();

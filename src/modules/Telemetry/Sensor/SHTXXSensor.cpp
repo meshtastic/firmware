@@ -5,7 +5,6 @@
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
 #include "SHTXXSensor.h"
 #include "TelemetrySensor.h"
-#include "detect/STS3XDetection.h"
 #include <SHTSensor.h>
 
 SHTXXSensor::SHTXXSensor() : TelemetrySensor(meshtastic_TelemetrySensorType_SHTXX, "SHTXX") {}
@@ -64,12 +63,7 @@ bool SHTXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
         delay(1);
     }
 
-    if (_address == STS3X_ADDR || _address == STS3X_ADDR_ALT) {
-        sts3x = true;
-        sensorVariant = "STS3x";
-        status = 1;
-        LOG_INFO("%s Sensor detected: %s on 0x%x", sensorName, sensorVariant, _address);
-    } else if (sht.init(*_bus)) {
+    if (sht.init(*_bus)) {
         LOG_INFO("%s init success", sensorName);
         getSensorVariant(sht.mSensorType);
         LOG_INFO("%s Sensor detected: %s on 0x%x", sensorName, sensorVariant, _address);
@@ -92,10 +86,6 @@ bool SHTXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
  */
 bool SHTXXSensor::setAccuracy(SHTSensor::SHTAccuracy newAccuracy)
 {
-    if (sts3x) {
-        accuracy = newAccuracy;
-        return true;
-    }
     // Only SHT3X-family (including alternates) and SHT4X support changing accuracy
     if (sht.mSensorType != SHTSensor::SHTSensorType::SHT3X && sht.mSensorType != SHTSensor::SHTSensorType::SHT3X_ALT &&
         sht.mSensorType != SHTSensor::SHTSensorType::SHT85 && sht.mSensorType != SHTSensor::SHTSensorType::SHT4X) {
@@ -107,42 +97,8 @@ bool SHTXXSensor::setAccuracy(SHTSensor::SHTAccuracy newAccuracy)
     return sht.setAccuracy(accuracy);
 }
 
-// Single shot without clock stretching (datasheet 4.3); the longest, high repeatability, takes up to 15.5 ms
-bool SHTXXSensor::readSts3x(float &temperature)
-{
-    const uint8_t repeatability = accuracy == SHTSensor::SHT_ACCURACY_LOW      ? 0x16
-                                  : accuracy == SHTSensor::SHT_ACCURACY_MEDIUM ? 0x0B
-                                                                               : 0x00;
-    _bus->beginTransmission(_address);
-    _bus->write((uint8_t)0x24);
-    _bus->write(repeatability);
-    if (_bus->endTransmission() != 0)
-        return false;
-    delay(16);
-    if (_bus->requestFrom((uint8_t)_address, (uint8_t)3) != 3)
-        return false;
-    const uint8_t msb = _bus->read();
-    const uint8_t lsb = _bus->read();
-    const uint8_t crc = _bus->read();
-    if (sensirionCrc8(msb, lsb) != crc)
-        return false;
-    temperature = sts3xTemperatureC(((uint16_t)msb << 8) | lsb);
-    return true;
-}
-
 bool SHTXXSensor::getMetrics(meshtastic_Telemetry *measurement)
 {
-    if (sts3x) {
-        float temperature;
-        if (!readSts3x(temperature)) {
-            LOG_ERROR("%s (%s): read sample failed", sensorName, sensorVariant);
-            return false;
-        }
-        measurement->variant.environment_metrics.has_temperature = true;
-        measurement->variant.environment_metrics.temperature = temperature;
-        LOG_INFO("%s (%s): Got: temp:%fdegC", sensorName, sensorVariant, temperature);
-        return true;
-    }
     if (sht.readSample()) {
         measurement->variant.environment_metrics.has_temperature = true;
         measurement->variant.environment_metrics.has_relative_humidity = true;
@@ -190,8 +146,7 @@ AdminMessageHandleResult SHTXXSensor::handleAdminMessage(const meshtastic_MeshPa
             this->setAccuracy(newAccuracy);
         }
 
-        // The sensor loop stops at the first handler, so an STS3x passes it on to an SHTxx behind it on the bus
-        result = sts3x ? AdminMessageHandleResult::NOT_HANDLED : AdminMessageHandleResult::HANDLED;
+        result = AdminMessageHandleResult::HANDLED;
         break;
 
     default:
