@@ -7531,6 +7531,106 @@ void test_probe_trace_finishes_with_the_collided_object()
     assertConverged();
 }
 
+// The runOnce trace: with a serve backlog, a due hole and a forced advert, serving drains one frame
+// before the advert, the shared pacer makes the pull wait for the backlog, and each tick's wake
+// follows the queue, the in-flight pull and the advert deadline.
+void test_scheduler_trace_orders_ticks_and_sets_the_wake()
+{
+    portduino_config.sfpp_enum_interval = 1; // a 60 s advert interval
+    portduino_config.sfpp_enum_drain_ms = 2000;
+    ingestAuthority(6);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    driveToItemRequest(follower, FOLLOWER_NODE); // two item frames queued at the authority
+
+    // The authority owes a second peer an object, so a pull is due but shares the serve pacer.
+    TEST_ASSERT_TRUE(authority->testLedger().noteHole(root, 0x4321, FOLLOWER2_NODE, 0, Time::getMillis()));
+
+    enum class Kind { Drain, Pull, Advert };
+    struct Tick {
+        int32_t wake;
+        std::vector<Kind> kinds;
+    };
+    std::vector<Tick> trace;
+    for (uint32_t i = 0; i < 100; i++) {
+        if (i == 0)
+            authority->testAdvertNow(); // the advert is due on the first tick
+        Time::setTestMillis(Time::getMillis() + 1000);
+        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        testRouter->sent.clear();
+        Tick tick{authority->runOnce(), {}};
+        for (const auto &p : takeSent()) {
+            switch (typeOf(p)) {
+            case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME:
+            case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE:
+            case meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE:
+                tick.kinds.push_back(Kind::Drain);
+                break;
+            case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST:
+            case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST:
+                tick.kinds.push_back(Kind::Pull);
+                break;
+            case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT:
+                tick.kinds.push_back(Kind::Advert);
+                break;
+            default:
+                break;
+            }
+        }
+        trace.push_back(tick);
+    }
+
+    TEST_ASSERT_EQUAL_UINT(100, trace.size());
+    uint32_t drains = 0;
+    uint32_t pulls = 0;
+    uint32_t adverts = 0;
+    size_t lastDrain = 0;
+    size_t firstPull = trace.size();
+    for (size_t i = 0; i < trace.size(); i++) {
+        uint32_t drainsThisTick = 0;
+        uint32_t pullsThisTick = 0;
+        uint32_t advertsThisTick = 0;
+        for (Kind kind : trace[i].kinds) {
+            drainsThisTick += kind == Kind::Drain;
+            pullsThisTick += kind == Kind::Pull;
+            advertsThisTick += kind == Kind::Advert;
+        }
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, drainsThisTick); // one serve frame per tick
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, pullsThisTick);  // one request per tick
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, advertsThisTick);
+        TEST_ASSERT_FALSE(drainsThisTick > 0 && pullsThisTick > 0); // serving and pulling share the pacer
+        if (advertsThisTick > 0)
+            TEST_ASSERT_EQUAL(Kind::Advert, trace[i].kinds.back()); // serving precedes the advert
+        drains += drainsThisTick;
+        pulls += pullsThisTick;
+        adverts += advertsThisTick;
+        if (drainsThisTick > 0)
+            lastDrain = i;
+        if (pullsThisTick > 0 && firstPull == trace.size())
+            firstPull = i;
+        TEST_ASSERT_GREATER_OR_EQUAL_INT32(100, trace[i].wake);
+    }
+
+    TEST_ASSERT_EQUAL_UINT(2, drains); // the two queued item frames
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, pulls);
+    TEST_ASSERT_EQUAL_UINT(2, adverts);      // the forced one and the 60 s one
+    TEST_ASSERT_TRUE(lastDrain < firstPull); // the pull waits for the backlog
+    TEST_ASSERT_EQUAL_UINT(2, trace[0].kinds.size());
+    TEST_ASSERT_EQUAL(Kind::Drain, trace[0].kinds[0]);
+    TEST_ASSERT_EQUAL(Kind::Advert, trace[0].kinds[1]);
+    TEST_ASSERT_EQUAL_INT32(2000, trace[0].wake);
+    TEST_ASSERT_EQUAL_UINT(0, trace[1].kinds.size()); // the pacer is still cooling
+    TEST_ASSERT_EQUAL_INT32(2000, trace[1].wake);
+    TEST_ASSERT_EQUAL(Kind::Drain, trace[2].kinds[0]);
+    TEST_ASSERT_EQUAL_INT32(2000, trace[2].wake);
+    TEST_ASSERT_EQUAL_UINT(0, trace[3].kinds.size());
+    TEST_ASSERT_EQUAL_INT32(2000, trace[3].wake); // the hole is due but the pacer is not free
+    TEST_ASSERT_EQUAL(Kind::Pull, trace[4].kinds[0]);
+    TEST_ASSERT_EQUAL_INT32(5000, trace[4].wake); // the pull is in flight now
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -7654,6 +7754,7 @@ void setup()
     RUN_TEST(test_advert_does_not_launch_a_request);
     RUN_TEST(test_pull_trace_pages_not_held_and_deadlines);
     RUN_TEST(test_probe_trace_finishes_with_the_collided_object);
+    RUN_TEST(test_scheduler_trace_orders_ticks_and_sets_the_wake);
     RUN_TEST(test_ledger_launches_only_a_due_hole);
     RUN_TEST(test_backoff_survives_repeated_adverts);
     RUN_TEST(test_stalled_exchange_suspends_and_resumes_with_frames);
