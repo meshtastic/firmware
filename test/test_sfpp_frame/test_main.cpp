@@ -531,10 +531,10 @@ void test_default_frames_change_only_by_the_age_encoding()
 }
 
 // A smaller item body limit splits a 100-byte object into more frames, each inside the limit, and
-// the set still reassembles to the same bytes.
+// the set still reassembles to the same bytes. The limit is a test knob; the wire cap is the constant.
 void test_itemBodyMaxSplitsAndReassembles()
 {
-    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  ItemBodyMax: 64\n"));
+    portduino_config.sfpp_item_body_max = 64;
 
     const auto data = cipher(100, 0x6B);
     const auto frames = split(data);
@@ -549,6 +549,25 @@ void test_itemBodyMaxSplitsAndReassembles()
         TEST_ASSERT_EQUAL_UINT32(last ? 1u : 0u, (uint32_t)reassembler.offer(frames[i], (uint32_t)i, replay));
     }
     TEST_ASSERT_TRUE(replay.ciphertext == data);
+}
+
+// The body cap is a protocol constant: a YAML ItemBodyMax no longer makes two archives split one
+// message differently, so the split matches the constant whatever the file says.
+void test_yaml_item_body_max_does_not_change_the_split()
+{
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  ItemBodyMax: 120\n"));
+    TEST_ASSERT_EQUAL_UINT32(sfppframe::kMaxFrameBodyBytes, portduino_config.sfpp_item_body_max);
+
+    const auto data = cipher(300, 0x6B);
+    const auto configured = split(data);
+
+    std::vector<meshtastic_StoreForwardPlusPlus> protocol;
+    TEST_ASSERT_TRUE(sfppframe::split(data.data(), data.size(), sfppframe::kBroadcastNodeNum, kFrom, kId, 7, true, protocol, {}));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)protocol.size(), (uint32_t)configured.size());
+    for (size_t i = 0; i < protocol.size(); i++) {
+        TEST_ASSERT_EQUAL_UINT32((uint32_t)protocol[i].message.size, (uint32_t)configured[i].message.size);
+        TEST_ASSERT_EQUAL_UINT32(protocol[i].frame, configured[i].frame);
+    }
 }
 
 // StealPort takes no/yes/aware and still accepts the old booleans; SignFrames defaults on and can
@@ -618,6 +637,7 @@ void setup()
 
     RUN_TEST(test_default_frames_change_only_by_the_age_encoding);
     RUN_TEST(test_itemBodyMaxSplitsAndReassembles);
+    RUN_TEST(test_yaml_item_body_max_does_not_change_the_split);
     RUN_TEST(test_stealPortAndSignFramesConfig);
 
     exit(UNITY_END());

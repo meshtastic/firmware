@@ -17,6 +17,7 @@
 #include "TestUtil.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
+#include "platform/portduino/PortduinoGlue.h"
 #include "sfpp/SfppFrame.h"
 
 #include <cstring>
@@ -129,7 +130,10 @@ const char *kFrames300_2 = "080d1208fc223b7f49903fee2a1cd0d5dadfe4e9eef3f8fd0207
 
 } // namespace
 
-void setUp(void) {}
+void setUp(void)
+{
+    portduino_config.sfpp_item_body_max = sfppwire::kMaxFrameBodyBytes;
+}
 void tearDown(void) {}
 
 // --- hash ---

@@ -362,15 +362,15 @@ extern struct portduino_config_struct {
     uint32_t sfpp_enum_drain_ms = 20000; // milliseconds between queued item frames, enum only
     bool sfpp_enum_listen_only = false;
     bool sfpp_channel_stats = false;
-    uint32_t sfpp_serve_cooldown_s = 900;   // 0 = serve an object to every requester
-    uint32_t sfpp_listing_cooldown_s = 900; // 0 = list a window for every requester
-    bool sfpp_window_capacity = true;       // false = size the advert sketch from writes only
-    uint32_t sfpp_max_ids_per_frame = 40;   // short IDs in one listing or item-request frame
-    uint32_t sfpp_item_body_max = 168;      // encoded item-frame body limit, in bytes
-    uint32_t sfpp_retention_hours = 48;     // how long an archived object is kept, in hours
-    uint32_t sfpp_window_hours = 24;        // how far back an advert and its queries reach, in hours
-    uint32_t sfpp_max_rows = 0;             // optional row cap; 0 keeps time retention as the only limit
-    bool sfpp_hold_unattested = true;       // keep an unattested recovered object as held, or discard it as a hole
+    uint32_t sfpp_serve_cooldown_s = 900;                       // 0 = serve an object to every requester
+    uint32_t sfpp_listing_cooldown_s = 900;                     // 0 = list a window for every requester
+    bool sfpp_window_capacity = true;                           // false = size the advert sketch from writes only
+    uint32_t sfpp_max_ids_per_frame = 40;                       // short IDs in one listing or item-request frame
+    uint32_t sfpp_item_body_max = sfppwire::kMaxFrameBodyBytes; // test knob; the wire cap is the constant
+    uint32_t sfpp_retention_hours = 48;                         // how long an archived object is kept, in hours
+    uint32_t sfpp_window_hours = 24;                            // how far back an advert and its queries reach, in hours
+    uint32_t sfpp_max_rows = 0;                                 // optional row cap; 0 keeps time retention as the only limit
+    bool sfpp_hold_unattested = true; // keep an unattested recovered object as held, or discard it as a hole
     // allowed root hashes
     // upstream node
     // Are we allowing unknown channel hashes? Does this even make sense?
@@ -864,7 +864,6 @@ extern struct portduino_config_struct {
             out << YAML::Key << "ListingCooldownS" << YAML::Value << sfpp_listing_cooldown_s;
             out << YAML::Key << "AdvertCapacity" << YAML::Value << (sfpp_window_capacity ? "window" : "writes");
             out << YAML::Key << "MaxIdsPerFrame" << YAML::Value << sfpp_max_ids_per_frame;
-            out << YAML::Key << "ItemBodyMax" << YAML::Value << sfpp_item_body_max;
             out << YAML::Key << "RetentionHours" << YAML::Value << sfpp_retention_hours;
             out << YAML::Key << "WindowHours" << YAML::Value << sfpp_window_hours;
             out << YAML::Key << "MaxRows" << YAML::Value << sfpp_max_rows;

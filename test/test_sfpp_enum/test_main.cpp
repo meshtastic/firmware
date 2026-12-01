@@ -2900,16 +2900,14 @@ void test_maxIdsPerFrameSplitsListingIntoThreeFrames()
     TEST_ASSERT_EQUAL_UINT32(25, requested);
 }
 
-// The two frame-limit keys survive a parse -> emit -> parse -> emit round trip.
+// The frame-limit key survives a parse -> emit -> parse -> emit round trip.
 void test_frameLimitConfigRoundTrips()
 {
     TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n"
                                   "  Enabled: true\n"
-                                  "  MaxIdsPerFrame: 12\n"
-                                  "  ItemBodyMax: 100\n"));
+                                  "  MaxIdsPerFrame: 12\n"));
     const std::string first = sfppBlock(portduino_config.emit_yaml());
     TEST_ASSERT_NOT_EQUAL(std::string::npos, first.find("MaxIdsPerFrame: 12"));
-    TEST_ASSERT_NOT_EQUAL(std::string::npos, first.find("ItemBodyMax: 100"));
 
     TEST_ASSERT_TRUE(loadSfppYaml(first));
     const std::string second = sfppBlock(portduino_config.emit_yaml());

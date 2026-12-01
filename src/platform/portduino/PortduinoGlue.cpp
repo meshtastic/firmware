@@ -1630,12 +1630,6 @@ bool loadConfig(const char *configPath)
                 portduino_config.sfpp_max_ids_per_frame = 4;
             if (portduino_config.sfpp_max_ids_per_frame > 40)
                 portduino_config.sfpp_max_ids_per_frame = 40;
-            portduino_config.sfpp_item_body_max =
-                (yamlConfig["StoreAndForward"]["ItemBodyMax"]).as<uint32_t>(sfppwire::kMaxFrameBodyBytes);
-            if (portduino_config.sfpp_item_body_max < sfppwire::kMinFrameBodyBytes)
-                portduino_config.sfpp_item_body_max = sfppwire::kMinFrameBodyBytes;
-            if (portduino_config.sfpp_item_body_max > sfppwire::kMaxFrameBodyBytes)
-                portduino_config.sfpp_item_body_max = sfppwire::kMaxFrameBodyBytes;
             portduino_config.sfpp_retention_hours = (yamlConfig["StoreAndForward"]["RetentionHours"]).as<uint32_t>(48);
             if (portduino_config.sfpp_retention_hours < 1)
                 portduino_config.sfpp_retention_hours = 1;
