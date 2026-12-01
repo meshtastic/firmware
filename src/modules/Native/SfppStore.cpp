@@ -48,20 +48,19 @@ SfppStore::~SfppStore()
 void SfppStore::closeStore()
 {
     sqlite3_stmt **statements[] = {
-        &canon_insert_stmt,      &identityCanonStmt,       &replaceCanonCopyStmt,
-        &checkDupMessageHash,    &getHashFromRootStmt,     &addRootToMappingsStmt,
-        &getFullRootHashStmt,    &canonTimeRowsStmt,       &deleteCanonRowidStmt,
-        &bucketSummaryStmt,      &bucketIdsStmt,           &windowSummaryStmt,
-        &windowIdsStmt,          &countCanonObjectsStmt,   &windowObjectByShortIdStmt,
-        &getObjectByShortIdStmt, &deleteCanonStmt,         &unindexedObjectsStmt,
-        &setObjectIndexStmt,     &timeStateReadStmt,       &timeStateWriteStmt,
-        &restampChannelStmt,     &restampDirectStmt,       &updateChannelTimeStmt,
-        &updateDirectTimeStmt,   &canonObjectRowsStmt,     &canonStateByHashStmt,
-        &authStatsStmt,          &settledInsertStmt,       &settledDeleteKeyStmt,
-        &settledDeleteRowidStmt, &settledLoadStmt,         &cipherForHashStmt,
-        &holesInsertStmt,        &holesDeleteStmt,         &holesDeleteRowidStmt,
-        &holesLoadStmt,          &holeSourcesDeleteStmt,   &holeSourceInsertStmt,
-        &holeSourcesLoadStmt,    &maintenanceTimeRowsStmt,
+        &canon_insert_stmt,      &identityCanonStmt,      &replaceCanonCopyStmt,
+        &checkDupMessageHash,    &getHashFromRootStmt,    &addRootToMappingsStmt,
+        &getFullRootHashStmt,    &canonTimeRowsStmt,      &deleteCanonRowidStmt,
+        &bucketSummaryStmt,      &bucketIdsStmt,          &windowSummaryStmt,
+        &windowIdsStmt,          &countCanonObjectsStmt,  &windowObjectByShortIdStmt,
+        &getObjectByShortIdStmt, &deleteCanonStmt,        &unindexedObjectsStmt,
+        &setObjectIndexStmt,     &timeStateReadStmt,      &timeStateWriteStmt,
+        &restampChannelStmt,     &updateChannelTimeStmt,  &canonObjectRowsStmt,
+        &canonStateByHashStmt,   &authStatsStmt,          &settledInsertStmt,
+        &settledDeleteKeyStmt,   &settledDeleteRowidStmt, &settledLoadStmt,
+        &cipherForHashStmt,      &holesInsertStmt,        &holesDeleteStmt,
+        &holesDeleteRowidStmt,   &holesLoadStmt,          &holeSourcesDeleteStmt,
+        &holeSourceInsertStmt,   &holeSourcesLoadStmt,    &maintenanceTimeRowsStmt,
     };
     for (sqlite3_stmt **stmt : statements) {
         if (*stmt)
@@ -166,32 +165,6 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         PRIMARY KEY (message_hash)     \
         );",
                        NULL, NULL, &err);
-    if (res != SQLITE_OK) {
-        LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
-        ok = false;
-    }
-    if (err != nullptr)
-        LOG_ERROR("%s", err);
-    sqlite3_free(err);
-
-    // create table DMs
-    res = sqlite3_exec(ppDb, "         \
-        CREATE TABLE IF NOT EXISTS     \
-        direct_messages(               \
-        destination INT NOT NULL,      \
-        sender INT NOT NULL,           \
-        packet_id INT NOT NULL,        \
-        rx_time INT NOT NULL,          \
-        root_hash BLOB NOT NULL,       \
-        encrypted_bytes BLOB NOT NULL, \
-        message_hash BLOB NOT NULL,    \
-        time_basis INT NOT NULL DEFAULT 0, \
-        boot_id INT NOT NULL DEFAULT 0,    \
-        age_margin INT NOT NULL DEFAULT 0, \
-        PRIMARY KEY (message_hash)     \
-        );",
-                       NULL, NULL, &err);
-
     if (res != SQLITE_OK) {
         LOG_ERROR("Failed to create table: %s", sqlite3_errmsg(ppDb));
         ok = false;
@@ -406,10 +379,8 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
             &timeStateWriteStmt);
 
     prepare("select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages;", &restampChannelStmt);
-    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from direct_messages;", &restampDirectStmt);
     prepare("update channel_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;",
             &updateChannelTimeStmt);
-    prepare("update direct_messages set rx_time=?, time_basis=?, boot_id=?, age_margin=? where rowid=?;", &updateDirectTimeStmt);
 
     prepare("INSERT OR REPLACE INTO settled (root_hash, message_hash, short_id, checksum, rx_time, time_basis, "
             "boot_id, age_margin, reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);",

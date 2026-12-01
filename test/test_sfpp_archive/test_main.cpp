@@ -862,7 +862,6 @@ void test_ingestStoresTextWithoutPlaintext()
     TEST_ASSERT_TRUE(row.messageHash.size() > 0);
 
     TEST_ASSERT_FALSE(tableHasColumn("channel_messages", "payload"));
-    TEST_ASSERT_FALSE(tableHasColumn("direct_messages", "payload"));
     TEST_ASSERT_FALSE(storedRowHoldsText(TEXT_ID, text));
 }
 

@@ -289,7 +289,6 @@ void SfppStore::restampPreviousBoot()
     };
 
     restamp(restampChannelStmt, updateChannelTimeStmt);
-    restamp(restampDirectStmt, updateDirectTimeStmt);
 }
 
 // On the first proper clock, every boot-relative row becomes an epoch with its age unchanged, so
@@ -336,7 +335,6 @@ void SfppStore::healBootRelativeTimestamps()
     };
 
     heal(restampChannelStmt, updateChannelTimeStmt);
-    heal(restampDirectStmt, updateDirectTimeStmt);
 
     // Settled entries made before the clock arrived become epoch too, and can now outlive a restart.
     for (auto &row : settled) {
