@@ -1000,7 +1000,8 @@ uint8_t SENXXSensor::getMeasurements()
         return 2;
     }
 
-    bool dataReady = dataReadyBuffer[1];
+    // The PN threshold poll clears the flag; its sample is the latest one, which a read always returns
+    bool dataReady = dataReadyBuffer[1] || pnThresholdPolled;
     uint32_t sinceLastDataPollMs = now - lastDataPoll;
     // Check if data is ready, and if since last time we requested is less than SENXX_POLL_INTERVAL
     if (!dataReady || (sinceLastDataPollMs < SENXX_POLL_INTERVAL)) {
@@ -1056,12 +1057,11 @@ int32_t SENXXSensor::pendingForReadyMs()
             return SENXX_PM_WARMUP_MS_1 - sincePmMeasureStarted;
         }
 
-        // Get PN values to check if we are above or below threshold, once per measurement: polling again
-        // on every call would keep the next read inside SENXX_POLL_INTERVAL forever. Kept apart from
-        // senxxmeasurement, which a differential read from getMetrics() can overwrite
+        // Get PN values to check if we are above or below threshold, once per measurement. Kept apart from
+        // senxxmeasurement, which a differential read from getMetrics() can overwrite, and from lastDataPoll,
+        // so a high concentration is read at once
         if (!pnThresholdPolled) {
             if (readPNValues(true)) {
-                lastDataPoll = now;
                 pnThresholdPolled = true;
                 pN4p0Cumulative = senxxmeasurement.pN4p0;
             } else if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
