@@ -13,6 +13,10 @@
 // Listings assembled at once, and how long a partial one is kept.
 static constexpr size_t kListingsMax = 4;
 static constexpr uint32_t kListingStaleMs = 5 * 60 * 1000;
+// Due holes tried per tick before giving the tick back (a fully struck hole is quarantined instead).
+static constexpr int kDueHoleTries = 8;
+// Listing pages assumed when the peer's advert gave no store size.
+static constexpr uint32_t kDefaultListingPages = 8;
 // Short IDs one collision probe may hold open; a larger shared set is quarantined without one.
 static constexpr size_t kProbeMax = 64;
 
@@ -22,8 +26,8 @@ SfppPuller::SfppPuller(SfppStore &store, sfppledger::HoleLedger &ledger, sfpplin
 {
 }
 
-bool SfppPuller::noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::BucketSummary &local, const uint8_t *root,
-                                      NodeNum peer, uint32_t windowS, uint32_t marginS)
+bool SfppPuller::noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::SetSummary &local, const uint8_t *root, NodeNum peer,
+                                      uint32_t windowS, uint32_t marginS)
 {
     char rootHex[9];
     formatRootHex(root, SFPP_HASH_SIZE, rootHex);
@@ -224,7 +228,7 @@ void SfppPuller::onListingComplete(const uint8_t *root, NodeNum peer, std::vecto
     const PeerAdvert advert = host_.peerAdvert(peer, root);
     if (advert.found && advert.summaryKnown)
         peerObjects = advert.advertCount;
-    sfppsr::BucketSummary ownSummary(4);
+    sfppsr::SetSummary ownSummary(4);
     store_.buildAdvertSummary(root, SFPP_HASH_SIZE, 4, window.windowS, window.marginS, ownSummary);
     const bool peerHasHidden = peerObjects > listed.size();
     const bool ownHasHidden = ownSummary.count() > advertised.size();
@@ -439,7 +443,7 @@ void SfppPuller::sendDuePull()
 
     sfppledger::DueRequest due;
     bool found = false;
-    for (int tries = 0; tries < 8 && !found && ledgerDueNow(); tries++)
+    for (int tries = 0; tries < kDueHoleTries && !found && ledgerDueNow(); tries++)
         found = ledger_.nextDue(nowMs, due); // a hole whose sources are all struck is quarantined instead
     if (!found)
         return;
@@ -459,7 +463,7 @@ void SfppPuller::sendDuePull()
             ledger_.failed(due.root, due.id, nowMs);
             return;
         }
-        uint32_t pages = 8;
+        uint32_t pages = kDefaultListingPages;
         const PeerAdvert advert = host_.peerAdvert(due.peer, due.root);
         if (advert.found)
             pages = std::min<uint32_t>(advert.storeSize / sfppwire::maxShortIdsPerFrame(sfppWireLimits()) + 1, 255); // wire limit
@@ -571,7 +575,7 @@ void SfppPuller::settleQuarantinedHoles()
                 continue; // its advert covers more than we compare, so one XOR is not one object
             const AgeWindow window = windowAges(clock_, peerW, kTimeMarginS, known.advertShift);
             const uint32_t capacity = known.sketch.capacity();
-            sfppsr::BucketSummary local(capacity);
+            sfppsr::SetSummary local(capacity);
             store_.buildWindowSummary(due.root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
             if (local.count() + 1 != known.advertCount)
                 continue;

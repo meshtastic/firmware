@@ -104,7 +104,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
             return failOpen("cannot reopen the database");
     }
 
-    // A v2 store belongs to the channel root it was built under. If it has channel mappings and none
+    // A store belongs to the channel root it was built under. If it has channel mappings and none
     // is our derived root, the channel name or key changed: move it aside and start a fresh store.
     {
         bool hasChannelMapping = false;
@@ -171,7 +171,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     // mappings table -- connects the root hashes to channel hashes and DM identifiers. Keyed by the
     // root, not the 1-byte identifier, so two channels that share a hash keep separate stores.
-    // The type column keeps its stored name, chain_type, so archives already on disk open unchanged.
+    // chain_type is the type column's on-disk name; renaming it would orphan existing archives.
     res = sqlite3_exec(ppDb, "         \
         CREATE TABLE IF NOT EXISTS     \
         mappings(                      \

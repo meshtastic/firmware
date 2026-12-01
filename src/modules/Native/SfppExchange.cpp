@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-// --- Arm C: detector + short-ID enumeration ---
+// --- Repair exchange: adverts, listings, item requests and frames ---
 
 void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes,
                                          NodeNum peer, int ids, int frameIndex, int frameTotal, size_t sketchBytes)
@@ -135,7 +135,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     if (portduino_config.sfpp_window_capacity)
         store_.collectWindowIds(root_hash, root_hash_len, window.windowS, window.marginS, windowIds, nullptr, true);
     const uint32_t capacity = advertCapacity(enumWritesSinceAdvert, (uint32_t)windowIds.size());
-    sfppsr::BucketSummary summary(capacity);
+    sfppsr::SetSummary summary(capacity);
     if (!store_.buildAdvertSummary(root_hash, root_hash_len, capacity, window.windowS, window.marginS, summary) ||
         summary.count() == 0)
         return SendOutcome::Dropped; // nothing to advertise
@@ -201,7 +201,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
         AgeWindow window;
         uint32_t count;
     };
-    sfppsr::BucketSummary local(capacity);
+    sfppsr::SetSummary local(capacity);
     Tested tested[9] = {};
     size_t testedCount = 0;
     int decodeShift = 0; // the shift whose peer-window count is nearest the advert's
@@ -231,7 +231,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
                     }
                     return;
                 }
-                local = sfppsr::BucketSummary(capacity);
+                local = sfppsr::SetSummary(capacity);
                 store_.buildAdvertSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, local);
                 count = local.count();
                 tested[testedCount++] = {window, count};
@@ -249,7 +249,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     // inside ours, else the sketch reaches past what we hold and the shared set is listed.
     if (peerW <= ownW && portduino_config.sfpp_repair == SFPP_REPAIR_SKETCH) {
         const AgeWindow window = windowAges(clock_, peerW, kTimeMarginS, decodeShift);
-        sfppsr::BucketSummary peerLocal(capacity);
+        sfppsr::SetSummary peerLocal(capacity);
         store_.buildAdvertSummary(root, SFPP_HASH_SIZE, capacity, window.windowS, window.marginS, peerLocal);
         const uint32_t own = peerLocal.count();
         const uint32_t gap = advert.count > own ? advert.count - own : own - advert.count;
@@ -404,7 +404,7 @@ void StoreForwardPlusPlusModule::logAuthSummary(ChannelIndex index, const uint8_
 void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
     if (t->bucket != 0)
-        return; // the bucket left the wire; a frame carrying one is from an older build
+        return; // the bucket field must be zero on the wire
     if (t->archived_classes != 0 || t->signature_overhead != 0)
         return; // advert-only fields
     // Filed only under the root of the channel the frame was decoded on.
@@ -501,7 +501,7 @@ bool StoreForwardPlusPlusModule::summaryMatchesPeer(const uint8_t *root, NodeNum
 bool StoreForwardPlusPlusModule::windowMatches(const uint8_t *root, uint32_t windowS, uint32_t marginS, uint32_t count,
                                                uint64_t checksum, bool *knownOnly)
 {
-    sfppsr::BucketSummary local(4);
+    sfppsr::SetSummary local(4);
     store_.buildAdvertSummary(root, SFPP_HASH_SIZE, 4, windowS, marginS, local);
     if (local.count() == count && local.checksum() == checksum) {
         if (knownOnly != nullptr)

@@ -7,7 +7,7 @@
 #include <vector>
 
 bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
-                                   uint32_t marginS, sfppsr::BucketSummary &out, bool includeMatched)
+                                   uint32_t marginS, sfppsr::SetSummary &out, bool includeMatched)
 {
     summariseWindowRows(root_hash, root_hash_len, capacity, windowS, marginS, false, out);
 
@@ -28,16 +28,16 @@ bool SfppStore::buildWindowSummary(const uint8_t *root_hash, size_t root_hash_le
 }
 
 bool SfppStore::buildAdvertSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
-                                   uint32_t marginS, sfppsr::BucketSummary &out)
+                                   uint32_t marginS, sfppsr::SetSummary &out)
 {
     summariseWindowRows(root_hash, root_hash_len, capacity, windowS, marginS, true, out);
     return out.count() > 0;
 }
 
 void SfppStore::summariseWindowRows(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
-                                    uint32_t marginS, bool servableOnly, sfppsr::BucketSummary &out)
+                                    uint32_t marginS, bool servableOnly, sfppsr::SetSummary &out)
 {
-    out = sfppsr::BucketSummary(capacity);
+    out = sfppsr::SetSummary(capacity);
 
     sqlite3_reset(windowSummaryStmt);
     sqlite3_bind_int(windowSummaryStmt, 1, root_hash_len);

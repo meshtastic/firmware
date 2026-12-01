@@ -131,11 +131,11 @@ class SfppStore : public sfppledger::LedgerStore
     // includeMatched controls whether a settled alias of a held message is advertised. It is
     // always counted as known when comparing, but this archive no longer holds its ciphertext.
     bool buildWindowSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS, uint32_t marginS,
-                            sfppsr::BucketSummary &out, bool includeMatched = true);
+                            sfppsr::SetSummary &out, bool includeMatched = true);
     // The set an advert carries and a peer's advert is compared with: rows this archive can serve,
     // never settled entries or content-less holes.
     bool buildAdvertSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS, uint32_t marginS,
-                            sfppsr::BucketSummary &out);
+                            sfppsr::SetSummary &out);
     // agesS, when given, receives each ID's age in seconds, aligned with out; servableOnly skips holes.
     bool collectWindowIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t windowS, uint32_t marginS,
                           std::vector<pinsketch::Element> &out, std::vector<uint32_t> *agesS = nullptr,
@@ -191,7 +191,7 @@ class SfppStore : public sfppledger::LedgerStore
     };
     std::vector<SettledRow> settled;
     void summariseWindowRows(const uint8_t *root_hash, size_t root_hash_len, uint32_t capacity, uint32_t windowS,
-                             uint32_t marginS, bool servableOnly, sfppsr::BucketSummary &out);
+                             uint32_t marginS, bool servableOnly, sfppsr::SetSummary &out);
     // Zero means no ceiling. Otherwise a runaway guard sized from the owner's row cap, never the
     // old fixed count.
     size_t settledCeiling() const;

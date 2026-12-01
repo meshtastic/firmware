@@ -9,12 +9,10 @@
  * What is pinned:
  *   - a text message is ingested into channel_messages as its ciphertext and wire hashes, with no
  *     plaintext at rest;
- *   - runOnce() announces the tip of that stored chain, and a LINK_REQUEST for the first link reads
- *     the stored ciphertext back out;
  *   - an old Store & Forward CLIENT_HISTORY (portnum 65) is not claimed and gets no reply.
  *
  * The regression guarded: without this suite nothing executes the module at all, so a change that
- * made ingest, announce or read-back silently stop working would pass every other
+ * made ingest or storage silently stop working would pass every other
  * native test.
  */
 
@@ -871,7 +869,7 @@ void test_liveAeadOverlongTextIsAeadNotTooLong()
 }
 
 // Every archive stores the channel texts it hears directly, with no writer role to opt into.
-void test_text_is_canonical_without_stratum0()
+void test_every_archive_stores_heard_texts()
 {
     TEST_ASSERT_TRUE(ingestOneText("canonical without a flag"));
 
@@ -882,7 +880,7 @@ void test_text_is_canonical_without_stratum0()
 }
 
 // The emitted config and the shipped config name no writer role.
-void test_default_config_has_no_stratum0()
+void test_config_names_no_writer_role()
 {
     portduino_config.sfpp_enabled = true;
     TEST_ASSERT_EQUAL(std::string::npos, portduino_config.emit_yaml().find("Stratum0"));
@@ -1109,8 +1107,8 @@ void test_archives_that_heard_different_copies_converge()
 
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
-    sfppsr::BucketSummary beforeA(8);
-    sfppsr::BucketSummary beforeB(8);
+    sfppsr::SetSummary beforeA(8);
+    sfppsr::SetSummary beforeB(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, beforeA));
     TEST_ASSERT_TRUE(sfppHarness(*archiveB).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, beforeB));
     TEST_ASSERT_TRUE(beforeA.count() != beforeB.count() || beforeA.checksum() != beforeB.checksum());
@@ -1118,8 +1116,8 @@ void test_archives_that_heard_different_copies_converge()
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &higher));
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, archiveB->ingest(mp, &lower));
 
-    sfppsr::BucketSummary afterA(8);
-    sfppsr::BucketSummary afterB(8);
+    sfppsr::SetSummary afterA(8);
+    sfppsr::SetSummary afterB(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, afterA));
     TEST_ASSERT_TRUE(sfppHarness(*archiveB).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, afterB));
     TEST_ASSERT_EQUAL_UINT32(afterA.count(), afterB.count());
@@ -1184,13 +1182,6 @@ void test_storedMessageHashMatchesTheFrameHash()
     TEST_ASSERT_EQUAL_UINT32(sfppframe::kMessageHashBytes, (uint32_t)row.messageHash.size());
     TEST_ASSERT_EQUAL_MEMORY(expected, row.messageHash.data(), sfppframe::kMessageHashBytes);
 }
-
-// runOnce() in stratum-0 mode must announce the stored tip: CANON_ANNOUNCE with the full root, the
-// short message and commit hashes and a non-zero chain count. A quiet module here means a peer can
-// never learn the archive has anything.
-
-// A LINK_REQUEST with an empty commit hash asks for the first link. The answer must carry the
-// original ciphertext and sender/id back, i.e. the archive can serve what it stored.
 
 // --- Old Store & Forward requests ---
 
@@ -1337,10 +1328,9 @@ void test_unstampedStoreIsMovedAsideAndStartsEmpty()
         std::remove(f.c_str());
 }
 
-// The root is derived from the channel, so a follower with no stratum 0 gets one on its first run.
-// Two archives with different node numbers and clocks derive the same root, which is what makes
-// the stores comparable without an authority.
-void test_root_is_derived_on_two_archives_without_stratum0()
+// Two archives with different node numbers and clocks derive the same root from the channel, so
+// their stores are comparable.
+void test_two_archives_derive_the_same_root_from_the_channel()
 {
     const std::vector<uint8_t> rootA = freshDerivedRoot(LOCAL_NODE, 1000);
     const std::vector<uint8_t> rootB = freshDerivedRoot(REMOTE_NODE, 123456789);
@@ -1371,7 +1361,7 @@ void test_root_changes_when_the_channel_identity_changes()
     TEST_ASSERT_TRUE(memcmp(base.data(), rekeyed.data(), SFPP_HASH_SIZE) != 0);
 }
 
-// A mapping left by the old generated-root rule is not used: a v2 store whose channel mapping does
+// A mapping left by the old generated-root rule is not used: a store whose channel mapping does
 // not match the derived root is moved aside and a fresh store is created under the derived root.
 void test_stale_mapping_moves_the_store_aside()
 {
@@ -1892,7 +1882,7 @@ void test_window_summary_counts_all_rows()
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    sfppsr::BucketSummary summary(8);
+    sfppsr::SetSummary summary(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
     TEST_ASSERT_EQUAL_UINT32(4, summary.count());
 }
@@ -1916,7 +1906,7 @@ void test_window_summary_stops_at_window_and_margin()
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    sfppsr::BucketSummary summary(8);
+    sfppsr::SetSummary summary(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
     TEST_ASSERT_EQUAL_UINT32(2, summary.count());
 }
@@ -1939,7 +1929,7 @@ void test_window_ids_match_the_summary()
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    sfppsr::BucketSummary expected(8);
+    sfppsr::SetSummary expected(8);
     std::vector<pinsketch::Element> expectedIds;
     for (int i = 0; i < 6; i++) {
         if (ages[i] < MARGIN_S || ages[i] + MARGIN_S > WINDOW_S)
@@ -1951,7 +1941,7 @@ void test_window_ids_match_the_summary()
     }
     TEST_ASSERT_EQUAL_UINT32(3, expected.count());
 
-    sfppsr::BucketSummary summary(8);
+    sfppsr::SetSummary summary(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
     std::vector<pinsketch::Element> windowIds;
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().collectWindowIds(root.data(), root.size(), WINDOW_S, MARGIN_S, windowIds));
@@ -1982,7 +1972,7 @@ void test_store_size_counts_rows_not_just_the_window()
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    sfppsr::BucketSummary summary(8);
+    sfppsr::SetSummary summary(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
     TEST_ASSERT_EQUAL_UINT32(2, summary.count());
     TEST_ASSERT_EQUAL_UINT32(4, sfppHarness(*testSfpp).store().countCanonObjects(root.data(), root.size()));
@@ -2065,9 +2055,9 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     TEST_ASSERT_EQUAL_UINT32(quarantinedId, quarantined[0].id);
 
     // The advert is the servable set: the four the cap kept, on all three time bases.
-    sfppsr::BucketSummary advert(16);
+    sfppsr::SetSummary advert(16);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildAdvertSummary(root.data(), root.size(), 16, WINDOW_S, MARGIN_S, advert));
-    sfppsr::BucketSummary expectedAdvert(16);
+    sfppsr::SetSummary expectedAdvert(16);
     std::vector<pinsketch::Element> expectedIds;
     const PacketId kept[] = {TEXT_ID, TEXT_ID + 1, TEXT_ID + 4, TEXT_ID + 5};
     const uint32_t keptAges[] = {600, 900, 1200, 5500};
@@ -2081,9 +2071,9 @@ void test_store_rows_across_time_bases_and_settled_reasons()
     TEST_ASSERT_EQUAL_UINT64(expectedAdvert.checksum(), advert.checksum());
 
     // The window set adds both evicted hashes and the two settled entries.
-    sfppsr::BucketSummary window(16);
+    sfppsr::SetSummary window(16);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 16, WINDOW_S, MARGIN_S, window));
-    sfppsr::BucketSummary expectedWindow = expectedAdvert;
+    sfppsr::SetSummary expectedWindow = expectedAdvert;
     expectedWindow.add(sfppsr::shortId(evictedOldest.messageHash.data(), evictedOldest.messageHash.size()),
                        evictedOldest.checksum);
     expectedWindow.add(sfppsr::shortId(evictedNext.messageHash.data(), evictedNext.messageHash.size()), evictedNext.checksum);
@@ -2288,13 +2278,13 @@ void test_evicted_hash_is_counted_matched_in_the_summary()
         ingestAtAge(TEXT_ID + i, "summary capped", 4000 - i * 500);
 
     std::vector<uint8_t> root = mappingRoot();
-    sfppsr::BucketSummary before(8);
+    sfppsr::SetSummary before(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, before));
     TEST_ASSERT_EQUAL_UINT32(4, before.count());
 
     testSfpp->runOnce();
 
-    sfppsr::BucketSummary after(8);
+    sfppsr::SetSummary after(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, after));
     TEST_ASSERT_EQUAL_UINT32(2, sfppHarness(*testSfpp).store().countCanonObjects(root.data(), root.size()));
     TEST_ASSERT_EQUAL_UINT32(before.count(), after.count());
@@ -2322,7 +2312,7 @@ void test_settled_entries_are_not_capped_at_a_hundred_and_twenty_eight()
         testSfpp->runOnce();
 
     TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*testSfpp).store().countCanonObjects(root.data(), root.size()));
-    sfppsr::BucketSummary summary(256);
+    sfppsr::SetSummary summary(256);
     TEST_ASSERT_TRUE(
         sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 256, WINDOW_S, MARGIN_S, summary));
     TEST_ASSERT_EQUAL_UINT32(ROWS, summary.count());
@@ -2430,12 +2420,12 @@ void test_evicted_row_stays_settled_across_a_restart()
     std::vector<uint8_t> root = mappingRoot();
     testSfpp->runOnce(); // the cap evicts the older row and settles it
     TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*testSfpp).store().countCanonObjects(root.data(), root.size()));
-    sfppsr::BucketSummary before(8);
+    sfppsr::SetSummary before(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, before));
     TEST_ASSERT_EQUAL_UINT32(2, before.count());
 
     recreateModule(); // restart on the same store file
-    sfppsr::BucketSummary after(8);
+    sfppsr::SetSummary after(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, after));
     TEST_ASSERT_EQUAL_UINT32(2, after.count());
 }
@@ -2459,7 +2449,7 @@ void test_window_summary_respects_a_widened_row_margin()
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    sfppsr::BucketSummary summary(8);
+    sfppsr::SetSummary summary(8);
     TEST_ASSERT_TRUE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, MARGIN_S, summary));
     TEST_ASSERT_EQUAL_UINT32(1, summary.count());
 
@@ -2485,7 +2475,7 @@ void test_window_summary_excludes_a_row_with_no_time_reference()
     std::vector<uint8_t> root = mappingRoot();
     TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
 
-    sfppsr::BucketSummary summary(8);
+    sfppsr::SetSummary summary(8);
     TEST_ASSERT_FALSE(sfppHarness(*testSfpp).store().buildWindowSummary(root.data(), root.size(), 8, WINDOW_S, 0, summary));
     TEST_ASSERT_EQUAL_UINT32(0, summary.count());
 
@@ -2787,8 +2777,8 @@ void setup()
     RUN_TEST(test_liveCaptureMarksUnsignedText);
     RUN_TEST(test_liveCaptureMarksTooLongText);
     RUN_TEST(test_liveAeadOverlongTextIsAeadNotTooLong);
-    RUN_TEST(test_text_is_canonical_without_stratum0);
-    RUN_TEST(test_default_config_has_no_stratum0);
+    RUN_TEST(test_every_archive_stores_heard_texts);
+    RUN_TEST(test_config_names_no_writer_role);
     RUN_TEST(test_archive_keeps_one_object_for_two_ciphertexts);
     RUN_TEST(test_relay_copy_does_not_replace_the_sender_copy);
     RUN_TEST(test_identity_collision_never_adds_a_second_row);
@@ -2803,7 +2793,7 @@ void setup()
     RUN_TEST(test_oldVersionStoreIsSetAsideAndNewRowsAreUnsigned);
     RUN_TEST(test_storeIsStampedAndKeptAcrossRestart);
     RUN_TEST(test_unstampedStoreIsMovedAsideAndStartsEmpty);
-    RUN_TEST(test_root_is_derived_on_two_archives_without_stratum0);
+    RUN_TEST(test_two_archives_derive_the_same_root_from_the_channel);
     RUN_TEST(test_root_changes_when_the_channel_identity_changes);
     RUN_TEST(test_stale_mapping_moves_the_store_aside);
     RUN_TEST(test_channel_change_moves_the_v2_store_aside);

@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstring>
 
+// How often an in-flight pull wakes the thread to check its progress deadline.
+static constexpr uint32_t kPullWatchMs = 5 * 1000;
+
 bool SfppScheduler::advertDue(uint32_t nowMs) const
 {
     return !advertScheduled_ || Throttle::deadlinePassedAt(nowMs, nextAdvertMs_);
@@ -85,7 +88,7 @@ int32_t SfppScheduler::nextWake(uint32_t nowMs, bool queuePending, bool pullInFl
     if (queuePending)
         wait = std::min(wait, drainIntervalMs);
     if (pullInFlight)
-        wait = std::min<uint32_t>(wait, 5 * 1000); // watch the progress deadlines
+        wait = std::min<uint32_t>(wait, kPullWatchMs); // watch the progress deadlines
     if (holeDue) {
         const uint32_t untilDue = Throttle::deadlinePassedAt(nowMs, holeDueAt) ? 0 : holeDueAt - nowMs;
         wait = std::min(wait, std::max(untilDue, drainIntervalMs));

@@ -17,15 +17,12 @@
  * is what lets one broadcast summary be compared by everyone who hears it.
  *
  * Truncation collides, so a short ID cannot carry correctness. Each object also contributes 64
- * domain-separated bits to a per-bucket checksum, XOR-accumulated so ingest and retention are one
- * XOR rather than a pass over the bucket. Two sketches that cancel prove nothing on their own; two
+ * domain-separated bits to the set's checksum, XOR-accumulated so ingest and retention are one
+ * XOR rather than a pass over the set. Two sketches that cancel prove nothing on their own; two
  * checksums that match do. The checksum is not an extra: without it a colliding pair cancels inside
  * the sketch and the object is silently lost, and an unsalted 32-bit short ID can be ground out in
  * under a second. It also covers the honest case - PinSketch decodes an over-capacity difference to
  * a wrong set at a rate near 1/c!, which no re-encoding detects.
- *
- * Buckets keep the difference small enough to resolve in one frame. They are derived from the
- * object hash, so every node files an object the same way with no counter, clock or coordinator.
  */
 namespace sfppsr
 {
@@ -34,24 +31,24 @@ namespace sfppsr
 // the object rather than recomputed.
 pinsketch::Element shortId(const uint8_t *objectId, size_t len);
 
-// The object's contribution to its bucket checksum. Domain-separated from the short ID so that
+// The object's contribution to its set's checksum. Domain-separated from the short ID so that
 // grinding a short-ID collision does not also produce a matching contribution.
 uint64_t checksumContribution(const uint8_t *objectId, size_t len);
 
-// A full bucket's sketch is 128 bytes, which leaves room for the advert envelope in one frame.
-constexpr uint32_t kBucketObjects = 32;
+// A sketch at this capacity is 128 bytes, which leaves room for the advert envelope in one frame.
+constexpr uint32_t kOneFrameSketchCapacity = 32;
 
-// The content-derived bucket: the first byte of the object hash, so every archive files an object
-// the same way with no counter, clock or coordinator.
+// The first byte of the object hash. Only the test fixtures file rows by it; the store leaves its
+// bucket column at 0.
 uint32_t contentBucket(const uint8_t *objectId, size_t len);
 
 /**
- * One bucket's summary: what an advert carries, and what a peer's advert is compared against.
+ * A set's summary: what an advert carries, and what a peer's advert is compared against.
  */
-class BucketSummary
+class SetSummary
 {
   public:
-    explicit BucketSummary(size_t capacity = kBucketObjects) : members(capacity) {}
+    explicit SetSummary(size_t capacity = kOneFrameSketchCapacity) : members(capacity) {}
 
     // Ingest and retention. Both identifiers are derived here; the store keeps them so a reload
     // does not rehash.

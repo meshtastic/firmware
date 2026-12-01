@@ -10,8 +10,8 @@
 
 using pinsketch::Element;
 using sfppsr::Advert;
-using sfppsr::BucketSummary;
 using sfppsr::Scope;
+using sfppsr::SetSummary;
 using sfppsr::ShortIdList;
 
 void setUp(void) {}
@@ -40,9 +40,9 @@ static void nthObject(uint32_t n, uint8_t out[16])
     }
 }
 
-static BucketSummary summaryOf(uint32_t first, uint32_t count, size_t capacity = sfppsr::kBucketObjects)
+static SetSummary summaryOf(uint32_t first, uint32_t count, size_t capacity = sfppsr::kOneFrameSketchCapacity)
 {
-    BucketSummary s(capacity);
+    SetSummary s(capacity);
     for (uint32_t i = 0; i < count; i++) {
         uint8_t id[16];
         nthObject(first + i, id);
@@ -64,8 +64,8 @@ static std::vector<Element> someIds(size_t n)
 void test_anAdvertResolvesADifferenceAfterTheRoundTrip()
 {
     // The point of the whole exchange: what the peer sends is enough to name what this node lacks.
-    const BucketSummary peer = summaryOf(0, 15);
-    const BucketSummary mine = summaryOf(0, 13);
+    const SetSummary peer = summaryOf(0, 15);
+    const SetSummary mine = summaryOf(0, 13);
 
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), peer, msg));
@@ -488,7 +488,7 @@ void test_anUnknownScopeVersionIsRefused()
 {
     sfppsr::AdvertScope store = someScope();
     store.version = sfppsr::kAdvertSchemaVersion + 1;
-    const BucketSummary summary = summaryOf(0, 9, 12);
+    const SetSummary summary = summaryOf(0, 9, 12);
 
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(store, summary, msg));
@@ -502,7 +502,7 @@ void test_anUnknownScopeVersionIsRefused()
 
 void test_largest_advert_sketch_fits_one_payload()
 {
-    const BucketSummary largest = summaryOf(0, 64, sfppsr::kMaxSketchCapacity);
+    const SetSummary largest = summaryOf(0, 64, sfppsr::kMaxSketchCapacity);
     TEST_ASSERT_EQUAL_UINT(sfppsr::kMaxSketchBytes, largest.sketch().serializedSize());
 
     meshtastic_StoreForwardPlusPlus msg;
@@ -517,7 +517,7 @@ void test_largest_advert_sketch_fits_one_payload()
 void test_advert_scope_round_trips_in_field_nine()
 {
     const sfppsr::AdvertScope store = someScope();
-    const BucketSummary summary = summaryOf(0, 9, 12);
+    const SetSummary summary = summaryOf(0, 9, 12);
 
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(store, summary, msg));

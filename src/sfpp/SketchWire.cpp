@@ -40,7 +40,7 @@ size_t maxAdvertCapacity()
 {
     static const size_t capacity = [] {
         for (size_t c = kMaxSketchCapacity; c > 1; c--) {
-            BucketSummary summary(c);
+            SetSummary summary(c);
             summary.add(1, 1);
             AdvertScope scope;
             scope.retentionHours = 72;
@@ -270,7 +270,7 @@ bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg)
            msg.archived_classes != 0 || msg.signature_overhead != 0;
 }
 
-bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out,
+bool buildWindowAdvert(const AdvertScope &storeScope, const SetSummary &summary, meshtastic_StoreForwardPlusPlus &out,
                        uint32_t contentClass, uint32_t archivedClasses, uint32_t signatureOverhead)
 {
     const uint32_t packed = packAdvertScope(storeScope);

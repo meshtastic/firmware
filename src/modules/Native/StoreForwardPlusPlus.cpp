@@ -21,6 +21,9 @@
 #include <utility>
 #include <vector>
 
+// Delay before the next tick when the exchange asks to run again soon.
+static constexpr int32_t kWakeSoonMs = 10;
+
 static uint8_t sfppLiveAuthClass(const meshtastic_MeshPacket &mp);
 
 StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
@@ -66,7 +69,7 @@ SfppPuller::Host StoreForwardPlusPlusModule::pullHost()
         peerState_.noteDifference(peer, root, difference);
     };
     host.holdsInWindow = [this](const uint8_t *root, pinsketch::Element id) { return holdsInWindow(root, id); };
-    host.wakeSoon = [this]() { setIntervalFromNow(10); };
+    host.wakeSoon = [this]() { setIntervalFromNow(kWakeSoonMs); };
     host.notePeerLink = [this](NodeNum peer) { peerState_.noteLink(peer, ledger_); };
     host.peerAdvert = [this](NodeNum peer, const uint8_t *root) {
         SfppPuller::PeerAdvert out;

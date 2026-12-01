@@ -6,7 +6,7 @@
 #include <vector>
 
 using pinsketch::Element;
-using sfppsr::BucketSummary;
+using sfppsr::SetSummary;
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -41,9 +41,9 @@ static uint64_t contributionOf(const ObjectId &o)
     return sfppsr::checksumContribution(o.bytes, sizeof(o.bytes));
 }
 
-static BucketSummary summaryOf(uint32_t first, uint32_t count, size_t capacity = sfppsr::kBucketObjects)
+static SetSummary summaryOf(uint32_t first, uint32_t count, size_t capacity = sfppsr::kOneFrameSketchCapacity)
 {
-    BucketSummary s(capacity);
+    SetSummary s(capacity);
     for (uint32_t i = 0; i < count; i++) {
         const ObjectId o = nthObject(first + i);
         s.add(o.bytes, sizeof(o.bytes));
@@ -104,8 +104,7 @@ void test_anAbsentObjectIdYieldsNoIdentifier()
 
 // --- Buckets ---
 
-// The content bucket is the first byte of the object hash, so every archive files an object the
-// same way with no counter, clock or coordinator.
+// The content bucket is the first byte of the object hash.
 void test_contentBucketIsTheFirstHashByte()
 {
     for (uint32_t i = 0; i < 256; i++) {
@@ -115,11 +114,11 @@ void test_contentBucketIsTheFirstHashByte()
     TEST_ASSERT_EQUAL_UINT32(0, sfppsr::contentBucket(nullptr, 0));
 }
 
-void test_aFullBucketSketchFitsOneFrame()
+void test_aFullCapacitySketchFitsOneFrame()
 {
     // 128 bytes at capacity 32, leaving room for the advert envelope inside a 237-byte payload.
-    const BucketSummary full = summaryOf(0, sfppsr::kBucketObjects);
-    TEST_ASSERT_EQUAL_UINT(4 * sfppsr::kBucketObjects, full.sketch().serializedSize());
+    const SetSummary full = summaryOf(0, sfppsr::kOneFrameSketchCapacity);
+    TEST_ASSERT_EQUAL_UINT(4 * sfppsr::kOneFrameSketchCapacity, full.sketch().serializedSize());
     TEST_ASSERT_TRUE(full.sketch().serializedSize() + 16 < 237);
 }
 
@@ -127,7 +126,7 @@ void test_aFullBucketSketchFitsOneFrame()
 
 void test_countAndChecksumTrackMembership()
 {
-    BucketSummary s;
+    SetSummary s;
     uint64_t expected = 0;
     for (uint32_t i = 0; i < 5; i++) {
         const ObjectId o = nthObject(i);
@@ -140,7 +139,7 @@ void test_countAndChecksumTrackMembership()
 
 void test_theChecksumDoesNotDependOnIngestOrder()
 {
-    BucketSummary forward, backward;
+    SetSummary forward, backward;
     for (uint32_t i = 0; i < 12; i++) {
         const ObjectId o = nthObject(i);
         forward.add(o.bytes, sizeof(o.bytes));
@@ -154,7 +153,7 @@ void test_theChecksumDoesNotDependOnIngestOrder()
 void test_reloadingFromStoredIdentifiersMatchesIngest()
 {
     // The store keeps both identifiers, so a restart rebuilds the summary without rehashing.
-    BucketSummary ingested, reloaded;
+    SetSummary ingested, reloaded;
     for (uint32_t i = 0; i < 10; i++) {
         const ObjectId o = nthObject(i);
         ingested.add(o.bytes, sizeof(o.bytes));
@@ -172,8 +171,8 @@ void test_reloadingFromStoredIdentifiersMatchesIngest()
 
 void test_bucketsHoldingTheSameObjectsShowNoDifference()
 {
-    const BucketSummary mine = summaryOf(0, 20);
-    const BucketSummary peer = summaryOf(0, 20);
+    const SetSummary mine = summaryOf(0, 20);
+    const SetSummary peer = summaryOf(0, 20);
 
     std::vector<Element> difference;
     TEST_ASSERT_TRUE(mine.difference(peer.sketch(), difference));
@@ -183,8 +182,8 @@ void test_bucketsHoldingTheSameObjectsShowNoDifference()
 
 void test_theDifferenceNamesExactlyTheObjectsOneSideIsMissing()
 {
-    const BucketSummary mine = summaryOf(0, 18);
-    const BucketSummary peer = summaryOf(0, 21); // holds three more
+    const SetSummary mine = summaryOf(0, 18);
+    const SetSummary peer = summaryOf(0, 21); // holds three more
 
     std::set<Element> expected;
     for (uint32_t i = 18; i < 21; i++)
@@ -201,8 +200,8 @@ void test_theDifferenceNamesExactlyTheObjectsOneSideIsMissing()
 void test_costFollowsTheDifferenceNotTheBucketSize()
 {
     // Full buckets on both sides, differing by one object: the capacity spent is still one.
-    BucketSummary mine = summaryOf(0, sfppsr::kBucketObjects, 4);
-    BucketSummary peer = summaryOf(0, sfppsr::kBucketObjects, 4);
+    SetSummary mine = summaryOf(0, sfppsr::kOneFrameSketchCapacity, 4);
+    SetSummary peer = summaryOf(0, sfppsr::kOneFrameSketchCapacity, 4);
     const ObjectId extra = nthObject(9000);
     peer.add(extra.bytes, sizeof(extra.bytes));
 
@@ -216,8 +215,8 @@ void test_aDifferenceBeyondCapacityIsNotResolved()
 {
     // Capacity 8 rather than something smaller: below about 6 an over-capacity difference decodes to
     // a wrong set often enough that this could not assert a clean failure.
-    const BucketSummary mine = summaryOf(0, 4, 8);
-    const BucketSummary peer = summaryOf(0, 24, 8);
+    const SetSummary mine = summaryOf(0, 4, 8);
+    const SetSummary peer = summaryOf(0, 24, 8);
 
     std::vector<Element> difference;
     TEST_ASSERT_FALSE(mine.difference(peer.sketch(), difference));
@@ -226,8 +225,8 @@ void test_aDifferenceBeyondCapacityIsNotResolved()
 
 void test_aPeerSketchOfAnotherCapacityIsRejected()
 {
-    const BucketSummary mine = summaryOf(0, 5, 8);
-    const BucketSummary peer = summaryOf(0, 5, 16);
+    const SetSummary mine = summaryOf(0, 5, 8);
+    const SetSummary peer = summaryOf(0, 5, 16);
 
     std::vector<Element> difference;
     TEST_ASSERT_FALSE(mine.difference(peer.sketch(), difference));
@@ -241,8 +240,8 @@ void test_aShortIdCollisionCancelsInTheSketchButNotInTheChecksum()
     const ObjectId peerOnly = nthObject(200);
     const Element collided = shortIdOf(mineOnly);
 
-    BucketSummary mine = summaryOf(0, 6);
-    BucketSummary peer = summaryOf(0, 6);
+    SetSummary mine = summaryOf(0, 6);
+    SetSummary peer = summaryOf(0, 6);
     mine.add(collided, contributionOf(mineOnly));
     peer.add(collided, contributionOf(peerOnly));
 
@@ -255,7 +254,7 @@ void test_aShortIdCollisionCancelsInTheSketchButNotInTheChecksum()
 
 void test_theSketchIgnoresAnObjectWithNoIdentifier()
 {
-    BucketSummary s;
+    SetSummary s;
     s.add(0u, 0xDEADBEEFu);
     TEST_ASSERT_EQUAL_UINT32(0, s.count());
     TEST_ASSERT_TRUE(s.checksum() == 0);
@@ -272,9 +271,9 @@ void setup()
     RUN_TEST(test_oneFlippedBitChangesBothIdentifiers);
     RUN_TEST(test_anAbsentObjectIdYieldsNoIdentifier);
 
-    // Buckets
+    // Content bucket and frame size
     RUN_TEST(test_contentBucketIsTheFirstHashByte);
-    RUN_TEST(test_aFullBucketSketchFitsOneFrame);
+    RUN_TEST(test_aFullCapacitySketchFitsOneFrame);
 
     // Summary bookkeeping
     RUN_TEST(test_countAndChecksumTrackMembership);

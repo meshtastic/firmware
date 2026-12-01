@@ -114,7 +114,7 @@ struct ShortIdList {
 };
 
 // Build. Each returns false rather than emitting a message that would be rejected on arrival.
-bool buildWindowAdvert(const AdvertScope &storeScope, const BucketSummary &summary, meshtastic_StoreForwardPlusPlus &out,
+bool buildWindowAdvert(const AdvertScope &storeScope, const SetSummary &summary, meshtastic_StoreForwardPlusPlus &out,
                        uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1, uint32_t signatureOverhead = 0);
 bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                       uint32_t contentClass = kTextClass);

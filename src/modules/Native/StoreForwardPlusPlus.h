@@ -66,10 +66,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void handleEncrypted(const meshtastic_MeshPacket *, const meshtastic_MeshPacket *);
 
   protected:
-    /** Called to handle a particular incoming message
-    @return ProcessMessage::STOP if you've guaranteed you've handled this message and no other handlers should be considered for
-    it
-    */
     virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override;
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t) override;
 
@@ -97,7 +93,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Channel and regional-airtime gate: polite uses the lower channel threshold.
     bool txAllowed(bool polite) const;
 
-    // --- Arm C: detector + short-ID enumeration (StoreAndForward.Repair = enum) ---
+    // --- Repair exchange: adverts, listings, item requests and frames ---
 
     SendOutcome advertiseWindow(uint8_t *root_hash, size_t root_hash_len,
                                 meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP);
@@ -153,8 +149,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Generates a message hash, but does not set the commit hash
     stored_object ingestTextPacket(const meshtastic_MeshPacket &, const meshtastic_MeshPacket *);
 
-    // Enumeration (arm C) state.
-    sfppframe::Reassembler enumReassembler{16};
+    // Repair exchange state; split objects being reassembled at once, shared between peers.
+    static constexpr size_t kReassemblySlots = 16;
+    sfppframe::Reassembler enumReassembler{kReassemblySlots};
     // Canonical text writes since the previous advert; the next advert's sketch capacity follows it.
     uint32_t enumWritesSinceAdvert = 0;
 

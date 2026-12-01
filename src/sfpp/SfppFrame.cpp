@@ -131,11 +131,15 @@ namespace sfppframe
 
 void messageHash(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint8_t out[kMessageHashBytes])
 {
+    // to, from and id are hashed little-endian on every host.
+    uint8_t header[12];
+    const uint32_t fields[3] = {to, from, id};
+    for (size_t f = 0; f < 3; f++)
+        for (size_t b = 0; b < 4; b++)
+            header[f * 4 + b] = (uint8_t)(fields[f] >> (8 * b));
     SHA256 hash;
     hash.update(ciphertext, len);
-    hash.update(&to, sizeof(to));
-    hash.update(&from, sizeof(from));
-    hash.update(&id, sizeof(id));
+    hash.update(header, sizeof(header));
     hash.finalize(out, kMessageHashBytes);
 }
 

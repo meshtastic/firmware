@@ -60,7 +60,7 @@ inline const std::unordered_map<std::string, std::string> configProducts = {
 
 enum screen_modules { no_screen, x11, fb, st7789, st7735, st7735s, st7796, ili9341, ili9342, ili9486, ili9488, hx8357d, hub75 };
 enum touchscreen_modules { no_touchscreen, xpt2046, stmpe610, gt911, ft5x06 };
-// SF++ repair path: enum is the arm C measurement baseline, sketch is the production path.
+// SF++ repair path: sketch decodes a peer's advert sketch first; enum always lists short IDs (a baseline).
 enum sfpp_repair_mode { SFPP_REPAIR_ENUM, SFPP_REPAIR_SKETCH };
 enum portduino_log_level { level_error, level_warn, level_info, level_debug, level_trace };
 enum lora_module_enum {
@@ -358,8 +358,8 @@ extern struct portduino_config_struct {
     bool sfpp_sign_frames = true;
     int sfpp_hops = 3;
     sfpp_repair_mode sfpp_repair = SFPP_REPAIR_SKETCH;
-    uint32_t sfpp_enum_interval = 60;    // minutes between advert ticks, enum only
-    uint32_t sfpp_enum_drain_ms = 20000; // milliseconds between queued item frames, enum only
+    uint32_t sfpp_enum_interval = 60;    // minutes between advert ticks, every repair path
+    uint32_t sfpp_enum_drain_ms = 20000; // milliseconds between queued item frames, every repair path
     bool sfpp_enum_listen_only = false;
     bool sfpp_channel_stats = false;
     uint32_t sfpp_serve_cooldown_s = 900;                       // 0 = serve an object to every requester

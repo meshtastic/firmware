@@ -1,25 +1,22 @@
 /*
- * Native coverage for arm C, the detector + short-ID enumeration repair path in
- * src/modules/Native/StoreForwardPlusPlus.cpp and the exchange helpers in SketchWire/SfppFrame.
+ * Native coverage for the SF++ repair exchange (adverts, listings, item requests and frames) in
+ * src/modules/Native and the wire helpers in src/sfpp.
  *
- * Two in-process archives share one sqlite root: the authority is stratum-0 and ingests texts; the
- * follower is built from a file copy of the authority's store with objects removed. A bucket is a
- * content bucket (first message-hash byte), so the cases choose packet IDs that land their texts in
- * a known bucket. The test routes the captured packets between the module instances, which is the
- * on-air exchange without a radio.
+ * Two in-process archives share one channel root: the provider ingests texts; the learner is built
+ * from a file copy of the provider's store with objects removed. The test routes the captured
+ * packets between the module instances, which is the on-air exchange without a radio.
  *
  * What is pinned:
  *   - a matching advert sends nothing (d = 0);
- *   - a follower missing d = 1, 4, 16, a whole bucket or three middle objects converges through
+ *   - a learner missing d = 1, 4, 16 or three middle objects converges through
  *     ENUM_REQUEST -> ENUM_PROVIDE -> ITEM_REQUEST -> ITEM_FRAME, with the exact message counts;
  *   - a short-ID collision (two objects, one short ID) is resolved by requesting the shared IDs and
  *     serving every stored row for them;
  *   - a collision that cannot resolve is probed once, logged, and suppressed until the advert
  *     changes, instead of re-running forever.
  *
- * The regression guarded: with the walk off, enumeration is the only repair path. If the advert,
- * the list exchange, the by-short-ID object lookup or the in-bucket placement stops working, an
- * archive silently never catches up while every other suite still passes.
+ * The regression guarded: if the advert, the listing exchange or the by-short-ID object lookup
+ * stops working, an archive silently never catches up while every other suite still passes.
  */
 
 #include "configuration.h" // first: the portduino runner links setup()/loop()
@@ -43,8 +40,8 @@
 #include "sfpp/SfppFrame.h"
 #include "sfpp/SketchIndex.h"
 #include "sfpp/SketchWire.h"
-#include "support/MockMeshService.h"
 #include "sfpp_fixture.h"
+#include "support/MockMeshService.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -63,9 +60,9 @@
 
 namespace
 {
-constexpr NodeNum AUTHORITY_NODE = 0x11112222;
-constexpr NodeNum FOLLOWER_NODE = 0x33334444;
-constexpr NodeNum FOLLOWER2_NODE = 0x44445555;
+constexpr NodeNum PROVIDER_NODE = 0x11112222;
+constexpr NodeNum LEARNER_NODE = 0x33334444;
+constexpr NodeNum LEARNER2_NODE = 0x44445555;
 constexpr NodeNum SENDER_NODE = 0x55556666;
 constexpr NodeNum UNKNOWN_NODE = 0x88889999;
 constexpr PacketId BASE_ID = 0x1000;
@@ -230,9 +227,9 @@ TestNodeDB *testNodeDB;
 CapturingRouter *testRouter;
 MockMeshService *testService;
 TestRoutingModule *testRoutingModule;
-TestSfppModule *authority;
-TestSfppModule *follower;
-TestSfppModule *follower2;
+TestSfppModule *provider;
+TestSfppModule *learner;
+TestSfppModule *learner2;
 std::string dirA;
 std::string dirB;
 std::string dirC;
@@ -299,7 +296,7 @@ meshtastic_MeshPacket ingestText(TestSfppModule *module, NodeNum from, PacketId 
 {
     meshtastic_MeshPacket mp = makeText(from, id, text, agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
     return mp;
 }
@@ -323,7 +320,7 @@ meshtastic_MeshPacket ingestSignedText(TestSfppModule *module, NodeNum from, Pac
     mp.decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
     mp.xeddsa_signed = true;
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
     return mp;
 }
@@ -399,8 +396,8 @@ bool deleteObject(const std::string &dir, const uint8_t hash[SFPP_HASH_SIZE])
     return ok;
 }
 
-// The `count` most recently inserted objects of one content bucket. The follower is a file copy of
-// the authority, so rowid order is the authority's insertion order.
+// The `count` most recently inserted objects of one content bucket. The learner is a file copy of
+// the provider, so rowid order is the provider's insertion order.
 bool deleteNewest(const std::string &dir, uint32_t bucket, uint32_t count)
 {
     return execBound(dir,
@@ -588,10 +585,10 @@ struct IngestedText {
     char text[16];
     uint32_t bucket;
 };
-std::vector<IngestedText> ingested; // the authority's texts in insertion order
+std::vector<IngestedText> ingested; // the provider's texts in insertion order
 PacketId nextTextId = BASE_ID;
 
-// The authority ingests `count` texts, each tagged with `bucket` as the test's partition tag.
+// The provider ingests `count` texts, each tagged with `bucket` as the test's partition tag.
 void ingestIntoBucket(uint32_t bucket, uint32_t count)
 {
     for (uint32_t i = 0; i < count; i++) {
@@ -600,13 +597,13 @@ void ingestIntoBucket(uint32_t bucket, uint32_t count)
         t.id = idForBucket(SENDER_NODE, t.text, bucket, nextTextId);
         t.bucket = bucket;
         nextTextId = t.id + 1;
-        ingestText(authority, SENDER_NODE, t.id, t.text);
+        ingestText(provider, SENDER_NODE, t.id, t.text);
         TEST_ASSERT_EQUAL_INT64((int64_t)bucket, storedBucket(dirA, t.id));
         ingested.push_back(t);
     }
 }
 
-// The n-th (1-based) text the authority ingested, removed from `dir` by its message hash.
+// The n-th (1-based) text the provider ingested, removed from `dir` by its message hash.
 bool deleteIngested(const std::string &dir, uint32_t n)
 {
     if (n == 0 || n > ingested.size())
@@ -827,7 +824,7 @@ bool buildWindowAdvertFromDir(const std::string &dir, bool fullRoot, meshtastic_
     if (!readRoot(dir, root))
         return false;
 
-    sfppsr::BucketSummary summary(sfppsr::kMaxSketchCapacity);
+    sfppsr::SetSummary summary(sfppsr::kMaxSketchCapacity);
     sqlite3 *db = nullptr;
     if (!openDb(dir, &db))
         return false;
@@ -852,7 +849,7 @@ bool buildWindowAdvertFromDir(const std::string &dir, bool fullRoot, meshtastic_
         return false;
 
     out = meshtastic_MeshPacket_init_zero;
-    out.from = AUTHORITY_NODE;
+    out.from = PROVIDER_NODE;
     out.to = NODENUM_BROADCAST;
     out.channel = 0;
     out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
@@ -904,7 +901,7 @@ bool readAllShortIds(const std::string &dir, std::vector<pinsketch::Element> &ou
 // An advert for a one-object set this node does not hold, on the primary channel.
 bool buildOneObjectAdvert(meshtastic_MeshPacket &out)
 {
-    sfppsr::BucketSummary summary(4);
+    sfppsr::SetSummary summary(4);
     summary.add(0x1234, 0x5678);
     sfppsr::AdvertScope storeScope;
     storeScope.retentionHours = 48;
@@ -913,7 +910,7 @@ bool buildOneObjectAdvert(meshtastic_MeshPacket &out)
     if (!sfppsr::buildWindowAdvert(storeScope, summary, msg))
         return false;
     out = meshtastic_MeshPacket_init_zero;
-    out.from = AUTHORITY_NODE;
+    out.from = PROVIDER_NODE;
     out.to = NODENUM_BROADCAST;
     out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     out.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
@@ -933,7 +930,7 @@ meshtastic_MeshPacket buildWholeWindowListingPage(const uint8_t root[SFPP_HASH_S
     TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(slice, frameIndex, frameTotal, msg));
 
     meshtastic_MeshPacket out = meshtastic_MeshPacket_init_zero;
-    out.from = AUTHORITY_NODE;
+    out.from = PROVIDER_NODE;
     out.to = NODENUM_BROADCAST;
     out.channel = 0;
     out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
@@ -971,24 +968,24 @@ std::vector<meshtastic_MeshPacket> takeSent()
     return out;
 }
 
-// The authority's texts, all in kBucket, so one advert covers every object.
-void ingestAuthority(uint32_t count)
+// The provider's texts, all in kBucket, so one advert covers every object.
+void ingestProvider(uint32_t count)
 {
     ingestIntoBucket(kBucket, count);
 }
 
-void buildFollowerFromCopy()
+void buildLearnerFromCopy()
 {
     TEST_ASSERT_TRUE(copyDb(dirA, dirB));
     portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
+    learner = new TestSfppModule();
 }
 
-void buildSecondFollowerFromCopy()
+void buildSecondLearnerFromCopy()
 {
     TEST_ASSERT_TRUE(copyDb(dirA, dirC));
     portduino_config.sfpp_db_path = dirC + "/";
-    follower2 = new TestSfppModule();
+    learner2 = new TestSfppModule();
 }
 
 bool deliver(TestSfppModule *target, NodeNum targetNode, const meshtastic_MeshPacket &p)
@@ -1040,13 +1037,13 @@ void deliverForeignText(TestSfppModule *target, NodeNum targetNode, NodeNum from
     }
 }
 
-meshtastic_MeshPacket runAuthorityOnce()
+meshtastic_MeshPacket runProviderOnce()
 {
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    if (!sfppHarness(*authority).advertAnswerPending())
-        sfppHarness(*authority).advertNow(); // the advert interval has passed
-    TEST_ASSERT_GREATER_THAN(0, authority->runOnce());
+    if (!sfppHarness(*provider).advertAnswerPending())
+        sfppHarness(*provider).advertNow(); // the advert interval has passed
+    TEST_ASSERT_GREATER_THAN(0, provider->runOnce());
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     meshtastic_MeshPacket advert = meshtastic_MeshPacket_init_zero;
     bool found = false;
@@ -1062,16 +1059,16 @@ meshtastic_MeshPacket runAuthorityOnce()
 }
 
 // Runs one full pull from the advert to the last item frame. Returns the number of item frames the
-// authority sent and leaves the follower's sends in the returned vectors for count assertions.
+// provider sent and leaves the learner's sends in the returned vectors for count assertions.
 struct Exchange {
-    std::vector<meshtastic_MeshPacket> followerSends;
+    std::vector<meshtastic_MeshPacket> learnerSends;
     uint32_t enumRequests = 0;
     uint32_t itemRequests = 0;
     uint32_t itemFrames = 0;
     uint32_t maxFramesPerDrain = 0;
 };
 
-std::vector<meshtastic_MeshPacket> drainAuthorityOne(uint32_t advanceMs);
+std::vector<meshtastic_MeshPacket> drainProviderOne(uint32_t advanceMs);
 
 // A requester's ledger sends only from its own tick, never from a handler: advance one pacer slot,
 // run it, and keep its pull traffic (an idle requester also advertises).
@@ -1100,21 +1097,21 @@ std::vector<meshtastic_MeshPacket> stepPullerTicks(TestSfppModule *requester, No
 Exchange runExchangeFor(TestSfppModule *requester, NodeNum node, const meshtastic_MeshPacket *advertOverride = nullptr)
 {
     Exchange result;
-    meshtastic_MeshPacket advert = advertOverride ? *advertOverride : runAuthorityOnce();
+    meshtastic_MeshPacket advert = advertOverride ? *advertOverride : runProviderOnce();
 
     TEST_ASSERT_TRUE(deliver(requester, node, advert));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // an advert never sends by itself
-    result.followerSends = stepPuller(requester, node);
-    if (result.followerSends.empty())
+    result.learnerSends = stepPuller(requester, node);
+    if (result.learnerSends.empty())
         return result; // in sync, nothing to pull
 
-    TEST_ASSERT_EQUAL_UINT(1, result.followerSends.size());
+    TEST_ASSERT_EQUAL_UINT(1, result.learnerSends.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST,
-                      decodeSfpp(result.followerSends[0]).sfpp_message_type);
-    result.enumRequests = (uint32_t)result.followerSends.size();
+                      decodeSfpp(result.learnerSends[0]).sfpp_message_type);
+    result.enumRequests = (uint32_t)result.learnerSends.size();
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, result.followerSends[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000); // the provide is queued too
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, result.learnerSends[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000); // the provide is queued too
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, decodeSfpp(provides[0]).sfpp_message_type);
 
@@ -1126,16 +1123,16 @@ Exchange runExchangeFor(TestSfppModule *requester, NodeNum node, const meshtasti
             result.itemRequests++;
     TEST_ASSERT_EQUAL_UINT(1, result.itemRequests);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
-    // The authority queues the item frames and answers runOnce one frame at a time, so a large
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
+    // The provider queues the item frames and answers runOnce one frame at a time, so a large
     // request never fills the radio's 16-entry TX queue.
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     for (uint32_t guard = 0; guard < 512; guard++) {
         Time::setTestMillis(Time::getMillis() + 2000); // one drain interval
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        myNodeInfo.my_node_num = PROVIDER_NODE;
         testRouter->sent.clear();
-        authority->runOnce();
+        provider->runOnce();
         std::vector<meshtastic_MeshPacket> sent = takeSent();
         if (sent.empty())
             continue;
@@ -1154,7 +1151,7 @@ Exchange runExchangeFor(TestSfppModule *requester, NodeNum node, const meshtasti
 
 Exchange runExchange()
 {
-    return runExchangeFor(follower, FOLLOWER_NODE);
+    return runExchangeFor(learner, LEARNER_NODE);
 }
 
 void assertConverged(uint32_t bucket = kBucket, const std::string &dir = dirB)
@@ -1166,33 +1163,33 @@ void assertConverged(uint32_t bucket = kBucket, const std::string &dir = dirB)
     TEST_ASSERT_EQUAL_UINT64(a.checksum, b.checksum);
 }
 
-// Runs the exchange up to (and including) the authority accepting an ITEM_REQUEST, which queues
+// Runs the exchange up to (and including) the provider accepting an ITEM_REQUEST, which queues
 // the item frames without sending them.
 void driveToItemRequest(TestSfppModule *requester, NodeNum requesterNode)
 {
-    meshtastic_MeshPacket advert = runAuthorityOnce();
+    meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_TRUE(deliver(requester, requesterNode, advert));
     std::vector<meshtastic_MeshPacket> requests = stepPuller(requester, requesterNode);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
 
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000); // the provide is queued
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000); // the provide is queued
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, decodeSfpp(provides[0]).sfpp_message_type);
     TEST_ASSERT_TRUE(deliver(requester, requesterNode, provides[0]));
 
     std::vector<meshtastic_MeshPacket> wanted = stepPuller(requester, requesterNode);
     TEST_ASSERT_EQUAL_UINT(1, wanted.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, wanted[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, wanted[0]));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // queued, not sent in one burst
 }
 
-std::vector<meshtastic_MeshPacket> drainAuthorityOne(uint32_t advanceMs)
+std::vector<meshtastic_MeshPacket> drainProviderOne(uint32_t advanceMs)
 {
     Time::setTestMillis(Time::getMillis() + advanceMs);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     std::vector<meshtastic_MeshPacket> out;
     for (const auto &p : takeSent())
         if (decodeSfpp(p).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
@@ -1200,15 +1197,15 @@ std::vector<meshtastic_MeshPacket> drainAuthorityOne(uint32_t advanceMs)
     return out;
 }
 
-// Drains the authority's queued item frames into one follower and returns how many arrived.
-uint32_t drainItemFramesToFollower(uint32_t expected)
+// Drains the provider's queued item frames into one learner and returns how many arrived.
+uint32_t drainItemFramesToLearner(uint32_t expected)
 {
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 1000 && frames < expected; guard++) {
-        for (const auto &out : drainAuthorityOne(2000)) {
+        for (const auto &out : drainProviderOne(2000)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
             frames++;
         }
     }
@@ -1258,7 +1255,7 @@ void setUp(void)
 
     testNodeDB = new TestNodeDB();
     nodeDB = testNodeDB;
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
 
     channels.initDefaults();
     channels.onConfigChanged();
@@ -1288,7 +1285,7 @@ void setUp(void)
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
     portduino_config.sfpp_sign_frames = true;
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
-    portduino_config.sfpp_enum_interval = 60; // adverts on their own schedule; cases force one with runAuthorityOnce()
+    portduino_config.sfpp_enum_interval = 60; // adverts on their own schedule; cases force one with runProviderOnce()
     portduino_config.sfpp_enum_drain_ms = 2000;
     portduino_config.sfpp_enum_listen_only = false;
     // Storm controls off: the cases below pin the per-requester paths; the storm tests turn them on.
@@ -1314,19 +1311,19 @@ void setUp(void)
     ingested.clear();
     nextTextId = BASE_ID;
 
-    authority = new TestSfppModule();
-    follower = nullptr;
-    follower2 = nullptr;
+    provider = new TestSfppModule();
+    learner = nullptr;
+    learner2 = nullptr;
 }
 
 void tearDown(void)
 {
-    delete follower2;
-    follower2 = nullptr;
-    delete follower;
-    follower = nullptr;
-    delete authority;
-    authority = nullptr;
+    delete learner2;
+    learner2 = nullptr;
+    delete learner;
+    learner = nullptr;
+    delete provider;
+    provider = nullptr;
 
     for (const std::string &dir : {dirA, dirB, dirC}) {
         if (dir.empty() || dir == "/tmp")
@@ -1365,21 +1362,21 @@ void tearDown(void)
     Time::useRealClock();
 }
 
-// d = 0: the follower already agrees, so the advert triggers no exchange at all.
+// d = 0: the learner already agrees, so the advert triggers no exchange at all.
 void test_matchingAdvertSendsNothing()
 {
-    ingestAuthority(20);
-    buildFollowerFromCopy();
+    ingestProvider(20);
+    buildLearnerFromCopy();
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 void runTailCase(uint32_t total, uint32_t missing)
 {
-    ingestAuthority(total);
-    buildFollowerFromCopy();
+    ingestProvider(total);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, missing));
 
     Exchange exchange = runExchange();
@@ -1392,9 +1389,9 @@ void runTailCase(uint32_t total, uint32_t missing)
     assertConverged();
 
     // A second identical advert is a no-op once converged.
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // The 1, 4 and 16 most recently inserted objects are missing; each converges with the exact
@@ -1414,13 +1411,13 @@ void test_missingTail16Converges()
     runTailCase(20, 16);
 }
 
-// The follower lacks every object of one content bucket while holding another bucket: its local
+// The learner lacks every object of one content bucket while holding another bucket: its local
 // bucket is empty, which must classify as count 0 / checksum 0 and pull rather than be skipped.
 void test_wholeBucketMissingConverges()
 {
     ingestIntoBucket(kLowBucket, 4);
-    ingestAuthority(8);
-    buildFollowerFromCopy();
+    ingestProvider(8);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
     TEST_ASSERT_EQUAL_UINT32(0, readBucket(dirB, kBucket).count);
     TEST_ASSERT_EQUAL_UINT32(4, readBucket(dirB, kLowBucket).count);
@@ -1435,8 +1432,8 @@ void test_wholeBucketMissingConverges()
 // them first or last. Recovered objects file under their content bucket on arrival.
 void test_middleGapConverges()
 {
-    ingestAuthority(20);
-    buildFollowerFromCopy();
+    ingestProvider(20);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteIngested(dirB, 5));
     TEST_ASSERT_TRUE(deleteIngested(dirB, 9));
     TEST_ASSERT_TRUE(deleteIngested(dirB, 17));
@@ -1450,34 +1447,34 @@ void test_middleGapConverges()
 // the frame names its own short ID, and only that ID is struck.
 void test_one_bad_frame_does_not_strike_the_whole_pull()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    driveToItemRequest(follower, FOLLOWER_NODE); // the request for all three is in flight
+    driveToItemRequest(learner, LEARNER_NODE); // the request for all three is in flight
     std::vector<pinsketch::Element> wanted;
     for (const auto &t : ingested) {
         const pinsketch::Element id = shortIdFor(t.id, t.text);
         wanted.push_back(id);
-        TEST_ASSERT_NOT_NULL(sfppHarness(*follower).ledger().find(root, id));
-        TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, id));
+        TEST_ASSERT_NOT_NULL(sfppHarness(*learner).ledger().find(root, id));
+        TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, id));
     }
 
-    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    deliverForeignText(learner, LEARNER_NODE, PROVIDER_NODE);
 
     // The foreign object names an ID that is not in the request, so no requested ID is struck.
     for (pinsketch::Element id : wanted)
-        TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, id));
+        TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, id));
 }
 
 // A refused object whose short ID is one we asked for strikes only that ID: the request keeps the
 // rest, completes when they arrive, and the refused ID is charged as one lost sample.
 void test_refused_object_in_the_pull_strikes_only_its_id()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
@@ -1492,47 +1489,47 @@ void test_refused_object_in_the_pull_strikes_only_its_id()
     for (const auto &t : ingested) {
         const pinsketch::Element id = shortIdFor(t.id, t.text);
         wanted.push_back(id);
-        TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, id, AUTHORITY_NODE, 0, Time::getMillis()));
+        TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, id, PROVIDER_NODE, 0, Time::getMillis()));
     }
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, refusedId, AUTHORITY_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, refusedId, PROVIDER_NODE, 0, Time::getMillis()));
 
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL_UINT32(wanted.size() + 1, decodeSfpp(requests[0]).sr_short_ids_count);
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
 
-    // The authority serves an object it cannot decrypt: its ID was asked for, but it is refused.
-    meshtastic_MeshPacket refused = itemFrameFrom(AUTHORITY_NODE, 0x7300, cipher, cipherLen);
-    refused.to = FOLLOWER_NODE;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, refused));
+    // The provider serves an object it cannot decrypt: its ID was asked for, but it is refused.
+    meshtastic_MeshPacket refused = itemFrameFrom(PROVIDER_NODE, 0x7300, cipher, cipherLen);
+    refused.to = LEARNER_NODE;
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, refused));
 
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, refusedId));
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, refusedId));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
     for (pinsketch::Element id : wanted) {
-        TEST_ASSERT_NOT_NULL(sfppHarness(*follower).ledger().find(root, id));
-        TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, id));
+        TEST_ASSERT_NOT_NULL(sfppHarness(*learner).ledger().find(root, id));
+        TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, id));
     }
 
     // The rest of the request arrives and ends it; the refused ID counts as a lost sample.
     for (const auto &t : ingested) {
         meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, t.id, t.text, 0));
-        meshtastic_MeshPacket frame = itemFrameFrom(AUTHORITY_NODE, t.id, enc.encrypted.bytes, enc.encrypted.size);
-        frame.to = FOLLOWER_NODE;
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+        meshtastic_MeshPacket frame = itemFrameFrom(PROVIDER_NODE, t.id, enc.encrypted.bytes, enc.encrypted.size);
+        frame.to = LEARNER_NODE;
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
     }
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    const sfpplink::PeerLink *link = sfppHarness(*follower).peerLinks().find(AUTHORITY_NODE);
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    const sfpplink::PeerLink *link = sfppHarness(*learner).peerLinks().find(PROVIDER_NODE);
     TEST_ASSERT_NOT_NULL(link);
     TEST_ASSERT_EQUAL_UINT16(1, link->roundTripSamples);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.25f, link->roundTripLoss);
 }
 
-// Two messages really share a truncated short ID. The follower holds one and lacks the other, so
+// Two messages really share a truncated short ID. The learner holds one and lacks the other, so
 // the short-ID lists match but the checksum differs. The probe requests the shared IDs, the
-// authority serves every row for them, and the unknown hash is stored.
+// provider serves every row for them, and the unknown hash is stored.
 void test_shortIdCollisionConverges()
 {
-    ingestAuthority(1); // establishes the root and a non-colliding filler row in the pair's bucket
+    ingestProvider(1); // establishes the root and a non-colliding filler row in the pair's bucket
     CollisionCandidate held;
     CollisionCandidate missingObject;
     makeCandidate(kCollisionACipher, kCollisionAId, held);
@@ -1543,8 +1540,8 @@ void test_shortIdCollisionConverges()
     TEST_ASSERT_EQUAL_UINT32(kBucket, sfppsr::contentBucket(missingObject.hash, SFPP_HASH_SIZE));
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
-    buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // the follower holds `held` only
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // the learner holds `held` only
 
     Exchange exchange = runExchange();
     TEST_ASSERT_EQUAL_UINT(1, exchange.enumRequests);
@@ -1553,11 +1550,11 @@ void test_shortIdCollisionConverges()
     assertConverged();
 }
 
-// Characterises the collision probe with no scratch rows: the follower holds one of two objects
+// Characterises the collision probe with no scratch rows: the learner holds one of two objects
 // sharing a short ID, the probe names that ID, and the hidden object arrives with nothing quarantined.
 void test_collision_probe_names_a_shared_short_id()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     CollisionCandidate held;
     CollisionCandidate missingObject;
     makeCandidate(kCollisionACipher, kCollisionAId, held);
@@ -1565,21 +1562,21 @@ void test_collision_probe_names_a_shared_short_id()
     TEST_ASSERT_EQUAL_UINT32(held.shortId, missingObject.shortId);
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
-    buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // the follower holds `held` only
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // the learner holds `held` only
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
     // The matching short-ID lists force a listing; the listing then names the shared ID for the probe.
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> listingRequest = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> listingRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listingRequest.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequest[0]));
-    std::vector<meshtastic_MeshPacket> listing = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequest[0]));
+    std::vector<meshtastic_MeshPacket> listing = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, listing[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, listing[0]));
 
-    std::vector<meshtastic_MeshPacket> probe = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> probe = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, probe.size());
     const meshtastic_StoreForwardPlusPlus probeMsg = decodeSfpp(probe[0]);
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, probeMsg.sfpp_message_type);
@@ -1587,31 +1584,31 @@ void test_collision_probe_names_a_shared_short_id()
     for (size_t i = 0; i < probeMsg.sr_short_ids_count; i++)
         namesShared = namesShared || probeMsg.sr_short_ids[i] == held.shortId;
     TEST_ASSERT_TRUE(namesShared);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, probe[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, probe[0]));
 
     // Drain every item frame the probe caused; the queue is empty when a tick sends none.
     for (uint32_t guard = 0; guard < 512; guard++) {
         bool sawFrame = false;
-        for (const auto &out : drainAuthorityOne(2000)) {
+        for (const auto &out : drainProviderOne(2000)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
             sawFrame = true;
         }
         if (!sawFrame)
             break;
     }
     TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id));
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, held.shortId));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, held.shortId));
     assertConverged();
 }
 
-// The follower holds an extra object under the same short ID that the authority does not have.
+// The learner holds an extra object under the same short ID that the provider does not have.
 // The probe cannot make the checksums agree, so it must stop after one attempt and add no traffic
 // for the unchanged advert.
 void test_unresolvableCollisionIsSuppressed()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     CollisionCandidate held;
     CollisionCandidate missingObject;
     makeCandidate(kCollisionACipher, kCollisionAId, held);
@@ -1619,8 +1616,8 @@ void test_unresolvableCollisionIsSuppressed()
     TEST_ASSERT_EQUAL_UINT32(held.shortId, missingObject.shortId);
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
-    buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // follower lacks the second of the pair
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // learner lacks the second of the pair
     // ... and holds an extra row in the same bucket whose short ID is the same, keeping the lists
     // equal while the checksums cannot converge.
     TEST_ASSERT_TRUE(insertExtraRow(dirB, held.shortId));
@@ -1633,16 +1630,16 @@ void test_unresolvableCollisionIsSuppressed()
 
     // Let the probe's progress deadline pass, then present the unchanged advert again.
     Time::setTestMillis(Time::getMillis() + 40000);
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // An advert in the old layout (sr_version set) is dropped without a reply.
 void test_unknownScopeAdvertIsDropped()
 {
-    ingestAuthority(8);
-    buildFollowerFromCopy();
+    ingestProvider(8);
+    buildLearnerFromCopy();
 
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
@@ -1653,15 +1650,15 @@ void test_unknownScopeAdvertIsDropped()
     msg.message.size = 16; // a capacity-4 sketch of zeros still parses
 
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = AUTHORITY_NODE;
+    mp.from = PROVIDER_NODE;
     mp.to = NODENUM_BROADCAST;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // An oversized short-ID list is refused at the wire boundary, so nothing is emitted for it. The
@@ -1669,8 +1666,8 @@ void test_unknownScopeAdvertIsDropped()
 // generated 40-entry array; the parser refuses on the count before touching the array.
 void test_oversizedItemRequestIsRefused()
 {
-    ingestAuthority(8);
-    buildFollowerFromCopy();
+    ingestProvider(8);
+    buildLearnerFromCopy();
 
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
@@ -1683,14 +1680,14 @@ void test_oversizedItemRequestIsRefused()
     msg.sr_short_ids_count = sfppsr::kMaxShortIds + 1;
 
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER_NODE;
+    mp.to = PROVIDER_NODE;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = 0;
 
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(mp, &msg));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_TRUE(provider->handleReceivedProtobuf(mp, &msg));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 }
 
@@ -1698,8 +1695,8 @@ void test_oversizedItemRequestIsRefused()
 // not-held reply naming the ID.
 void test_unknownShortIdRequestServesNothing()
 {
-    ingestAuthority(8);
-    buildFollowerFromCopy();
+    ingestProvider(8);
+    buildLearnerFromCopy();
 
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST;
@@ -1710,19 +1707,19 @@ void test_unknownShortIdRequestServesNothing()
     msg.sr_short_ids_count = 1;
 
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER_NODE;
+    mp.to = PROVIDER_NODE;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, mp));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // queued, never a burst
-    std::vector<meshtastic_MeshPacket> reply = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> reply = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, reply.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, decodeSfpp(reply[0]).sfpp_message_type);
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, reply[0].to);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, reply[0].to);
     TEST_ASSERT_TRUE(containsId(listedIds(reply), 0xDEADBEEF));
 }
 
@@ -1730,8 +1727,8 @@ void test_unknownShortIdRequestServesNothing()
 // request, so the refusal is not stranded behind the whole object reply.
 void test_not_held_reply_precedes_item_frames_in_a_mixed_request()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const pinsketch::Element servedId = shortIdFor(ingested[0].id, ingested[0].text);
@@ -1740,22 +1737,22 @@ void test_not_held_reply_precedes_item_frames_in_a_mixed_request()
     meshtastic_StoreForwardPlusPlus req;
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest({servedId, kGhost}, req));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER_NODE;
+    mp.to = PROVIDER_NODE;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &req);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, mp));
 
-    std::vector<meshtastic_MeshPacket> first = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> first = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, first.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(first[0]));
     TEST_ASSERT_TRUE(containsId(listedIds(first), kGhost));
 
     bool sawItem = false;
     for (int i = 0; i < 8 && !sawItem; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 sawItem = true;
     TEST_ASSERT_TRUE(sawItem);
@@ -1766,10 +1763,10 @@ void test_not_held_reply_precedes_item_frames_in_a_mixed_request()
 // The advert carries no root: a receiver takes it from the channel the advert was decoded on.
 void test_advert_carries_no_root()
 {
-    ingestAuthority(4);
-    buildFollowerFromCopy();
+    ingestProvider(4);
+    buildLearnerFromCopy();
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
+    meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT(0, decodeSfpp(advert).root_hash.size);
 }
 
@@ -1778,12 +1775,12 @@ void test_advert_carries_no_root()
 // timestamp with the provide that was just served.
 void test_firstItemFrameDrainsOnNextStep()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
-    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
 }
@@ -1791,19 +1788,19 @@ void test_firstItemFrameDrainsOnNextStep()
 // A rejected send leaves the frame queued and the next drain sends it.
 void test_rejectedItemFrameIsRequeued()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     testRouter->rejectNext = 1;
-    std::vector<meshtastic_MeshPacket> rejected = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> rejected = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, testRouter->rejected);
     TEST_ASSERT_EQUAL_UINT(0, rejected.size());
 
-    std::vector<meshtastic_MeshPacket> retry = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> retry = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, retry[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, retry[0]));
     assertConverged();
 }
 
@@ -1811,79 +1808,79 @@ void test_rejectedItemFrameIsRequeued()
 // retried after the first backoff.
 void test_lostItemFrameIsRetried()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
-    std::vector<meshtastic_MeshPacket> lost = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> lost = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, lost.size());
-    // Do not deliver it; the follower still wants the object.
+    // Do not deliver it; the learner still wants the object.
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 170000).size());           // past the deadline: failed
-    std::vector<meshtastic_MeshPacket> retries = stepPuller(follower, FOLLOWER_NODE, 30000); // the backoff ends
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 170000).size());           // past the deadline: failed
+    std::vector<meshtastic_MeshPacket> retries = stepPuller(learner, LEARNER_NODE, 30000); // the backoff ends
     TEST_ASSERT_EQUAL_UINT(1, retries.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retries[0]).sfpp_message_type);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, retries[0]));
-    std::vector<meshtastic_MeshPacket> frame = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, retries[0]));
+    std::vector<meshtastic_MeshPacket> frame = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frame.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame[0]));
     assertConverged();
 }
 
 // Two requesters each get their frames; the per-requester queues are served round-robin.
 void test_twoRequestersBothComplete()
 {
-    ingestAuthority(4);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(4);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteIngested(dirB, 3));
     TEST_ASSERT_TRUE(deleteIngested(dirC, 4));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> bRequest = stepPuller(follower, FOLLOWER_NODE);
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> bRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, bRequest.size());
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, advert));
-    std::vector<meshtastic_MeshPacket> cRequest = stepPuller(follower2, FOLLOWER2_NODE);
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, advert));
+    std::vector<meshtastic_MeshPacket> cRequest = stepPuller(learner2, LEARNER2_NODE);
     TEST_ASSERT_EQUAL_UINT(1, cRequest.size());
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, bRequest[0]));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, cRequest[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, bRequest[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, cRequest[0]));
     // Both provides are queued and drained round-robin, one per step.
-    std::vector<meshtastic_MeshPacket> bProvide = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> bProvide = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, bProvide.size());
     TEST_ASSERT_EQUAL(NODENUM_BROADCAST, bProvide[0].to); // the listing is broadcast; requester order is kept
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, decodeSfpp(bProvide[0]).sfpp_message_type);
-    std::vector<meshtastic_MeshPacket> cProvide = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> cProvide = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, cProvide.size());
     TEST_ASSERT_EQUAL(NODENUM_BROADCAST, cProvide[0].to);
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, decodeSfpp(cProvide[0]).sfpp_message_type);
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, bProvide[0]));
-    std::vector<meshtastic_MeshPacket> bItem = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, bProvide[0]));
+    std::vector<meshtastic_MeshPacket> bItem = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, bItem.size());
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, cProvide[0]));
-    std::vector<meshtastic_MeshPacket> cItem = stepPuller(follower2, FOLLOWER2_NODE);
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, cProvide[0]));
+    std::vector<meshtastic_MeshPacket> cItem = stepPuller(learner2, LEARNER2_NODE);
     TEST_ASSERT_EQUAL_UINT(1, cItem.size());
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, bItem[0]));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, cItem[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, bItem[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, cItem[0]));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     uint32_t bFrames = 0;
     uint32_t cFrames = 0;
     for (uint32_t guard = 0; guard < 8 && (bFrames == 0 || cFrames == 0); guard++) {
-        std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+        std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
         for (const auto &frame : sent) {
             if (decodeSfpp(frame).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue; // the advert that follows the drained queues
-            if (frame.to == FOLLOWER_NODE) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+            if (frame.to == LEARNER_NODE) {
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
                 bFrames++;
-            } else if (frame.to == FOLLOWER2_NODE) {
-                TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, frame));
+            } else if (frame.to == LEARNER2_NODE) {
+                TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, frame));
                 cFrames++;
             }
         }
@@ -1903,8 +1900,8 @@ void test_twoRequestersBothComplete()
 // this under -e coverage (ASan) to catch a use-after-free.
 void test_sendFreesPacketSafely()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     testRouter->freeOnSend = true; // every send frees the packet, as a real radio may
 
@@ -1913,43 +1910,43 @@ void test_sendFreesPacketSafely()
     assertConverged();
 }
 
-// A blank follower derives the channel's root itself, so any advert on that channel lets it join
+// A blank learner derives the channel's root itself, so any advert on that channel lets it join
 // and pull.
-void test_blankFollowerPullsFromFullRootAdvert()
+void test_blankLearnerPullsFromFullRootAdvert()
 {
-    ingestAuthority(3);
+    ingestProvider(3);
 
     // A fresh store: no rows and no root.
     portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
+    learner = new TestSfppModule();
 
     meshtastic_MeshPacket advert;
     TEST_ASSERT_TRUE(buildWindowAdvertFromDir(dirA, true, advert));
     TEST_ASSERT_EQUAL_UINT(0, decodeSfpp(advert).root_hash.size);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
 
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
 
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
 
-    std::vector<meshtastic_MeshPacket> items = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> items = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, items.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, items[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, items[0]));
 
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 32; guard++) {
-        std::vector<meshtastic_MeshPacket> out = drainAuthorityOne(2000);
+        std::vector<meshtastic_MeshPacket> out = drainProviderOne(2000);
         if (out.empty())
             continue;
         if (decodeSfpp(out[0]).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
             break;
         for (const auto &frame : out) {
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
             frames++;
         }
     }
@@ -1957,43 +1954,43 @@ void test_blankFollowerPullsFromFullRootAdvert()
     assertConverged();
 }
 
-// At production pacing (20 s) with two requesters, a follower missing 20 converges,
+// At production pacing (20 s) with two requesters, a learner missing 20 converges,
 // receiving exactly its 20 frames and no duplicates from retries it should not have made.
 void test_pacedDeliveryConverges()
 {
     portduino_config.sfpp_enum_drain_ms = 20000;
-    ingestAuthority(20);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(20);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));    // empty
     TEST_ASSERT_TRUE(deleteNewest(dirC, kBucket, 4)); // missing the newest 4
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> bRequest = stepPuller(follower, FOLLOWER_NODE);
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> bRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, bRequest.size());
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, advert));
-    std::vector<meshtastic_MeshPacket> cRequest = stepPuller(follower2, FOLLOWER2_NODE);
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, advert));
+    std::vector<meshtastic_MeshPacket> cRequest = stepPuller(learner2, LEARNER2_NODE);
     TEST_ASSERT_EQUAL_UINT(1, cRequest.size());
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, bRequest[0]));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, cRequest[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, bRequest[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, cRequest[0]));
 
-    // Two provides, one per requester, both broadcast: each follower hears both. The second copy
+    // Two provides, one per requester, both broadcast: each learner hears both. The second copy
     // names IDs already wanted, so it adds no request. Take each reply before the next drain clears it.
     std::vector<meshtastic_MeshPacket> bItem;
     std::vector<meshtastic_MeshPacket> cItem;
     for (uint32_t i = 0; i < 2; i++) {
-        std::vector<meshtastic_MeshPacket> provide = drainAuthorityOne(20000);
+        std::vector<meshtastic_MeshPacket> provide = drainProviderOne(20000);
         TEST_ASSERT_EQUAL_UINT(1, provide.size());
         TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE,
                           decodeSfpp(provide[0]).sfpp_message_type);
         TEST_ASSERT_EQUAL_UINT32(NODENUM_BROADCAST, provide[0].to);
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide[0]));
-        for (const auto &out : stepPuller(follower, FOLLOWER_NODE))
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provide[0]));
+        for (const auto &out : stepPuller(learner, LEARNER_NODE))
             bItem.push_back(out);
-        TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, provide[0]));
-        for (const auto &out : stepPuller(follower2, FOLLOWER2_NODE))
+        TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, provide[0]));
+        for (const auto &out : stepPuller(learner2, LEARNER2_NODE))
             cItem.push_back(out);
     }
     TEST_ASSERT_EQUAL_UINT(1, bItem.size());
@@ -2002,23 +1999,23 @@ void test_pacedDeliveryConverges()
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(cItem[0]).sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT(20, (uint32_t)decodeSfpp(bItem[0]).sr_short_ids_count);
     TEST_ASSERT_EQUAL_UINT(4, (uint32_t)decodeSfpp(cItem[0]).sr_short_ids_count);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, bItem[0]));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, cItem[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, bItem[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, cItem[0]));
 
     uint32_t bFrames = 0;
     uint32_t cFrames = 0;
     for (uint32_t guard = 0; guard < 96; guard++) {
-        std::vector<meshtastic_MeshPacket> out = drainAuthorityOne(20000);
+        std::vector<meshtastic_MeshPacket> out = drainProviderOne(20000);
         if (out.empty())
             continue;
         if (decodeSfpp(out[0]).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
             break; // the advert after the queues drained
         for (const auto &frame : out) {
-            if (frame.to == FOLLOWER_NODE) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+            if (frame.to == LEARNER_NODE) {
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
                 bFrames++;
-            } else if (frame.to == FOLLOWER2_NODE) {
-                TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, frame));
+            } else if (frame.to == LEARNER2_NODE) {
+                TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, frame));
                 cFrames++;
             }
         }
@@ -2031,56 +2028,57 @@ void test_pacedDeliveryConverges()
 }
 
 // Item frames addressed to one requester still serve a listener that never requests: a listen-only
-// archive overhears another follower's exchange, files every frame and sends nothing.
-void test_addressedFramesServeAnOverhearingListenOnlyFollower()
+// archive overhears another learner's exchange, files every frame and sends nothing.
+void test_addressedFramesServeAnOverhearingListenOnlyLearner()
 {
-    ingestAuthority(20);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(20);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
     TEST_ASSERT_TRUE(deleteBucket(dirC, kBucket));
     // An overheard listing opens no hole, so seed the holes a listen-only archive knows it lacks.
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     for (const auto &t : ingested)
-        TEST_ASSERT_TRUE(sfppHarness(*follower2).ledger().noteHole(root, shortIdFor(t.id, t.text), AUTHORITY_NODE, 0, Time::getMillis()));
+        TEST_ASSERT_TRUE(
+            sfppHarness(*learner2).ledger().noteHole(root, shortIdFor(t.id, t.text), PROVIDER_NODE, 0, Time::getMillis()));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> bRequest = stepPuller(follower, FOLLOWER_NODE);
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> bRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, bRequest.size());
 
     portduino_config.sfpp_enum_listen_only = true;
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower2, FOLLOWER2_NODE).size()); // listen-only: learns the authority, sends nothing
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size()); // listen-only: learns the provider, sends nothing
     portduino_config.sfpp_enum_listen_only = false;
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, bRequest[0]));
-    std::vector<meshtastic_MeshPacket> provide = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, bRequest[0]));
+    std::vector<meshtastic_MeshPacket> provide = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provide.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide[0]));
-    std::vector<meshtastic_MeshPacket> itemRequest = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provide[0]));
+    std::vector<meshtastic_MeshPacket> itemRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, itemRequest.size());
     portduino_config.sfpp_enum_listen_only = true;
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, provide[0]));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower2, FOLLOWER2_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, provide[0]));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size());
     portduino_config.sfpp_enum_listen_only = false;
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequest[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequest[0]));
 
     uint32_t frames = 0;
     // The listing page spends one reply slot, so the last item frame waits for the next window.
     for (uint32_t guard = 0; guard < 400; guard++) {
-        std::vector<meshtastic_MeshPacket> out = drainAuthorityOne(2000);
+        std::vector<meshtastic_MeshPacket> out = drainProviderOne(2000);
         if (out.empty())
             continue;
         if (decodeSfpp(out[0]).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
             break;
         for (const auto &frame : out) {
-            TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, frame.to);
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+            TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, frame.to);
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
             portduino_config.sfpp_enum_listen_only = true;
-            TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, frame));
-            TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower2, FOLLOWER2_NODE).size()); // still sends nothing
+            TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, frame));
+            TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size()); // still sends nothing
             portduino_config.sfpp_enum_listen_only = false;
             frames++;
         }
@@ -2093,17 +2091,17 @@ void test_addressedFramesServeAnOverhearingListenOnlyFollower()
 
 // --- listen-only silence ---
 
-// Finishes a pull the requester opened: the authority answers `request` with a provide, the
+// Finishes a pull the requester opened: the provider answers `request` with a provide, the
 // requester asks for its missing objects, and the paced item frames are delivered. Returns the
 // number of item frames.
 uint32_t finishPull(TestSfppModule *requester, NodeNum node, const meshtastic_MeshPacket &request)
 {
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
     // A listing may span several pages, sized from the signed frame budget; deliver every page.
     uint32_t total = 1;
     uint32_t pages = 0;
     for (uint32_t guard = 0; guard < 16 && pages < total; guard++) {
-        for (const auto &p : drainAuthorityOne(2000)) {
+        for (const auto &p : drainProviderOne(2000)) {
             const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(p);
             if (msg.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 continue;
@@ -2117,11 +2115,11 @@ uint32_t finishPull(TestSfppModule *requester, NodeNum node, const meshtastic_Me
     TEST_ASSERT_EQUAL_UINT32(total, pages);
     std::vector<meshtastic_MeshPacket> item = stepPuller(requester, node);
     TEST_ASSERT_EQUAL_UINT(1, item.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, item[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, item[0]));
 
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 16; guard++) {
-        std::vector<meshtastic_MeshPacket> out = drainAuthorityOne(2000);
+        std::vector<meshtastic_MeshPacket> out = drainProviderOne(2000);
         if (out.empty())
             continue;
         if (decodeSfpp(out[0]).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
@@ -2136,28 +2134,28 @@ uint32_t finishPull(TestSfppModule *requester, NodeNum node, const meshtastic_Me
 
 // --- advert rotation ---
 
-// One whole-window advert covers a changed bucket along with the rest, so a follower behind in it
+// One whole-window advert covers a changed bucket along with the rest, so a learner behind in it
 // catches up on the next advert rather than after a rotation turn.
 void test_whole_window_advert_covers_a_changed_bucket()
 {
     ingestIntoBucket(kHighBucket, 30);
-    ingestAuthority(8);
-    buildFollowerFromCopy(); // B has both buckets
-    ingestAuthority(2);      // A's kBucket gains two objects (now 10)
+    ingestProvider(8);
+    buildLearnerFromCopy(); // B has both buckets
+    ingestProvider(2);      // A's kBucket gains two objects (now 10)
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
+    meshtastic_MeshPacket advert = runProviderOnce();
     const meshtastic_StoreForwardPlusPlus advertMsg = decodeSfpp(advert);
     TEST_ASSERT_EQUAL_UINT(0, advertMsg.sr_version);
     TEST_ASSERT_EQUAL_UINT32(40, advertMsg.sr_count); // both buckets in one advert
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
 
-    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, request.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(request[0]).bucket); // no bucket on the wire
 
-    TEST_ASSERT_EQUAL_UINT(2, finishPull(follower, FOLLOWER_NODE, request[0]));
+    TEST_ASSERT_EQUAL_UINT(2, finishPull(learner, LEARNER_NODE, request[0]));
     TEST_ASSERT_EQUAL_UINT32(10, readBucket(dirA, kBucket).count);
     assertConverged(kBucket);
 }
@@ -2168,40 +2166,40 @@ void test_whole_window_advert_covers_a_changed_bucket()
 void test_windowBudgetCapsServedFrames()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(40);
-    buildFollowerFromCopy();
+    ingestProvider(40);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
 
     meshtastic_MeshPacket advert;
     TEST_ASSERT_TRUE(buildWindowAdvertFromDir(dirA, false, advert));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce();
-    std::vector<meshtastic_MeshPacket> initial = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
+    std::vector<meshtastic_MeshPacket> initial = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, initial.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, initial[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, initial[0]));
     // The 40-object listing spans several pages now that a page is sized to the signed budget.
     uint32_t total = 1;
     uint32_t pages = 0;
     for (uint32_t guard = 0; guard < 8 && pages < total; guard++) {
-        for (const auto &p : drainAuthorityOne(100)) {
+        for (const auto &p : drainProviderOne(100)) {
             const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(p);
             if (msg.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 continue;
             if (pages == 0)
                 total = msg.sr_frame != 0 ? ((msg.sr_frame >> 8) & 0xFF) : 1;
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, p));
             pages++;
         }
     }
     TEST_ASSERT_GREATER_THAN_UINT32(0, pages);
-    std::vector<meshtastic_MeshPacket> wanted = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> wanted = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, wanted.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, wanted[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, wanted[0]));
 
     uint32_t served = 0;
     for (uint32_t i = 0; i < 64; i++) {
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 served++;
     }
@@ -2212,17 +2210,17 @@ void test_windowBudgetCapsServedFrames()
     Time::setTestMillis(Time::getMillis() + 9 * 60 * 1000);
     uint32_t blocked = 0;
     for (uint32_t i = 0; i < 3; i++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 blocked++;
     TEST_ASSERT_EQUAL_UINT32(0, blocked);
 
     // Past 10 min from the first send the window rolls, so a fresh request is served again.
     Time::setTestMillis(Time::getMillis() + 2 * 60 * 1000);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, wanted[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, wanted[0]));
     uint32_t resumed = 0;
     for (uint32_t i = 0; i < 3; i++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 resumed++;
     TEST_ASSERT_GREATER_THAN_UINT32(0, resumed);
@@ -2232,7 +2230,7 @@ void test_windowBudgetCapsServedFrames()
 void test_fourRequestersShareTheServingWindow()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(32);
+    ingestProvider(32);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     TEST_ASSERT_EQUAL_UINT(32, ids.size());
@@ -2249,17 +2247,17 @@ void test_fourRequestersShareTheServingWindow()
         msg.sr_short_ids_count = 8;
         meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
         request.from = peers[p];
-        request.to = AUTHORITY_NODE;
+        request.to = PROVIDER_NODE;
         request.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         request.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
-        TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(request, &msg));
+        myNodeInfo.my_node_num = PROVIDER_NODE;
+        TEST_ASSERT_TRUE(provider->handleReceivedProtobuf(request, &msg));
     }
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     uint32_t frames[4] = {0, 0, 0, 0};
     for (uint32_t i = 0; i < 30; i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
             for (uint32_t p = 0; p < 4; p++)
@@ -2280,18 +2278,18 @@ void requestOneItemFrom(NodeNum peer, const uint8_t *root, pinsketch::Element id
     msg.sr_short_ids_count = 1;
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
     request.from = peer;
-    request.to = AUTHORITY_NODE;
+    request.to = PROVIDER_NODE;
     request.channel = channel;
     request.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     request.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(request, &msg));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_TRUE(provider->handleReceivedProtobuf(request, &msg));
 }
 
 bool drainReaches(NodeNum peer, uint32_t rounds)
 {
     for (uint32_t i = 0; i < rounds; i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (out.to == peer &&
                 decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 return true;
@@ -2304,7 +2302,7 @@ bool drainReaches(NodeNum peer, uint32_t rounds)
 void test_fullIdleRequesterTableServesNewcomer()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(32);
+    ingestProvider(32);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
@@ -2317,7 +2315,7 @@ void test_fullIdleRequesterTableServesNewcomer()
 
     // Drain every queued frame so the requesters really are idle, not just quiet.
     for (uint32_t i = 0; i < 20; i++)
-        drainAuthorityOne(100);
+        drainProviderOne(100);
 
     Time::setTestMillis(Time::getMillis() + 2 * 100); // two drain intervals of idleness
     const NodeNum newcomer = first + 16;
@@ -2332,7 +2330,7 @@ void test_fullIdleRequesterTableServesNewcomer()
 void test_quietRequesterWithQueuedFramesKeepsItsSlot()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(32);
+    ingestProvider(32);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
@@ -2354,7 +2352,7 @@ void test_quietRequesterWithQueuedFramesKeepsItsSlot()
     bool newcomerServed = false;
     for (uint32_t window = 0; window < 2; window++) {
         for (uint32_t i = 0; i < 32; i++) {
-            for (const auto &out : drainAuthorityOne(100)) {
+            for (const auto &out : drainProviderOne(100)) {
                 if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                     continue;
                 if (out.to == newcomer)
@@ -2375,7 +2373,7 @@ void test_quietRequesterWithQueuedFramesKeepsItsSlot()
 void test_fullActiveRequesterTableKeepsSlots()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(32);
+    ingestProvider(32);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
@@ -2392,7 +2390,7 @@ void test_fullActiveRequesterTableKeepsSlots()
     uint32_t served = 0;
     bool newcomerServed = false;
     for (uint32_t i = 0; i < 30; i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
             if (out.to == newcomer)
@@ -2410,26 +2408,26 @@ void test_fullActiveRequesterTableKeepsSlots()
 
 // --- writer-missed recovery ---
 
-void test_two_archives_derive_the_same_root_without_stratum0()
+void test_two_archives_derive_the_same_root()
 {
     portduino_config.sfpp_db_path = dirB + "/";
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
-    follower = new TestSfppModule();
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    learner = new TestSfppModule();
+    myNodeInfo.my_node_num = LEARNER_NODE;
     Time::setTestMillis(1000);
-    follower->runOnce();
+    learner->runOnce();
 
     uint8_t rootB[SFPP_HASH_SIZE] = {0};
-    TEST_ASSERT_TRUE_MESSAGE(readMappingRoot(dirB, rootB), "a follower with no stratum 0 must derive a root");
+    TEST_ASSERT_TRUE_MESSAGE(readMappingRoot(dirB, rootB), "a learner must derive its own root");
 
     portduino_config.sfpp_db_path = dirC + "/";
-    follower2 = new TestSfppModule();
-    myNodeInfo.my_node_num = FOLLOWER2_NODE;
+    learner2 = new TestSfppModule();
+    myNodeInfo.my_node_num = LEARNER2_NODE;
     Time::setTestMillis(987654321);
-    follower2->runOnce();
+    learner2->runOnce();
 
     uint8_t rootC[SFPP_HASH_SIZE] = {0};
-    TEST_ASSERT_TRUE_MESSAGE(readMappingRoot(dirC, rootC), "a second follower must derive a root too");
+    TEST_ASSERT_TRUE_MESSAGE(readMappingRoot(dirC, rootC), "a second learner must derive a root too");
     TEST_ASSERT_EQUAL_MEMORY(rootB, rootC, SFPP_HASH_SIZE);
 }
 
@@ -2437,48 +2435,48 @@ void test_two_archives_derive_the_same_root_without_stratum0()
 // same advert on the primary does.
 void test_advert_from_another_channel_is_ignored()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
+    meshtastic_MeshPacket advert = runProviderOnce();
     advert.channel = 1;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
     advert.channel = 0;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
 }
 
-void test_follower_advertises_without_stratum0()
+void test_learner_advertises_its_derived_root()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    myNodeInfo.my_node_num = LEARNER_NODE;
     takeSent();
 
-    follower->runOnce();
+    learner->runOnce();
 
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(sent[0]).sfpp_message_type);
 }
 
-// A stratum-0 labelled node pulls from an advert like any other; the flag no longer gates pulling.
-void test_stratum0_node_pulls_from_an_advert()
+// Every archive pulls from an advert; no role gates pulling.
+void test_any_archive_pulls_from_an_advert()
 {
     portduino_config.sfpp_db_path = dirB + "/";
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
-    follower = new TestSfppModule();
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce(); // derive the root
+    learner = new TestSfppModule();
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce(); // derive the root
     takeSent();
 
     meshtastic_MeshPacket advert;
     TEST_ASSERT_TRUE(buildOneObjectAdvert(advert));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> sent = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> sent = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(sent[0]).sfpp_message_type);
 }
@@ -2498,13 +2496,13 @@ uint32_t countType(const std::vector<meshtastic_MeshPacket> &sent, meshtastic_St
     return n;
 }
 
-// Serves queued item frames from the authority and hands each to every listed archive that it is
+// Serves queued item frames from the provider and hands each to every listed archive that it is
 // addressed to (a broadcast frame reaches them all). Returns the frames sent.
 uint32_t serveItemsTo(std::vector<std::pair<TestSfppModule *, NodeNum>> hearers)
 {
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 64; guard++) {
-        std::vector<meshtastic_MeshPacket> out = drainAuthorityOne(2000);
+        std::vector<meshtastic_MeshPacket> out = drainProviderOne(2000);
         if (out.empty())
             continue;
         if (decodeSfpp(out[0]).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
@@ -2519,7 +2517,7 @@ uint32_t serveItemsTo(std::vector<std::pair<TestSfppModule *, NodeNum>> hearers)
     return frames;
 }
 
-// --- no authority ---
+// --- no provider ---
 
 // Runs one archive's tick as that node and returns what it sent.
 std::vector<meshtastic_MeshPacket> tick(TestSfppModule *module, NodeNum node, uint32_t advanceMs = 2000)
@@ -2595,29 +2593,29 @@ meshtastic_MeshPacket itemFrameFrom(NodeNum sender, PacketId id, const uint8_t *
     return mp;
 }
 
-// The follower is pulling the newest kBucket object from A and has asked for it. The item frame
+// The learner is pulling the newest kBucket object from A and has asked for it. The item frame
 // that answers arrives from another archive (UNKNOWN_NODE, which holds the same object and is
 // serving someone else), and is stored: an object is accepted from any peer when it is one this
 // archive asked for. An object nobody asked for, from the same peer, is still refused.
 void test_objectFromAnyPeerIsAccepted()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
-    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(frames[0]).sfpp_message_type);
     meshtastic_MeshPacket fromOther = frames[0];
     fromOther.from = UNKNOWN_NODE;
     fromOther.to = NODENUM_BROADCAST;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, fromOther));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, fromOther));
     assertConverged();
 
     const meshtastic_MeshPacket unasked = makeEncryptedCopy(makeText(SENDER_NODE, 0x7100, "nobody asked", agedNow()));
     TEST_ASSERT_TRUE(
-        deliver(follower, FOLLOWER_NODE, itemFrameFrom(UNKNOWN_NODE, 0x7100, unasked.encrypted.bytes, unasked.encrypted.size)));
+        deliver(learner, LEARNER_NODE, itemFrameFrom(UNKNOWN_NODE, 0x7100, unasked.encrypted.bytes, unasked.encrypted.size)));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, readStore(dirB).count, "an object nobody asked for must not be stored");
 }
 
@@ -2626,40 +2624,40 @@ void test_objectFromAnyPeerIsAccepted()
 // the primary channel is stored.
 void test_itemFrameOnAnotherChannelIsRefused()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
-    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket onSecondary = frames[0];
     onSecondary.channel = 1;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, onSecondary));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, onSecondary));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, readBucket(dirB, kBucket).count, "a frame from another channel must be refused");
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frames[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frames[0]));
     assertConverged();
 }
 
 // A text that one archive heard and A missed reaches A through the ordinary advert and pull, with
-// no push. The follower writes the text canonically and advertises kBucket; A pulls it from the
-// follower. Mid-pull, A hears a third archive advertise a bucket they agree on; that advert names
-// no leader, so the follower's item frames are still accepted.
+// no push. The learner writes the text canonically and advertises kBucket; A pulls it from the
+// learner. Mid-pull, A hears a third archive advertise a bucket they agree on; that advert names
+// no leader, so the learner's item frames are still accepted.
 void test_writer_missed_object_is_found_by_advert()
 {
     ingestIntoBucket(kLowBucket, 1);
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
 
     char text[24];
     snprintf(text, sizeof(text), "writer missed");
     const PacketId missedId = idForBucket(SENDER_NODE, text, kBucket, 0x60000);
-    ingestOn(follower, FOLLOWER_NODE, missedId, text);
+    ingestOn(learner, LEARNER_NODE, missedId, text);
     TEST_ASSERT_EQUAL_UINT32(3, readBucket(dirB, kBucket).count);
     TEST_ASSERT_EQUAL_UINT32(2, readBucket(dirA, kBucket).count);
 
-    std::vector<meshtastic_MeshPacket> sent = tick(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> sent = tick(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT32(0, countType(sent, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)); // no push
     TEST_ASSERT_EQUAL_UINT32(1, countType(sent, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT));
     meshtastic_MeshPacket advert;
@@ -2667,32 +2665,32 @@ void test_writer_missed_object_is_found_by_advert()
         if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
             advert = out;
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advert));
-    std::vector<meshtastic_MeshPacket> request = stepPuller(authority, AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> request = stepPuller(provider, PROVIDER_NODE);
     TEST_ASSERT_EQUAL_UINT32(1, countType(request, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, 0));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, decodeSfpp(request[0]).encapsulated_to);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, decodeSfpp(request[0]).encapsulated_to);
 
     // A third archive's in-sync advert, heard mid-pull.
     meshtastic_MeshPacket thirdAdvert;
     TEST_ASSERT_TRUE(buildWindowAdvertFromDir(dirA, false, thirdAdvert));
-    thirdAdvert.from = FOLLOWER2_NODE;
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, thirdAdvert));
+    thirdAdvert.from = LEARNER2_NODE;
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, thirdAdvert));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, request[0]));
-    std::vector<meshtastic_MeshPacket> provide = tick(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, request[0]));
+    std::vector<meshtastic_MeshPacket> provide = tick(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT32(1, countType(provide, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, provide[0]));
-    std::vector<meshtastic_MeshPacket> items = stepPuller(authority, AUTHORITY_NODE);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, provide[0]));
+    std::vector<meshtastic_MeshPacket> items = stepPuller(provider, PROVIDER_NODE);
     TEST_ASSERT_EQUAL_UINT32(1, countType(items, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, items[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, items[0]));
 
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 8; guard++) {
-        for (const auto &out : tick(follower, FOLLOWER_NODE)) {
+        for (const auto &out : tick(learner, LEARNER_NODE)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, out));
+            TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, out));
             frames++;
         }
     }
@@ -2705,15 +2703,15 @@ void test_writer_missed_object_is_found_by_advert()
 // a bucket it is behind on from whoever advertises it, until all three stores hold the same set.
 void test_threeArchivesWithDifferentTextsConverge()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
 
-    ingestUnique(authority, AUTHORITY_NODE, kLowBucket, "alpha");
-    ingestUnique(follower, FOLLOWER_NODE, kBucket, "bravo");
-    ingestUnique(follower2, FOLLOWER2_NODE, kHighBucket, "charlie");
+    ingestUnique(provider, PROVIDER_NODE, kLowBucket, "alpha");
+    ingestUnique(learner, LEARNER_NODE, kBucket, "bravo");
+    ingestUnique(learner2, LEARNER2_NODE, kHighBucket, "charlie");
 
-    runArchiveNetwork({{authority, AUTHORITY_NODE}, {follower, FOLLOWER_NODE}, {follower2, FOLLOWER2_NODE}}, 240);
+    runArchiveNetwork({{provider, PROVIDER_NODE}, {learner, LEARNER_NODE}, {learner2, LEARNER2_NODE}}, 240);
 
     assertSameStore(dirA, dirB);
     assertSameStore(dirA, dirC);
@@ -2731,29 +2729,29 @@ void test_threeArchivesWithDifferentTextsConverge()
 // present archive that is not the sender of the texts it missed; the other then catches up too.
 void test_absentArchiveCatchesUpOnReturn()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
 
-    ingestUnique(authority, AUTHORITY_NODE, kLowBucket, "alpha");
-    ingestUnique(follower, FOLLOWER_NODE, kBucket, "bravo");
-    ingestUnique(follower2, FOLLOWER2_NODE, kHighBucket, "charlie");
+    ingestUnique(provider, PROVIDER_NODE, kLowBucket, "alpha");
+    ingestUnique(learner, LEARNER_NODE, kBucket, "bravo");
+    ingestUnique(learner2, LEARNER2_NODE, kHighBucket, "charlie");
 
     // C is away: A and B converge on their two stores.
-    runArchiveNetwork({{authority, AUTHORITY_NODE}, {follower, FOLLOWER_NODE}}, 240);
+    runArchiveNetwork({{provider, PROVIDER_NODE}, {learner, LEARNER_NODE}}, 240);
     assertSameStore(dirA, dirB);
     TEST_ASSERT_EQUAL_UINT32(4, readStore(dirA).count);
     TEST_ASSERT_EQUAL_UINT32(3, readStore(dirC).count);
 
     // C returns to B only. B holds alpha, which reached it from A, so C catches up from a holder
     // that did not send the text; B also picks up C's own text.
-    runArchiveNetwork({{follower, FOLLOWER_NODE}, {follower2, FOLLOWER2_NODE}}, 240);
+    runArchiveNetwork({{learner, LEARNER_NODE}, {learner2, LEARNER2_NODE}}, 240);
     assertSameStore(dirB, dirC);
     TEST_ASSERT_EQUAL_UINT32(5, readStore(dirC).count);
     TEST_ASSERT_EQUAL_UINT32(4, readStore(dirA).count);
 
     // A returns and converges with the other two.
-    runArchiveNetwork({{authority, AUTHORITY_NODE}, {follower, FOLLOWER_NODE}, {follower2, FOLLOWER2_NODE}}, 240);
+    runArchiveNetwork({{provider, PROVIDER_NODE}, {learner, LEARNER_NODE}, {learner2, LEARNER2_NODE}}, 240);
     assertSameStore(dirA, dirB);
     assertSameStore(dirA, dirC);
     TEST_ASSERT_EQUAL_UINT32(5, readStore(dirA).count);
@@ -2763,21 +2761,21 @@ void test_absentArchiveCatchesUpOnReturn()
 // not the text's original sender.
 void test_neverHeardTextArrivesFromAnotherArchive()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
     const IngestedText text = ingested[0];
 
     // C is empty but derives the same root, so it has heard no text at all.
     portduino_config.sfpp_db_path = dirC + "/";
-    follower2 = new TestSfppModule();
-    myNodeInfo.my_node_num = FOLLOWER2_NODE;
-    follower2->runOnce();
+    learner2 = new TestSfppModule();
+    myNodeInfo.my_node_num = LEARNER2_NODE;
+    learner2->runOnce();
     takeSent();
     TEST_ASSERT_EQUAL_UINT32(0, readStore(dirC).count);
     TEST_ASSERT_EQUAL_UINT32(1, readStore(dirB).count);
 
     // A is away. B is the only present holder and is not the original sender SENDER_NODE.
-    runArchiveNetwork({{follower, FOLLOWER_NODE}, {follower2, FOLLOWER2_NODE}}, 120);
+    runArchiveNetwork({{learner, LEARNER_NODE}, {learner2, LEARNER2_NODE}}, 120);
 
     TEST_ASSERT_EQUAL_UINT32(1, countRows(dirC, text.id));
     assertSameStore(dirB, dirC);
@@ -2785,7 +2783,7 @@ void test_neverHeardTextArrivesFromAnotherArchive()
 
 // --- configurable frame limits ---
 
-// Ten short IDs per frame turns a 25-ID listing into three frames; the follower reassembles the
+// Ten short IDs per frame turns a 25-ID listing into three frames; the learner reassembles the
 // whole listing and asks for all 25 missing objects, three item-request frames.
 void test_maxIdsPerFrameSplitsListingIntoThreeFrames()
 {
@@ -2799,19 +2797,19 @@ void test_maxIdsPerFrameSplitsListingIntoThreeFrames()
                              "  MaxIdsPerFrame: 10\n";
     TEST_ASSERT_TRUE(loadSfppYaml(yaml));
 
-    ingestAuthority(25);
-    buildFollowerFromCopy();
+    ingestProvider(25);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 25));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
 
     std::vector<meshtastic_MeshPacket> provides;
     for (uint32_t i = 0; i < 20 && provides.size() < 3; i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 provides.push_back(out);
         }
@@ -2825,11 +2823,11 @@ void test_maxIdsPerFrameSplitsListingIntoThreeFrames()
         TEST_ASSERT_EQUAL_UINT32(i, msg.sr_frame & 0xFF);
         TEST_ASSERT_LESS_OR_EQUAL_UINT32(10, msg.sr_short_ids_count);
         listed += msg.sr_short_ids_count;
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[i]));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[i]));
     }
     TEST_ASSERT_EQUAL_UINT32(25, listed);
 
-    std::vector<meshtastic_MeshPacket> wanted = stepPullerTicks(follower, FOLLOWER_NODE, 3); // one per pacer slot
+    std::vector<meshtastic_MeshPacket> wanted = stepPullerTicks(learner, LEARNER_NODE, 3); // one per pacer slot
     uint32_t requested = 0;
     uint32_t requestFrames = 0;
     for (const auto &out : wanted) {
@@ -2864,10 +2862,10 @@ void test_frameLimitConfigRoundTrips()
 void test_whole_window_advert_replaces_the_bucket_advert()
 {
     ingestIntoBucket(kLowBucket, 3);
-    ingestAuthority(5);
+    ingestProvider(5);
     ingestIntoBucket(kHighBucket, 2);
 
-    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT(0, advert.sr_version); // the legacy per-bucket advert sets sr_version=1
     TEST_ASSERT_EQUAL_UINT32(10, advert.sr_count);
     TEST_ASSERT_TRUE(advert.scope != 0); // field 9 carries the packed scope now
@@ -2877,15 +2875,15 @@ void test_whole_window_advert_replaces_the_bucket_advert()
 void test_one_advert_per_tick_and_no_bucket_index()
 {
     ingestIntoBucket(kLowBucket, 2);
-    ingestAuthority(3);
+    ingestProvider(3);
     ingestIntoBucket(kHighBucket, 1);
 
-    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT(0, advert.sr_version);
     TEST_ASSERT_EQUAL_UINT32(0, advert.bucket);
     TEST_ASSERT_EQUAL_UINT32(6, advert.sr_count);
 
-    const meshtastic_StoreForwardPlusPlus second = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus second = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT(0, second.sr_version);
     TEST_ASSERT_EQUAL_UINT32(0, second.bucket);
 }
@@ -2894,13 +2892,13 @@ void test_one_advert_per_tick_and_no_bucket_index()
 void test_consecutive_adverts_cover_the_whole_window()
 {
     ingestIntoBucket(kLowBucket, 2);
-    ingestAuthority(3);
-    const meshtastic_StoreForwardPlusPlus first = decodeSfpp(runAuthorityOnce());
+    ingestProvider(3);
+    const meshtastic_StoreForwardPlusPlus first = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT32(5, first.sr_count);
     TEST_ASSERT_EQUAL_UINT32(0, first.bucket);
 
     ingestIntoBucket(kHighBucket, 2);
-    const meshtastic_StoreForwardPlusPlus second = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus second = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT32(7, second.sr_count);
     TEST_ASSERT_EQUAL_UINT32(0, second.bucket);
     TEST_ASSERT_EQUAL_UINT(0, second.sr_version);
@@ -2914,14 +2912,14 @@ void test_consecutive_adverts_cover_the_whole_window()
 // the largest capacity a signed advert holds).
 void test_advert_capacity_follows_writes_and_caps_at_48()
 {
-    ingestAuthority(8); // ceil(1.5 x 8) = 12
-    TEST_ASSERT_EQUAL_UINT(12 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    ingestProvider(8); // ceil(1.5 x 8) = 12
+    TEST_ASSERT_EQUAL_UINT(12 * 4, decodeSfpp(runProviderOnce()).message.size);
 
     // Nothing written since: the floor.
-    TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runProviderOnce()).message.size);
 
-    ingestAuthority(40); // 1.5 x 40 = 60, capped to the signed ceiling
-    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity() * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    ingestProvider(40); // 1.5 x 40 = 60, capped to the signed ceiling
+    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity() * 4, decodeSfpp(runProviderOnce()).message.size);
 }
 
 // The new advert carries the packed scope in field 9, declares the store, and omits sr_version.
@@ -2929,9 +2927,9 @@ void test_new_advert_carries_scope_and_no_sr_version()
 {
     portduino_config.sfpp_retention_hours = 48;
     portduino_config.sfpp_window_hours = 24;
-    ingestAuthority(4);
+    ingestProvider(4);
 
-    const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT(0, msg.sr_version);
     TEST_ASSERT_EQUAL_UINT(0, msg.root_hash.size);
 
@@ -2948,18 +2946,18 @@ void test_new_advert_carries_scope_and_no_sr_version()
 void test_whole_window_sketch_over_capacity_falls_back_to_listing()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(60); // ceil(1.5 x 60) caps at the signed ceiling
-    buildFollowerFromCopy();
+    ingestProvider(60); // ceil(1.5 x 60) caps at the signed ceiling
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     sfppsr::Advert parsed;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(advert), parsed));
     TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity(), parsed.sketch.capacity());
     TEST_ASSERT_GREATER_THAN_UINT32(parsed.sketch.capacity(), parsed.count);
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> sent = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> sent = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(sent[0]).sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(sent[0]).bucket); // no bucket on the wire
@@ -2971,18 +2969,18 @@ void test_whole_window_sketch_resolves_one_four_sixteen_and_forty_eight()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     for (uint32_t missing : {1u, 4u, 16u, (uint32_t)sfppsr::maxAdvertCapacity()}) {
-        ingestAuthority(missing);
-        delete follower;
-        buildFollowerFromCopy();
+        ingestProvider(missing);
+        delete learner;
+        buildLearnerFromCopy();
         TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, missing));
 
-        const meshtastic_MeshPacket advert = runAuthorityOnce();
+        const meshtastic_MeshPacket advert = runProviderOnce();
         sfppsr::Advert parsed;
         TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(advert), parsed));
         TEST_ASSERT_TRUE(parsed.sketch.capacity() >= missing);
 
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-        std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(follower, FOLLOWER_NODE, 2); // 48 IDs take two frames
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+        std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(learner, LEARNER_NODE, 2); // 48 IDs take two frames
         TEST_ASSERT_EQUAL_UINT32(0, countType(requests, meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST));
 
         uint32_t asked = 0;
@@ -2991,10 +2989,10 @@ void test_whole_window_sketch_resolves_one_four_sixteen_and_forty_eight()
             TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, msg.sfpp_message_type);
             TEST_ASSERT_EQUAL_UINT32(0, msg.bucket); // no bucket on the wire
             asked += msg.sr_short_ids_count;
-            TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+            TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
         }
         TEST_ASSERT_EQUAL_UINT32(missing, asked);
-        TEST_ASSERT_EQUAL_UINT32(missing, drainItemFramesToFollower(missing));
+        TEST_ASSERT_EQUAL_UINT32(missing, drainItemFramesToLearner(missing));
         assertConverged();
     }
 }
@@ -3003,13 +3001,13 @@ void test_whole_window_sketch_resolves_one_four_sixteen_and_forty_eight()
 void test_item_in_flight_is_not_requested_twice_across_the_window()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(8);
-    buildFollowerFromCopy();
+    ingestProvider(8);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL_UINT32(4, decodeSfpp(requests[0]).sr_short_ids_count);
 
@@ -3017,10 +3015,10 @@ void test_item_in_flight_is_not_requested_twice_across_the_window()
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readAllShortIds(dirA, ids));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 0, ids.size(), 0, 1)));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, buildWholeWindowListingPage(root, ids, 0, ids.size(), 0, 1)));
 
     TEST_ASSERT_EQUAL_UINT32(
-        0, countType(stepPuller(follower, FOLLOWER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST));
+        0, countType(stepPuller(learner, LEARNER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST));
 }
 
 // A sketch result larger than one request frame is split without repeating an ID, and a complete
@@ -3029,18 +3027,18 @@ void test_split_or_fallback_skips_requested_and_held_items()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     portduino_config.sfpp_max_ids_per_frame = 8; // several request frames, still inside one advert's sketch
-    ingestAuthority(28);
-    buildFollowerFromCopy();
+    ingestProvider(28);
+    buildLearnerFromCopy();
     const uint32_t missing = 20;
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, missing)); // eight held, twenty missing
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(sfppsr::maxAdvertCapacity(), missing);
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
     const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     const uint32_t requestFrames = (missing + (uint32_t)perFrame - 1) / (uint32_t)perFrame;
     TEST_ASSERT_GREATER_THAN_UINT32(1, requestFrames);
-    std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(follower, FOLLOWER_NODE, requestFrames);
+    std::vector<meshtastic_MeshPacket> requests = stepPullerTicks(learner, LEARNER_NODE, requestFrames);
     TEST_ASSERT_EQUAL_UINT(requestFrames, requests.size());
 
     std::vector<pinsketch::Element> asked;
@@ -3048,7 +3046,7 @@ void test_split_or_fallback_skips_requested_and_held_items()
         const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(request);
         TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, msg.sfpp_message_type);
         asked.insert(asked.end(), msg.sr_short_ids, msg.sr_short_ids + msg.sr_short_ids_count);
-        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
     }
     std::sort(asked.begin(), asked.end());
     asked.erase(std::unique(asked.begin(), asked.end()), asked.end());
@@ -3058,12 +3056,12 @@ void test_split_or_fallback_skips_requested_and_held_items()
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readAllShortIds(dirA, ids));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 0, perFrame, 0, 2)));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, buildWholeWindowListingPage(root, ids, 0, perFrame, 0, 2)));
     TEST_ASSERT_TRUE(
-        deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, perFrame, ids.size() - perFrame, 1, 2)));
+        deliver(learner, LEARNER_NODE, buildWholeWindowListingPage(root, ids, perFrame, ids.size() - perFrame, 1, 2)));
 
     TEST_ASSERT_EQUAL_UINT32(
-        0, countType(stepPuller(follower, FOLLOWER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST));
+        0, countType(stepPuller(learner, LEARNER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST));
 }
 
 // An item frame for someone else, heard on the shared channel, fills the in-flight hole and is not
@@ -3071,26 +3069,26 @@ void test_split_or_fallback_skips_requested_and_held_items()
 void test_overheard_item_cancels_the_in_flight_request()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(requests[0]).sr_short_ids_count);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
 
-    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket overheard = frames[0];
     overheard.from = UNKNOWN_NODE;
-    overheard.to = FOLLOWER2_NODE; // served to another requester
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, overheard));
+    overheard.to = LEARNER2_NODE; // served to another requester
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, overheard));
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 240000).size());           // past the deadline: failed
-    std::vector<meshtastic_MeshPacket> retries = stepPuller(follower, FOLLOWER_NODE, 30000); // the backoff ends
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 240000).size());           // past the deadline: failed
+    std::vector<meshtastic_MeshPacket> retries = stepPuller(learner, LEARNER_NODE, 30000); // the backoff ends
     TEST_ASSERT_EQUAL_UINT(1, retries.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retries[0]).sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT32(1, decodeSfpp(retries[0]).sr_short_ids_count);
@@ -3105,7 +3103,7 @@ void test_sfppFrameToOneNodeIsNotPkiEncrypted()
     config.security.private_key.size = 32;
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
     p.from = 0;
-    p.to = FOLLOWER_NODE;
+    p.to = LEARNER_NODE;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     TEST_ASSERT_FALSE(wouldEncryptWithPKC(&p, 0, true));
@@ -3118,38 +3116,38 @@ void test_sfppFrameToOneNodeIsNotPkiEncrypted()
 // The module sees packets addressed to other nodes, so overheard item frames reach it.
 void test_moduleIsPromiscuous()
 {
-    TEST_ASSERT_TRUE(authority->promiscuous());
+    TEST_ASSERT_TRUE(provider->promiscuous());
 }
 
 // A PKI-encrypted frame comes from an old build; it is refused, so an advert that would start a
 // pull starts nothing.
 void test_pkiEncryptedFrameIsRefused()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
+    meshtastic_MeshPacket advert = runProviderOnce();
     advert.pki_encrypted = true;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 
     advert.pki_encrypted = false;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size()); // the same advert on the channel starts the pull
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size()); // the same advert on the channel starts the pull
 }
 
 // Overheard adverts and item requests addressed to another node are not answered.
 void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    advert.to = FOLLOWER2_NODE;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    meshtastic_MeshPacket advert = runProviderOnce();
+    advert.to = LEARNER2_NODE;
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
@@ -3161,14 +3159,14 @@ void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
     msg.sr_short_ids[0] = ids[0];
     msg.sr_short_ids_count = 1;
     meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
-    request.from = FOLLOWER_NODE;
-    request.to = FOLLOWER2_NODE;
+    request.from = LEARNER_NODE;
+    request.to = LEARNER2_NODE;
     request.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     request.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(request, &msg));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_TRUE(provider->handleReceivedProtobuf(request, &msg));
     for (int i = 0; i < 4; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME,
                                   decodeSfpp(out).sfpp_message_type);
 }
@@ -3179,24 +3177,24 @@ void test_overheardRequestOrAdvertForAnotherNodeIsNotAnswered()
 // key, or ham mode): served as an item frame, it is not filed.
 void test_recovered_text_to_one_node_is_not_filed()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
     const meshtastic_MeshPacket direct = makeEncryptedCopy([] {
         meshtastic_MeshPacket mp = makeText(SENDER_NODE, 0x7300, "to one node", agedNow());
-        mp.to = FOLLOWER2_NODE;
+        mp.to = LEARNER2_NODE;
         return mp;
     }());
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(
-        sfppframe::split(direct.encrypted.bytes, direct.encrypted.size, FOLLOWER2_NODE, SENDER_NODE, 0x7300, 0, false, frames));
+        sfppframe::split(direct.encrypted.bytes, direct.encrypted.size, LEARNER2_NODE, SENDER_NODE, 0x7300, 0, false, frames));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     uint8_t hash[SFPP_HASH_SIZE];
-    sfppframe::messageHash(direct.encrypted.bytes, direct.encrypted.size, FOLLOWER2_NODE, SENDER_NODE, 0x7300, hash);
+    sfppframe::messageHash(direct.encrypted.bytes, direct.encrypted.size, LEARNER2_NODE, SENDER_NODE, 0x7300, hash);
     const uint32_t id = sfppsr::shortId(hash, sizeof(hash));
     // A hole names it, so only the filing check stands between it and the store.
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirB, root));
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, id, UNKNOWN_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, id, UNKNOWN_NODE, 0, Time::getMillis()));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = UNKNOWN_NODE;
     mp.to = NODENUM_BROADCAST;
@@ -3204,7 +3202,7 @@ void test_recovered_text_to_one_node_is_not_filed()
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
     std::vector<pinsketch::Element> held;
     TEST_ASSERT_TRUE(readAllShortIds(dirB, held));
     TEST_ASSERT_FALSE_MESSAGE(containsId(held, id), "a text to one node must not be filed");
@@ -3214,8 +3212,8 @@ void test_recovered_text_to_one_node_is_not_filed()
 // which isBroadcast also accepts - must not be filed, or recovery files what capture would not.
 void test_recovered_no_lora_broadcast_text_is_not_filed()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
     const meshtastic_MeshPacket noLora = makeEncryptedCopy([] {
         meshtastic_MeshPacket mp = makeText(SENDER_NODE, 0x7301, "no lora", agedNow());
         mp.to = NODENUM_BROADCAST_NO_LORA;
@@ -3231,7 +3229,7 @@ void test_recovered_no_lora_broadcast_text_is_not_filed()
     // A hole names it, so only the filing check stands between it and the store.
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirB, root));
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, id, UNKNOWN_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, id, UNKNOWN_NODE, 0, Time::getMillis()));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = UNKNOWN_NODE;
     mp.to = NODENUM_BROADCAST;
@@ -3239,7 +3237,7 @@ void test_recovered_no_lora_broadcast_text_is_not_filed()
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
     std::vector<pinsketch::Element> held;
     TEST_ASSERT_TRUE(readAllShortIds(dirB, held));
     TEST_ASSERT_FALSE_MESSAGE(containsId(held, id), "a no-LoRa broadcast must not be filed");
@@ -3247,10 +3245,10 @@ void test_recovered_no_lora_broadcast_text_is_not_filed()
 
 // An archive files an object only if it is a text under the channel's key. A peer that holds a text
 // encrypted under another key (as an archive with the old 1-byte-hash rule could) serves it under
-// the primary's root; the follower files the real text it asked for and refuses that one.
+// the primary's root; the learner files the real text it asked for and refuses that one.
 void test_objectEncryptedUnderAnotherKeyIsRefused()
 {
-    ingestAuthority(2);
+    ingestProvider(2);
     meshtastic_MeshPacket foreign = makeText(SENDER_NODE, 0x7200, "another channel", agedNow());
     uint8_t cipher[256];
     const size_t len = pb_encode_to_bytes(cipher, sizeof(cipher), &meshtastic_Data_msg, &foreign.decoded);
@@ -3263,7 +3261,7 @@ void test_objectEncryptedUnderAnotherKeyIsRefused()
     const uint32_t foreignId = sfppsr::shortId(hash, sizeof(hash));
     TEST_ASSERT_TRUE(insertCanonRow(dirA, 0x7200, cipher, len, hash, foreignId));
 
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteObject(dirB, hash));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     std::vector<pinsketch::Element> before;
@@ -3280,7 +3278,7 @@ uint32_t itemFramesDrained(uint32_t rounds)
 {
     uint32_t frames = 0;
     for (uint32_t i = 0; i < rounds; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 frames++;
     return frames;
@@ -3298,15 +3296,15 @@ void changePrimaryKey()
 // request on the primary is.
 void test_itemRequestOnAnotherChannelIsNotAnswered()
 {
-    ingestAuthority(3);
+    ingestProvider(3);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    requestOneItemFrom(FOLLOWER_NODE, root, ids[0], 1);
+    requestOneItemFrom(LEARNER_NODE, root, ids[0], 1);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
-    requestOneItemFrom(FOLLOWER_NODE, root, ids[0], 0);
+    requestOneItemFrom(LEARNER_NODE, root, ids[0], 0);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
 }
 
@@ -3314,17 +3312,17 @@ void test_itemRequestOnAnotherChannelIsNotAnswered()
 // old root gets nothing, and frames queued before the change are dropped, not sent under the new key.
 void test_oldRootIsNotServedAfterAPrimaryKeyChange()
 {
-    ingestAuthority(3);
+    ingestProvider(3);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t oldRoot[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, oldRoot));
 
-    requestOneItemFrom(FOLLOWER_NODE, oldRoot, ids[0]); // queued under the old key
+    requestOneItemFrom(LEARNER_NODE, oldRoot, ids[0]); // queued under the old key
     changePrimaryKey();
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
 
-    requestOneItemFrom(FOLLOWER2_NODE, oldRoot, ids[1]);
+    requestOneItemFrom(LEARNER2_NODE, oldRoot, ids[1]);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
 }
 
@@ -3386,16 +3384,16 @@ void test_ledger_store_seam_is_inert()
 {
     CountingLedgerStore fake;
     sfppledger::HoleLedger ledger(8, 1000, 8000, &fake);
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0));
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0));
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0));
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0);
     ledger.filled(kLedgerRoot, 2);
     ledger.reviveQuarantinedOnSummary(kLedgerRoot, 1, 5000);
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 3, LEARNER_NODE, 0, 0));
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
     ledger.failed(kLedgerRoot, 3, 0);
-    ledger.notHeld(kLedgerRoot, 3, FOLLOWER_NODE, 0);
+    ledger.notHeld(kLedgerRoot, 3, LEARNER_NODE, 0);
     ledger.expire(1000000, 0);
 
     TEST_ASSERT_EQUAL_INT(0, fake.loads);
@@ -3406,11 +3404,11 @@ void test_ledger_store_seam_is_inert()
 // An exchange mutates the ledger with an inert store attached, and the archive writes no hole.
 void test_exchange_leaves_the_hole_table_empty()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     CountingLedgerStore fake;
-    sfppHarness(*follower).ledger().testAttachStore(&fake);
+    sfppHarness(*learner).ledger().testAttachStore(&fake);
 
     const Exchange exchange = runExchange();
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
@@ -3419,7 +3417,7 @@ void test_exchange_leaves_the_hole_table_empty()
     TEST_ASSERT_EQUAL_INT(0, fake.saves);
     TEST_ASSERT_EQUAL_INT(0, fake.drops);
     TEST_ASSERT_EQUAL_INT(0, countTableRows(dirB, "holes"));
-    sfppHarness(*follower).ledger().testAttachStore(nullptr);
+    sfppHarness(*learner).ledger().testAttachStore(nullptr);
 }
 
 // Each mutation the ledger had left unhooked writes through the seam: a request in flight, a
@@ -3431,14 +3429,14 @@ void test_every_hole_mutation_reaches_the_store()
     RecordingLedgerStore fake;
     L ledger(8, 1000, 8000);
     ledger.attachStore(&fake);
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 1000));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 1000));
     const size_t afterNote = fake.saved.size();
 
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(2000, due));
     TEST_ASSERT_EQUAL_UINT(afterNote + 1, fake.saved.size());
     TEST_ASSERT_EQUAL(sfppledger::HoleState::InFlight, fake.saved.back().state);
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, fake.saved.back().inFlightPeer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, fake.saved.back().inFlightPeer);
 
     ledger.release(kLedgerRoot, 1);
     TEST_ASSERT_EQUAL_UINT(afterNote + 2, fake.saved.size());
@@ -3449,7 +3447,7 @@ void test_every_hole_mutation_reaches_the_store()
     sfppledger::LedgerHoleRecord record;
     memcpy(record.root, kLedgerRoot, SFPP_HASH_SIZE);
     record.id = 9;
-    record.sources.push_back({FOLLOWER_NODE, 0, true});
+    record.sources.push_back({LEARNER_NODE, 0, true});
     record.state = sfppledger::HoleState::Open;
     seeded.seeded.push_back(record);
     L quarantining(8, 1000, 8000);
@@ -3462,8 +3460,8 @@ void test_every_hole_mutation_reaches_the_store()
     RecordingLedgerStore small;
     L evicting(1, 1000, 8000);
     evicting.attachStore(&small);
-    TEST_ASSERT_TRUE(evicting.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0));
-    TEST_ASSERT_TRUE(evicting.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(evicting.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(evicting.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0));
     TEST_ASSERT_EQUAL_INT(1, small.drops);
     TEST_ASSERT_EQUAL_UINT(1, evicting.size());
     TEST_ASSERT_NULL(evicting.find(kLedgerRoot, 1));
@@ -3474,27 +3472,27 @@ void test_every_hole_mutation_reaches_the_store()
 void test_holes_survive_a_reopen()
 {
     using L = sfppledger::HoleLedger;
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
 
-    L &ledger = sfppHarness(*follower).ledger();
+    L &ledger = sfppHarness(*learner).ledger();
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 100, now));
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 200, now));
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 200, now));
-    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, now);
-    ledger.strike(kLedgerRoot, 2, FOLLOWER2_NODE, now);
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 100, now));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 200, now));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 2, LEARNER2_NODE, 200, now));
+    ledger.strike(kLedgerRoot, 2, LEARNER_NODE, now);
+    ledger.strike(kLedgerRoot, 2, LEARNER2_NODE, now);
     TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 2));
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(now, due));
     TEST_ASSERT_EQUAL_UINT32(1, due.id);
 
-    delete follower;
-    follower = nullptr;
+    delete learner;
+    learner = nullptr;
     portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
+    learner = new TestSfppModule();
 
-    L &restored = sfppHarness(*follower).ledger();
+    L &restored = sfppHarness(*learner).ledger();
     TEST_ASSERT_EQUAL_UINT(2, restored.size());
     const sfppledger::Hole *inflight = restored.find(kLedgerRoot, 1);
     TEST_ASSERT_NOT_NULL(inflight);
@@ -3505,14 +3503,14 @@ void test_holes_survive_a_reopen()
     TEST_ASSERT_EQUAL_UINT32(now, inflight->firstSeenMs);
     TEST_ASSERT_EQUAL_UINT32(now, inflight->nextRetryMs);
     TEST_ASSERT_EQUAL_UINT(1, inflight->sources.size());
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, inflight->sources[0].peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, inflight->sources[0].peer);
     TEST_ASSERT_EQUAL_UINT16(1, inflight->sources[0].attempts);
     const sfppledger::Hole *quarantined = restored.find(kLedgerRoot, 2);
     TEST_ASSERT_NOT_NULL(quarantined);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Quarantined, quarantined->state);
     TEST_ASSERT_EQUAL_UINT(2, quarantined->sources.size());
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, quarantined->sources[0].peer);
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, quarantined->sources[1].peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, quarantined->sources[0].peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, quarantined->sources[1].peer);
     TEST_ASSERT_TRUE(quarantined->sources[0].struck);
     TEST_ASSERT_TRUE(quarantined->sources[1].struck);
 
@@ -3525,28 +3523,28 @@ void test_holes_survive_a_reopen()
 // the last epoch the store saw; a write made while clockless still stays in memory only.
 void test_clockless_archive_restores_its_holes()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
 
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 100, now));
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 200, now));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(kLedgerRoot, 1, LEARNER_NODE, 100, now));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(kLedgerRoot, 2, LEARNER2_NODE, 200, now));
     TEST_ASSERT_EQUAL_INT(2, countTableRows(dirB, "holes"));
 
-    delete follower;
-    follower = nullptr;
+    delete learner;
+    learner = nullptr;
     resetRTCStateForTests();
     portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
+    learner = new TestSfppModule();
 
-    const sfppledger::HoleLedger &restored = sfppHarness(*follower).ledger();
+    const sfppledger::HoleLedger &restored = sfppHarness(*learner).ledger();
     TEST_ASSERT_EQUAL_UINT(2, restored.size());
     const sfppledger::Hole *first = restored.find(kLedgerRoot, 1);
     TEST_ASSERT_NOT_NULL(first);
     TEST_ASSERT_EQUAL_UINT32(100, first->ageAtSeenS);
     TEST_ASSERT_NOT_NULL(restored.find(kLedgerRoot, 2));
 
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(kLedgerRoot, 3, LEARNER_NODE, 0, Time::getMillis()));
     TEST_ASSERT_EQUAL_INT(2, countTableRows(dirB, "holes"));
 }
 
@@ -3554,21 +3552,21 @@ void test_clockless_archive_restores_its_holes()
 // boot that does have one.
 void test_clockless_boot_without_a_reference_starts_empty()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
 
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, Time::getMillis()));
     TEST_ASSERT_EQUAL_INT(1, countTableRows(dirB, "holes"));
 
-    delete follower;
-    follower = nullptr;
+    delete learner;
+    learner = nullptr;
     TEST_ASSERT_TRUE(execSql(dirB, "update time_state set last_epoch = 0;"));
     resetRTCStateForTests();
     Time::setTestMillis(3000);
     portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
+    learner = new TestSfppModule();
 
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
     TEST_ASSERT_EQUAL_INT(1, countTableRows(dirB, "holes"));
 }
 
@@ -3577,29 +3575,29 @@ void test_clockless_boot_without_a_reference_starts_empty()
 // clamps it to now, so expiry keeps the hole.
 void test_clockless_restore_clamps_a_future_stamp()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
 
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, now));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, now));
     TEST_ASSERT_EQUAL_INT(1, countTableRows(dirB, "holes"));
 
-    delete follower;
-    follower = nullptr;
+    delete learner;
+    learner = nullptr;
     TEST_ASSERT_TRUE(execSql(dirB, "update holes set first_seen = first_seen + 10;"));
     resetRTCStateForTests();
     Time::setTestMillis(3000); // the stamp is seven seconds ahead of this boot's uptime
     portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
+    learner = new TestSfppModule();
 
     const uint32_t nowMono = Time::getMillis();
-    const sfppledger::HoleLedger &restored = sfppHarness(*follower).ledger();
+    const sfppledger::HoleLedger &restored = sfppHarness(*learner).ledger();
     TEST_ASSERT_EQUAL_UINT(1, restored.size());
     const sfppledger::Hole *hole = restored.find(kLedgerRoot, 1);
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_EQUAL_UINT32(nowMono, hole->firstSeenMs);
 
-    sfppHarness(*follower).ledger().expire(nowMono, 48 * 60 * 60);
+    sfppHarness(*learner).ledger().expire(nowMono, 48 * 60 * 60);
     TEST_ASSERT_NOT_NULL(restored.find(kLedgerRoot, 1));
 }
 
@@ -3609,7 +3607,7 @@ void test_sole_silent_source_is_quarantined()
 {
     using L = sfppledger::HoleLedger;
     L ledger;
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 0x1234, FOLLOWER_NODE, 3600, 0));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 0x1234, LEARNER_NODE, 3600, 0));
     uint32_t now = 0;
     for (uint16_t i = 0; i < L::kSoleSourceAttempts; i++) {
         sfppledger::DueRequest due;
@@ -3629,7 +3627,7 @@ void test_sole_silent_source_is_quarantined()
 void test_backoff_doubles_to_the_cap()
 {
     sfppledger::HoleLedger ledger(8, 1000, 4000);
-    ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 7, LEARNER_NODE, 0, 0);
     uint32_t now = 0;
     const uint32_t expected[] = {1000, 2000, 4000, 4000}; // a sole source is quarantined after these
     for (uint32_t delay : expected) {
@@ -3645,27 +3643,27 @@ void test_backoff_doubles_to_the_cap()
 void test_advert_adds_a_source_without_resetting_backoff()
 {
     sfppledger::HoleLedger ledger(8, 1000, 8000);
-    ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 7, LEARNER_NODE, 0, 0);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, due.peer);
     ledger.failed(kLedgerRoot, 7, 0);
     ledger.nextDue(1000, due);
     ledger.failed(kLedgerRoot, 7, 1000); // next retry at 3000
 
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 7, FOLLOWER2_NODE, 0, 1500));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 7, LEARNER2_NODE, 0, 1500));
     TEST_ASSERT_EQUAL_UINT(2, ledger.find(kLedgerRoot, 7)->sources.size());
     TEST_ASSERT_FALSE(ledger.nextDue(2999, due));
     TEST_ASSERT_TRUE(ledger.nextDue(3000, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer); // the source asked least so far
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer); // the source asked least so far
 }
 
 // A hole in flight is not handed out again until it fails or fills.
 void test_one_request_in_flight_per_hole()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 9, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 9, FOLLOWER2_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 9, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 9, LEARNER2_NODE, 0, 0);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
     TEST_ASSERT_FALSE(ledger.nextDue(10 * 60 * 1000, due));
@@ -3678,20 +3676,20 @@ void test_one_request_in_flight_per_hole()
 void test_ledger_bounds_evict_quarantined_first()
 {
     sfppledger::HoleLedger ledger(2, 1000, 8000);
-    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 100, 0);
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 500, 0); // older, but stays open
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 100, 0);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 500, 0); // older, but stays open
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0);
     TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 1));
 
-    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0));
+    TEST_ASSERT_TRUE(ledger.noteHole(kLedgerRoot, 3, LEARNER_NODE, 0, 0));
     TEST_ASSERT_NULL(ledger.find(kLedgerRoot, 1));
     TEST_ASSERT_NOT_NULL(ledger.find(kLedgerRoot, 2));
 
-    ledger.strike(kLedgerRoot, 3, FOLLOWER_NODE, 0);
+    ledger.strike(kLedgerRoot, 3, LEARNER_NODE, 0);
     TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 3));
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER2_NODE, 0, 0);
     TEST_ASSERT_FALSE(ledger.quarantined(kLedgerRoot, 3)); // revived once for the new source
-    ledger.strike(kLedgerRoot, 3, FOLLOWER2_NODE, 0);
+    ledger.strike(kLedgerRoot, 3, LEARNER2_NODE, 0);
     ledger.noteHole(kLedgerRoot, 3, UNKNOWN_NODE, 0, 0);
     TEST_ASSERT_TRUE(ledger.quarantined(kLedgerRoot, 3)); // only once
 }
@@ -3703,7 +3701,7 @@ void test_peer_advertising_unserved_ids_gets_a_reduced_budget()
 {
     using L = sfppledger::HoleLedger;
     L ledger;
-    const uint32_t peer = FOLLOWER_NODE;
+    const uint32_t peer = LEARNER_NODE;
     TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow, ledger.peerBudgetLeft(peer, 0));
     for (pinsketch::Element id = 1; id <= 3; id++) {
         ledger.noteHole(kLedgerRoot, id, peer, 0, 0);
@@ -3731,12 +3729,12 @@ void test_peer_advertising_unserved_ids_gets_a_reduced_budget()
 // went on air.
 void test_a_request_spends_one_unit_of_budget()
 {
-    ingestAuthority(6);
-    buildFollowerFromCopy();
+    ingestProvider(6);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
-    driveToItemRequest(follower, FOLLOWER_NODE); // a listing request, then one item request for four holes
+    driveToItemRequest(learner, LEARNER_NODE); // a listing request, then one item request for four holes
     TEST_ASSERT_EQUAL_UINT8(sfppledger::HoleLedger::kPeerRequestsPerWindow - 2,
-                            sfppHarness(*follower).ledger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
+                            sfppHarness(*learner).ledger().peerBudgetLeft(PROVIDER_NODE, Time::getMillis()));
 }
 
 // A strike keeps its fractional hour: a second strike 15 minutes after the first does not restart
@@ -3745,7 +3743,7 @@ void test_strike_decay_keeps_fractional_hours()
 {
     using L = sfppledger::HoleLedger;
     L ledger;
-    const uint32_t peer = FOLLOWER_NODE;
+    const uint32_t peer = LEARNER_NODE;
     const uint32_t quarter = L::kStrikeDecayMs / 4;
     ledger.noteHole(kLedgerRoot, 1, peer, 0, 0);
     ledger.strike(kLedgerRoot, 1, peer, 0);
@@ -3761,8 +3759,8 @@ void test_eviction_keeps_a_peer_with_a_spent_budget()
 {
     using L = sfppledger::HoleLedger;
     L ledger(2);
-    const uint32_t spent = FOLLOWER_NODE;
-    const uint32_t other = FOLLOWER2_NODE;
+    const uint32_t spent = LEARNER_NODE;
+    const uint32_t other = LEARNER2_NODE;
     ledger.chargePeer(spent, 0);
     TEST_ASSERT_EQUAL_UINT8(L::kPeerRequestsPerWindow - 1, ledger.peerBudgetLeft(spent, 0));
     ledger.setPeerLoss(other, 10, true);
@@ -3781,14 +3779,14 @@ void test_missed_adverts_estimate_inbound_loss()
 {
     sfpplink::PeerLinks links;
     for (uint32_t t = 0; t <= 300; t += 60)
-        links.noteAdvert(FOLLOWER_NODE, t * 1000);
-    TEST_ASSERT_EQUAL_UINT32(60 * 1000, links.find(FOLLOWER_NODE)->baseIntervalMs);
-    TEST_ASSERT_EQUAL_UINT16(3, links.find(FOLLOWER_NODE)->inboundSamples);
-    TEST_ASSERT_EQUAL_FLOAT(0.0f, links.find(FOLLOWER_NODE)->inboundLoss);
-    links.noteAdvert(FOLLOWER_NODE, 480 * 1000); // three intervals: one heard, two missed
-    TEST_ASSERT_EQUAL_UINT16(6, links.find(FOLLOWER_NODE)->inboundSamples);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.0f / 6.0f, links.find(FOLLOWER_NODE)->inboundLoss);
-    TEST_ASSERT_EQUAL_UINT8(33, links.lossPercent(FOLLOWER_NODE));
+        links.noteAdvert(LEARNER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_UINT32(60 * 1000, links.find(LEARNER_NODE)->baseIntervalMs);
+    TEST_ASSERT_EQUAL_UINT16(3, links.find(LEARNER_NODE)->inboundSamples);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, links.find(LEARNER_NODE)->inboundLoss);
+    links.noteAdvert(LEARNER_NODE, 480 * 1000); // three intervals: one heard, two missed
+    TEST_ASSERT_EQUAL_UINT16(6, links.find(LEARNER_NODE)->inboundSamples);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.0f / 6.0f, links.find(LEARNER_NODE)->inboundLoss);
+    TEST_ASSERT_EQUAL_UINT8(33, links.lossPercent(LEARNER_NODE));
 }
 
 // An extra advert soon after a regular one (an answer to a request, or a retry) is not the peer's
@@ -3797,12 +3795,12 @@ void test_one_close_pair_does_not_set_the_cadence()
 {
     sfpplink::PeerLinks links;
     for (uint32_t t = 0; t <= 2400; t += 600)
-        links.noteAdvert(FOLLOWER_NODE, t * 1000);
-    links.noteAdvert(FOLLOWER_NODE, 2410 * 1000); // 10 s later
+        links.noteAdvert(LEARNER_NODE, t * 1000);
+    links.noteAdvert(LEARNER_NODE, 2410 * 1000); // 10 s later
     for (uint32_t t = 3000; t <= 6000; t += 600)
-        links.noteAdvert(FOLLOWER_NODE, t * 1000);
-    TEST_ASSERT_EQUAL_UINT32(600 * 1000, links.find(FOLLOWER_NODE)->baseIntervalMs);
-    TEST_ASSERT_EQUAL_UINT8(0, links.lossPercent(FOLLOWER_NODE));
+        links.noteAdvert(LEARNER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_UINT32(600 * 1000, links.find(LEARNER_NODE)->baseIntervalMs);
+    TEST_ASSERT_EQUAL_UINT8(0, links.lossPercent(LEARNER_NODE));
 }
 
 // A peer that slows its adverts is re-learned from its recent gaps, not rated lossy for ever.
@@ -3811,11 +3809,11 @@ void test_a_slower_cadence_is_learned()
     sfpplink::PeerLinks links;
     uint32_t t = 0;
     for (; t <= 600; t += 60)
-        links.noteAdvert(FOLLOWER_NODE, t * 1000);
+        links.noteAdvert(LEARNER_NODE, t * 1000);
     for (int i = 0; i < 30; i++, t += 180)
-        links.noteAdvert(FOLLOWER_NODE, t * 1000);
-    TEST_ASSERT_EQUAL_UINT32(180 * 1000, links.find(FOLLOWER_NODE)->baseIntervalMs);
-    TEST_ASSERT_TRUE(links.lossPercent(FOLLOWER_NODE) < 10);
+        links.noteAdvert(LEARNER_NODE, t * 1000);
+    TEST_ASSERT_EQUAL_UINT32(180 * 1000, links.find(LEARNER_NODE)->baseIntervalMs);
+    TEST_ASSERT_TRUE(links.lossPercent(LEARNER_NODE) < 10);
 }
 
 // The object a request asked for arrives from another archive first: the asked peer delivered
@@ -3823,23 +3821,23 @@ void test_a_slower_cadence_is_learned()
 void test_objects_from_another_source_do_not_rate_the_asked_peer()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
-    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket overheard = frames[0];
     overheard.from = UNKNOWN_NODE;
-    overheard.to = FOLLOWER2_NODE;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, overheard));
+    overheard.to = LEARNER2_NODE;
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, overheard));
 
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    const sfpplink::PeerLink *link = sfppHarness(*follower).peerLinks().find(AUTHORITY_NODE);
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    const sfpplink::PeerLink *link = sfppHarness(*learner).peerLinks().find(PROVIDER_NODE);
     TEST_ASSERT_TRUE(link == nullptr || link->roundTripSamples == 0);
 }
 
@@ -3847,13 +3845,13 @@ void test_objects_from_another_source_do_not_rate_the_asked_peer()
 void test_request_reply_ratio_estimates_round_trip_loss()
 {
     sfpplink::PeerLinks links;
-    links.noteExchange(FOLLOWER_NODE, 4, 4);
-    links.noteExchange(FOLLOWER_NODE, 1, 0);
-    links.noteExchange(FOLLOWER_NODE, 4, 4);
-    links.noteExchange(FOLLOWER_NODE, 3, 0);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, links.find(FOLLOWER_NODE)->roundTripLoss);
-    links.noteExchange(FOLLOWER_NODE, 4, 2); // half of one request arrived
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, links.find(FOLLOWER_NODE)->roundTripLoss);
+    links.noteExchange(LEARNER_NODE, 4, 4);
+    links.noteExchange(LEARNER_NODE, 1, 0);
+    links.noteExchange(LEARNER_NODE, 4, 4);
+    links.noteExchange(LEARNER_NODE, 3, 0);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, links.find(LEARNER_NODE)->roundTripLoss);
+    links.noteExchange(LEARNER_NODE, 4, 2); // half of one request arrived
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.5f, links.find(LEARNER_NODE)->roundTripLoss);
 }
 
 // The average is a running mean for the first eight samples, then each sample moves it an eighth,
@@ -3862,25 +3860,25 @@ void test_loss_average_decays_with_samples()
 {
     sfpplink::PeerLinks links;
     for (int i = 0; i < 20; i++)
-        links.noteExchange(FOLLOWER_NODE, 1, 1);
-    links.noteExchange(FOLLOWER_NODE, 1, 0);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.125f, links.find(FOLLOWER_NODE)->roundTripLoss);
+        links.noteExchange(LEARNER_NODE, 1, 1);
+    links.noteExchange(LEARNER_NODE, 1, 0);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.125f, links.find(LEARNER_NODE)->roundTripLoss);
     for (int i = 0; i < 40; i++)
-        links.noteExchange(FOLLOWER_NODE, 1, 1);
-    TEST_ASSERT_TRUE(links.find(FOLLOWER_NODE)->roundTripLoss < 0.001f);
+        links.noteExchange(LEARNER_NODE, 1, 1);
+    TEST_ASSERT_TRUE(links.find(LEARNER_NODE)->roundTripLoss < 0.001f);
 }
 
 // A peer heard twice is not rated; a third sample rates it.
 void test_two_samples_do_not_rate_a_peer()
 {
     sfpplink::PeerLinks links;
-    links.noteExchange(FOLLOWER_NODE, 1, 0);
-    links.noteExchange(FOLLOWER_NODE, 1, 0);
-    TEST_ASSERT_FALSE(links.rated(FOLLOWER_NODE));
-    TEST_ASSERT_EQUAL_UINT8(0, links.lossPercent(FOLLOWER_NODE));
-    links.noteExchange(FOLLOWER_NODE, 1, 0);
-    TEST_ASSERT_TRUE(links.rated(FOLLOWER_NODE));
-    TEST_ASSERT_EQUAL_UINT8(100, links.lossPercent(FOLLOWER_NODE));
+    links.noteExchange(LEARNER_NODE, 1, 0);
+    links.noteExchange(LEARNER_NODE, 1, 0);
+    TEST_ASSERT_FALSE(links.rated(LEARNER_NODE));
+    TEST_ASSERT_EQUAL_UINT8(0, links.lossPercent(LEARNER_NODE));
+    links.noteExchange(LEARNER_NODE, 1, 0);
+    TEST_ASSERT_TRUE(links.rated(LEARNER_NODE));
+    TEST_ASSERT_EQUAL_UINT8(100, links.lossPercent(LEARNER_NODE));
 }
 
 // A hole is asked of its lowest-loss source first, even when that source has been asked more; an
@@ -3888,18 +3886,18 @@ void test_two_samples_do_not_rate_a_peer()
 void test_sources_are_ordered_by_loss()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER2_NODE, 0, 0);
     ledger.noteHole(kLedgerRoot, 5, UNKNOWN_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 80, true);
-    ledger.setPeerLoss(FOLLOWER2_NODE, 10, true);
+    ledger.setPeerLoss(LEARNER_NODE, 80, true);
+    ledger.setPeerLoss(LEARNER2_NODE, 10, true);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer);
     ledger.failed(kLedgerRoot, 5, 0);
     TEST_ASSERT_TRUE(ledger.nextDue(10 * 60 * 1000, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer); // still the best, though asked once already
-    ledger.failed(kLedgerRoot, 5, 10 * 60 * 1000);      // second failure with others left: struck
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer); // still the best, though asked once already
+    ledger.failed(kLedgerRoot, 5, 10 * 60 * 1000);     // second failure with others left: struck
     TEST_ASSERT_TRUE(ledger.nextDue(20 * 60 * 1000, due));
     TEST_ASSERT_EQUAL_UINT32(UNKNOWN_NODE, due.peer); // unrated (50%) before the 80% one
 }
@@ -3908,85 +3906,85 @@ void test_sources_are_ordered_by_loss()
 void test_ranked_server_is_asked_first()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 20, true, 8);
-    ledger.setPeerLoss(FOLLOWER2_NODE, 10, true, 8);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER2_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 20, true, 8);
+    ledger.setPeerLoss(LEARNER2_NODE, 10, true, 8);
 
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer);
 }
 
 // Equal loss breaks on confidence: the server with more samples is asked first.
 void test_rank_ties_break_on_samples()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 10, true, 2);
-    ledger.setPeerLoss(FOLLOWER2_NODE, 10, true, 8);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER2_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 10, true, 2);
+    ledger.setPeerLoss(LEARNER2_NODE, 10, true, 8);
 
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer);
 }
 
 // A lucky low loss on too few samples does not rank a server: only a rated one is ordered by loss.
 void test_ranking_needs_enough_samples()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 5, FOLLOWER2_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 0, false); // seen, but not enough samples to rate
-    ledger.setPeerLoss(FOLLOWER2_NODE, 40, true);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 5, LEARNER2_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 0, false); // seen, but not enough samples to rate
+    ledger.setPeerLoss(LEARNER2_NODE, 40, true);
 
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer);
 }
 
 // A server that stops serving is demoted below the others until it serves again.
 void test_server_that_stops_serving_is_demoted()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
+    ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 5, true, 8);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0); // its only source: the hole quarantines
-    ledger.noteHole(kLedgerRoot, 4, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 4, FOLLOWER_NODE, 0); // a second strike demotes the peer
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0); // its only source: the hole quarantines
+    ledger.noteHole(kLedgerRoot, 4, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 4, LEARNER_NODE, 0); // a second strike demotes the peer
 
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
-    ledger.setPeerLoss(FOLLOWER2_NODE, 20, true, 8);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER2_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 5, true, 8);
+    ledger.setPeerLoss(LEARNER2_NODE, 20, true, 8);
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer);
 
-    ledger.notePeerServed(FOLLOWER_NODE);
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
+    ledger.notePeerServed(LEARNER_NODE);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER2_NODE, 0, 0);
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, due.peer);
 }
 
 // One strike marks a bad object, not a bad server: the peer stays ahead of a lossier one.
 void test_one_strike_does_not_demote_a_peer()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0); // one strike quarantines its only hole
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
-    ledger.setPeerLoss(FOLLOWER2_NODE, 20, true, 8);
+    ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0); // one strike quarantines its only hole
+    ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER2_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 5, true, 8);
+    ledger.setPeerLoss(LEARNER2_NODE, 20, true, 8);
 
-    TEST_ASSERT_FALSE(ledger.isDemoted(FOLLOWER_NODE, 0));
+    TEST_ASSERT_FALSE(ledger.isDemoted(LEARNER_NODE, 0));
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, due.peer);
 }
 
 // The demotion follows the decayed strike count: a peer with two strikes leaves the demoted rank
@@ -3994,98 +3992,98 @@ void test_one_strike_does_not_demote_a_peer()
 void test_demotion_decays_with_the_strike_count()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, 0);
-    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 0));
-    TEST_ASSERT_FALSE(ledger.isDemoted(FOLLOWER_NODE, sfppledger::HoleLedger::kStrikeDecayMs));
+    ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 2, LEARNER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.isDemoted(LEARNER_NODE, 0));
+    TEST_ASSERT_FALSE(ledger.isDemoted(LEARNER_NODE, sfppledger::HoleLedger::kStrikeDecayMs));
 
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0);
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 0);
-    ledger.setPeerLoss(FOLLOWER_NODE, 5, true, 8);
-    ledger.setPeerLoss(FOLLOWER2_NODE, 20, true, 8);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER2_NODE, 0, 0);
+    ledger.setPeerLoss(LEARNER_NODE, 5, true, 8);
+    ledger.setPeerLoss(LEARNER2_NODE, 20, true, 8);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, due.peer); // still demoted at the current time
+    TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, due.peer); // still demoted at the current time
     ledger.release(kLedgerRoot, 3);
     TEST_ASSERT_TRUE(ledger.nextDue(sfppledger::HoleLedger::kStrikeDecayMs, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer); // the decay lifts it
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, due.peer); // the decay lifts it
 }
 
 // A demoted peer is a last resort, never an exclusion: it is asked when it is the only source.
 void test_a_demoted_peer_is_still_asked_as_the_only_source()
 {
     sfppledger::HoleLedger ledger;
-    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, 0);
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 2, LEARNER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER_NODE, 0, 0);
 
-    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 0));
+    TEST_ASSERT_TRUE(ledger.isDemoted(LEARNER_NODE, 0));
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, due.peer);
 }
 
 // Capacity eviction must not forget a demotion while a non-demoted record can go instead.
 void test_eviction_keeps_a_demoted_peer_record()
 {
     sfppledger::HoleLedger ledger(2); // holes and peer records share the bound
-    ledger.noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 1, FOLLOWER_NODE, 0);
-    ledger.noteHole(kLedgerRoot, 2, FOLLOWER_NODE, 0, 0);
-    ledger.strike(kLedgerRoot, 2, FOLLOWER_NODE, 0);
-    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 0));
+    ledger.noteHole(kLedgerRoot, 1, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 1, LEARNER_NODE, 0);
+    ledger.noteHole(kLedgerRoot, 2, LEARNER_NODE, 0, 0);
+    ledger.strike(kLedgerRoot, 2, LEARNER_NODE, 0);
+    TEST_ASSERT_TRUE(ledger.isDemoted(LEARNER_NODE, 0));
 
     // A non-demoted record struck later would be the old eviction choice; keep the demoted one.
-    ledger.noteHole(kLedgerRoot, 3, FOLLOWER2_NODE, 0, 1000);
-    ledger.strike(kLedgerRoot, 3, FOLLOWER2_NODE, 1000);
+    ledger.noteHole(kLedgerRoot, 3, LEARNER2_NODE, 0, 1000);
+    ledger.strike(kLedgerRoot, 3, LEARNER2_NODE, 1000);
     ledger.setPeerLoss(UNKNOWN_NODE, 10, true);
-    TEST_ASSERT_TRUE(ledger.isDemoted(FOLLOWER_NODE, 1000));
+    TEST_ASSERT_TRUE(ledger.isDemoted(LEARNER_NODE, 1000));
 }
 
 // Two strikes demote; a real pull in which the asked peer files an object lifts the demotion.
 void test_a_served_pull_lifts_a_peer_demotion()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     const uint8_t otherRoot[SFPP_HASH_SIZE] = {0xDE, 0xAD, 0xBE, 0xEF};
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(otherRoot, 0x0A, AUTHORITY_NODE, 0, now));
-    sfppHarness(*follower).ledger().strike(otherRoot, 0x0A, AUTHORITY_NODE, now);
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().isDemoted(AUTHORITY_NODE, now)); // one strike is one bad object
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(otherRoot, 0x0B, AUTHORITY_NODE, 0, now));
-    sfppHarness(*follower).ledger().strike(otherRoot, 0x0B, AUTHORITY_NODE, now);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().isDemoted(AUTHORITY_NODE, now));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(otherRoot, 0x0A, PROVIDER_NODE, 0, now));
+    sfppHarness(*learner).ledger().strike(otherRoot, 0x0A, PROVIDER_NODE, now);
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, now)); // one strike is one bad object
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(otherRoot, 0x0B, PROVIDER_NODE, 0, now));
+    sfppHarness(*learner).ledger().strike(otherRoot, 0x0B, PROVIDER_NODE, now);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, now));
 
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    Exchange exchange = runExchangeFor(follower, FOLLOWER_NODE);
+    Exchange exchange = runExchangeFor(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemRequests);
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().isDemoted(AUTHORITY_NODE, Time::getMillis()));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, Time::getMillis()));
 }
 
 // A failed request backs off in proportion to the source's measured loss, up to twice as long.
 void test_backoff_scales_with_loss()
 {
     sfppledger::HoleLedger ledger(8, 1000, 8000);
-    ledger.noteHole(kLedgerRoot, 7, FOLLOWER_NODE, 0, 0);
+    ledger.noteHole(kLedgerRoot, 7, LEARNER_NODE, 0, 0);
     sfppledger::DueRequest due;
     TEST_ASSERT_TRUE(ledger.nextDue(0, due));
     ledger.failed(kLedgerRoot, 7, 0);
     TEST_ASSERT_EQUAL_UINT32(1000, ledger.find(kLedgerRoot, 7)->nextRetryMs); // unrated: the plain backoff
 
-    ledger.setPeerLoss(FOLLOWER_NODE, 100, true);
+    ledger.setPeerLoss(LEARNER_NODE, 100, true);
     TEST_ASSERT_TRUE(ledger.nextDue(1000, due));
     ledger.failed(kLedgerRoot, 7, 1000);
     TEST_ASSERT_EQUAL_UINT32(1000 + 2 * 2000, ledger.find(kLedgerRoot, 7)->nextRetryMs);
-    ledger.setPeerLoss(FOLLOWER_NODE, 50, true);
+    ledger.setPeerLoss(LEARNER_NODE, 50, true);
     TEST_ASSERT_TRUE(ledger.nextDue(5000, due));
     ledger.failed(kLedgerRoot, 7, 5000);
     TEST_ASSERT_EQUAL_UINT32(5000 + 4000 * 3 / 2, ledger.find(kLedgerRoot, 7)->nextRetryMs);
-    ledger.setPeerLoss(FOLLOWER_NODE, 100, true);
+    ledger.setPeerLoss(LEARNER_NODE, 100, true);
     TEST_ASSERT_TRUE(ledger.nextDue(11000, due));
     ledger.failed(kLedgerRoot, 7, 11000);
     TEST_ASSERT_EQUAL_UINT32(11000 + 8000, ledger.find(kLedgerRoot, 7)->nextRetryMs); // 2 x 8000 capped at 8000
@@ -4095,11 +4093,11 @@ void test_backoff_scales_with_loss()
 // while the same frame without it is.
 void test_item_frame_with_a_bucket_is_refused()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
-    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    driveToItemRequest(learner, LEARNER_NODE);
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_StoreForwardPlusPlus frame = decodeSfpp(frames[0]);
     TEST_ASSERT_EQUAL_UINT32(0, frame.bucket);
@@ -4108,20 +4106,20 @@ void test_item_frame_with_a_bucket_is_refused()
     frame.bucket = kBucket;
     bucketed.decoded.payload.size = pb_encode_to_bytes(bucketed.decoded.payload.bytes, sizeof(bucketed.decoded.payload.bytes),
                                                        &meshtastic_StoreForwardPlusPlus_msg, &frame);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, bucketed));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, bucketed));
     TEST_ASSERT_EQUAL_UINT32(2, readBucket(dirB, kBucket).count);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frames[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frames[0]));
     assertConverged();
 }
 
 // An item frame carrying an advert-only field was built for another reader; it is not filed.
 void test_item_frame_with_an_advert_field_is_refused()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
-    std::vector<meshtastic_MeshPacket> frames = drainAuthorityOne(2000);
+    driveToItemRequest(learner, LEARNER_NODE);
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_StoreForwardPlusPlus frame = decodeSfpp(frames[0]);
 
@@ -4129,9 +4127,9 @@ void test_item_frame_with_an_advert_field_is_refused()
     frame.signature_overhead = sfppsr::kXeddsaSignatureOverhead;
     marked.decoded.payload.size = pb_encode_to_bytes(marked.decoded.payload.bytes, sizeof(marked.decoded.payload.bytes),
                                                      &meshtastic_StoreForwardPlusPlus_msg, &frame);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, marked));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, marked));
     TEST_ASSERT_EQUAL_UINT32(2, readBucket(dirB, kBucket).count);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frames[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frames[0]));
     assertConverged();
 }
 
@@ -4143,21 +4141,21 @@ void test_item_frame_with_an_advert_field_is_refused()
 void test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown()
 {
     portduino_config.sfpp_serve_cooldown_s = 900;
-    ingestAuthority(3);
+    ingestProvider(3);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
-    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER2_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
-    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]); // a retry by the first requester
+    requestOneItemFrom(LEARNER_NODE, root, ids[0]); // a retry by the first requester
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
 
     Time::setTestMillis(Time::getMillis() + 901 * 1000);
-    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER2_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
 }
 
@@ -4166,19 +4164,19 @@ void test_objectServedToOneRequesterIsNotServedToAnotherInTheCooldown()
 void test_requester_refused_under_serve_once_is_served_when_it_asks_again()
 {
     portduino_config.sfpp_serve_cooldown_s = 900;
-    ingestAuthority(3);
+    ingestProvider(3);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
-    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER2_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // the first ask: its neighbour's copy should do
-    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER2_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4)); // asked again: it did not hear that copy
-    requestOneItemFrom(FOLLOWER2_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER2_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // one more serve per refusal, not one per ask
     requestOneItemFrom(UNKNOWN_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4)); // a third requester is still refused once
@@ -4188,25 +4186,25 @@ void test_requester_refused_under_serve_once_is_served_when_it_asks_again()
 void test_an_id_named_twice_in_one_request_is_one_ask()
 {
     portduino_config.sfpp_serve_cooldown_s = 900;
-    ingestAuthority(3);
+    ingestProvider(3);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    requestOneItemFrom(FOLLOWER_NODE, root, ids[0]);
+    requestOneItemFrom(LEARNER_NODE, root, ids[0]);
     TEST_ASSERT_EQUAL_UINT32(1, itemFramesDrained(4));
 
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest({ids[0], ids[0]}, msg));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER2_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER2_NODE;
+    mp.to = PROVIDER_NODE;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, mp));
     TEST_ASSERT_EQUAL_UINT32(0, itemFramesDrained(4));
 }
 
@@ -4215,31 +4213,31 @@ void test_an_id_named_twice_in_one_request_is_one_ask()
 void test_windowListedForOneRequesterIsNotListedAgainInTheCooldown()
 {
     portduino_config.sfpp_listing_cooldown_s = 900;
-    ingestAuthority(6);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(6);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     TEST_ASSERT_TRUE(deleteNewest(dirC, kBucket, 2));
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> first = stepPuller(follower, FOLLOWER_NODE);
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> first = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, first.size());
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, advert));
-    std::vector<meshtastic_MeshPacket> second = stepPuller(follower2, FOLLOWER2_NODE);
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, advert));
+    std::vector<meshtastic_MeshPacket> second = stepPuller(learner2, LEARNER2_NODE);
     TEST_ASSERT_EQUAL_UINT(1, second.size());
 
     auto listingFrames = [] {
         uint32_t frames = 0;
         for (int i = 0; i < 4; i++)
-            for (const auto &out : drainAuthorityOne(2000))
+            for (const auto &out : drainProviderOne(2000))
                 if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                     frames++;
         return frames;
     };
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, first[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, first[0]));
     TEST_ASSERT_EQUAL_UINT32(1, listingFrames());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, second[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, second[0]));
     TEST_ASSERT_EQUAL_UINT32(0, listingFrames());
 }
 
@@ -4248,15 +4246,15 @@ void test_windowListedForOneRequesterIsNotListedAgainInTheCooldown()
 void test_quietArchiveAdvertisesASketchSizedToItsWindow()
 {
     portduino_config.sfpp_window_capacity = true;
-    ingestAuthority(20);
-    TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runAuthorityOnce()).message.size);
-    TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runAuthorityOnce()).message.size); // no writes since
+    ingestProvider(20);
+    TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runProviderOnce()).message.size);
+    TEST_ASSERT_EQUAL_UINT(20 * 4, decodeSfpp(runProviderOnce()).message.size); // no writes since
 
-    ingestAuthority(40); // 60 in the window, capped to the signed ceiling
-    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity() * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    ingestProvider(40); // 60 in the window, capped to the signed ceiling
+    TEST_ASSERT_EQUAL_UINT(sfppsr::maxAdvertCapacity() * 4, decodeSfpp(runProviderOnce()).message.size);
 
     portduino_config.sfpp_window_capacity = false;
-    TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runAuthorityOnce()).message.size);
+    TEST_ASSERT_EQUAL_UINT(4 * 4, decodeSfpp(runProviderOnce()).message.size);
 }
 
 // A peer whose last difference exceeded the sketch, with a local set also larger than it, is not
@@ -4266,41 +4264,41 @@ void test_decodeKnownToExceedTheSketchIsSkipped()
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     portduino_config.sfpp_window_capacity = true;
     portduino_config.sfpp_window_hours = 48; // the advert's 48 h window must fit ours for a decode at all
-    ingestAuthority(10);
-    buildFollowerFromCopy();
+    ingestProvider(10);
+    buildLearnerFromCopy();
     for (uint32_t i = 0; i < 50; i++) {
-        ingestOn(authority, AUTHORITY_NODE, 0x51000000 + i, "authority only");
-        ingestOn(follower, FOLLOWER_NODE, 0x52000000 + i, "follower only");
+        ingestOn(provider, PROVIDER_NODE, 0x51000000 + i, "provider only");
+        ingestOn(learner, LEARNER_NODE, 0x52000000 + i, "learner only");
     }
 
     // First advert: equal counts, so the sketch is tried; 100 differences do not fit 48 slots.
     meshtastic_MeshPacket advert;
     TEST_ASSERT_TRUE(buildWindowAdvertFromDir(dirA, true, advert));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> listRequest = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listRequest.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST,
                       decodeSfpp(listRequest[0]).sfpp_message_type);
-    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*follower).sketchSkips());
+    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*learner).sketchSkips());
 
-    // The listing records the difference with the authority.
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listRequest[0]));
+    // The listing records the difference with the provider.
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listRequest[0]));
     for (int i = 0; i < 8; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
     takeSent();
 
     // The next advert skips the decode; the holes the listing noted are already being fetched, so no
     // second listing is asked for.
     Time::setTestMillis(Time::getMillis() + 16 * 60 * 1000);
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce();
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
     takeSent();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*follower).sketchSkips());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*learner).sketchSkips());
     TEST_ASSERT_EQUAL_UINT32(
-        0, countType(stepPuller(follower, FOLLOWER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST));
+        0, countType(stepPuller(learner, LEARNER_NODE), meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST));
 }
 
 // Objects missing from several content buckets converge from one whole-window advert and listing.
@@ -4309,7 +4307,7 @@ void test_whole_window_listing_converges()
     ingestIntoBucket(kLowBucket, 2);
     ingestIntoBucket(kBucket, 2);
     ingestIntoBucket(kHighBucket, 2);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteIngested(dirB, 1));
     TEST_ASSERT_TRUE(deleteIngested(dirB, 4));
     TEST_ASSERT_TRUE(deleteIngested(dirB, 6));
@@ -4335,20 +4333,20 @@ void test_whole_window_listing_splits_past_eight_frames()
                              "  MaxIdsPerFrame: 4\n";
     TEST_ASSERT_TRUE(loadSfppYaml(yaml));
 
-    ingestAuthority(40);
-    buildFollowerFromCopy();
+    ingestProvider(40);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
 
     std::vector<meshtastic_MeshPacket> provides;
     for (uint32_t i = 0; i < 60 && provides.size() < 10; i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 provides.push_back(out);
         }
@@ -4360,14 +4358,14 @@ void test_whole_window_listing_splits_past_eight_frames()
         const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(provide);
         TEST_ASSERT_EQUAL_UINT32(10, msg.sr_frame >> 8);
         TEST_ASSERT_EQUAL_UINT32(0, msg.bucket); // no bucket on the wire
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provide));
         listed += msg.sr_short_ids_count;
     }
     TEST_ASSERT_EQUAL_UINT(40, listed);
 
     uint32_t itemFrames = 0;
     uint32_t requested = 0;
-    for (const auto &out : stepPullerTicks(follower, FOLLOWER_NODE, 10)) { // one per pacer slot
+    for (const auto &out : stepPullerTicks(learner, LEARNER_NODE, 10)) { // one per pacer slot
         const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(out);
         if (msg.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
             continue;
@@ -4382,20 +4380,20 @@ void test_whole_window_listing_splits_past_eight_frames()
 // be dropped once it is larger than one frame.
 void test_whole_window_pull_past_forty_ids_converges()
 {
-    ingestAuthority(60);
-    buildFollowerFromCopy();
+    ingestProvider(60);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
 
     std::vector<meshtastic_MeshPacket> provides;
     for (uint32_t i = 0; i < 60 && provides.size() < 2; i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 provides.push_back(out);
         }
@@ -4404,18 +4402,18 @@ void test_whole_window_pull_past_forty_ids_converges()
 
     uint32_t listed = 0;
     for (const auto &provide : provides) {
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provide));
         listed += decodeSfpp(provide).sr_short_ids_count;
     }
     TEST_ASSERT_EQUAL_UINT(60, listed);
 
-    std::vector<meshtastic_MeshPacket> itemRequests = stepPullerTicks(follower, FOLLOWER_NODE, 2); // 40, then 20
+    std::vector<meshtastic_MeshPacket> itemRequests = stepPullerTicks(learner, LEARNER_NODE, 2); // 40, then 20
     TEST_ASSERT_EQUAL_UINT(2, itemRequests.size());
     uint32_t requested = 0;
     for (const auto &request : itemRequests) {
         TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request).sfpp_message_type);
         requested += decodeSfpp(request).sr_short_ids_count;
-        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
     }
     TEST_ASSERT_EQUAL_UINT(60, requested);
 
@@ -4424,13 +4422,13 @@ void test_whole_window_pull_past_forty_ids_converges()
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 1000 && frames < 60; guard++) {
         Time::setTestMillis(Time::getMillis() + 2000);
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        myNodeInfo.my_node_num = PROVIDER_NODE;
         testRouter->sent.clear();
-        authority->runOnce();
+        provider->runOnce();
         for (const auto &out : takeSent()) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
             frames++;
         }
     }
@@ -4445,7 +4443,7 @@ bool buildLegacyBucketAdvertFromDir(const std::string &dir, uint32_t bucket, mes
     if (!readRoot(dir, root))
         return false;
 
-    sfppsr::BucketSummary summary(4);
+    sfppsr::SetSummary summary(4);
     sqlite3 *db = nullptr;
     if (!openDb(dir, &db))
         return false;
@@ -4472,7 +4470,7 @@ bool buildLegacyBucketAdvertFromDir(const std::string &dir, uint32_t bucket, mes
     msg.message.size = summary.sketch().serializedSize();
 
     out = meshtastic_MeshPacket_init_zero;
-    out.from = AUTHORITY_NODE;
+    out.from = PROVIDER_NODE;
     out.to = NODENUM_BROADCAST;
     out.channel = 0;
     out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
@@ -4485,14 +4483,14 @@ bool buildLegacyBucketAdvertFromDir(const std::string &dir, uint32_t bucket, mes
 // New builds accept only the packed-scope advert; the old per-bucket shape starts no pull.
 void test_old_bucket_advert_is_refused()
 {
-    ingestAuthority(8);
-    buildFollowerFromCopy();
+    ingestProvider(8);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
     meshtastic_MeshPacket advert;
     TEST_ASSERT_TRUE(buildLegacyBucketAdvertFromDir(dirA, kBucket, advert));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 struct MixedWindow {
@@ -4502,14 +4500,14 @@ struct MixedWindow {
     std::vector<meshtastic_MeshPacket> itemRequests;
 };
 
-// The authority covers 48 h, the follower 24 h. The follower lacks every old object and the
-// newest `missingYoung` young ones. Stops after the follower has received the shared listing and
+// The provider covers 48 h, the learner 24 h. The learner lacks every old object and the
+// newest `missingYoung` young ones. Stops after the learner has received the shared listing and
 // turned it into item requests.
 MixedWindow runMixedWindowListing(uint32_t young, uint32_t old, uint32_t missingYoung)
 {
     MixedWindow run;
     portduino_config.sfpp_window_hours = 48;
-    ingestAuthority(young + old);
+    ingestProvider(young + old);
     for (uint32_t i = 0; i < young + old; i++) {
         if (i < young)
             run.youngIds.push_back(ingested[i].id);
@@ -4519,34 +4517,34 @@ MixedWindow runMixedWindowListing(uint32_t young, uint32_t old, uint32_t missing
     for (PacketId id : run.oldIds)
         TEST_ASSERT_TRUE(setStoredAge(dirA, id, 30 * 60 * 60));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    buildFollowerFromCopy();
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    buildLearnerFromCopy();
     for (uint32_t i = 0; i < old; i++)
         TEST_ASSERT_TRUE(deleteIngested(dirB, young + i + 1));
     for (uint32_t i = 0; i < missingYoung; i++)
         TEST_ASSERT_TRUE(deleteIngested(dirB, young - i));
 
-    // The follower's own advert lets the authority learn the requester's 24 h window.
+    // The learner's own advert lets the provider learn the requester's 24 h window.
     portduino_config.sfpp_window_hours = 24;
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    myNodeInfo.my_node_num = LEARNER_NODE;
     testRouter->sent.clear();
-    follower->runOnce();
-    const std::vector<meshtastic_MeshPacket> followerAdverts = takeSent();
+    learner->runOnce();
+    const std::vector<meshtastic_MeshPacket> learnerAdverts = takeSent();
     portduino_config.sfpp_enum_listen_only = true;
-    for (const auto &followerAdvert : followerAdverts)
-        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, followerAdvert));
+    for (const auto &learnerAdvert : learnerAdverts)
+        TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, learnerAdvert));
     portduino_config.sfpp_enum_listen_only = false;
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
 
     // The archive still advertises 48 h and lists the shared 24 h for this requester.
     portduino_config.sfpp_window_hours = 48;
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
     for (uint32_t i = 0; i < 80 && run.provides.empty(); i++) {
-        for (const auto &out : drainAuthorityOne(100)) {
+        for (const auto &out : drainProviderOne(100)) {
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 run.provides.push_back(out);
         }
@@ -4554,12 +4552,12 @@ MixedWindow runMixedWindowListing(uint32_t young, uint32_t old, uint32_t missing
     TEST_ASSERT_FALSE(run.provides.empty());
 
     for (const auto &provide : run.provides)
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provide));
-    run.itemRequests = stepPuller(follower, FOLLOWER_NODE);
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provide));
+    run.itemRequests = stepPuller(learner, LEARNER_NODE);
     return run;
 }
 
-// The listing spans only the interval both sides cover: objects older than the follower's window
+// The listing spans only the interval both sides cover: objects older than the learner's window
 // are not listed, even though the archive still holds them.
 void test_listing_covers_only_the_shared_window()
 {
@@ -4576,22 +4574,22 @@ void test_listing_covers_only_the_shared_window()
 // 30 h row is inside the archive's 48 h window but outside the requester's 24 h share.
 void test_item_request_serves_only_the_shared_window()
 {
-    runMixedWindowListing(4, 2, 1); // authority 48 h, follower 24 h, and the follower's scope cached
+    runMixedWindowListing(4, 2, 1); // provider 48 h, learner 24 h, and the learner's scope cached
 
     const pinsketch::Element oldId = shortIdFor(ingested[4].id, ingested[4].text);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, oldId, 0)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, oldId, 0)));
     uint32_t oldFrames = 0;
     for (uint32_t guard = 0; guard < 20; guard++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 oldFrames++;
     TEST_ASSERT_EQUAL_UINT(0, oldFrames);
 
     const pinsketch::Element youngId = shortIdFor(ingested[0].id, ingested[0].text);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, youngId, 0)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, youngId, 0)));
     uint32_t youngFrames = 0;
     for (uint32_t guard = 0; guard < 20 && youngFrames == 0; guard++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 youngFrames++;
     TEST_ASSERT_EQUAL_UINT(1, youngFrames);
@@ -4606,13 +4604,13 @@ void test_liminal_packet_is_outside_one_side_only()
 
     portduino_config.sfpp_window_hours = 24;
     for (const auto &request : run.itemRequests)
-        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+        TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 200 && frames == 0; guard++) {
-        for (const auto &out : drainAuthorityOne(2000)) {
+        for (const auto &out : drainProviderOne(2000)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
             frames++;
         }
     }
@@ -4641,7 +4639,7 @@ void test_request_drops_holes_past_own_window()
 void test_server_refuses_an_object_past_its_own_window()
 {
     portduino_config.sfpp_window_hours = 1;
-    ingestAuthority(1);
+    ingestProvider(1);
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 2 * 60 * 60));
     const uint32_t id = shortIdFor(ingested[0].id, ingested[0].text);
 
@@ -4649,14 +4647,14 @@ void test_server_refuses_an_object_past_its_own_window()
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest({id}, msg));
 
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER_NODE;
+    mp.to = PROVIDER_NODE;
     mp.channel = 0;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, mp));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 }
 
@@ -4665,14 +4663,14 @@ void test_server_refuses_an_object_past_its_own_window()
 void test_served_age_keeps_the_row_margin()
 {
     constexpr uint32_t kRowMarginS = 3600;
-    ingestAuthority(1);
+    ingestProvider(1);
     TEST_ASSERT_TRUE(execBound(dirA, "update channel_messages set age_margin=? where packet_id=?;", kRowMarginS, ingested[0].id));
     const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id, 0)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, id, 0)));
     uint32_t age = 0;
     for (uint32_t guard = 0; guard < 20 && age == 0; guard++) {
-        for (const auto &out : drainAuthorityOne(2000)) {
+        for (const auto &out : drainProviderOne(2000)) {
             if (typeOf(out) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
             age = sfppframe::decodeAge14((uint16_t)decodeSfpp(out).age);
@@ -4686,24 +4684,24 @@ void test_served_age_keeps_the_row_margin()
 void test_receiver_rejects_age_past_its_own_window()
 {
     portduino_config.sfpp_window_hours = 1;
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteIngested(dirB, 1));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
     std::vector<meshtastic_MeshPacket> provides;
     for (uint32_t i = 0; i < 20 && provides.empty(); i++) {
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 provides.push_back(out);
     }
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
-    TEST_ASSERT_FALSE(stepPuller(follower, FOLLOWER_NODE).empty());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
+    TEST_ASSERT_FALSE(stepPuller(learner, LEARNER_NODE).empty());
 
     const IngestedText &t = ingested[0];
     meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, t.id, t.text, 0));
@@ -4712,14 +4710,14 @@ void test_receiver_rejects_age_past_its_own_window()
                                       false, frames));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-        mp.from = AUTHORITY_NODE;
+        mp.from = PROVIDER_NODE;
         mp.to = NODENUM_BROADCAST;
         mp.channel = 0;
         mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
         mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                      &meshtastic_StoreForwardPlusPlus_msg, &frame);
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
     }
     TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, t.id));
 }
@@ -4730,31 +4728,31 @@ void test_windows_compare_over_the_intersection()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     portduino_config.sfpp_window_hours = 24;
-    ingestAuthority(54);
+    ingestProvider(54);
     for (uint32_t i = 0; i < 50; i++)
         TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[i].id, 30 * 60 * 60));
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT32(4, decodeSfpp(advert).sr_count);
 
-    // The follower holds all 54 rows; decoding over its own 48 h window would exceed the
+    // The learner holds all 54 rows; decoding over its own 48 h window would exceed the
     // advert capacity with the 50 own-only rows and fall back to a listing.
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteIngested(dirB, 54));
 
     portduino_config.sfpp_window_hours = 48;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, requests.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(requests[0]).sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT32(1, decodeSfpp(requests[0]).sr_short_ids_count);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, requests[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, requests[0]));
     uint32_t frames = 0;
     for (uint32_t guard = 0; guard < 200 && frames == 0; guard++) {
-        for (const auto &out : drainAuthorityOne(2000)) {
+        for (const auto &out : drainProviderOne(2000)) {
             if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
             frames++;
         }
     }
@@ -4763,22 +4761,22 @@ void test_windows_compare_over_the_intersection()
 }
 
 // A non-octave configured window is advertised and built over the same quantized span a peer reads
-// back from the scope, so a 25 h sender and a 30 h follower compare the same set.
+// back from the scope, so a 25 h sender and a 30 h learner compare the same set.
 void test_advert_builds_over_the_quantized_scope_window()
 {
     portduino_config.sfpp_window_hours = 25;
-    ingestAuthority(4);
+    ingestProvider(4);
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 26 * 60 * 60));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, 29 * 60 * 60));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, 31 * 60 * 60));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT32(3, decodeSfpp(advert).sr_count);
 
-    buildFollowerFromCopy(); // it holds all four, including the 31 h row
+    buildLearnerFromCopy(); // it holds all four, including the 31 h row
     portduino_config.sfpp_window_hours = 30;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // With the clock off the quantum, the compared interval is [cut - W + margin, cut - margin], the cut
@@ -4793,7 +4791,7 @@ void test_window_edges_follow_the_quantum_and_margin()
     constexpr uint32_t WINDOW = 24 * 60 * 60;
     setTestEpoch(TEST_EPOCH + HOUR_OFFSET);
     portduino_config.sfpp_window_hours = 24;
-    ingestAuthority(5);
+    ingestProvider(5);
 
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, QUANTUM_OFFSET + MARGIN - 1));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, QUANTUM_OFFSET + MARGIN + 1)); // a whole-hour cut drops it
@@ -4802,14 +4800,14 @@ void test_window_edges_follow_the_quantum_and_margin()
     TEST_ASSERT_TRUE(
         setStoredAge(dirA, ingested[4].id, QUANTUM_OFFSET + WINDOW - 2 * MARGIN - 100)); // a relative window drops it
 
-    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus advert = decodeSfpp(runProviderOnce());
     TEST_ASSERT_EQUAL_UINT32(3, advert.sr_count);
 
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    sfppsr::BucketSummary expected(8);
-    TEST_ASSERT_TRUE(sfppHarness(*authority).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, QUANTUM_OFFSET + WINDOW - MARGIN,
-                                                               QUANTUM_OFFSET + MARGIN, expected));
+    sfppsr::SetSummary expected(8);
+    TEST_ASSERT_TRUE(sfppHarness(*provider).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, QUANTUM_OFFSET + WINDOW - MARGIN,
+                                                                       QUANTUM_OFFSET + MARGIN, expected));
     TEST_ASSERT_EQUAL_UINT32(expected.count(), advert.sr_count);
     TEST_ASSERT_EQUAL_UINT64(expected.checksum(), advert.sr_checksum);
 }
@@ -4826,30 +4824,30 @@ void test_row_stamp_is_utc_not_local_time()
 
     meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "utc stamp", 0);
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(mp, &enc));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(mp, &enc));
 
     TEST_ASSERT_EQUAL_UINT32(utc, storedRxTime(dirA, BASE_ID));
 }
 
 // An advert sent just before a quantum edge and heard just after it names the previous quantum's set;
-// a follower holding the same rows matches it one quantum back instead of pulling. The edge is also an
+// a learner holding the same rows matches it one quantum back instead of pulling. The edge is also an
 // hour edge, where a whole-hour cut would see the fresh row jump in.
 void test_advert_across_a_quantum_edge_still_matches()
 {
     setTestEpoch(TEST_EPOCH + 3590);
-    ingestAuthority(3);
+    ingestProvider(3);
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 300));  // too fresh for the sender's cut
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 900));  // inside on both sides
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, 2000)); // inside on both sides
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(advert).sr_count);
 
-    buildFollowerFromCopy();
-    setTestEpoch(TEST_EPOCH + 3610); // the next quantum: the fresh row is now inside the follower's own cut
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).ledger().size());
+    buildLearnerFromCopy();
+    setTestEpoch(TEST_EPOCH + 3610); // the next quantum: the fresh row is now inside the learner's own cut
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
 }
 
 // --- row cap ---
@@ -4858,9 +4856,9 @@ void test_advert_across_a_quantum_edge_still_matches()
 void test_store_size_declares_the_cap()
 {
     TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 2)));
-    ingestAuthority(4);
+    ingestProvider(4);
 
-    const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(runAuthorityOnce());
+    const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(runProviderOnce());
     sfppsr::Advert advert;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(msg, advert));
     TEST_ASSERT_EQUAL_UINT16(2, advert.storeScope.storeSize);
@@ -4871,41 +4869,41 @@ void test_store_size_declares_the_cap()
 void test_tombstone_suppresses_a_request()
 {
     TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 0)));
-    ingestAuthority(4);
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    buildFollowerFromCopy();
+    ingestProvider(4);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    buildLearnerFromCopy();
 
     TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirB, 2)));
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    myNodeInfo.my_node_num = LEARNER_NODE;
     testRouter->sent.clear();
-    follower->runOnce();
+    learner->runOnce();
     takeSent();
     TEST_ASSERT_EQUAL_UINT32(2, readStore(dirB).count);
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // An item frame naming a settled hash is refused rather than resurrecting the evicted row.
 void test_resurrection_is_suppressed()
 {
     TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirA, 0)));
-    ingestAuthority(4);
+    ingestProvider(4);
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
 
     TEST_ASSERT_TRUE(loadSfppYaml(sfppYamlWithRowCap(dirB, 2)));
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
+    myNodeInfo.my_node_num = LEARNER_NODE;
     testRouter->sent.clear();
-    follower->runOnce();
+    learner->runOnce();
     takeSent();
     TEST_ASSERT_EQUAL_UINT32(2, readStore(dirB).count);
 
     const IngestedText &evicted = ingested[0];
     const uint32_t id = shortIdFor(evicted.id, evicted.text);
     const meshtastic_MeshPacket page = buildWholeWindowListingPage(root, {(pinsketch::Element)id}, 0, 1, 0, 1);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, page));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, page));
     takeSent();
 
     meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, evicted.id, evicted.text, 0));
@@ -4914,14 +4912,14 @@ void test_resurrection_is_suppressed()
                                       TEST_AGE_S, false, frames));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-        mp.from = AUTHORITY_NODE;
+        mp.from = PROVIDER_NODE;
         mp.to = NODENUM_BROADCAST;
         mp.channel = 0;
         mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
         mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                      &meshtastic_StoreForwardPlusPlus_msg, &frame);
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, mp));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
     }
     TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, evicted.id));
 }
@@ -4946,12 +4944,12 @@ void test_row_cap_config_round_trips()
 void test_null_airtime_leaves_sfpp_ungated()
 {
     TEST_ASSERT_NULL(airTime);
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
-    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
 }
@@ -4959,19 +4957,19 @@ void test_null_airtime_leaves_sfpp_ungated()
 // Below the polite threshold an advert still goes out.
 void test_advert_sends_below_the_polite_threshold()
 {
-    ingestAuthority(2);
+    ingestProvider(2);
     setChannelUtil(20);
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runAuthorityOnce()).sfpp_message_type);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runProviderOnce()).sfpp_message_type);
 }
 
 // Between 25% and 40% the polite check blocks an advert even though the 40% send gate would pass.
 void test_advert_blocked_between_polite_and_send_thresholds()
 {
-    ingestAuthority(2);
+    ingestProvider(2);
     setChannelUtil(30);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 }
 
@@ -4980,26 +4978,26 @@ void test_advert_blocked_between_polite_and_send_thresholds()
 void test_refused_advert_is_retried_soon()
 {
     portduino_config.sfpp_enum_interval = 10;
-    ingestAuthority(2);
+    ingestProvider(2);
     setChannelUtil(30);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    TEST_ASSERT_EQUAL_INT32(60 * 1000, authority->runOnce());
+    TEST_ASSERT_EQUAL_INT32(60 * 1000, provider->runOnce());
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
     setChannelUtil(20);
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runAuthorityOnce()).sfpp_message_type);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runProviderOnce()).sfpp_message_type);
 }
 
 // A serve send between 25% and 40% goes out; only the polite advert check is narrower.
 void test_serve_send_allowed_between_polite_and_send_thresholds()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     setChannelUtil(30);
-    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
 }
@@ -5007,30 +5005,30 @@ void test_serve_send_allowed_between_polite_and_send_thresholds()
 // Above 40% no advert is sent; clearing the window lets the next tick send one.
 void test_advert_blocked_above_the_send_threshold()
 {
-    ingestAuthority(2);
+    ingestProvider(2);
     setChannelUtil(45);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     setChannelUtil(20);
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runAuthorityOnce()).sfpp_message_type);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, decodeSfpp(runProviderOnce()).sfpp_message_type);
 }
 
 // A queued item frame is held above 40% and goes out once the channel clears.
 void test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     setChannelUtil(45);
-    TEST_ASSERT_EQUAL_UINT(0, drainAuthorityOne(2000).size());
+    TEST_ASSERT_EQUAL_UINT(0, drainProviderOne(2000).size());
 
     setChannelUtil(20);
-    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, decodeSfpp(sent[0]).sfpp_message_type);
 }
@@ -5040,21 +5038,21 @@ void test_serve_queue_holds_above_the_send_threshold_and_sends_when_it_clears()
 void test_refused_serve_send_does_not_consume_the_serve_window()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     setChannelUtil(45);
     for (uint32_t i = 0; i < 40; i++) {
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME,
                                   decodeSfpp(out).sfpp_message_type);
     }
 
     setChannelUtil(20);
     uint32_t frames = 0;
-    for (const auto &out : drainAuthorityOne(100))
+    for (const auto &out : drainProviderOne(100))
         if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
             frames++;
     TEST_ASSERT_EQUAL_UINT32(1, frames);
@@ -5071,105 +5069,105 @@ meshtastic_StoreForwardPlusPlus_SFPP_message_type typeOf(const meshtastic_MeshPa
     return decodeSfpp(p).sfpp_message_type;
 }
 
-// The follower lacks the authority's newest `missing` texts and has heard its advert.
-void followerHearsAdvertMissing(uint32_t total, uint32_t missing, uint8_t root[SFPP_HASH_SIZE])
+// The learner lacks the provider's newest `missing` texts and has heard its advert.
+void learnerHearsAdvertMissing(uint32_t total, uint32_t missing, uint8_t root[SFPP_HASH_SIZE])
 {
-    ingestAuthority(total);
-    buildFollowerFromCopy();
+    ingestProvider(total);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, missing));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
 }
 
-// A mismatching advert notes a listing hole and sends nothing; the follower's own tick asks.
+// A mismatching advert notes a listing hole and sends nothing; the learner's own tick asks.
 void test_advert_does_not_launch_a_request()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
+    learnerHearsAdvertMissing(5, 2, root);
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, kListingHole);
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, kListingHole);
     TEST_ASSERT_NOT_NULL(hole);
-    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, hole->sources[0].peer);
+    TEST_ASSERT_EQUAL_UINT32(PROVIDER_NODE, hole->sources[0].peer);
 
-    std::vector<meshtastic_MeshPacket> pulls = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> pulls = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, pulls.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, typeOf(pulls[0]));
-    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, decodeSfpp(pulls[0]).encapsulated_to);
+    TEST_ASSERT_EQUAL_UINT32(PROVIDER_NODE, decodeSfpp(pulls[0]).encapsulated_to);
 }
 
 // Only a due hole sends: a request that stalls backs off, and nothing goes out until it ends.
 void test_ledger_launches_only_a_due_hole()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    learnerHearsAdvertMissing(5, 2, root);
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
 
     // The listing never arrives: past the progress deadline the request fails and backs off 30 s.
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 170 * 1000).size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, sfppHarness(*follower).ledger().find(root, kListingHole)->state);
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 20 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 170 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, sfppHarness(*learner).ledger().find(root, kListingHole)->state);
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 20 * 1000).size());
 
-    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE, 10 * 1000);
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(learner, LEARNER_NODE, 10 * 1000);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, typeOf(retry[0]));
-    TEST_ASSERT_EQUAL_UINT(2, sfppHarness(*follower).ledger().find(root, kListingHole)->attempts);
+    TEST_ASSERT_EQUAL_UINT(2, sfppHarness(*learner).ledger().find(root, kListingHole)->attempts);
 }
 
 // Adverts heard during a backoff neither send nor reset it.
 void test_backoff_survives_repeated_adverts()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size()); // failed, 30 s backoff
-    const uint32_t retryAt = sfppHarness(*follower).ledger().find(root, kListingHole)->nextRetryMs;
+    learnerHearsAdvertMissing(5, 2, root);
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 60 * 1000).size()); // failed, 30 s backoff
+    const uint32_t retryAt = sfppHarness(*learner).ledger().find(root, kListingHole)->nextRetryMs;
 
     for (int i = 0; i < 5; i++) {
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
         TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-        TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 4000).size());
+        TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 4000).size());
     }
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, kListingHole);
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, kListingHole);
     TEST_ASSERT_EQUAL_UINT32(retryAt, hole->nextRetryMs);
     TEST_ASSERT_EQUAL_UINT(1, hole->attempts);
     TEST_ASSERT_EQUAL_UINT(1, hole->sources.size());
 }
 
 // An item request that goes quiet part way keeps what arrived; after the backoff the ledger asks
-// for the rest only, and the follower converges.
+// for the rest only, and the learner converges.
 void test_stalled_exchange_suspends_and_resumes_with_frames()
 {
-    ingestAuthority(6);
-    buildFollowerFromCopy();
+    ingestProvider(6);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
     const uint32_t before = readBucket(dirB, kBucket).count;
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     // One frame arrives; the rest are lost.
     bool deliveredOne = false;
     for (int i = 0; i < 16; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (!deliveredOne && typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 deliveredOne = true;
             }
     TEST_ASSERT_TRUE(deliveredOne);
     TEST_ASSERT_EQUAL_UINT32(before + 1, readBucket(dirB, kBucket).count);
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 360 * 1000).size()); // stalled, backing off
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_EQUAL_UINT(3, sfppHarness(*follower).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 360 * 1000).size()); // stalled, backing off
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(3, sfppHarness(*learner).ledger().size());
     TEST_ASSERT_EQUAL_UINT32(before + 1, readBucket(dirB, kBucket).count); // kept, not abandoned
 
-    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE, 30 * 1000);
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(learner, LEARNER_NODE, 30 * 1000);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(retry[0]));
     TEST_ASSERT_EQUAL_UINT(3, decodeSfpp(retry[0]).sr_short_ids_count);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, retry[0]));
-    TEST_ASSERT_EQUAL_UINT(3, drainItemFramesToFollower(3));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, retry[0]));
+    TEST_ASSERT_EQUAL_UINT(3, drainItemFramesToLearner(3));
     assertConverged();
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
 }
 
 // A source that never answers is asked again and again under the backoff; the hole goes only
@@ -5178,15 +5176,15 @@ void test_hole_is_dropped_only_past_the_window()
 {
     portduino_config.sfpp_window_hours = 1;
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
+    learnerHearsAdvertMissing(5, 2, root);
     uint32_t requests = 0;
     for (int minute = 0; minute < 58; minute += 2)
-        requests += (uint32_t)stepPuller(follower, FOLLOWER_NODE, 2 * 60 * 1000).size();
+        requests += (uint32_t)stepPuller(learner, LEARNER_NODE, 2 * 60 * 1000).size();
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(4, requests);
-    TEST_ASSERT_NOT_NULL(sfppHarness(*follower).ledger().find(root, kListingHole));
+    TEST_ASSERT_NOT_NULL(sfppHarness(*learner).ledger().find(root, kListingHole));
 
-    stepPuller(follower, FOLLOWER_NODE, 4 * 60 * 1000);
-    TEST_ASSERT_NULL(sfppHarness(*follower).ledger().find(root, kListingHole));
+    stepPuller(learner, LEARNER_NODE, 4 * 60 * 1000);
+    TEST_ASSERT_NULL(sfppHarness(*learner).ledger().find(root, kListingHole));
 }
 
 // PullRetry is gone from the config: a lone silent source is asked a bounded number of times and
@@ -5194,15 +5192,15 @@ void test_hole_is_dropped_only_past_the_window()
 void test_pull_retry_option_and_park_are_gone()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
+    learnerHearsAdvertMissing(5, 2, root);
     // Backoffs double to the 2 h cap; a sole source is struck and the hole quarantined after its
     // bounded attempts, so no request goes out afterwards.
     uint32_t requests = 0;
     for (int tick = 0; tick < 72; tick++)
-        requests += (uint32_t)stepPuller(follower, FOLLOWER_NODE, 10 * 60 * 1000).size();
+        requests += (uint32_t)stepPuller(learner, LEARNER_NODE, 10 * 60 * 1000).size();
     TEST_ASSERT_EQUAL_UINT32(sfppledger::HoleLedger::kSoleSourceAttempts, requests);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, kListingHole));
-    TEST_ASSERT_EQUAL_UINT(requests, sfppHarness(*follower).ledger().find(root, kListingHole)->attempts);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, kListingHole));
+    TEST_ASSERT_EQUAL_UINT(requests, sfppHarness(*learner).ledger().find(root, kListingHole)->attempts);
 
     TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n"
                                   "  Enabled: true\n"
@@ -5214,30 +5212,30 @@ void test_pull_retry_option_and_park_are_gone()
 // further source for a hole this archive already has.
 void test_overheard_listing_opens_no_hole()
 {
-    ingestAuthority(6);
-    buildFollowerFromCopy();
-    buildSecondFollowerFromCopy();
+    ingestProvider(6);
+    buildLearnerFromCopy();
+    buildSecondLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
     TEST_ASSERT_TRUE(deleteNewest(dirC, kBucket, 3));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> listingRequest = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> listingRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listingRequest.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequest[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequest[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
-    TEST_ASSERT_TRUE(deliver(follower2, FOLLOWER2_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, provides[0]));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower2).ledger().size());
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower2, FOLLOWER2_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner2).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size());
 }
 
 // One forged listing page from a sender nobody asked opens no hole.
 void test_forged_listing_page_opens_no_hole()
 {
-    ingestAuthority(2);
-    buildFollowerFromCopy();
+    ingestProvider(2);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirB, root));
     std::vector<pinsketch::Element> ids;
@@ -5245,25 +5243,25 @@ void test_forged_listing_page_opens_no_hole()
         ids.push_back(0x5A000000 + i);
     meshtastic_MeshPacket page = buildWholeWindowListingPage(root, ids, 0, ids.size(), 0, 1);
     page.from = UNKNOWN_NODE;
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, page));
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).ledger().size());
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, page));
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // A refusal at the utilisation gate is not an attempt: the hole stays due and keeps its count.
 void test_gate_refusal_is_not_an_attempt()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    sfppHarness(*follower).refusePulls(2);
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, kListingHole);
+    learnerHearsAdvertMissing(5, 2, root);
+    sfppHarness(*learner).refusePulls(2);
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, kListingHole);
     TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
 
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().find(root, kListingHole)->attempts);
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().find(root, kListingHole)->attempts);
 }
 
 // A pull the radio refuses to send is not an attempt either: nothing stays in flight, the hole is
@@ -5271,60 +5269,60 @@ void test_gate_refusal_is_not_an_attempt()
 void test_refused_pull_send_is_not_an_attempt()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    const uint8_t budget = sfppHarness(*follower).ledger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis());
+    learnerHearsAdvertMissing(5, 2, root);
+    const uint8_t budget = sfppHarness(*learner).ledger().peerBudgetLeft(PROVIDER_NODE, Time::getMillis());
     testRouter->rejectNext = 1;
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
     TEST_ASSERT_EQUAL_UINT(1, testRouter->rejected);
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, kListingHole);
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, kListingHole);
     TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
-    TEST_ASSERT_EQUAL_UINT8(budget, sfppHarness(*follower).ledger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
+    TEST_ASSERT_EQUAL_UINT8(budget, sfppHarness(*learner).ledger().peerBudgetLeft(PROVIDER_NODE, Time::getMillis()));
 
-    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().find(root, kListingHole)->attempts);
-    TEST_ASSERT_EQUAL_UINT8(budget - 1, sfppHarness(*follower).ledger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().find(root, kListingHole)->attempts);
+    TEST_ASSERT_EQUAL_UINT8(budget - 1, sfppHarness(*learner).ledger().peerBudgetLeft(PROVIDER_NODE, Time::getMillis()));
 }
 
 // A shared set too large to probe for a hidden collision is quarantined at once: the listing
 // sends no item requests, and the same advert again starts nothing.
 void test_oversized_collision_probe_is_quarantined()
 {
-    ingestAuthority(70);
-    buildFollowerFromCopy();
+    ingestProvider(70);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    // A second object behind one of the authority's short IDs, held only here: lists agree, checksums cannot.
+    // A second object behind one of the provider's short IDs, held only here: lists agree, checksums cannot.
     TEST_ASSERT_TRUE(insertExtraRow(dirB, shortIdFor(ingested[0].id, ingested[0].text)));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
     for (int i = 0; i < 8; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (decodeSfpp(out).sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
 
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, kListingHole));
-    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, kListingHole));
+    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(learner, LEARNER_NODE, 3).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(learner, LEARNER_NODE, 3).size());
 
     // A changed peer summary is a new difference: the listing hole revives once.
-    ingestAuthority(1);
-    const meshtastic_MeshPacket changed = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, changed));
-    std::vector<meshtastic_MeshPacket> revived = stepPuller(follower, FOLLOWER_NODE);
+    ingestProvider(1);
+    const meshtastic_MeshPacket changed = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, changed));
+    std::vector<meshtastic_MeshPacket> revived = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, revived.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(revived[0]).sfpp_message_type);
 
     // The same changed summary is absorbed; the revival happens once.
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, changed));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, changed));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 60 * 1000).size());
 }
 
 // An item request the radio refuses releases every hole it carried: none stays in flight and none
@@ -5332,24 +5330,25 @@ void test_oversized_collision_probe_is_quarantined()
 void test_refused_item_request_releases_every_hole()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    learnerHearsAdvertMissing(5, 2, root);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
 
     testRouter->rejectNext = 1;
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
     for (uint32_t n = 4; n <= 5; n++) {
-        const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, shortIdFor(ingested[n - 1].id, ingested[n - 1].text));
+        const sfppledger::Hole *hole =
+            sfppHarness(*learner).ledger().find(root, shortIdFor(ingested[n - 1].id, ingested[n - 1].text));
         TEST_ASSERT_NOT_NULL(hole);
         TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
         TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
     }
-    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
     TEST_ASSERT_EQUAL_UINT(2, decodeSfpp(retry[0]).sr_short_ids_count);
 }
@@ -5358,27 +5357,28 @@ void test_refused_item_request_releases_every_hole()
 void test_refused_item_request_keeps_the_other_source()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    learnerHearsAdvertMissing(5, 2, root);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
 
     const pinsketch::Element id = shortIdFor(ingested[4].id, ingested[4].text);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, id, FOLLOWER2_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, id, LEARNER2_NODE, 0, Time::getMillis()));
 
     testRouter->rejectNext = 1;
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
     for (uint32_t n = 4; n <= 5; n++) {
-        const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, shortIdFor(ingested[n - 1].id, ingested[n - 1].text));
+        const sfppledger::Hole *hole =
+            sfppHarness(*learner).ledger().find(root, shortIdFor(ingested[n - 1].id, ingested[n - 1].text));
         TEST_ASSERT_NOT_NULL(hole);
         TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
         TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
     }
-    const sfppledger::Hole *two = sfppHarness(*follower).ledger().find(root, id);
+    const sfppledger::Hole *two = sfppHarness(*learner).ledger().find(root, id);
     TEST_ASSERT_NOT_NULL(two);
     TEST_ASSERT_EQUAL_UINT(2, two->sources.size());
     for (const auto &source : two->sources) {
@@ -5392,26 +5392,26 @@ void test_refused_item_request_keeps_the_other_source()
 void test_gate_refuses_a_due_pull_and_it_goes_when_the_channel_clears()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
+    learnerHearsAdvertMissing(5, 2, root);
     setChannelUtil(45);
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, kListingHole);
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, kListingHole);
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_EQUAL_UINT(0, hole->attempts);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Open, hole->state);
 
     setChannelUtil(20);
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().find(root, kListingHole)->attempts);
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().find(root, kListingHole)->attempts);
 }
 
 // A listing's first deadline follows the peer's declared store size, but never past the 255 pages a
 // listing can have, however large a size the advert claims.
 void test_listing_deadline_is_capped_at_the_wire_limit()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
-    sfppsr::BucketSummary summary(4);
+    ingestProvider(1);
+    buildLearnerFromCopy();
+    sfppsr::SetSummary summary(4);
     summary.add(0x1234, 0x5678);
     sfppsr::AdvertScope storeScope;
     storeScope.retentionHours = 48;
@@ -5419,35 +5419,35 @@ void test_listing_deadline_is_capped_at_the_wire_limit()
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, summary, msg));
     meshtastic_MeshPacket advert = meshtastic_MeshPacket_init_zero;
-    advert.from = AUTHORITY_NODE;
+    advert.from = PROVIDER_NODE;
     advert.to = NODENUM_BROADCAST;
     advert.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     advert.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     advert.decoded.payload.size = pb_encode_to_bytes(advert.decoded.payload.bytes, sizeof(advert.decoded.payload.bytes),
                                                      &meshtastic_StoreForwardPlusPlus_msg, &msg);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
 
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
     // 255 pages at the 2 s pace, plus one serve-window pause for each full reply budget.
     TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (255 + 1) * 2000 + 30000 + (255 / kServeReplyFrames) * kServeWindowMs,
-                             sfppHarness(*follower).pullDeadline(0));
+                             sfppHarness(*learner).pullDeadline(0));
 }
 
 // A frame from the source is progress: the next is due two pacer slots (plus airtime slack) after it,
 // so the deadline follows the reply and never moves back.
 void test_a_frame_never_shortens_a_deadline()
 {
-    ingestAuthority(6);
-    buildFollowerFromCopy();
+    ingestProvider(6);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     std::vector<uint32_t> after;
     for (int i = 0; i < 8 && after.size() < 2; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && after.size() < 2) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
-                after.push_back(sfppHarness(*follower).pullDeadline(0));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
+                after.push_back(sfppHarness(*learner).pullDeadline(0));
                 TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * 2000 + 10000, after.back());
             }
     TEST_ASSERT_EQUAL_UINT(2, after.size());
@@ -5458,39 +5458,39 @@ void test_a_frame_never_shortens_a_deadline()
 // queue without spending the serve budget.
 void test_dropped_serve_frame_spends_no_budget()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
-    driveToItemRequest(follower, FOLLOWER_NODE);
-    const size_t used = sfppHarness(*authority).serveWindowUsed();
+    driveToItemRequest(learner, LEARNER_NODE);
+    const size_t used = sfppHarness(*provider).serveWindowUsed();
 
     changePrimaryKey();
     uint32_t frames = 0;
     for (int i = 0; i < 6; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 frames++;
     TEST_ASSERT_EQUAL_UINT32(0, frames);
-    TEST_ASSERT_EQUAL_UINT(used, sfppHarness(*authority).serveWindowUsed());
+    TEST_ASSERT_EQUAL_UINT(used, sfppHarness(*provider).serveWindowUsed());
 }
 
 // A due hole whose root no longer derives from any channel is forgotten, not retried every slot.
 void test_pull_for_a_root_no_longer_served_is_forgotten()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    const uint8_t budget = sfppHarness(*follower).ledger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis());
+    learnerHearsAdvertMissing(5, 2, root);
+    const uint8_t budget = sfppHarness(*learner).ledger().peerBudgetLeft(PROVIDER_NODE, Time::getMillis());
     changePrimaryKey();
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_NULL(sfppHarness(*follower).ledger().find(root, kListingHole));
-    TEST_ASSERT_EQUAL_UINT8(budget, sfppHarness(*follower).ledger().peerBudgetLeft(AUTHORITY_NODE, Time::getMillis()));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_NULL(sfppHarness(*learner).ledger().find(root, kListingHole));
+    TEST_ASSERT_EQUAL_UINT8(budget, sfppHarness(*learner).ledger().peerBudgetLeft(PROVIDER_NODE, Time::getMillis()));
 }
 
 // An advert for one unheld object from a hand-built scope, so a test can choose what it declares.
 meshtastic_MeshPacket advertDeclaring(uint32_t storeSize, uint8_t pacingCode)
 {
-    sfppsr::BucketSummary summary(4);
+    sfppsr::SetSummary summary(4);
     summary.add(0x1234, 0x5678);
     sfppsr::AdvertScope storeScope;
     storeScope.retentionHours = 48;
@@ -5499,7 +5499,7 @@ meshtastic_MeshPacket advertDeclaring(uint32_t storeSize, uint8_t pacingCode)
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(storeScope, summary, msg));
     meshtastic_MeshPacket advert = meshtastic_MeshPacket_init_zero;
-    advert.from = AUTHORITY_NODE;
+    advert.from = PROVIDER_NODE;
     advert.to = NODENUM_BROADCAST;
     advert.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     advert.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
@@ -5511,39 +5511,40 @@ meshtastic_MeshPacket advertDeclaring(uint32_t storeSize, uint8_t pacingCode)
 // A server that declares a slower pace than ours gets a deadline sized to its pace, not ours.
 void test_declared_pacing_lengthens_the_deadline()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advertDeclaring(1, 3))); // 8 s per frame
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000, sfppHarness(*follower).pullDeadline(0)); // one listing page
+    ingestProvider(1);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertDeclaring(1, 3))); // 8 s per frame
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 8000 + 30000,
+                             sfppHarness(*learner).pullDeadline(0)); // one listing page
 }
 
 // Frames a peer sends that answer no pull of ours neither earn a window pause nor lengthen a later
 // request's deadline.
 void test_unsolicited_frames_do_not_lengthen_a_pull_deadline()
 {
-    ingestAuthority(5);
-    buildFollowerFromCopy();
+    ingestProvider(5);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
 
     meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
     msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
     msg.bucket = 1; // not the wire shape: it answers no pull and is dropped unread
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-    p.from = AUTHORITY_NODE;
-    p.to = FOLLOWER_NODE;
+    p.from = PROVIDER_NODE;
+    p.to = LEARNER_NODE;
     p.channel = 0;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     p.decoded.payload.size =
         pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &msg);
     for (int i = 0; i < kServeReplyFrames; i++)
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, p));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    TEST_ASSERT_EQUAL_UINT(1, stepPuller(follower, FOLLOWER_NODE).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    TEST_ASSERT_EQUAL_UINT(1, stepPuller(learner, LEARNER_NODE).size());
     // One listing page, with no pause for the frames that answered nothing.
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 2000 + 30000, sfppHarness(*follower).pullDeadline(0));
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 2000 + 30000, sfppHarness(*learner).pullDeadline(0));
 }
 
 // Listings go out oldest first with each page's youngest age, and a hole starts at that lower bound
@@ -5551,16 +5552,16 @@ void test_unsolicited_frames_do_not_lengthen_a_pull_deadline()
 void test_hole_takes_its_listing_pages_age()
 {
     uint8_t root[SFPP_HASH_SIZE];
-    followerHearsAdvertMissing(5, 2, root);
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    learnerHearsAdvertMissing(5, 2, root);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
     TEST_ASSERT_TRUE(decodeSfpp(provides[0]).age != 0);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
 
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, shortIdFor(ingested[4].id, ingested[4].text));
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, shortIdFor(ingested[4].id, ingested[4].text));
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TEST_AGE_S - kTestAgeSlackS, hole->ageAtSeenS);
 }
@@ -5570,31 +5571,31 @@ void test_hole_takes_its_listing_pages_age()
 void test_advert_request_is_answered_once_per_cooldown()
 {
     portduino_config.sfpp_listing_cooldown_s = 900;
-    ingestAuthority(3);
+    ingestProvider(3);
     meshtastic_StoreForwardPlusPlus req;
     TEST_ASSERT_TRUE(sfppsr::buildAdvertRequest(sfppsr::kTextClass, req));
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-    p.from = FOLLOWER_NODE;
+    p.from = LEARNER_NODE;
     p.to = NODENUM_BROADCAST;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     p.decoded.payload.size =
         pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, p));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // queued for runOnce, not sent by the handler
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
-    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
+    meshtastic_MeshPacket answer = runProviderOnce();
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
-    TEST_ASSERT_FALSE(sfppHarness(*authority).advertAnswerPending());
+    TEST_ASSERT_FALSE(sfppHarness(*provider).advertAnswerPending());
 
-    p.from = FOLLOWER2_NODE;
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
-    TEST_ASSERT_FALSE(sfppHarness(*authority).advertAnswerPending()); // inside the cooldown
+    p.from = LEARNER2_NODE;
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, p));
+    TEST_ASSERT_FALSE(sfppHarness(*provider).advertAnswerPending()); // inside the cooldown
     Time::setTestMillis(Time::getMillis() + 901 * 1000);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
-    meshtastic_MeshPacket again = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, p));
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
+    meshtastic_MeshPacket again = runProviderOnce();
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(again));
 }
 
@@ -5603,7 +5604,7 @@ meshtastic_MeshPacket advertRequestTo(NodeNum to)
     meshtastic_StoreForwardPlusPlus req;
     TEST_ASSERT_TRUE(sfppsr::buildAdvertRequest(sfppsr::kTextClass, req));
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-    p.from = FOLLOWER_NODE;
+    p.from = LEARNER_NODE;
     p.to = to;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
@@ -5630,7 +5631,7 @@ meshtastic_MeshPacket itemRequestTo(NodeNum from, NodeNum to, pinsketch::Element
 // A requested advert goes back on the port its request arrived on, as listings and item replies do.
 void test_advert_request_is_answered_on_its_port()
 {
-    ingestAuthority(3);
+    ingestProvider(3);
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
     const meshtastic_PortNum port = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
 
@@ -5639,11 +5640,11 @@ void test_advert_request_is_answered_on_its_port()
     request.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
     meshtastic_MeshPacket encrypted = request;
     encrypted.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(request, &encrypted));
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(request, &encrypted));
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
 
-    meshtastic_MeshPacket answer = runAuthorityOnce();
+    meshtastic_MeshPacket answer = runProviderOnce();
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
     TEST_ASSERT_EQUAL(port, answer.decoded.portnum);
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
@@ -5653,14 +5654,14 @@ void test_advert_request_is_answered_on_its_port()
 // that overhears it.
 void test_addressed_advert_request_is_answered_only_by_its_archive()
 {
-    ingestAuthority(3);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(FOLLOWER2_NODE)));
+    ingestProvider(3);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advertRequestTo(LEARNER2_NODE)));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_FALSE(sfppHarness(*authority).advertAnswerPending());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(AUTHORITY_NODE)));
+    TEST_ASSERT_FALSE(sfppHarness(*provider).advertAnswerPending());
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advertRequestTo(PROVIDER_NODE)));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
-    meshtastic_MeshPacket answer = runAuthorityOnce();
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
+    meshtastic_MeshPacket answer = runProviderOnce();
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
 }
 
@@ -5668,50 +5669,50 @@ void test_addressed_advert_request_is_answered_only_by_its_archive()
 void test_unanswered_advert_request_leaves_the_cooldown_free()
 {
     portduino_config.sfpp_listing_cooldown_s = 900;
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
 
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce(); // nothing in the window: the answer is dropped, not sent
+    provider->runOnce(); // nothing in the window: the answer is dropped, not sent
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_FALSE(sfppHarness(*authority).advertAnswerPending());
+    TEST_ASSERT_FALSE(sfppHarness(*provider).advertAnswerPending());
 
-    ingestAuthority(2);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
-    meshtastic_MeshPacket answer = runAuthorityOnce();
+    ingestProvider(2);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
+    meshtastic_MeshPacket answer = runProviderOnce();
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answer));
 }
 
 // An advert requested from a receive handler goes on the next tick even with a pull in flight.
 void test_requested_advert_is_not_held_by_a_pull()
 {
-    ingestAuthority(3);
+    ingestProvider(3);
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    runAuthorityOnce(); // the scheduled advert is out of the way
+    runProviderOnce(); // the scheduled advert is out of the way
 
     // A due hole makes runOnce send a request and keep it in flight.
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(sfppHarness(*authority).ledger().noteHole(root, 0x1234, FOLLOWER_NODE, 0, now));
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    TEST_ASSERT_TRUE(sfppHarness(*provider).ledger().noteHole(root, 0x1234, LEARNER_NODE, 0, now));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*authority).pullsInFlight());
+    provider->runOnce();
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*provider).pullsInFlight());
     takeSent(); // consume the request
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advertRequestTo(NODENUM_BROADCAST)));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size()); // the handler itself never sends
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
 
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(sent[0]));
-    TEST_ASSERT_FALSE(sfppHarness(*authority).advertAnswerPending());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*authority).pullsInFlight());
+    TEST_ASSERT_FALSE(sfppHarness(*provider).advertAnswerPending());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*provider).pullsInFlight());
 }
 
 // A requester that drains its queue and asks again keeps the share it already spent in this
@@ -5719,7 +5720,7 @@ void test_requested_advert_is_not_held_by_a_pull()
 void test_churning_requester_cannot_reset_its_share()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(32);
+    ingestProvider(32);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     uint8_t root[SFPP_HASH_SIZE];
@@ -5730,7 +5731,7 @@ void test_churning_requester_cannot_reset_its_share()
         requestOneItemFrom(churner, root, ids[i]);
     uint32_t first = 0;
     for (uint32_t tick = 0; tick < 40 && first < kServeReplyFrames; tick++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == churner)
                 first++;
     TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, first); // the whole window share is spent
@@ -5738,11 +5739,11 @@ void test_churning_requester_cannot_reset_its_share()
     requestOneItemFrom(churner, root, ids[kServeReplyFrames]); // a second burst inside the same window
     uint32_t again = 0;
     for (uint32_t tick = 0; tick < 40; tick++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == churner)
                 again++;
-    TEST_ASSERT_EQUAL_UINT32(0, again);                         // the spent share is not renewed per burst
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*authority).requesterSlots()); // the deferred burst keeps its slot
+    TEST_ASSERT_EQUAL_UINT32(0, again);                                 // the spent share is not renewed per burst
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*provider).requesterSlots()); // the deferred burst keeps its slot
 
     // The next window serves the deferred frame, then a fresh burst gets a fresh share.
     Time::setTestMillis(Time::getMillis() + kServeWindowMs);
@@ -5758,8 +5759,8 @@ void test_over_share_request_is_deferred_and_its_hole_is_not_quarantined()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
     portduino_config.sfpp_max_ids_per_frame = 20;
-    ingestAuthority(30);
-    buildFollowerFromCopy();
+    ingestProvider(30);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
@@ -5767,55 +5768,55 @@ void test_over_share_request_is_deferred_and_its_hole_is_not_quarantined()
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    // The follower's first listing named only these twenty; it spends its whole share on them.
+    // The learner's first listing named only these twenty; it spends its whole share on them.
     for (uint32_t i = 0; i < kServeReplyFrames; i++)
-        TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, ids[i], AUTHORITY_NODE, 0, Time::getMillis()));
+        TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, ids[i], PROVIDER_NODE, 0, Time::getMillis()));
     uint32_t delivered = 0;
     for (uint32_t tick = 0; tick < 80 && delivered < kServeReplyFrames; tick++) {
-        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 100))
+        for (const auto &request : stepPuller(learner, LEARNER_NODE, 100))
             if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
-                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-        for (const auto &out : drainAuthorityOne(100))
+                TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 delivered++;
             }
     }
     TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, delivered);
 
-    // A new listing names ten more while the follower's share is spent: the request is deferred.
+    // A new listing names ten more while the learner's share is spent: the request is deferred.
     for (uint32_t i = kServeReplyFrames; i < ids.size(); i++)
-        TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, ids[i], AUTHORITY_NODE, 0, Time::getMillis()));
-    std::vector<meshtastic_MeshPacket> over = stepPuller(follower, FOLLOWER_NODE, 100);
+        TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, ids[i], PROVIDER_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> over = stepPuller(learner, LEARNER_NODE, 100);
     uint32_t asked = 0;
     for (const auto &request : over)
         if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST) {
             asked++;
-            TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+            TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
         }
     TEST_ASSERT_EQUAL_UINT32(1, asked);
 
-    // Before the window rolls the follower waits rather than retrying into a strike.
+    // Before the window rolls the learner waits rather than retrying into a strike.
     for (uint32_t tick = 0; tick < 10; tick++) {
-        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 50 * 1000))
+        for (const auto &request : stepPuller(learner, LEARNER_NODE, 50 * 1000))
             if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
-                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-        for (const auto &out : drainAuthorityOne(100))
+                TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
+        for (const auto &out : drainProviderOne(100))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(out));
     }
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, ids[kServeReplyFrames]));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, ids[kServeReplyFrames]));
 
     // The next window drains the queued frames and fills the hole without a strike.
     Time::setTestMillis(Time::getMillis() + 200 * 1000);
     uint32_t deferred = 0;
     for (uint32_t tick = 0; tick < 20; tick++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 deferred++;
             }
     TEST_ASSERT_EQUAL_UINT32(ids.size() - kServeReplyFrames, deferred);
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, ids[kServeReplyFrames]));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, ids[kServeReplyFrames]));
 }
 
 // One ID is too small to earn a pause from its own frame count: the deadline must still cover the
@@ -5824,8 +5825,8 @@ void test_one_id_over_share_request_waits_for_the_next_window()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
     portduino_config.sfpp_max_ids_per_frame = 20;
-    ingestAuthority(kServeReplyFrames + 1);
-    buildFollowerFromCopy();
+    ingestProvider(kServeReplyFrames + 1);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
@@ -5834,63 +5835,63 @@ void test_one_id_over_share_request_waits_for_the_next_window()
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
     for (uint32_t i = 0; i < kServeReplyFrames; i++)
-        TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, ids[i], AUTHORITY_NODE, 0, Time::getMillis()));
+        TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, ids[i], PROVIDER_NODE, 0, Time::getMillis()));
     uint32_t delivered = 0;
     for (uint32_t tick = 0; tick < 80 && delivered < kServeReplyFrames; tick++) {
-        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 100))
+        for (const auto &request : stepPuller(learner, LEARNER_NODE, 100))
             if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
-                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-        for (const auto &out : drainAuthorityOne(100))
+                TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 delivered++;
             }
     }
     TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, delivered);
 
     const pinsketch::Element id = ids[kServeReplyFrames];
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, id, AUTHORITY_NODE, 0, Time::getMillis()));
-    std::vector<meshtastic_MeshPacket> over = stepPuller(follower, FOLLOWER_NODE, 100);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, id, PROVIDER_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> over = stepPuller(learner, LEARNER_NODE, 100);
     uint32_t asked = 0;
     for (const auto &request : over)
         if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST) {
             asked++;
-            TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+            TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
         }
     TEST_ASSERT_EQUAL_UINT32(1, asked);
 
     // A one-ID pull would have timed out in about 30 s without the received-frame pause.
     for (uint32_t tick = 0; tick < 10; tick++) {
-        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 50 * 1000))
+        for (const auto &request : stepPuller(learner, LEARNER_NODE, 50 * 1000))
             if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
-                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-        for (const auto &out : drainAuthorityOne(100))
+                TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
+        for (const auto &out : drainProviderOne(100))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(out));
     }
     // The fourth retry lands near 556 s and would fail near 596 s, just before the window rolls.
     for (uint32_t extra = 0; extra < 2; extra++) {
-        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, extra == 0 ? 50 * 1000 : 40 * 1000))
+        for (const auto &request : stepPuller(learner, LEARNER_NODE, extra == 0 ? 50 * 1000 : 40 * 1000))
             if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
-                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-        for (const auto &out : drainAuthorityOne(100))
+                TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
+        for (const auto &out : drainProviderOne(100))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(out));
     }
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, id);
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, id);
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_FALSE(hole->sources[0].struck);
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, id));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, id));
 
     // Just past the window roll, still inside the paused deadline.
     Time::setTestMillis(Time::getMillis() + 20 * 1000);
     uint32_t deferred = 0;
     for (uint32_t tick = 0; tick < 20; tick++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 deferred++;
             }
     TEST_ASSERT_EQUAL_UINT32(1, deferred);
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, id));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, id));
 }
 
 // A source busy serving another requester is still busy with us: its frames to that requester count
@@ -5898,21 +5899,21 @@ void test_one_id_over_share_request_waits_for_the_next_window()
 void test_busy_source_serving_another_requester_still_pauses_the_retry()
 {
     constexpr uint32_t kOtherFrames = kServeReplyFrames;
-    ingestAuthority(kOtherFrames + 2);
-    buildFollowerFromCopy();
+    ingestProvider(kOtherFrames + 2);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const pinsketch::Element ourId = shortIdFor(ingested[kOtherFrames].id, ingested[kOtherFrames].text);
     const pinsketch::Element nextId = shortIdFor(ingested[kOtherFrames + 1].id, ingested[kOtherFrames + 1].text);
 
-    // Create our one-ID pull but keep its request off the authority: its first window belongs to
+    // Create our one-ID pull but keep its request off the provider: its first window belongs to
     // the other requester, whose frames we overhear while this pull is active.
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, ourId, AUTHORITY_NODE, 0, Time::getMillis()));
-    std::vector<meshtastic_MeshPacket> ours = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, ourId, PROVIDER_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> ours = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, ours.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(ours[0]));
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
 
     // The other requester spends the whole reply budget on the first window.
     meshtastic_StoreForwardPlusPlus req;
@@ -5921,28 +5922,28 @@ void test_busy_source_serving_another_requester_still_pauses_the_retry()
         other.push_back(shortIdFor(ingested[i].id, ingested[i].text));
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest(other, req));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER2_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER2_NODE;
+    mp.to = PROVIDER_NODE;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &req);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, mp));
 
     uint32_t heard = 0;
     for (int tick = 0; tick < 2 * kOtherFrames && heard < kOtherFrames; tick++) {
-        for (const auto &out : drainAuthorityOne(2000)) {
+        for (const auto &out : drainProviderOne(2000)) {
             if (typeOf(out) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 continue;
-            TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, out.to);
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out)); // overheard, answers the other requester
+            TEST_ASSERT_EQUAL_UINT32(LEARNER2_NODE, out.to);
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out)); // overheard, answers the other requester
             heard++;
         }
     }
     TEST_ASSERT_EQUAL_UINT32(kOtherFrames, heard);
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
 
-    // The authority then serves our one object, ending the first pull.
+    // The provider then serves our one object, ending the first pull.
     meshtastic_MeshPacket enc =
         makeEncryptedCopy(makeText(SENDER_NODE, ingested[kOtherFrames].id, ingested[kOtherFrames].text, 0));
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
@@ -5950,61 +5951,61 @@ void test_busy_source_serving_another_requester_still_pauses_the_retry()
                                       ingested[kOtherFrames].id, TEST_AGE_S, false, frames));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-        p.from = AUTHORITY_NODE;
-        p.to = FOLLOWER_NODE;
+        p.from = PROVIDER_NODE;
+        p.to = LEARNER_NODE;
         p.channel = 0;
         p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
         p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
                                                     &meshtastic_StoreForwardPlusPlus_msg, &frame);
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, p));
     }
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
 
     // A fresh one-ID request in the same window must wait for that window to roll over.
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, nextId, AUTHORITY_NODE, 0, Time::getMillis()));
-    std::vector<meshtastic_MeshPacket> next = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, nextId, PROVIDER_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> next = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, next.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(next[0]));
-    TEST_ASSERT_GREATER_THAN_UINT32(Time::getMillis() + kServeWindowMs / 2, sfppHarness(*follower).pullDeadline(0));
+    TEST_ASSERT_GREATER_THAN_UINT32(Time::getMillis() + kServeWindowMs / 2, sfppHarness(*learner).pullDeadline(0));
 
     // Ten bare retries would strike the source before the window rolls; the pause outlasts them.
     for (int tick = 0; tick < 10; tick++) {
-        for (const auto &request : stepPuller(follower, FOLLOWER_NODE, 50 * 1000))
+        for (const auto &request : stepPuller(learner, LEARNER_NODE, 50 * 1000))
             if (typeOf(request) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
-                TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request)); // no frame: budget is spent
+                TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request)); // no frame: budget is spent
     }
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, nextId));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, nextId));
 }
 
 // The declared pacing is the drain shared round-robin with the queued requesters; the serve window's
 // pauses are modelled by the requester, not folded into the declaration.
 void test_declared_pacing_counts_queued_requesters()
 {
-    ingestAuthority(3);
-    TEST_ASSERT_EQUAL_UINT32(2000, sfppHarness(*authority).perRequesterIntervalMs()); // the bare 2 s drain
+    ingestProvider(3);
+    TEST_ASSERT_EQUAL_UINT32(2000, sfppHarness(*provider).perRequesterIntervalMs()); // the bare 2 s drain
 
     portduino_config.sfpp_enum_drain_ms = 20000;
-    TEST_ASSERT_EQUAL_UINT32(20000, sfppHarness(*authority).perRequesterIntervalMs());
+    TEST_ASSERT_EQUAL_UINT32(20000, sfppHarness(*provider).perRequesterIntervalMs());
 
     meshtastic_StoreForwardPlusPlus msg;
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest(
         {shortIdFor(ingested[0].id, ingested[0].text), shortIdFor(ingested[1].id, ingested[1].text)}, msg));
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
-    mp.from = FOLLOWER_NODE;
-    mp.to = AUTHORITY_NODE;
+    mp.from = LEARNER_NODE;
+    mp.to = PROVIDER_NODE;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
                                                  &meshtastic_StoreForwardPlusPlus_msg, &msg);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, mp));
-    TEST_ASSERT_EQUAL_UINT32(2 * 20000, sfppHarness(*authority).perRequesterIntervalMs());
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, mp));
+    TEST_ASSERT_EQUAL_UINT32(2 * 20000, sfppHarness(*provider).perRequesterIntervalMs());
 
     // The advert an archive sends while serving declares the shared interval, not the bare drain.
     takeSent();
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, advertRequestTo(NODENUM_BROADCAST)));
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
-    const meshtastic_MeshPacket sentAdvert = runAuthorityOnce();
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
+    const meshtastic_MeshPacket sentAdvert = runProviderOnce();
     sfppsr::Advert advert;
     TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(sentAdvert), advert));
     TEST_ASSERT_EQUAL_UINT8(sfppsr::drainToPacingCode(2 * 20000), advert.storeScope.pacingCode);
@@ -6012,25 +6013,25 @@ void test_declared_pacing_counts_queued_requesters()
 
     // Above the top class the code saturates at 128 s, so the declaration is a lower bound.
     portduino_config.sfpp_enum_drain_ms = 200000;
-    TEST_ASSERT_EQUAL_UINT32(2 * 200000, sfppHarness(*authority).perRequesterIntervalMs());
-    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(sfppHarness(*authority).perRequesterIntervalMs()));
+    TEST_ASSERT_EQUAL_UINT32(2 * 200000, sfppHarness(*provider).perRequesterIntervalMs());
+    TEST_ASSERT_EQUAL_UINT8(7, sfppsr::drainToPacingCode(sfppHarness(*provider).perRequesterIntervalMs()));
 }
 
-// A Strict archive declares signed-only in its advert, and a follower keeps what each peer declared.
+// A Strict archive declares signed-only in its advert, and a learner keeps what each peer declared.
 void test_strict_archive_declares_signed_only()
 {
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestAuthority(2);
-    buildFollowerFromCopy();
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, decodeSfpp(advert).signature_overhead);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
 
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED;
-    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(runAuthorityOnce()).signature_overhead);
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(runProviderOnce()).signature_overhead);
 }
 
 // The peer cache keys a declared scope by peer and root, reports the signature overhead root-blind,
@@ -6039,16 +6040,16 @@ void test_peer_state_cache_window_link_and_ledger_input()
 {
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestAuthority(2);
-    buildFollowerFromCopy();
-    const meshtastic_MeshPacket authorityAdvert = runAuthorityOnce();
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    const meshtastic_MeshPacket providerAdvert = runProviderOnce();
 
     uint8_t root[SFPP_HASH_SIZE] = {0};
     TEST_ASSERT_TRUE(readMappingRoot(dirB, root));
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, authorityAdvert));
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
-    TEST_ASSERT_EQUAL_UINT32(24 * 60 * 60, sfppHarness(*follower).peerWindowS(AUTHORITY_NODE, root));
-    TEST_ASSERT_EQUAL_UINT32(2000, sfppHarness(*follower).peerDrainMs(AUTHORITY_NODE, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, providerAdvert));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
+    TEST_ASSERT_EQUAL_UINT32(24 * 60 * 60, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_EQUAL_UINT32(2000, sfppHarness(*learner).peerDrainMs(PROVIDER_NODE, root));
 
     // A second root for the same peer: the window is per root, the overhead is root-blind.
     uint8_t otherRoot[SFPP_HASH_SIZE];
@@ -6058,21 +6059,21 @@ void test_peer_state_cache_window_link_and_ledger_input()
     otherScope.retentionHours = 12;
     otherScope.windowEighths = 0;
     otherScope.pacingCode = 4;
-    sfppHarness(*follower).rememberPeerScope(AUTHORITY_NODE, otherRoot, otherScope);
-    TEST_ASSERT_EQUAL_UINT32(12 * 60 * 60, sfppHarness(*follower).peerWindowS(AUTHORITY_NODE, otherRoot));
-    TEST_ASSERT_EQUAL_UINT32(16000, sfppHarness(*follower).peerDrainMs(AUTHORITY_NODE, otherRoot));
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
+    sfppHarness(*learner).rememberPeerScope(PROVIDER_NODE, otherRoot, otherScope);
+    TEST_ASSERT_EQUAL_UINT32(12 * 60 * 60, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(16000, sfppHarness(*learner).peerDrainMs(PROVIDER_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
 
     uint32_t windowS = 0;
     uint32_t marginS = 0;
-    sfppHarness(*follower).peerSharedWindow(AUTHORITY_NODE, otherRoot, windowS, marginS);
+    sfppHarness(*learner).peerSharedWindow(PROVIDER_NODE, otherRoot, windowS, marginS);
     const AgeWindow expected = windowAges(SfppClock{}, 12 * 60 * 60, kTimeMarginS);
     TEST_ASSERT_EQUAL_UINT32(expected.windowS, windowS);
     TEST_ASSERT_EQUAL_UINT32(expected.marginS, marginS);
 
-    sfppHarness(*follower).notePeerDifference(AUTHORITY_NODE, otherRoot, 7);
-    TEST_ASSERT_EQUAL_UINT32(7, sfppHarness(*follower).peerDifference(AUTHORITY_NODE, otherRoot));
-    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*follower).peerDifference(AUTHORITY_NODE, root));
+    sfppHarness(*learner).notePeerDifference(PROVIDER_NODE, otherRoot, 7);
+    TEST_ASSERT_EQUAL_UINT32(7, sfppHarness(*learner).peerDifference(PROVIDER_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*learner).peerDifference(PROVIDER_NODE, root));
 
     // Adverts drive the link cadence: a steady peer is rated lossless, one missed gap is not.
     portduino_config.sfpp_enum_listen_only = true;
@@ -6080,54 +6081,54 @@ void test_peer_state_cache_window_link_and_ledger_input()
         uint32_t s;
         NodeNum from;
     };
-    const AdvertAt adverts[] = {{0, AUTHORITY_NODE},    {0, UNKNOWN_NODE},      {600, AUTHORITY_NODE},  {600, UNKNOWN_NODE},
-                                {1200, AUTHORITY_NODE}, {1200, UNKNOWN_NODE},   {1800, AUTHORITY_NODE}, {2400, AUTHORITY_NODE},
-                                {2400, UNKNOWN_NODE},   {3000, AUTHORITY_NODE}, {3000, UNKNOWN_NODE},   {3600, AUTHORITY_NODE},
+    const AdvertAt adverts[] = {{0, PROVIDER_NODE},    {0, UNKNOWN_NODE},     {600, PROVIDER_NODE},  {600, UNKNOWN_NODE},
+                                {1200, PROVIDER_NODE}, {1200, UNKNOWN_NODE},  {1800, PROVIDER_NODE}, {2400, PROVIDER_NODE},
+                                {2400, UNKNOWN_NODE},  {3000, PROVIDER_NODE}, {3000, UNKNOWN_NODE},  {3600, PROVIDER_NODE},
                                 {3600, UNKNOWN_NODE}};
     for (const AdvertAt &at : adverts) {
         Time::setTestMillis(1000 + at.s * 1000);
-        meshtastic_MeshPacket advert = authorityAdvert;
+        meshtastic_MeshPacket advert = providerAdvert;
         advert.from = at.from;
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
     }
-    const sfpplink::PeerLink *steady = sfppHarness(*follower).peerLinks().find(AUTHORITY_NODE);
-    const sfpplink::PeerLink *gapped = sfppHarness(*follower).peerLinks().find(UNKNOWN_NODE);
+    const sfpplink::PeerLink *steady = sfppHarness(*learner).peerLinks().find(PROVIDER_NODE);
+    const sfpplink::PeerLink *gapped = sfppHarness(*learner).peerLinks().find(UNKNOWN_NODE);
     TEST_ASSERT_NOT_NULL(steady);
     TEST_ASSERT_NOT_NULL(gapped);
     TEST_ASSERT_EQUAL_UINT32(600 * 1000, steady->baseIntervalMs);
     TEST_ASSERT_EQUAL_UINT32(600 * 1000, gapped->baseIntervalMs);
     TEST_ASSERT_EQUAL_UINT16(4, steady->inboundSamples);
     TEST_ASSERT_EQUAL_UINT16(4, gapped->inboundSamples);
-    TEST_ASSERT_EQUAL_UINT8(0, sfppHarness(*follower).peerLinks().lossPercent(AUTHORITY_NODE));
-    TEST_ASSERT_EQUAL_UINT8(25, sfppHarness(*follower).peerLinks().lossPercent(UNKNOWN_NODE));
+    TEST_ASSERT_EQUAL_UINT8(0, sfppHarness(*learner).peerLinks().lossPercent(PROVIDER_NODE));
+    TEST_ASSERT_EQUAL_UINT8(25, sfppHarness(*learner).peerLinks().lossPercent(UNKNOWN_NODE));
 
     // The same hole offered by both peers is asked of the lossless one, whichever was added first.
     const uint32_t now = Time::getMillis();
     const pinsketch::Element sharedId = 0x5A5A5A5A;
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, sharedId, UNKNOWN_NODE, 0, now));
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, sharedId, AUTHORITY_NODE, 0, now));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, sharedId, UNKNOWN_NODE, 0, now));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, sharedId, PROVIDER_NODE, 0, now));
     sfppledger::DueRequest due;
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().nextDue(now, due));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().nextDue(now, due));
     TEST_ASSERT_EQUAL_UINT32(sharedId, due.id);
-    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, due.peer);
+    TEST_ASSERT_EQUAL_UINT32(PROVIDER_NODE, due.peer);
 
     // The cache holds sixteen peer/root pairs and forgets the oldest first.
     for (uint32_t i = 0; i < 14; i++) {
         uint8_t syntheticRoot[SFPP_HASH_SIZE];
         for (size_t b = 0; b < sizeof(syntheticRoot); b++)
             syntheticRoot[b] = (uint8_t)(0xC0 + i);
-        sfppHarness(*follower).rememberPeerScope(0x90000000u + i, syntheticRoot, otherScope);
+        sfppHarness(*learner).rememberPeerScope(0x90000000u + i, syntheticRoot, otherScope);
     }
-    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*follower).peerWindowS(AUTHORITY_NODE, root));
-    TEST_ASSERT_EQUAL_UINT32(12 * 60 * 60, sfppHarness(*follower).peerWindowS(AUTHORITY_NODE, otherRoot));
-    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_EQUAL_UINT32(12 * 60 * 60, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
 
     uint8_t lastRoot[SFPP_HASH_SIZE];
     for (size_t b = 0; b < sizeof(lastRoot); b++)
         lastRoot[b] = (uint8_t)(0xE0 + b);
-    sfppHarness(*follower).rememberPeerScope(0x91000000u, lastRoot, otherScope);
-    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*follower).peerWindowS(AUTHORITY_NODE, otherRoot));
-    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
+    sfppHarness(*learner).rememberPeerScope(0x91000000u, lastRoot, otherScope);
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, otherRoot));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
 }
 
 // The module registers the port it sends SF++ on: its own, or the text-compressed port when stealing.
@@ -6180,21 +6181,21 @@ void test_steal_port_modes_want_only_their_ports()
 
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
     p.decoded.portnum = own;
-    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+    TEST_ASSERT_TRUE(provider->wantPacket(&p));
     p.decoded.portnum = stolen;
-    TEST_ASSERT_FALSE(authority->wantPacket(&p));
+    TEST_ASSERT_FALSE(provider->wantPacket(&p));
 
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
     p.decoded.portnum = own;
-    TEST_ASSERT_FALSE(authority->wantPacket(&p));
+    TEST_ASSERT_FALSE(provider->wantPacket(&p));
     p.decoded.portnum = stolen;
-    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+    TEST_ASSERT_TRUE(provider->wantPacket(&p));
 
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
     p.decoded.portnum = own;
-    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+    TEST_ASSERT_TRUE(provider->wantPacket(&p));
     p.decoded.portnum = stolen;
-    TEST_ASSERT_TRUE(authority->wantPacket(&p));
+    TEST_ASSERT_TRUE(provider->wantPacket(&p));
 
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
 }
@@ -6202,7 +6203,7 @@ void test_steal_port_modes_want_only_their_ports()
 // A mode accepts an addressed SF++ frame only on the ports it recognises.
 void test_steal_port_modes_accept_frames_only_on_their_ports()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
     struct Case {
         sfpp_steal_port_mode mode;
@@ -6220,15 +6221,15 @@ void test_steal_port_modes_accept_frames_only_on_their_ports()
     for (const Case &c : cases) {
         portduino_config.sfpp_steal_port = c.mode;
         takeSent();
-        meshtastic_MeshPacket request = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id, 0);
+        meshtastic_MeshPacket request = itemRequestTo(LEARNER_NODE, PROVIDER_NODE, id, 0);
         request.decoded.portnum = c.port;
         request.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
         meshtastic_MeshPacket encrypted = request;
         encrypted.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
-        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(request, &encrypted));
+        myNodeInfo.my_node_num = PROVIDER_NODE;
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(request, &encrypted));
         Time::setTestMillis(Time::getMillis() + 2000);
-        authority->runOnce();
+        provider->runOnce();
         bool served = false;
         for (const auto &p : takeSent())
             served = served || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
@@ -6241,22 +6242,22 @@ void test_steal_port_modes_accept_frames_only_on_their_ports()
 // the way they came, while adverts and unsolicited traffic stay on its own send port.
 void test_aware_replies_on_the_request_port()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
     const meshtastic_PortNum ports[] = {meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP,
                                         meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP};
     for (meshtastic_PortNum port : ports) {
         takeSent();
-        meshtastic_MeshPacket item = itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, id, 0);
+        meshtastic_MeshPacket item = itemRequestTo(LEARNER_NODE, PROVIDER_NODE, id, 0);
         item.decoded.portnum = port;
         item.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
         meshtastic_MeshPacket itemEnc = item;
         itemEnc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
-        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(item, &itemEnc));
+        myNodeInfo.my_node_num = PROVIDER_NODE;
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(item, &itemEnc));
         Time::setTestMillis(Time::getMillis() + 2000);
-        authority->runOnce();
+        provider->runOnce();
         bool itemFrame = false;
         for (const auto &p : takeSent()) {
             if (typeOf(p) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
@@ -6270,8 +6271,8 @@ void test_aware_replies_on_the_request_port()
         meshtastic_StoreForwardPlusPlus listing;
         TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(listing));
         meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
-        req.from = FOLLOWER_NODE;
-        req.to = AUTHORITY_NODE;
+        req.from = LEARNER_NODE;
+        req.to = PROVIDER_NODE;
         req.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
         req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         req.decoded.portnum = port;
@@ -6279,9 +6280,9 @@ void test_aware_replies_on_the_request_port()
                                                       &meshtastic_StoreForwardPlusPlus_msg, &listing);
         meshtastic_MeshPacket reqEnc = req;
         reqEnc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(req, &reqEnc));
+        TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(req, &reqEnc));
         Time::setTestMillis(Time::getMillis() + 2000);
-        authority->runOnce();
+        provider->runOnce();
         bool provide = false;
         for (const auto &p : takeSent()) {
             if (typeOf(p) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
@@ -6298,24 +6299,24 @@ void test_aware_replies_on_the_request_port()
 // SF++ is left alone, never filed or answered.
 void test_aware_leaves_a_non_sfpp_port_7_payload_alone()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
     meshtastic_MeshPacket junk = meshtastic_MeshPacket_init_zero;
-    junk.from = FOLLOWER_NODE;
-    junk.to = AUTHORITY_NODE;
+    junk.from = LEARNER_NODE;
+    junk.to = PROVIDER_NODE;
     junk.id = 0x7A7A;
     junk.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
     junk.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     junk.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
     junk.decoded.payload.size = 8;
     memset(junk.decoded.payload.bytes, 0xFF, junk.decoded.payload.size);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     takeSent();
     meshtastic_MeshPacket encrypted = junk;
     encrypted.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(junk, &encrypted));
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(junk, &encrypted));
     Time::setTestMillis(Time::getMillis() + 2000);
-    authority->runOnce();
+    provider->runOnce();
     for (const auto &p : takeSent())
         TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
     std::vector<pinsketch::Element> held;
@@ -6331,11 +6332,11 @@ void test_recoveredSignedOriginalIsVerified()
     uint8_t priv[32], pub[32];
     crypto->generateKeyPair(pub, priv);
     testNodeDB->installPublicKey(SENDER_NODE, pub);
-    ingestSignedText(authority, SENDER_NODE, BASE_ID, "signed original");
+    ingestSignedText(provider, SENDER_NODE, BASE_ID, "signed original");
 
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
 
     const Exchange exchange = runExchange();
@@ -6347,11 +6348,11 @@ void test_recoveredSignedOriginalIsVerified()
 // attests its own send, not the original's authorship.
 void test_recoveredUnsignedOriginalIsUnsigned()
 {
-    ingestText(authority, SENDER_NODE, BASE_ID, "unsigned original");
+    ingestText(provider, SENDER_NODE, BASE_ID, "unsigned original");
 
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
 
     const Exchange exchange = runExchange();
@@ -6363,13 +6364,13 @@ void test_recoveredUnsignedOriginalIsUnsigned()
 // itself, and an unsigned original stays unsigned even when the frame says it was verified.
 void test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal()
 {
-    ingestText(authority, SENDER_NODE, BASE_ID, "unattested claim");
+    ingestText(provider, SENDER_NODE, BASE_ID, "unattested claim");
 
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "unattested claim", agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
@@ -6378,14 +6379,14 @@ void test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal()
         sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, true, frames));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket frame = meshtastic_MeshPacket_init_zero;
-    frame.from = AUTHORITY_NODE;
+    frame.from = PROVIDER_NODE;
     frame.to = NODENUM_BROADCAST;
     frame.channel = 0;
     frame.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     frame.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     frame.decoded.payload.size = pb_encode_to_bytes(frame.decoded.payload.bytes, sizeof(frame.decoded.payload.bytes),
                                                     &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
 
     TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
 }
@@ -6396,11 +6397,11 @@ void test_recoveredOriginalWithUnknownKeyIsUnverifiable()
 {
     uint8_t priv[32], pub[32];
     crypto->generateKeyPair(pub, priv); // generated but never installed: no authoritative key
-    ingestSignedText(authority, SENDER_NODE, BASE_ID, "keyless original");
+    ingestSignedText(provider, SENDER_NODE, BASE_ID, "keyless original");
 
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
 
     const Exchange exchange = runExchange();
@@ -6416,20 +6417,20 @@ void test_recoveredAeadOriginalIsAead()
     channelFile.channels[0].settings.use_aead = true;
     channels.onConfigChanged();
     TEST_ASSERT_TRUE(channels.isAEADEnabled(0));
-    delete authority;
+    delete provider;
     std::remove(dbFile(dirA).c_str());
     std::remove((dbFile(dirA) + "-journal").c_str());
     portduino_config.sfpp_db_path = dirA + "/";
-    authority = new TestSfppModule();
+    provider = new TestSfppModule();
 
     meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "aead original", agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopyCCM(mp);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, authority->ingest(mp, &enc));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, provider->ingest(mp, &enc));
 
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
 
     const Exchange exchange = runExchange();
@@ -6442,10 +6443,10 @@ void test_strict_receiver_holds_unsigned_recovered()
 {
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestText(authority, SENDER_NODE, BASE_ID, "held unsigned");
+    ingestText(provider, SENDER_NODE, BASE_ID, "held unsigned");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     drainPhoneQueue();
 
@@ -6453,21 +6454,21 @@ void test_strict_receiver_holds_unsigned_recovered()
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
     TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID)); // held_undispensable
     TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
-    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*follower).heldUndispensableCount());
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*learner).heldUndispensableCount());
     TEST_ASSERT_TRUE_MESSAGE(drainPhoneQueue().empty(), "a Strict receiver must not deliver an unsigned recovery");
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // A Compatible receiver has no held state: it delivers a recovered unsigned original as before.
 void test_compatible_receiver_delivers_unsigned_recovered()
 {
-    ingestText(authority, SENDER_NODE, BASE_ID, "compatible unsigned");
+    ingestText(provider, SENDER_NODE, BASE_ID, "compatible unsigned");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     drainPhoneQueue();
 
@@ -6485,12 +6486,12 @@ void test_compatible_receiver_delivers_unsigned_recovered()
 void test_recovered_text_is_served_from_ciphertext_with_no_plaintext_at_rest()
 {
     const std::string text = "recovered from the cipher";
-    ingestText(authority, SENDER_NODE, BASE_ID, text.c_str());
+    ingestText(provider, SENDER_NODE, BASE_ID, text.c_str());
     TEST_ASSERT_FALSE(tableHasColumn(dirA, "channel_messages", "payload"));
     TEST_ASSERT_FALSE(rowHoldsText(dirA, BASE_ID, text));
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     drainPhoneQueue();
 
@@ -6513,23 +6514,23 @@ void test_verified_hole_counts_matched_and_is_not_requested()
     TEST_ASSERT_TRUE(loadSfppYaml(yaml));
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestText(authority, SENDER_NODE, BASE_ID, "verified hole");
+    ingestText(provider, SENDER_NODE, BASE_ID, "verified hole");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     drainPhoneQueue();
 
     const Exchange exchange = runExchange();
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
     TEST_ASSERT_EQUAL_INT(2, storedAuthState(dirB, BASE_ID)); // verified_hole
-    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*follower).verifiedHoleCount());
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*learner).verifiedHoleCount());
     TEST_ASSERT_TRUE(drainPhoneQueue().empty());
     assertConverged((uint32_t)bucket);
 
-    meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
+    meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
 // A held row is upgraded once the same object can be verified, and the verified copy is delivered.
@@ -6539,10 +6540,10 @@ void test_verified_copy_replaces_held_and_is_delivered()
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
     uint8_t priv[32], pub[32];
     crypto->generateKeyPair(pub, priv); // not installed yet: the first recovery cannot be checked
-    const meshtastic_MeshPacket signedMp = ingestSignedText(authority, SENDER_NODE, BASE_ID, "held then verified");
+    const meshtastic_MeshPacket signedMp = ingestSignedText(provider, SENDER_NODE, BASE_ID, "held then verified");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
 
     TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
@@ -6564,7 +6565,7 @@ void test_verified_copy_replaces_held_and_is_delivered()
     frame.decoded.payload.size = pb_encode_to_bytes(frame.decoded.payload.bytes, sizeof(frame.decoded.payload.bytes),
                                                     &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
     drainPhoneQueue();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
 
     TEST_ASSERT_EQUAL_INT(0, storedAuthState(dirB, BASE_ID)); // active
     TEST_ASSERT_EQUAL_INT(kAuthVerified, storedAuthClass(dirB, BASE_ID));
@@ -6578,25 +6579,25 @@ void test_held_object_is_withheld_from_a_signed_only_requester()
 {
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestText(authority, SENDER_NODE, BASE_ID, "withheld held");
+    ingestText(provider, SENDER_NODE, BASE_ID, "withheld held");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
     TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID));
-    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kXeddsaSignatureOverhead, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
 
     TEST_ASSERT_TRUE(
-        deliver(follower, FOLLOWER_NODE, itemRequestTo(AUTHORITY_NODE, FOLLOWER_NODE, shortIdFor(BASE_ID, "withheld held"))));
+        deliver(learner, LEARNER_NODE, itemRequestTo(PROVIDER_NODE, LEARNER_NODE, shortIdFor(BASE_ID, "withheld held"))));
     takeSent();
     Time::setTestMillis(Time::getMillis() + 2000);
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce();
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
     const std::vector<meshtastic_MeshPacket> sent = takeSent();
     for (const auto &p : sent)
         TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
-    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*follower).serveWithheldCount());
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*learner).serveWithheldCount());
 }
 
 // A 0-declaring requester may fetch the held row.
@@ -6604,10 +6605,10 @@ void test_held_object_is_served_to_a_zero_declaring_requester()
 {
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestText(authority, SENDER_NODE, BASE_ID, "served held");
+    ingestText(provider, SENDER_NODE, BASE_ID, "served held");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
     TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID));
@@ -6615,18 +6616,18 @@ void test_held_object_is_served_to_a_zero_declaring_requester()
     // Cache a 0 declaration for the requester while the advert is built under Compatible.
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
-    meshtastic_MeshPacket zeroAdvert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, zeroAdvert));
-    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*follower).peerSignatureOverhead(AUTHORITY_NODE));
+    meshtastic_MeshPacket zeroAdvert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, zeroAdvert));
+    TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*learner).peerSignatureOverhead(PROVIDER_NODE));
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
 
     TEST_ASSERT_TRUE(
-        deliver(follower, FOLLOWER_NODE, itemRequestTo(AUTHORITY_NODE, FOLLOWER_NODE, shortIdFor(BASE_ID, "served held"))));
+        deliver(learner, LEARNER_NODE, itemRequestTo(PROVIDER_NODE, LEARNER_NODE, shortIdFor(BASE_ID, "served held"))));
     takeSent();
     Time::setTestMillis(Time::getMillis() + 2000);
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce();
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
     bool itemFrame = false;
     for (const auto &p : takeSent())
         itemFrame = itemFrame || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
@@ -6640,48 +6641,48 @@ void test_held_object_is_withheld_without_a_cached_declaration()
 {
     config.security.packet_signature_policy =
         meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    ingestText(authority, SENDER_NODE, BASE_ID, "unheard held");
+    ingestText(provider, SENDER_NODE, BASE_ID, "unheard held");
     const int64_t bucket = storedBucket(dirA, BASE_ID);
     TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
-    buildFollowerFromCopy(); // a fresh store, as after a restart: no peer scopes cached
+    buildLearnerFromCopy(); // a fresh store, as after a restart: no peer scopes cached
     TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
     TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
     TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID)); // held_undispensable
-    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*follower).peerSignatureOverhead(FOLLOWER2_NODE));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, sfppHarness(*learner).peerSignatureOverhead(LEARNER2_NODE));
 
     TEST_ASSERT_TRUE(
-        deliver(follower, FOLLOWER_NODE, itemRequestTo(FOLLOWER2_NODE, FOLLOWER_NODE, shortIdFor(BASE_ID, "unheard held"))));
+        deliver(learner, LEARNER_NODE, itemRequestTo(LEARNER2_NODE, LEARNER_NODE, shortIdFor(BASE_ID, "unheard held"))));
     takeSent();
     Time::setTestMillis(Time::getMillis() + 2000);
-    myNodeInfo.my_node_num = FOLLOWER_NODE;
-    follower->runOnce();
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
     for (const auto &p : takeSent())
         TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(p));
-    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*follower).serveWithheldCount());
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*learner).serveWithheldCount());
 }
 
 // Only text is archived so far: a listing or item request for another class is not answered.
 void test_request_for_another_class_is_not_served()
 {
-    ingestAuthority(3);
+    ingestProvider(3);
     for (bool listing : {true, false}) {
         meshtastic_StoreForwardPlusPlus req;
         if (listing)
             TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(req, 67));
         else
             TEST_ASSERT_TRUE(sfppsr::buildItemRequest({shortIdFor(ingested[0].id, ingested[0].text)}, req, 67));
-        req.encapsulated_to = AUTHORITY_NODE;
+        req.encapsulated_to = PROVIDER_NODE;
         meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-        p.from = FOLLOWER_NODE;
-        p.to = listing ? NODENUM_BROADCAST : AUTHORITY_NODE;
+        p.from = LEARNER_NODE;
+        p.to = listing ? NODENUM_BROADCAST : PROVIDER_NODE;
         p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
         p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
                                                     &meshtastic_StoreForwardPlusPlus_msg, &req);
-        TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, p));
+        TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, p));
         uint32_t served = 0;
         for (int i = 0; i < 4; i++)
-            for (const auto &out : drainAuthorityOne(2000))
+            for (const auto &out : drainProviderOne(2000))
                 if (typeOf(out) != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
                     served++;
         TEST_ASSERT_EQUAL_UINT32(0, served);
@@ -6692,17 +6693,17 @@ void test_request_for_another_class_is_not_served()
 // key is struck for that request's IDs; with no other source the hole is quarantined.
 void test_out_of_pull_refusal_does_not_strike_and_a_settled_hole_revives()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
-    driveToItemRequest(follower, FOLLOWER_NODE);
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().size());
+    driveToItemRequest(learner, LEARNER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().size());
     const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text); // the newest was deleted
 
-    // The authority's reply is a text under another key, addressed to us.
+    // The provider's reply is a text under another key, addressed to us.
     meshtastic_MeshPacket foreign = makeText(SENDER_NODE, 0x7300, "poison", agedNow());
     uint8_t cipher[256];
     const size_t len = pb_encode_to_bytes(cipher, sizeof(cipher), &meshtastic_Data_msg, &foreign.decoded);
@@ -6714,46 +6715,46 @@ void test_out_of_pull_refusal_does_not_strike_and_a_settled_hole_revives()
     TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames));
     for (const auto &msg : frames) {
         meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-        p.from = AUTHORITY_NODE;
-        p.to = FOLLOWER_NODE;
+        p.from = PROVIDER_NODE;
+        p.to = LEARNER_NODE;
         p.channel = 0;
         p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
         p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes),
                                                     &meshtastic_StoreForwardPlusPlus_msg, &msg);
-        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, p));
     }
     // A refused object whose short ID was not requested no longer strikes the pull or ends it.
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
 
     // Quarantine the sole source directly to pin the settle and revive below.
-    sfppHarness(*follower).ledger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 60 * 1000).size()); // never asked again
+    sfppHarness(*learner).ledger().strike(root, wantedId, PROVIDER_NODE, Time::getMillis());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 60 * 60 * 1000).size()); // never asked again
 
     // The quarantined ID is settled into the comparison, so the same advert agrees.
     constexpr uint32_t WINDOW_S = 24 * 60 * 60 - 300;
     constexpr uint32_t MARGIN_S = 300;
-    sfppsr::BucketSummary settled(8);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, MARGIN_S, settled));
+    sfppsr::SetSummary settled(8);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, MARGIN_S, settled));
     TEST_ASSERT_EQUAL_UINT32(3, settled.count());
 
-    const meshtastic_MeshPacket again = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, again));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().size()); // no new listing hole
+    const meshtastic_MeshPacket again = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, again));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 60 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().size()); // no new listing hole
 
     // A new source revives the hole once, and the settled entry leaves with it.
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, wantedId, FOLLOWER2_NODE, 0, Time::getMillis()));
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 0).size());
-    sfppsr::BucketSummary revived(8);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, MARGIN_S, revived));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, wantedId, LEARNER2_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 0).size());
+    sfppsr::SetSummary revived(8);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, MARGIN_S, revived));
     TEST_ASSERT_EQUAL_UINT32(2, revived.count());
 
     // Due after the backoff, the revived hole asks the new source exactly once.
-    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE, 60 * 1000);
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(learner, LEARNER_NODE, 60 * 1000);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(retry[0]).sfpp_message_type);
 }
@@ -6763,98 +6764,98 @@ void test_out_of_pull_refusal_does_not_strike_and_a_settled_hole_revives()
 void test_sketch_quarantined_hole_is_folded_into_the_window()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text);
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, request.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, wantedId);
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, wantedId);
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_EQUAL_UINT32(0, hole->ageAtSeenS); // a sketch names an ID, not an age
 
     // A refused object whose short ID was not requested no longer strikes the request; quarantine
     // the sole source directly, which is the state the fold below needs.
-    sfppHarness(*follower).ledger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
+    sfppHarness(*learner).ledger().strike(root, wantedId, PROVIDER_NODE, Time::getMillis());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
 
     // The next tick folds it at its zero age: it must count whatever the window's near edge is.
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 2000).size());
     constexpr uint32_t WINDOW_S = 24 * 60 * 60 - 300;
-    sfppsr::BucketSummary folded(8);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, 300, folded));
+    sfppsr::SetSummary folded(8);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).store().buildWindowSummary(root, SFPP_HASH_SIZE, 8, WINDOW_S, 300, folded));
     TEST_ASSERT_EQUAL_UINT32(3, folded.count());
 
     // The same advert now agrees: no listing and no request.
-    const meshtastic_MeshPacket again = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, again));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().size()); // only the object hole remains
+    const meshtastic_MeshPacket again = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, again));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 60 * 1000).size());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().size()); // only the object hole remains
 }
 
 // A settled hole must not absorb a second, count-neutral difference: the other peer-only object
 // still has to be decoded and requested, not lost behind the one folded ID.
 void test_settled_hole_does_not_hide_a_second_difference()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));               // the follower lacks the newest object
-    ingestOn(follower, FOLLOWER_NODE, 0x61000001, "follower only"); // and holds one the authority lacks
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));            // the learner lacks the newest object
+    ingestOn(learner, LEARNER_NODE, 0x61000001, "learner only"); // and holds one the provider lacks
     const pinsketch::Element holeId = shortIdFor(ingested.back().id, ingested.back().text);
 
     // The listing finds the missing object; leave its item request in flight.
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(listing[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
-    std::vector<meshtastic_MeshPacket> wanted = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
+    std::vector<meshtastic_MeshPacket> wanted = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, wanted.size());
     TEST_ASSERT_TRUE(containsId(listedIds(wanted), holeId));
 
-    // The authority gains a second object the follower lacks while the hole is in flight, so this
+    // The provider gains a second object the learner lacks while the hole is in flight, so this
     // advert starts no listing for it.
-    ingestOn(authority, AUTHORITY_NODE, 0x61000002, "authority only");
-    const pinsketch::Element secondId = shortIdFor(0x61000002, "authority only");
-    const meshtastic_MeshPacket withSecond = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, withSecond));
+    ingestOn(provider, PROVIDER_NODE, 0x61000002, "provider only");
+    const pinsketch::Element secondId = shortIdFor(0x61000002, "provider only");
+    const meshtastic_MeshPacket withSecond = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, withSecond));
 
     // A refused object whose short ID was not requested no longer strikes the request; quarantine
     // the sole source directly, which is the state the fold below needs.
-    sfppHarness(*follower).ledger().strike(root, holeId, AUTHORITY_NODE, Time::getMillis());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, holeId));
+    sfppHarness(*learner).ledger().strike(root, holeId, PROVIDER_NODE, Time::getMillis());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, holeId));
 
     // Folding here would make count and checksum agree and lose the second object, so it must not
     // happen: the local set still has three objects against the peer's four.
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 2000).size());
     constexpr uint32_t WINDOW_S = 24 * 60 * 60 - 300;
-    sfppsr::BucketSummary summary(48);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().buildWindowSummary(root, SFPP_HASH_SIZE, 48, WINDOW_S, 300, summary));
+    sfppsr::SetSummary summary(48);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).store().buildWindowSummary(root, SFPP_HASH_SIZE, 48, WINDOW_S, 300, summary));
     TEST_ASSERT_EQUAL_UINT32(3, summary.count());
 
     // The next advert still differs; the listing names the second object and it is requested.
-    const meshtastic_MeshPacket again = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, again));
-    std::vector<meshtastic_MeshPacket> listAgain = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket again = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, again));
+    std::vector<meshtastic_MeshPacket> listAgain = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listAgain.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(listAgain[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listAgain[0]));
-    std::vector<meshtastic_MeshPacket> provideAgain = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listAgain[0]));
+    std::vector<meshtastic_MeshPacket> provideAgain = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provideAgain.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provideAgain[0]));
-    std::vector<meshtastic_MeshPacket> wantedAgain = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provideAgain[0]));
+    std::vector<meshtastic_MeshPacket> wantedAgain = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, wantedAgain.size());
     TEST_ASSERT_TRUE(containsId(listedIds(wantedAgain), secondId));
 }
@@ -6865,64 +6866,65 @@ void test_quarantined_hole_settles_at_the_shifted_cut()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
     setTestEpoch(TEST_EPOCH + 3590);
-    ingestAuthority(6);
-    // Three old rows are in the sender's window; three fresh ones are only in the follower's later cut.
+    ingestProvider(6);
+    // Three old rows are in the sender's window; three fresh ones are only in the learner's later cut.
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[0].id, 900));
-    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 1000)); // missing at the follower
+    TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[1].id, 1000)); // missing at the learner
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[2].id, 2000));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[3].id, 320));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[4].id, 350));
     TEST_ASSERT_TRUE(setStoredAge(dirA, ingested[5].id, 400));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT32(3, decodeSfpp(advert).sr_count);
 
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteIngested(dirB, 2));
-    setTestEpoch(TEST_EPOCH + 3610); // the follower's own cut is the next quantum
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
+    setTestEpoch(TEST_EPOCH + 3610); // the learner's own cut is the next quantum
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
 
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const pinsketch::Element wantedId = shortIdFor(ingested[1].id, ingested[1].text);
-    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, request.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
     TEST_ASSERT_TRUE(containsId(listedIds(request), wantedId));
 
     // A refused object whose short ID was not requested no longer strikes the request; quarantine
     // the sole source directly, which is the state the settle below needs.
-    sfppHarness(*follower).ledger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
+    sfppHarness(*learner).ledger().strike(root, wantedId, PROVIDER_NODE, Time::getMillis());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
 
     // The settle must fold at the shift the advert matched, not at the tick's unshifted cut.
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 2000).size());
+    TEST_ASSERT_TRUE(
+        sfppHarness(*learner).store().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
 
     // The same advert now agrees: no listing and no request.
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 1000).size());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 60 * 1000).size());
 }
 
 // A summary that was merely unknown is not a changed summary: a first advert does not revive a
 // quarantined listing hole.
 void test_an_unknown_summary_does_not_revive_a_quarantined_listing()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
 
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, kListingHole, AUTHORITY_NODE, 0, now));
-    sfppHarness(*follower).ledger().strike(root, kListingHole, AUTHORITY_NODE, now);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, kListingHole));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, kListingHole, PROVIDER_NODE, 0, now));
+    sfppHarness(*learner).ledger().strike(root, kListingHole, PROVIDER_NODE, now);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, kListingHole));
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce(); // the first advert from this peer
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, kListingHole));
+    const meshtastic_MeshPacket advert = runProviderOnce(); // the first advert from this peer
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, kListingHole));
 }
 
 // A quarantine is not proof an object is gone: a peer that holds it has to reopen the hole and
@@ -6930,27 +6932,28 @@ void test_an_unknown_summary_does_not_revive_a_quarantined_listing()
 void test_a_new_peer_advert_reopens_a_quarantined_hole()
 {
     portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text);
 
-    // The authority's advert opens the hole; strike its only source and let the tick fold it in.
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_NOT_NULL(sfppHarness(*follower).ledger().find(root, wantedId));
-    sfppHarness(*follower).ledger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 2000).size());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
+    // The provider's advert opens the hole; strike its only source and let the tick fold it in.
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_NOT_NULL(sfppHarness(*learner).ledger().find(root, wantedId));
+    sfppHarness(*learner).ledger().strike(root, wantedId, PROVIDER_NODE, Time::getMillis());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE, 2000).size());
+    TEST_ASSERT_TRUE(
+        sfppHarness(*learner).store().hasSettledHole(root, SFPP_HASH_SIZE, wantedId, SfppStore::SettledReason::Quarantined));
 
     // A different archive that holds the object advertises the same set; it must revive the hole.
-    buildSecondFollowerFromCopy();
-    myNodeInfo.my_node_num = FOLLOWER2_NODE;
+    buildSecondLearnerFromCopy();
+    myNodeInfo.my_node_num = LEARNER2_NODE;
     takeSent();
-    follower2->runOnce();
+    learner2->runOnce();
     meshtastic_MeshPacket fromNewPeer = meshtastic_MeshPacket_init_zero;
     bool haveAdvert = false;
     for (const auto &p : takeSent())
@@ -6959,14 +6962,14 @@ void test_a_new_peer_advert_reopens_a_quarantined_hole()
             haveAdvert = true;
         }
     TEST_ASSERT_TRUE(haveAdvert);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, fromNewPeer));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, fromNewPeer));
 
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, wantedId);
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, wantedId);
     TEST_ASSERT_NOT_NULL(hole);
     bool newSource = false;
     for (const auto &source : hole->sources)
-        newSource = newSource || source.peer == FOLLOWER2_NODE;
+        newSource = newSource || source.peer == LEARNER2_NODE;
     TEST_ASSERT_TRUE(newSource);
 }
 
@@ -6974,29 +6977,29 @@ void test_a_new_peer_advert_reopens_a_quarantined_hole()
 // one lossy stretch must not exclude it for good.
 void test_a_listing_from_a_quiet_source_revives_its_object()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
     const pinsketch::Element wantedId = shortIdFor(ingested.back().id, ingested.back().text);
 
     const uint32_t now = Time::getMillis();
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, wantedId, AUTHORITY_NODE, 0, now));
-    sfppHarness(*follower).ledger().strike(root, wantedId, AUTHORITY_NODE, now);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, wantedId, PROVIDER_NODE, 0, now));
+    sfppHarness(*learner).ledger().strike(root, wantedId, PROVIDER_NODE, now);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, typeOf(listing[0]));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    for (const auto &out : drainAuthorityOne(2000))
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    for (const auto &out : drainProviderOne(2000))
         if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
 
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().quarantined(root, wantedId));
-    std::vector<meshtastic_MeshPacket> retry = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, wantedId));
+    std::vector<meshtastic_MeshPacket> retry = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, retry.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(retry[0]));
     TEST_ASSERT_TRUE(containsId(listedIds(retry), wantedId));
@@ -7006,30 +7009,30 @@ void test_a_listing_from_a_quiet_source_revives_its_object()
 // a peer that lacks it must not be told it exists.
 void test_evicted_row_is_not_advertised_and_opens_no_hole()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
-    TEST_ASSERT_TRUE(deleteIngested(dirB, 1)); // the follower never had the oldest text
+    ingestProvider(3);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 1)); // the learner never had the oldest text
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
     portduino_config.sfpp_max_rows = 2;
-    TEST_ASSERT_TRUE(sfppHarness(*authority).store().enforceRowCap(root, SFPP_HASH_SIZE)); // evicts the oldest
+    TEST_ASSERT_TRUE(sfppHarness(*provider).store().enforceRowCap(root, SFPP_HASH_SIZE)); // evicts the oldest
     portduino_config.sfpp_max_rows = 0;
     const uint32_t evicted = shortIdFor(ingested[0].id, ingested[0].text);
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
+    const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL_UINT32(2, decodeSfpp(advert).sr_count);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE).size());
-    TEST_ASSERT_NULL(sfppHarness(*follower).ledger().find(root, evicted));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+    TEST_ASSERT_NULL(sfppHarness(*learner).ledger().find(root, evicted));
 }
 
 // A listing that names a known-but-unadvertised ID still probes the advertised IDs beside it: one
 // known difference must not hide a collision in the rest of the page.
 void test_known_unadvertised_id_does_not_skip_the_advertised_probe()
 {
-    ingestAuthority(4);
-    buildFollowerFromCopy();
+    ingestProvider(4);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
@@ -7037,51 +7040,52 @@ void test_known_unadvertised_id_does_not_skip_the_advertised_probe()
     const pinsketch::Element advertised = shortIdFor(ingested[1].id, ingested[1].text);
 
     portduino_config.sfpp_max_rows = 3;
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().enforceRowCap(root, SFPP_HASH_SIZE)); // one row becomes settled
+    TEST_ASSERT_TRUE(sfppHarness(*learner).store().enforceRowCap(root, SFPP_HASH_SIZE)); // one row becomes settled
     portduino_config.sfpp_max_rows = 0;
     // Make the known set differ from the peer's, inside the window, so the listing reaches the
     // collision check rather than being taken as a new missing object.
     SfppStore::RowTime settledTime;
-    TEST_ASSERT_TRUE(sfppHarness(*follower).store().timeFromAge(TEST_AGE_S, settledTime));
-    sfppHarness(*follower).store().settleHole(root, SFPP_HASH_SIZE, evicted, 0x5EED5EEDULL, SfppStore::SettledReason::Evicted,
-                                     settledTime);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).store().timeFromAge(TEST_AGE_S, settledTime));
+    sfppHarness(*learner).store().settleHole(root, SFPP_HASH_SIZE, evicted, 0x5EED5EEDULL, SfppStore::SettledReason::Evicted,
+                                             settledTime);
 
-    const meshtastic_MeshPacket advert = runAuthorityOnce();
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, advert));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    for (const auto &out : drainAuthorityOne(2000))
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    for (const auto &out : drainProviderOne(2000))
         if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
 
-    TEST_ASSERT_NOT_NULL(sfppHarness(*follower).ledger().find(root, advertised));
-    TEST_ASSERT_NULL(sfppHarness(*follower).ledger().find(root, evicted)); // still only known, not probed
+    TEST_ASSERT_NOT_NULL(sfppHarness(*learner).ledger().find(root, advertised));
+    TEST_ASSERT_NULL(sfppHarness(*learner).ledger().find(root, evicted)); // still only known, not probed
 }
 
 // A requester told "not held" strikes that source for the ID at once and, with no other source,
 // quarantines the hole instead of waiting out the pull deadline.
 void test_not_held_reply_strikes_the_source_at_once()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     constexpr pinsketch::Element kGhost = 0x0BADBEEF;
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, kGhost, AUTHORITY_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, kGhost, PROVIDER_NODE, 0, Time::getMillis()));
 
-    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, request.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request[0]));
-    std::vector<meshtastic_MeshPacket> reply = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request[0]));
+    std::vector<meshtastic_MeshPacket> reply = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, reply.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, decodeSfpp(reply[0]).sfpp_message_type);
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, reply[0]));
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, kGhost));
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().isDemoted(AUTHORITY_NODE, Time::getMillis())); // not a strike against the peer
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, reply[0]));
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, kGhost));
+    TEST_ASSERT_FALSE(
+        sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, Time::getMillis())); // not a strike against the peer
 }
 
 // The scheduled advert goes at its interval even while this archive has a serve backlog queued and
@@ -7089,26 +7093,26 @@ void test_not_held_reply_strikes_the_source_at_once()
 void test_advert_keeps_its_interval_while_serving_and_pulling()
 {
     portduino_config.sfpp_enum_interval = 20;
-    ingestAuthority(4);
-    buildFollowerFromCopy();
+    ingestProvider(4);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    // The authority's own pull goes first and stays in flight.
-    TEST_ASSERT_TRUE(sfppHarness(*authority).ledger().noteHole(root, 0x1234, FOLLOWER2_NODE, 0, Time::getMillis()));
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    authority->runOnce();
+    // The provider's own pull goes first and stays in flight.
+    TEST_ASSERT_TRUE(sfppHarness(*provider).ledger().noteHole(root, 0x1234, LEARNER2_NODE, 0, Time::getMillis()));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    provider->runOnce();
     takeSent();
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*authority).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*provider).pullsInFlight());
 
-    driveToItemRequest(follower, FOLLOWER_NODE); // three objects now queued at the authority
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*authority).pullsInFlight());
+    driveToItemRequest(learner, LEARNER_NODE); // three objects now queued at the provider
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*provider).pullsInFlight());
 
     Time::setTestMillis(Time::getMillis() + 20 * 60 * 1000 + 1000);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     bool advertised = false;
     for (const auto &p : takeSent())
         advertised = advertised || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
@@ -7120,34 +7124,34 @@ void test_advert_keeps_its_interval_while_serving_and_pulling()
 void test_reply_larger_than_the_budget_completes_across_the_rollover()
 {
     portduino_config.sfpp_max_ids_per_frame = 36;
-    ingestAuthority(36);
-    buildFollowerFromCopy();
+    ingestProvider(36);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(execSql(dirB, "delete from channel_messages;"));
     // The scheduled advert spends one frame of the window; measure the reply in a clean one.
     takeSent();
-    runAuthorityOnce();
+    runProviderOnce();
     takeSent();
     Time::setTestMillis(Time::getMillis() + kServeWindowMs);
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     for (size_t i = 0; i < perFrame; i++)
-        TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().noteHole(root, shortIdFor(ingested[i].id, ingested[i].text), AUTHORITY_NODE, 0,
-                                                         Time::getMillis()));
+        TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, shortIdFor(ingested[i].id, ingested[i].text),
+                                                                 PROVIDER_NODE, 0, Time::getMillis()));
 
-    std::vector<meshtastic_MeshPacket> request = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, request.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request[0]));
 
     uint32_t frames = 0;
     uint32_t reasks = 0;
     for (uint32_t tick = 0; tick < 20 * 60 / 2 && frames < perFrame; tick++) {
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 frames++;
             }
-        for (const auto &p : stepPuller(follower, FOLLOWER_NODE, 0))
+        for (const auto &p : stepPuller(learner, LEARNER_NODE, 0))
             if (typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST)
                 reasks++;
     }
@@ -7159,28 +7163,28 @@ void test_reply_larger_than_the_budget_completes_across_the_rollover()
 // One lost frame in the middle of a reply is noticed within two pacer slots plus airtime slack.
 void test_lost_frame_is_reasked_within_two_pacer_slots()
 {
-    ingestAuthority(4);
-    buildFollowerFromCopy();
+    ingestProvider(4);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 4));
-    driveToItemRequest(follower, FOLLOWER_NODE);
+    driveToItemRequest(learner, LEARNER_NODE);
 
     // The first frame arrives; the second is lost on air; the server has nothing more queued for us.
     bool delivered = false;
     for (int i = 0; i < 4; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && !delivered) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 delivered = true;
             }
     TEST_ASSERT_TRUE(delivered);
-    TEST_ASSERT_TRUE(sfppHarness(*follower).pullDeadline(0) <= Time::getMillis() + 2 * 2000 + 10000);
+    TEST_ASSERT_TRUE(sfppHarness(*learner).pullDeadline(0) <= Time::getMillis() + 2 * 2000 + 10000);
 }
 
 // A request for an ID whose only row is a content-less verified hole reads its zero-length blob safely
 // and serves no frame; the requester is told the ID is not held.
 void test_request_for_a_verified_hole_reads_an_empty_blob_safely()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     uint8_t hash[SFPP_HASH_SIZE];
     for (size_t i = 0; i < sizeof(hash); i++)
         hash[i] = (uint8_t)(0x40 + i);
@@ -7188,8 +7192,8 @@ void test_request_for_a_verified_hole_reads_an_empty_blob_safely()
     TEST_ASSERT_TRUE(insertCanonRow(dirA, 0x4242, hash, 0, hash, shortId)); // empty ciphertext
     TEST_ASSERT_TRUE(execBound(dirA, "update channel_messages set auth_state=2 where packet_id=?;", 0x4242));
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, shortId)));
-    std::vector<meshtastic_MeshPacket> sent = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, shortId)));
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
 }
@@ -7198,48 +7202,48 @@ void test_request_for_a_verified_hole_reads_an_empty_blob_safely()
 // re-fetch of objects we hold, and no strike against it.
 void test_subset_peer_listing_is_not_a_collision()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
-    ingestOn(follower, FOLLOWER_NODE, 0x61000003, "follower extra"); // the follower holds one more
+    ingestProvider(3);
+    buildLearnerFromCopy();
+    ingestOn(learner, LEARNER_NODE, 0x61000003, "learner extra"); // the learner holds one more
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, typeOf(listing[0]));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    std::vector<meshtastic_MeshPacket> provides = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    std::vector<meshtastic_MeshPacket> provides = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, provides.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, provides[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provides[0]));
 
-    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(follower, FOLLOWER_NODE, 3).size());
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).ledger().size());
-    TEST_ASSERT_FALSE(sfppHarness(*follower).ledger().isDemoted(AUTHORITY_NODE, Time::getMillis()));
+    TEST_ASSERT_EQUAL_UINT(0, stepPullerTicks(learner, LEARNER_NODE, 3).size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, Time::getMillis()));
 }
 
 // A peer that lists fewer unique IDs is not simply behind when it carries a second object behind a
 // shared short ID: its object count matches, so the shared ID is still probed.
 void test_subset_peer_with_a_hidden_object_is_probed()
 {
-    ingestAuthority(1);
-    buildFollowerFromCopy();
+    ingestProvider(1);
+    buildLearnerFromCopy();
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const pinsketch::Element shared = shortIdFor(ingested[0].id, ingested[0].text);
 
-    ingestOn(follower, FOLLOWER_NODE, 0x61000004, "follower extra"); // the follower advertises two IDs
-    TEST_ASSERT_TRUE(insertExtraRow(dirA, shared));                  // the peer hides a second object
+    ingestOn(learner, LEARNER_NODE, 0x61000004, "learner extra"); // the learner advertises two IDs
+    TEST_ASSERT_TRUE(insertExtraRow(dirA, shared));               // the peer hides a second object
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
-    for (const auto &out : drainAuthorityOne(2000))
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
+    for (const auto &out : drainProviderOne(2000))
         if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
-            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
 
-    TEST_ASSERT_NOT_NULL(sfppHarness(*follower).ledger().find(root, shared));
+    TEST_ASSERT_NOT_NULL(sfppHarness(*learner).ledger().find(root, shared));
 }
 
 // Adds fabricated canonical rows under the store's root, so a listing can be made huge without
@@ -7302,14 +7306,14 @@ void requestItemsFrom(NodeNum peer, const std::vector<pinsketch::Element> &ids)
     TEST_ASSERT_TRUE(sfppsr::buildItemRequest(ids, msg));
     meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
     req.from = peer;
-    req.to = AUTHORITY_NODE;
+    req.to = PROVIDER_NODE;
     req.channel = 0;
     req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     req.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     req.decoded.payload.size = pb_encode_to_bytes(req.decoded.payload.bytes, sizeof(req.decoded.payload.bytes),
                                                   &meshtastic_StoreForwardPlusPlus_msg, &msg);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
-    TEST_ASSERT_TRUE(authority->handleReceivedProtobuf(req, &msg));
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    TEST_ASSERT_TRUE(provider->handleReceivedProtobuf(req, &msg));
 }
 
 // A legal request whose drain outlasts the requester TTL still completes: each sent frame refreshes
@@ -7317,20 +7321,20 @@ void requestItemsFrom(NodeNum peer, const std::vector<pinsketch::Element> &ids)
 void test_long_drain_outlives_the_requester_ttl()
 {
     portduino_config.sfpp_enum_drain_ms = 20000;
-    ingestAuthority(100);
+    ingestProvider(100);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     TEST_ASSERT_EQUAL_UINT(100, ids.size());
     const size_t perFrame = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
     for (size_t begin = 0; begin < ids.size(); begin += perFrame) {
         const size_t end = std::min(begin + perFrame, ids.size());
-        requestItemsFrom(FOLLOWER_NODE, std::vector<pinsketch::Element>(ids.begin() + begin, ids.begin() + end));
+        requestItemsFrom(LEARNER_NODE, std::vector<pinsketch::Element>(ids.begin() + begin, ids.begin() + end));
     }
 
     const uint32_t start = Time::getMillis();
     uint32_t afterTtl = 0;
     for (uint32_t tick = 0; tick < 95; tick++)
-        for (const auto &out : drainAuthorityOne(20000))
+        for (const auto &out : drainProviderOne(20000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME &&
                 Time::getMillis() - start > kEnumRequesterTtlMs)
                 afterTtl++;
@@ -7341,14 +7345,14 @@ void test_long_drain_outlives_the_requester_ttl()
 void test_listing_over_255_pages_is_signalled()
 {
     portduino_config.sfpp_max_ids_per_frame = 4;
-    ingestAuthority(1);
+    ingestProvider(1);
     insertBulkRows(dirA, 1024, 0x500000); // 1025 rows is 257 pages of four
     takeSent();
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequestTo(LEARNER_NODE, PROVIDER_NODE)));
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
-    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, sent[0].to);
+    TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, sent[0].to);
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(sent[0]).sr_short_ids_count);
 }
 
@@ -7356,16 +7360,16 @@ void test_listing_over_255_pages_is_signalled()
 void test_listing_that_overflows_the_queue_is_signalled()
 {
     portduino_config.sfpp_max_ids_per_frame = 4;
-    ingestAuthority(2);
+    ingestProvider(2);
     insertBulkRows(dirA, 1018, 0x600000); // 1020 rows is 255 pages of four
-    requestItemsFrom(FOLLOWER_NODE, {shortIdFor(ingested[0].id, ingested[0].text), shortIdFor(ingested[1].id, ingested[1].text)});
+    requestItemsFrom(LEARNER_NODE, {shortIdFor(ingested[0].id, ingested[0].text), shortIdFor(ingested[1].id, ingested[1].text)});
     takeSent();
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequestTo(LEARNER_NODE, PROVIDER_NODE)));
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
     for (uint32_t tick = 0; tick < 8; tick++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, typeOf(out));
 }
 
@@ -7375,15 +7379,15 @@ void test_repeat_listing_request_queues_one_listing()
 {
     portduino_config.sfpp_max_ids_per_frame = 4;
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(12);
-    const meshtastic_MeshPacket request = listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, request));
+    ingestProvider(12);
+    const meshtastic_MeshPacket request = listingRequestTo(LEARNER_NODE, PROVIDER_NODE);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request));
 
     uint32_t pages = 0;
     std::vector<pinsketch::Element> listed;
     for (uint32_t tick = 0; tick < 10; tick++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE) {
                 const meshtastic_StoreForwardPlusPlus msg = decodeSfpp(out);
                 pages++;
@@ -7397,12 +7401,12 @@ void test_repeat_listing_request_queues_one_listing()
 void test_advert_flood_is_rate_limited()
 {
     constexpr uint32_t kExpectedAdvertCap = 10;
-    ingestAuthority(2);
+    ingestProvider(2);
     uint32_t adverts = 0;
     for (uint32_t i = 0; i < kExpectedAdvertCap + 5; i++) {
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
-        sfppHarness(*authority).advertNow(); // every tick wants an advert; the budget is what limits it
-        authority->runOnce();
+        myNodeInfo.my_node_num = PROVIDER_NODE;
+        sfppHarness(*provider).advertNow(); // every tick wants an advert; the budget is what limits it
+        provider->runOnce();
         for (const auto &p : takeSent())
             if (typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
                 adverts++;
@@ -7413,12 +7417,12 @@ void test_advert_flood_is_rate_limited()
 // An advert is a non-frame send and spends the same window as served frames.
 void test_advert_spends_the_serving_budget()
 {
-    ingestAuthority(8);
-    const size_t before = sfppHarness(*authority).serveWindowUsed();
+    ingestProvider(8);
+    const size_t before = sfppHarness(*provider).serveWindowUsed();
     takeSent();
-    runAuthorityOnce(); // one scheduled advert
+    runProviderOnce(); // one scheduled advert
     takeSent();
-    TEST_ASSERT_EQUAL_UINT(before + 1, sfppHarness(*authority).serveWindowUsed());
+    TEST_ASSERT_EQUAL_UINT(before + 1, sfppHarness(*provider).serveWindowUsed());
 }
 
 // The advert lane is a reservation, not only a cap: replies can spend at most the window minus the
@@ -7426,32 +7430,32 @@ void test_advert_spends_the_serving_budget()
 void test_advert_lane_is_reserved_under_a_full_reply_backlog()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(kServeWindowFrames + 5);
+    ingestProvider(kServeWindowFrames + 5);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     TEST_ASSERT_EQUAL_UINT(kServeWindowFrames + 5, ids.size());
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     takeSent();
-    runAuthorityOnce(); // the scheduled advert is out of the way
+    runProviderOnce(); // the scheduled advert is out of the way
     takeSent();
     for (pinsketch::Element id : ids)
-        requestOneItemFrom(FOLLOWER_NODE, root, id);
+        requestOneItemFrom(LEARNER_NODE, root, id);
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     uint32_t replies = 0;
     for (uint32_t tick = 0; tick < 40; tick++)
-        for (const auto &out : drainAuthorityOne(100))
+        for (const auto &out : drainProviderOne(100))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
                 replies++;
     TEST_ASSERT_EQUAL_UINT32(kServeReplyFrames, replies); // the rest waits for the next window
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(kServeWindowFrames, sfppHarness(*authority).serveWindowUsed());
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(kServeWindowFrames, sfppHarness(*provider).serveWindowUsed());
 
     // The advert interval has passed and the reply backlog is still queued: the reserve still sends.
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    sfppHarness(*authority).advertNow();
-    authority->runOnce();
+    sfppHarness(*provider).advertNow();
+    provider->runOnce();
     bool advertised = false;
     for (const auto &p : takeSent())
         advertised = advertised || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
@@ -7463,30 +7467,30 @@ void test_advert_lane_is_reserved_under_a_full_reply_backlog()
 void test_fair_share_survives_a_second_burst()
 {
     portduino_config.sfpp_enum_drain_ms = 100;
-    ingestAuthority(40);
+    ingestProvider(40);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     TEST_ASSERT_EQUAL_UINT(40, ids.size());
     takeSent();
-    runAuthorityOnce(); // the first scheduled advert, outside the window this test measures
+    runProviderOnce(); // the first scheduled advert, outside the window this test measures
     takeSent();
     Time::setTestMillis(Time::getMillis() + kServeWindowMs);
 
-    requestItemsFrom(FOLLOWER_NODE, std::vector<pinsketch::Element>(ids.begin(), ids.begin() + 15));
+    requestItemsFrom(LEARNER_NODE, std::vector<pinsketch::Element>(ids.begin(), ids.begin() + 15));
     uint32_t sentToA = 0;
     for (uint32_t tick = 0; tick < 20 && sentToA < 15; tick++)
-        for (const auto &out : drainAuthorityOne(100))
-            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == FOLLOWER_NODE)
+        for (const auto &out : drainProviderOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == LEARNER_NODE)
                 sentToA++;
     TEST_ASSERT_EQUAL_UINT32(15, sentToA);
 
-    requestItemsFrom(FOLLOWER2_NODE, std::vector<pinsketch::Element>(ids.begin() + 15, ids.end()));
-    requestItemsFrom(FOLLOWER_NODE, {ids[15]}); // a second burst inside the same window
+    requestItemsFrom(LEARNER2_NODE, std::vector<pinsketch::Element>(ids.begin() + 15, ids.end()));
+    requestItemsFrom(LEARNER_NODE, {ids[15]}); // a second burst inside the same window
 
     uint32_t sameWindow = 0;
     for (uint32_t tick = 0; tick < 60; tick++)
-        for (const auto &out : drainAuthorityOne(100))
-            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == FOLLOWER_NODE)
+        for (const auto &out : drainProviderOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == LEARNER_NODE)
                 sameWindow++;
     TEST_ASSERT_EQUAL_UINT32(0, sameWindow); // the share it spent is not renewed inside the window
 
@@ -7494,8 +7498,8 @@ void test_fair_share_survives_a_second_burst()
     Time::setTestMillis(Time::getMillis() + kServeWindowMs);
     uint32_t nextWindow = 0;
     for (uint32_t tick = 0; tick < 60; tick++)
-        for (const auto &out : drainAuthorityOne(100))
-            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == FOLLOWER_NODE)
+        for (const auto &out : drainProviderOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == LEARNER_NODE)
                 nextWindow++;
     TEST_ASSERT_GREATER_THAN_UINT32(0, nextWindow);
 }
@@ -7508,24 +7512,24 @@ void test_drain_trace_pins_order_lanes_and_interval()
     portduino_config.sfpp_enum_interval = 24 * 60; // no scheduled advert inside the trace
     portduino_config.sfpp_serve_cooldown_s = 900;
     portduino_config.sfpp_enum_drain_ms = 2000;
-    ingestAuthority(8);
+    ingestProvider(8);
     std::vector<pinsketch::Element> ids;
     TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
     TEST_ASSERT_EQUAL_UINT(8, ids.size());
 
     // Spend the advert lane: ten adverts, then only the reserved reply share can go on air.
-    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(runAuthorityOnce()));
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(runProviderOnce()));
     takeSent();
     for (uint32_t i = 1; i < kAdvertLaneFrames; i++) {
         Time::setTestMillis(Time::getMillis() + 1000);
-        sfppHarness(*authority).advertNow();
+        sfppHarness(*provider).advertNow();
         testRouter->sent.clear();
-        authority->runOnce();
+        provider->runOnce();
         std::vector<meshtastic_MeshPacket> sent = takeSent();
         TEST_ASSERT_EQUAL_UINT(1, sent.size());
         TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(sent[0]));
     }
-    TEST_ASSERT_EQUAL_UINT(kAdvertLaneFrames, sfppHarness(*authority).serveWindowUsed());
+    TEST_ASSERT_EQUAL_UINT(kAdvertLaneFrames, sfppHarness(*provider).serveWindowUsed());
 
     // A has four item frames and one listing; B has two item frames. The request serves its IDs in
     // sorted order, so derive the expected sequence from a sorted copy.
@@ -7533,9 +7537,9 @@ void test_drain_trace_pins_order_lanes_and_interval()
     std::sort(sorted.begin(), sorted.end());
     const std::vector<pinsketch::Element> aIds(sorted.begin(), sorted.begin() + 4);
     const std::vector<pinsketch::Element> bIds(sorted.begin() + 4, sorted.begin() + 6);
-    requestItemsFrom(FOLLOWER_NODE, aIds);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequestTo(FOLLOWER_NODE, AUTHORITY_NODE)));
-    requestItemsFrom(FOLLOWER2_NODE, bIds);
+    requestItemsFrom(LEARNER_NODE, aIds);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequestTo(LEARNER_NODE, PROVIDER_NODE)));
+    requestItemsFrom(LEARNER2_NODE, bIds);
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     struct Sent {
@@ -7555,20 +7559,20 @@ void test_drain_trace_pins_order_lanes_and_interval()
     };
     auto tick = [&](const char *type, NodeNum requester, pinsketch::Element id, SfppSendLane lane, meshtastic_PortNum port,
                     size_t aLen, size_t bLen) {
-        const auto before = sfppHarness(*authority).queuedFrames();
+        const auto before = sfppHarness(*provider).queuedFrames();
         size_t active = 0;
-        for (NodeNum peer : {FOLLOWER_NODE, FOLLOWER2_NODE})
-            if (sfppHarness(*authority).queueLength(peer) > 0)
+        for (NodeNum peer : {LEARNER_NODE, LEARNER2_NODE})
+            if (sfppHarness(*provider).queueLength(peer) > 0)
                 active++;
-        intervals.push_back(sfppHarness(*authority).perRequesterIntervalMs());
+        intervals.push_back(sfppHarness(*provider).perRequesterIntervalMs());
         TEST_ASSERT_EQUAL_UINT32(2000 * (active + 1), intervals.back());
 
         Time::setTestMillis(Time::getMillis() + 2000);
-        sfppHarness(*authority).advertNow(); // the spent advert lane must refuse this tick's advert
+        sfppHarness(*provider).advertNow(); // the spent advert lane must refuse this tick's advert
         testRouter->sent.clear();
-        authority->runOnce();
+        provider->runOnce();
         const std::vector<meshtastic_MeshPacket> sent = takeSent();
-        const auto after = sfppHarness(*authority).queuedFrames();
+        const auto after = sfppHarness(*provider).queuedFrames();
 
         std::vector<meshtastic_MeshPacket> frames;
         for (const auto &p : sent)
@@ -7609,26 +7613,26 @@ void test_drain_trace_pins_order_lanes_and_interval()
         TEST_ASSERT_EQUAL_INT(static_cast<int>(port), static_cast<int>(frames[0].decoded.portnum));
 
         trace.push_back({type, requester, id, lane, port});
-        lengths.push_back({sfppHarness(*authority).queueLength(FOLLOWER_NODE), sfppHarness(*authority).queueLength(FOLLOWER2_NODE)});
+        lengths.push_back({sfppHarness(*provider).queueLength(LEARNER_NODE), sfppHarness(*provider).queueLength(LEARNER2_NODE)});
         TEST_ASSERT_EQUAL_UINT(aLen, lengths.back().first);
         TEST_ASSERT_EQUAL_UINT(bLen, lengths.back().second);
     };
 
-    tick("item_frame", FOLLOWER_NODE, aIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 4, 2);
-    tick("item_frame", FOLLOWER2_NODE, bIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 4, 1);
-    tick("item_frame", FOLLOWER_NODE, aIds[1], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 3, 1);
-    tick("item_frame", FOLLOWER2_NODE, bIds[1], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 3, 0);
-    tick("item_frame", FOLLOWER_NODE, aIds[2], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 2, 0);
-    tick("item_frame", FOLLOWER_NODE, aIds[3], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 1, 0);
-    tick("enum_prov", FOLLOWER_NODE, 0, SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 0, 0);
+    tick("item_frame", LEARNER_NODE, aIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 4, 2);
+    tick("item_frame", LEARNER2_NODE, bIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 4, 1);
+    tick("item_frame", LEARNER_NODE, aIds[1], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 3, 1);
+    tick("item_frame", LEARNER2_NODE, bIds[1], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 3, 0);
+    tick("item_frame", LEARNER_NODE, aIds[2], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 2, 0);
+    tick("item_frame", LEARNER_NODE, aIds[3], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 1, 0);
+    tick("enum_prov", LEARNER_NODE, 0, SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 0, 0);
 
     // A second requester asking an object already served to another is refused once; its second ask
     // consumes that one refusal and is served.
-    requestItemsFrom(FOLLOWER2_NODE, {aIds[0]});
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*authority).queueLength(FOLLOWER2_NODE));
-    requestItemsFrom(FOLLOWER2_NODE, {aIds[0]});
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*authority).queueLength(FOLLOWER2_NODE));
-    tick("item_frame", FOLLOWER2_NODE, aIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 0, 0);
+    requestItemsFrom(LEARNER2_NODE, {aIds[0]});
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*provider).queueLength(LEARNER2_NODE));
+    requestItemsFrom(LEARNER2_NODE, {aIds[0]});
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*provider).queueLength(LEARNER2_NODE));
+    tick("item_frame", LEARNER2_NODE, aIds[0], SfppSendLane::Reply, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP, 0, 0);
 
     const uint32_t expectedIntervals[] = {6000, 6000, 6000, 6000, 4000, 4000, 4000, 4000};
     TEST_ASSERT_EQUAL_UINT(sizeof(expectedIntervals) / sizeof(expectedIntervals[0]), intervals.size());
@@ -7641,23 +7645,23 @@ void test_drain_trace_pins_order_lanes_and_interval()
 // no longer serve. Pins the request kinds, deadlines, pull end and ledger outcome.
 void test_pull_trace_pages_not_held_and_deadlines()
 {
-    ingestAuthority(3);
-    buildFollowerFromCopy();
+    ingestProvider(3);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const pinsketch::Element deletedShort = shortIdFor(ingested[1].id, ingested[1].text);
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
 
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
     const meshtastic_StoreForwardPlusPlus listingMsg = decodeSfpp(listing[0]);
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, listingMsg.sfpp_message_type);
-    TEST_ASSERT_EQUAL_UINT32(AUTHORITY_NODE, listingMsg.encapsulated_to);
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 2000 + 30000, sfppHarness(*follower).pullDeadline(0));
-    const sfppledger::Hole *listingHole = sfppHarness(*follower).ledger().find(root, kListingHole);
+    TEST_ASSERT_EQUAL_UINT32(PROVIDER_NODE, listingMsg.encapsulated_to);
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (1 + 1) * 2000 + 30000, sfppHarness(*learner).pullDeadline(0));
+    const sfppledger::Hole *listingHole = sfppHarness(*learner).ledger().find(root, kListingHole);
     TEST_ASSERT_NOT_NULL(listingHole);
     TEST_ASSERT_EQUAL_UINT(1, listingHole->attempts);
 
@@ -7665,47 +7669,47 @@ void test_pull_trace_pages_not_held_and_deadlines()
     std::vector<pinsketch::Element> ids = {shortIdFor(ingested[0].id, ingested[0].text),
                                            shortIdFor(ingested[1].id, ingested[1].text),
                                            shortIdFor(ingested[2].id, ingested[2].text)};
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 0, 2, 0, 2)));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, buildWholeWindowListingPage(root, ids, 0, 2, 0, 2)));
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, buildWholeWindowListingPage(root, ids, 2, 1, 1, 2)));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, buildWholeWindowListingPage(root, ids, 2, 1, 1, 2)));
 
     // The completed listing ends the listing pull and asks for all three objects in one frame.
-    std::vector<meshtastic_MeshPacket> items = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> items = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, items.size());
     const meshtastic_StoreForwardPlusPlus itemMsg = decodeSfpp(items[0]);
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, itemMsg.sfpp_message_type);
     TEST_ASSERT_EQUAL_UINT32(3, itemMsg.sr_short_ids_count);
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (3 * 2 + 1) * 2000 + 30000, sfppHarness(*follower).pullDeadline(0));
-    TEST_ASSERT_EQUAL_UINT(3, sfppHarness(*follower).ledger().size());
-    TEST_ASSERT_NULL(sfppHarness(*follower).ledger().find(root, kListingHole));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT32(Time::getMillis() + 2 * (3 * 2 + 1) * 2000 + 30000, sfppHarness(*learner).pullDeadline(0));
+    TEST_ASSERT_EQUAL_UINT(3, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_NULL(sfppHarness(*learner).ledger().find(root, kListingHole));
 
-    // The authority loses one object after listing: it answers that ID as not-held.
+    // The provider loses one object after listing: it answers that ID as not-held.
     TEST_ASSERT_TRUE(deleteIngested(dirA, 2));
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, items[0]));
-    std::vector<meshtastic_MeshPacket> replies = drainAuthorityOne(2000);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, items[0]));
+    std::vector<meshtastic_MeshPacket> replies = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, replies.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(replies.front()));
     const meshtastic_StoreForwardPlusPlus notHeld = decodeSfpp(replies.front());
     TEST_ASSERT_EQUAL_UINT32(1, notHeld.sr_short_ids_count);
     TEST_ASSERT_EQUAL_UINT32(deletedShort, notHeld.sr_short_ids[0]);
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, replies.front()));
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight()); // two objects still awaited
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, deletedShort));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, replies.front()));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight()); // two objects still awaited
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, deletedShort));
 
     // The two surviving objects arrive; the pull ends on the last and leaves only the quarantine.
     uint32_t frames = 0;
-    for (uint32_t i = 0; i < 40 && sfppHarness(*follower).pullsInFlight() > 0; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+    for (uint32_t i = 0; i < 40 && sfppHarness(*learner).pullsInFlight() > 0; i++)
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 frames++;
             }
     TEST_ASSERT_EQUAL_UINT(2, frames);
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).ledger().size());
-    TEST_ASSERT_TRUE(sfppHarness(*follower).ledger().quarantined(root, deletedShort));
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, deletedShort));
     assertConverged();
 }
 
@@ -7713,34 +7717,34 @@ void test_pull_trace_pages_not_held_and_deadlines()
 // the shared IDs are requested once and the far object resolves the probe.
 void test_probe_trace_finishes_with_the_collided_object()
 {
-    ingestAuthority(1);
+    ingestProvider(1);
     CollisionCandidate held;
     CollisionCandidate missingObject;
     makeCandidate(kCollisionACipher, kCollisionAId, held);
     makeCandidate(kCollisionBCipher, kCollisionBId, missingObject);
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
-    buildFollowerFromCopy();
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
 
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
-    std::vector<meshtastic_MeshPacket> listing = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> listing = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, listing.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(listing[0]).sfpp_message_type);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listing[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listing[0]));
 
     std::vector<meshtastic_MeshPacket> pages;
     for (uint32_t i = 0; i < 8 && pages.empty(); i++)
-        for (const auto &out : drainAuthorityOne(2000))
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE)
                 pages.push_back(out);
     TEST_ASSERT_EQUAL_UINT(1, pages.size());
-    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, pages[0]));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, pages[0]));
 
     // Every listed short ID is held, but the checksum differs: the shared IDs are probed.
-    std::vector<meshtastic_MeshPacket> probe = stepPuller(follower, FOLLOWER_NODE);
+    std::vector<meshtastic_MeshPacket> probe = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, probe.size());
     const meshtastic_StoreForwardPlusPlus probeMsg = decodeSfpp(probe[0]);
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, probeMsg.sfpp_message_type);
@@ -7749,22 +7753,22 @@ void test_probe_trace_finishes_with_the_collided_object()
     for (uint32_t i = 0; i < probeMsg.sr_short_ids_count; i++)
         probesShared = probesShared || probeMsg.sr_short_ids[i] == held.shortId;
     TEST_ASSERT_TRUE(probesShared);
-    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*follower).pullsInFlight());
-    const sfppledger::Hole *hole = sfppHarness(*follower).ledger().find(root, held.shortId);
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    const sfppledger::Hole *hole = sfppHarness(*learner).ledger().find(root, held.shortId);
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::InFlight, hole->state);
 
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, probe[0]));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, probe[0]));
     uint32_t frames = 0;
-    for (uint32_t i = 0; i < 40 && sfppHarness(*follower).pullsInFlight() > 0; i++)
-        for (const auto &out : drainAuthorityOne(2000))
+    for (uint32_t i = 0; i < 40 && sfppHarness(*learner).pullsInFlight() > 0; i++)
+        for (const auto &out : drainProviderOne(2000))
             if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME) {
-                TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+                TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, out));
                 frames++;
             }
     TEST_ASSERT_GREATER_THAN_UINT32(0, frames);
-    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*follower).pullsInFlight());
-    TEST_ASSERT_NULL(sfppHarness(*follower).ledger().find(root, held.shortId));
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_NULL(sfppHarness(*learner).ledger().find(root, held.shortId));
     TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id));
     assertConverged();
 }
@@ -7776,15 +7780,15 @@ void test_scheduler_trace_orders_ticks_and_sets_the_wake()
 {
     portduino_config.sfpp_enum_interval = 1; // a 60 s advert interval
     portduino_config.sfpp_enum_drain_ms = 2000;
-    ingestAuthority(6);
-    buildFollowerFromCopy();
+    ingestProvider(6);
+    buildLearnerFromCopy();
     TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
-    driveToItemRequest(follower, FOLLOWER_NODE); // two item frames queued at the authority
+    driveToItemRequest(learner, LEARNER_NODE); // two item frames queued at the provider
 
-    // The authority owes a second peer an object, so a pull is due but shares the serve pacer.
-    TEST_ASSERT_TRUE(sfppHarness(*authority).ledger().noteHole(root, 0x4321, FOLLOWER2_NODE, 0, Time::getMillis()));
+    // The provider owes a second peer an object, so a pull is due but shares the serve pacer.
+    TEST_ASSERT_TRUE(sfppHarness(*provider).ledger().noteHole(root, 0x4321, LEARNER2_NODE, 0, Time::getMillis()));
 
     enum class Kind { Drain, Pull, Advert };
     struct Tick {
@@ -7794,11 +7798,11 @@ void test_scheduler_trace_orders_ticks_and_sets_the_wake()
     std::vector<Tick> trace;
     for (uint32_t i = 0; i < 100; i++) {
         if (i == 0)
-            sfppHarness(*authority).advertNow(); // the advert is due on the first tick
+            sfppHarness(*provider).advertNow(); // the advert is due on the first tick
         Time::setTestMillis(Time::getMillis() + 1000);
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        myNodeInfo.my_node_num = PROVIDER_NODE;
         testRouter->sent.clear();
-        Tick tick{authority->runOnce(), {}};
+        Tick tick{provider->runOnce(), {}};
         for (const auto &p : takeSent()) {
             switch (typeOf(p)) {
             case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME:
@@ -7872,29 +7876,29 @@ void test_scheduler_trace_orders_ticks_and_sets_the_wake()
     // The hole noted above is persisted now, so drop it before the restart: otherwise the fresh
     // archive restores it, sends a pull and wakes for that instead of the advert interval.
     TEST_ASSERT_TRUE(execSql(dirA, "delete from holes; delete from hole_sources;"));
-    delete authority;
+    delete provider;
     portduino_config.sfpp_db_path = dirA + "/";
-    authority = new TestSfppModule();
-    runAuthorityOnce();
+    provider = new TestSfppModule();
+    runProviderOnce();
     Time::setTestMillis(Time::getMillis() + 10 * 1000);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    TEST_ASSERT_EQUAL_INT32(50 * 1000, authority->runOnce());
+    TEST_ASSERT_EQUAL_INT32(50 * 1000, provider->runOnce());
     TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
 
     // An advert request is answered after serving; the answer sets the next scheduled advert a
     // full interval out, so the scheduled advert follows on its own tick.
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
     const pinsketch::Element wanted = shortIdFor(ingested[0].id, ingested[0].text);
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, wanted, 0)));
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, wanted, 0)));
     meshtastic_MeshPacket answerRequest = advertRequestTo(NODENUM_BROADCAST);
     answerRequest.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
-    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, answerRequest));
-    TEST_ASSERT_TRUE(sfppHarness(*authority).advertAnswerPending());
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, answerRequest));
+    TEST_ASSERT_TRUE(sfppHarness(*provider).advertAnswerPending());
     Time::setTestMillis(Time::getMillis() + 1000);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     std::vector<meshtastic_MeshPacket> answered = takeSent();
     TEST_ASSERT_EQUAL_UINT(2, answered.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(answered[0]));
@@ -7902,13 +7906,13 @@ void test_scheduler_trace_orders_ticks_and_sets_the_wake()
     TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP, answered[1].decoded.portnum);
 
     Time::setTestMillis(Time::getMillis() + 60 * 1000);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     std::vector<meshtastic_MeshPacket> scheduled = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, scheduled.size());
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(scheduled[0]));
-    TEST_ASSERT_EQUAL(authority->registeredPort(), scheduled[0].decoded.portnum);
+    TEST_ASSERT_EQUAL(provider->registeredPort(), scheduled[0].decoded.portnum);
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
 }
 
@@ -7957,9 +7961,9 @@ void test_host_clock_probe_runs_once_per_interval()
 
     auto tick = [&]() {
         Time::setTestMillis(Time::getMillis() + 1000);
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        myNodeInfo.my_node_num = PROVIDER_NODE;
         testRouter->sent.clear();
-        authority->runOnce();
+        provider->runOnce();
         takeSent();
     };
 
@@ -7980,13 +7984,13 @@ void test_host_clock_probe_runs_once_per_interval()
 // trimming the whole store inside one tick.
 void test_maintenance_sweep_is_bounded_and_finishes_over_ticks()
 {
-    ingestAuthority(80);
+    ingestProvider(80);
     for (const auto &t : ingested)
         TEST_ASSERT_TRUE(setStoredAge(dirA, t.id, 50 * 60 * 60));
 
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     takeSent();
 
     const uint32_t afterFirst = readStore(dirA).count;
@@ -7996,9 +8000,9 @@ void test_maintenance_sweep_is_bounded_and_finishes_over_ticks()
     uint32_t ticks = 1;
     while (readStore(dirA).count > 0 && ticks < 10) {
         Time::setTestMillis(Time::getMillis() + 1000);
-        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        myNodeInfo.my_node_num = PROVIDER_NODE;
         testRouter->sent.clear();
-        authority->runOnce();
+        provider->runOnce();
         takeSent();
         ticks++;
     }
@@ -8013,9 +8017,9 @@ void test_clock_change_triggers_a_maintenance_pass()
     (void)installFakeTimedatectl(dirA);
     portduino_config.sfpp_max_rows = 3;
 
-    authority->runOnce(); // the first sweep, and the next due time
+    provider->runOnce(); // the first sweep, and the next due time
     takeSent();
-    ingestAuthority(5);
+    ingestProvider(5);
 
     // Drop below NTP and step less than the maintenance interval: no pass is due yet.
     resetRTCStateForTests();
@@ -8023,18 +8027,18 @@ void test_clock_change_triggers_a_maintenance_pass()
     tv.tv_sec = TEST_EPOCH;
     perhapsSetRTC(RTCQualityDevice, &tv);
     Time::setTestMillis(Time::getMillis() + 1000);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     takeSent();
     TEST_ASSERT_EQUAL_UINT32(5, readStore(dirA).count);
 
     // Reaching NTP triggers a pass even though the interval has not elapsed.
     setTestEpoch(TEST_EPOCH);
     Time::setTestMillis(Time::getMillis() + 1000);
-    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    myNodeInfo.my_node_num = PROVIDER_NODE;
     testRouter->sent.clear();
-    authority->runOnce();
+    provider->runOnce();
     takeSent();
     TEST_ASSERT_EQUAL_UINT32(3, readStore(dirA).count);
 
@@ -8068,9 +8072,9 @@ void setup()
     RUN_TEST(test_lostItemFrameIsRetried);
     RUN_TEST(test_twoRequestersBothComplete);
     RUN_TEST(test_sendFreesPacketSafely);
-    RUN_TEST(test_blankFollowerPullsFromFullRootAdvert);
+    RUN_TEST(test_blankLearnerPullsFromFullRootAdvert);
     RUN_TEST(test_pacedDeliveryConverges);
-    RUN_TEST(test_addressedFramesServeAnOverhearingListenOnlyFollower);
+    RUN_TEST(test_addressedFramesServeAnOverhearingListenOnlyLearner);
     RUN_TEST(test_whole_window_advert_covers_a_changed_bucket);
     RUN_TEST(test_windowBudgetCapsServedFrames);
     RUN_TEST(test_fourRequestersShareTheServingWindow);
@@ -8078,10 +8082,10 @@ void setup()
     RUN_TEST(test_fullActiveRequesterTableKeepsSlots);
     RUN_TEST(test_churning_requester_cannot_reset_its_share);
     RUN_TEST(test_quietRequesterWithQueuedFramesKeepsItsSlot);
-    RUN_TEST(test_two_archives_derive_the_same_root_without_stratum0);
+    RUN_TEST(test_two_archives_derive_the_same_root);
     RUN_TEST(test_advert_from_another_channel_is_ignored);
-    RUN_TEST(test_follower_advertises_without_stratum0);
-    RUN_TEST(test_stratum0_node_pulls_from_an_advert);
+    RUN_TEST(test_learner_advertises_its_derived_root);
+    RUN_TEST(test_any_archive_pulls_from_an_advert);
     RUN_TEST(test_objectFromAnyPeerIsAccepted);
     RUN_TEST(test_itemFrameOnAnotherChannelIsRefused);
     RUN_TEST(test_writer_missed_object_is_found_by_advert);

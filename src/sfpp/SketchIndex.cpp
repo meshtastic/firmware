@@ -65,12 +65,12 @@ uint32_t contentBucket(const uint8_t *objectId, size_t len)
     return len > 0 ? objectId[0] : 0;
 }
 
-void BucketSummary::add(const uint8_t *objectId, size_t len)
+void SetSummary::add(const uint8_t *objectId, size_t len)
 {
     add(shortId(objectId, len), checksumContribution(objectId, len));
 }
 
-void BucketSummary::add(pinsketch::Element id, uint64_t contribution)
+void SetSummary::add(pinsketch::Element id, uint64_t contribution)
 {
     if (id == 0)
         return;
@@ -80,7 +80,7 @@ void BucketSummary::add(pinsketch::Element id, uint64_t contribution)
     objects++;
 }
 
-bool BucketSummary::difference(const pinsketch::Sketch &peer, std::vector<pinsketch::Element> &out) const
+bool SetSummary::difference(const pinsketch::Sketch &peer, std::vector<pinsketch::Element> &out) const
 {
     pinsketch::Sketch merged = members;
     if (!merged.merge(peer))
@@ -88,7 +88,7 @@ bool BucketSummary::difference(const pinsketch::Sketch &peer, std::vector<pinske
     return merged.decode(out);
 }
 
-void BucketSummary::clear()
+void SetSummary::clear()
 {
     members.clear();
     checksumAccumulator = 0;

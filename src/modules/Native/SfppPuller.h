@@ -62,7 +62,7 @@ class SfppPuller
                const SfppClock &clock, Host host);
 
     // A decoded advert difference became holes; false when it does not decode to a believable one.
-    bool noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::BucketSummary &local, const uint8_t *root, NodeNum peer,
+    bool noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::SetSummary &local, const uint8_t *root, NodeNum peer,
                               uint32_t windowS, uint32_t marginS);
     // One listing page from a peer, assembled with its siblings and finished when the last arrives.
     void noteListingPage(const meshtastic_MeshPacket &mp, const sfppsr::ShortIdList &list, const uint8_t *root);
