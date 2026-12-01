@@ -36,6 +36,7 @@
 #include "support/MockMeshService.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -2294,6 +2295,27 @@ void test_row_cap_skips_a_short_stored_hash()
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID + 1, row));
 }
 
+// A locked database at open waits for the busy timeout instead of disabling SF++ at once.
+void test_locked_database_at_open_waits_for_the_busy_timeout()
+{
+    sqlite3 *lock = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &lock));
+    TEST_ASSERT_EQUAL_INT(
+        SQLITE_OK, sqlite3_exec(lock, "BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS lock_probe(x);", nullptr, nullptr, nullptr));
+
+    const auto start = std::chrono::steady_clock::now();
+    delete testSfpp;
+    testSfpp = new TestSfppModule();
+    const int64_t elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(lock, "ROLLBACK;", nullptr, nullptr, nullptr));
+    sqlite3_close(lock);
+
+    TEST_ASSERT_FALSE(sfppHarness(*testSfpp).store().usable());
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(1500, (int32_t)elapsedMs);
+}
+
 // An evicted row still contributes to the window summary, so a peer sees the set as matched.
 void test_evicted_hash_is_counted_matched_in_the_summary()
 {
@@ -2855,6 +2877,7 @@ void setup()
     RUN_TEST(test_row_cap_evicts_the_oldest_rows);
     RUN_TEST(test_row_cap_is_off_by_default);
     RUN_TEST(test_row_cap_skips_a_short_stored_hash);
+    RUN_TEST(test_locked_database_at_open_waits_for_the_busy_timeout);
     RUN_TEST(test_evicted_hash_is_counted_matched_in_the_summary);
     RUN_TEST(test_settled_entries_are_not_capped_at_a_hundred_and_twenty_eight);
     RUN_TEST(test_only_settled_entries_made_with_good_time_survive_a_restart);

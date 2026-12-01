@@ -25,6 +25,9 @@
 
 using sfpptime::configuredRetentionS;
 
+// A busy or locked database at open waits this long before the store gives up.
+static constexpr int kOpenBusyTimeoutMs = 2000;
+
 static int readSchemaVersion(sqlite3 *db, bool &hasTables)
 {
     int version = 0;
@@ -85,6 +88,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     int res = sqlite3_open(db_path.c_str(), &ppDb);
     if (res != SQLITE_OK)
         return failOpen("cannot open the database");
+    sqlite3_busy_timeout(ppDb, kOpenBusyTimeoutMs);
     if (sqlite3_db_readonly(ppDb, "main"))
         return failOpen("the database opened read-only");
 
@@ -102,6 +106,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
         res = sqlite3_open(db_path.c_str(), &ppDb);
         if (res != SQLITE_OK)
             return failOpen("cannot reopen the database");
+        sqlite3_busy_timeout(ppDb, kOpenBusyTimeoutMs);
     }
 
     // A store belongs to the channel root it was built under. If it has channel mappings and none
