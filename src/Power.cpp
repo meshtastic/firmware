@@ -1193,13 +1193,12 @@ uint32_t batteryReadDeferralMs(bool isTxActive, bool hasCompletedTx, uint32_t la
         return (maxDeferMs > 0 && waitMs > maxDeferMs) ? maxDeferMs : waitMs;
     }
 
-    if (maxDeferMs > 0 && Throttle::hasElapsed(deferredSinceMs, maxDeferMs)) {
-        isDeferring = false;
-        return 0;
-    }
-
     if (maxDeferMs > 0) {
         const uint32_t budgetLeft = Throttle::remainingMs(deferredSinceMs, maxDeferMs);
+        if (budgetLeft == 0) {
+            isDeferring = false;
+            return 0;
+        }
         if (budgetLeft < waitMs)
             waitMs = budgetLeft;
     }
