@@ -490,76 +490,6 @@ uint32_t storedRowCountInBucket(PacketId id, uint32_t bucket)
     return count;
 }
 
-uint32_t storedScratchRowCount(PacketId id)
-{
-    sqlite3 *db = nullptr;
-    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return 0;
-    }
-    sqlite3_stmt *stmt = nullptr;
-    uint32_t count = 0;
-    if (sqlite3_prepare_v2(db, "select count(*) from local_messages where packet_id=?;", -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, id);
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            count = (uint32_t)sqlite3_column_int64(stmt, 0);
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    return count;
-}
-
-bool readScratchEncrypted(PacketId id, std::vector<uint8_t> &out)
-{
-    sqlite3 *db = nullptr;
-    if (sqlite3_open(dbFile().c_str(), &db) != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return false;
-    }
-    sqlite3_stmt *stmt = nullptr;
-    bool found = false;
-    if (sqlite3_prepare_v2(db, "select encrypted_bytes from local_messages where packet_id=? limit 1;", -1, &stmt, nullptr) ==
-        SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, id);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            const uint8_t *enc = (const uint8_t *)sqlite3_column_blob(stmt, 0);
-            const int len = sqlite3_column_bytes(stmt, 0);
-            out.assign(enc, enc + len);
-            found = true;
-        }
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    return found;
-}
-
-void insertScratchRow(uint32_t to, uint32_t from, PacketId id, const uint8_t *cipher, size_t len, const uint8_t *hash)
-{
-    std::vector<uint8_t> root = mappingRoot();
-    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
-    sqlite3 *db = nullptr;
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
-    sqlite3_stmt *stmt = nullptr;
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(db,
-                                                        "insert into local_messages (destination, sender, packet_id, root_hash, "
-                                                        "encrypted_bytes, message_hash, rx_time) values (?, ?, ?, ?, ?, ?, ?);",
-                                                        -1, &stmt, nullptr));
-    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)to);
-    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)from);
-    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)id);
-    sqlite3_bind_blob(stmt, 4, root.data(), SFPP_HASH_SIZE, NULL);
-    sqlite3_bind_blob(stmt, 5, cipher, (int)len, NULL);
-    sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, NULL);
-    sqlite3_bind_int64(stmt, 7, getValidTime(RTCQualityNTP, true));
-    TEST_ASSERT_EQUAL_INT(SQLITE_DONE, sqlite3_step(stmt));
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-}
-
 void insertRawCanonRow(PacketId id, const uint8_t *hash)
 {
     std::vector<uint8_t> root = mappingRoot();
@@ -932,7 +862,6 @@ void test_ingestStoresTextWithoutPlaintext()
     TEST_ASSERT_TRUE(row.messageHash.size() > 0);
 
     TEST_ASSERT_FALSE(tableHasColumn("channel_messages", "payload"));
-    TEST_ASSERT_FALSE(tableHasColumn("local_messages", "payload"));
     TEST_ASSERT_FALSE(tableHasColumn("direct_messages", "payload"));
     TEST_ASSERT_FALSE(storedRowHoldsText(TEXT_ID, text));
 }
@@ -993,7 +922,6 @@ void test_text_is_canonical_without_stratum0()
     TEST_ASSERT_TRUE(ingestOneText("canonical without a flag"));
 
     TEST_ASSERT_EQUAL_UINT32(1, storedRowCount(TEXT_ID));
-    TEST_ASSERT_EQUAL_UINT32(0, storedScratchRowCount(TEXT_ID));
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(TEXT_ID, row));
     TEST_ASSERT_TRUE(row.encrypted.size() > 0);
@@ -1169,7 +1097,6 @@ void test_live_text_keeps_one_object_for_two_ciphertexts()
     relay.encrypted.bytes[0] ^= 0x33;
     TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, testSfpp->ingest(mp, &relay));
     TEST_ASSERT_EQUAL_UINT32(1, storedRowCount(id));
-    TEST_ASSERT_EQUAL_UINT32(0, storedScratchRowCount(id));
 
     mp.relay_node = nodeDB->getLastByteOfNodeNum(REMOTE_NODE);
     meshtastic_MeshPacket sender = makeEncryptedCopy(mp);
@@ -1323,29 +1250,6 @@ void test_different_plaintexts_under_one_identity_are_not_merged()
     StoredRow row;
     TEST_ASSERT_TRUE(readStoredRow(id, row));
     TEST_ASSERT_EQUAL_MEMORY(firstCopy.encrypted.bytes, row.encrypted.data(), row.encrypted.size());
-}
-
-// A scratch row is promoted only under its own content bucket; a short-ID request for another
-// bucket must not move it there.
-void test_scratch_collision_across_buckets_is_not_promoted()
-{
-    const PacketId id = TEXT_ID + 0x207;
-    meshtastic_MeshPacket mp = makeText(REMOTE_NODE, id, "other bucket", getValidTime(RTCQualityNTP, true));
-    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-    uint8_t hash[SFPP_HASH_SIZE];
-    sfppframe::messageHash(enc.encrypted.bytes, enc.encrypted.size, mp.to, mp.from, id, hash);
-    testSfpp->runOnce(); // derive the channel root before seeding the row
-    insertScratchRow(mp.to, mp.from, id, enc.encrypted.bytes, enc.encrypted.size, hash);
-    TEST_ASSERT_EQUAL_UINT32(1, storedScratchRowCount(id));
-    const uint32_t ownBucket = sfppsr::contentBucket(hash, SFPP_HASH_SIZE);
-    const uint32_t otherBucket = (ownBucket + 1) % 256;
-    std::vector<pinsketch::Element> ids{sfppsr::shortId(hash, SFPP_HASH_SIZE)};
-    std::vector<uint8_t> root = mappingRoot();
-    TEST_ASSERT_EQUAL_UINT(SFPP_HASH_SIZE, root.size());
-
-    testSfpp->testPromoteScratchMatches(root.data(), otherBucket, ids);
-    TEST_ASSERT_EQUAL_UINT32(1, storedScratchRowCount(id));
-    TEST_ASSERT_EQUAL_UINT32(0, storedRowCount(id));
 }
 
 // The store and the frame splitter must hash a message identically; if they drift, a frame's key
@@ -2993,41 +2897,6 @@ void test_lookup_of_a_short_root_blob_is_refused()
     TEST_ASSERT_FALSE(testSfpp->testStore().lookUpFullRootHash(partial, sizeof(partial), full));
 }
 
-// A scratch row whose stored hash is shorter than a full hash is skipped instead of comparing or
-// copying past the blob.
-void test_scratch_reader_skips_a_short_stored_hash()
-{
-    const std::vector<uint8_t> root(SFPP_HASH_SIZE, 0xAB);
-    sqlite3 *db = nullptr;
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_open(dbFile().c_str(), &db));
-    sqlite3_stmt *stmt = nullptr;
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK,
-                          sqlite3_prepare_v2(db,
-                                             "insert into local_messages (destination, sender, packet_id, root_hash, "
-                                             "encrypted_bytes, message_hash, rx_time, time_basis, boot_id, age_margin) "
-                                             "values (?, ?, ?, ?, ?, ?, ?, 0, 0, 0);",
-                                             -1, &stmt, nullptr));
-    const uint8_t cipher[4] = {0xDE, 0xAD, 0xBE, 0xEF};
-    const uint8_t shortHash[4] = {0x01, 0x02, 0x03, 0x04};
-    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)NODENUM_BROADCAST);
-    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)REMOTE_NODE);
-    sqlite3_bind_int64(stmt, 3, 0x4242);
-    sqlite3_bind_blob(stmt, 4, root.data(), (int)root.size(), SQLITE_STATIC);
-    sqlite3_bind_blob(stmt, 5, cipher, sizeof(cipher), SQLITE_STATIC);
-    sqlite3_bind_blob(stmt, 6, shortHash, sizeof(shortHash), SQLITE_STATIC);
-    sqlite3_bind_int64(stmt, 7, (sqlite3_int64)Time::getMillis() / 1000);
-    TEST_ASSERT_EQUAL_INT(SQLITE_DONE, sqlite3_step(stmt));
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-
-    std::vector<SfppStore::ScratchRow> matches;
-    std::vector<std::vector<uint8_t>> corrupt;
-    std::vector<pinsketch::Element> ids;
-    testSfpp->testStore().collectScratchMatches(root.data(), 0, ids, matches, corrupt);
-    TEST_ASSERT_TRUE(matches.empty());
-    TEST_ASSERT_TRUE(corrupt.empty());
-}
-
 // Without a clock, a recovered object older than this OS boot is kept as its age when the boot began,
 // not refused as implausible.
 void test_object_older_than_the_boot_is_dated_without_a_clock()
@@ -3084,7 +2953,6 @@ void setup()
     RUN_TEST(test_one_text_under_two_ciphertexts_is_one_canonical_row);
     RUN_TEST(test_archives_that_heard_different_copies_converge);
     RUN_TEST(test_different_plaintexts_under_one_identity_are_not_merged);
-    RUN_TEST(test_scratch_collision_across_buckets_is_not_promoted);
     RUN_TEST(test_storedMessageHashMatchesTheFrameHash);
     RUN_TEST(test_oldStoreForwardRequestGetsNoReply);
     RUN_TEST(test_adoptedBroadcastTextIsStoredUnsigned);
@@ -3145,7 +3013,6 @@ void setup()
     RUN_TEST(test_failed_table_create_disables_sfpp);
     RUN_TEST(test_failed_statement_prepare_disables_sfpp);
     RUN_TEST(test_lookup_of_a_short_root_blob_is_refused);
-    RUN_TEST(test_scratch_reader_skips_a_short_stored_hash);
     RUN_TEST(test_object_older_than_the_boot_is_dated_without_a_clock);
     RUN_TEST(test_boot_relative_settled_entry_on_disk_is_not_loaded);
     sqlite3_shutdown();

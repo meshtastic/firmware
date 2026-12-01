@@ -800,34 +800,6 @@ void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, 
     logEnum("rx", "not_held", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
 }
 
-void StoreForwardPlusPlusModule::promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket,
-                                                       std::vector<pinsketch::Element> &ids, std::vector<PromotedRow> *promoted)
-{
-    if (ids.empty())
-        return;
-
-    std::vector<SfppStore::ScratchRow> matches;
-    std::vector<std::vector<uint8_t>> corrupt;
-    store_.collectScratchMatches(root_hash, bucket, ids, matches, corrupt);
-
-    for (const auto &bad : corrupt)
-        store_.removeFromScratch(bad.data(), SFPP_HASH_SIZE);
-
-    for (const auto &row : matches) {
-        const uint32_t fileBucket = bucket == sfppsr::kWholeSetBucket ? sfppsr::contentBucket(row.hash, SFPP_HASH_SIZE) : bucket;
-        const int channel = channelIndexForRoot(root_hash, SFPP_HASH_SIZE);
-        store_.insertCanonObject(row.to, row.from, row.id, row.cipher.data(), row.cipher.size(), row.hash, row.time, root_hash,
-                                 fileBucket, channel < 0 ? 0 : (ChannelIndex)channel, row.from == nodeDB->getNodeNum());
-        store_.removeFromScratch(row.hash, SFPP_HASH_SIZE);
-        const pinsketch::Element sid = sfppsr::shortId(row.hash, SFPP_HASH_SIZE);
-        if (promoted) {
-            promoted->push_back({sid, {}});
-            memcpy(promoted->back().hash, row.hash, SFPP_HASH_SIZE);
-        }
-        ids.erase(std::remove(ids.begin(), ids.end(), sid), ids.end());
-    }
-}
-
 #ifdef PIO_UNIT_TESTING
 uint32_t StoreForwardPlusPlusModule::testPeerWindowS(NodeNum peer, const uint8_t *root) const
 {

@@ -303,7 +303,7 @@ meshtastic_MeshPacket ingestText(TestSfppModule *module, NodeNum from, PacketId 
     return mp;
 }
 
-// Ingests a live text as `node`, committed to the canonical store rather than scratch.
+// Ingests a live text as `node`, committed to the canonical store.
 meshtastic_MeshPacket ingestOn(TestSfppModule *module, NodeNum node, PacketId id, const char *text)
 {
     meshtastic_MeshPacket mp = makeText(SENDER_NODE, id, text, agedNow());
@@ -758,38 +758,6 @@ bool readMappingRoot(const std::string &dir, uint8_t out[SFPP_HASH_SIZE])
             memcpy(out, root, SFPP_HASH_SIZE);
             ok = true;
         }
-    }
-    if (stmt)
-        sqlite3_finalize(stmt);
-    sqlite3_close(db);
-    return ok;
-}
-
-// A fabricated extra row in the bucket with a chosen short ID, used to prove an unrecoverable
-// collision is detected rather than retried forever.
-bool insertScratchRow(const std::string &dir, uint32_t to, uint32_t from, uint32_t id, const uint8_t *cipher, size_t len,
-                      const uint8_t *hash)
-{
-    uint8_t root[SFPP_HASH_SIZE];
-    if (!readMappingRoot(dir, root))
-        return false;
-    sqlite3 *db = nullptr;
-    if (!openDb(dir, &db))
-        return false;
-    sqlite3_stmt *stmt = nullptr;
-    bool ok = sqlite3_prepare_v2(db,
-                                 "insert into local_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
-                                 "message_hash, rx_time) values (?,?,?,?,?,?,?);",
-                                 -1, &stmt, nullptr) == SQLITE_OK;
-    if (ok) {
-        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)to);
-        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)from);
-        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)id);
-        sqlite3_bind_blob(stmt, 4, root, SFPP_HASH_SIZE, SQLITE_STATIC);
-        sqlite3_bind_blob(stmt, 5, cipher, (int)len, SQLITE_STATIC);
-        sqlite3_bind_blob(stmt, 6, hash, SFPP_HASH_SIZE, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)agedNow());
-        ok = sqlite3_step(stmt) == SQLITE_DONE;
     }
     if (stmt)
         sqlite3_finalize(stmt);
@@ -1272,8 +1240,6 @@ meshtastic_MeshPacket itemRequestTo(NodeNum from, NodeNum to, pinsketch::Element
 meshtastic_MeshPacket itemFrameFrom(NodeNum sender, PacketId id, const uint8_t *cipher, size_t len, uint8_t channel = 0);
 meshtastic_StoreForwardPlusPlus_SFPP_message_type typeOf(const meshtastic_MeshPacket &p);
 
-void ingestScratchText(const std::string &dir, NodeNum from, PacketId id, const char *text);
-
 void setUp(void)
 {
     config = meshtastic_LocalConfig_init_zero;
@@ -1575,6 +1541,59 @@ void test_shortIdCollisionConverges()
     TEST_ASSERT_EQUAL_UINT(1, exchange.enumRequests);
     TEST_ASSERT_EQUAL_UINT(1, exchange.itemRequests);             // the probe, not a normal missing request
     TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id)); // the collided object arrived
+    assertConverged();
+}
+
+// Characterises the collision probe with no scratch rows: the follower holds one of two objects
+// sharing a short ID, the probe names that ID, and the hidden object arrives with nothing quarantined.
+void test_collision_probe_names_a_shared_short_id()
+{
+    ingestAuthority(1);
+    CollisionCandidate held;
+    CollisionCandidate missingObject;
+    makeCandidate(kCollisionACipher, kCollisionAId, held);
+    makeCandidate(kCollisionBCipher, kCollisionBId, missingObject);
+    TEST_ASSERT_EQUAL_UINT32(held.shortId, missingObject.shortId);
+    TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
+    TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash)); // the follower holds `held` only
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    // The matching short-ID lists force a listing; the listing then names the shared ID for the probe.
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, runAuthorityOnce()));
+    std::vector<meshtastic_MeshPacket> listingRequest = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, listingRequest.size());
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, listingRequest[0]));
+    std::vector<meshtastic_MeshPacket> listing = drainAuthorityOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, listing.size());
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, listing[0]));
+
+    std::vector<meshtastic_MeshPacket> probe = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, probe.size());
+    const meshtastic_StoreForwardPlusPlus probeMsg = decodeSfpp(probe[0]);
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, probeMsg.sfpp_message_type);
+    bool namesShared = false;
+    for (size_t i = 0; i < probeMsg.sr_short_ids_count; i++)
+        namesShared = namesShared || probeMsg.sr_short_ids[i] == held.shortId;
+    TEST_ASSERT_TRUE(namesShared);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, probe[0]));
+
+    // Drain every item frame the probe caused; the queue is empty when a tick sends none.
+    for (uint32_t guard = 0; guard < 512; guard++) {
+        bool sawFrame = false;
+        for (const auto &out : drainAuthorityOne(2000)) {
+            if (decodeSfpp(out).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME)
+                continue;
+            TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, out));
+            sawFrame = true;
+        }
+        if (!sawFrame)
+            break;
+    }
+    TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id));
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, held.shortId));
     assertConverged();
 }
 
@@ -2063,82 +2082,7 @@ void test_addressedFramesServeAnOverhearingListenOnlyFollower()
     assertConverged(kBucket, dirC);
 }
 
-// Texts heard live sit in scratch; promote them instead of re-fetching.
-void test_heardLiveObjectsArePromoted()
-{
-    ingestAuthority(20);
-    TEST_ASSERT_TRUE(copyDb(dirA, dirB));
-    TEST_ASSERT_TRUE(deleteBucket(dirB, kBucket)); // canon empty, root retained
-    TEST_ASSERT_EQUAL_UINT32(0, readStore(dirB).count);
-    portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
-
-    for (uint32_t i = 0; i < 15; i++) // the first 15 of the authority's 20 texts, heard live
-        ingestScratchText(dirB, SENDER_NODE, ingested[i].id, ingested[i].text);
-
-    Exchange exchange = runExchange();
-    TEST_ASSERT_EQUAL_UINT(1, exchange.itemRequests);
-    TEST_ASSERT_EQUAL_UINT(5, exchange.itemFrames); // the 15 scratch rows are not re-fetched
-    assertConverged();
-}
-
-// --- rising tips pull once ---
-
-// Two valid objects with the same 32-bit short ID: the scratch copy must not stand in for the
-// peer's object. The unconfirmed promotion is undone and the peer's object is fetched.
-void test_genuineShortIdCollisionIsFetched()
-{
-    ingestAuthority(1);
-    CollisionCandidate held;
-    CollisionCandidate missingObject;
-    makeCandidate(kCollisionACipher, kCollisionAId, held);
-    makeCandidate(kCollisionBCipher, kCollisionBId, missingObject);
-    TEST_ASSERT_EQUAL_UINT32(held.shortId, missingObject.shortId);
-    TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
-
-    TEST_ASSERT_TRUE(copyDb(dirA, dirB));
-    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash));
-    portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
-    TEST_ASSERT_TRUE(
-        insertScratchRow(dirB, NODENUM_BROADCAST, SENDER_NODE, held.id, held.cipher, sizeof(held.cipher), held.hash));
-
-    Exchange exchange = runExchange();
-    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
-    TEST_ASSERT_EQUAL_UINT(0, countRows(dirB, held.id));          // unconfirmed promotion removed
-    TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id)); // peer's object fetched
-    assertConverged();
-}
-
 // --- listen-only silence ---
-
-// A scratch row whose stored hash does not match its own object must not be promoted, even when
-// its truncated short ID collides with a real peer object.
-void test_corruptScratchRowIsNotPromoted()
-{
-    ingestAuthority(1);
-    CollisionCandidate held;
-    CollisionCandidate missingObject;
-    makeCandidate(kCollisionACipher, kCollisionAId, held);
-    makeCandidate(kCollisionBCipher, kCollisionBId, missingObject);
-    TEST_ASSERT_EQUAL_UINT32(held.shortId, missingObject.shortId);
-    TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
-
-    TEST_ASSERT_TRUE(copyDb(dirA, dirB));
-    TEST_ASSERT_TRUE(deleteObject(dirB, missingObject.hash));
-    portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
-
-    // `held`'s ciphertext filed under `missingObject`'s hash: same short ID, different object.
-    TEST_ASSERT_TRUE(
-        insertScratchRow(dirB, NODENUM_BROADCAST, SENDER_NODE, held.id, held.cipher, sizeof(held.cipher), missingObject.hash));
-
-    Exchange exchange = runExchange();
-    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames); // only the real object is fetched
-    TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, missingObject.id));
-    TEST_ASSERT_EQUAL_UINT(0, countRows(dirB, held.id)); // the corrupt row was not promoted
-    assertConverged();
-}
 
 // Finishes a pull the requester opened: the authority answers `request` with a provide, the
 // requester asks for its missing objects, and the paced item frames are delivered. Returns the
@@ -2456,16 +2400,6 @@ void test_fullActiveRequesterTableKeepsSlots()
 // --- sketch mode ---
 
 // --- writer-missed recovery ---
-
-// Seeds a scratch row directly; live text now goes to the canonical store.
-void ingestScratchText(const std::string &dir, NodeNum from, PacketId id, const char *text)
-{
-    meshtastic_MeshPacket mp = makeText(from, id, text, getValidTime(RTCQualityNTP, true));
-    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
-    uint8_t hash[SFPP_HASH_SIZE];
-    sfppframe::messageHash(enc.encrypted.bytes, enc.encrypted.size, mp.to, mp.from, id, hash);
-    TEST_ASSERT_TRUE(insertScratchRow(dir, mp.to, from, id, enc.encrypted.bytes, enc.encrypted.size, hash));
-}
 
 void test_two_archives_derive_the_same_root_without_stratum0()
 {
@@ -8111,6 +8045,7 @@ void setup()
     RUN_TEST(test_one_bad_frame_does_not_strike_the_whole_pull);
     RUN_TEST(test_refused_object_in_the_pull_strikes_only_its_id);
     RUN_TEST(test_shortIdCollisionConverges);
+    RUN_TEST(test_collision_probe_names_a_shared_short_id);
     RUN_TEST(test_unresolvableCollisionIsSuppressed);
     RUN_TEST(test_unknownScopeAdvertIsDropped);
     RUN_TEST(test_oversizedItemRequestIsRefused);
@@ -8125,9 +8060,6 @@ void setup()
     RUN_TEST(test_blankFollowerPullsFromFullRootAdvert);
     RUN_TEST(test_pacedDeliveryConverges);
     RUN_TEST(test_addressedFramesServeAnOverhearingListenOnlyFollower);
-    RUN_TEST(test_heardLiveObjectsArePromoted);
-    RUN_TEST(test_genuineShortIdCollisionIsFetched);
-    RUN_TEST(test_corruptScratchRowIsNotPromoted);
     RUN_TEST(test_whole_window_advert_covers_a_changed_bucket);
     RUN_TEST(test_windowBudgetCapsServedFrames);
     RUN_TEST(test_fourRequestersShareTheServingWindow);

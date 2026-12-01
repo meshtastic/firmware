@@ -74,7 +74,6 @@ class SfppStore : public sfppledger::LedgerStore
     // One object per (root, from, id, to); the canonical copy is the lower hash of one message.
     struct IdentityHit {
         uint8_t hash[SFPP_HASH_SIZE];
-        bool canon;
         uint8_t state = AuthStateActive;
         uint8_t authClass = AuthUnsigned;
         RowTime time;
@@ -89,16 +88,6 @@ class SfppStore : public sfppledger::LedgerStore
         std::vector<uint8_t> cipher;
         uint8_t authClass = AuthUnsigned;
         uint8_t authState = AuthStateActive;
-    };
-
-    // A scratch row whose short ID a peer also holds.
-    struct ScratchRow {
-        uint32_t to;
-        uint32_t from;
-        uint32_t id;
-        RowTime time;
-        std::vector<uint8_t> cipher;
-        uint8_t hash[SFPP_HASH_SIZE];
     };
 
     // Why a hash is settled: deliberately gone, a hole no source can serve, or another ciphertext
@@ -174,13 +163,8 @@ class SfppStore : public sfppledger::LedgerStore
     std::vector<ObjectRow> collectWindowObjectsByShortId(const uint8_t *root_hash, size_t root_hash_len, pinsketch::Element id,
                                                          uint32_t windowS, uint32_t marginS);
 
-    bool addToScratch(stored_object &, bool senderCopy = false);
     bool isInDB(const uint8_t *, size_t);
-    bool isInScratch(uint8_t *, size_t);
-    void removeFromScratch(const uint8_t *, size_t);
     bool lookUpFullRootHash(uint8_t *partial_root_hash, size_t partial_root_hash_len, uint8_t *full_root_hash);
-    uint32_t getScratchCount(uint8_t *, size_t);
-    uint32_t pruneScratchQueue();
     bool insertCanonObject(uint32_t to, uint32_t from, uint32_t packetId, const uint8_t *cipher, size_t cipherLen,
                            const uint8_t *hash, const RowTime &time, const uint8_t *root_hash, uint32_t bucket,
                            ChannelIndex channel, bool senderCopy = false, uint8_t authClass = AuthUnsigned,
@@ -196,8 +180,6 @@ class SfppStore : public sfppledger::LedgerStore
     void deleteCanon(const uint8_t *message_hash);
     bool bucketHoldsShortId(const uint8_t *root_hash, uint32_t bucket, pinsketch::Element id);
     std::vector<ObjectRow> collectObjectsByShortId(const uint8_t *root_hash, uint32_t bucket, pinsketch::Element id);
-    void collectScratchMatches(const uint8_t *root_hash, uint32_t bucket, const std::vector<pinsketch::Element> &ids,
-                               std::vector<ScratchRow> &matches, std::vector<std::vector<uint8_t>> &corrupt);
 
   private:
     const SfppClock &clock_;
@@ -256,19 +238,12 @@ class SfppStore : public sfppledger::LedgerStore
     bool usable_ = false;
     sqlite3 *ppDb = nullptr;
     sqlite3_stmt *canon_insert_stmt = nullptr;
-    sqlite3_stmt *scratch_insert_stmt = nullptr;
     sqlite3_stmt *identityCanonStmt = nullptr;
-    sqlite3_stmt *identityScratchStmt = nullptr;
     sqlite3_stmt *replaceCanonCopyStmt = nullptr;
-    sqlite3_stmt *replaceScratchCopyStmt = nullptr;
     sqlite3_stmt *checkDupMessageHash = nullptr;
-    sqlite3_stmt *checkScratch = nullptr;
-    sqlite3_stmt *removeScratch = nullptr;
-    sqlite3_stmt *fromScratchStmt = nullptr;
     sqlite3_stmt *getHashFromRootStmt = nullptr;
     sqlite3_stmt *addRootToMappingsStmt = nullptr;
     sqlite3_stmt *getFullRootHashStmt = nullptr;
-    sqlite3_stmt *getScratchCountStmt = nullptr;
     sqlite3_stmt *bucketSummaryStmt = nullptr;
     sqlite3_stmt *bucketIdsStmt = nullptr;
     sqlite3_stmt *windowSummaryStmt = nullptr;
@@ -282,10 +257,8 @@ class SfppStore : public sfppledger::LedgerStore
     sqlite3_stmt *timeStateReadStmt = nullptr;
     sqlite3_stmt *timeStateWriteStmt = nullptr;
     sqlite3_stmt *restampChannelStmt = nullptr;
-    sqlite3_stmt *restampScratchStmt = nullptr;
     sqlite3_stmt *restampDirectStmt = nullptr;
     sqlite3_stmt *updateChannelTimeStmt = nullptr;
-    sqlite3_stmt *updateScratchTimeStmt = nullptr;
     sqlite3_stmt *updateDirectTimeStmt = nullptr;
     sqlite3_stmt *canonTimeRowsStmt = nullptr;
     sqlite3_stmt *maintenanceTimeRowsStmt = nullptr;
@@ -293,9 +266,7 @@ class SfppStore : public sfppledger::LedgerStore
     sqlite3_stmt *canonStateByHashStmt = nullptr;
     sqlite3_stmt *cipherForHashStmt = nullptr;
     sqlite3_stmt *authStatsStmt = nullptr;
-    sqlite3_stmt *scratchTimeRowsStmt = nullptr;
     sqlite3_stmt *deleteCanonRowidStmt = nullptr;
-    sqlite3_stmt *deleteScratchRowidStmt = nullptr;
     sqlite3_stmt *settledInsertStmt = nullptr;
     sqlite3_stmt *settledDeleteKeyStmt = nullptr;
     sqlite3_stmt *settledDeleteRowidStmt = nullptr;

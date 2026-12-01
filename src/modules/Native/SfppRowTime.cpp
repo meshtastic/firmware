@@ -289,7 +289,6 @@ void SfppStore::restampPreviousBoot()
     };
 
     restamp(restampChannelStmt, updateChannelTimeStmt);
-    restamp(restampScratchStmt, updateScratchTimeStmt);
     restamp(restampDirectStmt, updateDirectTimeStmt);
 }
 
@@ -337,7 +336,6 @@ void SfppStore::healBootRelativeTimestamps()
     };
 
     heal(restampChannelStmt, updateChannelTimeStmt);
-    heal(restampScratchStmt, updateScratchTimeStmt);
     heal(restampDirectStmt, updateDirectTimeStmt);
 
     // Settled entries made before the clock arrived become epoch too, and can now outlive a restart.

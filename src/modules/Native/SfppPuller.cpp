@@ -27,14 +27,14 @@ bool SfppPuller::noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::Buck
 {
     char rootHex[9];
     formatRootHex(root, SFPP_HASH_SIZE, rootHex);
-    auto logDecode = [&](const char *result, size_t decoded, size_t promoted, size_t missing) {
-        LOG_INFO("SFPP-ENUM sketch_decode result=%s root=%s capacity=%u decoded=%u promoted=%u missing=%u", result, rootHex,
-                 (unsigned)advert.sketch.capacity(), (unsigned)decoded, (unsigned)promoted, (unsigned)missing);
+    auto logDecode = [&](const char *result, size_t decoded, size_t missing) {
+        LOG_INFO("SFPP-ENUM sketch_decode result=%s root=%s capacity=%u decoded=%u missing=%u", result, rootHex,
+                 (unsigned)advert.sketch.capacity(), (unsigned)decoded, (unsigned)missing);
     };
 
     std::vector<pinsketch::Element> difference;
     if (!local.difference(advert.sketch, difference)) {
-        logDecode("fail", 0, 0, 0);
+        logDecode("fail", 0, 0);
         return false;
     }
 
@@ -58,18 +58,15 @@ bool SfppPuller::noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::Buck
     // its own-only and peer-only counts will not reconstruct the advertised count.
     const size_t ownOnly = difference.size() - peerOnly.size();
     if (ownOnly > local.count() || advert.count != local.count() - (uint32_t)ownOnly + (uint32_t)peerOnly.size()) {
-        logDecode("bad_checksum", difference.size(), 0, missing.size());
+        logDecode("bad_checksum", difference.size(), missing.size());
         return false;
     }
     host_.notePeerDifference(peer, root, (uint32_t)difference.size());
 
-    // A peer ID we already hold in scratch needs no fetch; promote it into the store.
-    const size_t missingBefore = missing.size();
-    host_.promoteScratch(root, sfppsr::kWholeSetBucket, missing, nullptr);
     const uint32_t nowMs = clock_.monoNowMs();
     for (pinsketch::Element id : missing)
         ledger_.noteHole(root, id, peer, 0, nowMs);
-    logDecode("ok", difference.size(), missingBefore - missing.size(), missing.size());
+    logDecode("ok", difference.size(), missing.size());
     if (!missing.empty())
         host_.wakeSoon();
     return true;
@@ -172,9 +169,6 @@ void SfppPuller::onListingComplete(const uint8_t *root, NodeNum peer, std::vecto
     std::vector<pinsketch::Element> ownOnly;
     std::set_difference(own.begin(), own.end(), listed.begin(), listed.end(), std::back_inserter(ownOnly));
     host_.notePeerDifference(peer, root, (uint32_t)(missing.size() + ownOnly.size()));
-    std::vector<PromotedRow> promoted;
-    host_.promoteScratch(root, sfppsr::kWholeSetBucket, missing, &promoted);
-
     char rootHex[9];
     formatRootHex(root, SFPP_HASH_SIZE, rootHex);
     LOG_INFO("SFPP-ENUM listing root=%s peer=0x%08x ids=%u missing=%u answered=%d", rootHex, peer, (unsigned)listed.size(),
@@ -236,17 +230,6 @@ void SfppPuller::onListingComplete(const uint8_t *root, NodeNum peer, std::vecto
     const bool ownHasHidden = ownSummary.count() > advertised.size();
     if (!peerHasHidden && !ownHasHidden && probeList.size() < advertised.size())
         return;
-    if (!promoted.empty()) {
-        // A promotion the peer's checksum does not confirm is a collision: undo it and fetch the peer's object.
-        LOG_INFO("SFPP-ENUM promotion_undone root=%s peer=0x%08x rows=%u", rootHex, peer, (unsigned)promoted.size());
-        for (const auto &row : promoted) {
-            store_.deleteCanon(row.hash);
-            ledger_.noteHole(root, row.id, peer, 0, nowMs);
-        }
-        host_.wakeSoon();
-        return;
-    }
-
     // Every listed ID is held but the checksum differs: a short ID may hide a second object. Ask for
     // every object the shared IDs name; if the checksum still differs, the difference is quarantined.
     if (probes_.size() + probeList.size() > kProbeMax) {

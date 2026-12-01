@@ -35,10 +35,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
     using SendOutcome = SfppSendOutcome;
 #ifdef PIO_UNIT_TESTING
-    void testPromoteScratchMatches(const uint8_t *root, uint32_t bucket, std::vector<pinsketch::Element> &ids)
-    {
-        promoteScratchMatches(root, bucket, ids);
-    }
     SfppStore &testStore() { return store_; }
     uint32_t testChannelTexts(uint8_t hash) const { return channelTexts[hash]; }
     uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
@@ -170,12 +166,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     bool pullAllowed();
     SfppPuller::Host pullHost();
 
-    // A scratch row whose short ID the peer also holds is already "held"; move it into
-    // the bucket and drop it from the fetch list instead of re-fetching it.
-    using PromotedRow = SfppPuller::PromotedRow;
-    void promoteScratchMatches(const uint8_t *root_hash, uint32_t bucket, std::vector<pinsketch::Element> &ids,
-                               std::vector<PromotedRow> *promoted = nullptr);
-
     // Derives a channel's root from its name and key, by channel index; only the primary is served.
     bool deriveRootFromChannel(ChannelIndex, uint8_t *);
 
@@ -188,7 +178,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // The channel index whose root starts with this prefix, or -1 when no served channel has it.
     int channelIndexForRoot(const uint8_t *prefix, size_t prefixLen);
 
-    // True when the ciphertext decrypts under this channel's key to a text. Only a scratch copy is
+    // True when the ciphertext decrypts under this channel's key to a text. Only a recovered copy is
     // decrypted; the object is filed and served exactly as it arrived.
     bool cipherIsChannelText(ChannelIndex index, const std::vector<uint8_t> &cipher, uint32_t to, uint32_t from, uint32_t id);
 

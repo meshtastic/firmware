@@ -31,11 +31,6 @@ class SfppPuller
         uint32_t windowS = 0;
         uint32_t marginS = 0;
     };
-    // A scratch row moved into the store; its hash lets a failed promotion be undone.
-    struct PromotedRow {
-        pinsketch::Element id = 0;
-        uint8_t hash[SFPP_HASH_SIZE] = {0};
-    };
     // A snapshot of what a peer last declared, so the puller reads no module state.
     struct PeerAdvert {
         bool found = false;
@@ -57,8 +52,6 @@ class SfppPuller
         std::function<SharedWindow(NodeNum, const uint8_t *)> sharedWindow;
         std::function<bool(const uint8_t *, NodeNum)> summaryMatchesPeer;
         std::function<void(NodeNum, const uint8_t *, uint32_t)> notePeerDifference;
-        std::function<void(const uint8_t *, uint32_t, std::vector<pinsketch::Element> &, std::vector<PromotedRow> *)>
-            promoteScratch;
         std::function<bool(const uint8_t *, pinsketch::Element)> holdsInWindow;
         std::function<void()> wakeSoon;
         std::function<void(NodeNum)> notePeerLink;

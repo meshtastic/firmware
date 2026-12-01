@@ -65,10 +65,6 @@ SfppPuller::Host StoreForwardPlusPlusModule::pullHost()
     host.notePeerDifference = [this](NodeNum peer, const uint8_t *root, uint32_t difference) {
         peerState_.noteDifference(peer, root, difference);
     };
-    host.promoteScratch = [this](const uint8_t *root, uint32_t bucket, std::vector<pinsketch::Element> &ids,
-                                 std::vector<SfppPuller::PromotedRow> *promoted) {
-        promoteScratchMatches(root, bucket, ids, promoted);
-    };
     host.holdsInWindow = [this](const uint8_t *root, pinsketch::Element id) { return holdsInWindow(root, id); };
     host.wakeSoon = [this]() { setIntervalFromNow(10); };
     host.notePeerLink = [this](NodeNum peer) { peerState_.noteLink(peer, ledger_); };
@@ -130,8 +126,6 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         if (store_.maintenanceSlice(root_hash_bytes, SFPP_HASH_SIZE, kMaintenanceSliceRows, scheduler_.maintenanceHeals()))
             scheduler_.finishMaintenanceSweep(clock_.monoNowMs(), kMaintenanceIntervalMs);
     }
-    // Scratch pruning keeps its own schedule until the dead-code step removes it.
-    store_.pruneScratchQueue();
     reportChannelStats();
 
     // The hole ledger is the only thing that sends a request; serving goes first.
