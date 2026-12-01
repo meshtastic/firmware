@@ -388,6 +388,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     virtual bool isSending();
 
+    bool hasCompletedTx() const { return txCompleted; }
+    uint32_t getLastTxEndMs() const { return lastTxEndMs; }
+
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) override;
 
@@ -518,6 +521,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** busyRx deferrals since the last line, and when that line went out (0 = never) */
     uint32_t lastBusyRxLogMs = 0;
     uint32_t busyRxDeferred = 0;
+
+    // Separate armed flag keeps lastTxEndMs = 0 valid when a TX ends on tick 0.
+    bool txCompleted = false;
+    uint32_t lastTxEndMs = 0;
 
     /**
      * Raw ISR handler that just calls our polymorphic method

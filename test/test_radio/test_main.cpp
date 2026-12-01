@@ -779,6 +779,8 @@ class TestableRadioLibInterface : public RadioLibInterface
     uint32_t discardedRxFrames = 0;
     void discardUnreadRxFrame() override { discardedRxFrames++; }
     void clearReadIrqsPublic() { clearReadIrqs(); }
+    void setSendingPacketForTest(meshtastic_MeshPacket *p) { sendingPacket = p; }
+    meshtastic_MeshPacket *detachSentPacketPublic() { return detachSentPacket(); }
 
     // Chip-specific hooks this test never reaches
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
@@ -1522,6 +1524,47 @@ static void test_cadHandoffRxEnded_falseWithoutAHandoff()
     delete radioIf;
 }
 
+// detachSentPacket() in src/mesh/RadioLibInterface.cpp - TX-end stamping for Power::runOnce() deferral.
+// setStandby() calls completeSending() -> detachSentPacket() while idle; stamping there would forge
+// a TX completion and needlessly block battery reads.
+static void test_detachSentPacket_idleStandbyDoesNotStampLastTxEnd()
+{
+    auto *radioIf = makeTestableRadioLibInterface();
+    Time::setTestMillis(12345);
+
+    TEST_ASSERT_FALSE(radioIf->hasCompletedTx());
+    TEST_ASSERT_NULL(radioIf->detachSentPacketPublic());
+    TEST_ASSERT_FALSE(radioIf->hasCompletedTx());
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf->getLastTxEndMs());
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+// Detaching an active packet stamps lastTxEndMs (including tick 0) and arms hasCompletedTx().
+static void test_detachSentPacket_activePacketStampsLastTxEnd()
+{
+    auto *radioIf = makeTestableRadioLibInterface();
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+
+    Time::setTestMillis(0);
+    radioIf->setSendingPacketForTest(&pkt);
+    TEST_ASSERT_TRUE(radioIf->isSending());
+    TEST_ASSERT_EQUAL_PTR(&pkt, radioIf->detachSentPacketPublic());
+    TEST_ASSERT_FALSE(radioIf->isSending());
+    TEST_ASSERT_TRUE(radioIf->hasCompletedTx());
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf->getLastTxEndMs());
+
+    Time::setTestMillis(54321);
+    radioIf->setSendingPacketForTest(&pkt);
+    TEST_ASSERT_EQUAL_PTR(&pkt, radioIf->detachSentPacketPublic());
+    TEST_ASSERT_TRUE(radioIf->hasCompletedTx());
+    TEST_ASSERT_EQUAL_UINT32(54321, radioIf->getLastTxEndMs());
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
 void setup()
 {
     delay(10);
@@ -1599,6 +1642,8 @@ void setup()
     RUN_TEST(test_preambleHoldPeekable_onlyOnceTheHeaderWasDue);
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);
     RUN_TEST(test_preambleHoldPeekable_aNewHoldForgetsTheOldHeader);
+    RUN_TEST(test_detachSentPacket_idleStandbyDoesNotStampLastTxEnd);
+    RUN_TEST(test_detachSentPacket_activePacketStampsLastTxEnd);
     exit(UNITY_END());
 }
 
