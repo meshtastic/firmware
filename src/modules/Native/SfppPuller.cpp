@@ -79,14 +79,16 @@ bool SfppPuller::noteAdvertDifference(const sfppsr::Advert &advert, sfppsr::SetS
 void SfppPuller::noteListingPage(const meshtastic_MeshPacket &mp, const sfppsr::ShortIdList &list, const uint8_t *root)
 {
     const uint32_t nowMs = clock_.monoNowMs();
-    bool answeredUs = false;
     PullRequest *pull = pullFrom(root, mp.from, true);
+    const bool answeredUs = pull != nullptr;
+    // A page from a peer we are pulling items from also shows it is busy, not silent.
+    if (pull == nullptr)
+        pull = pullFrom(root, mp.from, false);
     if (pull) {
         pull->rx++;
         pull->rxBytes += mp.decoded.payload.size;
         notePullProgress(*pull, mp.from, root);
         noteInboundReply(mp.from);
-        answeredUs = true;
     }
 
     ListingAssembly *page = nullptr;

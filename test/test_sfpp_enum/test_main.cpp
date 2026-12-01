@@ -5978,6 +5978,42 @@ void test_busy_source_serving_another_requester_still_pauses_the_retry()
     TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().quarantined(root, nextId));
 }
 
+// A listing page a busy source sends another requester while our item pull is active shows it is
+// busy, so the pull's deadline is extended rather than left at the bare drain.
+void test_busy_source_listing_another_requester_counts_as_progress()
+{
+    ingestProvider(8);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const pinsketch::Element ourId = shortIdFor(ingested[0].id, ingested[0].text);
+
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, ourId, PROVIDER_NODE, 0, Time::getMillis()));
+    std::vector<meshtastic_MeshPacket> ours = stepPuller(learner, LEARNER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, ours.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, typeOf(ours[0]));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+    const uint32_t bareDeadline = sfppHarness(*learner).pullDeadline(0);
+
+    meshtastic_StoreForwardPlusPlus page;
+    std::vector<pinsketch::Element> ids;
+    for (uint32_t i = 1; i <= 4; i++)
+        ids.push_back(shortIdFor(ingested[i].id, ingested[i].text));
+    TEST_ASSERT_TRUE(sfppsr::buildEnumProvide(ids, 0, 1, page));
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = PROVIDER_NODE;
+    p.to = LEARNER2_NODE; // the page answers another requester
+    p.channel = 0;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &page);
+    for (int i = 0; i < kServeReplyFrames; i++)
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, p));
+
+    TEST_ASSERT_GREATER_THAN_UINT32(bareDeadline + kServeWindowMs / 2, sfppHarness(*learner).pullDeadline(0));
+}
+
 // The declared pacing is the drain shared round-robin with the queued requesters; the serve window's
 // pauses are modelled by the requester, not folded into the declaration.
 void test_declared_pacing_counts_queued_requesters()
@@ -8266,6 +8302,7 @@ void setup()
     RUN_TEST(test_over_share_request_is_deferred_and_its_hole_is_not_quarantined);
     RUN_TEST(test_one_id_over_share_request_waits_for_the_next_window);
     RUN_TEST(test_busy_source_serving_another_requester_still_pauses_the_retry);
+    RUN_TEST(test_busy_source_listing_another_requester_counts_as_progress);
     sqlite3_shutdown();
     exit(UNITY_END());
 }
