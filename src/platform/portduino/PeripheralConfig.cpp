@@ -34,6 +34,10 @@ std::string describePin(const pinMapping &pin)
 const std::vector<PeripheralSpec> &peripheralSpecs()
 {
     static const std::vector<PeripheralSpec> specs = {
+        {"MAX31865",
+         {{"spidev", PeripheralValue::Spidev, true},
+          {"Wires", PeripheralValue::Int, false, 2, 4},
+          {"DRDY", PeripheralValue::Pin}}},
         {"LIS3DH", {{"INT1", PeripheralValue::Pin}, {"INT2", PeripheralValue::Pin}}},
     };
     return specs;

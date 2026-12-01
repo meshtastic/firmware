@@ -11,8 +11,10 @@ WisBlock:
   Slots:
 #    IOExtSlot1: RAK13300
 #    IOExtSlot1: RAK13302
+#    IOExtSlot1: RAK12022
 #    IOExtSlot2: RAK13300
 #    IOExtSlot2: RAK13302
+#    IOExtSlot2: RAK12022
 #    SensorSlotA: RAK1901
 #    SensorSlotA: RAK1904
 #    SensorSlotB: RAK1901

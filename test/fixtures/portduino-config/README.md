@@ -294,16 +294,20 @@ is the wider of the two - four pins and three mode rows, all `HIGH` - so any car
 appears as a surviving pin, a surviving mode row, or a `HIGH` that should be `LOW`.
 `--output-yaml` is what reports it: the `--check` report says no more than `set`.
 
-## Peripheral sections (`LIS3DH`)
+## Peripheral sections (`MAX31865`, `LIS3DH`)
 
 Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the table in
 `src/platform/portduino/PeripheralConfig.cpp`.
 
-| File                               | Expected                                                       |
-| ---------------------------------- | -------------------------------------------------------------- |
-| `peripheral-clean.yaml`            | The section echoes back beside a radio; clean.                 |
-| `peripheral-pin-on-radio.yaml`     | LIS3DH INT1 on the radio IRQ; refused, also on a normal boot.  |
-| `peripheral-ch341-enable-pin.yaml` | A CH341 radio's Enable_Pins leave GPIO4 to LIS3DH INT1; clean. |
+| File                                 | Expected                                                       |
+| ------------------------------------ | -------------------------------------------------------------- |
+| `peripheral-clean.yaml`              | Both sections echo back beside a radio; clean.                 |
+| `peripheral-spidev-on-radio.yaml`    | MAX31865 on the radio's spidev; refused.                       |
+| `peripheral-pin-on-radio.yaml`       | LIS3DH INT1 on the radio IRQ; refused, also on a normal boot.  |
+| `peripheral-wires-out-of-range.yaml` | MAX31865 Wires: 5; refused.                                    |
+| `peripheral-no-spidev.yaml`          | MAX31865 without a spidev; refused.                            |
+| `peripheral-ch341-enable-pin.yaml`   | A CH341 radio's Enable_Pins leave GPIO4 to LIS3DH INT1; clean. |
+| `peripheral-spidev-high-bus.yaml`    | MAX31865 on spidev10.0 passes; the 0-9 limit is display-only.  |
 
 ## WisBlock carrier and modules (`WisBlock`)
 
@@ -314,6 +318,7 @@ files that ship rather than copies, and are run from there.
 | File                                          | Expected                                                                     |
 | --------------------------------------------- | ---------------------------------------------------------------------------- |
 | `wisblock/rak6421-gateway.yaml`               | Radio and SHTC3 resolve to pins, spidev and I2C; clean.                      |
+| `wisblock/rak6421-rtd-slot2.yaml`             | Radio on spidev0.0, MAX31865 on spidev0.1 and SHTC3 resolve; clean.          |
 | `wisblock/rak6421-rak1904-slot-a.yaml`        | LIS3DH INT1/INT2 resolve to GPIO6/GPIO12 beside a slot 2 radio; clean.       |
 | `wisblock/rak6421-rak1904-int-on-radio.yaml`  | LIS3DH INT2 lands on the slot 1 radio enable pin; refused.                   |
 | `wisblock/rak6421-empty-lora-section.yaml`    | An empty `Lora:` beside the placement is not a conflict; clean.              |

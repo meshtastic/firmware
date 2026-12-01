@@ -1,0 +1,10 @@
+WisBlock:
+  Type: io
+
+MAX31865:
+  spidev: SPI_CS
+  DRDY: IO6
+  # Match the J3/J4 jumpers on the module.
+  Wires: 3 # J3 1-2, J4 3-4
+#  Wires: 2 # J3 2-3, J4 1-2 and 3-4
+#  Wires: 4 # J3 2-3

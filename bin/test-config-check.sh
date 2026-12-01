@@ -565,7 +565,7 @@ assert "unknown top-level section" 1 unknown-section.yaml check \
 	"unknown top-level section 'Telemetry'" \
 	"Result: 1 error, 0 warnings"
 assert "key left at the top level" 1 stranded-key.yaml check \
-	"'spidev' is a key of Display or Lora or Touchscreen" \
+	"'spidev' is a key of Display or Lora or MAX31865 or Touchscreen" \
 	"indent it one level" \
 	"Result: 1 error, 0 warnings"
 assert "top level is a list" 1 top-level-list.yaml check \
@@ -675,16 +675,31 @@ assert "a later rfswitch table replaces the earlier one" 0 rfswitch-replace/conf
 echo
 echo "Peripheral sections:"
 assert "a peripheral next to the radio is echoed back" 0 peripheral-clean.yaml yaml \
+	"MAX31865:" \
+	"spidev: spidev0.1" \
+	"Wires: 3" \
+	"DRDY:" \
+	"pin: 26" \
 	"LIS3DH:" \
 	"pin: 23"
 assert "a peripheral next to the radio passes the check" 0 peripheral-clean.yaml check \
 	"Configuration looks good."
+assert "a peripheral on the radio's spidev is refused" 1 peripheral-spidev-on-radio.yaml check \
+	"MAX31865.spidev /dev/spidev0.0 is also used by Lora"
 assert "a peripheral pin on a radio pin is refused" 1 peripheral-pin-on-radio.yaml check \
 	"LIS3DH.INT1 is GPIO 16" \
 	"which Lora.IRQ already uses"
 assert "a pin a USB radio drives is free for a peripheral" 0 peripheral-ch341-enable-pin.yaml check \
 	"Configuration looks good." \
 	"!already uses"
+assert "an SPI peripheral accepts a bus above 9" 0 peripheral-spidev-high-bus.yaml check \
+	"Configuration looks good." \
+	"!bus 0-9" \
+	"!is not a spidev path"
+assert "a value outside the converter's range is refused" 1 peripheral-wires-out-of-range.yaml check \
+	"MAX31865.Wires must be 2-4"
+assert "an SPI peripheral without a spidev is refused" 1 peripheral-no-spidev.yaml check \
+	"MAX31865 has no spidev"
 assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
 	"LIS3DH.INT1 is GPIO 16"
 
@@ -698,6 +713,16 @@ assert "a carrier and two modules resolve to pins and buses" 0 wisblock/rak6421-
 	"I2CDevice: /dev/i2c-1" \
 	"!WisBlock:"
 assert "the resolved carrier passes the check" 0 wisblock/rak6421-gateway.yaml check \
+	"Configuration looks good."
+assert "an RTD module in the other IO extension slot gets its own spidev" 0 wisblock/rak6421-rtd-slot2.yaml yaml \
+	"spidev: spidev0.0" \
+	"MAX31865:" \
+	"spidev: spidev0.1" \
+	"Wires: 3" \
+	"DRDY:" \
+	"pin: 18" \
+	"I2CDevice: /dev/i2c-1"
+assert "the resolved RTD placement passes the check" 0 wisblock/rak6421-rtd-slot2.yaml check \
 	"Configuration looks good."
 assert "a sensor module reserves its interrupt lines" 0 wisblock/rak6421-rak1904-slot-a.yaml yaml \
 	"LIS3DH:" \

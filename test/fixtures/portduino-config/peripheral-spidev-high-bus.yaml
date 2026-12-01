@@ -1,0 +1,4 @@
+# CLEAN. A MAX31865 on spidev10.0. The 0-9 bus limit belongs to display host packing; the MAX31865
+# opens its path directly. Expect no spidev finding.
+MAX31865:
+  spidev: spidev10.0
