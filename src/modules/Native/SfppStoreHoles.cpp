@@ -96,8 +96,16 @@ void SfppStore::saveHole(const sfppledger::LedgerHoleRecord &record)
         sqlite3_reset(holeSourceInsertStmt);
     }
 
-    if (sqlite3_exec(ppDb, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr) != SQLITE_OK)
-        LOG_ERROR("StoreForwardpp cannot finish a hole transaction: %s", sqlite3_errmsg(ppDb));
+    if (ok) {
+        if (sqlite3_exec(ppDb, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            LOG_ERROR("StoreForwardpp cannot commit a hole transaction: %s", sqlite3_errmsg(ppDb));
+            // keep the next write's BEGIN clean, and report a rollback that also fails
+            if (sqlite3_exec(ppDb, "ROLLBACK;", nullptr, nullptr, nullptr) != SQLITE_OK)
+                LOG_ERROR("StoreForwardpp cannot roll back a hole transaction: %s", sqlite3_errmsg(ppDb));
+        }
+    } else if (sqlite3_exec(ppDb, "ROLLBACK;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        LOG_ERROR("StoreForwardpp cannot roll back a hole transaction: %s", sqlite3_errmsg(ppDb));
+    }
 }
 
 void SfppStore::dropHole(const uint8_t *root, pinsketch::Element id)
