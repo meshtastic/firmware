@@ -87,8 +87,8 @@ class SfppPuller
     // Returns true when this frame answers a pull of ours.
     bool noteFrameProgress(NodeNum peer, const uint8_t *root, bool listing, size_t payloadBytes);
     NodeNum probePeerFor(const uint8_t *root, pinsketch::Element id) const;
-    // A source served an object we cannot take: strike every ID of that request and end it.
-    void strikePull(NodeNum peer, const uint8_t *root, const char *result);
+    // A source served an object we cannot take: strike only the ID that object names, not the request.
+    void strikeObject(NodeNum peer, const uint8_t *root, pinsketch::Element id);
     // An object was filed: close its probe or hole, then complete any request it filled.
     void noteObjectStored(const uint8_t *root, NodeNum from, pinsketch::Element id, bool isNew, NodeNum probePeer);
     // The source answered a listing request with "too large": release it without a lost-frame charge.

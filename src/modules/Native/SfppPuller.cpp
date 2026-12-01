@@ -623,15 +623,20 @@ NodeNum SfppPuller::probePeerFor(const uint8_t *root, pinsketch::Element id) con
     return 0;
 }
 
-void SfppPuller::strikePull(NodeNum peer, const uint8_t *root, const char *result)
+void SfppPuller::strikeObject(NodeNum peer, const uint8_t *root, pinsketch::Element id)
 {
     PullRequest *pull = pullFrom(root, peer, false);
     if (!pull)
         return;
+    auto it = std::find(pull->ids.begin(), pull->ids.end(), id);
+    if (it == pull->ids.end())
+        return; // a frame for an object we did not ask this peer for
+    pull->ids.erase(it);
     const uint32_t nowMs = clock_.monoNowMs();
-    for (pinsketch::Element id : pull->ids)
-        ledger_.strike(root, id, peer, nowMs);
-    endPull((size_t)(pull - pulls_.data()), result);
+    ledger_.strike(root, id, peer, nowMs);
+    // Every requested ID refused: end the request without charging the peer a loss sample.
+    if (pull->ids.empty())
+        endPull((size_t)(pull - pulls_.data()), "poisoned");
 }
 
 void SfppPuller::noteObjectStored(const uint8_t *root, NodeNum from, pinsketch::Element id, bool isNew, NodeNum probePeer)

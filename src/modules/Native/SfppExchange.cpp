@@ -428,18 +428,19 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     if (replay.heardAgoS > configuredWindowHours() * 60 * 60)
         return;
 
+    // The object's ID, so a refusal strikes that ID and not every ID of the request.
+    uint8_t hash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
+
     // Filed only if it is what live capture takes: a NODENUM_BROADCAST text under this channel's key.
     if (replay.to != NODENUM_BROADCAST ||
         !cipherIsChannelText(mp.channel, replay.ciphertext, replay.to, replay.from, replay.id)) {
         LOG_WARN("SFPP-ENUM refusing an object from 0x%08x that is not a text on this channel", mp.from);
-        // Served to us by a source we asked: it is poisoned for every ID of that request.
         if (answeredPull && mp.to == nodeDB->getNodeNum())
-            puller_.strikePull(mp.from, root, "poisoned");
+            puller_.strikeObject(mp.from, root, sfppsr::shortId(hash, sizeof(hash)));
         return;
     }
 
-    uint8_t hash[SFPP_HASH_SIZE];
-    sfppframe::messageHash(replay.ciphertext.data(), replay.ciphertext.size(), replay.to, replay.from, replay.id, hash);
     if (store_.isSettledHash(root, SFPP_HASH_SIZE, hash))
         return; // evicted on purpose: not taken back
     const pinsketch::Element shortId = sfppsr::shortId(hash, sizeof(hash));

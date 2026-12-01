@@ -1030,17 +1030,23 @@ meshtastic_StoreForwardPlusPlus decodeSfpp(const meshtastic_MeshPacket &p)
     return msg;
 }
 
-// A text under another channel key, sent by `from` to `target`: the target's pull refuses it and
-// strikes every ID it carried.
-void deliverForeignText(TestSfppModule *target, NodeNum targetNode, NodeNum from)
+// A text encrypted under another channel key, ready to split: the target's channel cannot read it.
+size_t foreignCipher(uint8_t *cipher, size_t cap)
 {
     meshtastic_MeshPacket foreign = makeText(SENDER_NODE, 0x7300, "poison", agedNow());
-    uint8_t cipher[256];
-    const size_t len = pb_encode_to_bytes(cipher, sizeof(cipher), &meshtastic_Data_msg, &foreign.decoded);
+    const size_t len = pb_encode_to_bytes(cipher, cap, &meshtastic_Data_msg, &foreign.decoded);
     CryptoKey otherKey = channels.getKey(0);
     otherKey.bytes[0] ^= 0xFF;
     crypto->setKey(otherKey);
     crypto->encryptPacket(SENDER_NODE, 0x7300, len, cipher);
+    return len;
+}
+
+// A text under another channel key, sent by `from` to `target`: the target's pull refuses it.
+void deliverForeignText(TestSfppModule *target, NodeNum targetNode, NodeNum from)
+{
+    uint8_t cipher[256];
+    const size_t len = foreignCipher(cipher, sizeof(cipher));
 
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames));
@@ -1263,6 +1269,7 @@ std::string sfppYamlWithRowCap(const std::string &dir, uint32_t maxRows)
 
 meshtastic_MeshPacket advertRequestTo(NodeNum to);
 meshtastic_MeshPacket itemRequestTo(NodeNum from, NodeNum to, pinsketch::Element id, uint8_t channel);
+meshtastic_MeshPacket itemFrameFrom(NodeNum sender, PacketId id, const uint8_t *cipher, size_t len, uint8_t channel = 0);
 meshtastic_StoreForwardPlusPlus_SFPP_message_type typeOf(const meshtastic_MeshPacket &p);
 
 void ingestScratchText(const std::string &dir, NodeNum from, PacketId id, const char *text);
@@ -1461,6 +1468,87 @@ void test_middleGapConverges()
     Exchange exchange = runExchange();
     TEST_ASSERT_EQUAL_UINT(3, exchange.itemFrames);
     assertConverged();
+}
+
+// One unusable object from the source we asked must not strike the other IDs of the same request:
+// the frame names its own short ID, and only that ID is struck.
+void test_one_bad_frame_does_not_strike_the_whole_pull()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    driveToItemRequest(follower, FOLLOWER_NODE); // the request for all three is in flight
+    std::vector<pinsketch::Element> wanted;
+    for (const auto &t : ingested) {
+        const pinsketch::Element id = shortIdFor(t.id, t.text);
+        wanted.push_back(id);
+        TEST_ASSERT_NOT_NULL(follower->testLedger().find(root, id));
+        TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, id));
+    }
+
+    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+
+    // The foreign object names an ID that is not in the request, so no requested ID is struck.
+    for (pinsketch::Element id : wanted)
+        TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, id));
+}
+
+// A refused object whose short ID is one we asked for strikes only that ID: the request keeps the
+// rest, completes when they arrive, and the refused ID is charged as one lost sample.
+void test_refused_object_in_the_pull_strikes_only_its_id()
+{
+    ingestAuthority(3);
+    buildFollowerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 3));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+
+    uint8_t cipher[256];
+    const size_t cipherLen = foreignCipher(cipher, sizeof(cipher));
+    uint8_t foreignHash[SFPP_HASH_SIZE];
+    sfppframe::messageHash(cipher, cipherLen, NODENUM_BROADCAST, SENDER_NODE, 0x7300, foreignHash);
+    const pinsketch::Element refusedId = sfppsr::shortId(foreignHash, sizeof(foreignHash));
+
+    std::vector<pinsketch::Element> wanted;
+    for (const auto &t : ingested) {
+        const pinsketch::Element id = shortIdFor(t.id, t.text);
+        wanted.push_back(id);
+        TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, id, AUTHORITY_NODE, 0, Time::getMillis()));
+    }
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(root, refusedId, AUTHORITY_NODE, 0, Time::getMillis()));
+
+    std::vector<meshtastic_MeshPacket> requests = stepPuller(follower, FOLLOWER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, requests.size());
+    TEST_ASSERT_EQUAL_UINT32(wanted.size() + 1, decodeSfpp(requests[0]).sr_short_ids_count);
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+
+    // The authority serves an object it cannot decrypt: its ID was asked for, but it is refused.
+    meshtastic_MeshPacket refused = itemFrameFrom(AUTHORITY_NODE, 0x7300, cipher, cipherLen);
+    refused.to = FOLLOWER_NODE;
+    TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, refused));
+
+    TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, refusedId));
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+    for (pinsketch::Element id : wanted) {
+        TEST_ASSERT_NOT_NULL(follower->testLedger().find(root, id));
+        TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, id));
+    }
+
+    // The rest of the request arrives and ends it; the refused ID counts as a lost sample.
+    for (const auto &t : ingested) {
+        meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, t.id, t.text, 0));
+        meshtastic_MeshPacket frame = itemFrameFrom(AUTHORITY_NODE, t.id, enc.encrypted.bytes, enc.encrypted.size);
+        frame.to = FOLLOWER_NODE;
+        TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, frame));
+    }
+    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    const sfpplink::PeerLink *link = follower->testPeerLinks().find(AUTHORITY_NODE);
+    TEST_ASSERT_NOT_NULL(link);
+    TEST_ASSERT_EQUAL_UINT16(1, link->roundTripSamples);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.25f, link->roundTripLoss);
 }
 
 // Two messages really share a truncated short ID. The follower holds one and lacks the other, so
@@ -2547,7 +2635,7 @@ void assertSameStore(const std::string &one, const std::string &two)
 }
 
 // A hash-verified broadcast item frame carrying (from, id, cipher), sent by `sender`.
-meshtastic_MeshPacket itemFrameFrom(NodeNum sender, PacketId id, const uint8_t *cipher, size_t len, uint8_t channel = 0)
+meshtastic_MeshPacket itemFrameFrom(NodeNum sender, PacketId id, const uint8_t *cipher, size_t len, uint8_t channel)
 {
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, id, 0, false, frames));
@@ -6658,7 +6746,7 @@ void test_request_for_another_class_is_not_served()
 
 // A source that answers our item request with an object that is not a text under the channel's
 // key is struck for that request's IDs; with no other source the hole is quarantined.
-void test_hash_mismatch_strikes_its_source()
+void test_out_of_pull_refusal_does_not_strike_and_a_settled_hole_revives()
 {
     ingestAuthority(3);
     buildFollowerFromCopy();
@@ -6691,7 +6779,12 @@ void test_hash_mismatch_strikes_its_source()
                                                     &meshtastic_StoreForwardPlusPlus_msg, &msg);
         TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, p));
     }
-    TEST_ASSERT_EQUAL_UINT(0, follower->testPullsInFlight());
+    // A refused object whose short ID was not requested no longer strikes the pull or ends it.
+    TEST_ASSERT_EQUAL_UINT(1, follower->testPullsInFlight());
+    TEST_ASSERT_FALSE(follower->testLedger().quarantined(root, wantedId));
+
+    // Quarantine the sole source directly to pin the settle and revive below.
+    follower->testLedger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(follower, FOLLOWER_NODE, 60 * 60 * 1000).size()); // never asked again
 
@@ -6742,7 +6835,9 @@ void test_sketch_quarantined_hole_is_folded_into_the_window()
     TEST_ASSERT_NOT_NULL(hole);
     TEST_ASSERT_EQUAL_UINT32(0, hole->ageAtSeenS); // a sketch names an ID, not an age
 
-    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    // A refused object whose short ID was not requested no longer strikes the request; quarantine
+    // the sole source directly, which is the state the fold below needs.
+    follower->testLedger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
 
     // The next tick folds it at its zero age: it must count whatever the window's near edge is.
@@ -6792,7 +6887,9 @@ void test_settled_hole_does_not_hide_a_second_difference()
     const meshtastic_MeshPacket withSecond = runAuthorityOnce();
     TEST_ASSERT_TRUE(deliver(follower, FOLLOWER_NODE, withSecond));
 
-    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    // A refused object whose short ID was not requested no longer strikes the request; quarantine
+    // the sole source directly, which is the state the fold below needs.
+    follower->testLedger().strike(root, holeId, AUTHORITY_NODE, Time::getMillis());
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, holeId));
 
     // Folding here would make count and checksum agree and lose the second object, so it must not
@@ -6849,7 +6946,9 @@ void test_quarantined_hole_settles_at_the_shifted_cut()
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
     TEST_ASSERT_TRUE(containsId(listedIds(request), wantedId));
 
-    deliverForeignText(follower, FOLLOWER_NODE, AUTHORITY_NODE);
+    // A refused object whose short ID was not requested no longer strikes the request; quarantine
+    // the sole source directly, which is the state the settle below needs.
+    follower->testLedger().strike(root, wantedId, AUTHORITY_NODE, Time::getMillis());
     TEST_ASSERT_TRUE(follower->testLedger().quarantined(root, wantedId));
 
     // The settle must fold at the shift the advert matched, not at the tick's unshifted cut.
@@ -7837,6 +7936,8 @@ void setup()
     RUN_TEST(test_missingTail16Converges);
     RUN_TEST(test_wholeBucketMissingConverges);
     RUN_TEST(test_middleGapConverges);
+    RUN_TEST(test_one_bad_frame_does_not_strike_the_whole_pull);
+    RUN_TEST(test_refused_object_in_the_pull_strikes_only_its_id);
     RUN_TEST(test_shortIdCollisionConverges);
     RUN_TEST(test_unresolvableCollisionIsSuppressed);
     RUN_TEST(test_unknownScopeAdvertIsDropped);
@@ -8003,7 +8104,7 @@ void setup()
     RUN_TEST(test_advert_request_is_answered_once_per_cooldown);
     RUN_TEST(test_advert_request_is_answered_on_its_port);
     RUN_TEST(test_request_for_another_class_is_not_served);
-    RUN_TEST(test_hash_mismatch_strikes_its_source);
+    RUN_TEST(test_out_of_pull_refusal_does_not_strike_and_a_settled_hole_revives);
     RUN_TEST(test_sketch_quarantined_hole_is_folded_into_the_window);
     RUN_TEST(test_settled_hole_does_not_hide_a_second_difference);
     RUN_TEST(test_quarantined_hole_settles_at_the_shifted_cut);
