@@ -271,11 +271,11 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
         return;
     // A changed summary is a new difference, not the one that was quarantined: list once more.
     if (summaryChanged && ledger_.reviveQuarantinedOnSummary(root, sfppledger::HoleLedger::kListingId, clock_.monoNowMs())) {
-        setIntervalFromNow(10);
+        setIntervalFromNow(kWakeSoonMs);
         return;
     }
     if (ledger_.noteHole(root, sfppledger::HoleLedger::kListingId, mp.from, 0, clock_.monoNowMs()))
-        setIntervalFromNow(10);
+        setIntervalFromNow(kWakeSoonMs);
 }
 
 void StoreForwardPlusPlusModule::handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
@@ -612,7 +612,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         frames.push_back(msg);
     }
     if (!frames.empty()) {
-        // Broadcast, so every archive behind on this bucket can use the listing; paced per requester.
+        // Broadcast, so every archive behind on this window can use the listing; paced per requester.
         const SfppServer::QueueResult queued = server_.queue(frames, mp.from, NODENUM_BROADCAST, scope, "enum_prov", 0,
                                                              mp.decoded.portnum, listedWindowS, SfppSendLane::Reply);
         if (queued == SfppServer::QueueResult::Truncated) {
@@ -621,7 +621,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
         }
         if (queued == SfppServer::QueueResult::Queued) {
             server_.noteServed(root, 0, listedWindowS, mp.from);
-            setIntervalFromNow(10);
+            setIntervalFromNow(kWakeSoonMs);
         }
     }
 }
@@ -761,7 +761,7 @@ void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &
                       SfppSendLane::Reply);
 
     if (server_.anyPending())
-        setIntervalFromNow(10); // the first frame goes on the next tick, not after a full drain interval
+        setIntervalFromNow(kWakeSoonMs); // the first frame goes on the next tick, not after a full drain interval
 }
 
 void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)

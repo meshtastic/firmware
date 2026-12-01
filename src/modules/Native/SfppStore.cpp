@@ -944,7 +944,8 @@ void SfppStore::addRootToMappings(ChannelHash _ch_hash, uint8_t *_root_hash)
     sqlite3_bind_int(addRootToMappingsStmt, 2, _ch_hash);
     sqlite3_bind_blob(addRootToMappingsStmt, 3, _root_hash, SFPP_HASH_SIZE, NULL);
     auto rc = sqlite3_step(addRootToMappingsStmt);
-    LOG_WARN("StoreForwardpp result %u, %s", rc, sqlite3_errmsg(ppDb));
+    if (rc != SQLITE_DONE)
+        LOG_WARN("StoreForwardpp cannot add a mapping: %u, %s", rc, sqlite3_errmsg(ppDb));
     sqlite3_reset(addRootToMappingsStmt);
 }
 

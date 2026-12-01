@@ -15,7 +15,7 @@ EnumPeerScope &SfppPeerState::slotFor(NodeNum peer, const uint8_t *root, uint32_
             entry.heardMs = nowMs;
             return entry;
         }
-    if (scopes_.size() >= 16) // the oldest peer/root pair is forgotten first
+    if (scopes_.size() >= kEnumMaxPeerScopes) // the oldest peer/root pair is forgotten first
         scopes_.erase(scopes_.begin());
     EnumPeerScope entry = {};
     memcpy(entry.root, root, SFPP_HASH_SIZE);

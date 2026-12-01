@@ -21,9 +21,6 @@
 #include <utility>
 #include <vector>
 
-// Delay before the next tick when the exchange asks to run again soon.
-static constexpr int32_t kWakeSoonMs = 10;
-
 static uint8_t sfppLiveAuthClass(const meshtastic_MeshPacket &mp);
 
 StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()

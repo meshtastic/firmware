@@ -145,8 +145,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // decrypted; the object is filed and served exactly as it arrived.
     bool cipherIsChannelText(ChannelIndex index, const std::vector<uint8_t> &cipher, uint32_t to, uint32_t from, uint32_t id);
 
-    // Takes the decrypted MeshPacket and the encrypted packet copy, and builds a stored object.
-    // Generates a message hash, but does not set the commit hash
+    // Takes the decrypted MeshPacket and the encrypted packet copy, and builds a stored object with
+    // its message hash.
     stored_object ingestTextPacket(const meshtastic_MeshPacket &, const meshtastic_MeshPacket *);
 
     // Repair exchange state; split objects being reassembled at once, shared between peers.

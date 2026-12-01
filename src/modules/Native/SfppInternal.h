@@ -113,10 +113,13 @@ static inline uint32_t advertCapacity(uint32_t writes, uint32_t windowCount)
     return capacity;
 }
 
+// Delay before the next tick when the exchange asks to run again soon.
+static constexpr uint32_t kWakeSoonMs = 10;
 // One item frame per drain keeps the radio's 16-entry TX queue from overflowing on a large request.
 static constexpr uint32_t kEnumDrainMinMs = 100;
 static constexpr size_t kEnumTxQueueMax = 256;
 static constexpr size_t kEnumMaxRequesters = 16;
+static constexpr size_t kEnumMaxPeerScopes = 16;
 static constexpr uint32_t kEnumRetryMs = 30 * 1000;
 static constexpr uint32_t kAdvertRetryMs = 60 * 1000; // after the gate refused an advert
 // The host clock is probed at most this often while the RTC is below NTP. A store sweep runs at the

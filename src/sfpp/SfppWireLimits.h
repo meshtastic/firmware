@@ -23,7 +23,7 @@ constexpr size_t kMaxFrameBodyBytes =
     MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - XEDDSA_SIGNATURE_SIZE - kFrameDataEnvelopeBytes;
 static_assert(kMaxFrameBodyBytes == 166, "a signed item frame must use exactly the LoRa payload budget");
 
-// The range the YAML knobs accept.
+// The configurable ranges: the item-frame body and the short IDs per frame.
 constexpr size_t kMinFrameBodyBytes = 48;
 constexpr size_t kMaxShortIds = 40;
 constexpr size_t kMinShortIdsPerFrame = 4;
@@ -33,7 +33,7 @@ struct WireLimits {
     size_t maxIdsPerFrame = kMaxShortIds;
 };
 
-// The configured body limit, clamped to the range the YAML knob accepts.
+// The configured body limit, clamped to [kMinFrameBodyBytes, kMaxFrameBodyBytes].
 size_t maxFrameBodyBytes(const WireLimits &limits);
 
 // The configured short IDs per frame, clamped to the YAML range and then to the signed page ceiling.
