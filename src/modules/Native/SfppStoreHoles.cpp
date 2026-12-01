@@ -36,7 +36,7 @@ uint32_t monoForWall(sqlite3_int64 wallS, uint32_t nowMonoMs, uint32_t nowWallS)
 
 } // namespace
 
-// A clockless archive keeps the ledger in memory only, so it neither writes nor restores holes.
+// A clockless archive never writes a hole; only an archive with good time persists one.
 void SfppStore::saveHole(const sfppledger::LedgerHoleRecord &record)
 {
     const uint32_t nowWall = clock_.wallNowS();
@@ -94,9 +94,16 @@ void SfppStore::dropHole(const uint8_t *root, pinsketch::Element id)
 bool SfppStore::loadHoles(std::vector<sfppledger::LedgerHoleRecord> &out)
 {
     out.clear();
-    const uint32_t nowWall = clock_.wallNowS();
-    if (!usable_ || nowWall == 0)
+    if (!usable_)
         return false;
+    uint32_t nowWall = clock_.wallNowS();
+    if (nowWall == 0) {
+        // A clockless boot dates the rows from the last epoch this store saw, as the settled set does.
+        if (prevLastEpoch == 0)
+            return false; // no reference to place the stamps against; start empty
+        const uint32_t nowUptime = clock_.uptimeSecs();
+        nowWall = prevLastEpoch > UINT32_MAX - nowUptime ? UINT32_MAX : prevLastEpoch + nowUptime;
+    }
     const uint32_t nowMono = clock_.monoNowMs();
 
     std::vector<sqlite3_int64> drop;

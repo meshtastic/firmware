@@ -3482,22 +3482,33 @@ void test_holes_survive_a_reopen()
     TEST_ASSERT_TRUE(quarantined->sources[1].struck);
 }
 
-// A clockless archive never writes its holes, so a reopen starts with an empty ledger.
-void test_clockless_archive_starts_with_no_holes()
+// A clockless boot restores the holes a good-time session persisted, dating their wall stamps from
+// the last epoch the store saw; a write made while clockless still stays in memory only.
+void test_clockless_archive_restores_its_holes()
 {
-    resetRTCStateForTests();
-    portduino_config.sfpp_db_path = dirB + "/";
-    follower = new TestSfppModule();
-    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 5, FOLLOWER_NODE, 0, Time::getMillis()));
-    sfppledger::DueRequest due;
-    TEST_ASSERT_TRUE(follower->testLedger().nextDue(Time::getMillis(), due));
-    TEST_ASSERT_EQUAL_INT(0, countTableRows(dirB, "holes"));
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 100, now));
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 2, FOLLOWER2_NODE, 200, now));
+    TEST_ASSERT_EQUAL_INT(2, countTableRows(dirB, "holes"));
 
     delete follower;
     follower = nullptr;
+    resetRTCStateForTests();
     portduino_config.sfpp_db_path = dirB + "/";
     follower = new TestSfppModule();
-    TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
+
+    const sfppledger::HoleLedger &restored = follower->testLedger();
+    TEST_ASSERT_EQUAL_UINT(2, restored.size());
+    const sfppledger::Hole *first = restored.find(kLedgerRoot, 1);
+    TEST_ASSERT_NOT_NULL(first);
+    TEST_ASSERT_EQUAL_UINT32(100, first->ageAtSeenS);
+    TEST_ASSERT_NOT_NULL(restored.find(kLedgerRoot, 2));
+
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_EQUAL_INT(2, countTableRows(dirB, "holes"));
 }
 
 // A hole whose only source never answers is quarantined after a bounded number of attempts instead
@@ -7824,7 +7835,7 @@ void setup()
     RUN_TEST(test_exchange_leaves_the_hole_table_empty);
     RUN_TEST(test_every_hole_mutation_reaches_the_store);
     RUN_TEST(test_holes_survive_a_reopen);
-    RUN_TEST(test_clockless_archive_starts_with_no_holes);
+    RUN_TEST(test_clockless_archive_restores_its_holes);
     RUN_TEST(test_backoff_doubles_to_the_cap);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);
