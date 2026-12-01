@@ -7,6 +7,7 @@
 #include "target_specific.h"
 
 #include "ConfigCheck.h"
+#include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include "SHA256.h"
 #include "UptimeClock.h"
@@ -474,6 +475,17 @@ std::string cleanupNameForAutoconf(std::string name)
  * use portduino specific init code (such as gpioBind) to setup portduino on their host machine,
  * before running 'arduino' code.
  */
+#ifndef ARCH_PORTDUINO_WASM
+static void refusePeripheralConflicts()
+{
+    const std::vector<std::string> problems = peripheralProblems();
+    for (const auto &problem : problems)
+        std::cout << "Config: ERROR " << problem << std::endl;
+    if (!problems.empty())
+        exit(EXIT_FAILURE);
+}
+#endif
+
 void portduinoSetup()
 {
     int max_GPIO = 0;
@@ -560,6 +572,11 @@ void portduinoSetup()
         }
     }
 
+#ifndef ARCH_PORTDUINO_WASM
+    if (!configCheck && !portduino_config.force_simradio && portduino_config.lora_module != use_autoconf)
+        refusePeripheralConflicts();
+#endif
+
     // Applied after every config source: ConfigDirectory entries can set Lora.Module
     // too, and -s must win over all of them, including in --check / --output-yaml.
     if (portduino_config.force_simradio) {
@@ -590,6 +607,7 @@ void portduinoSetup()
 
     // If LoRa `Module: auto` (default in config.yaml),
     // attempt to auto config based on Product Strings
+    const bool radioFromProductFile = portduino_config.lora_module == use_autoconf;
     if (portduino_config.lora_module == use_autoconf) {
         bool found_hat = false;
         bool found_rak_eeprom = false;
@@ -878,6 +896,11 @@ void portduinoSetup()
     HardwareRNG::seed(seed);
     randomSeed(seed);
 
+#ifndef ARCH_PORTDUINO_WASM
+    if (radioFromProductFile)
+        refusePeripheralConflicts();
+#endif
+
     std::string defaultGpioChipName = gpioChipName + std::to_string(portduino_config.lora_default_gpiochip);
 
     std::set<int> used_pins;
@@ -893,6 +916,13 @@ void portduinoSetup()
             max_GPIO = i.pin;
         }
     }
+#ifndef ARCH_PORTDUINO_WASM
+    for (const auto *i : peripheralPins()) {
+        if (i->pin > max_GPIO) {
+            max_GPIO = i->pin;
+        }
+    }
+#endif
 
     gpioInit(max_GPIO + 1); // Done here so we can inform Portduino how many GPIOs we need.
 
@@ -938,6 +968,15 @@ void portduinoSetup()
             }
         }
     }
+#ifndef ARCH_PORTDUINO_WASM
+    for (const auto *i : peripheralPins()) {
+        if (initGPIOPin(i->pin, gpioChipName + std::to_string(i->gpiochip), i->line) != ERRNO_OK) {
+            printf("Error setting %s.%s (line %d). It may not exist, or may already be in use.\n", i->config_section.c_str(),
+                   i->config_name.c_str(), i->line);
+            exit(EXIT_FAILURE);
+        }
+    }
+#endif
 
     // In one test, this dance seemed necessary to trigger the pin to detect properly.
     if (portduino_config.lora_pa_detect_pin.enabled && portduino_config.lora_module != use_transparent) {
@@ -1327,6 +1366,7 @@ bool loadConfig(const char *configPath)
         if (yamlConfig["I2C"]) {
             portduino_config.i2cdev = yamlConfig["I2C"]["I2CDevice"].as<std::string>("");
         }
+        peripheralsRead(yamlConfig);
         if (yamlConfig["Display"]) {
 
             for (const auto &screen_name : portduino_config.screen_names) {

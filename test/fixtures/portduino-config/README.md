@@ -294,12 +294,23 @@ is the wider of the two - four pins and three mode rows, all `HIGH` - so any car
 appears as a surviving pin, a surviving mode row, or a `HIGH` that should be `LOW`.
 `--output-yaml` is what reports it: the `--check` report says no more than `set`.
 
+## Peripheral sections (`LIS3DH`)
+
+Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the table in
+`src/platform/portduino/PeripheralConfig.cpp`.
+
+| File                               | Expected                                                       |
+| ---------------------------------- | -------------------------------------------------------------- |
+| `peripheral-clean.yaml`            | The section echoes back beside a radio; clean.                 |
+| `peripheral-pin-on-radio.yaml`     | LIS3DH INT1 on the radio IRQ; refused, also on a normal boot.  |
+| `peripheral-ch341-enable-pin.yaml` | A CH341 radio's Enable_Pins leave GPIO4 to LIS3DH INT1; clean. |
+
 ## Running these as a normal boot
 
 `malformed-indent.yaml`, `nonmap-section.yaml`, `module-unknown.yaml`,
 `mac-conflict.yaml`, `hub75-unknown-key.yaml`, `adminkeys-bad.yaml`,
-`adminkeys-not-a-list.yaml`, `sensors-bad-type.yaml` and `sensors-not-a-list.yaml`
-are also run _without_ `--check`,
+`adminkeys-not-a-list.yaml`, `sensors-bad-type.yaml`, `sensors-not-a-list.yaml` and
+`peripheral-pin-on-radio.yaml` are also run _without_ `--check`,
 where each must be rejected with a non-zero exit. That is the guard on `--check`
 mode not having quietly made the normal path permissive. No other fixture is run
 that way: a config meshtasticd accepts makes it boot a node and block.

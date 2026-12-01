@@ -673,6 +673,22 @@ assert "a later rfswitch table replaces the earlier one" 0 rfswitch-replace/conf
 	"MODE_RX: [LOW, LOW]"
 
 echo
+echo "Peripheral sections:"
+assert "a peripheral next to the radio is echoed back" 0 peripheral-clean.yaml yaml \
+	"LIS3DH:" \
+	"pin: 23"
+assert "a peripheral next to the radio passes the check" 0 peripheral-clean.yaml check \
+	"Configuration looks good."
+assert "a peripheral pin on a radio pin is refused" 1 peripheral-pin-on-radio.yaml check \
+	"LIS3DH.INT1 is GPIO 16" \
+	"which Lora.IRQ already uses"
+assert "a pin a USB radio drives is free for a peripheral" 0 peripheral-ch341-enable-pin.yaml check \
+	"Configuration looks good." \
+	"!already uses"
+assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
+	"LIS3DH.INT1 is GPIO 16"
+
+echo
 echo "--check takes precedence over --output-yaml:"
 assert "report wins over the yaml dump" 0 valid.yaml check-yaml \
 	"meshtasticd configuration check" \

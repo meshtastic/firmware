@@ -143,6 +143,7 @@ bool MAC_from_string(std::string mac_str, uint8_t *dmac);
 int spiHostFromDevicePath(const std::string &devicePath);
 #ifndef ARCH_PORTDUINO_WASM
 void readGPIOFromYaml(YAML::Node sourceNode, pinMapping &destPin, int pinDefault = RADIOLIB_NC);
+void peripheralsEmit(YAML::Emitter &out);
 // A node number written as `0xea618fb4`, `!a28e145b`, or decimal. Shared by loadConfig and --check.
 bool nodeNumberFromYaml(const YAML::Node &node, uint32_t &out);
 #endif
@@ -532,6 +533,8 @@ extern struct portduino_config_struct {
             out << YAML::Key << "I2CDevice" << YAML::Value << i2cdev;
             out << YAML::EndMap; // I2C
         }
+
+        peripheralsEmit(out);
 
         // Display
         if (displayPanel != no_screen) {
