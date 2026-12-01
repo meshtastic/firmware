@@ -453,8 +453,9 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
         Candidate row = {};
         row.rowid = sqlite3_column_int64(canonObjectRowsStmt, 0);
         const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(canonObjectRowsStmt, 1);
-        if (hash)
-            memcpy(row.hash, hash, SFPP_HASH_SIZE);
+        if (hash == nullptr || sqlite3_column_bytes(canonObjectRowsStmt, 1) < (int)SFPP_HASH_SIZE)
+            continue; // a corrupt short hash is not a cap candidate
+        memcpy(row.hash, hash, SFPP_HASH_SIZE);
         row.id = (pinsketch::Element)sqlite3_column_int64(canonObjectRowsStmt, 2);
         row.checksum = (uint64_t)sqlite3_column_int64(canonObjectRowsStmt, 3);
         row.time.stamp = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 4);
