@@ -227,6 +227,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SfppScheduler scheduler_;
     SfppServer server_;
     SfppPuller puller_;
+    uint8_t lastClockQuality_ = 0; // RTCQualityNone: a rise to NTP starts a healing sweep
     uint32_t testPullRefusals_ = 0;
 };
 

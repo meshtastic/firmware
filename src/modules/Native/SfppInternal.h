@@ -119,6 +119,12 @@ static constexpr size_t kEnumTxQueueMax = 256;
 static constexpr size_t kEnumMaxRequesters = 16;
 static constexpr uint32_t kEnumRetryMs = 30 * 1000;
 static constexpr uint32_t kAdvertRetryMs = 60 * 1000; // after the gate refused an advert
+// The host clock is probed at most this often while the RTC is below NTP. A store sweep runs at the
+// same cadence, and once started it advances one bounded slice per tick.
+static constexpr uint32_t kHostClockProbeMs = 10 * 60 * 1000;
+static constexpr uint32_t kMaintenanceIntervalMs = 10 * 60 * 1000;
+static constexpr uint32_t kMaintenanceSliceMs = 100;
+static constexpr uint32_t kMaintenanceSliceRows = 32;
 static constexpr uint32_t kEnumRequesterTtlMs = 30 * 60 * 1000;
 // Frames an object of unknown size is counted as: any text Meshtastic can send needs at most two.
 static constexpr uint32_t kFramesPerObject = 2;

@@ -134,6 +134,10 @@ class SfppStore : public sfppledger::LedgerStore
     void trimCanonByRetention(uint8_t *root_hash, size_t root_hash_len);
     // Drop the oldest rows past the configured cap and remember them as settled.
     bool enforceRowCap(const uint8_t *root_hash, size_t root_hash_len);
+    // One bounded slice of the maintenance sweep: retention and, when heal is set, boot-relative
+    // stamps of an earlier basis, at most `budget` canonical rows, then row-cap eviction. True when
+    // the whole sweep finished, so the caller may wait a full interval before the next one.
+    bool maintenanceSlice(const uint8_t *root_hash, size_t root_hash_len, uint32_t budget, bool heal);
 
     bool buildBucketSummary(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, sfppsr::BucketSummary &out);
     bool collectBucketIds(const uint8_t *root_hash, size_t root_hash_len, uint32_t bucket, std::vector<pinsketch::Element> &out);
@@ -219,6 +223,10 @@ class SfppStore : public sfppledger::LedgerStore
                    SettledReason reason, const RowTime &time);
     void settleEvicted(const uint8_t *root_hash, size_t root_hash_len, const uint8_t *hash, pinsketch::Element id,
                        uint64_t checksum, const RowTime &time);
+    // One slice of the retention/heal cursor; true when it reached the end of this root's rows.
+    bool maintenanceTimeSlice(const uint8_t *root_hash, size_t root_hash_len, uint32_t budget, bool heal);
+    // Evicts a bounded batch from one sorted candidate list, so a large eviction spans ticks.
+    bool rowCapSlice(const uint8_t *root_hash, size_t root_hash_len, uint32_t budget);
     void loadSettled();
     void pruneSettledByRetention();
     void persistSettled(const SettledRow &row);
@@ -280,6 +288,7 @@ class SfppStore : public sfppledger::LedgerStore
     sqlite3_stmt *updateScratchTimeStmt = nullptr;
     sqlite3_stmt *updateDirectTimeStmt = nullptr;
     sqlite3_stmt *canonTimeRowsStmt = nullptr;
+    sqlite3_stmt *maintenanceTimeRowsStmt = nullptr;
     sqlite3_stmt *canonObjectRowsStmt = nullptr;
     sqlite3_stmt *canonStateByHashStmt = nullptr;
     sqlite3_stmt *cipherForHashStmt = nullptr;
@@ -308,6 +317,23 @@ class SfppStore : public sfppledger::LedgerStore
     uint32_t lastSeenEpoch = 0;
     std::string osBoot;     // this OS boot's kernel boot id
     std::string prevOsBoot; // the one time_state last recorded
+
+    enum class MaintenancePhase { Idle, Time, Cap };
+    MaintenancePhase maintenancePhase_ = MaintenancePhase::Idle;
+    sqlite3_int64 maintenanceCursor_ = 0;
+    // The cap sweep sorts one candidate list, then deletes a bounded batch per tick from its cursor.
+    struct CapCandidate {
+        sqlite3_int64 rowid;
+        uint8_t hash[SFPP_HASH_SIZE];
+        pinsketch::Element id;
+        uint64_t checksum;
+        RowTime time;
+        uint32_t age;
+        bool dateless;
+    };
+    std::vector<CapCandidate> capCandidates_;
+    size_t capCursor_ = 0;
+    size_t capExcess_ = 0;
 };
 
 #endif

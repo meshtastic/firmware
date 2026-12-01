@@ -2574,7 +2574,9 @@ void test_settled_entries_are_not_capped_at_a_hundred_and_twenty_eight()
         ingestAtAge(TEXT_ID + i, "uncapped settled", 1000 + i * 10);
 
     std::vector<uint8_t> root = mappingRoot();
-    testSfpp->runOnce();
+    // The cap now evicts a bounded batch per tick, so a large store reaches the cap over several.
+    for (uint32_t i = 0; i < 20 && testSfpp->testStore().countCanonObjects(root.data(), root.size()) > 1; i++)
+        testSfpp->runOnce();
 
     TEST_ASSERT_EQUAL_UINT32(1, testSfpp->testStore().countCanonObjects(root.data(), root.size()));
     sfppsr::BucketSummary summary(256);

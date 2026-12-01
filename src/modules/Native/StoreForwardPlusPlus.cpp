@@ -14,7 +14,6 @@
 #include "modules/RoutingModule.h"
 #include "sfpp/SfppFrame.h"
 
-#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -95,20 +94,27 @@ int32_t StoreForwardPlusPlusModule::runOnce()
 {
     if (!store_.usable())
         return disable();
-    // Promote the host's synchronized clock to NTP when we have no proper source yet, but never
-    // defer on it; a store without one works in boot-relative ages.
-    if (getRTCQuality() < RTCQualityNTP) {
+
+    // Probe the host clock at its own interval, never once per tick, and only below NTP.
+    const uint32_t probeNowMs = clock_.monoNowMs();
+    if (getRTCQuality() < RTCQualityNTP && scheduler_.clockProbeDue(probeNowMs)) {
+        scheduler_.noteClockProbed(probeNowMs, kHostClockProbeMs);
         std::string timeCommandResult = exec("timedatectl status | grep synchronized | grep yes -c");
-        if (timeCommandResult[0] == '1') {
+        if (!timeCommandResult.empty() && timeCommandResult[0] == '1') {
             struct timeval tv;
             tv.tv_sec = time(NULL);
             tv.tv_usec = 0;
             perhapsSetRTC(RTCQualityNTP, &tv);
         }
     }
+    // A clock that reaches NTP starts a sweep so boot-relative stamps heal at once, not at the
+    // next maintenance interval.
+    const RTCQuality quality = getRTCQuality();
+    if (quality >= RTCQualityNTP && lastClockQuality_ < RTCQualityNTP)
+        scheduler_.noteClockQualityChange();
+    lastClockQuality_ = quality;
+
     store_.updateTimeState();
-    store_.healBootRelativeTimestamps();
-    reportChannelStats();
 
     uint8_t root_hash_bytes[SFPP_HASH_SIZE] = {0};
     if (getOrDeriveRootFromChannel(0, root_hash_bytes) == 0) {
@@ -116,17 +122,30 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         return 10 * 1000;
     }
 
-    // Time retention runs first, then the optional row cap evicts the oldest survivors.
-    store_.trimCanonByRetention(root_hash_bytes, SFPP_HASH_SIZE);
-    store_.enforceRowCap(root_hash_bytes, SFPP_HASH_SIZE);
-    // evict old messages from scratch
+    // One bounded maintenance slice per tick: retention, boot healing, then a row-cap batch. A sweep
+    // still owed keeps the next ticks short until it reaches the end of the store.
+    const uint32_t maintenanceNowMs = clock_.monoNowMs();
+    if (scheduler_.maintenanceDue(maintenanceNowMs)) {
+        scheduler_.beginMaintenanceSweep();
+        if (store_.maintenanceSlice(root_hash_bytes, SFPP_HASH_SIZE, kMaintenanceSliceRows, scheduler_.maintenanceHeals()))
+            scheduler_.finishMaintenanceSweep(clock_.monoNowMs(), kMaintenanceIntervalMs);
+    }
+    // Scratch pruning keeps its own schedule until the dead-code step removes it.
     store_.pruneScratchQueue();
+    reportChannelStats();
 
     // The hole ledger is the only thing that sends a request; serving goes first.
     const uint32_t advertMs = (uint32_t)portduino_config.sfpp_enum_interval * 60 * 1000;
     if (portduino_config.sfpp_enum_listen_only) {
         puller_.pump(); // expires holes; never sends
-        return (int32_t)advertMs;
+        const uint32_t wakeNow = clock_.monoNowMs();
+        const uint32_t maintenanceWait = scheduler_.maintenanceWait(wakeNow);
+        uint32_t wait = advertMs;
+        if (maintenanceWait == 0)
+            wait = kMaintenanceSliceMs; // owed slices keep the ticks short
+        else if (maintenanceWait < wait)
+            wait = maintenanceWait;
+        return (int32_t)(wait < kEnumDrainMinMs ? kEnumDrainMinMs : wait);
     }
     // Serving and pulling share the pacer slot; the ledger is the only thing that sends a request.
     server_.drainOne(clock_.monoNowMs());
@@ -152,7 +171,8 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     const uint32_t afterMs = clock_.monoNowMs();
     uint32_t dueAt = 0;
     const bool holeDue = ledger_.nextDueAt(dueAt, afterMs);
-    return scheduler_.nextWake(afterMs, server_.anyPending(), puller_.pullInFlight(), holeDue, dueAt, enumDrainIntervalMs());
+    return scheduler_.nextWake(afterMs, server_.anyPending(), puller_.pullInFlight(), holeDue, dueAt,
+                               scheduler_.maintenanceDue(afterMs), scheduler_.nextMaintenanceAt(), enumDrainIntervalMs());
 }
 
 bool StoreForwardPlusPlusModule::txAllowed(bool polite) const

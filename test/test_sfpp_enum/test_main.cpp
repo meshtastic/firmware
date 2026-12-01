@@ -1320,6 +1320,7 @@ void setUp(void)
     portduino_config.sfpp_serve_cooldown_s = 0;
     portduino_config.sfpp_listing_cooldown_s = 0;
     portduino_config.sfpp_window_capacity = false;
+    portduino_config.sfpp_max_rows = 0;
     portduino_config.sfpp_max_ids_per_frame = 40;
     portduino_config.sfpp_item_body_max = sfppframe::kMaxFrameBodyBytes;
     portduino_config.sfpp_retention_hours = 48;
@@ -7921,6 +7922,179 @@ void test_scheduler_trace_orders_ticks_and_sets_the_wake()
     TEST_ASSERT_EQUAL_INT32(2000, trace[3].wake); // the hole is due but the pacer is not free
     TEST_ASSERT_EQUAL(Kind::Pull, trace[4].kinds[0]);
     TEST_ASSERT_EQUAL_INT32(5000, trace[4].wake); // the pull is in flight now
+
+    // A tick with no queue, pull or hole wakes for the advert interval alone; maintenance is not due.
+    // The hole noted above is persisted now, so drop it before the restart: otherwise the fresh
+    // archive restores it, sends a pull and wakes for that instead of the advert interval.
+    TEST_ASSERT_TRUE(execSql(dirA, "delete from holes; delete from hole_sources;"));
+    delete authority;
+    portduino_config.sfpp_db_path = dirA + "/";
+    authority = new TestSfppModule();
+    runAuthorityOnce();
+    Time::setTestMillis(Time::getMillis() + 10 * 1000);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    TEST_ASSERT_EQUAL_INT32(50 * 1000, authority->runOnce());
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+
+    // An advert request is answered after serving; the answer sets the next scheduled advert a
+    // full interval out, so the scheduled advert follows on its own tick.
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+    const pinsketch::Element wanted = shortIdFor(ingested[0].id, ingested[0].text);
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, itemRequestTo(FOLLOWER_NODE, AUTHORITY_NODE, wanted, 0)));
+    meshtastic_MeshPacket answerRequest = advertRequestTo(NODENUM_BROADCAST);
+    answerRequest.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+    TEST_ASSERT_TRUE(deliver(authority, AUTHORITY_NODE, answerRequest));
+    TEST_ASSERT_TRUE(authority->testAdvertAnswerPending());
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    std::vector<meshtastic_MeshPacket> answered = takeSent();
+    TEST_ASSERT_EQUAL_UINT(2, answered.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(answered[0]));
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(answered[1]));
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP, answered[1].decoded.portnum);
+
+    Time::setTestMillis(Time::getMillis() + 60 * 1000);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    std::vector<meshtastic_MeshPacket> scheduled = takeSent();
+    TEST_ASSERT_EQUAL_UINT(1, scheduled.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(scheduled[0]));
+    TEST_ASSERT_EQUAL(authority->registeredPort(), scheduled[0].decoded.portnum);
+    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+}
+
+// Serves a fake `timedatectl` that records each invocation, so the probe cadence is observable
+// without depending on the test host's NTP state.
+static std::string installFakeTimedatectl(const std::string &dir)
+{
+    const std::string counter = dir + "/probe-count";
+    const std::string fakeDir = dir + "/fakebin";
+    mkdir(fakeDir.c_str(), 0755);
+    const std::string script = "#!/bin/sh\necho x >> '" + counter + "'\nprintf '0\\n'\n";
+    FILE *f = fopen((fakeDir + "/timedatectl").c_str(), "w");
+    if (f != nullptr) {
+        fwrite(script.data(), 1, script.size(), f);
+        fclose(f);
+    }
+    chmod((fakeDir + "/timedatectl").c_str(), 0755);
+    const char *old = getenv("PATH");
+    setenv("PATH", (fakeDir + ":" + (old ? old : "")).c_str(), 1);
+    return counter;
+}
+
+static uint32_t countLines(const std::string &path)
+{
+    FILE *f = fopen(path.c_str(), "r");
+    if (f == nullptr)
+        return 0;
+    uint32_t lines = 0;
+    int ch;
+    while ((ch = fgetc(f)) != EOF)
+        if (ch == '\n')
+            lines++;
+    fclose(f);
+    return lines;
+}
+
+// The host clock probe runs at its own interval, not once per tick, while the RTC is below NTP.
+void test_host_clock_probe_runs_once_per_interval()
+{
+    const std::string savedPath = getenv("PATH") ? getenv("PATH") : "";
+    const std::string counter = installFakeTimedatectl(dirA);
+    resetRTCStateForTests();
+    struct timeval tv = {};
+    tv.tv_sec = TEST_EPOCH;
+    perhapsSetRTC(RTCQualityDevice, &tv);
+
+    auto tick = [&]() {
+        Time::setTestMillis(Time::getMillis() + 1000);
+        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        testRouter->sent.clear();
+        authority->runOnce();
+        takeSent();
+    };
+
+    tick();
+    TEST_ASSERT_EQUAL_UINT32(1, countLines(counter));
+    for (uint32_t i = 0; i < 5; i++)
+        tick(); // six seconds all inside the same probe interval
+    TEST_ASSERT_EQUAL_UINT32(1, countLines(counter));
+
+    Time::setTestMillis(Time::getMillis() + 10 * 60 * 1000 + 1000);
+    tick();
+    TEST_ASSERT_EQUAL_UINT32(2, countLines(counter));
+
+    setenv("PATH", savedPath.c_str(), 1);
+}
+
+// A maintenance sweep reads a bounded batch per tick and finishes over several ticks instead of
+// trimming the whole store inside one tick.
+void test_maintenance_sweep_is_bounded_and_finishes_over_ticks()
+{
+    ingestAuthority(80);
+    for (const auto &t : ingested)
+        TEST_ASSERT_TRUE(setStoredAge(dirA, t.id, 50 * 60 * 60));
+
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    takeSent();
+
+    const uint32_t afterFirst = readStore(dirA).count;
+    TEST_ASSERT_GREATER_THAN_UINT32(0, afterFirst);        // not the whole store in one tick
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(64, 80 - afterFirst); // and bounded per tick
+
+    uint32_t ticks = 1;
+    while (readStore(dirA).count > 0 && ticks < 10) {
+        Time::setTestMillis(Time::getMillis() + 1000);
+        myNodeInfo.my_node_num = AUTHORITY_NODE;
+        testRouter->sent.clear();
+        authority->runOnce();
+        takeSent();
+        ticks++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, readStore(dirA).count);
+    TEST_ASSERT_GREATER_THAN_UINT32(1, ticks); // the sweep needed successive ticks
+}
+
+// A completed sweep waits for its interval; a clock that reaches NTP starts the next pass at once.
+void test_clock_change_triggers_a_maintenance_pass()
+{
+    const std::string savedPath = getenv("PATH") ? getenv("PATH") : "";
+    (void)installFakeTimedatectl(dirA);
+    portduino_config.sfpp_max_rows = 3;
+
+    authority->runOnce(); // the first sweep, and the next due time
+    takeSent();
+    ingestAuthority(5);
+
+    // Drop below NTP and step less than the maintenance interval: no pass is due yet.
+    resetRTCStateForTests();
+    struct timeval tv = {};
+    tv.tv_sec = TEST_EPOCH;
+    perhapsSetRTC(RTCQualityDevice, &tv);
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    takeSent();
+    TEST_ASSERT_EQUAL_UINT32(5, readStore(dirA).count);
+
+    // Reaching NTP triggers a pass even though the interval has not elapsed.
+    setTestEpoch(TEST_EPOCH);
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = AUTHORITY_NODE;
+    testRouter->sent.clear();
+    authority->runOnce();
+    takeSent();
+    TEST_ASSERT_EQUAL_UINT32(3, readStore(dirA).count);
+
+    portduino_config.sfpp_max_rows = 0;
+    setenv("PATH", savedPath.c_str(), 1);
 }
 
 void setup()
@@ -8054,6 +8228,9 @@ void setup()
     RUN_TEST(test_pull_trace_pages_not_held_and_deadlines);
     RUN_TEST(test_probe_trace_finishes_with_the_collided_object);
     RUN_TEST(test_scheduler_trace_orders_ticks_and_sets_the_wake);
+    RUN_TEST(test_host_clock_probe_runs_once_per_interval);
+    RUN_TEST(test_maintenance_sweep_is_bounded_and_finishes_over_ticks);
+    RUN_TEST(test_clock_change_triggers_a_maintenance_pass);
     RUN_TEST(test_ledger_launches_only_a_due_hole);
     RUN_TEST(test_backoff_survives_repeated_adverts);
     RUN_TEST(test_stalled_exchange_suspends_and_resumes_with_frames);

@@ -60,7 +60,7 @@ void SfppStore::closeStore()
         &canonObjectRowsStmt,    &canonStateByHashStmt,   &authStatsStmt,         &settledInsertStmt,
         &settledDeleteKeyStmt,   &settledDeleteRowidStmt, &settledLoadStmt,       &cipherForHashStmt,
         &holesInsertStmt,        &holesDeleteStmt,        &holesDeleteRowidStmt,  &holesLoadStmt,
-        &holeSourcesDeleteStmt,  &holeSourceInsertStmt,   &holeSourcesLoadStmt,
+        &holeSourcesDeleteStmt,  &holeSourceInsertStmt,   &holeSourcesLoadStmt,   &maintenanceTimeRowsStmt,
     };
     for (sqlite3_stmt **stmt : statements) {
         if (*stmt)
@@ -430,6 +430,9 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
     prepare("select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages "
             "where substr(root_hash,1,?)=?;",
             &canonTimeRowsStmt);
+    prepare("select rowid, rx_time, time_basis, boot_id, age_margin from channel_messages "
+            "where substr(root_hash,1,?)=? and rowid > ? order by rowid limit ?;",
+            &maintenanceTimeRowsStmt);
 
     prepare("select rowid, message_hash, short_id, checksum, rx_time, time_basis, boot_id, age_margin "
             "from channel_messages where substr(root_hash,1,?)=?;",
@@ -582,6 +585,175 @@ bool SfppStore::enforceRowCap(const uint8_t *root_hash, size_t root_hash_len)
         settleEvicted(root_hash, root_hash_len, rows[i].hash, rows[i].id, rows[i].checksum, rows[i].time);
     }
     return true;
+}
+
+bool SfppStore::maintenanceSlice(const uint8_t *root_hash, size_t root_hash_len, uint32_t budget, bool heal)
+{
+    if (budget == 0)
+        budget = 1;
+    if (maintenancePhase_ == MaintenancePhase::Idle)
+        maintenancePhase_ = MaintenancePhase::Time;
+
+    if (maintenancePhase_ == MaintenancePhase::Time) {
+        if (!maintenanceTimeSlice(root_hash, root_hash_len, budget, heal))
+            return false;
+        maintenancePhase_ = MaintenancePhase::Cap;
+    }
+    if (!rowCapSlice(root_hash, root_hash_len, budget))
+        return false;
+    maintenancePhase_ = MaintenancePhase::Idle;
+    return true;
+}
+
+// The retention and boot-healing cursor share one ordered scan of this root's rows. Each tick reads
+// at most `budget` rows, so a large store is swept over several ticks instead of every tick.
+bool SfppStore::maintenanceTimeSlice(const uint8_t *root_hash, size_t root_hash_len, uint32_t budget, bool heal)
+{
+    const uint32_t nowEpoch = clock_.wallNowS();
+    const bool canHeal = heal && nowEpoch != 0;
+    const uint32_t retentionS = configuredRetentionS();
+    std::vector<sqlite3_int64> drop;
+    std::vector<std::pair<sqlite3_int64, RowTime>> healRows;
+    uint32_t scanned = 0;
+
+    sqlite3_reset(maintenanceTimeRowsStmt);
+    sqlite3_bind_int(maintenanceTimeRowsStmt, 1, (int)root_hash_len);
+    sqlite3_bind_blob(maintenanceTimeRowsStmt, 2, root_hash, (int)root_hash_len, SQLITE_STATIC);
+    sqlite3_bind_int64(maintenanceTimeRowsStmt, 3, maintenanceCursor_);
+    sqlite3_bind_int64(maintenanceTimeRowsStmt, 4, (sqlite3_int64)budget);
+    while (sqlite3_step(maintenanceTimeRowsStmt) == SQLITE_ROW) {
+        RowTime t;
+        const sqlite3_int64 rowid = sqlite3_column_int64(maintenanceTimeRowsStmt, 0);
+        t.stamp = (uint32_t)sqlite3_column_int64(maintenanceTimeRowsStmt, 1);
+        t.basis = (uint8_t)sqlite3_column_int(maintenanceTimeRowsStmt, 2);
+        t.boot_id = (uint32_t)sqlite3_column_int64(maintenanceTimeRowsStmt, 3);
+        t.margin = (uint32_t)sqlite3_column_int64(maintenanceTimeRowsStmt, 4);
+        maintenanceCursor_ = rowid;
+        scanned++;
+
+        if (storedAgeS(t) >= retentionS) {
+            drop.push_back(rowid);
+            continue;
+        }
+        if (canHeal && t.basis != kTimeBasisEpoch) {
+            const RowAge age = rowAge(t);
+            RowTime next;
+            next.basis = kTimeBasisEpoch;
+            next.stamp = age.age < nowEpoch ? nowEpoch - age.age : 0;
+            next.margin = t.margin;
+            healRows.emplace_back(rowid, next);
+        }
+    }
+    sqlite3_reset(maintenanceTimeRowsStmt);
+
+    // Apply after the read finishes, as the other passes do, rather than while the cursor steps.
+    for (sqlite3_int64 rowid : drop) {
+        sqlite3_reset(deleteCanonRowidStmt);
+        sqlite3_bind_int64(deleteCanonRowidStmt, 1, rowid);
+        sqlite3_step(deleteCanonRowidStmt);
+        sqlite3_reset(deleteCanonRowidStmt);
+    }
+    for (const auto &change : healRows) {
+        sqlite3_reset(updateChannelTimeStmt);
+        sqlite3_bind_int64(updateChannelTimeStmt, 1, (sqlite3_int64)change.second.stamp);
+        sqlite3_bind_int64(updateChannelTimeStmt, 2, (sqlite3_int64)change.second.basis);
+        sqlite3_bind_int64(updateChannelTimeStmt, 3, (sqlite3_int64)change.second.boot_id);
+        sqlite3_bind_int64(updateChannelTimeStmt, 4, (sqlite3_int64)change.second.margin);
+        sqlite3_bind_int64(updateChannelTimeStmt, 5, change.first);
+        sqlite3_step(updateChannelTimeStmt);
+        sqlite3_reset(updateChannelTimeStmt);
+    }
+
+    if (scanned == budget)
+        return false; // there may be more rows; the next tick resumes past the cursor
+
+    maintenanceCursor_ = 0;
+    pruneSettledByRetention();
+    if (canHeal) {
+        // Settled entries made before the clock arrived become epoch too, and can outlive a restart.
+        for (auto &row : settled) {
+            if (row.time.basis == kTimeBasisEpoch)
+                continue;
+            const RowAge age = rowAge(row.time);
+            row.time.basis = kTimeBasisEpoch;
+            row.time.stamp = age.age < nowEpoch ? nowEpoch - age.age : 0;
+            row.time.boot_id = 0;
+            persistSettled(row);
+        }
+    }
+    return true;
+}
+
+// The row cap selects and sorts one candidate list, then deletes a bounded batch per tick. The list
+// is built after retention has finished, so the two passes never act on the same row.
+bool SfppStore::rowCapSlice(const uint8_t *root_hash, size_t root_hash_len, uint32_t budget)
+{
+    const uint32_t cap = portduino_config.sfpp_max_rows;
+    if (cap == 0) {
+        capCandidates_.clear();
+        capCursor_ = capExcess_ = 0;
+        return true;
+    }
+
+    if (capCandidates_.empty() && capExcess_ == 0) {
+        if (countCanonObjects(root_hash, root_hash_len) <= cap)
+            return true;
+
+        sqlite3_reset(canonObjectRowsStmt);
+        sqlite3_bind_int(canonObjectRowsStmt, 1, (int)root_hash_len);
+        sqlite3_bind_blob(canonObjectRowsStmt, 2, root_hash, (int)root_hash_len, SQLITE_STATIC);
+        while (sqlite3_step(canonObjectRowsStmt) == SQLITE_ROW) {
+            CapCandidate row = {};
+            row.rowid = sqlite3_column_int64(canonObjectRowsStmt, 0);
+            const uint8_t *hash = (const uint8_t *)sqlite3_column_blob(canonObjectRowsStmt, 1);
+            if (hash)
+                memcpy(row.hash, hash, SFPP_HASH_SIZE);
+            row.id = (pinsketch::Element)sqlite3_column_int64(canonObjectRowsStmt, 2);
+            row.checksum = (uint64_t)sqlite3_column_int64(canonObjectRowsStmt, 3);
+            row.time.stamp = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 4);
+            row.time.basis = (uint8_t)sqlite3_column_int(canonObjectRowsStmt, 5);
+            row.time.boot_id = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 6);
+            row.time.margin = (uint32_t)sqlite3_column_int64(canonObjectRowsStmt, 7);
+            const RowAge age = rowAge(row.time);
+            row.age = age.age;
+            row.dateless = !age.has_reference && row.time.basis == kTimeBasisEpoch && age.age == 0;
+            capCandidates_.push_back(row);
+        }
+        sqlite3_reset(canonObjectRowsStmt);
+
+        if (capCandidates_.size() <= cap) {
+            capCandidates_.clear();
+            return true;
+        }
+        std::sort(capCandidates_.begin(), capCandidates_.end(), [](const CapCandidate &a, const CapCandidate &b) {
+            if (a.dateless != b.dateless)
+                return a.dateless; // a row no clock can date goes before any row that still has an age
+            if (a.age != b.age)
+                return a.age > b.age;
+            return a.rowid < b.rowid;
+        });
+        capExcess_ = capCandidates_.size() - cap;
+        capCursor_ = 0;
+    }
+
+    uint32_t removed = 0;
+    while (capCursor_ < capCandidates_.size() && removed < budget && capExcess_ > 0) {
+        const CapCandidate &row = capCandidates_[capCursor_++];
+        sqlite3_reset(deleteCanonRowidStmt);
+        sqlite3_bind_int64(deleteCanonRowidStmt, 1, row.rowid);
+        sqlite3_step(deleteCanonRowidStmt);
+        sqlite3_reset(deleteCanonRowidStmt);
+        settleEvicted(root_hash, root_hash_len, row.hash, row.id, row.checksum, row.time);
+        capExcess_--;
+        removed++;
+    }
+
+    if (capExcess_ == 0 || capCursor_ >= capCandidates_.size()) {
+        capCandidates_.clear();
+        capCursor_ = capExcess_ = 0;
+        return true;
+    }
+    return false;
 }
 
 void SfppStore::backfillSetIndex()
