@@ -315,7 +315,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     prepare("update channel_messages set short_id=?, checksum=? where message_hash=?;", &setObjectIndexStmt);
 
-    // Whole-window queries span every content bucket. The age is applied after the read because the
+    // Whole-window queries span every row. The age is applied after the read because the
     // stamps have several bases and only rowAge() can compare them.
     prepare("select short_id, checksum, rx_time, time_basis, boot_id, age_margin, auth_state from channel_messages \
         where substr(root_hash,1,?)=? and short_id is not null;",

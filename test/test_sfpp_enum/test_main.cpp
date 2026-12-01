@@ -561,7 +561,7 @@ uint32_t textBucket(NodeNum from, PacketId id, const char *text)
     meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(from, id, text, 0));
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, hash);
-    return sfppsr::contentBucket(hash, sizeof(hash));
+    return hash[0];
 }
 
 // The first packet ID at or after `start` whose text lands in `bucket`; about 256 tries.
@@ -574,8 +574,8 @@ PacketId idForBucket(NodeNum from, const char *text, uint32_t bucket, PacketId s
     return 0;
 }
 
-// Content buckets used by the cases. kBucket is the collision pair's own bucket; kLowBucket and
-// kHighBucket sit below and above it, because the advert rotation walks buckets highest first.
+// Content buckets used as a test partition (the first byte of the message hash). kBucket is the
+// collision pair's own bucket; kLowBucket and kHighBucket sit below and above it for multi-partition cases.
 constexpr uint32_t kLowBucket = 0x05;
 constexpr uint32_t kBucket = 0x1D;
 constexpr uint32_t kHighBucket = 0xC0;
@@ -666,7 +666,7 @@ void makeCandidate(const uint8_t cipher[16], uint32_t id, CollisionCandidate &ou
     out.shortId = sfppsr::shortId(out.hash, sizeof(out.hash));
     // A wrong checked-in pair fails here, plainly, rather than in the exchanges that rely on it.
     TEST_ASSERT_EQUAL_HEX32(kCollisionShortId, out.shortId);
-    TEST_ASSERT_EQUAL_UINT32(kBucket, sfppsr::contentBucket(out.hash, sizeof(out.hash)));
+    TEST_ASSERT_EQUAL_UINT32(kBucket, out.hash[0]);
 }
 
 // A real pair sharing a truncated short ID and a content bucket, found offline by a birthday search
@@ -681,7 +681,7 @@ const uint8_t kCollisionBCipher[16] = {0x65, 0x0a, 0x1b, 0xea, 0x94, 0x31, 0xd2,
 constexpr uint32_t kCollisionAId = 0x000094eb;
 constexpr uint32_t kCollisionBId = 0x00009524;
 
-// Inserts a canonical row with the current columns; the bucket is the hash's own content bucket.
+// Inserts a canonical row with the current columns; the bucket column is left at 0 like production.
 bool insertCanonRow(const std::string &dir, uint32_t id, const uint8_t *cipher, size_t cipherLen,
                     const uint8_t hash[SFPP_HASH_SIZE], uint32_t shortId)
 {
@@ -695,8 +695,8 @@ bool insertCanonRow(const std::string &dir, uint32_t id, const uint8_t *cipher, 
     sqlite3_stmt *stmt = nullptr;
     bool ok = sqlite3_prepare_v2(db,
                                  "insert into channel_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
-                                 "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
-                                 "values (?,?,?,?,?,?,?,?,?,0,0,0,?);",
+                                 "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin) "
+                                 "values (?,?,?,?,?,?,?,?,?,0,0,0);",
                                  -1, &stmt, nullptr) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_int64(stmt, 1, (sqlite3_int64)NODENUM_BROADCAST);
@@ -708,7 +708,6 @@ bool insertCanonRow(const std::string &dir, uint32_t id, const uint8_t *cipher, 
         sqlite3_bind_int64(stmt, 7, (sqlite3_int64)agedNow());
         sqlite3_bind_int64(stmt, 8, (sqlite3_int64)shortId);
         sqlite3_bind_int64(stmt, 9, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
-        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
         ok = sqlite3_step(stmt) == SQLITE_DONE;
     }
     if (stmt)
@@ -1537,8 +1536,8 @@ void test_shortIdCollisionConverges()
     makeCandidate(kCollisionBCipher, kCollisionBId, missingObject);
     TEST_ASSERT_EQUAL_UINT32(held.shortId, missingObject.shortId);
     TEST_ASSERT_TRUE(memcmp(held.hash, missingObject.hash, SFPP_HASH_SIZE) != 0);
-    TEST_ASSERT_EQUAL_UINT32(kBucket, sfppsr::contentBucket(held.hash, SFPP_HASH_SIZE));
-    TEST_ASSERT_EQUAL_UINT32(kBucket, sfppsr::contentBucket(missingObject.hash, SFPP_HASH_SIZE));
+    TEST_ASSERT_EQUAL_UINT32(kBucket, held.hash[0]);
+    TEST_ASSERT_EQUAL_UINT32(kBucket, missingObject.hash[0]);
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, held));
     TEST_ASSERT_TRUE(insertCandidateRow(dirA, missingObject));
     buildLearnerFromCopy();
@@ -7297,8 +7296,8 @@ void insertBulkRows(const std::string &dir, uint32_t count, uint32_t firstId)
     TEST_ASSERT_EQUAL(
         SQLITE_OK, sqlite3_prepare_v2(db,
                                       "insert into channel_messages (destination, sender, packet_id, root_hash, encrypted_bytes, "
-                                      "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin, bucket) "
-                                      "values (?,?,?,?,?,?,?,?,?,0,0,0,?);",
+                                      "message_hash, rx_time, short_id, checksum, time_basis, boot_id, age_margin) "
+                                      "values (?,?,?,?,?,?,?,?,?,0,0,0);",
                                       -1, &stmt, nullptr));
     const uint8_t cipher[4] = {0xDE, 0xAD, 0xBE, 0xEF};
     for (uint32_t i = 0; i < count; i++) {
@@ -7316,7 +7315,6 @@ void insertBulkRows(const std::string &dir, uint32_t count, uint32_t firstId)
         sqlite3_bind_int64(stmt, 7, (sqlite3_int64)agedNow());
         sqlite3_bind_int64(stmt, 8, (sqlite3_int64)(0x20000000u + firstId + i));
         sqlite3_bind_int64(stmt, 9, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
-        sqlite3_bind_int64(stmt, 10, (sqlite3_int64)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
         TEST_ASSERT_EQUAL(SQLITE_DONE, sqlite3_step(stmt));
         sqlite3_reset(stmt);
     }

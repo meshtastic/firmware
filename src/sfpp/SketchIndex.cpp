@@ -60,11 +60,6 @@ uint64_t checksumContribution(const uint8_t *objectId, size_t len)
     return bigEndian64(digest);
 }
 
-uint32_t contentBucket(const uint8_t *objectId, size_t len)
-{
-    return len > 0 ? objectId[0] : 0;
-}
-
 void SetSummary::add(const uint8_t *objectId, size_t len)
 {
     add(shortId(objectId, len), checksumContribution(objectId, len));

@@ -455,8 +455,8 @@ void insertRawCanonRow(PacketId id, const uint8_t *hash)
     TEST_ASSERT_EQUAL_INT(SQLITE_OK,
                           sqlite3_prepare_v2(db,
                                              "insert into channel_messages (destination, sender, packet_id, rx_time, root_hash, "
-                                             "encrypted_bytes, message_hash, short_id, checksum, bucket) "
-                                             "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                                             "encrypted_bytes, message_hash, short_id, checksum) "
+                                             "values (?, ?, ?, ?, ?, ?, ?, ?, ?);",
                                              -1, &stmt, nullptr));
     sqlite3_bind_int64(stmt, 1, NODENUM_BROADCAST);
     sqlite3_bind_int64(stmt, 2, REMOTE_NODE);
@@ -467,7 +467,6 @@ void insertRawCanonRow(PacketId id, const uint8_t *hash)
     sqlite3_bind_blob(stmt, 7, hash, SFPP_HASH_SIZE, NULL);
     sqlite3_bind_int64(stmt, 8, (sqlite3_int64)sfppsr::shortId(hash, SFPP_HASH_SIZE));
     sqlite3_bind_int64(stmt, 9, (sqlite3_int64)sfppsr::checksumContribution(hash, SFPP_HASH_SIZE));
-    sqlite3_bind_int(stmt, 10, (int)sfppsr::contentBucket(hash, SFPP_HASH_SIZE));
     TEST_ASSERT_EQUAL_INT(SQLITE_DONE, sqlite3_step(stmt));
     sqlite3_finalize(stmt);
     sqlite3_close(db);

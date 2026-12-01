@@ -24,7 +24,7 @@
 namespace sfppsr
 {
 
-// The derivation of hash, short-ID width, checksum domain and content bucket. A receiver discards a
+// The derivation of hash, short-ID width, checksum domain and content class. A receiver discards a
 // version it does not implement; zero is invalid, not a default.
 constexpr uint32_t kDerivationVersion = 4; // 2: no bucket on the wire; 3: no root; 4: per content class
 

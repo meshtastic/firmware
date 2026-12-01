@@ -38,10 +38,6 @@ uint64_t checksumContribution(const uint8_t *objectId, size_t len);
 // A sketch at this capacity is 128 bytes, which leaves room for the advert envelope in one frame.
 constexpr uint32_t kOneFrameSketchCapacity = 32;
 
-// The first byte of the object hash. Only the test fixtures file rows by it; the store leaves its
-// bucket column at 0.
-uint32_t contentBucket(const uint8_t *objectId, size_t len);
-
 /**
  * A set's summary: what an advert carries, and what a peer's advert is compared against.
  */

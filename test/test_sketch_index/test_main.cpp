@@ -102,17 +102,7 @@ void test_anAbsentObjectIdYieldsNoIdentifier()
     TEST_ASSERT_TRUE(sfppsr::checksumContribution(o.bytes, 0) == 0);
 }
 
-// --- Buckets ---
-
-// The content bucket is the first byte of the object hash.
-void test_contentBucketIsTheFirstHashByte()
-{
-    for (uint32_t i = 0; i < 256; i++) {
-        const ObjectId o = nthObject(i);
-        TEST_ASSERT_EQUAL_UINT32(o.bytes[0], sfppsr::contentBucket(o.bytes, sizeof(o.bytes)));
-    }
-    TEST_ASSERT_EQUAL_UINT32(0, sfppsr::contentBucket(nullptr, 0));
-}
+// --- Sketch capacity ---
 
 void test_aFullCapacitySketchFitsOneFrame()
 {
@@ -271,8 +261,7 @@ void setup()
     RUN_TEST(test_oneFlippedBitChangesBothIdentifiers);
     RUN_TEST(test_anAbsentObjectIdYieldsNoIdentifier);
 
-    // Content bucket and frame size
-    RUN_TEST(test_contentBucketIsTheFirstHashByte);
+    // Frame size
     RUN_TEST(test_aFullCapacitySketchFitsOneFrame);
 
     // Summary bookkeeping
