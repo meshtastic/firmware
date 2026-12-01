@@ -5985,6 +5985,7 @@ void test_busy_source_listing_another_requester_counts_as_progress()
 {
     ingestProvider(8);
     buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteIngested(dirB, 1)); // the learner lacks the object, so the hole is real
     uint8_t root[SFPP_HASH_SIZE];
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     const pinsketch::Element ourId = shortIdFor(ingested[0].id, ingested[0].text);
