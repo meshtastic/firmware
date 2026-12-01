@@ -14,6 +14,7 @@
 #include "SfppPeerLink.h"
 #include "SfppPeerState.h"
 #include "SfppPuller.h"
+#include "SfppScheduler.h"
 #include "SfppServer.h"
 #include "SfppStore.h"
 #include "SinglePortModule.h"
@@ -62,9 +63,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     uint32_t testHeldUndispensableCount() const { return heldUndispensableCount; }
     uint32_t testVerifiedHoleCount() const { return verifiedHoleCount; }
     uint32_t testServeWithheldCount() const { return serveWithheldCount; }
-    bool testAdvertAnswerPending() const { return advertAnswerPending; }
+    bool testAdvertAnswerPending() const { return scheduler_.advertAnswerPending(); }
     // Makes the scheduled advert due on the next tick, as if its interval had passed.
-    void testAdvertNow() { advertScheduled = false; }
+    void testAdvertNow() { scheduler_.forceAdvertNow(); }
     size_t testRequesterSlots() const { return server_.slotCount(); }
     // Refuses the next N pulls at the gate, as a busy channel would.
     void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
@@ -150,12 +151,6 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
-    uint32_t advertAnswerMs = 0;  // last advert sent in answer to a request
-    bool advertScheduled = false; // false until the first advert: the first tick sends one
-    uint32_t nextAdvertMs = 0;
-    bool advertAnswerPending = false;
-    uint8_t advertAnswerRoot[SFPP_HASH_SIZE] = {0};
-    meshtastic_PortNum advertAnswerPort = meshtastic_PortNum_UNKNOWN_APP;
     void handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // Tell a requester its window cannot be listed in one request instead of cutting the pages.
     void signalListingTooLarge(const meshtastic_MeshPacket &mp, const uint8_t *root, const sfppsr::Scope &scope);
@@ -229,6 +224,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     sfppledger::HoleLedger ledger_;
     SfppPeerState peerState_{clock_};
+    SfppScheduler scheduler_;
     SfppServer server_;
     SfppPuller puller_;
     uint32_t testPullRefusals_ = 0;

@@ -10,7 +10,6 @@
 #include "airtime.h"
 #include "concurrency/LockGuard.h"
 #include "mesh/CryptoEngine.h"
-#include "mesh/Throttle.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
 #include "sfpp/SfppFrame.h"
@@ -134,33 +133,25 @@ int32_t StoreForwardPlusPlusModule::runOnce()
 
     // Adverts keep their own schedule: a backlog, a due hole or a pull in flight never silences them.
     const uint32_t nowMs = clock_.monoNowMs();
-    if (advertAnswerPending) {
-        advertAnswerPending = false;
-        if (advertiseWindow(advertAnswerRoot, SFPP_HASH_SIZE, advertAnswerPort) == SendOutcome::Sent) {
-            advertAnswerMs = nowMs; // a refused or empty answer leaves the next request free
-            advertScheduled = true;
-            nextAdvertMs = nowMs + advertMs; // an answer is a whole advert: the next one waits a full interval
-        }
+    if (scheduler_.advertAnswerPending()) {
+        uint8_t answerRoot[SFPP_HASH_SIZE] = {0};
+        memcpy(answerRoot, scheduler_.advertAnswerRoot(), SFPP_HASH_SIZE);
+        const meshtastic_PortNum answerPort = scheduler_.advertAnswerPort();
+        scheduler_.clearAdvertAnswer();
+        // A refused or empty answer leaves the next request free.
+        if (advertiseWindow(answerRoot, SFPP_HASH_SIZE, answerPort) == SendOutcome::Sent)
+            scheduler_.noteAdvertAnswerSent(nowMs, advertMs);
     }
-    if (!advertScheduled || Throttle::deadlinePassedAt(nowMs, nextAdvertMs)) {
+    if (scheduler_.advertDue(nowMs)) {
         // A refused advert is tried again soon rather than a whole interval later.
         const bool refused = advertiseWindow(root_hash_bytes, SFPP_HASH_SIZE) == SendOutcome::Refused;
-        advertScheduled = true;
-        nextAdvertMs = nowMs + (refused ? std::min<uint32_t>(advertMs, kAdvertRetryMs) : advertMs);
+        scheduler_.noteAdvertSent(nowMs, advertMs, refused);
     }
 
     const uint32_t afterMs = clock_.monoNowMs();
-    uint32_t wait = Throttle::deadlinePassedAt(afterMs, nextAdvertMs) ? 0 : nextAdvertMs - afterMs;
-    if (server_.anyPending())
-        wait = std::min(wait, enumDrainIntervalMs());
-    if (puller_.pullInFlight())
-        wait = std::min<uint32_t>(wait, 5 * 1000); // watch the progress deadlines
     uint32_t dueAt = 0;
-    if (ledger_.nextDueAt(dueAt, afterMs)) {
-        const uint32_t untilDue = Throttle::deadlinePassedAt(afterMs, dueAt) ? 0 : dueAt - afterMs;
-        wait = std::min(wait, std::max(untilDue, enumDrainIntervalMs()));
-    }
-    return (int32_t)std::max(wait, kEnumDrainMinMs);
+    const bool holeDue = ledger_.nextDueAt(dueAt, afterMs);
+    return scheduler_.nextWake(afterMs, server_.anyPending(), puller_.pullInFlight(), holeDue, dueAt, enumDrainIntervalMs());
 }
 
 bool StoreForwardPlusPlusModule::txAllowed(bool polite) const

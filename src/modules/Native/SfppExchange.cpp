@@ -661,12 +661,11 @@ void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
-    if (advertAnswerMs != 0 && !clock_.elapsed(advertAnswerMs, portduino_config.sfpp_listing_cooldown_s * 1000))
+    if (scheduler_.lastAdvertAnswerMs() != 0 &&
+        !clock_.elapsed(scheduler_.lastAdvertAnswerMs(), portduino_config.sfpp_listing_cooldown_s * 1000))
         return;
     // Answer from runOnce so the answer meets the same pull guard as every other advert.
-    memcpy(advertAnswerRoot, root, SFPP_HASH_SIZE);
-    advertAnswerPort = mp.decoded.portnum;
-    advertAnswerPending = true;
+    scheduler_.noteAdvertRequested(root, mp.decoded.portnum);
 }
 
 void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
