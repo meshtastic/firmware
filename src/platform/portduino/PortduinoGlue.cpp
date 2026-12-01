@@ -11,6 +11,7 @@
 #include "PortduinoGlue.h"
 #include "SHA256.h"
 #include "UptimeClock.h"
+#include "WisBlockConfig.h"
 #include "api/ServerAPI.h"
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
@@ -573,6 +574,8 @@ void portduinoSetup()
     }
 
 #ifndef ARCH_PORTDUINO_WASM
+    if (!wisblockResolve() && !configCheck)
+        exit(EXIT_FAILURE);
     if (!configCheck && !portduino_config.force_simradio && portduino_config.lora_module != use_autoconf)
         refusePeripheralConflicts();
 #endif
@@ -1097,6 +1100,18 @@ bool loadConfig(const char *configPath)
     YAML::Node yamlConfig;
     try {
         yamlConfig = YAML::LoadFile(configPath);
+    } catch (YAML::Exception &e) {
+        if (!configCheck)
+            std::cout << "*** Exception " << e.what() << std::endl;
+        return false;
+    }
+    wisblockNoteFile(yamlConfig, configPath);
+    return applyConfig(yamlConfig);
+}
+
+bool applyConfig(YAML::Node yamlConfig)
+{
+    try {
         if (yamlConfig["Logging"]) {
             if (yamlConfig["Logging"]["LogLevel"].as<std::string>("info") == "trace") {
                 portduino_config.logoutputlevel = level_trace;

@@ -1,0 +1,9 @@
+# FAULT: an IO module in a sensor slot. Expect an ERROR that RAK13300 is for io slots and
+# SensorSlotA is a sensor slot, and exit 1.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    SensorSlotA: RAK13300

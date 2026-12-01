@@ -305,12 +305,32 @@ Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the ta
 | `peripheral-pin-on-radio.yaml`     | LIS3DH INT1 on the radio IRQ; refused, also on a normal boot.  |
 | `peripheral-ch341-enable-pin.yaml` | A CH341 radio's Enable_Pins leave GPIO4 to LIS3DH INT1; clean. |
 
+## WisBlock carrier and modules (`WisBlock`)
+
+`wisblock/` holds placements of the RAK6421 carrier on a host board. Each sets `AvailableDirectory` to
+`bin/config.d/` relative to that directory, so they resolve against the carrier and module
+files that ship rather than copies, and are run from there.
+
+| File                                          | Expected                                                                     |
+| --------------------------------------------- | ---------------------------------------------------------------------------- |
+| `wisblock/rak6421-gateway.yaml`               | Radio and SHTC3 resolve to pins, spidev and I2C; clean.                      |
+| `wisblock/rak6421-rak1904-slot-a.yaml`        | LIS3DH INT1/INT2 resolve to GPIO6/GPIO12 beside a slot 2 radio; clean.       |
+| `wisblock/rak6421-rak1904-int-on-radio.yaml`  | LIS3DH INT2 lands on the slot 1 radio enable pin; refused.                   |
+| `wisblock/rak6421-empty-lora-section.yaml`    | An empty `Lora:` beside the placement is not a conflict; clean.              |
+| `wisblock/rak6421-config-d-placement/`        | The packaged placement in config.d overrides `Module: auto`; clean.          |
+| `wisblock/rak6421-slot2-sb21-open.yaml`       | SB21 cut: slot 2 loses Reset with a warning, IRQ and Busy stay.              |
+| `wisblock/rak6421-dual-radio.yaml`            | Second radio refused, and GPIO24 shared by slot 1 Busy and slot 2 Reset.     |
+| `wisblock/rak6421-wrong-slot-type.yaml`       | An IO module in a sensor slot.                                               |
+| `wisblock/rak6421-bridge-short.yaml`          | SB17 and SB18 both closed on IO5; one error, no extra unconnected warning.   |
+| `wisblock/rak6421-flat-lora-too/config.yaml`  | A flat RAK6421 LoRa config left in `config.d/` next to a placement; refused. |
+| `wisblock/rak6421-lora-next-to-wisblock.yaml` | A `Lora` section in the same file as the placement; refused.                 |
+
 ## Running these as a normal boot
 
 `malformed-indent.yaml`, `nonmap-section.yaml`, `module-unknown.yaml`,
 `mac-conflict.yaml`, `hub75-unknown-key.yaml`, `adminkeys-bad.yaml`,
-`adminkeys-not-a-list.yaml`, `sensors-bad-type.yaml`, `sensors-not-a-list.yaml` and
-`peripheral-pin-on-radio.yaml` are also run _without_ `--check`,
+`adminkeys-not-a-list.yaml`, `sensors-bad-type.yaml`, `sensors-not-a-list.yaml`,
+`peripheral-pin-on-radio.yaml` and `wisblock/rak6421-dual-radio.yaml` are also run _without_ `--check`,
 where each must be rejected with a non-zero exit. That is the guard on `--check`
 mode not having quietly made the normal path permissive. No other fixture is run
 that way: a config meshtasticd accepts makes it boot a node and block.

@@ -7,6 +7,7 @@
 #include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include "TransparentLink.h"
+#include "WisBlockConfig.h"
 #include "modules/Telemetry/Sensor/CommandSensorFields.h"
 
 #include "yaml-cpp/eventhandler.h"
@@ -104,6 +105,7 @@ const std::map<std::string, std::set<std::string>> &fixedSchema()
         {"HostMetrics", {"ReportInterval", "Channel", "UserStringCommand"}},
         // A list, not a mapping: these are the keys of each entry. See checkCommandSensors().
         {"Sensors", {"Type", "Command", "Scale"}},
+        {"WisBlock", {"Host", "Carrier", "SolderBridges", "Slots"}},
         // Read by packaging/menu tooling rather than by meshtasticd itself.
         {"Meta", {}},
     };
@@ -1722,6 +1724,8 @@ int runConfigCheck(const std::vector<std::string> &configFiles)
     for (const auto &file : configFiles)
         checkFile(file, findings, paths, sectionOwners);
     checkCrossFileOverlap(paths, sectionOwners, findings);
+    for (const auto &finding : wisblockFindings())
+        findings.push_back({finding.error ? kError : kWarn, "(WisBlock) " + wisblockSourceFile(), 0, finding.message});
     checkMergedConfig(paths, findings);
 
     int errors = 0, warnings = 0;

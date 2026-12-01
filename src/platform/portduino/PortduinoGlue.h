@@ -128,6 +128,9 @@ extern std::ofstream JSONFile;
 extern std::unique_ptr<Ch341Hal> ch341Hal;
 int initGPIOPin(int pinNum, const std::string &gpioChipname, int line);
 bool loadConfig(const char *configPath);
+#ifndef ARCH_PORTDUINO_WASM
+bool applyConfig(YAML::Node yamlConfig);
+#endif
 
 // Admin keys past the three that fit config.security are also tried by Router's admin-key decrypt
 // fallback, so the list is capped to keep that per-packet cost bounded.

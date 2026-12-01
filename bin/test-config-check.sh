@@ -689,6 +689,55 @@ assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-r
 	"LIS3DH.INT1 is GPIO 16"
 
 echo
+echo "WisBlock carrier and modules:"
+assert "a carrier and two modules resolve to pins and buses" 0 wisblock/rak6421-gateway.yaml yaml \
+	"spidev: spidev0.0" \
+	"pin: 22" \
+	"pin: 24" \
+	"pin: 16" \
+	"I2CDevice: /dev/i2c-1" \
+	"!WisBlock:"
+assert "the resolved carrier passes the check" 0 wisblock/rak6421-gateway.yaml check \
+	"Configuration looks good."
+assert "a sensor module reserves its interrupt lines" 0 wisblock/rak6421-rak1904-slot-a.yaml yaml \
+	"LIS3DH:" \
+	"INT1:" \
+	"pin: 6" \
+	"INT2:" \
+	"pin: 12" \
+	"spidev: spidev0.1"
+assert "a sensor interrupt on a radio pin is refused" 1 wisblock/rak6421-rak1904-int-on-radio.yaml check \
+	"GPIO12 is wired to more than one signal in use" \
+	"RAK13300 IOExtSlot1.IO2" \
+	"RAK1904 SensorSlotA.GPIO1"
+assert "an open solder bridge leaves out the line it fed" 0 wisblock/rak6421-slot2-sb21-open.yaml yaml \
+	"IOExtSlot2.IO4 is not connected (SB21/SB22 open)" \
+	"spidev: spidev0.1" \
+	"pin: 18" \
+	"!pin: 24"
+assert "a second radio and the shared GPIO24 are refused" 1 wisblock/rak6421-dual-radio.yaml check \
+	"brings a second LoRa radio" \
+	"GPIO24 is wired to more than one signal in use"
+assert "a module in the wrong kind of slot is refused" 1 wisblock/rak6421-wrong-slot-type.yaml check \
+	"RAK13300 is for io slots, but SensorSlotA is a sensor slot"
+assert "two solder bridges closed on one line are refused" 1 wisblock/rak6421-bridge-short.yaml check \
+	"solder bridges SB17 and SB18 are both closed" \
+	"!is not connected"
+assert "a flat LoRa config left in config.d is refused" 1 wisblock/rak6421-flat-lora-too/config.yaml check \
+	"Lora is set in ./config.d/lora-RAK6421-13302-slot2.yaml as well as by the WisBlock modules"
+assert "a Lora section next to the placement is refused" 1 wisblock/rak6421-lora-next-to-wisblock.yaml check \
+	"Lora is set in rak6421-lora-next-to-wisblock.yaml as well as by the WisBlock modules"
+assert "a placement with no other radio settings is still clean" 0 wisblock/rak6421-gateway.yaml check \
+	"!as well as by the WisBlock modules"
+assert "a config.d placement overrides Module: auto in config.yaml" 0 wisblock/rak6421-config-d-placement/config.yaml yaml \
+	"spidev: spidev0.1" \
+	"Module: sx1262" \
+	"!as well as by the WisBlock modules"
+assert "an empty Lora section next to the placement is not a second source" 0 wisblock/rak6421-empty-lora-section.yaml check \
+	"!as well as by the WisBlock modules" \
+	"Configuration looks good."
+
+echo
 echo "--check takes precedence over --output-yaml:"
 assert "report wins over the yaml dump" 0 valid.yaml check-yaml \
 	"meshtasticd configuration check" \
@@ -714,6 +763,8 @@ assert "sensors as a mapping are refused on a normal boot" 1 sensors-not-a-list.
 	"Sensors must be a list of entries with a Type and a Command"
 assert "MACAddress conflict is refused" 1 mac-conflict.yaml normal \
 	"Cannot set both MACAddress and MACAddressSource!"
+assert "a WisBlock conflict is refused on a normal boot" 1 wisblock/rak6421-dual-radio.yaml normal \
+	"WisBlock: ERROR"
 # Only meaningful on a build without rgbmatrix. A build that supports HUB75 accepts
 # the panel and goes on to start a node, which is not something to assert here.
 # Captured rather than piped: this run exits non-zero by design, and pipefail would
