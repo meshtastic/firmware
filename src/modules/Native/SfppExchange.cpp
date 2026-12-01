@@ -422,7 +422,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
     logEnum("rx", "item_frame", logScope, mp.decoded.payload.size, mp.from, -1, frameIndex, frameTotal);
 
     sfppframe::Replay replay;
-    if (!enumReassembler.offer(*t, clock_.monoNowMs(), replay))
+    if (!enumReassembler.offer(*t, clock_.monoNowMs(), replay, mp.from))
         return;
     // An object older than this archive's own window is outside the set it compares.
     if (replay.heardAgoS > configuredWindowHours() * 60 * 60)

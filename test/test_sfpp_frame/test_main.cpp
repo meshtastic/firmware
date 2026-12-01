@@ -381,6 +381,46 @@ void test_lruIsWrapSafeNearUint32Max()
     TEST_ASSERT_TRUE(reassembler.hasSlot(keyOf(c[0])));
 }
 
+// A peer that floods the pool with partial sets churns its own slots; it cannot flush a legitimate
+// multi-frame object from another peer.
+void test_one_peer_cannot_flush_a_completing_set()
+{
+    const uint32_t legitFrom = 0x11112222;
+    const uint32_t hostileFrom = 0x99998888;
+    const auto legit = split(cipher(220, 0x91));
+
+    Reassembler reassembler(16);
+    Replay replay;
+    TEST_ASSERT_FALSE(reassembler.offer(legit[0], 0, replay, legitFrom));
+    for (uint32_t i = 0; i < 20; i++) {
+        const auto junk = split(cipher(200, (uint8_t)(0x40 + i)));
+        TEST_ASSERT_FALSE(reassembler.offer(junk[0], 1 + i, replay, hostileFrom));
+    }
+
+    TEST_ASSERT_TRUE(reassembler.offer(legit[1], 30, replay, legitFrom));
+    TEST_ASSERT_TRUE(replay.ciphertext == cipher(220, 0x91));
+}
+
+// A set that arrives after a peer has already filled the pool with sixteen partials still completes:
+// the flood owns only its own slots, so the later set finds room by recycling them.
+void test_a_set_arriving_after_a_flood_still_completes()
+{
+    const uint32_t legitFrom = 0x11112222;
+    const uint32_t hostileFrom = 0x99998888;
+
+    Reassembler reassembler(16);
+    Replay replay;
+    for (uint32_t i = 0; i < 16; i++) {
+        const auto junk = split(cipher(200, (uint8_t)(0x40 + i)));
+        TEST_ASSERT_FALSE(reassembler.offer(junk[0], 1 + i, replay, hostileFrom));
+    }
+
+    const auto legit = split(cipher(220, 0x91));
+    TEST_ASSERT_FALSE(reassembler.offer(legit[0], 30, replay, legitFrom));
+    TEST_ASSERT_TRUE(reassembler.offer(legit[1], 31, replay, legitFrom));
+    TEST_ASSERT_TRUE(replay.ciphertext == cipher(220, 0x91));
+}
+
 // --- Age on the wire ---
 
 // The item frame carries the age in field 21 and reassembly decodes it back to seconds.
@@ -569,6 +609,8 @@ void setup()
     RUN_TEST(test_expiryDropsPartialSet);
     RUN_TEST(test_lruEvictsLeastRecentlyUsed);
     RUN_TEST(test_lruIsWrapSafeNearUint32Max);
+    RUN_TEST(test_one_peer_cannot_flush_a_completing_set);
+    RUN_TEST(test_a_set_arriving_after_a_flood_still_completes);
 
     RUN_TEST(test_bodyAtTheCapStillFitsTheSignatureBudget);
     RUN_TEST(test_everyFrameBodyStaysWithin168Bytes);

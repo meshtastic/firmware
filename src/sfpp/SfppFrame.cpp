@@ -210,7 +210,8 @@ bool split(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, ui
 }
 
 Reassembler::Reassembler(size_t slotCount, uint32_t frameDeadlineMs)
-    : slots(slotCount ? slotCount : 1), deadlineMs(frameDeadlineMs)
+    : slots(slotCount ? slotCount : 1), perPeerSlots(std::max<size_t>(1, (slotCount ? slotCount : 1) / 2)),
+      deadlineMs(frameDeadlineMs)
 {
 }
 
@@ -228,7 +229,16 @@ Reassembler::Slot *Reassembler::find(const uint8_t key[kFrameKeyBytes])
     return nullptr;
 }
 
-Reassembler::Slot *Reassembler::allocate(const uint8_t key[kFrameKeyBytes], uint8_t total, uint32_t nowMs)
+size_t Reassembler::ownedBy(uint32_t owner) const
+{
+    size_t count = 0;
+    for (const auto &slot : slots)
+        if (slot.total != 0 && slot.owner == owner)
+            count++;
+    return count;
+}
+
+Reassembler::Slot *Reassembler::allocate(const uint8_t key[kFrameKeyBytes], uint8_t total, uint32_t owner, uint32_t nowMs)
 {
     Slot *chosen = nullptr;
     for (auto &slot : slots) {
@@ -238,21 +248,37 @@ Reassembler::Slot *Reassembler::allocate(const uint8_t key[kFrameKeyBytes], uint
         }
     }
     if (chosen == nullptr) {
-        // Largest unsigned age, not smallest timestamp: the subtraction makes the choice correct
-        // across the millis() wrap.
-        chosen = &slots[0];
-        uint32_t oldestAge = nowMs - chosen->lastUsed;
+        // A peer already at its share recycles its own oldest slot, so one peer flooding partials
+        // churns its own slots instead of flushing another peer's completing set.
+        auto olderThan = [&](const Slot &slot, uint32_t age) { return nowMs - slot.lastUsed > age; };
+        uint32_t oldestAge = 0;
         for (auto &slot : slots) {
+            if (ownedBy(slot.owner) < perPeerSlots)
+                continue;
             const uint32_t age = nowMs - slot.lastUsed;
-            if (age > oldestAge) {
-                oldestAge = age;
+            if (chosen == nullptr || olderThan(slot, oldestAge)) {
                 chosen = &slot;
+                oldestAge = age;
+            }
+        }
+        if (chosen == nullptr) {
+            // Largest unsigned age, not smallest timestamp: the subtraction makes the choice correct
+            // across the millis() wrap.
+            chosen = &slots[0];
+            oldestAge = nowMs - chosen->lastUsed;
+            for (auto &slot : slots) {
+                const uint32_t age = nowMs - slot.lastUsed;
+                if (olderThan(slot, oldestAge)) {
+                    oldestAge = age;
+                    chosen = &slot;
+                }
             }
         }
     }
 
     reset(*chosen);
     memcpy(chosen->key, key, kFrameKeyBytes);
+    chosen->owner = owner;
     chosen->total = total;
     chosen->deadline = nowMs + deadlineMs;
     chosen->lastUsed = nowMs;
@@ -267,7 +293,7 @@ void Reassembler::expire(uint32_t nowMs)
     }
 }
 
-bool Reassembler::offer(const meshtastic_StoreForwardPlusPlus &frame, uint32_t nowMs, Replay &out)
+bool Reassembler::offer(const meshtastic_StoreForwardPlusPlus &frame, uint32_t nowMs, Replay &out, uint32_t from)
 {
     expire(nowMs);
 
@@ -290,7 +316,7 @@ bool Reassembler::offer(const meshtastic_StoreForwardPlusPlus &frame, uint32_t n
 
     Slot *slot = find(key);
     if (slot == nullptr)
-        slot = allocate(key, total, nowMs);
+        slot = allocate(key, total, from, nowMs);
     if (slot->total != total)
         return false;
 

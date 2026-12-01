@@ -77,8 +77,8 @@ class Reassembler
   public:
     explicit Reassembler(size_t slots = kDefaultSlots, uint32_t deadlineMs = kDefaultDeadlineMs);
 
-    // Feeds one frame. True only when this frame completed a verified set; `out` is then set.
-    bool offer(const meshtastic_StoreForwardPlusPlus &frame, uint32_t nowMs, Replay &out);
+    // Feeds one frame from `from`. True only when this frame completed a verified set; `out` is then set.
+    bool offer(const meshtastic_StoreForwardPlusPlus &frame, uint32_t nowMs, Replay &out, uint32_t from = 0);
 
     // Drops every slot whose deadline has passed.
     void expire(uint32_t nowMs);
@@ -92,6 +92,7 @@ class Reassembler
 
     struct Slot {
         uint8_t key[kFrameKeyBytes] = {0};
+        uint32_t owner = 0; // the peer that opened the slot; its share bounds what one peer can hold
         uint8_t total = 0;
         uint8_t received = 0;
         bool haveMeta = false;
@@ -107,10 +108,12 @@ class Reassembler
     };
 
     Slot *find(const uint8_t key[kFrameKeyBytes]);
-    Slot *allocate(const uint8_t key[kFrameKeyBytes], uint8_t total, uint32_t nowMs);
+    Slot *allocate(const uint8_t key[kFrameKeyBytes], uint8_t total, uint32_t owner, uint32_t nowMs);
+    size_t ownedBy(uint32_t owner) const;
     static void reset(Slot &slot);
 
     std::vector<Slot> slots;
+    size_t perPeerSlots;
     uint32_t deadlineMs;
 };
 
