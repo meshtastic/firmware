@@ -43,6 +43,13 @@ void SfppStore::saveHole(const sfppledger::LedgerHoleRecord &record)
     if (!usable_ || nowWall == 0 || nowTime().basis != kTimeBasisEpoch)
         return;
 
+    // The hole row and its sources are one write: a crash never leaves a partial record behind.
+    if (sqlite3_exec(ppDb, "BEGIN;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        LOG_ERROR("StoreForwardpp cannot begin a hole transaction: %s", sqlite3_errmsg(ppDb));
+        return;
+    }
+
+    bool ok = true;
     const uint32_t nowMono = clock_.monoNowMs();
     sqlite3_reset(holesInsertStmt);
     sqlite3_bind_blob(holesInsertStmt, 1, record.root, SFPP_HASH_SIZE, SQLITE_STATIC);
@@ -56,26 +63,41 @@ void SfppStore::saveHole(const sfppledger::LedgerHoleRecord &record)
     sqlite3_bind_int64(holesInsertStmt, 9, record.revived ? 1 : 0);
     sqlite3_bind_int64(holesInsertStmt, 10, record.revivedOnSummary ? 1 : 0);
     const int res = sqlite3_step(holesInsertStmt);
-    if (res != SQLITE_OK && res != SQLITE_DONE)
+    if (res != SQLITE_OK && res != SQLITE_DONE) {
         LOG_ERROR("StoreForwardpp cannot persist a hole: %s", sqlite3_errmsg(ppDb));
+        ok = false;
+    }
     sqlite3_reset(holesInsertStmt);
 
-    sqlite3_reset(holeSourcesDeleteStmt);
-    sqlite3_bind_blob(holeSourcesDeleteStmt, 1, record.root, SFPP_HASH_SIZE, SQLITE_STATIC);
-    sqlite3_bind_int64(holeSourcesDeleteStmt, 2, (sqlite3_int64)record.id);
-    sqlite3_step(holeSourcesDeleteStmt);
-    sqlite3_reset(holeSourcesDeleteStmt);
+    if (ok) {
+        sqlite3_reset(holeSourcesDeleteStmt);
+        sqlite3_bind_blob(holeSourcesDeleteStmt, 1, record.root, SFPP_HASH_SIZE, SQLITE_STATIC);
+        sqlite3_bind_int64(holeSourcesDeleteStmt, 2, (sqlite3_int64)record.id);
+        if (sqlite3_step(holeSourcesDeleteStmt) != SQLITE_DONE) {
+            LOG_ERROR("StoreForwardpp cannot clear a hole's sources: %s", sqlite3_errmsg(ppDb));
+            ok = false;
+        }
+        sqlite3_reset(holeSourcesDeleteStmt);
+    }
 
     for (const auto &source : record.sources) {
+        if (!ok)
+            break;
         sqlite3_reset(holeSourceInsertStmt);
         sqlite3_bind_blob(holeSourceInsertStmt, 1, record.root, SFPP_HASH_SIZE, SQLITE_STATIC);
         sqlite3_bind_int64(holeSourceInsertStmt, 2, (sqlite3_int64)record.id);
         sqlite3_bind_int64(holeSourceInsertStmt, 3, (sqlite3_int64)source.peer);
         sqlite3_bind_int64(holeSourceInsertStmt, 4, (sqlite3_int64)source.attempts);
         sqlite3_bind_int64(holeSourceInsertStmt, 5, source.struck ? 1 : 0);
-        sqlite3_step(holeSourceInsertStmt);
+        if (sqlite3_step(holeSourceInsertStmt) != SQLITE_DONE) {
+            LOG_ERROR("StoreForwardpp cannot persist a hole's source: %s", sqlite3_errmsg(ppDb));
+            ok = false;
+        }
         sqlite3_reset(holeSourceInsertStmt);
     }
+
+    if (sqlite3_exec(ppDb, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr) != SQLITE_OK)
+        LOG_ERROR("StoreForwardpp cannot finish a hole transaction: %s", sqlite3_errmsg(ppDb));
 }
 
 void SfppStore::dropHole(const uint8_t *root, pinsketch::Element id)
