@@ -788,40 +788,4 @@ void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, 
     logEnum("rx", "not_held", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
 }
 
-#ifdef PIO_UNIT_TESTING
-uint32_t StoreForwardPlusPlusModule::testPeerWindowS(NodeNum peer, const uint8_t *root) const
-{
-    const EnumPeerScope *entry = peerState_.scopeFor(peer, root);
-    return entry ? peerWindowSeconds(entry->scope) : UINT32_MAX;
-}
-
-uint32_t StoreForwardPlusPlusModule::testPeerDrainMs(NodeNum peer, const uint8_t *root) const
-{
-    return peerState_.drainMs(peer, root, enumDrainIntervalMs());
-}
-
-uint32_t StoreForwardPlusPlusModule::testPeerDifference(NodeNum peer, const uint8_t *root) const
-{
-    return peerState_.difference(peer, root);
-}
-
-void StoreForwardPlusPlusModule::testPeerSharedWindow(NodeNum peer, const uint8_t *root, uint32_t &windowS,
-                                                      uint32_t &marginS) const
-{
-    const SharedWindow window = peerState_.sharedWindow(peer, root, configuredWindowHours() * 60 * 60, kTimeMarginS);
-    windowS = window.windowS;
-    marginS = window.marginS;
-}
-
-void StoreForwardPlusPlusModule::testRememberPeerScope(NodeNum peer, const uint8_t *root, const sfppsr::AdvertScope &scope)
-{
-    peerState_.testRememberScope(peer, root, scope, clock_.monoNowMs());
-}
-
-void StoreForwardPlusPlusModule::testNotePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference)
-{
-    peerState_.noteDifference(peer, root, difference);
-}
-#endif
-
 #endif // has include sqlite3

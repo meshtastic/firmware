@@ -35,36 +35,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // Sent went on air; Dropped never will (discard it, charge nothing); Refused may go later.
     using SendOutcome = SfppSendOutcome;
 #ifdef PIO_UNIT_TESTING
-    SfppStore &testStore() { return store_; }
-    uint32_t testChannelTexts(uint8_t hash) const { return channelTexts[hash]; }
-    uint32_t testOpaquePackets(uint8_t hash) const { return opaquePackets[hash]; }
-    uint32_t testSketchSkips() const { return enumSketchSkips; }
-    sfppledger::HoleLedger &testLedger() { return ledger_; }
-    const sfppledger::HoleLedger &testLedger() const { return ledger_; }
-    const sfpplink::PeerLinks &testPeerLinks() const { return peerState_.links(); }
-    size_t testPullsInFlight() const { return puller_.pullCount(); }
-    uint32_t testPullDeadline(size_t index) const { return puller_.pullDeadline(index); }
-    using TestQueuedFrame = SfppServer::QueuedFrame;
-    std::vector<TestQueuedFrame> testQueuedFrames() const { return server_.queuedFrames(); }
-    size_t testQueueLength(NodeNum requester) const { return server_.queueLength(requester); }
-    size_t testServeWindowUsed() const { return server_.windowUsed(); }
-    uint32_t testPerRequesterIntervalMs() const { return server_.declaredIntervalMs(); }
-    uint32_t testPeerSignatureOverhead(NodeNum peer) const { return peerState_.signatureOverhead(peer); }
-    uint32_t testPeerWindowS(NodeNum peer, const uint8_t *root) const;
-    uint32_t testPeerDrainMs(NodeNum peer, const uint8_t *root) const;
-    uint32_t testPeerDifference(NodeNum peer, const uint8_t *root) const;
-    void testPeerSharedWindow(NodeNum peer, const uint8_t *root, uint32_t &windowS, uint32_t &marginS) const;
-    void testRememberPeerScope(NodeNum peer, const uint8_t *root, const sfppsr::AdvertScope &scope);
-    void testNotePeerDifference(NodeNum peer, const uint8_t *root, uint32_t difference);
-    uint32_t testHeldUndispensableCount() const { return heldUndispensableCount; }
-    uint32_t testVerifiedHoleCount() const { return verifiedHoleCount; }
-    uint32_t testServeWithheldCount() const { return serveWithheldCount; }
-    bool testAdvertAnswerPending() const { return scheduler_.advertAnswerPending(); }
-    // Makes the scheduled advert due on the next tick, as if its interval had passed.
-    void testAdvertNow() { scheduler_.forceAdvertNow(); }
-    size_t testRequesterSlots() const { return server_.slotCount(); }
-    // Refuses the next N pulls at the gate, as a busy channel would.
-    void testRefusePulls(uint32_t n) { testPullRefusals_ = n; }
+    // The test fixture is the only way to reach the components; see test/sfpp_fixture.h.
+    friend struct SfppTestProbe;
 #endif
 
     // Stamped into PRAGMA user_version. A store with any other value is moved aside, never migrated.
