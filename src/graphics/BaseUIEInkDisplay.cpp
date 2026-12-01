@@ -1,4 +1,5 @@
-#ifdef MESHTASTIC_INCLUDE_NICHE_GRAPHICS
+// Not for InkHUD: its own EInk class would clash with graphics/eink's
+#if defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS) && !defined(MESHTASTIC_INCLUDE_INKHUD)
 
 #include "./BaseUIEInkDisplay.h"
 #include "UptimeClock.h"
@@ -289,4 +290,4 @@ uint32_t BaseUIEInkDisplay::frameHash() const
     return h;
 }
 
-#endif // MESHTASTIC_INCLUDE_NICHE_GRAPHICS
+#endif // MESHTASTIC_INCLUDE_NICHE_GRAPHICS && !MESHTASTIC_INCLUDE_INKHUD
