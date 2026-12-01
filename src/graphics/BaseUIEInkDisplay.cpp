@@ -58,7 +58,7 @@ void BaseUIEInkDisplay::joinAsyncRefresh()
     if (framePending) {
         framePending = false;
         OSThread::disable();
-        if (commit(pendingType, true))
+        if (commit(pendingType, true, pendingCountsFast))
             lastDrawMsec = Time::stampMillis();
     }
 }
@@ -86,11 +86,13 @@ bool BaseUIEInkDisplay::forceDisplay(uint32_t msecLimit)
     if (lastDrawMsec != 0 && (now - lastDrawMsec) < msecLimit)
         return false;
 
-    // An unchanged frame is skipped before decide(), which counts every frame: an idle screen ticking once a second would
-    // otherwise run a FULL every fastPerFull seconds. COSMETIC still redraws; a held FULL still runs.
+    // Skip an unchanged frame, or an idle screen would keep refreshing once the FAST limit is reached.
+    // COSMETIC still redraws, a held FULL still runs, and a failed refresh is retried a few times.
     const uint32_t hash = frameHash();
     const bool heldFull = framePending && pendingType == Drivers::EInk::UpdateTypes::FULL;
-    if (hash == lastHash && lastDrawMsec != 0 && !(frameFlags & COSMETIC) && !heldFull) {
+    const bool lastFailed = !driver->busy() && driver->lastUpdateFailed();
+    const bool retry = lastFailed && hash == lastHash && failedRetries < MAX_FAILED_RETRIES;
+    if (hash == lastHash && lastDrawMsec != 0 && !(frameFlags & COSMETIC) && !heldFull && !retry) {
         // The panel shows, or is drawing, this frame already: any held frame is stale
         framePending = false;
         OSThread::disable();
@@ -99,18 +101,21 @@ bool BaseUIEInkDisplay::forceDisplay(uint32_t msecLimit)
     }
 
     Drivers::EInk::UpdateTypes type = decide();
-    // A held FULL frame already reset the FAST count; whatever replaces it must still be FULL
-    if (framePending && pendingType == Drivers::EInk::UpdateTypes::FULL)
+    // Whatever replaces a held FULL must still be FULL, and after a failure the panel's image is unknown
+    if (heldFull || lastFailed)
         type = Drivers::EInk::UpdateTypes::FULL;
     // Decide on the type the panel will actually run: commit() turns FAST into FULL where FAST is unsupported
     if (type == Drivers::EInk::UpdateTypes::FAST && !driver->supports(Drivers::EInk::UpdateTypes::FAST))
         type = Drivers::EInk::UpdateTypes::FULL;
     // BLOCKING only holds for a FULL refresh (the deep-sleep screen), as it did in EInkDynamicDisplay
-    const bool blocking = (frameFlags & BLOCKING) && type == Drivers::EInk::UpdateTypes::FULL;
+    // Retrying one blocks too: deep sleep may follow.
+    const bool blocking = ((frameFlags & BLOCKING) || (retry && lastBlocking)) && type == Drivers::EInk::UpdateTypes::FULL;
+    const bool countsFast = !(frameFlags & UNLIMITED_FAST);
 
     // Mid-refresh, keep only the newest frame rather than waiting: runOnce() draws it when the panel is free
     if (driver->busy() && !blocking) {
         pendingType = type;
+        pendingCountsFast = countsFast;
         framePending = true;
         OSThread::setIntervalFromNow(FLUSH_POLL_MS);
         OSThread::enabled = true;
@@ -123,7 +128,7 @@ bool BaseUIEInkDisplay::forceDisplay(uint32_t msecLimit)
     // This frame supersedes any queued one, and nothing is queued behind it
     framePending = false;
     OSThread::disable();
-    const bool pushed = commit(type, blocking);
+    const bool pushed = commit(type, blocking, countsFast);
     if (pushed)
         lastDrawMsec = now;
 
@@ -132,9 +137,14 @@ bool BaseUIEInkDisplay::forceDisplay(uint32_t msecLimit)
     return pushed;
 }
 
-bool BaseUIEInkDisplay::commit(Drivers::EInk::UpdateTypes type, bool blocking)
+bool BaseUIEInkDisplay::commit(Drivers::EInk::UpdateTypes type, bool blocking, bool countsFast)
 {
     const uint32_t hash = frameHash();
+
+    // A held frame can get here after the refresh it waited for failed
+    const bool lastFailed = driver->lastUpdateFailed();
+    if (lastFailed)
+        type = Drivers::EInk::UpdateTypes::FULL;
 
     // Skip if frame unchanged. Exception: caller explicitly wants a refresh (COSMETIC or FULL).
     if (hash == lastHash && type != Drivers::EInk::UpdateTypes::FULL && lastDrawMsec != 0)
@@ -145,6 +155,18 @@ bool BaseUIEInkDisplay::commit(Drivers::EInk::UpdateTypes type, bool blocking)
     // Fall back to FULL on panels that don't advertise FAST support.
     if (type == Drivers::EInk::UpdateTypes::FAST && !driver->supports(Drivers::EInk::UpdateTypes::FAST))
         type = Drivers::EInk::UpdateTypes::FULL;
+
+    if (!lastFailed)
+        failedRetries = 0;
+    else if (failedRetries < MAX_FAILED_RETRIES)
+        failedRetries++;
+    lastBlocking = blocking;
+
+    // Count refreshes sent, not frames requested: frames replaced while the panel was busy never reach it
+    if (type == Drivers::EInk::UpdateTypes::FULL)
+        fastSinceFull = 0;
+    else if (countsFast && fastSinceFull < UINT16_MAX)
+        fastSinceFull++;
 
     driver->update(panelBuffer, type);
 
@@ -161,36 +183,25 @@ int32_t BaseUIEInkDisplay::runOnce()
         return FLUSH_POLL_MS;
 
     framePending = false;
-    if (commit(pendingType, false))
+    if (commit(pendingType, false, pendingCountsFast))
         lastDrawMsec = Time::stampMillis();
     return disable();
 }
 
-Drivers::EInk::UpdateTypes BaseUIEInkDisplay::decide()
+Drivers::EInk::UpdateTypes BaseUIEInkDisplay::decide() const
 {
     typedef Drivers::EInk::UpdateTypes UT;
 
     // Explicit flag wins outright
-    if (frameFlags & COSMETIC) {
-        fastSinceFull = 0;
+    if (frameFlags & COSMETIC)
         return UT::FULL;
-    }
 
-    // A requested FAST is never refused. UNLIMITED_FAST frames don't count towards the next FULL.
-    if (frameFlags & (DEMAND_FAST | RESPONSIVE | UNLIMITED_FAST)) {
-        if (!(frameFlags & UNLIMITED_FAST) && fastSinceFull < UINT16_MAX)
-            fastSinceFull++;
+    // A requested FAST is never refused
+    if (frameFlags & (DEMAND_FAST | RESPONSIVE | UNLIMITED_FAST))
         return UT::FAST;
-    }
 
-    // BACKGROUND: FULL once enough FAST refreshes have built up. One FULL redraws the whole image, so however far past
-    // the limit the count went, it starts again from zero rather than spending FULLs on the next few frames.
-    if (fastSinceFull >= fastPerFull) {
-        fastSinceFull = 0;
-        return UT::FULL;
-    }
-    fastSinceFull++;
-    return UT::FAST;
+    // BACKGROUND: FULL once enough FAST refreshes have built up
+    return (fastSinceFull >= fastPerFull) ? UT::FULL : UT::FAST;
 }
 
 uint8_t BaseUIEInkDisplay::panelRotation() const
