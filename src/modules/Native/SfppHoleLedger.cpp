@@ -113,7 +113,8 @@ uint32_t HoleLedger::backoffMs(uint16_t attempts) const
 
 uint32_t HoleLedger::ageS(const Hole &hole, uint32_t nowMs) const
 {
-    return hole.ageAtSeenS + (nowMs - hole.firstSeenMs) / 1000;
+    const uint32_t elapsedS = nowMs > hole.firstSeenMs ? (nowMs - hole.firstSeenMs) / 1000 : 0;
+    return hole.ageAtSeenS + elapsedS;
 }
 
 // Full: the oldest quarantined hole goes first, then the oldest open one. In-flight holes stay.

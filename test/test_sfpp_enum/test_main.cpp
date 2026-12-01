@@ -3464,7 +3464,7 @@ void test_holes_survive_a_reopen()
     portduino_config.sfpp_db_path = dirB + "/";
     follower = new TestSfppModule();
 
-    const L &restored = follower->testLedger();
+    L &restored = follower->testLedger();
     TEST_ASSERT_EQUAL_UINT(2, restored.size());
     const sfppledger::Hole *inflight = restored.find(kLedgerRoot, 1);
     TEST_ASSERT_NOT_NULL(inflight);
@@ -3472,14 +3472,23 @@ void test_holes_survive_a_reopen()
     TEST_ASSERT_EQUAL_UINT32(0, inflight->inFlightPeer);
     TEST_ASSERT_EQUAL_UINT16(1, inflight->attempts);
     TEST_ASSERT_EQUAL_UINT32(100, inflight->ageAtSeenS);
+    TEST_ASSERT_EQUAL_UINT32(now, inflight->firstSeenMs);
+    TEST_ASSERT_EQUAL_UINT32(now, inflight->nextRetryMs);
     TEST_ASSERT_EQUAL_UINT(1, inflight->sources.size());
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, inflight->sources[0].peer);
     TEST_ASSERT_EQUAL_UINT16(1, inflight->sources[0].attempts);
     const sfppledger::Hole *quarantined = restored.find(kLedgerRoot, 2);
     TEST_ASSERT_NOT_NULL(quarantined);
     TEST_ASSERT_EQUAL(sfppledger::HoleState::Quarantined, quarantined->state);
     TEST_ASSERT_EQUAL_UINT(2, quarantined->sources.size());
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER_NODE, quarantined->sources[0].peer);
+    TEST_ASSERT_EQUAL_UINT32(FOLLOWER2_NODE, quarantined->sources[1].peer);
     TEST_ASSERT_TRUE(quarantined->sources[0].struck);
     TEST_ASSERT_TRUE(quarantined->sources[1].struck);
+
+    sfppledger::DueRequest due2;
+    TEST_ASSERT_TRUE(restored.nextDue(now, due2));
+    TEST_ASSERT_EQUAL_UINT32(1, due2.id);
 }
 
 // A clockless boot restores the holes a good-time session persisted, dating their wall stamps from
@@ -3509,6 +3518,59 @@ void test_clockless_archive_restores_its_holes()
 
     TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 3, FOLLOWER_NODE, 0, Time::getMillis()));
     TEST_ASSERT_EQUAL_INT(2, countTableRows(dirB, "holes"));
+}
+
+// A clockless boot with no epoch reference at all starts empty, and leaves the rows for a later
+// boot that does have one.
+void test_clockless_boot_without_a_reference_starts_empty()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, Time::getMillis()));
+    TEST_ASSERT_EQUAL_INT(1, countTableRows(dirB, "holes"));
+
+    delete follower;
+    follower = nullptr;
+    TEST_ASSERT_TRUE(execSql(dirB, "update time_state set last_epoch = 0;"));
+    resetRTCStateForTests();
+    Time::setTestMillis(3000);
+    portduino_config.sfpp_db_path = dirB + "/";
+    follower = new TestSfppModule();
+
+    TEST_ASSERT_EQUAL_UINT(0, follower->testLedger().size());
+    TEST_ASSERT_EQUAL_INT(1, countTableRows(dirB, "holes"));
+}
+
+// A saved hole can carry a wall stamp a few seconds past the last epoch the store recorded. On a
+// clockless boot whose uptime is shorter than that gap the stamp maps into the future; the restore
+// clamps it to now, so expiry keeps the hole.
+void test_clockless_restore_clamps_a_future_stamp()
+{
+    ingestAuthority(1);
+    buildFollowerFromCopy();
+
+    const uint32_t now = Time::getMillis();
+    TEST_ASSERT_TRUE(follower->testLedger().noteHole(kLedgerRoot, 1, FOLLOWER_NODE, 0, now));
+    TEST_ASSERT_EQUAL_INT(1, countTableRows(dirB, "holes"));
+
+    delete follower;
+    follower = nullptr;
+    TEST_ASSERT_TRUE(execSql(dirB, "update holes set first_seen = first_seen + 10;"));
+    resetRTCStateForTests();
+    Time::setTestMillis(3000); // the stamp is seven seconds ahead of this boot's uptime
+    portduino_config.sfpp_db_path = dirB + "/";
+    follower = new TestSfppModule();
+
+    const uint32_t nowMono = Time::getMillis();
+    const sfppledger::HoleLedger &restored = follower->testLedger();
+    TEST_ASSERT_EQUAL_UINT(1, restored.size());
+    const sfppledger::Hole *hole = restored.find(kLedgerRoot, 1);
+    TEST_ASSERT_NOT_NULL(hole);
+    TEST_ASSERT_EQUAL_UINT32(nowMono, hole->firstSeenMs);
+
+    follower->testLedger().expire(nowMono, 48 * 60 * 60);
+    TEST_ASSERT_NOT_NULL(restored.find(kLedgerRoot, 1));
 }
 
 // A hole whose only source never answers is quarantined after a bounded number of attempts instead
@@ -7836,6 +7898,8 @@ void setup()
     RUN_TEST(test_every_hole_mutation_reaches_the_store);
     RUN_TEST(test_holes_survive_a_reopen);
     RUN_TEST(test_clockless_archive_restores_its_holes);
+    RUN_TEST(test_clockless_boot_without_a_reference_starts_empty);
+    RUN_TEST(test_clockless_restore_clamps_a_future_stamp);
     RUN_TEST(test_backoff_doubles_to_the_cap);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);

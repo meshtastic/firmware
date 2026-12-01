@@ -150,6 +150,10 @@ bool SfppStore::loadHoles(std::vector<sfppledger::LedgerHoleRecord> &out)
         memcpy(record.root, root, SFPP_HASH_SIZE);
         record.id = (pinsketch::Element)sqlite3_column_int64(holesLoadStmt, 2);
         record.firstSeenMs = monoForWall(sqlite3_column_int64(holesLoadStmt, 3), nowMono, nowWall);
+        // The last session can stamp a hole a few seconds past its final time_state write; that
+        // instant belongs to the past, so clamp it rather than let it age the hole backwards.
+        if (record.firstSeenMs > nowMono)
+            record.firstSeenMs = nowMono;
         record.ageAtSeenS = (uint32_t)sqlite3_column_int64(holesLoadStmt, 4);
         record.attempts = (uint16_t)sqlite3_column_int64(holesLoadStmt, 5);
         record.nextRetryMs = monoForWall(sqlite3_column_int64(holesLoadStmt, 6), nowMono, nowWall);
