@@ -234,7 +234,8 @@ void test_frames140()
 {
     const auto ciphertext = fromHex(kFrames140Cipher);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(ciphertext.data(), ciphertext.size(), 0xFFFFFFFF, kFrom, kId, 7, true, frames));
+    TEST_ASSERT_TRUE(
+        sfppframe::split(ciphertext.data(), ciphertext.size(), 0xFFFFFFFF, kFrom, kId, 7, true, frames, sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)frames.size());
 
     const char *expected[] = {kFrames140_0, kFrames140_1};
@@ -249,7 +250,8 @@ void test_frames300()
 {
     const auto ciphertext = fromHex(kFrames300Cipher);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(ciphertext.data(), ciphertext.size(), 0xFFFFFFFF, kFrom, kId, 7, true, frames));
+    TEST_ASSERT_TRUE(
+        sfppframe::split(ciphertext.data(), ciphertext.size(), 0xFFFFFFFF, kFrom, kId, 7, true, frames, sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)frames.size());
 
     const char *expected[] = {kFrames300_0, kFrames300_1, kFrames300_2};

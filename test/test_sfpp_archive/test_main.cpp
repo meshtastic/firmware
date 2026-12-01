@@ -980,7 +980,8 @@ void test_recovered_item_with_the_same_identity_is_one_object()
 
     meshtastic_MeshPacket sender = makeEncryptedCopy(mp);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(sender.encrypted.bytes, sender.encrypted.size, mp.to, mp.from, id, 0, false, frames));
+    TEST_ASSERT_TRUE(sfppframe::split(sender.encrypted.bytes, sender.encrypted.size, mp.to, mp.from, id, 0, false, frames,
+                                      sfppwire::WireLimits{}));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket item = meshtastic_MeshPacket_init_zero;
         item.from = REMOTE_NODE;

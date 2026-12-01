@@ -67,8 +67,7 @@ void messageHash(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t fr
 // Splits ciphertext into at most kMaxFrames ITEM_FRAMEs, each with an encoded body <= kMaxFrameBodyBytes.
 // False when the ciphertext cannot be split that small, so no frame is emitted half-sized.
 bool split(const uint8_t *ciphertext, size_t len, uint32_t to, uint32_t from, uint32_t id, uint32_t heardAgoS,
-           bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out,
-           const sfppwire::WireLimits &limits = sfppwire::WireLimits{});
+           bool originVerified, std::vector<meshtastic_StoreForwardPlusPlus> &out, const sfppwire::WireLimits &limits);
 
 // Fixed pool of reassembly slots, least-recently-used on eviction. The caller supplies nowMs so it needs no clock.
 // The deadline defaults to 120 s (four advertised pacings).

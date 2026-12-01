@@ -1023,7 +1023,8 @@ void deliverForeignText(TestSfppModule *target, NodeNum targetNode, NodeNum from
     const size_t len = foreignCipher(cipher, sizeof(cipher));
 
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames));
+    TEST_ASSERT_TRUE(
+        sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames, sfppwire::WireLimits{}));
     for (const auto &msg : frames) {
         meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
         p.from = from;
@@ -2580,7 +2581,7 @@ void assertSameStore(const std::string &one, const std::string &two)
 meshtastic_MeshPacket itemFrameFrom(NodeNum sender, PacketId id, const uint8_t *cipher, size_t len, uint8_t channel)
 {
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, id, 0, false, frames));
+    TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, id, 0, false, frames, sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = sender;
@@ -3185,8 +3186,8 @@ void test_recovered_text_to_one_node_is_not_filed()
         return mp;
     }());
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(
-        sfppframe::split(direct.encrypted.bytes, direct.encrypted.size, LEARNER2_NODE, SENDER_NODE, 0x7300, 0, false, frames));
+    TEST_ASSERT_TRUE(sfppframe::split(direct.encrypted.bytes, direct.encrypted.size, LEARNER2_NODE, SENDER_NODE, 0x7300, 0, false,
+                                      frames, sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(direct.encrypted.bytes, direct.encrypted.size, LEARNER2_NODE, SENDER_NODE, 0x7300, hash);
@@ -3221,7 +3222,7 @@ void test_recovered_no_lora_broadcast_text_is_not_filed()
     }());
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(sfppframe::split(noLora.encrypted.bytes, noLora.encrypted.size, NODENUM_BROADCAST_NO_LORA, SENDER_NODE,
-                                      0x7301, 0, false, frames));
+                                      0x7301, 0, false, frames, sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     uint8_t hash[SFPP_HASH_SIZE];
     sfppframe::messageHash(noLora.encrypted.bytes, noLora.encrypted.size, NODENUM_BROADCAST_NO_LORA, SENDER_NODE, 0x7301, hash);
@@ -4707,7 +4708,7 @@ void test_receiver_rejects_age_past_its_own_window()
     meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, t.id, t.text, 0));
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, NODENUM_BROADCAST, SENDER_NODE, t.id, 2 * 60 * 60,
-                                      false, frames));
+                                      false, frames, sfppwire::WireLimits{}));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
         mp.from = PROVIDER_NODE;
@@ -4909,7 +4910,7 @@ void test_resurrection_is_suppressed()
     meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, evicted.id, evicted.text, 0));
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, NODENUM_BROADCAST, SENDER_NODE, evicted.id,
-                                      TEST_AGE_S, false, frames));
+                                      TEST_AGE_S, false, frames, sfppwire::WireLimits{}));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
         mp.from = PROVIDER_NODE;
@@ -5948,7 +5949,7 @@ void test_busy_source_serving_another_requester_still_pauses_the_retry()
         makeEncryptedCopy(makeText(SENDER_NODE, ingested[kOtherFrames].id, ingested[kOtherFrames].text, 0));
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
     TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, NODENUM_BROADCAST, SENDER_NODE,
-                                      ingested[kOtherFrames].id, TEST_AGE_S, false, frames));
+                                      ingested[kOtherFrames].id, TEST_AGE_S, false, frames, sfppwire::WireLimits{}));
     for (const auto &frame : frames) {
         meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
         p.from = PROVIDER_NODE;
@@ -6411,8 +6412,8 @@ void test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal()
     meshtastic_MeshPacket mp = makeText(SENDER_NODE, BASE_ID, "unattested claim", agedNow());
     meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(
-        sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, true, frames));
+    TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, true, frames,
+                                      sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket frame = meshtastic_MeshPacket_init_zero;
     frame.from = PROVIDER_NODE;
@@ -6589,8 +6590,8 @@ void test_verified_copy_replaces_held_and_is_delivered()
     testNodeDB->installPublicKey(SENDER_NODE, pub);
     meshtastic_MeshPacket enc = makeEncryptedCopy(signedMp);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(
-        sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, false, frames));
+    TEST_ASSERT_TRUE(sfppframe::split(enc.encrypted.bytes, enc.encrypted.size, enc.to, enc.from, enc.id, TEST_AGE_S, false,
+                                      frames, sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT(1, frames.size());
     meshtastic_MeshPacket frame = meshtastic_MeshPacket_init_zero;
     frame.from = UNKNOWN_NODE; // another archive re-serves the object
@@ -6748,7 +6749,8 @@ void test_out_of_pull_refusal_does_not_strike_and_a_settled_hole_revives()
     crypto->setKey(otherKey);
     crypto->encryptPacket(SENDER_NODE, 0x7300, len, cipher);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_TRUE(sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames));
+    TEST_ASSERT_TRUE(
+        sfppframe::split(cipher, len, NODENUM_BROADCAST, SENDER_NODE, 0x7300, TEST_AGE_S, false, frames, sfppwire::WireLimits{}));
     for (const auto &msg : frames) {
         meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
         p.from = PROVIDER_NODE;

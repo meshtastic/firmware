@@ -497,7 +497,8 @@ void test_oversizedMessageIsRefused()
 {
     const auto data = cipher(1000, 0xEE);
     std::vector<meshtastic_StoreForwardPlusPlus> frames;
-    TEST_ASSERT_FALSE(sfppframe::split(data.data(), data.size(), sfppframe::kBroadcastNodeNum, kFrom, kId, 7, true, frames));
+    TEST_ASSERT_FALSE(sfppframe::split(data.data(), data.size(), sfppframe::kBroadcastNodeNum, kFrom, kId, 7, true, frames,
+                                       sfppwire::WireLimits{}));
     TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)frames.size());
 }
 
