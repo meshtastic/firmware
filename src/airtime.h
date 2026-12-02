@@ -213,6 +213,7 @@ class AirTime : private concurrency::OSThread
         float radioChannelUtil = 0.0f;
         float radioTxUtil = 0.0f;
         bool radioReportFresh(const Held &) const;
+        bool radioReportFreshAt(uint32_t secs, const Held &) const;
 
         // Hour crossings rotated but not yet traced. The core cannot log its own rotations: it
         // only ever runs under the lock, and DEBUG_PORT.log() blocks on a UART write. runOnce()
@@ -231,6 +232,8 @@ class AirTime : private concurrency::OSThread
         /// The bucket sum, or a fresh radio report in its place, so the EMA syncNow() folds follows the
         /// radio too. syncNow() cannot reach it through channelUtilizationPercent(), which would re-enter it.
         float channelUtilizationPercentRaw(const Held &);
+        /// This node's own bucket sum, ignoring any radio report.
+        float localChannelUtilizationPercent(const Held &);
         float smoothedChannelUtilizationPercent(const Held &);
         /// Fold `steps` readings of `sample` into channelUtilAvg. Power by squaring, so a
         /// multi-day sleep decays by the time elapsed in at most 32 multiplications.

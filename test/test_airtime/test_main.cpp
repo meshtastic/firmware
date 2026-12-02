@@ -1309,6 +1309,45 @@ void test_smoothed_channel_utilization_follows_a_radio_report()
     TEST_ASSERT_GREATER_THAN_FLOAT(0.0f, a.smoothedChannelUtilizationPercent());
 }
 
+/// The smoothed figure after a radio report at t=0, synced at each of `syncAt` (seconds, ascending).
+static float smoothedAfterReport(const uint32_t *syncAt, size_t n)
+{
+    Time::setTestMillis(0);
+    AirTime a;
+    a.reportRadioUtilization(50.0f, 0.0f);
+    for (size_t i = 0; i < n; i++) {
+        Time::setTestMillis(syncAt[i] * 1000u);
+        (void)a.smoothedChannelUtilizationPercent();
+    }
+    return a.smoothedChannelUtilizationPercent();
+}
+
+// A radio report folds into the trend by each bucket boundary's own time, not by when the next sync happens:
+// one sync at 120 s (twelve crossings, six of them past the emptied window) must land where twelve 10 s syncs do.
+void test_radio_report_trend_survives_a_long_gap_between_syncs()
+{
+    uint32_t every10[12];
+    for (uint32_t i = 0; i < 12; i++)
+        every10[i] = (i + 1) * 10;
+    const uint32_t once[] = {120};
+    const float steady = smoothedAfterReport(every10, 12);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, steady, smoothedAfterReport(once, 1));
+}
+
+// The report's age limit is judged at each boundary: a sync at 190 s that crosses 180 s and 190 s folds the
+// report for 180 s (still fresh then) and not for 190 s, exactly as separate syncs at 180 s and 190 s do.
+void test_radio_report_expiry_is_judged_at_each_bucket_boundary()
+{
+    uint32_t every10[19];
+    for (uint32_t i = 0; i < 19; i++)
+        every10[i] = (i + 1) * 10;
+    uint32_t skip180[18];
+    for (uint32_t i = 0; i < 17; i++)
+        skip180[i] = (i + 1) * 10;
+    skip180[17] = 190;
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, smoothedAfterReport(every10, 19), smoothedAfterReport(skip180, 18));
+}
+
 void test_no_public_method_takes_the_lock_twice()
 {
     Time::setTestMillis(0);
@@ -1425,6 +1464,8 @@ void setup()
     RUN_TEST(test_no_public_method_takes_the_lock_twice);
     RUN_TEST(test_radio_report_replaces_both_readings_until_stale_or_cleared);
     RUN_TEST(test_smoothed_channel_utilization_follows_a_radio_report);
+    RUN_TEST(test_radio_report_trend_survives_a_long_gap_between_syncs);
+    RUN_TEST(test_radio_report_expiry_is_judged_at_each_bucket_boundary);
     exit(UNITY_END());
 }
 
