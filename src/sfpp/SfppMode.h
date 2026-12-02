@@ -4,14 +4,16 @@
 /**
  * The SF++ mode carried on the released store_forward fields, with no new protobuf field.
  *
- * Off: enabled false. Listen: enabled, not a server. Collect: a server without heartbeat, so it
- * stores and answers manual pulls but does not advertise or serve other nodes. Archive: a server
- * with heartbeat, the full peer. A node without a store clamps Collect and Archive to Listen.
+ * Off: enabled false. Listen: enabled, not a server. Collect: a server without heartbeat; it
+ * stores what it hears and sends nothing today. The manual pull a client asks for by hand is not
+ * built yet; until it is, Collect never advertises, serves, or sends a pull request. Archive: a
+ * server with heartbeat, the full peer. A node without a store clamps Collect and Archive to
+ * Listen.
  *
  * The fields have no way to say "server but do not advertise": heartbeat off is read as Collect,
- * the conservative side. Step 6.1 must set heartbeat when is_server is set so an existing server
- * does not read as Collect. The alternative for Tom is to read any is_server as Archive and drop
- * the Collect encoding from these fields.
+ * the conservative side. The mode writer must set heartbeat when is_server is set so an existing
+ * server does not read as Collect. Reading any is_server as Archive would drop the Collect
+ * encoding from these fields.
  */
 namespace sfppmode
 {
