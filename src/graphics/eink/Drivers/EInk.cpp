@@ -48,9 +48,12 @@ int32_t EInk::runOnce()
     // Done first: a poll delayed past the timeout (setup() holds the main loop for seconds) must not fail an update that
     // already finished
     if (!failed && isUpdateDone()) {
-        finalizeUpdate();      // Any post-update code: power down panel hardware, hibernate, etc
-        updateRunning = false; // Change what we report via EInk::busy()
-        return disable();      // Stop polling
+        finalizeUpdate(); // Any post-update code: power down panel hardware, hibernate, etc
+        if (!failed) {    // finalizeUpdate() can fail too: handled below
+            updateFailed = false;
+            updateRunning = false; // Change what we report via EInk::busy()
+            return disable();      // Stop polling
+        }
     }
 
     // Check for polling timeout
@@ -64,6 +67,7 @@ int32_t EInk::runOnce()
     if (failed) {
         LOG_WARN("Display update failed. Check wiring & power supply");
         onUpdateFailed();
+        updateFailed = true;
         updateRunning = false;
         failed = false;
         return disable();
