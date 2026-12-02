@@ -1360,10 +1360,13 @@ void menuHandler::nodeInfoChannelMenu()
     static const char *optionsArray[MAX_NUM_CHANNELS + 1] = {"Back"};
     static int optionsEnumArray[MAX_NUM_CHANNELS + 1] = {kBack};
     int options = 1;
+    int initialSelected = 0;
 
     for (ChannelIndex ch = 0; ch < channels.getNumChannels() && ch < MAX_NUM_CHANNELS; ++ch) {
         if (!isSendableChannel(ch))
             continue;
+        if (ch == channels.getPrimaryIndex() || initialSelected == 0)
+            initialSelected = options;
         snprintf(labels[options - 1], sizeof(labels[0]), "#%s", channels.getName(ch));
         optionsArray[options] = labels[options - 1];
         optionsEnumArray[options++] = kChannelBase + ch;
@@ -1374,7 +1377,7 @@ void menuHandler::nodeInfoChannelMenu()
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.optionsCount = options;
-    bannerOptions.InitialSelected = options > 1 ? 1 : 0;
+    bannerOptions.InitialSelected = initialSelected;
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected < kChannelBase)
             return;
