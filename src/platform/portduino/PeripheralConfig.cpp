@@ -23,9 +23,11 @@ std::string devicePath(std::string path)
     return path;
 }
 
-std::string spidevOfHost(const std::string &path, int host)
+std::string spidevKey(const std::string &path, int host = -1)
 {
     if (!path.empty())
+        host = spiHostFromDevicePath(path);
+    if (host < 0)
         return path;
     return "/dev/spidev" + std::to_string(host & 0x0f) + "." + std::to_string(host >> 4);
 }
@@ -169,17 +171,17 @@ std::vector<std::string> peripheralProblems()
     const bool loraOnSpidev = portduino_config.lora_spi_dev.rfind("/dev/spidev", 0) == 0 &&
                               portduino_config.lora_module != use_transparent && portduino_config.lora_module != use_simradio;
     if (loraOnSpidev)
-        spidevOwner[portduino_config.lora_spi_dev] = "Lora";
+        spidevOwner[spidevKey(portduino_config.lora_spi_dev)] = "Lora";
     if (displayOnSpi())
-        spidevOwner.emplace(spidevOfHost(portduino_config.display_spi_dev, portduino_config.display_spi_dev_int), "Display");
+        spidevOwner.emplace(spidevKey(portduino_config.display_spi_dev, portduino_config.display_spi_dev_int), "Display");
     if (touchscreenOnSpi())
-        spidevOwner.emplace(spidevOfHost(portduino_config.touchscreen_spi_dev, portduino_config.touchscreen_spi_dev_int),
+        spidevOwner.emplace(spidevKey(portduino_config.touchscreen_spi_dev, portduino_config.touchscreen_spi_dev_int),
                             "Touchscreen");
     for (const auto &peripheral : peripherals) {
         const std::string &path = peripheral.second.spidev;
         if (path.empty())
             continue;
-        const auto taken = spidevOwner.emplace(path, peripheral.first);
+        const auto taken = spidevOwner.emplace(spidevKey(path), peripheral.first);
         if (!taken.second)
             problems.push_back(peripheral.first + ".spidev " + path + " is also used by " + taken.first->second +
                                "; two chips cannot share one chip select");

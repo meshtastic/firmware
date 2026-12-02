@@ -309,6 +309,7 @@ Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the ta
 | `peripheral-ch341-enable-pin.yaml`           | A CH341 radio's Enable_Pins leave GPIO4 to LIS3DH INT1; clean.               |
 | `peripheral-spidev-high-bus.yaml`            | MAX31865 on spidev10.0 passes; the 0-9 limit is display-only.                |
 | `peripheral-spidev-on-implicit-display.yaml` | MAX31865 on spidev0.0, which an SPI display without a spidev opens; refused. |
+| `peripheral-spidev-zero-padded.yaml`         | Display on spidev00.0 and MAX31865 on spidev0.0, one chip select; refused.   |
 | `peripheral-spidev-on-display.yaml`          | MAX31865 on the display's spidev; refused.                                   |
 
 ## WisBlock carrier and modules (`WisBlock`)

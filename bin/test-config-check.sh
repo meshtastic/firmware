@@ -702,6 +702,8 @@ assert "an SPI peripheral without a spidev is refused" 1 peripheral-no-spidev.ya
 	"MAX31865 has no spidev"
 assert "a peripheral on the display's spidev is refused" 1 peripheral-spidev-on-display.yaml check \
 	"MAX31865.spidev /dev/spidev1.0 is also used by Display"
+assert "a zero-padded spidev name is the same chip select" 1 peripheral-spidev-zero-padded.yaml check \
+	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
 assert "a peripheral on a display's default spidev is refused" 1 peripheral-spidev-on-implicit-display.yaml check \
 	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
 assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
