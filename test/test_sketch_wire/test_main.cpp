@@ -686,6 +686,25 @@ void test_wire_limits_clamp_the_sender_not_the_parser()
     TEST_ASSERT_EQUAL_UINT32(pageCeiling, (uint32_t)sfppwire::maxShortIdsPerFrame({166, 1000}));
 }
 
+// The signed-body ceilings follow the current ItemBodyMax instead of a cache from a previous value.
+void test_body_limits_are_not_cached()
+{
+    portduino_config.sfpp_item_body_max = sfppwire::kMinFrameBodyBytes;
+    const size_t smallBody = sfppwire::maxFrameBodyBytes(sfppWireLimits());
+    const size_t smallCapacity = sfppsr::maxAdvertCapacity(smallBody);
+    const size_t smallPage = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
+
+    portduino_config.sfpp_item_body_max = sfppwire::kMaxFrameBodyBytes;
+    const size_t fullBody = sfppwire::maxFrameBodyBytes(sfppWireLimits());
+    const size_t fullCapacity = sfppsr::maxAdvertCapacity(fullBody);
+    const size_t fullPage = sfppwire::maxShortIdsPerFrame(sfppWireLimits());
+
+    TEST_ASSERT_TRUE(smallCapacity <= fullCapacity);
+    TEST_ASSERT_TRUE(smallPage <= fullPage);
+    TEST_ASSERT_EQUAL_UINT32(smallCapacity, (uint32_t)sfppsr::maxAdvertCapacity(smallBody));
+    TEST_ASSERT_EQUAL_UINT32(fullCapacity, (uint32_t)sfppsr::maxAdvertCapacity(fullBody));
+}
+
 // --- Client request and request-done codec ---
 
 static bool aClientRequestParses(const meshtastic_StoreForwardPlusPlus &msg)
@@ -1011,6 +1030,7 @@ void setup()
     RUN_TEST(test_legacy_bucket_advert_is_not_parseable);
     RUN_TEST(test_largest_advert_and_fullest_listing_page_fit_signed);
     RUN_TEST(test_wire_limits_clamp_the_sender_not_the_parser);
+    RUN_TEST(test_body_limits_are_not_cached);
 
     // Client request and request-done codec
     RUN_TEST(test_client_request_window_round_trips);

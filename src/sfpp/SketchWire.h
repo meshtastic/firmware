@@ -34,7 +34,7 @@ constexpr size_t kMaxSketchBytes = 4 * kMaxSketchCapacity;
 
 // The largest capacity this node sends: its advert, every optional field at its widest, still fits
 // the signed frame body, so a Strict peer can verify it.
-size_t maxAdvertCapacity();
+size_t maxAdvertCapacity(size_t bodyMax = sfppwire::kMaxFrameBodyBytes);
 
 // The advert's own schema version, packed into the scope's low three bits. Zero is not a version.
 constexpr uint8_t kAdvertSchemaVersion = 3; // 2: no root on the wire; 3: wider store size, pacing class

@@ -103,7 +103,7 @@ static inline uint32_t peerWindowSeconds(const sfppsr::AdvertScope &scope)
 static inline uint32_t advertCapacity(uint32_t writes, uint32_t windowCount)
 {
     uint32_t capacity = (writes * 3 + 1) / 2; // ceil(1.5 x writes)
-    const uint32_t ceiling = (uint32_t)sfppsr::maxAdvertCapacity();
+    const uint32_t ceiling = (uint32_t)sfppsr::maxAdvertCapacity(sfppwire::maxFrameBodyBytes(sfppWireLimits()));
     if (portduino_config.sfpp_window_capacity)
         capacity = std::max(writes, std::min<uint32_t>(windowCount, ceiling));
     if (capacity < 4)
