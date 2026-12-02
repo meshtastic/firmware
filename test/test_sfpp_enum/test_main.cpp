@@ -311,6 +311,18 @@ meshtastic_MeshPacket ingestOn(TestSfppModule *module, NodeNum node, PacketId id
     return mp;
 }
 
+// Ingests a live text heard `ageS` ago, so the row can be younger than agedNow()'s 600 s.
+meshtastic_MeshPacket ingestAtAge(TestSfppModule *module, NodeNum node, NodeNum from, PacketId id, const char *text,
+                                  uint32_t ageS)
+{
+    const uint32_t now = getValidTime(RTCQualityNTP, true);
+    meshtastic_MeshPacket mp = makeText(from, id, text, now > ageS ? now - ageS : 0);
+    meshtastic_MeshPacket enc = makeEncryptedCopy(mp);
+    myNodeInfo.my_node_num = node;
+    TEST_ASSERT_EQUAL(ProcessMessage::CONTINUE, module->ingest(mp, &enc));
+    return mp;
+}
+
 // Ingests a live text carrying a real XEdDSA signature over its from/id/to and Data envelope, as
 // the router passes a verified text to the module.
 meshtastic_MeshPacket ingestSignedText(TestSfppModule *module, NodeNum from, PacketId id, const char *text)
@@ -4815,6 +4827,73 @@ void test_window_edges_follow_the_quantum_and_margin()
     TEST_ASSERT_EQUAL_UINT64(expected.checksum(), advert.sr_checksum);
 }
 
+// A row younger than the shared edge margin is not advertised: it waits for the quantum.
+void test_fresh_row_not_advertised()
+{
+    ingestAtAge(provider, PROVIDER_NODE, SENDER_NODE, BASE_ID, "fresh row", 60);
+    sfppHarness(*provider).advertNow();
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    testRouter->sent.clear();
+    provider->runOnce();
+
+    bool advertised = false;
+    for (const auto &p : takeSent())
+        advertised = advertised || typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT;
+    TEST_ASSERT_FALSE_MESSAGE(advertised, "a fresh row must not be advertised before the edge margin");
+}
+
+// Once the row reaches the edge margin it is advertised with the rest of the window.
+void test_fresh_row_advertised_at_margin()
+{
+    ingestAtAge(provider, PROVIDER_NODE, SENDER_NODE, BASE_ID, "rowed up", 320);
+    sfppHarness(*provider).advertNow();
+    myNodeInfo.my_node_num = PROVIDER_NODE;
+    testRouter->sent.clear();
+    provider->runOnce();
+
+    bool advertised = false;
+    for (const auto &p : takeSent())
+        if (typeOf(p) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT) {
+            TEST_ASSERT_EQUAL_UINT32(1, decodeSfpp(p).sr_count);
+            advertised = true;
+        }
+    TEST_ASSERT_TRUE_MESSAGE(advertised, "a row past the edge margin must be advertised");
+}
+
+// The listing uses the same window: a fresh row is absent from it.
+void test_fresh_row_not_listed()
+{
+    ingestAtAge(provider, PROVIDER_NODE, SENDER_NODE, BASE_ID, "fresh row", 60);
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    const AgeWindow window = windowAges(sfppHarness(*provider).clock(), configuredWindowHours() * 60 * 60, kTimeMarginS);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_FALSE(sfppHarness(*provider).store().collectWindowIds(root, SFPP_HASH_SIZE, window.windowS, window.marginS, ids));
+    TEST_ASSERT_EQUAL_UINT(0, ids.size());
+}
+
+// An explicit request for a fresh row is answered "not held"; the row is withheld until it ages.
+void test_fresh_row_withheld()
+{
+    ingestAtAge(provider, PROVIDER_NODE, SENDER_NODE, BASE_ID, "fresh row", 60);
+    const pinsketch::Element id = shortIdFor(BASE_ID, "fresh row");
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, id, 0)));
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, sent.size());
+    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
+}
+
+// A row past the edge margin is served on the same explicit request.
+void test_fresh_row_served_at_margin()
+{
+    ingestAtAge(provider, PROVIDER_NODE, SENDER_NODE, BASE_ID, "rowed up", 320);
+    const pinsketch::Element id = shortIdFor(BASE_ID, "rowed up");
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, id, 0)));
+    std::vector<meshtastic_MeshPacket> sent = drainProviderOne(2000);
+    TEST_ASSERT_FALSE(sent.empty());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME, typeOf(sent[0]));
+}
+
 // Row stamps are the UTC epoch, not the host's local time: a timezone offset must not move them.
 void test_row_stamp_is_utc_not_local_time()
 {
@@ -8363,6 +8442,11 @@ void setup()
     RUN_TEST(test_windows_compare_over_the_intersection);
     RUN_TEST(test_advert_builds_over_the_quantized_scope_window);
     RUN_TEST(test_window_edges_follow_the_quantum_and_margin);
+    RUN_TEST(test_fresh_row_not_advertised);
+    RUN_TEST(test_fresh_row_advertised_at_margin);
+    RUN_TEST(test_fresh_row_not_listed);
+    RUN_TEST(test_fresh_row_withheld);
+    RUN_TEST(test_fresh_row_served_at_margin);
     RUN_TEST(test_row_stamp_is_utc_not_local_time);
     RUN_TEST(test_advert_across_a_quantum_edge_still_matches);
     RUN_TEST(test_advert_does_not_launch_a_request);
