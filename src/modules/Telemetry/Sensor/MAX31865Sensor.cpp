@@ -1,26 +1,40 @@
 #include "configuration.h"
 
-#if !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && defined(MAX31865_CS) && __has_include(<Adafruit_MAX31865.h>)
+#include "MAX31865Sensor.h"
+
+#ifdef HAS_MAX31865
 
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
-#include "MAX31865Sensor.h"
 #include "TelemetrySensor.h"
 #include <Adafruit_MAX31865.h>
 
-#if MAX31865_WIRES == 3
-#define MAX31865_WIRE_MODE MAX31865_3WIRE
-#elif MAX31865_WIRES == 2
-#define MAX31865_WIRE_MODE MAX31865_2WIRE
-#elif MAX31865_WIRES == 4
-#define MAX31865_WIRE_MODE MAX31865_4WIRE
-#else
-#error "MAX31865_WIRES must be 2, 3 or 4"
-#endif
+#ifdef PORTDUINO_LINUX_HARDWARE
+#include "PeripheralConfig.h"
 
 MAX31865Sensor::MAX31865Sensor()
-    : TelemetrySensor(meshtastic_TelemetrySensorType_MAX31865, "MAX31865"), max31865(MAX31865_CS, &MAX31865_SPI)
+    : TelemetrySensor(meshtastic_TelemetrySensorType_MAX31865, "MAX31865"), spi(peripheralSpidev("MAX31865")), max31865(-1, &spi),
+      wires(peripheralInt("MAX31865", "Wires", 4))
 {
 }
+
+bool MAX31865Sensor::spiFailed()
+{
+    return spi.takeError();
+}
+#else
+static_assert(MAX31865_WIRES >= 2 && MAX31865_WIRES <= 4, "MAX31865_WIRES must be 2, 3 or 4");
+
+MAX31865Sensor::MAX31865Sensor()
+    : TelemetrySensor(meshtastic_TelemetrySensorType_MAX31865, "MAX31865"), max31865(MAX31865_CS, &MAX31865_SPI),
+      wires(MAX31865_WIRES)
+{
+}
+
+bool MAX31865Sensor::spiFailed()
+{
+    return false;
+}
+#endif
 
 // SPI has no address to scan, so write a pattern into the fault threshold registers and read it back.
 // An empty bus reads back all zeros or all ones.
@@ -35,12 +49,18 @@ bool MAX31865Sensor::probe()
 bool MAX31865Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 {
     LOG_INFO("Init sensor: %s", sensorName);
-    max31865.begin(MAX31865_WIRE_MODE); // always returns true
-    status = probe();
+    const max31865_numwires_t mode = wires == 2 ? MAX31865_2WIRE : wires == 3 ? MAX31865_3WIRE : MAX31865_4WIRE;
+#ifdef PORTDUINO_LINUX_HARDWARE
+    spi.begin();
+    if (!spi.isOpen())
+        return false;
+#endif
+    max31865.begin(mode); // always returns true
+    status = probe() && !spiFailed();
     if (status) {
-        LOG_INFO("Opened %s sensor on SPI, CS %d, %d-wire", sensorName, MAX31865_CS, MAX31865_WIRES);
+        LOG_INFO("Opened %s sensor on SPI, %d-wire", sensorName, wires);
     } else {
-        LOG_DEBUG("%s not found on SPI, CS %d", sensorName, MAX31865_CS);
+        LOG_DEBUG("%s not found on SPI", sensorName);
     }
     initialized = true;
     return status;
@@ -49,9 +69,12 @@ bool MAX31865Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 bool MAX31865Sensor::getMetrics(meshtastic_Telemetry *measurement)
 {
     LOG_DEBUG("MAX31865 getMetrics");
+    spiFailed();
     uint16_t rtd = max31865.readRTD();
     uint8_t fault = max31865.readFault(MAX31865_FAULT_AUTO);
     max31865.enableBias(false); // the fault detection cycle leaves the bias on
+    if (spiFailed())
+        return false;
     if (fault) {
         LOG_WARN("MAX31865 fault 0x%02x, check the RTD wiring", fault);
         max31865.clearFault();
