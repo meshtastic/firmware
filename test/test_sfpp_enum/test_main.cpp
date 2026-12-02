@@ -6604,6 +6604,37 @@ void test_strict_receiver_holds_unsigned_recovered()
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
 }
 
+// A held row is still advertised: the current policy lets peers learn it is present.
+void test_held_row_is_advertised()
+{
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    ingestText(provider, SENDER_NODE, BASE_ID, "advertised held");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, runExchange().itemFrames);
+    TEST_ASSERT_EQUAL_INT(1, storedAuthState(dirB, BASE_ID));
+
+    sfppHarness(*learner).advertNow();
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    testRouter->sent.clear();
+    TEST_ASSERT_GREATER_THAN(0, learner->runOnce());
+
+    bool advertised = false;
+    for (const auto &p : takeSent()) {
+        if (decodeSfpp(p).sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT)
+            continue;
+        sfppsr::Advert advert;
+        TEST_ASSERT_TRUE(sfppsr::parseWindowAdvert(decodeSfpp(p), advert));
+        TEST_ASSERT_EQUAL_UINT32(1, advert.count);
+        advertised = true;
+    }
+    TEST_ASSERT_TRUE(advertised);
+}
+
 // A Compatible receiver has no held state: it delivers a recovered unsigned original as before.
 void test_compatible_receiver_delivers_unsigned_recovered()
 {
@@ -8512,6 +8543,7 @@ void setup()
     RUN_TEST(test_recoveredOriginalWithUnknownKeyIsUnverifiable);
     RUN_TEST(test_recoveredAeadOriginalIsAead);
     RUN_TEST(test_strict_receiver_holds_unsigned_recovered);
+    RUN_TEST(test_held_row_is_advertised);
     RUN_TEST(test_compatible_receiver_delivers_unsigned_recovered);
     RUN_TEST(test_recovered_delivery_keeps_rx_time_and_carries_the_marker);
     RUN_TEST(test_recovered_text_is_served_from_ciphertext_with_no_plaintext_at_rest);
