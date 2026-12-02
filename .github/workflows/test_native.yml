@@ -162,6 +162,25 @@ jobs:
           fi
           echo "No naive 32-bit uptime deadline comparisons in src/ (allowlist: $(wc -l < /tmp/millis-allowed.tsv) entr(y/ies))."
 
+  module-placement-script:
+    name: Module Placement Script
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Run bin/test_module_placement.py
+        run: |
+          pip install pyyaml
+          python bin/test_module_placement.py
+
   simulator-tests:
     name: Native Simulator Tests
     runs-on: ubuntu-26.04-arm

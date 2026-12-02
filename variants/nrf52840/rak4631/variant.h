@@ -56,9 +56,11 @@ extern "C" {
  * Buttons
  */
 
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_BUTTON1 9 // Pin for button on E-ink button module or IO expansion
 #define BUTTON_NEED_PULLUP
 #define PIN_BUTTON2 12
+#endif
 
 /*
  * Analog pins
@@ -126,12 +128,14 @@ static const uint8_t SCK = PIN_SPI_SCK;
  * eink display pins
  */
 
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_EINK_CS (0 + 26)
 #define PIN_EINK_BUSY (0 + 4)
 #define PIN_EINK_DC (0 + 17)
 #define PIN_EINK_RES (-1)
 #define PIN_EINK_SCLK (0 + 3)
 #define PIN_EINK_MOSI (0 + 30) // also called SDI
+#endif
 
 // #define USE_EINK
 
@@ -201,9 +205,11 @@ SO GPIO 39/TXEN MAY NOT BE DEFINED FOR SUCCESSFUL OPERATION OF THE SX1262 - TG
 // air quality telemetry.  PIN_NFC2 doesn't seem to be used anywhere else in the codebase, but if
 // you're having problems with your node behaving weirdly when a RAK12039 board isn't connected,
 // try disabling this.
+#ifndef WISBLOCK_PLACEMENT
 #define PMSA003I_ENABLE_PIN PIN_NFC2
 
 #define DETECTION_SENSOR_EN 4
+#endif
 
 #define USE_SX1262
 #define SX126X_CS (42)
@@ -245,7 +251,9 @@ SO GPIO 39/TXEN MAY NOT BE DEFINED FOR SUCCESSFUL OPERATION OF THE SX1262 - TG
 // Power is on the controllable 3V3_S rail
 // #define PIN_GPS_RESET (34)
 // #define PIN_GPS_EN PIN_3V3_EN
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_GPS_PPS (17) // Pulse per second input from the GPS
+#endif
 
 #define GPS_RX_PIN PIN_SERIAL1_RX
 #define GPS_TX_PIN PIN_SERIAL1_TX
@@ -256,7 +264,9 @@ SO GPIO 39/TXEN MAY NOT BE DEFINED FOR SUCCESSFUL OPERATION OF THE SX1262 - TG
 #define RV3028_RTC (uint8_t)0b1010010
 
 // RAK18001 Buzzer in Slot C
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_BUZZER 21 // IO3 is PWM2
+#endif
 // NEW: set this via protobuf instead!
 
 // RAK4631 custom ringtone (but not for Pocket - it uses the default ringtone)
@@ -295,10 +305,22 @@ SO GPIO 39/TXEN MAY NOT BE DEFINED FOR SUCCESSFUL OPERATION OF THE SX1262 - TG
 
 #define RAK_4631 1
 
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_ETHERNET_RESET 21
 #define PIN_ETHERNET_SS PIN_EINK_CS
 #define ETH_SPI_PORT SPI1
 #define AQ_SET_PIN 10
+// RAK12022 PT100 (MAX31865) on the IO slot SPI; wire count must match the module's J2/J3/J4 jumpers
+#ifndef MAX31865_CS
+#define MAX31865_CS 26
+#endif
+#ifndef MAX31865_SPI
+#define MAX31865_SPI SPI1
+#endif
+#ifndef MAX31865_WIRES
+#define MAX31865_WIRES 3
+#endif
+#endif
 
 #ifdef __cplusplus
 }

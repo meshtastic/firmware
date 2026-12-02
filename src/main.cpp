@@ -847,6 +847,10 @@ void setup()
     setupSDCard();
 #endif
 
+#if defined(ARCH_ESP32) && defined(WISBLOCK_SPI_PORT)
+    initWisBlockSPI();
+#endif
+
     // Hello
     printInfo();
 #ifdef BUILD_EPOCH
