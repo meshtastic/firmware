@@ -202,9 +202,27 @@ bool carriesObjectHashFields(const meshtastic_StoreForwardPlusPlus &in)
     return in.message_hash.size != 0;
 }
 
+// Client-request fields never ride on a set-reconciliation message.
+bool carriesClientFields(const meshtastic_StoreForwardPlusPlus &in)
+{
+    return in.request_id != 0 || in.since_s != 0 || in.max_items != 0 || in.cursor != 0 || in.served != 0 || in.deferred != 0 ||
+           in.remaining != 0 || in.retry_after_s != 0;
+}
+
+// Everything a CLIENT_REQUEST or REQUEST_DONE must leave absent: object, item and advert fields.
+bool carriesSetFields(const meshtastic_StoreForwardPlusPlus &in)
+{
+    return in.message_hash.size != 0 || in.root_hash.size != 0 || in.message.size != 0 || in.scope != 0 || in.bucket != 0 ||
+           in.sr_version != 0 || in.sr_count != 0 || in.sr_frame != 0 || in.sr_checksum != 0 || in.sr_short_ids_count != 0 ||
+           in.frame != 0 || in.origin_verified || in.age != 0 || in.archived_classes != 0 || in.signature_overhead != 0 ||
+           in.encapsulated_to != 0;
+}
+
 bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
 {
     if (in.sr_version != kDerivationVersion)
+        return false;
+    if (carriesClientFields(in))
         return false;
     if (in.root_hash.size != 0 || in.bucket != 0)
         return false; // the root and the bucket left the wire with versions 3 and 2
@@ -308,6 +326,8 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
         return false;
     if (carriesObjectHashFields(in))
         return false;
+    if (carriesClientFields(in))
+        return false;
     if (in.root_hash.size != 0 || in.bucket != 0 || in.sr_short_ids_count != 0)
         return false;
 
@@ -389,6 +409,106 @@ bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &
     out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST;
     writeScope(out, contentClass);
     return true;
+}
+
+bool buildClientRequest(const ClientRequest &request, meshtastic_StoreForwardPlusPlus &out)
+{
+    if (request.requestId == 0 || request.requestId > 127)
+        return false;
+    if (request.scope.contentClass != kTextClass)
+        return false; // only text is archived so far
+    if (request.specific) {
+        if (request.from == 0 || request.id == 0 || request.sinceS != 0 || request.maxItems != 0 || request.cursor != 0)
+            return false;
+    } else if (request.from != 0 || request.id != 0) {
+        return false;
+    }
+
+    out = meshtastic_StoreForwardPlusPlus_init_default;
+    out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_CLIENT_REQUEST;
+    out.request_id = request.requestId;
+    out.since_s = request.sinceS;
+    out.max_items = request.maxItems;
+    out.cursor = request.cursor;
+    if (request.specific) {
+        out.encapsulated_from = request.from;
+        out.encapsulated_id = request.id;
+    }
+    return true;
+}
+
+bool parseClientRequest(const meshtastic_StoreForwardPlusPlus &in, ClientRequest &out)
+{
+    if (in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_CLIENT_REQUEST)
+        return false;
+    if (carriesSetFields(in) || in.served != 0 || in.deferred != 0 || in.remaining != 0 || in.retry_after_s != 0)
+        return false;
+    if (in.request_id == 0 || in.request_id > 127)
+        return false;
+    if (readContentClass(in) != kTextClass)
+        return false; // only text is archived so far
+
+    const bool hasFrom = in.encapsulated_from != 0;
+    const bool hasId = in.encapsulated_id != 0;
+    if (hasFrom != hasId)
+        return false;
+    const bool specific = hasFrom && hasId;
+    if (specific && (in.since_s != 0 || in.max_items != 0 || in.cursor != 0))
+        return false; // a specific request is refused with the window fields
+
+    out = ClientRequest();
+    out.requestId = in.request_id;
+    out.sinceS = in.since_s;
+    out.maxItems = in.max_items;
+    out.cursor = in.cursor;
+    out.specific = specific;
+    out.from = in.encapsulated_from;
+    out.id = in.encapsulated_id;
+    out.scope.bucket = kWholeSetBucket;
+    out.scope.contentClass = kTextClass;
+    return true;
+}
+
+bool buildRequestDone(const RequestDone &done, meshtastic_StoreForwardPlusPlus &out)
+{
+    if (done.requestId == 0 || done.requestId > 127)
+        return false;
+
+    out = meshtastic_StoreForwardPlusPlus_init_default;
+    out.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
+    out.request_id = done.requestId;
+    out.served = done.served;
+    out.deferred = done.deferred;
+    out.remaining = done.remaining;
+    out.cursor = done.cursor;
+    out.retry_after_s = done.retryAfterS;
+    return true;
+}
+
+bool parseRequestDone(const meshtastic_StoreForwardPlusPlus &in, RequestDone &out)
+{
+    if (in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE)
+        return false;
+    if (carriesSetFields(in))
+        return false;
+    if (in.since_s != 0 || in.max_items != 0 || in.encapsulated_from != 0 || in.encapsulated_id != 0 || in.content_class != 0)
+        return false; // client-request-only fields never ride on the answer
+    if (in.request_id == 0 || in.request_id > 127)
+        return false;
+
+    out = RequestDone();
+    out.requestId = in.request_id;
+    out.served = in.served;
+    out.deferred = in.deferred;
+    out.remaining = in.remaining;
+    out.cursor = in.cursor;
+    out.retryAfterS = in.retry_after_s;
+    return true;
+}
+
+bool isLegacyRefusal(const meshtastic_StoreForwardPlusPlus &msg)
+{
+    return msg.sfpp_message_type == kLegacyRefusalType && msg.sr_version == kDerivationVersion && !carriesClientFields(msg);
 }
 
 bool parseAdvertRequest(const meshtastic_StoreForwardPlusPlus &in, uint32_t &contentClass)

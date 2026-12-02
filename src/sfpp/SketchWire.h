@@ -120,6 +120,30 @@ struct ShortIdList {
     uint32_t youngestAgeS = 0; // on a listing page, the age of its youngest object; 0 unknown
 };
 
+// A client's window or specific request. A specific request names one message by its
+// (from, id) pair and is refused together with sinceS, maxItems or cursor.
+struct ClientRequest {
+    Scope scope;
+    uint32_t requestId = 0;
+    uint32_t sinceS = 0;
+    uint32_t maxItems = 0;
+    uint32_t cursor = 0;
+    bool specific = false;
+    uint32_t from = 0;
+    uint32_t id = 0;
+};
+
+// An archive's answer: what this page carries, what serve-once deferred, what remains, and when
+// to ask again.
+struct RequestDone {
+    uint32_t requestId = 0;
+    uint32_t served = 0;
+    uint32_t deferred = 0;
+    uint32_t remaining = 0;
+    uint32_t cursor = 0;
+    uint32_t retryAfterS = 0;
+};
+
 // Build. Each returns false rather than emitting a message that would be rejected on arrival.
 bool buildWindowAdvert(const AdvertScope &storeScope, const SetSummary &summary, meshtastic_StoreForwardPlusPlus &out,
                        uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1, uint32_t signatureOverhead = 0);
@@ -131,6 +155,8 @@ bool buildEnumProvide(const std::vector<pinsketch::Element> &ids, uint8_t frameI
 bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &out);
 bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                   uint32_t contentClass = kTextClass);
+bool buildClientRequest(const ClientRequest &request, meshtastic_StoreForwardPlusPlus &out);
+bool buildRequestDone(const RequestDone &done, meshtastic_StoreForwardPlusPlus &out);
 // A refusal with no IDs: the window is too large to list in one request and the requester must stop
 // waiting for pages.
 bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);
@@ -139,6 +165,11 @@ bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t content
 bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out);
 bool parseShortIds(const meshtastic_StoreForwardPlusPlus &in, ShortIdList &out);
 bool parseScope(const meshtastic_StoreForwardPlusPlus &in, Scope &out);
+bool parseClientRequest(const meshtastic_StoreForwardPlusPlus &in, ClientRequest &out);
+bool parseRequestDone(const meshtastic_StoreForwardPlusPlus &in, RequestDone &out);
+
+// True when a REQUEST_DONE is the legacy set-reconciliation refusal, not a client response.
+bool isLegacyRefusal(const meshtastic_StoreForwardPlusPlus &msg);
 
 // True when a message carries any set-reconciliation field. The item handlers call this to refuse
 // types 0-6 that arrive carrying them, which is the other half of the overloading guard.

@@ -1256,6 +1256,27 @@ typedef struct _meshtastic_StoreForwardPlusPlus {
     /* On an ADVERT, the bytes a signature adds to a broadcast this archive will
  accept: 0 accepts unsigned, 66 is XEdDSA. Any nonzero value means signed only. */
     uint32_t signature_overhead;
+    /* On a CLIENT_REQUEST, objects the archive first heard at most this many
+ seconds ago, in elapsed time; 0 means the archive's window. Refused with
+ encapsulated_from and encapsulated_id. */
+    uint32_t since_s;
+    /* On a CLIENT_REQUEST, the page size asked. The archive clamps it to its own
+ cap; 0 means the cap. */
+    uint32_t max_items;
+    /* On a CLIENT_REQUEST, 0 for the first page, else the value the last
+ REQUEST_DONE returned. On a REQUEST_DONE, the next page's cursor, 0 for none. */
+    uint32_t cursor;
+    /* On a REQUEST_DONE, the number of objects queued for this page. */
+    uint32_t served;
+    /* On a REQUEST_DONE, the number of objects held back by serve-once inside
+ its cooldown. */
+    uint32_t deferred;
+    /* On a REQUEST_DONE, the number of objects in the asked window beyond this
+ page. */
+    uint32_t remaining;
+    /* On a REQUEST_DONE, ask again after this many seconds: no slot, lane full,
+ or objects deferred. */
+    uint32_t retry_after_s;
 } meshtastic_StoreForwardPlusPlus;
 
 typedef PB_BYTES_ARRAY_T(200) meshtastic_RemoteShell_payload_t;
@@ -2292,7 +2313,7 @@ extern "C" {
 #define meshtastic_Routing_init_default          {0, {meshtastic_RouteDiscovery_init_default}, {0, {0}}}
 #define meshtastic_Data_init_default             {_meshtastic_PortNum_MIN, {0, {0}}, 0, 0, 0, 0, 0, 0, false, 0, {0, {0}}}
 #define meshtastic_KeyVerification_init_default  {0, {0, {0}}, {0, {0}}}
-#define meshtastic_StoreForwardPlusPlus_init_default {_meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN, {0, {0}}, {0, {0}}, {0, {0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0}
+#define meshtastic_StoreForwardPlusPlus_init_default {_meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN, {0, {0}}, {0, {0}}, {0, {0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define meshtastic_RemoteShell_init_default      {_meshtastic_RemoteShell_OpCode_MIN, 0, 0, 0, {0, {0}}, 0, 0, 0, 0, 0}
 #define meshtastic_BoundingBox_init_default      {0, 0, 0, 0}
 #define meshtastic_Waypoint_init_default         {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_default, 0, 0, 0}
@@ -2336,7 +2357,7 @@ extern "C" {
 #define meshtastic_Routing_init_zero             {0, {meshtastic_RouteDiscovery_init_zero}, {0, {0}}}
 #define meshtastic_Data_init_zero                {_meshtastic_PortNum_MIN, {0, {0}}, 0, 0, 0, 0, 0, 0, false, 0, {0, {0}}}
 #define meshtastic_KeyVerification_init_zero     {0, {0, {0}}, {0, {0}}}
-#define meshtastic_StoreForwardPlusPlus_init_zero {_meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN, {0, {0}}, {0, {0}}, {0, {0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0}
+#define meshtastic_StoreForwardPlusPlus_init_zero {_meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN, {0, {0}}, {0, {0}}, {0, {0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define meshtastic_RemoteShell_init_zero         {_meshtastic_RemoteShell_OpCode_MIN, 0, 0, 0, {0, {0}}, 0, 0, 0, 0, 0}
 #define meshtastic_BoundingBox_init_zero         {0, 0, 0, 0}
 #define meshtastic_Waypoint_init_zero            {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_zero, 0, 0, 0}
@@ -2450,6 +2471,13 @@ extern "C" {
 #define meshtastic_StoreForwardPlusPlus_content_class_tag 22
 #define meshtastic_StoreForwardPlusPlus_archived_classes_tag 23
 #define meshtastic_StoreForwardPlusPlus_signature_overhead_tag 24
+#define meshtastic_StoreForwardPlusPlus_since_s_tag 25
+#define meshtastic_StoreForwardPlusPlus_max_items_tag 26
+#define meshtastic_StoreForwardPlusPlus_cursor_tag 27
+#define meshtastic_StoreForwardPlusPlus_served_tag 28
+#define meshtastic_StoreForwardPlusPlus_deferred_tag 29
+#define meshtastic_StoreForwardPlusPlus_remaining_tag 30
+#define meshtastic_StoreForwardPlusPlus_retry_after_s_tag 31
 #define meshtastic_RemoteShell_op_tag            1
 #define meshtastic_RemoteShell_session_id_tag    2
 #define meshtastic_RemoteShell_seq_tag           3
@@ -2769,7 +2797,14 @@ X(a, STATIC,   SINGULAR, UINT32,   request_id,       20) \
 X(a, STATIC,   SINGULAR, UINT32,   age,              21) \
 X(a, STATIC,   SINGULAR, UINT32,   content_class,    22) \
 X(a, STATIC,   SINGULAR, UINT32,   archived_classes,  23) \
-X(a, STATIC,   SINGULAR, UINT32,   signature_overhead,  24)
+X(a, STATIC,   SINGULAR, UINT32,   signature_overhead,  24) \
+X(a, STATIC,   SINGULAR, UINT32,   since_s,          25) \
+X(a, STATIC,   SINGULAR, UINT32,   max_items,        26) \
+X(a, STATIC,   SINGULAR, UINT32,   cursor,           27) \
+X(a, STATIC,   SINGULAR, UINT32,   served,           28) \
+X(a, STATIC,   SINGULAR, UINT32,   deferred,         29) \
+X(a, STATIC,   SINGULAR, UINT32,   remaining,        30) \
+X(a, STATIC,   SINGULAR, UINT32,   retry_after_s,    31)
 #define meshtastic_StoreForwardPlusPlus_CALLBACK NULL
 #define meshtastic_StoreForwardPlusPlus_DEFAULT NULL
 
@@ -3313,7 +3348,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_RouteDiscovery_size           256
 #define meshtastic_Routing_size                  269
 #define meshtastic_StatusMessage_size            81
-#define meshtastic_StoreForwardPlusPlus_size     615
+#define meshtastic_StoreForwardPlusPlus_size     664
 #define meshtastic_ToRadio_size                  504
 #define meshtastic_User_size                     115
 #define meshtastic_Waypoint_size                 199

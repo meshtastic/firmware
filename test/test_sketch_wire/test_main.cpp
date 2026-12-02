@@ -10,6 +10,8 @@
 
 using pinsketch::Element;
 using sfppsr::Advert;
+using sfppsr::ClientRequest;
+using sfppsr::RequestDone;
 using sfppsr::Scope;
 using sfppsr::SetSummary;
 using sfppsr::ShortIdList;
@@ -683,6 +685,259 @@ void test_wire_limits_clamp_the_sender_not_the_parser()
     TEST_ASSERT_EQUAL_UINT32(pageCeiling, (uint32_t)sfppwire::maxShortIdsPerFrame({166, 1000}));
 }
 
+// --- Client request and request-done codec ---
+
+static bool aClientRequestParses(const meshtastic_StoreForwardPlusPlus &msg)
+{
+    ClientRequest out;
+    return sfppsr::parseClientRequest(msg, out);
+}
+
+static bool aRequestDoneParses(const meshtastic_StoreForwardPlusPlus &msg)
+{
+    RequestDone out;
+    return sfppsr::parseRequestDone(msg, out);
+}
+
+void test_client_request_window_round_trips()
+{
+    ClientRequest request;
+    request.requestId = 7;
+    request.sinceS = 3600;
+    request.maxItems = 20;
+    request.cursor = 0x12345678;
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(request, msg));
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_CLIENT_REQUEST, msg.sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.sr_version);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.root_hash.size);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.bucket);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.content_class);
+
+    ClientRequest heard;
+    TEST_ASSERT_TRUE(sfppsr::parseClientRequest(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(7, heard.requestId);
+    TEST_ASSERT_EQUAL_UINT32(3600, heard.sinceS);
+    TEST_ASSERT_EQUAL_UINT32(20, heard.maxItems);
+    TEST_ASSERT_EQUAL_UINT32(0x12345678, heard.cursor);
+    TEST_ASSERT_FALSE(heard.specific);
+    TEST_ASSERT_EQUAL_UINT32(sfppsr::kTextClass, heard.scope.contentClass);
+}
+
+void test_client_request_specific_round_trips()
+{
+    ClientRequest request;
+    request.requestId = 3;
+    request.specific = true;
+    request.from = 0x11112222;
+    request.id = 0x33445566;
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(request, msg));
+    TEST_ASSERT_EQUAL_UINT32(0x11112222, msg.encapsulated_from);
+    TEST_ASSERT_EQUAL_UINT32(0x33445566, msg.encapsulated_id);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.since_s);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.max_items);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.cursor);
+
+    ClientRequest heard;
+    TEST_ASSERT_TRUE(sfppsr::parseClientRequest(msg, heard));
+    TEST_ASSERT_TRUE(heard.specific);
+    TEST_ASSERT_EQUAL_UINT32(0x11112222, heard.from);
+    TEST_ASSERT_EQUAL_UINT32(0x33445566, heard.id);
+}
+
+// A specific request is refused when it also carries a window field; a window request is refused
+// when it also carries one half of an (from, id) pair.
+void test_client_request_refuses_mixed_window_and_specific_fields()
+{
+    ClientRequest request;
+    request.requestId = 1;
+    request.specific = true;
+    request.from = 0x10;
+    request.id = 0x20;
+    request.sinceS = 1;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_FALSE(sfppsr::buildClientRequest(request, msg));
+
+    ClientRequest window;
+    window.requestId = 1;
+    window.sinceS = 1;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(window, msg));
+    msg.encapsulated_from = 0x10;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+}
+
+// Only text is archived, so a client request naming another class is refused both ways.
+void test_client_request_refuses_a_non_text_class()
+{
+    ClientRequest request;
+    request.requestId = 1;
+    request.scope.contentClass = 4;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_FALSE(sfppsr::buildClientRequest(request, msg));
+
+    ClientRequest text;
+    text.requestId = 1;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(text, msg));
+    msg.content_class = 4;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+}
+
+// Every set-reconciliation, advert or item field is refused on a client request.
+void test_client_request_refuses_set_fields()
+{
+    ClientRequest request;
+    request.requestId = 1;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(request, msg));
+
+    msg.sr_version = sfppsr::kDerivationVersion;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.sr_version = 0;
+    msg.scope = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.scope = 0;
+    msg.bucket = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.bucket = 0;
+    msg.sr_short_ids_count = 1;
+    msg.sr_short_ids[0] = 7;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.sr_short_ids_count = 0;
+    msg.message.size = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.message.size = 0;
+    msg.archived_classes = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.archived_classes = 0;
+    msg.signature_overhead = 66;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.signature_overhead = 0;
+    msg.age = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.age = 0;
+    msg.frame = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.frame = 0;
+    msg.origin_verified = true;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.origin_verified = false;
+    msg.message_hash.size = 16;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.message_hash.size = 0;
+    msg.root_hash.size = 16;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.root_hash.size = 0;
+    msg.encapsulated_to = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.encapsulated_to = 0;
+
+    // The answer's counters do not belong on the request.
+    msg.served = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+    msg.served = 0;
+    msg.retry_after_s = 1;
+    TEST_ASSERT_FALSE(aClientRequestParses(msg));
+}
+
+void test_request_done_round_trips()
+{
+    RequestDone done;
+    done.requestId = 9;
+    done.served = 20;
+    done.deferred = 2;
+    done.remaining = 30;
+    done.cursor = 0x42;
+    done.retryAfterS = 60;
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildRequestDone(done, msg));
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE, msg.sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT32(0, msg.sr_version);
+
+    RequestDone heard;
+    TEST_ASSERT_TRUE(sfppsr::parseRequestDone(msg, heard));
+    TEST_ASSERT_EQUAL_UINT32(9, heard.requestId);
+    TEST_ASSERT_EQUAL_UINT32(20, heard.served);
+    TEST_ASSERT_EQUAL_UINT32(2, heard.deferred);
+    TEST_ASSERT_EQUAL_UINT32(30, heard.remaining);
+    TEST_ASSERT_EQUAL_UINT32(0x42, heard.cursor);
+    TEST_ASSERT_EQUAL_UINT32(60, heard.retryAfterS);
+}
+
+// The answer never carries the request's window or specific fields.
+void test_request_done_refuses_client_request_fields()
+{
+    RequestDone done;
+    done.requestId = 1;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildRequestDone(done, msg));
+
+    msg.since_s = 1;
+    TEST_ASSERT_FALSE(aRequestDoneParses(msg));
+    msg.since_s = 0;
+    msg.max_items = 1;
+    TEST_ASSERT_FALSE(aRequestDoneParses(msg));
+    msg.max_items = 0;
+    msg.encapsulated_from = 1;
+    TEST_ASSERT_FALSE(aRequestDoneParses(msg));
+    msg.encapsulated_from = 0;
+    msg.encapsulated_id = 1;
+    TEST_ASSERT_FALSE(aRequestDoneParses(msg));
+    msg.encapsulated_id = 0;
+    msg.content_class = 1;
+    TEST_ASSERT_FALSE(aRequestDoneParses(msg));
+}
+
+// A set-reconciliation message refuses every client field, so the two readers cannot overlap.
+void test_set_types_refuse_client_fields()
+{
+    meshtastic_StoreForwardPlusPlus msg;
+    ShortIdList ids;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest(someIds(2), msg));
+    msg.request_id = 1;
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, ids));
+    msg.request_id = 0;
+    msg.since_s = 1;
+    TEST_ASSERT_FALSE(sfppsr::parseShortIds(msg, ids));
+
+    Advert advert;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(aStoreScope(), summaryOf(0, 4), msg));
+    msg.request_id = 1;
+    TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, advert));
+    msg.request_id = 0;
+    msg.cursor = 1;
+    TEST_ASSERT_FALSE(sfppsr::parseWindowAdvert(msg, advert));
+
+    Scope scope;
+    TEST_ASSERT_TRUE(sfppsr::buildEnumRequest(msg));
+    msg.deferred = 1;
+    TEST_ASSERT_FALSE(sfppsr::parseScope(msg, scope));
+}
+
+// The legacy placeholder is only the refusal when it carries the set-reconciliation scope; a client
+// REQUEST_DONE with the same type number is not mistaken for one.
+void test_legacy_refusal_needs_the_set_scope()
+{
+    meshtastic_StoreForwardPlusPlus msg = meshtastic_StoreForwardPlusPlus_init_default;
+    msg.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
+    msg.sr_version = sfppsr::kDerivationVersion;
+    TEST_ASSERT_TRUE(sfppsr::isLegacyRefusal(msg));
+
+    msg.request_id = 1;
+    TEST_ASSERT_FALSE(sfppsr::isLegacyRefusal(msg));
+    msg.request_id = 0;
+    msg.sr_version = 0;
+    TEST_ASSERT_FALSE(sfppsr::isLegacyRefusal(msg));
+
+    RequestDone done;
+    done.requestId = 1;
+    TEST_ASSERT_TRUE(sfppsr::buildRequestDone(done, msg));
+    TEST_ASSERT_FALSE(sfppsr::isLegacyRefusal(msg));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -731,6 +986,17 @@ void setup()
     RUN_TEST(test_legacy_bucket_advert_is_not_parseable);
     RUN_TEST(test_largest_advert_and_fullest_listing_page_fit_signed);
     RUN_TEST(test_wire_limits_clamp_the_sender_not_the_parser);
+
+    // Client request and request-done codec
+    RUN_TEST(test_client_request_window_round_trips);
+    RUN_TEST(test_client_request_specific_round_trips);
+    RUN_TEST(test_client_request_refuses_mixed_window_and_specific_fields);
+    RUN_TEST(test_client_request_refuses_a_non_text_class);
+    RUN_TEST(test_client_request_refuses_set_fields);
+    RUN_TEST(test_request_done_round_trips);
+    RUN_TEST(test_request_done_refuses_client_request_fields);
+    RUN_TEST(test_set_types_refuse_client_fields);
+    RUN_TEST(test_legacy_refusal_needs_the_set_scope);
 
     exit(UNITY_END());
 }

@@ -19,6 +19,7 @@
 #include "mesh/CryptoEngine.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include "sfpp/SfppFrame.h"
+#include "sfpp/SketchWire.h"
 
 #include <cstring>
 #include <pb_encode.h>
@@ -127,6 +128,12 @@ const char *kFrames300_1 = "080d1208fc223b7f49903fee2a9101fb00050a0f14191e23282d
                            "90959a9fa4a9aeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44494e53585d62676c71767b"
                            "80858a8f94999ea3a8adb2b7bcc1c6cb580390018106";
 const char *kFrames300_2 = "080d1208fc223b7f49903fee2a1cd0d5dadfe4e9eef3f8fd02070c11161b20252a2f34393e43484d5257580390018206";
+
+// --- client request and answer, encoded from the proto by an independent encoder ---
+
+const char *kClientRequestWindow = "080ea00107c801901cd00114d801f8acd19101";
+const char *kClientRequestSpecific = "080e30e6aa919a0340a2c4c48801a00103";
+const char *kRequestDone = "080fa00109d80142e00114e80102f0011ef8013c";
 
 } // namespace
 
@@ -262,6 +269,51 @@ void test_frames300()
     }
 }
 
+// --- client request and answer ---
+
+void test_client_request_vector()
+{
+    sfppsr::ClientRequest request;
+    request.requestId = 7;
+    request.sinceS = 3600;
+    request.maxItems = 20;
+    request.cursor = 0x12345678;
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(request, msg));
+    uint8_t body[256];
+    const size_t len = pb_encode_to_bytes(body, sizeof(body), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_EQUAL_STRING(kClientRequestWindow, toHex(body, len).c_str());
+
+    request.requestId = 3;
+    request.specific = true;
+    request.sinceS = 0;
+    request.maxItems = 0;
+    request.cursor = 0;
+    request.from = 0x11112222;
+    request.id = 0x33445566;
+    TEST_ASSERT_TRUE(sfppsr::buildClientRequest(request, msg));
+    const size_t specificLen = pb_encode_to_bytes(body, sizeof(body), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_EQUAL_STRING(kClientRequestSpecific, toHex(body, specificLen).c_str());
+}
+
+void test_request_done_vector()
+{
+    sfppsr::RequestDone done;
+    done.requestId = 9;
+    done.served = 20;
+    done.deferred = 2;
+    done.remaining = 30;
+    done.cursor = 0x42;
+    done.retryAfterS = 60;
+
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildRequestDone(done, msg));
+    uint8_t body[256];
+    const size_t len = pb_encode_to_bytes(body, sizeof(body), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_EQUAL_STRING(kRequestDone, toHex(body, len).c_str());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -283,6 +335,9 @@ void setup()
 
     RUN_TEST(test_frames140);
     RUN_TEST(test_frames300);
+
+    RUN_TEST(test_client_request_vector);
+    RUN_TEST(test_request_done_vector);
 
     exit(UNITY_END());
 }

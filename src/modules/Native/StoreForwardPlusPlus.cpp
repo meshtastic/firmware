@@ -271,8 +271,10 @@ bool StoreForwardPlusPlusModule::handleReceivedProtobuf(const meshtastic_MeshPac
         mp.to != nodeDB->getNodeNum())
         return true;
     puller_.expirePulls(); // a stalled request fails before this frame is read
-    // Item frames are not a set-reconciliation type, so they are named explicitly.
-    const bool srType = sfppsr::isSetReconciliationType(t->sfpp_message_type) ||
+    // Item frames are not a set-reconciliation type, so they are named explicitly. A REQUEST_DONE
+    // is only the legacy refusal when it carries the set-reconciliation scope, not the client answer.
+    const bool srType = (sfppsr::isSetReconciliationType(t->sfpp_message_type) &&
+                         (t->sfpp_message_type != sfppsr::kLegacyRefusalType || sfppsr::isLegacyRefusal(*t))) ||
                         t->sfpp_message_type == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME;
     if (srType) {
         switch (t->sfpp_message_type) {

@@ -7495,6 +7495,35 @@ void test_listing_too_large_releases_the_listing_pull()
     TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, Time::getMillis()));
 }
 
+// A client REQUEST_DONE carries request_id but no set-reconciliation scope, so it is not the
+// legacy refusal and must not release a waiting listing.
+void test_client_request_done_is_not_a_legacy_refusal()
+{
+    ingestProvider(1);
+    portduino_config.sfpp_db_path = dirB + "/";
+    learner = new TestSfppModule();
+
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+
+    meshtastic_StoreForwardPlusPlus done = meshtastic_StoreForwardPlusPlus_init_default;
+    done.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
+    done.request_id = 1;
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = PROVIDER_NODE;
+    mp.to = LEARNER_NODE;
+    mp.channel = 0;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &done);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+}
+
 // The same listing request twice queues one listing, not two: the pages already queued for this
 // requester and window answer the repeat.
 void test_repeat_listing_request_queues_one_listing()
@@ -8382,6 +8411,7 @@ void setup()
     RUN_TEST(test_listing_over_255_pages_is_signalled);
     RUN_TEST(test_listing_that_overflows_the_queue_is_signalled);
     RUN_TEST(test_listing_too_large_releases_the_listing_pull);
+    RUN_TEST(test_client_request_done_is_not_a_legacy_refusal);
     RUN_TEST(test_repeat_listing_request_queues_one_listing);
     RUN_TEST(test_advert_flood_is_rate_limited);
     RUN_TEST(test_advert_spends_the_serving_budget);
