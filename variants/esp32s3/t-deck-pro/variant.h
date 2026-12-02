@@ -15,6 +15,7 @@ void tDeckProToggleBacklights();
 #define PIN_EINK_RES (tDeckProIsV11() ? 16 : -1)
 #define PIN_EINK_SCLK 36
 #define PIN_EINK_MOSI 33
+#define SCREEN_PAUSED_MESSAGE "Screen Temporarily Paused\nPress Enter or\nBackspace to resume"
 
 #define I2C_SDA SDA
 #define I2C_SCL SCL

@@ -1357,12 +1357,16 @@ void Screen::setSSLFrames()
 }
 
 #ifdef USE_EINK
+#ifndef SCREEN_PAUSED_MESSAGE
+#define SCREEN_PAUSED_MESSAGE "Screen Paused\nPress key to resume"
+#endif
+
 /// Determine which screensaver frame to use, then set the FrameCallback
 void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
 {
     // Retain specified frame / overlay callback beyond scope of this method
     static FrameCallback screensaverFrame;
-    static OverlayCallback screensaverOverlay;
+    static OverlayCallback screensaverOverlays[] = {NotificationRenderer::drawBannercallback};
 
 #if (defined(HAS_EINK_ASYNCFULL) && defined(USE_EINK_DYNAMICDISPLAY)) ||                                                         \
     (defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS) && !defined(MESHTASTIC_INCLUDE_INKHUD))
@@ -1375,17 +1379,16 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
     if (einkScreensaver != NULL) {
         screensaverFrame = einkScreensaver;
         ui->setFrames(&screensaverFrame, 1);
-
-        // Hide the nav bar before the sleep / shutdown screen is rendered
-        static OverlayCallback screensaverOverlays[] = {NotificationRenderer::drawBannercallback};
-        ui->setOverlays(screensaverOverlays, 1);
     }
 
-    // Else, display the usual "overlay" screensaver
+    // Else, show the "paused" banner over the current frame
     else {
-        screensaverOverlay = graphics::UIRenderer::drawScreensaverOverlay;
-        ui->setOverlays(&screensaverOverlay, 1);
+        showSimpleBanner(SCREEN_PAUSED_MESSAGE, 0);
     }
+
+    // Banner only: hide the nav bar before the screensaver is rendered
+    ui->setOverlays(screensaverOverlays, 1);
+    EINK_ADD_FRAMEFLAG(dispdev, COSMETIC); // Full refresh for screensaver; overrides the banner's DEMAND_FAST
 
     // Request new frame, ASAP
     setFastFramerate();
@@ -1406,7 +1409,9 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
 #endif
 
     // Prepare now for next frame, shown when display wakes
-    ui->setOverlays(NULL, 0);  // Clear overlay
+    if (einkScreensaver == NULL)
+        NotificationRenderer::resetBanner(); // Don't carry the "paused" banner onto the woken screen
+    ui->setOverlays(NULL, 0);                // Clear overlay
     setFrames(FOCUS_PRESERVE); // Return to normal display updates, showing same frame as before screensaver, ideally
 
     // Pick a refresh method, for when display wakes

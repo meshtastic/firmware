@@ -1658,57 +1658,6 @@ void UIRenderer::drawDeepSleepFrame(OLEDDisplay *display, OLEDDisplayUiState *st
     // Display displayStr on the screen
     graphics::UIRenderer::drawIconScreen("Sleeping", display, state, x, y);
 }
-
-/// Used on eink displays when screen updates are paused
-void UIRenderer::drawScreensaverOverlay(OLEDDisplay *display, OLEDDisplayUiState *state)
-{
-    LOG_DEBUG("Draw screensaver overlay");
-
-    EINK_ADD_FRAMEFLAG(display, COSMETIC); // Full refresh for screensaver
-
-    // Config
-    display->setFont(FONT_SMALL);
-    display->setTextAlignment(TEXT_ALIGN_LEFT);
-    const char *pauseText = "Screen Paused";
-    const char *idText = owner.short_name;
-    const bool useId = (idText && idText[0]);
-    constexpr uint8_t padding = 2;
-    constexpr uint8_t dividerGap = 1;
-
-    // Text widths
-    const uint16_t idTextWidth = useId ? UIRenderer::measureStringWithEmotes(display, idText) : 0;
-    const uint16_t pauseTextWidth = display->getStringWidth(pauseText, strlen(pauseText));
-    const uint16_t boxWidth = padding + (useId ? idTextWidth + padding : 0) + pauseTextWidth + padding;
-    const uint16_t boxHeight = FONT_HEIGHT_SMALL + (padding * 2);
-
-    // Flush with bottom
-    const int16_t boxLeft = (display->width() / 2) - (boxWidth / 2);
-    const int16_t boxTop = display->height() - boxHeight;
-    const int16_t boxBottom = display->height() - 1;
-    const int16_t idTextLeft = boxLeft + padding;
-    const int16_t idTextTop = boxTop + padding;
-    const int16_t pauseTextLeft = boxLeft + (useId ? idTextWidth + (padding * 2) : 0) + padding;
-    const int16_t pauseTextTop = boxTop + padding;
-    const int16_t dividerX = boxLeft + padding + idTextWidth + padding;
-    const int16_t dividerTop = boxTop + dividerGap;
-    const int16_t dividerBottom = boxBottom - dividerGap;
-
-    // Draw: box
-    display->setColor(EINK_WHITE);
-    display->fillRect(boxLeft, boxTop, boxWidth, boxHeight);
-    display->setColor(EINK_BLACK);
-    display->drawRect(boxLeft, boxTop, boxWidth, boxHeight);
-
-    // Draw: text
-    if (useId)
-        UIRenderer::drawStringWithEmotes(display, idTextLeft, idTextTop, idText, FONT_HEIGHT_SMALL, 1, false);
-    display->drawString(pauseTextLeft, pauseTextTop, pauseText);
-    display->drawString(pauseTextLeft + 1, pauseTextTop, pauseText); // Faux bold
-
-    // Draw: divider
-    if (useId)
-        display->drawLine(dividerX, dividerTop, dividerX, dividerBottom);
-}
 #endif
 
 /**

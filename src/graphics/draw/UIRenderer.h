@@ -87,9 +87,6 @@ class UIRenderer
 #ifdef USE_EINK
     /// Used on eink displays while in deep sleep
     static void drawDeepSleepFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
-
-    /// Used on eink displays when screen updates are paused
-    static void drawScreensaverOverlay(OLEDDisplay *display, OLEDDisplayUiState *state);
 #endif
 
     static std::string drawTimeDelta(uint32_t days, uint32_t hours, uint32_t minutes, uint32_t seconds);
