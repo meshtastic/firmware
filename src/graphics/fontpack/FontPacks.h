@@ -1,0 +1,98 @@
+#pragma once
+
+#include "configuration.h"
+
+// Font packs: glyphs for the code points the built-in fonts don't have (CJK, ...), installed at run time as .mfp files
+// (see https://github.com/Kongduino/MeshtasticFontPacks). Set MESHTASTIC_EXCLUDE_FONTPACKS to leave them out.
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_FONTPACKS
+#include "FSCommon.h"
+#ifdef FSCom
+#define HAS_FONTPACKS 1
+#endif
+#endif
+#ifndef HAS_FONTPACKS
+#define HAS_FONTPACKS 0
+#endif
+
+#if HAS_FONTPACKS
+
+#include <OLEDDisplay.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace graphics
+{
+namespace FontPacks
+{
+
+/// Where the packs are installed
+constexpr const char *kFontDir = "/fonts";
+
+/// True when at least one valid pack is installed. The first call loads the packs from kFontDir.
+bool available();
+
+/// Drops the loaded packs; they are loaded again at their next use
+void reload();
+
+/// Asks for a reload at the next use of the packs, from any thread
+void requestReload();
+
+/// True for a path where a pack is installed: kFontDir/<name>.mfp
+bool isPackPath(const char *path);
+
+/// Starts receiving a pack for packPath (a file transfer) into a partial file. False: refused
+bool beginReceive(const char *packPath);
+
+/// Stores the next bytes of the pack being received
+bool receive(const uint8_t *data, uint32_t len);
+
+/// Ends the transfer: checks the pack (structure and CRC), then puts it in place of the pack of that name, which can be
+/// in use. False: refused, nothing changed
+bool endReceive();
+
+/// Abandons the pack being received
+void abortReceive();
+
+/// Removes an installed pack, which can be in use. Any thread except the screen's
+bool remove(const char *packPath);
+
+/// Removes every installed pack, which can be in use. Returns how many were removed. Any thread except the screen's
+int removeAll();
+
+/// True when the built-in fonts draw this code point themselves (ASCII, Latin-1, and the script of a language build
+/// such as OLED_RU); the packs are only used for the others
+bool builtinCovers(uint32_t cp);
+
+/// True when a code point is drawn from the packs: packs are installed and the built-in fonts don't have it
+inline bool handles(uint32_t cp)
+{
+    return !builtinCovers(cp) && available();
+}
+
+/// True when an installed pack has a glyph for the code point
+bool hasGlyph(uint32_t cp);
+
+/// True when the code point is drawn as itself, by the built-in fonts or a pack (not as a box)
+inline bool canDraw(uint32_t cp)
+{
+    return builtinCovers(cp) || hasGlyph(cp);
+}
+
+/// The pixels a code point takes on the line: its glyph's advance, or the width of the box drawn when no pack has it
+int advance(uint32_t cp);
+
+/// Draws a code point on a line of text whose top is y and height fontHeight (a box when no pack has it).
+/// Returns the advance.
+int draw(OLEDDisplay *display, int x, int y, int fontHeight, uint32_t cp);
+
+/// The line height of the packs (the tallest), 0 when none is installed
+int lineHeight();
+
+/// Decodes the UTF-8 character at s (at most len bytes): its code point, and its length in charLen. An invalid
+/// sequence gives U+FFFD and a length of 1.
+uint32_t decodeUtf8(const char *s, size_t len, size_t &charLen);
+
+} // namespace FontPacks
+} // namespace graphics
+
+#endif
