@@ -700,6 +700,8 @@ assert "a value outside the converter's range is refused" 1 peripheral-wires-out
 	"MAX31865.Wires must be 2-4"
 assert "an SPI peripheral without a spidev is refused" 1 peripheral-no-spidev.yaml check \
 	"MAX31865 has no spidev"
+assert "a peripheral on the display's spidev is refused" 1 peripheral-spidev-on-display.yaml check \
+	"MAX31865.spidev /dev/spidev1.0 is also used by Display"
 assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
 	"LIS3DH.INT1 is GPIO 16"
 
@@ -724,6 +726,25 @@ assert "an RTD module in the other IO extension slot gets its own spidev" 0 wisb
 	"I2CDevice: /dev/i2c-1"
 assert "the resolved RTD placement passes the check" 0 wisblock/rak6421-rtd-slot2.yaml check \
 	"Configuration looks good."
+assert "a placement sets a module's wire count" 0 wisblock/rak6421-rtd-wires-4.yaml yaml \
+	"spidev: spidev0.1" \
+	"Wires: 4" \
+	"!Wires: 3" \
+	"pin: 18"
+assert "a placement with a wire count passes the check" 0 wisblock/rak6421-rtd-wires-4.yaml check \
+	"Configuration looks good."
+assert "a placement cannot set a slot-wired line or an unknown setting" 1 wisblock/rak6421-setting-wired-by-slot.yaml check \
+	"WisBlock.Slots.IOExtSlot2.MAX31865.DRDY is wired by the slot and cannot be set here" \
+	"WisBlock.Slots.IOExtSlot2.MAX31865.Bias: the module has no such setting" \
+	"WisBlock.Slots.IOExtSlot2.LIS3DH: the module has no LIS3DH settings"
+assert "a module name with a path in it is refused" 1 wisblock/rak6421-module-path.yaml check \
+	"WisBlock.Slots.IOExtSlot1 '../wisblock/module-rak13300' is not a name" \
+	"!could not be read"
+assert "a placement with every slot commented out is flagged" 0 wisblock/rak6421-no-slots.yaml check \
+	"WisBlock.Slots places no module"
+assert "two WisBlock placements are refused" 1 wisblock/rak6421-two-placements/config.yaml check \
+	"WisBlock is set in" \
+	"keep one placement"
 assert "a sensor module reserves its interrupt lines" 0 wisblock/rak6421-rak1904-slot-a.yaml yaml \
 	"LIS3DH:" \
 	"INT1:" \

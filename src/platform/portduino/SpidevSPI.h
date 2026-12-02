@@ -19,6 +19,7 @@ class SpidevSPI : public HardwareSPI
     uint8_t transfer(uint8_t data) override;
     void transfer(void *buf, size_t count) override;
     void transfer(void *out, void *in, size_t count) override;
+    uint16_t transfer16(uint16_t data) override;
 
     bool isOpen() const { return fd >= 0; }
     bool takeError();
@@ -28,6 +29,7 @@ class SpidevSPI : public HardwareSPI
     int fd = -1;
     uint32_t speed = 1000000;
     bool inTransaction = false;
+    bool lsbFirst = false;
     bool failed = false;
 
     void xfer(const void *out, void *in, size_t count);

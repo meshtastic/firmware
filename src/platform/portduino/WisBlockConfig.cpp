@@ -78,6 +78,36 @@ bool isNumber(const std::string &s)
     return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
 }
 
+bool isName(const std::string &s)
+{
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isalnum(c) || c == '-'; });
+}
+
+bool checkName(const std::string &what, const std::string &name)
+{
+    if (isName(name))
+        return true;
+    error(what + " '" + name + "' is not a name; use letters, digits and -");
+    return false;
+}
+
+bool mentionsSignal(const YAML::Node &node, const YAML::Node &slot)
+{
+    if (node.IsScalar()) {
+        const std::string s = node.as<std::string>("");
+        return !kSlotMetaKeys.count(s) && slot[s];
+    }
+    if (node.IsSequence())
+        for (const auto &item : node)
+            if (mentionsSignal(item, slot))
+                return true;
+    if (node.IsMap())
+        for (const auto &entry : node)
+            if (mentionsSignal(entry.second, slot))
+                return true;
+    return false;
+}
+
 struct Signal {
     enum Kind { kMissing, kUnconnected, kInvalid, kGpio, kPath, kNamedNet } kind = kMissing;
     YAML::Node value;
@@ -103,7 +133,9 @@ class Resolver
     YAML::Node substitute(const YAML::Node &node, const YAML::Node &slot, const std::string &slotName, const std::string &owner,
                           bool &drop);
     void mergeSection(const std::string &section, const YAML::Node &body, const std::string &owner);
-    void placeModule(const YAML::Node &carrierSlots, const std::string &slotName, const std::string &moduleName);
+    void placeModule(const YAML::Node &carrierSlots, const std::string &slotName, const YAML::Node &placed);
+    bool overridesFit(const YAML::Node &module, const YAML::Node &slot, const std::map<std::string, YAML::Node> &overrides,
+                      const std::string &where);
 };
 
 bool Resolver::isBridgeChoice(const YAML::Node &node) const
@@ -272,8 +304,56 @@ void Resolver::mergeSection(const std::string &section, const YAML::Node &body, 
     }
 }
 
-void Resolver::placeModule(const YAML::Node &carrierSlots, const std::string &slotName, const std::string &moduleName)
+bool Resolver::overridesFit(const YAML::Node &module, const YAML::Node &slot, const std::map<std::string, YAML::Node> &overrides,
+                            const std::string &where)
 {
+    bool fit = true;
+    for (const auto &entry : overrides) {
+        const std::string &section = entry.first;
+        const YAML::Node body = module[section];
+        if (section == "Meta" || section == "WisBlock" || !body || !body.IsMap()) {
+            error(where + "." + section + ": the module has no " + section + " settings");
+            fit = false;
+            continue;
+        }
+        if (!entry.second.IsMap()) {
+            error(where + "." + section + " must map settings to values");
+            fit = false;
+            continue;
+        }
+        for (const auto &setting : entry.second) {
+            const std::string key = setting.first.as<std::string>("");
+            if (!body[key]) {
+                error(where + "." + section + "." + key + ": the module has no such setting");
+                fit = false;
+            } else if (mentionsSignal(body[key], slot)) {
+                error(where + "." + section + "." + key + " is wired by the slot and cannot be set here");
+                fit = false;
+            }
+        }
+    }
+    return fit;
+}
+
+void Resolver::placeModule(const YAML::Node &carrierSlots, const std::string &slotName, const YAML::Node &placed)
+{
+    const std::string where = "WisBlock.Slots." + slotName;
+    std::map<std::string, YAML::Node> overrides;
+    std::string moduleName;
+    if (placed.IsScalar()) {
+        moduleName = placed.as<std::string>("");
+    } else if (placed.IsMap() && placed["Module"] && placed["Module"].IsScalar()) {
+        moduleName = placed["Module"].as<std::string>("");
+        for (const auto &entry : placed)
+            if (entry.first.as<std::string>("") != "Module")
+                overrides[entry.first.as<std::string>("")] = entry.second;
+    } else {
+        error(where + " must name a module, or be a map with a Module key");
+        return;
+    }
+    if (!checkName(where, moduleName))
+        return;
+
     const YAML::Node slot = carrierSlots[slotName];
     if (!slot || !slot.IsMap()) {
         error("slot '" + slotName + "' does not exist on this carrier");
@@ -293,6 +373,8 @@ void Resolver::placeModule(const YAML::Node &carrierSlots, const std::string &sl
               ", but " + slotName + " is a " + slotType + " slot");
         return;
     }
+    if (!overridesFit(module, slot, overrides, where))
+        return;
 
     for (const auto &entry : module) {
         const std::string section = entry.first.as<std::string>("");
@@ -300,6 +382,10 @@ void Resolver::placeModule(const YAML::Node &carrierSlots, const std::string &sl
             continue;
         bool drop = false;
         YAML::Node body = substitute(entry.second, slot, slotName, owner, drop);
+        const auto overridden = overrides.find(section);
+        if (overridden != overrides.end() && body.IsMap())
+            for (const auto &setting : overridden->second)
+                body[setting.first.as<std::string>("")] = YAML::Clone(setting.second);
         if (!drop)
             mergeSection(section, body, owner + " in " + slotName);
     }
@@ -318,6 +404,10 @@ bool Resolver::run()
         error("WisBlock.Host is not set");
         return false;
     }
+    const bool carrierNamed = checkName("WisBlock.Carrier", carrierName);
+    const bool hostNamed = checkName("WisBlock.Host", hostName);
+    if (!carrierNamed || !hostNamed)
+        return false;
 
     YAML::Node carrier;
     const std::string path = joinPath(portduino_config.available_directory, "wisblock/carrier-" + lower(carrierName) + ".yaml");
@@ -357,8 +447,14 @@ bool Resolver::run()
     }
 
     const YAML::Node carrierSlots = carrier["Carrier"]["Slots"];
-    for (const auto &entry : placement["Slots"])
-        placeModule(carrierSlots, entry.first.as<std::string>(""), entry.second.as<std::string>(""));
+    const YAML::Node slots = placement["Slots"];
+    if (slots && !slots.IsNull() && !slots.IsMap())
+        error("WisBlock.Slots must map slot names to modules");
+    else if (!slots || slots.size() == 0)
+        warn("WisBlock.Slots places no module");
+    else
+        for (const auto &entry : slots)
+            placeModule(carrierSlots, entry.first.as<std::string>(""), entry.second);
 
     for (const auto &use : uses) {
         if (use.second.size() < 2)
@@ -401,7 +497,7 @@ void wisblockNoteFile(const YAML::Node &doc, const std::string &file)
     if (!doc["WisBlock"])
         return;
     if (havePlacement && placementFile != file)
-        warn("the WisBlock section in " + file + " replaces the one in " + placementFile);
+        error("WisBlock is set in " + file + " as well as in " + placementFile + "; keep one placement");
     placement = YAML::Clone(doc["WisBlock"]);
     placementFile = file;
     havePlacement = true;

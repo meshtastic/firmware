@@ -131,7 +131,7 @@ std::vector<std::string> peripheralProblems()
             const std::string name = std::string(spec.section) + "." + key.name;
             if (key.kind == PeripheralValue::Spidev && key.required && peripheral.spidev.empty())
                 problems.push_back(std::string(spec.section) + " has no spidev, so meshtasticd cannot reach it");
-            if (key.kind == PeripheralValue::Int && peripheral.ints.count(key.name)) {
+            if (key.kind == PeripheralValue::Int && key.max > key.min && peripheral.ints.count(key.name)) {
                 const int value = peripheral.ints.at(key.name);
                 if (value < key.min || value > key.max)
                     problems.push_back(name + " must be " + std::to_string(key.min) + "-" + std::to_string(key.max));
@@ -144,6 +144,10 @@ std::vector<std::string> peripheralProblems()
                               portduino_config.lora_module != use_transparent && portduino_config.lora_module != use_simradio;
     if (loraOnSpidev)
         spidevOwner[portduino_config.lora_spi_dev] = "Lora";
+    if (portduino_config.displayPanel != no_screen && !portduino_config.display_spi_dev.empty())
+        spidevOwner.emplace(portduino_config.display_spi_dev, "Display");
+    if (portduino_config.touchscreenModule != no_touchscreen && !portduino_config.touchscreen_spi_dev.empty())
+        spidevOwner.emplace(portduino_config.touchscreen_spi_dev, "Touchscreen");
     for (const auto &peripheral : peripherals) {
         const std::string &path = peripheral.second.spidev;
         if (path.empty())

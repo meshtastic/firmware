@@ -15,6 +15,7 @@ WisBlock:
 #    IOExtSlot2: RAK13300
 #    IOExtSlot2: RAK13302
 #    IOExtSlot2: RAK12022
+#    IOExtSlot2: { Module: RAK12022, MAX31865: { Wires: 4 } }
 #    SensorSlotA: RAK1901
 #    SensorSlotA: RAK1904
 #    SensorSlotB: RAK1901

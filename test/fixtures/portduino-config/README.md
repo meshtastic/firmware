@@ -308,6 +308,7 @@ Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the ta
 | `peripheral-no-spidev.yaml`          | MAX31865 without a spidev; refused.                            |
 | `peripheral-ch341-enable-pin.yaml`   | A CH341 radio's Enable_Pins leave GPIO4 to LIS3DH INT1; clean. |
 | `peripheral-spidev-high-bus.yaml`    | MAX31865 on spidev10.0 passes; the 0-9 limit is display-only.  |
+| `peripheral-spidev-on-display.yaml`  | MAX31865 on the display's spidev; refused.                     |
 
 ## WisBlock carrier and modules (`WisBlock`)
 
@@ -329,6 +330,11 @@ files that ship rather than copies, and are run from there.
 | `wisblock/rak6421-bridge-short.yaml`          | SB17 and SB18 both closed on IO5; one error, no extra unconnected warning.   |
 | `wisblock/rak6421-flat-lora-too/config.yaml`  | A flat RAK6421 LoRa config left in `config.d/` next to a placement; refused. |
 | `wisblock/rak6421-lora-next-to-wisblock.yaml` | A `Lora` section in the same file as the placement; refused.                 |
+| `wisblock/rak6421-rtd-wires-4.yaml`           | The placement sets the RAK12022 to 4 wires; clean.                           |
+| `wisblock/rak6421-setting-wired-by-slot.yaml` | A slot-wired line, an unknown setting and an absent section; refused.        |
+| `wisblock/rak6421-module-path.yaml`           | A module name holding a path; refused before any file is read.               |
+| `wisblock/rak6421-no-slots.yaml`              | Every slot commented out; warned.                                            |
+| `wisblock/rak6421-two-placements/`            | A placement in config.yaml and another in config.d; refused.                 |
 
 ## Running these as a normal boot
 
