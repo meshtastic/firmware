@@ -286,7 +286,7 @@ void SfppPuller::endPull(size_t index, const char *result)
         if (pull.listing)
             peerLinks_.noteExchange(pull.peer, 1, pull.rx > 0 ? 1 : 0);
         else // only what the asked peer delivered, out of what no one else filled first
-            peerLinks_.noteExchange(pull.peer, pull.asked - std::min(pull.byOthers, pull.asked), pull.fromPeer);
+            peerLinks_.noteExchange(pull.peer, pull.asked - std::min(pull.notFromPeer, pull.asked), pull.fromPeer);
         host_.notePeerLink(pull.peer);
         if (pull.listing ? pull.rx > 0 : pull.fromPeer > 0)
             ledger_.notePeerServed(pull.peer); // a filed object, not a frame refused after it arrived
@@ -662,7 +662,7 @@ void SfppPuller::noteObjectStored(const uint8_t *root, NodeNum from, pinsketch::
         if (entry.peer == from)
             entry.fromPeer += filled;
         else
-            entry.byOthers += filled;
+            entry.notFromPeer += filled;
         if (before != 0 && entry.ids.empty())
             endPull(i, "complete");
     }
@@ -689,7 +689,7 @@ bool SfppPuller::noteNotHeld(const uint8_t *root, NodeNum peer, const std::vecto
         if (it == pull->ids.end())
             continue;
         pull->ids.erase(it);
-        pull->byOthers++; // not the source's to deliver: its loss sample counts only what it could serve
+        pull->notFromPeer++; // not the source's to deliver: its loss sample counts only what it could serve
         ledger_.notHeld(root, id, peer, nowMs);
     }
     if (pull->ids.empty())

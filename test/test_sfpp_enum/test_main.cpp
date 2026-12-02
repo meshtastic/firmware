@@ -1706,7 +1706,7 @@ void test_oversizedItemRequestIsRefused()
 
 // An object request for a short ID the archive does not hold serves no object; it is answered with a
 // not-held reply naming the ID.
-void test_unknownShortIdRequestServesNothing()
+void test_unknownShortIdRequestIsNotHeld()
 {
     ingestProvider(8);
     buildLearnerFromCopy();
@@ -8386,7 +8386,7 @@ void setup()
     RUN_TEST(test_unresolvableCollisionIsSuppressed);
     RUN_TEST(test_unknownScopeAdvertIsDropped);
     RUN_TEST(test_oversizedItemRequestIsRefused);
-    RUN_TEST(test_unknownShortIdRequestServesNothing);
+    RUN_TEST(test_unknownShortIdRequestIsNotHeld);
     RUN_TEST(test_not_held_reply_precedes_item_frames_in_a_mixed_request);
     RUN_TEST(test_advert_carries_no_root);
     RUN_TEST(test_firstItemFrameDrainsOnNextStep);
