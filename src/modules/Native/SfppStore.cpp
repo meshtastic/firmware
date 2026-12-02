@@ -141,6 +141,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
             res = sqlite3_open(db_path.c_str(), &ppDb);
             if (res != SQLITE_OK)
                 return failOpen("cannot reopen the database");
+            sqlite3_busy_timeout(ppDb, kOpenBusyTimeoutMs);
         }
     }
     char *err = nullptr;
@@ -392,6 +393,7 @@ bool SfppStore::openStore(const uint8_t *derivedRoot, bool haveDerived)
 
     if (!ok)
         return failOpen("cannot prepare the statements");
+    sqlite3_busy_timeout(ppDb, kOpenBusyTimeoutMs);
     // Stamped only once the schema and every statement are known good.
     if (sqlite3_exec(ppDb, ("PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";").c_str(), NULL, NULL, NULL) !=
         SQLITE_OK)
