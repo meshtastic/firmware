@@ -356,6 +356,7 @@ extern struct portduino_config_struct {
     std::string sfpp_db_path = "/var/lib/meshtasticd/";
     bool sfpp_enabled = false;
     sfppmode::Mode sfpp_mode = sfppmode::Mode::Off;
+    bool sfpp_mode_configured = false; // a StoreAndForward section was loaded, so save Mode even for off
     sfpp_steal_port_mode sfpp_steal_port = SFPP_STEAL_PORT_NO;
     bool sfpp_sign_frames = true;
     int sfpp_hops = 3;
@@ -847,7 +848,7 @@ extern struct portduino_config_struct {
         }
 
         // StoreAndForward
-        if (sfpp_enabled) {
+        if (sfpp_enabled || sfpp_mode_configured) {
             out << YAML::Key << "StoreAndForward" << YAML::Value << YAML::BeginMap;
             out << YAML::Key << "Mode" << YAML::Value << sfppmode::name(sfpp_mode);
             out << YAML::Key << "DBPath" << YAML::Value << sfpp_db_path;

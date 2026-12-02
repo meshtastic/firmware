@@ -18,6 +18,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <pb_encode.h>
 #include <string>
 #include <unistd.h>
@@ -124,6 +125,37 @@ bool loadSfppYaml(const std::string &body)
     unlink(path);
     return loaded;
 }
+// Capture the console's stdout/stderr around one call, so a deprecation WARN can be asserted.
+std::string captureLog(const std::function<void()> &body)
+{
+    fflush(stdout);
+    fflush(stderr);
+    const int savedOut = dup(STDOUT_FILENO);
+    const int savedErr = dup(STDERR_FILENO);
+    char path[] = "/tmp/meshtastic-sfpp-log-XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0 || savedOut < 0 || savedErr < 0)
+        return {};
+    dup2(fd, STDOUT_FILENO);
+    dup2(fd, STDERR_FILENO);
+    body();
+    fflush(stdout);
+    fflush(stderr);
+    dup2(savedOut, STDOUT_FILENO);
+    dup2(savedErr, STDERR_FILENO);
+    close(savedOut);
+    close(savedErr);
+    lseek(fd, 0, SEEK_SET);
+    std::string out;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0)
+        out.append(buf, (size_t)n);
+    close(fd);
+    unlink(path);
+    return out;
+}
+
 } // namespace
 
 void setUp(void)
@@ -604,6 +636,86 @@ void test_stealPortAndSignFramesConfig()
     TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
 }
 
+// Each old key that is present warns with the new name; an absent old key is not named. The timing
+// aliases also warn when both names are present, and say the new key wins.
+void test_yaml_old_keys_warn_with_the_new_name()
+{
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    bool loaded = false;
+    std::string log = captureLog([&] {
+        loaded = loadSfppYaml("StoreAndForward:\n  Enabled: true\n  EnumListenOnly: true\n"
+                              "  StealPort: aware\n  EnumInterval: 15\n  EnumDrainMs: 250\n");
+    });
+    TEST_ASSERT_TRUE(loaded);
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "Enabled -> Mode"));
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "EnumListenOnly -> Mode"));
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "StealPort -> Port"));
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "EnumInterval -> AdvertInterval"));
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "EnumDrainMs -> FrameIntervalMs"));
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    log = captureLog([&] { loaded = loadSfppYaml("StoreAndForward:\n  Enabled: false\n"); });
+    TEST_ASSERT_TRUE(loaded);
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "Enabled -> Mode"));
+    TEST_ASSERT_NULL(strstr(log.c_str(), "EnumListenOnly -> Mode"));
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    log = captureLog([&] {
+        loaded = loadSfppYaml("StoreAndForward:\n  Mode: listen\n  AdvertInterval: 7\n  EnumInterval: 99\n"
+                              "  FrameIntervalMs: 111\n  EnumDrainMs: 222\n");
+    });
+    TEST_ASSERT_TRUE(loaded);
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "EnumInterval -> AdvertInterval (new wins)"));
+    TEST_ASSERT_NOT_NULL(strstr(log.c_str(), "EnumDrainMs -> FrameIntervalMs (new wins)"));
+}
+
+// Without a YAML mode, the released module config uses the same mapping as 5.3: an is_server without
+// heartbeat is Collect, with heartbeat is Archive.
+void test_mode_falls_back_to_the_module_config()
+{
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = true;
+    moduleConfig.store_forward.is_server = true;
+    moduleConfig.store_forward.heartbeat = false;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  DBPath: /tmp/\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Collect, portduino_config.sfpp_mode);
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = true;
+    moduleConfig.store_forward.is_server = true;
+    moduleConfig.store_forward.heartbeat = true;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  DBPath: /tmp/\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Archive, portduino_config.sfpp_mode);
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = true;
+    moduleConfig.store_forward.is_server = false;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  DBPath: /tmp/\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Listen, portduino_config.sfpp_mode);
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = false;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  DBPath: /tmp/\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Off, portduino_config.sfpp_mode);
+}
+
+// An explicitly configured Off still saves its StoreAndForward section.
+void test_mode_off_round_trips_through_the_saved_yaml()
+{
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Mode: off\n"));
+    TEST_ASSERT_FALSE(portduino_config.sfpp_enabled);
+    const std::string yaml = portduino_config.emit_yaml();
+    TEST_ASSERT_NOT_NULL(strstr(yaml.c_str(), "StoreAndForward"));
+    TEST_ASSERT_NOT_NULL(strstr(yaml.c_str(), "Mode:"));
+    TEST_ASSERT_TRUE(loadSfppYaml(yaml));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Off, portduino_config.sfpp_mode);
+}
+
 // The mode and the renamed keys parse and write the effective mode back to the released fields. The
 // old booleans and key names still work, and a new key wins when both are present.
 void test_yaml_mode_and_renames()
@@ -703,6 +815,9 @@ void setup()
     RUN_TEST(test_itemBodyMaxSplitsAndReassembles);
     RUN_TEST(test_yaml_item_body_max_does_not_change_the_split);
     RUN_TEST(test_yaml_mode_and_renames);
+    RUN_TEST(test_yaml_old_keys_warn_with_the_new_name);
+    RUN_TEST(test_mode_falls_back_to_the_module_config);
+    RUN_TEST(test_mode_off_round_trips_through_the_saved_yaml);
     RUN_TEST(test_stealPortAndSignFramesConfig);
 
     exit(UNITY_END());

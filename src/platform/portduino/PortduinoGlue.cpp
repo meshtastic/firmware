@@ -1593,11 +1593,14 @@ bool loadConfig(const char *configPath)
 
         if (yamlConfig["StoreAndForward"]) {
             const YAML::Node sfppYaml = yamlConfig["StoreAndForward"];
+            portduino_config.sfpp_mode_configured = true;
             std::string deprecatedKeys;
-            auto noteOldKey = [&deprecatedKeys](const char *oldName, const char *newName) {
+            auto noteOldKey = [&deprecatedKeys](const char *oldName, const char *newName, const char *note = nullptr) {
                 if (!deprecatedKeys.empty())
                     deprecatedKeys += ", ";
                 deprecatedKeys += std::string(oldName) + " -> " + newName;
+                if (note)
+                    deprecatedKeys += std::string(" (") + note + ")";
             };
             auto lower = [](std::string value) {
                 std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)std::tolower(c); });
@@ -1621,15 +1624,16 @@ bool loadConfig(const char *configPath)
                 if (sfppYaml["EnumListenOnly"])
                     noteOldKey("EnumListenOnly", "Mode");
             } else if (sfppYaml["Enabled"] || sfppYaml["EnumListenOnly"]) {
-                noteOldKey("Enabled", "Mode");
-                noteOldKey("EnumListenOnly", "Mode");
+                if (sfppYaml["Enabled"])
+                    noteOldKey("Enabled", "Mode");
+                if (sfppYaml["EnumListenOnly"])
+                    noteOldKey("EnumListenOnly", "Mode");
                 const bool enabled = sfppYaml["Enabled"].as<bool>(false);
                 const bool listenOnly = sfppYaml["EnumListenOnly"].as<bool>(false);
                 mode = !enabled ? sfppmode::Mode::Off : (listenOnly ? sfppmode::Mode::Collect : sfppmode::Mode::Archive);
             } else {
                 const auto &fields = moduleConfig.store_forward;
-                mode =
-                    !fields.enabled ? sfppmode::Mode::Off : (fields.is_server ? sfppmode::Mode::Archive : sfppmode::Mode::Listen);
+                mode = sfppmode::fromConfig(fields.enabled, fields.is_server, fields.heartbeat, true);
             }
             portduino_config.sfpp_mode = mode;
             portduino_config.sfpp_enabled = sfppmode::receives(mode);
@@ -1653,7 +1657,7 @@ bool loadConfig(const char *configPath)
                 else if (value == "both")
                     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
                 if (sfppYaml["StealPort"])
-                    noteOldKey("StealPort", "Port");
+                    noteOldKey("StealPort", "Port", "new wins");
             } else if (sfppYaml["StealPort"]) {
                 noteOldKey("StealPort", "Port");
                 const std::string value = lower(sfppYaml["StealPort"].as<std::string>("no"));
@@ -1671,18 +1675,22 @@ bool loadConfig(const char *configPath)
             else
                 portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
 
+            const bool hasAdvertInterval = (bool)sfppYaml["AdvertInterval"];
             portduino_config.sfpp_enum_interval = sfppYaml["AdvertInterval"].as<uint32_t>(60);
-            if (!sfppYaml["AdvertInterval"] && sfppYaml["EnumInterval"]) {
-                noteOldKey("EnumInterval", "AdvertInterval");
-                portduino_config.sfpp_enum_interval = sfppYaml["EnumInterval"].as<uint32_t>(60);
+            if (sfppYaml["EnumInterval"]) {
+                noteOldKey("EnumInterval", "AdvertInterval", hasAdvertInterval ? "new wins" : nullptr);
+                if (!hasAdvertInterval)
+                    portduino_config.sfpp_enum_interval = sfppYaml["EnumInterval"].as<uint32_t>(60);
             }
             if (portduino_config.sfpp_enum_interval < 1)
                 portduino_config.sfpp_enum_interval = 1;
 
+            const bool hasFrameIntervalMs = (bool)sfppYaml["FrameIntervalMs"];
             portduino_config.sfpp_enum_drain_ms = sfppYaml["FrameIntervalMs"].as<uint32_t>(20000);
-            if (!sfppYaml["FrameIntervalMs"] && sfppYaml["EnumDrainMs"]) {
-                noteOldKey("EnumDrainMs", "FrameIntervalMs");
-                portduino_config.sfpp_enum_drain_ms = sfppYaml["EnumDrainMs"].as<uint32_t>(20000);
+            if (sfppYaml["EnumDrainMs"]) {
+                noteOldKey("EnumDrainMs", "FrameIntervalMs", hasFrameIntervalMs ? "new wins" : nullptr);
+                if (!hasFrameIntervalMs)
+                    portduino_config.sfpp_enum_drain_ms = sfppYaml["EnumDrainMs"].as<uint32_t>(20000);
             }
             if (portduino_config.sfpp_enum_drain_ms < 100)
                 portduino_config.sfpp_enum_drain_ms = 100;
