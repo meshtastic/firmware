@@ -1,0 +1,9 @@
+# ERROR. A RAK14000 e-paper, which WisBlock.Targets limits to MCU builds, in IO extension slot 1.
+# Expect it refused by name.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK14000
