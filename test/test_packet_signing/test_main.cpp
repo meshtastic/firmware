@@ -2599,6 +2599,23 @@ void test_E4_decoded_bad_signature_dropped(void)
     TEST_ASSERT_FALSE(p.xeddsa_signed);
 }
 
+// E5: a Strict unsigned drop increments the hash-only coverage counter; an accepted packet does not.
+void test_E5_strict_unsigned_drop_is_counted(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
+    meshtastic_MeshPacket dropped =
+        makeDecoded(REMOTE_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    const uint32_t before = strictUnsignedDropCount();
+    TEST_ASSERT_FALSE(checkXeddsaReceivePolicy(&dropped));
+    TEST_ASSERT_EQUAL_UINT32(before + 1, strictUnsignedDropCount());
+
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE);
+    meshtastic_MeshPacket accepted =
+        makeDecoded(REMOTE_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    TEST_ASSERT_TRUE(checkXeddsaReceivePolicy(&accepted));
+    TEST_ASSERT_EQUAL_UINT32(before + 1, strictUnsignedDropCount());
+}
+
 // E6: Balanced accepts unsigned unicast from a signer for legacy compatibility.
 void test_E6_decoded_unsigned_unicast_from_signer_accepted(void)
 {
@@ -2901,6 +2918,7 @@ void setup()
     RUN_TEST(test_E2_decoded_unsigned_broadcast_from_nonsigner_accepted);
     RUN_TEST(test_E3_decoded_valid_signature_verified_and_learns_signer);
     RUN_TEST(test_E4_decoded_bad_signature_dropped);
+    RUN_TEST(test_E5_strict_unsigned_drop_is_counted);
     RUN_TEST(test_E6_decoded_unsigned_unicast_from_signer_accepted);
     RUN_TEST(test_E8_decoded_partial_signature_from_signer_dropped);
     RUN_TEST(test_E9_decoded_partial_signature_from_nonsigner_dropped);

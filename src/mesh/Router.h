@@ -313,6 +313,8 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p);
 /** Enforce the configured XEdDSA receive policy. The caller must hold cryptLock.
  * Returns false when the packet must be dropped. */
 bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p);
+/** Packets Strict dropped for lacking a signature since boot; a coverage counter, no payload kept. */
+uint32_t strictUnsignedDropCount();
 #endif
 
 #if !(MESHTASTIC_EXCLUDE_PKI)

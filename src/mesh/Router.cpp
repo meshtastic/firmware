@@ -712,6 +712,13 @@ static NodeInfoBootstrapResult verifyFirstContactNodeInfo(meshtastic_MeshPacket 
     return NodeInfoBootstrapResult::VERIFIED;
 }
 
+static uint32_t strictUnsignedDrops = 0;
+
+uint32_t strictUnsignedDropCount()
+{
+    return strictUnsignedDrops;
+}
+
 /** A NodeInfo verified against a stored key must claim that same key, and the key must hash to the
  * sender's node number as first contact requires. An undecodable or keyless payload has nothing to compare. */
 static bool signedNodeInfoConsistent(const meshtastic_MeshPacket *p, const uint8_t *signerKey)
@@ -790,7 +797,10 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
         // Acks and other routing packets are exempt: an ack carries its own proof (AckProof.h). So is key
         // verification: its bootstrap messages precede any key to sign with, and the security number the
         // users exchange authenticates the handshake.
-        LOG_WARN("Drop unsigned packet from 0x%08x in Strict signature mode", p->from);
+        strictUnsignedDrops++;
+        const uint32_t payloadHash = crc32Buffer(p->decoded.payload.bytes, p->decoded.payload.size);
+        LOG_WARN("Drop unsigned packet from 0x%08x in Strict signature mode channel=%u id=0x%08x portnum=%u hash=0x%08x", p->from,
+                 (unsigned)p->channel, (unsigned)p->id, (unsigned)p->decoded.portnum, (unsigned)payloadHash);
         return false;
     }
     return true;
