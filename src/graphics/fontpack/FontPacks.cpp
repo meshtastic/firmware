@@ -5,7 +5,10 @@
 #include "FSCommon.h"
 #include "SPILock.h"
 #include "concurrency/LockGuard.h"
+#include "concurrency/OSThread.h"
 #include "graphics/fontpack/FileFontStore.h"
+#include "graphics/fontpack/FlashSlots.h"
+#include "graphics/fontpack/RawFlash.h"
 #include "graphics/fontpack/fontpack.h"
 #include <algorithm>
 #include <atomic>
@@ -51,6 +54,12 @@
 namespace graphics
 {
 
+/// Boards that keep their packs in a raw storage define their own fontPackFlash() (QspiRawFlash.cpp...)
+__attribute__((weak)) RawFlash *fontPackFlash()
+{
+    return nullptr;
+}
+
 namespace FontPacks
 {
 
@@ -88,7 +97,7 @@ size_t usedFsBytes()
 }
 
 struct Pack {
-    std::unique_ptr<FontStore> store; // the pack's file
+    std::unique_ptr<FontStore> store; // a file, or a flash slot
     fp_pack pack = {};
     uint8_t *metrics = nullptr; // the pack's metrics table in RAM, when small enough
     uint8_t *index = nullptr;   // the pack's lookup index in RAM, when small enough
@@ -186,6 +195,38 @@ bool endsWith(const char *s, const char *suffix)
     return n >= m && strcasecmp(s + n - m, suffix) == 0;
 }
 
+/// The board's flash slots, when it keeps its packs in a raw storage (FONTPACK_FLASH_SLOTS)
+FlashSlots *slots()
+{
+#if defined(FONTPACK_FLASH_SLOTS)
+    if (!fontPackFlash() || !fontPackFlash()->present())
+        return nullptr;
+    static FlashSlots s(*fontPackFlash(), FONTPACK_FLASH_BASE, FONTPACK_FLASH_SLOT_SIZE, FONTPACK_FLASH_SLOTS);
+    return &s;
+#else
+    return nullptr;
+#endif
+}
+
+// When the flash was last used (0: idle); FlashIdle lets it power down after 2 s
+std::atomic<uint32_t> lastFlashUse{0};
+
+void touchFlash()
+{
+    if (slots())
+        lastFlashUse = millis() | 1;
+}
+
+class FlashIdle : public concurrency::OSThread
+{
+  public:
+    FlashIdle() : OSThread("FontPackFlash") {}
+
+  protected:
+    int32_t runOnce() override;
+};
+FlashIdle *flashIdle = nullptr;
+
 /// Adds a pack to the packs in use. Pack lock held
 void addPack(std::unique_ptr<FontStore> store, const char *label)
 {
@@ -263,6 +304,22 @@ void loadPacks()
     free(cache);
     cache = nullptr;
 
+    // Packs in the board's flash slots (the newest of a name)
+    if (FlashSlots *s = slots()) {
+        touchFlash();
+        if (!flashIdle)
+            flashIdle = new FlashIdle();
+        for (int i = 0; i < s->count(); i++) {
+            FlashSlots::Info in;
+            if (!s->info(i, in) || s->find(in.name) != i || !endsWith(in.name, ".mfp"))
+                continue;
+            char label[80];
+            snprintf(label, sizeof(label), "slot %d (%s)", i, in.name);
+            addPack(std::unique_ptr<FontStore>(new SlotFontStore(s->device(), s->packAddr(i), in.size)), label);
+        }
+    }
+
+    // Packs in kFontDir
     // More names than packs: a pack that can't be opened leaves its place to the next
     constexpr int kMaxListed = FONTPACK_MAX_PACKS * 2;
     char names[kMaxListed][kListedName + 1];
@@ -327,6 +384,7 @@ CacheEntry &lookup(uint32_t cp)
     CacheEntry &e = (lookups - set[0].lastUsed >= lookups - set[1].lastUsed) ? set[0] : set[1];
     clearEntry(e, cp);
     e.lastUsed = lookups;
+    touchFlash();
     readFailed = false;
     for (int i = 0; i < packCount; i++) {
         if (fp_find(&packs[i]->pack, cp, &e.glyph)) {
@@ -416,12 +474,20 @@ namespace
 {
 
 // The pack being received (beginReceive() to endReceive())
-bool receiving = false;
+enum class Rx { None, File, Slot };
+Rx rx = Rx::None;
 char rxPackPath[80];
 char rxPartPath[88];
 File rxFile;
+int rxSlot = -1;
 uint32_t rxSize = 0;
-uint32_t rxRoom = UINT32_MAX; // the bytes the pack may take (free space minus the reserve)
+uint32_t rxRoom = UINT32_MAX; // file packs: the bytes the pack may take (free space minus the reserve)
+
+const char *baseName(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
 
 /// Checks the pack in a store (structure and CRC)
 fp_result checkPack(FontStore &store, const char *label)
@@ -435,7 +501,7 @@ fp_result checkPack(FontStore &store, const char *label)
     return r;
 }
 
-/// A received pack: checks the partial file, then puts it in place of the pack of that name
+/// A received file pack: checks the partial file, then puts it in place of the pack of that name
 bool installFile()
 {
     {
@@ -478,6 +544,30 @@ bool installFile()
     return ok;
 }
 
+/// A received slot pack: checks it in the flash, then makes it valid and frees the older pack of that name
+bool installSlot()
+{
+    FlashSlots *s = slots();
+    concurrency::LockGuard g(&packLock());
+    touchFlash();
+    char label[80];
+    snprintf(label, sizeof(label), "slot %d", rxSlot);
+    SlotFontStore store(s->device(), s->packAddr(rxSlot), rxSize);
+    if (checkPack(store, label) != FP_OK)
+        return false; // the slot stays without a header: free
+    closePacks();
+    const char *name = baseName(rxPackPath);
+    const int old = s->find(name);
+    if (!s->commit(rxSlot, name, rxSize)) {
+        LOG_WARN("FontPacks: slot %d header not written", rxSlot);
+        return false;
+    }
+    if (old >= 0 && old != rxSlot)
+        s->clear(old);
+    LOG_INFO("FontPacks: %s installed in slot %d (%u bytes)", name, rxSlot, (unsigned)rxSize);
+    return true;
+}
+
 } // namespace
 
 bool beginReceive(const char *packPath)
@@ -485,6 +575,20 @@ bool beginReceive(const char *packPath)
     abortReceive();
     snprintf(rxPackPath, sizeof(rxPackPath), "%s", packPath);
     rxSize = 0;
+    if (FlashSlots *s = slots()) {
+        concurrency::LockGuard g(&packLock());
+        touchFlash();
+        rxSlot = s->findFree();
+        if (rxSlot < 0) {
+            LOG_WARN("FontPacks: no free slot for %s: remove a pack first", packPath);
+            return false;
+        }
+        if (!s->begin(rxSlot))
+            return false;
+        rx = Rx::Slot;
+        LOG_INFO("FontPacks: receiving %s into slot %d", packPath, rxSlot);
+        return true;
+    }
     snprintf(rxPartPath, sizeof(rxPartPath), "%s.part", packPath);
     concurrency::LockGuard s(spiLock);
     if (!FSCom.exists(kFontDir))
@@ -506,21 +610,23 @@ bool beginReceive(const char *packPath)
     rxFile = FSCom.open(rxPartPath, FILE_O_WRITE);
     if (!rxFile)
         return false;
-    receiving = true;
+    rx = Rx::File;
     return true;
 }
 
 bool receive(const uint8_t *data, uint32_t len)
 {
-    if (!receiving)
-        return false;
-    if (rxSize + len > rxRoom) {
-        LOG_WARN("FontPacks: %s doesn't fit: remove a pack first (%u bytes kept free for the device)", rxPackPath,
-                 (unsigned)FONTPACK_FS_RESERVE);
-        return false;
-    }
-    bool ok;
-    {
+    bool ok = false;
+    if (rx == Rx::Slot) {
+        concurrency::LockGuard g(&packLock());
+        touchFlash();
+        ok = slots()->write(rxSlot, rxSize, data, len);
+    } else if (rx == Rx::File) {
+        if (rxSize + len > rxRoom) {
+            LOG_WARN("FontPacks: %s doesn't fit: remove a pack first (%u bytes kept free for the device)", rxPackPath,
+                     (unsigned)FONTPACK_FS_RESERVE);
+            return false;
+        }
         concurrency::LockGuard s(spiLock);
         ok = rxFile.write(data, len) == len;
     }
@@ -532,7 +638,9 @@ bool receive(const uint8_t *data, uint32_t len)
 bool endReceive()
 {
     bool ok = false;
-    if (receiving) {
+    if (rx == Rx::Slot) {
+        ok = installSlot();
+    } else if (rx == Rx::File) {
         {
             concurrency::LockGuard s(spiLock);
             rxFile.flush();
@@ -540,20 +648,21 @@ bool endReceive()
         }
         ok = installFile();
     }
-    receiving = false;
+    rx = Rx::None;
     return ok;
 }
 
 void abortReceive()
 {
-    if (receiving) {
+    if (rx == Rx::File) {
         concurrency::LockGuard s(spiLock);
         rxFile.close();
         FSCom.remove(rxPartPath);
     }
-    if (receiving)
+    // A slot without a header is free: nothing to undo
+    if (rx != Rx::None)
         LOG_INFO("FontPacks: receiving %s abandoned", rxPackPath);
-    receiving = false;
+    rx = Rx::None;
 }
 
 bool remove(const char *packPath)
@@ -561,6 +670,14 @@ bool remove(const char *packPath)
     concurrency::LockGuard g(&packLock());
     closePacks();
     bool ok = false;
+    if (FlashSlots *s = slots()) {
+        touchFlash();
+        for (int i = 0; i < s->count(); i++) {
+            FlashSlots::Info in;
+            if (s->info(i, in) && strcmp(in.name, baseName(packPath)) == 0)
+                ok = s->clear(i) || ok;
+        }
+    }
     {
         concurrency::LockGuard s(spiLock);
         if (FSCom.exists(packPath))
@@ -575,6 +692,14 @@ int removeAll()
     concurrency::LockGuard g(&packLock());
     closePacks();
     int removed = 0;
+    if (FlashSlots *s = slots()) {
+        touchFlash();
+        for (int i = 0; i < s->count(); i++) {
+            FlashSlots::Info in;
+            if (s->info(i, in) && endsWith(in.name, ".mfp") && s->clear(i))
+                removed++;
+        }
+    }
     {
         concurrency::LockGuard s(spiLock);
         // A few names at a time, until none is left (or none of them can be removed)
@@ -600,6 +725,21 @@ int removeAll()
     LOG_INFO("FontPacks: %d packs removed", removed);
     return removed;
 }
+
+namespace
+{
+int32_t FlashIdle::runOnce()
+{
+    const uint32_t used = lastFlashUse;
+    if (used && millis() - used > 2000 && rx == Rx::None) {
+        concurrency::LockGuard g(&packLock());
+        if (fontPackFlash())
+            fontPackFlash()->idle();
+        lastFlashUse = 0;
+    }
+    return 1000;
+}
+} // namespace
 
 // The characters the locale's built-in font draws: those Screen.h's customFontTableLookup maps, no more (the others it
 // drops, and a pack may hold them)
