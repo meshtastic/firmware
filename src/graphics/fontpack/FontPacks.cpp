@@ -24,9 +24,13 @@
 #ifndef FONTPACK_MAX_PACKS
 #define FONTPACK_MAX_PACKS 4
 #endif
-// Glyphs kept in RAM (direct-mapped by code point), and the largest bitmap a cache entry holds (32 bytes: 16x16)
+// Glyphs kept in RAM (two ways per set, by code point): enough for a screen of text, in PSRAM when the board has it. The
+// largest bitmap a cache entry holds (32 bytes: 16x16)
 #ifndef FONTPACK_CACHE_SIZE
 #define FONTPACK_CACHE_SIZE 64
+#endif
+#ifndef FONTPACK_CACHE_SIZE_PSRAM
+#define FONTPACK_CACHE_SIZE_PSRAM 1024
 #endif
 #ifndef FONTPACK_CACHE_BITMAP
 #define FONTPACK_CACHE_BITMAP 32
@@ -35,6 +39,11 @@
 // the pack
 #ifndef FONTPACK_MAX_METRICS_RAM
 #define FONTPACK_MAX_METRICS_RAM 4096
+#endif
+// A pack's lookup index (fp_load_index: about 2 KB for a CJK pack) is kept in RAM up to this size: a lookup then reads
+// the pack 2 or 3 times instead of about 20
+#ifndef FONTPACK_MAX_INDEX_RAM
+#define FONTPACK_MAX_INDEX_RAM 4096
 #endif
 // Larger glyphs are read on demand into a stack buffer this size (48x48); glyphs larger still are drawn as a box
 #define FONTPACK_MAX_BITMAP 288
@@ -82,13 +91,19 @@ struct Pack {
     std::unique_ptr<FontStore> store; // the pack's file
     fp_pack pack;
     uint8_t *metrics = nullptr; // the pack's metrics table in RAM, when small enough
-    ~Pack() { free(metrics); }
+    uint8_t *index = nullptr;   // the pack's lookup index in RAM, when small enough
+    ~Pack()
+    {
+        free(metrics);
+        free(index);
+    }
 };
 
 // Plain data: the cache is allocated with calloc (a failed allocation must not abort the device)
 struct CacheEntry {
-    uint32_t cp;      // UINT32_MAX: empty
-    int8_t packIndex; // -1: no pack has this code point
+    uint32_t cp;       // UINT32_MAX: empty
+    uint32_t lastUsed; // the lookup that last used it: of the two entries of a set, the older one is replaced
+    int8_t packIndex;  // -1: no pack has this code point
     bool bitmapCached;
     fp_glyph glyph;
     uint8_t bitmap[FONTPACK_CACHE_BITMAP];
@@ -116,6 +131,8 @@ std::atomic<bool> reloadRequested{false};
 int maxLineHeight = 0;
 // Allocated only when a pack is installed: no RAM is used otherwise
 CacheEntry *cache = nullptr;
+int cacheSets = 0;    // two entries each
+uint32_t lookups = 0; // the lookup clock (CacheEntry::lastUsed)
 
 // Set when a store read fails: a lookup that saw one isn't cached (the glyph may well exist)
 bool readFailed = false;
@@ -172,7 +189,7 @@ void addPack(std::unique_ptr<FontStore> store, const char *label)
         LOG_WARN("FontPacks: %s not used: %s", label, resultName(r));
         return;
     }
-    // Each lookup adds up the metrics of up to 63 glyphs: from RAM, not from the store, when it can
+    // Each lookup adds up the metrics of up to 63 glyphs, and searches the ranges: from RAM, not from the store, when it can
     const uint32_t metricsSize = fp_metrics_size(&p->pack);
     if (metricsSize <= FONTPACK_MAX_METRICS_RAM) {
         p->metrics = static_cast<uint8_t *>(malloc(metricsSize));
@@ -181,8 +198,16 @@ void addPack(std::unique_ptr<FontStore> store, const char *label)
             p->metrics = nullptr;
         }
     }
-    LOG_INFO("FontPacks: %s: %u glyphs, %u px lines, metrics %s", label, (unsigned)p->pack.glyph_count,
-             (unsigned)p->pack.line_height, p->metrics ? "in RAM" : "read from the pack");
+    const uint32_t indexSize = fp_index_size(&p->pack);
+    if (indexSize <= FONTPACK_MAX_INDEX_RAM) {
+        p->index = static_cast<uint8_t *>(malloc(indexSize));
+        if (p->index && !fp_load_index(&p->pack, p->index, indexSize)) {
+            free(p->index);
+            p->index = nullptr;
+        }
+    }
+    LOG_INFO("FontPacks: %s: %u glyphs, %u px lines, metrics %s, index %s", label, (unsigned)p->pack.glyph_count,
+             (unsigned)p->pack.line_height, p->metrics ? "in RAM" : "read from the pack", p->index ? "in RAM" : "not loaded");
     if (p->pack.line_height > maxLineHeight)
         maxLineHeight = p->pack.line_height;
     packs[packCount++] = std::move(p);
@@ -224,7 +249,15 @@ void loadPacks()
         LOG_DEBUG("FontPacks: none installed");
         return;
     }
-    cache = static_cast<CacheEntry *>(calloc(FONTPACK_CACHE_SIZE, sizeof(CacheEntry)));
+    int entries = FONTPACK_CACHE_SIZE;
+#if defined(ARCH_ESP32) && defined(BOARD_HAS_PSRAM)
+    entries = FONTPACK_CACHE_SIZE_PSRAM;
+    cache = static_cast<CacheEntry *>(ps_calloc(entries, sizeof(CacheEntry)));
+    if (!cache)
+        entries = FONTPACK_CACHE_SIZE;
+#endif
+    if (!cache)
+        cache = static_cast<CacheEntry *>(calloc(entries, sizeof(CacheEntry)));
     if (!cache) {
         LOG_WARN("FontPacks: no memory for the glyph cache, packs not used");
         for (auto &p : packs)
@@ -233,17 +266,25 @@ void loadPacks()
         maxLineHeight = 0;
         return;
     }
-    for (int i = 0; i < FONTPACK_CACHE_SIZE; i++)
+    cacheSets = entries / 2;
+    for (int i = 0; i < cacheSets * 2; i++)
         clearEntry(cache[i], UINT32_MAX);
 }
 
 /// The cache entry of a code point, looked up in the packs (in the order they were loaded) when it isn't cached
 CacheEntry &lookup(uint32_t cp)
 {
-    CacheEntry &e = cache[cp % FONTPACK_CACHE_SIZE];
-    if (e.cp == cp)
-        return e;
+    CacheEntry *set = &cache[(cp % cacheSets) * 2];
+    lookups++;
+    for (int w = 0; w < 2; w++) {
+        if (set[w].cp == cp) {
+            set[w].lastUsed = lookups;
+            return set[w];
+        }
+    }
+    CacheEntry &e = (lookups - set[0].lastUsed >= lookups - set[1].lastUsed) ? set[0] : set[1];
     clearEntry(e, cp);
+    e.lastUsed = lookups;
     readFailed = false;
     for (int i = 0; i < packCount; i++) {
         if (fp_find(&packs[i]->pack, cp, &e.glyph)) {
@@ -276,6 +317,7 @@ void closePacks()
     maxLineHeight = 0;
     free(cache);
     cache = nullptr;
+    cacheSets = 0;
     loaded = false;
 }
 

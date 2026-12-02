@@ -119,6 +119,47 @@ bool fp_load_metrics(fp_pack *pack, uint8_t *buf, uint32_t buf_size)
     return true;
 }
 
+// The lookup index (fp_load_index): the plane table, the low 16 bits of the first code point of every 64th range, the
+// range checkpoints, then the glyph checkpoints
+static uint32_t index_firsts(const fp_pack *pack)
+{
+    return (uint32_t)pack->plane_count * FP_PLANE_SIZE;
+}
+
+static uint32_t index_range_checkpoints(const fp_pack *pack)
+{
+    return index_firsts(pack) + (uint32_t)blocks(pack->range_count) * 2;
+}
+
+static uint32_t index_glyph_checkpoints(const fp_pack *pack)
+{
+    return index_range_checkpoints(pack) + (uint32_t)blocks(pack->range_count) * 4;
+}
+
+uint32_t fp_index_size(const fp_pack *pack)
+{
+    // The tables lie inside the pack (fp_open), so this is less than its size
+    return index_glyph_checkpoints(pack) + (uint32_t)blocks(pack->glyph_count) * 4;
+}
+
+bool fp_load_index(fp_pack *pack, uint8_t *buf, uint32_t buf_size)
+{
+    if (pack->read == NULL || buf == NULL || buf_size < fp_index_size(pack))
+        return false;
+    const uint32_t range_blocks = (uint32_t)blocks(pack->range_count);
+    if (!pack->read(pack->ctx, pack->planes_offset, buf, (uint32_t)pack->plane_count * FP_PLANE_SIZE) ||
+        !pack->read(pack->ctx, pack->range_checkpoints_offset, buf + index_range_checkpoints(pack), range_blocks * 4) ||
+        !pack->read(pack->ctx, pack->glyph_checkpoints_offset, buf + index_glyph_checkpoints(pack),
+                    (uint32_t)blocks(pack->glyph_count) * 4))
+        return false;
+    for (uint32_t b = 0; b < range_blocks; b++) {
+        if (!pack->read(pack->ctx, pack->ranges_offset + b * FP_CHECKPOINT * FP_RANGE_SIZE, buf + index_firsts(pack) + b * 2, 2))
+            return false;
+    }
+    pack->index = buf;
+    return true;
+}
+
 // Entry i of the metrics table
 static bool read_metrics(const fp_pack *pack, uint32_t i, uint8_t m[FP_METRICS_SIZE])
 {
@@ -139,9 +180,13 @@ static uint32_t metrics_bitmap_size(const uint8_t m[FP_METRICS_SIZE])
 // The ranges of a plane: [*first, *end) in the range table
 static bool find_plane(const fp_pack *pack, uint8_t plane, uint32_t *first, uint32_t *end)
 {
-    uint8_t p[FP_MAX_PLANES * FP_PLANE_SIZE];
-    if (!pack->read(pack->ctx, pack->planes_offset, p, (uint32_t)pack->plane_count * FP_PLANE_SIZE))
-        return false;
+    uint8_t buf[FP_MAX_PLANES * FP_PLANE_SIZE];
+    const uint8_t *p = pack->index;
+    if (p == NULL) {
+        if (!pack->read(pack->ctx, pack->planes_offset, buf, (uint32_t)pack->plane_count * FP_PLANE_SIZE))
+            return false;
+        p = buf;
+    }
     for (uint32_t i = 0; i < pack->plane_count; i++) {
         if (p[i * FP_PLANE_SIZE] != plane)
             continue;
@@ -152,6 +197,51 @@ static bool find_plane(const fp_pack *pack, uint8_t plane, uint32_t *first, uint
     return false;
 }
 
+// find_index with the lookup index: the block of 64 ranges to search is found in RAM, then read at once
+static bool find_index_indexed(const fp_pack *pack, uint16_t low, uint32_t lo, uint32_t hi, uint32_t *index)
+{
+    if (lo >= hi)
+        return false;
+    // The last block whose first range lies in the plane at or below low (the plane's first block when none does)
+    const uint8_t *firsts = pack->index + index_firsts(pack);
+    uint32_t b = lo / FP_CHECKPOINT;
+    uint32_t l = b + 1, h = (hi - 1) / FP_CHECKPOINT + 1;
+    while (l < h) {
+        uint32_t mid = l + (h - l) / 2;
+        if (rd16(firsts + mid * 2) <= low) {
+            b = mid;
+            l = mid + 1;
+        } else {
+            h = mid;
+        }
+    }
+
+    // The block's ranges from its first (its checkpoint counts from there) to the end of the block or the plane, and in
+    // them the last range of the plane with first <= low
+    const uint32_t start = b * FP_CHECKPOINT;
+    const uint32_t end = (hi - start < FP_CHECKPOINT) ? hi : start + FP_CHECKPOINT;
+    uint8_t r[FP_CHECKPOINT * FP_RANGE_SIZE];
+    if (!pack->read(pack->ctx, pack->ranges_offset + start * FP_RANGE_SIZE, r, (end - start) * FP_RANGE_SIZE))
+        return false;
+    uint32_t found = end;
+    for (uint32_t i = (lo > start ? lo : start); i < end && rd16(r + (i - start) * FP_RANGE_SIZE) <= low; i++)
+        found = i;
+    if (found == end)
+        return false;
+    const uint8_t *f = r + (found - start) * FP_RANGE_SIZE;
+    if ((uint32_t)(low - rd16(f)) > f[2])
+        return false;
+
+    uint64_t sum = rd32(pack->index + index_range_checkpoints(pack) + b * 4);
+    for (uint32_t i = start; i < found; i++)
+        sum += (uint32_t)r[(i - start) * FP_RANGE_SIZE + 2] + 1;
+    sum += (uint32_t)(low - rd16(f));
+    if (sum >= pack->glyph_count)
+        return false;
+    *index = (uint32_t)sum;
+    return true;
+}
+
 // The glyph index of a code point
 static bool find_index(const fp_pack *pack, uint32_t cp, uint32_t *index)
 {
@@ -160,6 +250,8 @@ static bool find_index(const fp_pack *pack, uint32_t cp, uint32_t *index)
     uint32_t lo, hi;
     if (!find_plane(pack, (uint8_t)(cp >> 16), &lo, &hi))
         return false;
+    if (pack->index)
+        return find_index_indexed(pack, (uint16_t)(cp & 0xFFFF), lo, hi, index);
 
     // Binary search for the last range of the plane with first <= low
     const uint16_t low = (uint16_t)(cp & 0xFFFF);
@@ -215,8 +307,11 @@ bool fp_find(const fp_pack *pack, uint32_t cp, fp_glyph *glyph)
     uint32_t k = index - block * FP_CHECKPOINT;
     uint8_t ids[FP_CHECKPOINT * 2];
     uint8_t c[4];
-    if (!pack->read(pack->ctx, pack->glyphs_offset + block * FP_CHECKPOINT * size, ids, (k + 1) * size) ||
-        !pack->read(pack->ctx, pack->glyph_checkpoints_offset + block * 4, c, 4))
+    if (!pack->read(pack->ctx, pack->glyphs_offset + block * FP_CHECKPOINT * size, ids, (k + 1) * size))
+        return false;
+    if (pack->index)
+        memcpy(c, pack->index + index_glyph_checkpoints(pack) + block * 4, 4);
+    else if (!pack->read(pack->ctx, pack->glyph_checkpoints_offset + block * 4, c, 4))
         return false;
 
     // The bitmap offset: the checkpoint plus the bitmaps of the glyphs before it in the block
