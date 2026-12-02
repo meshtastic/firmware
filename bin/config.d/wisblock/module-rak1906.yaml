@@ -1,0 +1,7 @@
+WisBlock:
+  Type: sensor
+  Provides: [environment]
+  Libraries: [Adafruit BME680 Library]
+
+I2C:
+  I2CDevice: I2C

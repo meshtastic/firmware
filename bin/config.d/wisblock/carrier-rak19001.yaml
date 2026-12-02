@@ -1,0 +1,70 @@
+Carrier:
+  Header: wisblock-core
+  Power:
+    3V3_S: IO2
+
+  Slots:
+    IOSlot:
+      Type: io
+      Count: 2
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      UART: UART1
+      AIN0: AIN0
+      AIN1: AIN1
+      IO1: IO1
+      IO2: IO2
+      IO3: IO3
+      IO4: IO4
+      IO5: IO5
+      IO6: IO6
+      IO7: IO7
+
+    SensorSlotA:
+      Type: sensor
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      UART: UART0
+      GPIO1: IO2
+      GPIO2: IO1
+
+    SensorSlotB:
+      Type: sensor
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      GPIO1: IO1
+      GPIO2: IO2
+
+    SensorSlotC:
+      Type: sensor
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      GPIO1: IO4
+      GPIO2: IO3
+
+    SensorSlotD:
+      Type: sensor
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      GPIO1: IO6
+      GPIO2: IO5
+
+    SensorSlotE:
+      Type: sensor
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      UART: UART0
+      GPIO1: IO3
+      GPIO2: IO4
+
+    SensorSlotF:
+      Type: sensor
+      SPI_CS: SPI_CS
+      I2C: I2C1
+      UART: UART1
+      GPIO1: IO5
+      GPIO2: IO6
+
+    I2CHeader:
+      Type: i2c
+      I2C: I2C1
