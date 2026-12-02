@@ -159,8 +159,15 @@ bool AirTime::Windows::airtimeReport(reportTypes reportType, uint32_t *out, size
     return true;
 }
 
-float AirTime::Windows::channelUtilizationPercentRaw(const Held &)
+bool AirTime::Windows::radioReportFresh(const Held &) const
 {
+    return hasRadioReport && secSinceBoot - radioReportSecs <= RADIO_REPORT_MAX_AGE_SECS;
+}
+
+float AirTime::Windows::channelUtilizationPercentRaw(const Held &held)
+{
+    if (radioReportFresh(held))
+        return radioChannelUtil;
     uint32_t sum = 0;
     for (uint32_t i = 0; i < CHANNEL_UTILIZATION_PERIODS; i++) {
         sum += this->channelUtilization[i];
@@ -216,6 +223,8 @@ float AirTime::Windows::utilizationTXPercent(const Held &held)
 {
     // Duty-cycle checks use this value, so keep it current even outside the periodic thread.
     syncNow(held);
+    if (radioReportFresh(held))
+        return radioTxUtil;
 
     uint32_t sum = 0;
     for (uint32_t i = 0; i < MINUTES_IN_HOUR; i++) {
@@ -333,6 +342,16 @@ bool AirTime::isTxAllowedAirUtil()
         return false;
     }
     return true;
+}
+
+void AirTime::reportRadioUtilization(float channelUtilPercent, float txUtilPercent)
+{
+    Held held(this);
+    w.syncNow(held);
+    w.hasRadioReport = true;
+    w.radioReportSecs = w.secSinceBoot;
+    w.radioChannelUtil = channelUtilPercent;
+    w.radioTxUtil = txUtilPercent;
 }
 
 uint8_t AirTime::getSilentMinutes(float txPercent, float dutyCycle)
