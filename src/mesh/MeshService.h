@@ -238,7 +238,7 @@ class MeshService
 #endif
     /// Handle a packet that just arrived from the radio.  This method does _not_ free the provided packet.  If it
     /// needs to keep the packet around it makes a copy
-    int handleFromRadio(const meshtastic_MeshPacket *p);
+    int handleFromRadio(const meshtastic_MeshPacket *p, bool tap = false);
 
     /// Transparent mode: queue a client frame on the radio verbatim and report the result to the client.
     void handleTransparentToRadio(const meshtastic_MeshPacket &p);

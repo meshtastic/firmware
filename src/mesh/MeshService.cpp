@@ -86,7 +86,7 @@ void MeshService::init()
 #endif
 }
 
-int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
+int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp, bool tap)
 {
     powerFSM.trigger(EVENT_PACKET_FOR_PHONE); // Possibly keep the node from sleeping
 
@@ -98,7 +98,7 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
         mp->decoded.portnum == meshtastic_PortNum_TELEMETRY_APP && mp->decoded.request_id > 0) {
         LOG_DEBUG("Got telemetry response. Skip our NodeInfo");
         //  ignore our request for its NodeInfo
-    } else if (mp->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+    } else if (!tap && mp->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
                !nodeInfoLiteHasUser(nodeDB->getMeshNode(mp->from)) && nodeInfoModule && !isPreferredRebroadcaster &&
                nodeDB->isHalfEmpty()) {
         if (airTime->isTxAllowedChannelUtil(true)) {

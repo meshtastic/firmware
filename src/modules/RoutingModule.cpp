@@ -5,6 +5,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "sfpp/SfppMode.h"
 
 RoutingModule *routingModule;
 
@@ -36,6 +37,16 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
         printPacket("Delivering rx packet", &mp);
         service->handleFromRadio(&mp);
     }
+#if !defined(MESHTASTIC_EXCLUDE_SFPP_TAP)
+    else if (mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+             mp.decoded.portnum == meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP && mp.from != 0 && !isFromUs(&mp) &&
+             sfppmode::fromConfig(moduleConfig.store_forward.enabled, moduleConfig.store_forward.is_server,
+                                  moduleConfig.store_forward.heartbeat, true) == sfppmode::Mode::Listen) {
+        // A passive phone hears the addressed item frames its own node never asked for.
+        printPacket("Delivering tapped SF++ packet", &mp);
+        service->handleFromRadio(&mp, true);
+    }
+#endif
 
     return false; // Let others look at this message also if they want
 }

@@ -239,6 +239,73 @@ void test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone(void)
     expectOnlyImplicitAckOnPhone(OUR_PKI_DM_ID);
 }
 
+// --- The passive tap: Listen mode forwards port-35 SF++ frames addressed to others ---
+
+static constexpr PacketId TAP_DELIVER_ID = 0x5E1F0101;
+static constexpr PacketId TAP_OFF_ID = 0x5E1F0102;
+static constexpr PacketId TAP_OWN_ID = 0x5E1F0103;
+static constexpr PacketId TAP_PORT7_ID = 0x5E1F0104;
+static constexpr PacketId TAP_OTHER_ID = 0x5E1F0105;
+
+static meshtastic_MeshPacket makeSfppFrame(NodeNum from, NodeNum to, PacketId id,
+                                           meshtastic_PortNum port = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP)
+{
+    meshtastic_MeshPacket p = makeDecoded(from, to, port, SMALL_PAYLOAD);
+    p.id = id;
+    p.hop_limit = 1;
+    p.hop_start = 2;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    return channelEncode(p);
+}
+
+static void setListenMode(bool enabled)
+{
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = enabled;
+    moduleConfig.store_forward.is_server = false;
+    moduleConfig.store_forward.heartbeat = false;
+}
+
+// A port-35 frame for another node reaches the phone when Listen mode is on.
+void test_sfpp_tap_delivers_a_port35_frame_for_another_node(void)
+{
+    setListenMode(true);
+    runPipelineIngress(makeSfppFrame(REMOTE_NODE, 0x0C0C0C0C, TAP_DELIVER_ID));
+    TEST_ASSERT_EQUAL_MESSAGE(1, drainPhoneQueue(), "a tapped SF++ frame must reach the phone");
+}
+
+// With Listen mode off the same frame is not the phone's business.
+void test_sfpp_tap_off_does_not_deliver(void)
+{
+    setListenMode(false);
+    runPipelineIngress(makeSfppFrame(REMOTE_NODE, 0x0C0C0C0C, TAP_OFF_ID));
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the tap must stay off unless Listen mode is on");
+}
+
+// The echo rule: a frame that started from this node is never delivered.
+void test_sfpp_tap_does_not_deliver_our_own_frame(void)
+{
+    setListenMode(true);
+    runPipelineIngress(makeSfppFrame(LOCAL_NODE, 0x0C0C0C0C, TAP_OWN_ID));
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "a frame from us is not inbound catch-up");
+}
+
+// Port 7 can be another node's compressed text; the tap never reads it as SF++.
+void test_sfpp_tap_never_delivers_port7(void)
+{
+    setListenMode(true);
+    runPipelineIngress(makeSfppFrame(REMOTE_NODE, 0x0C0C0C0C, TAP_PORT7_ID, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP));
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "port 7 is never tapped");
+}
+
+// A non-SF++ packet addressed to another node is not tapped either.
+void test_sfpp_tap_ignores_other_ports(void)
+{
+    setListenMode(true);
+    runPipelineIngress(makeSfppFrame(REMOTE_NODE, 0x0C0C0C0C, TAP_OTHER_ID, meshtastic_PortNum_POSITION_APP));
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "only port 35 SF++ frames are tapped");
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -251,6 +318,11 @@ void setup()
     RUN_TEST(test_upgraded_own_number_copy_with_hops_spent_keeps_our_queued_packet);
     RUN_TEST(test_echo_of_our_own_packet_still_acks_implicitly);
     RUN_TEST(test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone);
+    RUN_TEST(test_sfpp_tap_delivers_a_port35_frame_for_another_node);
+    RUN_TEST(test_sfpp_tap_off_does_not_deliver);
+    RUN_TEST(test_sfpp_tap_does_not_deliver_our_own_frame);
+    RUN_TEST(test_sfpp_tap_never_delivers_port7);
+    RUN_TEST(test_sfpp_tap_ignores_other_ports);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);
