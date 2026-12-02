@@ -122,12 +122,12 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     bool refusalNotified = false; // one client notification per config change, not one per timed retry
     int32_t deviceQueueFree = -1; // unknown until the device reports a QueueStatus
 
-    uint8_t rxBuf[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE];
+    uint8_t rxBuf[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE] = {};
     size_t rxPtr = 0;
     uint32_t bootTextBytes = 0; // bytes outside any frame since the last decoded one, while Ready
     uint32_t bootTextAtMs = 0;  // when the last of them arrived
     uint32_t lastRxMs = 0;      // when the last byte was read
-    uint8_t txFrame[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE];
+    uint8_t txFrame[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE] = {};
     meshtastic_FromRadio fromRadio = meshtastic_FromRadio_init_zero;
     meshtastic_ToRadio toRadio = meshtastic_ToRadio_init_zero;
 };
