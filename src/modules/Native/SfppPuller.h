@@ -74,6 +74,15 @@ class SfppPuller
 #ifdef PIO_UNIT_TESTING
     size_t pullCount() const { return pulls_.size(); }
     uint32_t pullDeadline(size_t index) const { return pulls_[index].deadlineMs; }
+    void testNoteInboundReply(NodeNum from) { noteInboundReply(from); }
+    size_t testRecentReplies(NodeNum peer) const
+    {
+        size_t count = 0;
+        for (const auto &entry : recentReplyFrames)
+            count += entry.from == peer;
+        return count;
+    }
+    size_t testRecentRepliesTotal() const { return recentReplyFrames.size(); }
 #endif
 
     // A frame arrived for a pull: count it, push the deadline out and pause a spent reply window.

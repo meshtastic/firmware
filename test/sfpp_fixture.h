@@ -25,6 +25,7 @@ struct SfppTestProbe {
 
     sfppledger::HoleLedger &ledger() { return module_.ledger_; }
     const sfppledger::HoleLedger &ledger() const { return module_.ledger_; }
+    SfppPuller &puller() { return module_.puller_; }
 
     const sfpplink::PeerLinks &peerLinks() const { return module_.peerState_.links(); }
 

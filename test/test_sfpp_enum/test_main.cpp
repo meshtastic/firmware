@@ -3638,6 +3638,24 @@ void test_sole_silent_source_is_quarantined()
     TEST_ASSERT_EQUAL_UINT(0, ledger.size());
 }
 
+// One peer's reply history is bounded on its own, and the global cap does not evict it for another.
+void test_recent_replies_are_bounded_per_peer()
+{
+    SfppPuller &puller = sfppHarness(*provider).probe().puller();
+    for (int i = 0; i < 100; i++)
+        puller.testNoteInboundReply(PROVIDER_NODE);
+    TEST_ASSERT_EQUAL_UINT(2 * kServeReplyFrames, puller.testRecentReplies(PROVIDER_NODE));
+
+    puller.testNoteInboundReply(LEARNER_NODE);
+    for (uint32_t peer = 100; peer < 106; peer++)
+        for (int i = 0; i < 2 * kServeReplyFrames; i++)
+            puller.testNoteInboundReply(peer);
+
+    TEST_ASSERT_EQUAL_UINT(2 * kServeReplyFrames, puller.testRecentReplies(PROVIDER_NODE));
+    TEST_ASSERT_EQUAL_UINT(1, puller.testRecentReplies(LEARNER_NODE));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(256, puller.testRecentRepliesTotal());
+}
+
 // Each failure doubles the delay before the next request, up to the cap.
 void test_backoff_doubles_to_the_cap()
 {
@@ -8394,6 +8412,7 @@ void setup()
     RUN_TEST(test_clockless_boot_without_a_reference_starts_empty);
     RUN_TEST(test_clockless_restore_clamps_a_future_stamp);
     RUN_TEST(test_backoff_doubles_to_the_cap);
+    RUN_TEST(test_recent_replies_are_bounded_per_peer);
     RUN_TEST(test_advert_adds_a_source_without_resetting_backoff);
     RUN_TEST(test_one_request_in_flight_per_hole);
     RUN_TEST(test_ledger_bounds_evict_quarantined_first);
