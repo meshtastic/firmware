@@ -876,6 +876,10 @@ void test_device_stats_are_polled_once_a_minute_once_ready(void)
                                           &meshtastic_Telemetry_msg, &request));
     TEST_ASSERT_EQUAL(meshtastic_Telemetry_local_stats_tag, request.which_variant);
 
+    // The config check that went out at the same minute is answered, or the radio leaves Ready and stops polling.
+    deviceSendsConfigDump(expectedDeviceLora());
+    radio->runOnce();
+    takeToRadio();
     Time::advanceTestMillis(60 * 1000);
     radio->runOnce();
     takeToRadio();
