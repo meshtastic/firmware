@@ -119,7 +119,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     // The source cannot list its window in one request: stop waiting for pages.
     void handleListingTooLarge(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // Hands a recovered original to the local phone once, when its row is deliverable.
-    void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay);
+    void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay, NodeNum via);
     // One INFO line per channel on an advert tick: row counts by class and state.
     void logAuthSummary(ChannelIndex index, const uint8_t *root, size_t root_len);
 

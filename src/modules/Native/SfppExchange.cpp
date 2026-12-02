@@ -371,7 +371,7 @@ static bool sfppRecoveredData(ChannelIndex index, const sfppframe::Replay &repla
     return pb_decode_from_bytes(plain, plainLen, &meshtastic_Data_msg, &data);
 }
 
-void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay)
+void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay, NodeNum via)
 {
     meshtastic_Data data = meshtastic_Data_init_zero;
     if (!sfppRecoveredData(index, replay, data))
@@ -387,9 +387,14 @@ void StoreForwardPlusPlusModule::deliverRecovered(ChannelIndex index, const sfpp
     p->channel = index;
     p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p->decoded = data;
+    // rx_time stays the delivery instant; the marker carries how far back the text belongs.
     const uint32_t now = clock_.wallNowS();
-    if (now > replay.heardAgoS)
-        p->rx_time = now - replay.heardAgoS;
+    p->rx_time = now;
+    p->has_rx_time = now != 0;
+    p->has_recovered = true;
+    p->recovered.archive = via;
+    p->recovered.age_s = replay.heardAgoS;
+    p->recovered.origin_verified = replay.originVerified;
     service->sendToPhone(p);
 }
 
@@ -473,7 +478,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
                       (unsigned)shortId, (unsigned)replay.from, sfppAuthReason(authClass));
     }
     if (becameDeliverable)
-        deliverRecovered(mp.channel, replay);
+        deliverRecovered(mp.channel, replay, mp.from);
     puller_.noteObjectStored(root, mp.from, shortId, isNew, probePeer);
 }
 
@@ -783,6 +788,8 @@ void StoreForwardPlusPlusModule::handleListingTooLarge(const meshtastic_MeshPack
 {
     if (mp.to != nodeDB->getNodeNum())
         return; // only the requester acts on it
+    if (t->sr_short_ids_count != 0 || t->message_hash.size != 0)
+        return; // the refusal carries no IDs and no object hash
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (!rootForPacket(mp, root))
         return;

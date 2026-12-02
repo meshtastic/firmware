@@ -6425,9 +6425,14 @@ void test_frameOriginClaimDoesNotVerifyAnUnsignedOriginal()
     frame.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
     frame.decoded.payload.size = pb_encode_to_bytes(frame.decoded.payload.bytes, sizeof(frame.decoded.payload.bytes),
                                                     &meshtastic_StoreForwardPlusPlus_msg, &frames[0]);
+    drainPhoneQueue();
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
 
     TEST_ASSERT_EQUAL_INT(kAuthUnsigned, storedAuthClass(dirB, BASE_ID));
+    const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, phone.size());
+    TEST_ASSERT_TRUE(phone[0].has_recovered);
+    TEST_ASSERT_TRUE(phone[0].recovered.origin_verified); // carried as a claim, not trusted for the class
 }
 
 // A recovered original whose signature cannot be checked because the origin's key is unknown is
@@ -6518,6 +6523,30 @@ void test_compatible_receiver_delivers_unsigned_recovered()
     TEST_ASSERT_EQUAL_UINT(1, phone.size());
     TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, phone[0].decoded.portnum);
     TEST_ASSERT_EQUAL_STRING_LEN("compatible unsigned", (const char *)phone[0].decoded.payload.bytes, 19);
+}
+
+// A recovered text is delivered at the receipt time, with the archive and age in its marker.
+void test_recovered_delivery_keeps_rx_time_and_carries_the_marker()
+{
+    ingestText(provider, SENDER_NODE, BASE_ID, "delivered with a marker");
+    const int64_t bucket = storedBucket(dirA, BASE_ID);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, bucket);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, (uint32_t)bucket, 1));
+    drainPhoneQueue();
+
+    const Exchange exchange = runExchange();
+    TEST_ASSERT_EQUAL_UINT(1, exchange.itemFrames);
+    const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, phone.size());
+    TEST_ASSERT_TRUE(phone[0].has_recovered);
+    TEST_ASSERT_EQUAL_UINT32(PROVIDER_NODE, phone[0].recovered.archive);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TEST_AGE_S - kTestAgeSlackS, phone[0].recovered.age_s);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(TEST_AGE_S + kTestAgeSlackS, phone[0].recovered.age_s);
+    TEST_ASSERT_FALSE(phone[0].recovered.origin_verified);
+    TEST_ASSERT_TRUE(phone[0].has_rx_time);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TEST_EPOCH, phone[0].rx_time); // delivery time, not back-dated
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(TEST_EPOCH + 60, phone[0].rx_time);
 }
 
 // The archive serves the ciphertext it kept and the receiver recovers the delivered text from it;
@@ -8309,6 +8338,7 @@ void setup()
     RUN_TEST(test_recoveredAeadOriginalIsAead);
     RUN_TEST(test_strict_receiver_holds_unsigned_recovered);
     RUN_TEST(test_compatible_receiver_delivers_unsigned_recovered);
+    RUN_TEST(test_recovered_delivery_keeps_rx_time_and_carries_the_marker);
     RUN_TEST(test_recovered_text_is_served_from_ciphertext_with_no_plaintext_at_rest);
     RUN_TEST(test_verified_hole_counts_matched_and_is_not_requested);
     RUN_TEST(test_verified_copy_replaces_held_and_is_delivered);
