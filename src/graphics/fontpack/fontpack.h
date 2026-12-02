@@ -46,6 +46,7 @@ typedef struct {
     uint32_t meta_offset;
     uint32_t meta_size;
     const uint8_t *metrics; // the metrics table in RAM (fp_load_metrics), or NULL to read it from the storage
+    const uint8_t *index;   // the lookup index in RAM (fp_load_index), or NULL to search the storage
 } fp_pack;
 
 typedef struct {
@@ -69,6 +70,15 @@ uint32_t fp_metrics_size(const fp_pack *pack);
 // Copies the metrics table into buf (fp_metrics_size bytes), which the pack then uses instead of reading the storage:
 // a lookup adds up the metrics of up to 63 glyphs. buf must outlive the pack
 bool fp_load_metrics(fp_pack *pack, uint8_t *buf, uint32_t buf_size);
+
+// The bytes of the lookup index: the plane table, the first code point and glyph count of every 64th range, and the
+// glyph checkpoints (about 1/10 of a byte per glyph for a CJK pack)
+uint32_t fp_index_size(const fp_pack *pack);
+
+// Builds the lookup index in buf (fp_index_size bytes), which the pack then searches instead of the storage: a lookup
+// reads the storage 3 times (a block of ranges, the glyph's metrics indices, its bitmap) instead of about 20, and once
+// for a code point the pack doesn't have. buf must outlive the pack
+bool fp_load_index(fp_pack *pack, uint8_t *buf, uint32_t buf_size);
 
 // The glyph of a code point; false when the pack doesn't have it
 bool fp_find(const fp_pack *pack, uint32_t cp, fp_glyph *glyph);
