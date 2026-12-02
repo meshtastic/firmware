@@ -10,6 +10,7 @@
 #include "airtime.h"
 #include "concurrency/LockGuard.h"
 #include "mesh/CryptoEngine.h"
+#include "mesh/NodeDB.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
 #include "sfpp/SfppFrame.h"
@@ -90,6 +91,15 @@ int32_t StoreForwardPlusPlusModule::runOnce()
 {
     if (!store_.usable())
         return disable();
+
+    // Report the mode the released store_forward fields ask for; the setting itself lands with the
+    // YAML renames. Without a store the helper clamps Collect and Archive to Listen.
+    const sfppmode::Mode mode = sfppmode::fromConfig(moduleConfig.store_forward.enabled, moduleConfig.store_forward.is_server,
+                                                     moduleConfig.store_forward.heartbeat, store_.usable());
+    if (mode != reportedMode_) {
+        LOG_INFO("SFPP-MODE mode=%s", sfppmode::name(mode));
+        reportedMode_ = mode;
+    }
 
     // Probe the host clock at its own interval, never once per tick, and only below NTP.
     const uint32_t probeNowMs = clock_.monoNowMs();

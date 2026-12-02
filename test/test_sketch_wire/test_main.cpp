@@ -1,6 +1,7 @@
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
 #include "platform/portduino/PortduinoGlue.h"
 #include "sfpp/SfppFrame.h"
+#include "sfpp/SfppMode.h"
 #include "sfpp/SketchWire.h"
 
 #include <pb_encode.h>
@@ -938,6 +939,30 @@ void test_legacy_refusal_needs_the_set_scope()
     TEST_ASSERT_FALSE(sfppsr::isLegacyRefusal(msg));
 }
 
+// --- The SF++ mode on the released store_forward fields ---
+
+// The mode is read from enabled/is_server/heartbeat, and a node without a store never offers more
+// than Listen. Heartbeat is the only bit between Collect and Archive.
+void test_mode_maps_the_released_fields()
+{
+    using sfppmode::Mode;
+    TEST_ASSERT_EQUAL(Mode::Off, sfppmode::fromConfig(false, false, false, true));
+    TEST_ASSERT_EQUAL(Mode::Off, sfppmode::fromConfig(false, true, true, true));
+
+    TEST_ASSERT_EQUAL(Mode::Listen, sfppmode::fromConfig(true, false, false, true));
+    TEST_ASSERT_EQUAL(Mode::Listen, sfppmode::fromConfig(true, false, true, true));
+    TEST_ASSERT_EQUAL(Mode::Collect, sfppmode::fromConfig(true, true, false, true));
+    TEST_ASSERT_EQUAL(Mode::Archive, sfppmode::fromConfig(true, true, true, true));
+
+    TEST_ASSERT_EQUAL(Mode::Listen, sfppmode::fromConfig(true, true, true, false));
+    TEST_ASSERT_EQUAL(Mode::Listen, sfppmode::fromConfig(true, true, false, false));
+
+    TEST_ASSERT_EQUAL_STRING("off", sfppmode::name(Mode::Off));
+    TEST_ASSERT_EQUAL_STRING("listen", sfppmode::name(Mode::Listen));
+    TEST_ASSERT_EQUAL_STRING("collect", sfppmode::name(Mode::Collect));
+    TEST_ASSERT_EQUAL_STRING("archive", sfppmode::name(Mode::Archive));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -997,6 +1022,9 @@ void setup()
     RUN_TEST(test_request_done_refuses_client_request_fields);
     RUN_TEST(test_set_types_refuse_client_fields);
     RUN_TEST(test_legacy_refusal_needs_the_set_scope);
+
+    // The SF++ mode on the released store_forward fields
+    RUN_TEST(test_mode_maps_the_released_fields);
 
     exit(UNITY_END());
 }

@@ -21,6 +21,7 @@
 #include "mesh/generated/meshtastic/storeforward.pb.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include "sfpp/SfppFrame.h"
+#include "sfpp/SfppMode.h"
 #include "sfpp/SketchIndex.h"
 #include "sfpp/SketchWire.h"
 
@@ -122,6 +123,9 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay, NodeNum via);
     // One INFO line per channel on an advert tick: row counts by class and state.
     void logAuthSummary(ChannelIndex index, const uint8_t *root, size_t root_len);
+
+    // The mode the released store_forward fields ask for, reported once when it changes.
+    sfppmode::Mode reportedMode_ = sfppmode::Mode::Off;
 
     // --- The pull side: the hole ledger schedules every request ---
     bool summaryMatchesPeer(const uint8_t *root, NodeNum peer);
