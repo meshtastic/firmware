@@ -1281,13 +1281,14 @@ void setUp(void)
     dirC = c ? c : "/tmp";
 
     portduino_config.sfpp_enabled = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
     portduino_config.sfpp_hops = 3;
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
     portduino_config.sfpp_sign_frames = true;
     portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
     portduino_config.sfpp_enum_interval = 60; // adverts on their own schedule; cases force one with runProviderOnce()
     portduino_config.sfpp_enum_drain_ms = 2000;
-    portduino_config.sfpp_enum_listen_only = false;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
     // Storm controls off: the cases below pin the per-requester paths; the storm tests turn them on.
     portduino_config.sfpp_serve_cooldown_s = 0;
     portduino_config.sfpp_listing_cooldown_s = 0;
@@ -2050,10 +2051,10 @@ void test_addressedFramesServeAnOverhearingListenOnlyLearner()
     std::vector<meshtastic_MeshPacket> bRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, bRequest.size());
 
-    portduino_config.sfpp_enum_listen_only = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Collect;
     TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, advert));
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size()); // listen-only: learns the provider, sends nothing
-    portduino_config.sfpp_enum_listen_only = false;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
 
     TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, bRequest[0]));
     std::vector<meshtastic_MeshPacket> provide = drainProviderOne(2000);
@@ -2061,10 +2062,10 @@ void test_addressedFramesServeAnOverhearingListenOnlyLearner()
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, provide[0]));
     std::vector<meshtastic_MeshPacket> itemRequest = stepPuller(learner, LEARNER_NODE);
     TEST_ASSERT_EQUAL_UINT(1, itemRequest.size());
-    portduino_config.sfpp_enum_listen_only = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Collect;
     TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, provide[0]));
     TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size());
-    portduino_config.sfpp_enum_listen_only = false;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
     TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequest[0]));
 
     uint32_t frames = 0;
@@ -2078,10 +2079,10 @@ void test_addressedFramesServeAnOverhearingListenOnlyLearner()
         for (const auto &frame : out) {
             TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, frame.to);
             TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
-            portduino_config.sfpp_enum_listen_only = true;
+            portduino_config.sfpp_mode = sfppmode::Mode::Collect;
             TEST_ASSERT_TRUE(deliver(learner2, LEARNER2_NODE, frame));
             TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner2, LEARNER2_NODE).size()); // still sends nothing
-            portduino_config.sfpp_enum_listen_only = false;
+            portduino_config.sfpp_mode = sfppmode::Mode::Archive;
             frames++;
         }
     }
@@ -4532,10 +4533,10 @@ MixedWindow runMixedWindowListing(uint32_t young, uint32_t old, uint32_t missing
     testRouter->sent.clear();
     learner->runOnce();
     const std::vector<meshtastic_MeshPacket> learnerAdverts = takeSent();
-    portduino_config.sfpp_enum_listen_only = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Collect;
     for (const auto &learnerAdvert : learnerAdverts)
         TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, learnerAdvert));
-    portduino_config.sfpp_enum_listen_only = false;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
 
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
     std::vector<meshtastic_MeshPacket> requests = stepPuller(learner, LEARNER_NODE);
@@ -6115,7 +6116,7 @@ void test_peer_state_cache_window_link_and_ledger_input()
     TEST_ASSERT_EQUAL_UINT32(0, sfppHarness(*learner).peerDifference(PROVIDER_NODE, root));
 
     // Adverts drive the link cadence: a steady peer is rated lossless, one missed gap is not.
-    portduino_config.sfpp_enum_listen_only = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Collect;
     struct AdvertAt {
         uint32_t s;
         NodeNum from;
@@ -7524,6 +7525,48 @@ void test_client_request_done_is_not_a_legacy_refusal()
     TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
 }
 
+// Listen presents a recovered text to the phone, stores nothing and answers nothing.
+void test_listen_mode_delivers_without_storing()
+{
+    ingestProvider(1);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    const pinsketch::Element id = shortIdFor(ingested[0].id, ingested[0].text);
+
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, itemRequestTo(LEARNER_NODE, PROVIDER_NODE, id)));
+    std::vector<meshtastic_MeshPacket> frames = drainProviderOne(2000);
+    TEST_ASSERT_FALSE(frames.empty());
+
+    drainPhoneQueue();
+    portduino_config.sfpp_mode = sfppmode::Mode::Listen;
+    for (const auto &frame : frames)
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
+
+    TEST_ASSERT_EQUAL_UINT(0, countRows(dirB, ingested[0].id));
+    const std::vector<meshtastic_MeshPacket> phone = drainPhoneQueue();
+    TEST_ASSERT_EQUAL_UINT(1, phone.size());
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_TEXT_MESSAGE_APP, phone[0].decoded.portnum);
+    TEST_ASSERT_TRUE(phone[0].has_recovered);
+}
+
+// Collect stores what it hears but never advertises, pulls or serves.
+void test_collect_mode_stores_and_stays_silent()
+{
+    ingestProvider(1);
+    buildLearnerFromCopy();
+
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
+    const meshtastic_MeshPacket advert = runProviderOnce();
+
+    portduino_config.sfpp_mode = sfppmode::Mode::Collect;
+    ingestOn(learner, LEARNER_NODE, BASE_ID + 100, "collect keeps");
+    TEST_ASSERT_EQUAL_UINT(1, countRows(dirB, BASE_ID + 100));
+
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advert));
+    TEST_ASSERT_EQUAL_UINT(0, stepPuller(learner, LEARNER_NODE).size());
+}
+
 // The same listing request twice queues one listing, not two: the pages already queued for this
 // requester and window answer the repeat.
 void test_repeat_listing_request_queues_one_listing()
@@ -8412,6 +8455,8 @@ void setup()
     RUN_TEST(test_listing_that_overflows_the_queue_is_signalled);
     RUN_TEST(test_listing_too_large_releases_the_listing_pull);
     RUN_TEST(test_client_request_done_is_not_a_legacy_refusal);
+    RUN_TEST(test_listen_mode_delivers_without_storing);
+    RUN_TEST(test_collect_mode_stores_and_stays_silent);
     RUN_TEST(test_repeat_listing_request_queues_one_listing);
     RUN_TEST(test_advert_flood_is_rate_limited);
     RUN_TEST(test_advert_spends_the_serving_budget);

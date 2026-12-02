@@ -41,7 +41,9 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
     const bool haveDerived = deriveRootFromChannel(0, derived);
     encryptedOk = true;
     isPromiscuous = true; // item frames addressed to other nodes are filed too
-    if (!store_.openStore(derived, haveDerived)) {
+    const bool storeOk = store_.openStore(derived, haveDerived);
+    reportMode(storeOk); // report the clamp before a failed store turns the module off
+    if (!storeOk) {
         disable(); // no store: SF++ stays off, the rest of the node runs on
         return;
     }
@@ -87,18 +89,31 @@ SfppPuller::Host StoreForwardPlusPlusModule::pullHost()
     return host;
 }
 
-int32_t StoreForwardPlusPlusModule::runOnce()
+void StoreForwardPlusPlusModule::reportMode(bool hasStore)
 {
-    if (!store_.usable())
-        return disable();
+    sfppmode::Mode mode = portduino_config.sfpp_mode;
+    if (!hasStore && (mode == sfppmode::Mode::Collect || mode == sfppmode::Mode::Archive))
+        mode = sfppmode::Mode::Listen; // a node without a store never offers more than Listen
 
-    // Report the mode the released store_forward fields ask for; the setting itself lands with the
-    // YAML renames. Without a store the helper clamps Collect and Archive to Listen.
-    const sfppmode::Mode mode = sfppmode::fromConfig(moduleConfig.store_forward.enabled, moduleConfig.store_forward.is_server,
-                                                     moduleConfig.store_forward.heartbeat, store_.usable());
+    // Report the effective mode back on the released fields, so an app sees what this node offers.
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = mode != sfppmode::Mode::Off;
+    moduleConfig.store_forward.is_server = mode == sfppmode::Mode::Collect || mode == sfppmode::Mode::Archive;
+    moduleConfig.store_forward.heartbeat = mode == sfppmode::Mode::Archive;
     if (mode != reportedMode_) {
         LOG_INFO("SFPP-MODE mode=%s", sfppmode::name(mode));
         reportedMode_ = mode;
+    }
+}
+
+int32_t StoreForwardPlusPlusModule::runOnce()
+{
+    reportMode(store_.usable());
+    if (!store_.usable())
+        return disable();
+    if (portduino_config.sfpp_mode == sfppmode::Mode::Listen) {
+        puller_.pump(); // expire any pull; never sends
+        return 10 * 1000;
     }
 
     // Probe the host clock at its own interval, never once per tick, and only below NTP.
@@ -140,7 +155,7 @@ int32_t StoreForwardPlusPlusModule::runOnce()
 
     // The hole ledger is the only thing that sends a request; serving goes first.
     const uint32_t advertMs = (uint32_t)portduino_config.sfpp_enum_interval * 60 * 1000;
-    if (portduino_config.sfpp_enum_listen_only) {
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode))) {
         puller_.pump(); // expires holes; never sends
         const uint32_t wakeNow = clock_.monoNowMs();
         const uint32_t maintenanceWait = scheduler_.maintenanceWait(wakeNow);
@@ -188,8 +203,8 @@ bool StoreForwardPlusPlusModule::txAllowed(bool polite) const
 
 void StoreForwardPlusPlusModule::handleEncrypted(const meshtastic_MeshPacket *mp, const meshtastic_MeshPacket *p_encrypted)
 {
-    if (!store_.usable())
-        return;
+    if (!store_.usable() || portduino_config.sfpp_mode == sfppmode::Mode::Listen)
+        return; // Listen presents recovered frames only; it stores nothing
     // This is intended to handle text messages from the local node
     if (mp->from != nodeDB->getNodeNum() && mp->from != 0) {
         return;
@@ -244,6 +259,8 @@ ProcessMessage StoreForwardPlusPlusModule::handleReceived(const meshtastic_MeshP
     }
 
     if (mp.decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && mp.to == NODENUM_BROADCAST) {
+        if (portduino_config.sfpp_mode == sfppmode::Mode::Listen)
+            return ProcessMessage::CONTINUE; // Listen stores nothing
         stored_object lo = ingestTextPacket(mp, currentEncrypted);
         const bool senderCopy = mp.relay_node == nodeDB->getLastByteOfNodeNum(lo.from);
         const uint8_t authClass = sfppLiveAuthClass(mp);

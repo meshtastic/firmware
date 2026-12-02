@@ -10,6 +10,7 @@
 
 #include "configuration.h" // for the extern "C" setup()/loop() the portduino runner links against
 #include "mesh/CryptoEngine.h"
+#include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/Router.h"
 #include "platform/portduino/PortduinoGlue.h"
@@ -603,6 +604,68 @@ void test_stealPortAndSignFramesConfig()
     TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_NO, portduino_config.sfpp_steal_port);
 }
 
+// The mode and the renamed keys parse and write the effective mode back to the released fields. The
+// old booleans and key names still work, and a new key wins when both are present.
+void test_yaml_mode_and_renames()
+{
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(
+        loadSfppYaml("StoreAndForward:\n  Mode: archive\n  Port: both\n  AdvertInterval: 30\n  FrameIntervalMs: 1500\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Archive, portduino_config.sfpp_mode);
+    TEST_ASSERT_TRUE(portduino_config.sfpp_enabled);
+    TEST_ASSERT_FALSE(portduino_config.sfpp_enum_listen_only);
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_AWARE, portduino_config.sfpp_steal_port);
+    TEST_ASSERT_EQUAL_UINT32(30, portduino_config.sfpp_enum_interval);
+    TEST_ASSERT_EQUAL_UINT32(1500, portduino_config.sfpp_enum_drain_ms);
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.enabled);
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.is_server);
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.heartbeat);
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Mode: listen\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Listen, portduino_config.sfpp_mode);
+    TEST_ASSERT_TRUE(portduino_config.sfpp_enabled);
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.enabled);
+    TEST_ASSERT_FALSE(moduleConfig.store_forward.is_server);
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Mode: collect\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Collect, portduino_config.sfpp_mode);
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.is_server);
+    TEST_ASSERT_FALSE(moduleConfig.store_forward.heartbeat);
+
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Mode: off\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Off, portduino_config.sfpp_mode);
+    TEST_ASSERT_FALSE(portduino_config.sfpp_enabled);
+    TEST_ASSERT_FALSE(moduleConfig.store_forward.enabled);
+
+    // An older server (Enabled true, no Mode) reads as Archive and gets heartbeat so it serves.
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(
+        loadSfppYaml("StoreAndForward:\n  Enabled: true\n  StealPort: aware\n  EnumInterval: 15\n  EnumDrainMs: 250\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Archive, portduino_config.sfpp_mode);
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_AWARE, portduino_config.sfpp_steal_port);
+    TEST_ASSERT_EQUAL_UINT32(15, portduino_config.sfpp_enum_interval);
+    TEST_ASSERT_EQUAL_UINT32(250, portduino_config.sfpp_enum_drain_ms);
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.heartbeat);
+
+    // Old listen-only reads as Collect.
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Enabled: true\n  EnumListenOnly: true\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Collect, portduino_config.sfpp_mode);
+
+    // New keys win when both are present.
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(loadSfppYaml("StoreAndForward:\n  Mode: listen\n  Enabled: true\n  EnumListenOnly: false\n"
+                                  "  Port: text\n  StealPort: aware\n  AdvertInterval: 7\n  EnumInterval: 99\n"
+                                  "  FrameIntervalMs: 111\n  EnumDrainMs: 222\n"));
+    TEST_ASSERT_EQUAL(sfppmode::Mode::Listen, portduino_config.sfpp_mode);
+    TEST_ASSERT_EQUAL(SFPP_STEAL_PORT_YES, portduino_config.sfpp_steal_port);
+    TEST_ASSERT_EQUAL_UINT32(7, portduino_config.sfpp_enum_interval);
+    TEST_ASSERT_EQUAL_UINT32(111, portduino_config.sfpp_enum_drain_ms);
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -639,6 +702,7 @@ void setup()
     RUN_TEST(test_default_frames_change_only_by_the_age_encoding);
     RUN_TEST(test_itemBodyMaxSplitsAndReassembles);
     RUN_TEST(test_yaml_item_body_max_does_not_change_the_split);
+    RUN_TEST(test_yaml_mode_and_renames);
     RUN_TEST(test_stealPortAndSignFramesConfig);
 
     exit(UNITY_END());

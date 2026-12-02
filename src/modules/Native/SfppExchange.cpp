@@ -44,7 +44,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
                                                                                     size_t sketchBytes, meshtastic_PortNum port,
                                                                                     SfppSendLane lane)
 {
-    if (portduino_config.sfpp_enum_listen_only)
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode)))
         return SendOutcome::Dropped; // listen-only: accept overheard traffic, never transmit
     if (!server_.budgetAvailable(lane))
         return SendOutcome::Refused; // the whole archive budget is spent for this window
@@ -184,7 +184,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
         peerState_.noteAdvert(mp.from, root, advert.storeScope, advert, clock_.monoNowMs());
     const bool summaryChanged = advertUpdate.summaryChanged;
     logEnum("rx", "advert", advert.scope, mp.decoded.payload.size, mp.from, -1, 0, 1, t->message.size);
-    if (portduino_config.sfpp_enum_listen_only)
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode)))
         return; // listen-only: never request
 
     const uint32_t capacity = advert.sketch.capacity();
@@ -446,6 +446,12 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
         return;
     }
 
+    if (portduino_config.sfpp_mode == sfppmode::Mode::Listen) {
+        // Listen presents a complete recovered text to the phone and stores nothing.
+        deliverRecovered(mp.channel, replay, mp.from);
+        return;
+    }
+
     if (store_.isSettledHash(root, SFPP_HASH_SIZE, hash))
         return; // evicted on purpose: not taken back
     const pinsketch::Element shortId = sfppsr::shortId(hash, sizeof(hash));
@@ -546,7 +552,7 @@ void StoreForwardPlusPlusModule::handleEnumRequest(const meshtastic_MeshPacket &
 {
     const NodeNum self = nodeDB->getNodeNum();
     const bool named = mp.to == self || (mp.to == NODENUM_BROADCAST && t->encapsulated_to == self);
-    if (portduino_config.sfpp_enum_listen_only || !named)
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode)) || !named)
         return;
 
     sfppsr::Scope scope;
@@ -648,7 +654,7 @@ void StoreForwardPlusPlusModule::signalListingTooLarge(const meshtastic_MeshPack
 void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
     uint32_t contentClass = 0;
-    if (portduino_config.sfpp_enum_listen_only || !sfppsr::parseAdvertRequest(*t, contentClass))
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode)) || !sfppsr::parseAdvertRequest(*t, contentClass))
         return;
     if (!isBroadcast(mp.to) && mp.to != nodeDB->getNodeNum())
         return;
@@ -666,7 +672,7 @@ void StoreForwardPlusPlusModule::handleAdvertRequest(const meshtastic_MeshPacket
 
 void StoreForwardPlusPlusModule::handleItemRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
 {
-    if (portduino_config.sfpp_enum_listen_only || mp.to != nodeDB->getNodeNum())
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode)) || mp.to != nodeDB->getNodeNum())
         return;
 
     sfppsr::ShortIdList list;

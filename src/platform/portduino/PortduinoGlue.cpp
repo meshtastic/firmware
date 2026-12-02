@@ -57,8 +57,8 @@ extern char **environ;
 #endif
 
 #include "LinuxBluetooth.h"
+#include "mesh/NodeDB.h" // moduleConfig for the SF++ mode fields
 #ifdef MESHTASTIC_LINUX_BLE
-#include "mesh/NodeDB.h"               // config.bluetooth.enabled
 extern LinuxBluetooth *linuxBluetooth; // defined in main.cpp
 #endif
 
@@ -1592,56 +1592,123 @@ bool loadConfig(const char *configPath)
         }
 
         if (yamlConfig["StoreAndForward"]) {
-            portduino_config.sfpp_enabled = (yamlConfig["StoreAndForward"]["Enabled"]).as<bool>(false);
-            portduino_config.sfpp_db_path = (yamlConfig["StoreAndForward"]["DBPath"]).as<std::string>("/var/lib/meshtasticd/");
-            portduino_config.sfpp_hops = (yamlConfig["StoreAndForward"]["Hops"]).as<int>(3);
-            const YAML::Node stealPort = yamlConfig["StoreAndForward"]["StealPort"];
-            std::string stealMode = stealPort && stealPort.IsScalar() ? stealPort.Scalar() : "no";
-            std::transform(stealMode.begin(), stealMode.end(), stealMode.begin(),
-                           [](unsigned char c) { return (char)std::tolower(c); });
-            if (stealMode == "yes" || stealMode == "true")
-                portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
-            else if (stealMode == "aware")
-                portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
-            else
-                portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
-            portduino_config.sfpp_sign_frames = (yamlConfig["StoreAndForward"]["SignFrames"]).as<bool>(true);
-            std::string repair = (yamlConfig["StoreAndForward"]["Repair"]).as<std::string>("sketch");
+            const YAML::Node sfppYaml = yamlConfig["StoreAndForward"];
+            std::string deprecatedKeys;
+            auto noteOldKey = [&deprecatedKeys](const char *oldName, const char *newName) {
+                if (!deprecatedKeys.empty())
+                    deprecatedKeys += ", ";
+                deprecatedKeys += std::string(oldName) + " -> " + newName;
+            };
+            auto lower = [](std::string value) {
+                std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                return value;
+            };
+
+            // The mode is the new setting; the old booleans are aliases. Without any YAML mode, the
+            // released module config decides, and any is_server keeps serving as it did before.
+            sfppmode::Mode mode = sfppmode::Mode::Off;
+            const YAML::Node modeNode = sfppYaml["Mode"];
+            if (modeNode && modeNode.IsScalar()) {
+                const std::string value = lower(modeNode.Scalar());
+                if (value == "listen")
+                    mode = sfppmode::Mode::Listen;
+                else if (value == "collect")
+                    mode = sfppmode::Mode::Collect;
+                else if (value == "archive")
+                    mode = sfppmode::Mode::Archive;
+                if (sfppYaml["Enabled"])
+                    noteOldKey("Enabled", "Mode");
+                if (sfppYaml["EnumListenOnly"])
+                    noteOldKey("EnumListenOnly", "Mode");
+            } else if (sfppYaml["Enabled"] || sfppYaml["EnumListenOnly"]) {
+                noteOldKey("Enabled", "Mode");
+                noteOldKey("EnumListenOnly", "Mode");
+                const bool enabled = sfppYaml["Enabled"].as<bool>(false);
+                const bool listenOnly = sfppYaml["EnumListenOnly"].as<bool>(false);
+                mode = !enabled ? sfppmode::Mode::Off : (listenOnly ? sfppmode::Mode::Collect : sfppmode::Mode::Archive);
+            } else {
+                const auto &fields = moduleConfig.store_forward;
+                mode =
+                    !fields.enabled ? sfppmode::Mode::Off : (fields.is_server ? sfppmode::Mode::Archive : sfppmode::Mode::Listen);
+            }
+            portduino_config.sfpp_mode = mode;
+            portduino_config.sfpp_enabled = sfppmode::receives(mode);
+            portduino_config.sfpp_enum_listen_only = !sfppmode::transmits(mode);
+
+            // Report the effective mode back on the released fields; an Archive keeps heartbeat on,
+            // so an older server config reads as Archive rather than Collect.
+            moduleConfig.has_store_forward = true;
+            moduleConfig.store_forward.enabled = mode != sfppmode::Mode::Off;
+            moduleConfig.store_forward.is_server = mode == sfppmode::Mode::Collect || mode == sfppmode::Mode::Archive;
+            moduleConfig.store_forward.heartbeat = mode == sfppmode::Mode::Archive;
+
+            portduino_config.sfpp_db_path = sfppYaml["DBPath"].as<std::string>("/var/lib/meshtasticd/");
+            portduino_config.sfpp_hops = sfppYaml["Hops"].as<int>(3);
+            portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
+            const YAML::Node portNode = sfppYaml["Port"];
+            if (portNode && portNode.IsScalar()) {
+                const std::string value = lower(portNode.Scalar());
+                if (value == "text")
+                    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
+                else if (value == "both")
+                    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+                if (sfppYaml["StealPort"])
+                    noteOldKey("StealPort", "Port");
+            } else if (sfppYaml["StealPort"]) {
+                noteOldKey("StealPort", "Port");
+                const std::string value = lower(sfppYaml["StealPort"].as<std::string>("no"));
+                if (value == "yes" || value == "true")
+                    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_YES;
+                else if (value == "aware")
+                    portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_AWARE;
+            }
+            portduino_config.sfpp_sign_frames = sfppYaml["SignFrames"].as<bool>(true);
+            std::string repair = sfppYaml["Repair"].as<std::string>("sketch");
             if (repair == "enum")
                 portduino_config.sfpp_repair = SFPP_REPAIR_ENUM;
             else if (repair == "sketch")
                 portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
             else
                 portduino_config.sfpp_repair = SFPP_REPAIR_SKETCH;
-            portduino_config.sfpp_enum_interval = (yamlConfig["StoreAndForward"]["EnumInterval"]).as<uint32_t>(60);
+
+            portduino_config.sfpp_enum_interval = sfppYaml["AdvertInterval"].as<uint32_t>(60);
+            if (!sfppYaml["AdvertInterval"] && sfppYaml["EnumInterval"]) {
+                noteOldKey("EnumInterval", "AdvertInterval");
+                portduino_config.sfpp_enum_interval = sfppYaml["EnumInterval"].as<uint32_t>(60);
+            }
             if (portduino_config.sfpp_enum_interval < 1)
                 portduino_config.sfpp_enum_interval = 1;
-            portduino_config.sfpp_enum_drain_ms = (yamlConfig["StoreAndForward"]["EnumDrainMs"]).as<uint32_t>(20000);
+
+            portduino_config.sfpp_enum_drain_ms = sfppYaml["FrameIntervalMs"].as<uint32_t>(20000);
+            if (!sfppYaml["FrameIntervalMs"] && sfppYaml["EnumDrainMs"]) {
+                noteOldKey("EnumDrainMs", "FrameIntervalMs");
+                portduino_config.sfpp_enum_drain_ms = sfppYaml["EnumDrainMs"].as<uint32_t>(20000);
+            }
             if (portduino_config.sfpp_enum_drain_ms < 100)
                 portduino_config.sfpp_enum_drain_ms = 100;
-            portduino_config.sfpp_enum_listen_only = (yamlConfig["StoreAndForward"]["EnumListenOnly"]).as<bool>(false);
-            portduino_config.sfpp_channel_stats = (yamlConfig["StoreAndForward"]["ChannelStats"]).as<bool>(false);
-            portduino_config.sfpp_serve_cooldown_s = (yamlConfig["StoreAndForward"]["ServeCooldownS"]).as<uint32_t>(900);
-            portduino_config.sfpp_listing_cooldown_s = (yamlConfig["StoreAndForward"]["ListingCooldownS"]).as<uint32_t>(900);
-            portduino_config.sfpp_window_capacity =
-                (yamlConfig["StoreAndForward"]["AdvertCapacity"]).as<std::string>("window") != "writes";
-            portduino_config.sfpp_max_ids_per_frame = (yamlConfig["StoreAndForward"]["MaxIdsPerFrame"]).as<uint32_t>(40);
+            portduino_config.sfpp_channel_stats = (sfppYaml["ChannelStats"]).as<bool>(false);
+            portduino_config.sfpp_serve_cooldown_s = (sfppYaml["ServeCooldownS"]).as<uint32_t>(900);
+            portduino_config.sfpp_listing_cooldown_s = (sfppYaml["ListingCooldownS"]).as<uint32_t>(900);
+            portduino_config.sfpp_window_capacity = (sfppYaml["AdvertCapacity"]).as<std::string>("window") != "writes";
+            portduino_config.sfpp_max_ids_per_frame = (sfppYaml["MaxIdsPerFrame"]).as<uint32_t>(40);
             if (portduino_config.sfpp_max_ids_per_frame < 4)
                 portduino_config.sfpp_max_ids_per_frame = 4;
             if (portduino_config.sfpp_max_ids_per_frame > 40)
                 portduino_config.sfpp_max_ids_per_frame = 40;
-            portduino_config.sfpp_retention_hours = (yamlConfig["StoreAndForward"]["RetentionHours"]).as<uint32_t>(48);
+            portduino_config.sfpp_retention_hours = (sfppYaml["RetentionHours"]).as<uint32_t>(48);
             if (portduino_config.sfpp_retention_hours < 1)
                 portduino_config.sfpp_retention_hours = 1;
             if (portduino_config.sfpp_retention_hours > 72)
                 portduino_config.sfpp_retention_hours = 72;
-            portduino_config.sfpp_window_hours = (yamlConfig["StoreAndForward"]["WindowHours"]).as<uint32_t>(24);
+            portduino_config.sfpp_window_hours = (sfppYaml["WindowHours"]).as<uint32_t>(24);
             if (portduino_config.sfpp_window_hours < 1)
                 portduino_config.sfpp_window_hours = 1;
             if (portduino_config.sfpp_window_hours > portduino_config.sfpp_retention_hours)
                 portduino_config.sfpp_window_hours = portduino_config.sfpp_retention_hours;
-            portduino_config.sfpp_max_rows = (yamlConfig["StoreAndForward"]["MaxRows"]).as<uint32_t>(0);
-            portduino_config.sfpp_hold_unattested = (yamlConfig["StoreAndForward"]["HoldUnattested"]).as<bool>(true);
+            portduino_config.sfpp_max_rows = (sfppYaml["MaxRows"]).as<uint32_t>(0);
+            portduino_config.sfpp_hold_unattested = (sfppYaml["HoldUnattested"]).as<bool>(true);
+            if (!deprecatedKeys.empty())
+                LOG_WARN("StoreAndForward: deprecated YAML key(s): %s", deprecatedKeys.c_str());
         }
         if (yamlConfig["Routing"]) {
             if (yamlConfig["Routing"]["WhitelistPorts"]) {

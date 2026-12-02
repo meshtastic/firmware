@@ -753,6 +753,7 @@ void setUp(void)
     dbDir = dir ? dir : "/tmp";
     portduino_config.sfpp_db_path = dbDir + "/";
     portduino_config.sfpp_enabled = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
     portduino_config.sfpp_hops = 3;
     portduino_config.sfpp_steal_port = SFPP_STEAL_PORT_NO;
     portduino_config.sfpp_channel_stats = false;
@@ -2676,10 +2677,19 @@ void test_clock_wall_reads_follow_the_rtc_quality()
 void test_unopenable_database_disables_sfpp_and_keeps_running()
 {
     delete testSfpp;
+    moduleConfig.has_store_forward = true;
+    moduleConfig.store_forward.enabled = true;
+    moduleConfig.store_forward.is_server = true;
+    moduleConfig.store_forward.heartbeat = true;
+    portduino_config.sfpp_mode = sfppmode::Mode::Archive;
     portduino_config.sfpp_db_path = dbDir + "/missing-subdirectory/";
     testSfpp = new TestSfppModule();
     portduino_config.sfpp_db_path = dbDir + "/";
     TEST_ASSERT_FALSE(sfppHarness(*testSfpp).store().usable());
+    // No store clamps Archive to Listen and reports it before the module is disabled.
+    TEST_ASSERT_TRUE(moduleConfig.store_forward.enabled);
+    TEST_ASSERT_FALSE(moduleConfig.store_forward.is_server);
+    TEST_ASSERT_FALSE(moduleConfig.store_forward.heartbeat);
 
     meshtastic_MeshPacket text = meshtastic_MeshPacket_init_zero;
     text.which_payload_variant = meshtastic_MeshPacket_decoded_tag;

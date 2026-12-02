@@ -12,6 +12,7 @@
 #include "LR11x0Interface.h"
 #include "Module.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include "sfpp/SfppMode.h"
 #include "sfpp/SfppPortPolicy.h"
 #include "sfpp/SfppWireLimits.h"
 #ifndef ARCH_PORTDUINO_WASM
@@ -354,6 +355,7 @@ extern struct portduino_config_struct {
     // Store and Forward++
     std::string sfpp_db_path = "/var/lib/meshtasticd/";
     bool sfpp_enabled = false;
+    sfppmode::Mode sfpp_mode = sfppmode::Mode::Off;
     sfpp_steal_port_mode sfpp_steal_port = SFPP_STEAL_PORT_NO;
     bool sfpp_sign_frames = true;
     int sfpp_hops = 3;
@@ -847,18 +849,17 @@ extern struct portduino_config_struct {
         // StoreAndForward
         if (sfpp_enabled) {
             out << YAML::Key << "StoreAndForward" << YAML::Value << YAML::BeginMap;
-            out << YAML::Key << "Enabled" << YAML::Value << sfpp_enabled;
+            out << YAML::Key << "Mode" << YAML::Value << sfppmode::name(sfpp_mode);
             out << YAML::Key << "DBPath" << YAML::Value << sfpp_db_path;
             out << YAML::Key << "Hops" << YAML::Value << sfpp_hops;
-            out << YAML::Key << "StealPort" << YAML::Value
-                << (sfpp_steal_port == SFPP_STEAL_PORT_YES     ? "yes"
-                    : sfpp_steal_port == SFPP_STEAL_PORT_AWARE ? "aware"
-                                                               : "no");
+            out << YAML::Key << "Port" << YAML::Value
+                << (sfpp_steal_port == SFPP_STEAL_PORT_YES     ? "text"
+                    : sfpp_steal_port == SFPP_STEAL_PORT_AWARE ? "both"
+                                                               : "sfpp");
             out << YAML::Key << "SignFrames" << YAML::Value << sfpp_sign_frames;
             out << YAML::Key << "Repair" << YAML::Value << (sfpp_repair == SFPP_REPAIR_SKETCH ? "sketch" : "enum");
-            out << YAML::Key << "EnumInterval" << YAML::Value << sfpp_enum_interval;
-            out << YAML::Key << "EnumDrainMs" << YAML::Value << sfpp_enum_drain_ms;
-            out << YAML::Key << "EnumListenOnly" << YAML::Value << sfpp_enum_listen_only;
+            out << YAML::Key << "AdvertInterval" << YAML::Value << sfpp_enum_interval;
+            out << YAML::Key << "FrameIntervalMs" << YAML::Value << sfpp_enum_drain_ms;
             out << YAML::Key << "ChannelStats" << YAML::Value << sfpp_channel_stats;
             out << YAML::Key << "ServeCooldownS" << YAML::Value << sfpp_serve_cooldown_s;
             out << YAML::Key << "ListingCooldownS" << YAML::Value << sfpp_listing_cooldown_s;

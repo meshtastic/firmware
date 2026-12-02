@@ -434,7 +434,7 @@ bool SfppPuller::ledgerDueNow() const
 
 void SfppPuller::sendDuePull()
 {
-    if (portduino_config.sfpp_enum_listen_only)
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode)))
         return;
     const uint32_t nowMs = clock_.monoNowMs();
     // One request per pacer slot, shared with the item drain on this node.

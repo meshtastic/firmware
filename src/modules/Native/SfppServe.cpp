@@ -6,7 +6,7 @@
 
 ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone)
 {
-    if (portduino_config.sfpp_enum_listen_only) {
+    if ((!sfppmode::transmits(portduino_config.sfpp_mode))) {
         if (p)
             packetPool.release(p);
         return ERRNO_DISABLED;

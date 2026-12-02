@@ -322,7 +322,12 @@ void setupModules()
 #endif
 #if defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)
 #if !MESHTASTIC_EXCLUDE_STOREFORWARD
-    if (moduleConfig.has_store_forward && moduleConfig.store_forward.enabled) {
+    bool startOldStoreForward = moduleConfig.has_store_forward && moduleConfig.store_forward.enabled;
+#if ARCH_PORTDUINO
+    // SF++ on a Linux host owns the store; the old module must not start beside it.
+    startOldStoreForward = startOldStoreForward && !portduino_config.sfpp_enabled;
+#endif
+    if (startOldStoreForward) {
         storeForwardModule = new StoreForwardModule();
     }
 #endif

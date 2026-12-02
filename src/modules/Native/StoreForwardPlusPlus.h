@@ -126,6 +126,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
 
     // The mode the released store_forward fields ask for, reported once when it changes.
     sfppmode::Mode reportedMode_ = sfppmode::Mode::Off;
+    // Clamp the requested mode to this node's capabilities, write it back and log a change.
+    void reportMode(bool hasStore);
 
     // --- The pull side: the hole ledger schedules every request ---
     bool summaryMatchesPeer(const uint8_t *root, NodeNum peer);

@@ -18,6 +18,19 @@ namespace sfppmode
 
 enum class Mode : uint8_t { Off = 0, Listen, Collect, Archive };
 
+inline bool receives(Mode mode)
+{
+    return mode != Mode::Off;
+}
+inline bool stores(Mode mode)
+{
+    return mode == Mode::Collect || mode == Mode::Archive;
+}
+inline bool transmits(Mode mode)
+{
+    return mode == Mode::Archive;
+}
+
 inline Mode fromConfig(bool enabled, bool isServer, bool heartbeat, bool hasStore)
 {
     if (!enabled)
