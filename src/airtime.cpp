@@ -354,6 +354,12 @@ void AirTime::reportRadioUtilization(float channelUtilPercent, float txUtilPerce
     w.radioTxUtil = txUtilPercent;
 }
 
+void AirTime::clearRadioUtilization()
+{
+    Held held(this);
+    w.hasRadioReport = false;
+}
+
 uint8_t AirTime::getSilentMinutes(float txPercent, float dutyCycle)
 {
     Held held(this);

@@ -222,6 +222,8 @@ void TransparentRadio::setState(State next)
 {
     if (next == State::Ready && state != State::Ready)
         lastStatsPollMs = Time::getMillis();
+    else if (next != State::Ready && state == State::Ready && airTime)
+        airTime->clearRadioUtilization(); // gone, rebooted or swapped: its figures no longer describe our air
     state = next;
     bootTextBytes = 0;
     if (next != State::Ready)
@@ -537,7 +539,8 @@ void TransparentRadio::handleAdminReply(const meshtastic_MeshPacket &p)
 /// its unsolicited DeviceMetrics (about once a minute, while its queue to us is empty) serve the same purpose.
 void TransparentRadio::handleDeviceTelemetry(const meshtastic_MeshPacket &p)
 {
-    if (p.from != deviceNodeNum && p.from != 0) // the device decodes nothing it hears, so only its own telemetry
+    // Only the confirmed device's own telemetry: it decodes nothing it hears, and before Ready it may still be a normal node.
+    if (state != State::Ready || p.from != deviceNodeNum)
         return;
     meshtastic_Telemetry t = meshtastic_Telemetry_init_zero;
     if (!pb_decode_from_bytes(p.decoded.payload.bytes, p.decoded.payload.size, &meshtastic_Telemetry_msg, &t))

@@ -161,6 +161,8 @@ class AirTime : private concurrency::OSThread
     /// A radio that measures its own airtime (a transparent-mode device) reports it here. For
     /// RADIO_REPORT_MAX_AGE_SECS after each report it replaces both percentages computed from this node's own log.
     void reportRadioUtilization(float channelUtilPercent, float txUtilPercent);
+    /// Forget the last report, e.g. when that radio goes away; this node's own log applies again at once.
+    void clearRadioUtilization();
     static constexpr uint32_t RADIO_REPORT_MAX_AGE_SECS = 180;
 
   private:
@@ -226,8 +228,8 @@ class AirTime : private concurrency::OSThread
 
         void logAirtime(reportTypes reportType, uint32_t airtime_ms, const Held &);
         float channelUtilizationPercent(const Held &);
-        /// The bucket sum alone. syncNow() folds the EMA and cannot reach it through
-        /// channelUtilizationPercent(), which would re-enter syncNow().
+        /// The bucket sum, or a fresh radio report in its place, so the EMA syncNow() folds follows the
+        /// radio too. syncNow() cannot reach it through channelUtilizationPercent(), which would re-enter it.
         float channelUtilizationPercentRaw(const Held &);
         float smoothedChannelUtilizationPercent(const Held &);
         /// Fold `steps` readings of `sample` into channelUtilAvg. Power by squaring, so a

@@ -154,7 +154,8 @@ static bool isStatsPoll(const meshtastic_ToRadio &tr)
 {
     return tr.which_payload_variant == meshtastic_ToRadio_packet_tag &&
            tr.packet.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
-           tr.packet.decoded.portnum == meshtastic_PortNum_TELEMETRY_APP;
+           tr.packet.decoded.portnum == meshtastic_PortNum_TELEMETRY_APP && tr.packet.to == DEVICE_NODE &&
+           tr.packet.decoded.want_response;
 }
 
 /// Every ToRadio the radio wrote since the last call, in order, except stats polls (see statsPolls). Wake bytes and
@@ -926,6 +927,38 @@ void test_device_metrics_count_only_with_both_percentages(void)
     TEST_ASSERT_EQUAL_FLOAT(1.5f, testAirTime->utilizationTXPercent());
 }
 
+// The device's figures go when it does: a link loss (also a reboot or a swap, which restart the handshake)
+// puts this node back on its own log at once rather than for the rest of the report's lifetime.
+void test_leaving_ready_drops_the_device_figures(void)
+{
+    bringReady();
+    deviceSendsTelemetry(localStats(37.5f, 4.25f));
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_FLOAT(37.5f, testAirTime->channelUtilizationPercent());
+
+    fakeLink->readFails = true;
+    radio->runOnce();
+    TEST_ASSERT_EQUAL((int)TransparentRadio::State::Disconnected, (int)radio->getState());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->channelUtilizationPercent());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->utilizationTXPercent());
+}
+
+// Before Ready the device may still be a normal node, and transparent mode is unconfirmed: its telemetry
+// is not yet a measurement of the air this node uses.
+void test_telemetry_before_ready_is_ignored(void)
+{
+    radio->runOnce();
+    takeToRadio();
+    meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+    fr.which_payload_variant = meshtastic_FromRadio_my_info_tag;
+    fr.my_info.my_node_num = DEVICE_NODE; // the device's number is known, the handshake is not done
+    deviceSends(fr);
+    deviceSendsTelemetry(localStats(50.0f, 9.0f));
+    radio->runOnce();
+    TEST_ASSERT_EQUAL((int)TransparentRadio::State::Configuring, (int)radio->getState());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->channelUtilizationPercent());
+}
+
 // Telemetry from any node but the device is not the device's measurement and changes nothing.
 void test_telemetry_from_another_node_is_ignored(void)
 {
@@ -1380,6 +1413,8 @@ void setup()
     RUN_TEST(test_device_local_stats_replace_our_airtime_readings);
     RUN_TEST(test_device_metrics_count_only_with_both_percentages);
     RUN_TEST(test_telemetry_from_another_node_is_ignored);
+    RUN_TEST(test_leaving_ready_drops_the_device_figures);
+    RUN_TEST(test_telemetry_before_ready_is_ignored);
     exit(UNITY_END());
 }
 

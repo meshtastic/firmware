@@ -1272,6 +1272,43 @@ void test_backwards_uptime_degrades_safely()
 // for isTxAllowedChannelUtil() regaining its pre-split shape. Two of the methods called take no
 // lock at all. Portduino compiles Lock::lock() to an empty body, so the assert is the only check
 // that works natively; on hardware the same bug is a deadlock.
+// A transparent-mode host gates on its radio's own figures, which count the failed receptions and refused
+// frames its own log never sees. They stand for RADIO_REPORT_MAX_AGE_SECS after each report, then this
+// node's log applies again; clearing them (the radio went away) restores the log at once.
+void test_radio_report_replaces_both_readings_until_stale_or_cleared()
+{
+    Time::setTestMillis(0);
+    AirTime a;
+    a.logAirtime(RX_LOG, 6000); // our own log: 10% channel utilisation
+    a.reportRadioUtilization(42.0f, 3.5f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 42.0f, a.channelUtilizationPercent());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.5f, a.utilizationTXPercent());
+
+    Time::advanceTestMillis(AirTime::RADIO_REPORT_MAX_AGE_SECS * 1000u);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 42.0f, a.channelUtilizationPercent());
+    Time::advanceTestMillis(1000u);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, a.channelUtilizationPercent()); // our 6 s aged out of the window too
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, a.utilizationTXPercent());
+
+    a.reportRadioUtilization(42.0f, 3.5f);
+    a.clearRadioUtilization();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, a.channelUtilizationPercent());
+}
+
+// The smoothed trend folds the reported figure too, so a consumer of the trend (hop scaling) sees the radio's
+// channel rather than the host's partial view.
+void test_smoothed_channel_utilization_follows_a_radio_report()
+{
+    Time::setTestMillis(0);
+    AirTime a;
+    (void)a.smoothedChannelUtilizationPercent();
+    for (int i = 0; i < 15; i++) { // 150 s: inside the report's lifetime, so refresh it as the poll would
+        a.reportRadioUtilization(50.0f, 0.0f);
+        Time::advanceTestMillis(10u * 1000u);
+    }
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.0f, a.smoothedChannelUtilizationPercent());
+}
+
 void test_no_public_method_takes_the_lock_twice()
 {
     Time::setTestMillis(0);
@@ -1299,6 +1336,8 @@ void test_no_public_method_takes_the_lock_twice()
     (void)a.isTxAllowedChannelUtil(false);
     (void)a.isTxAllowedChannelUtil(true);
     (void)a.isTxAllowedAirUtil();
+    a.reportRadioUtilization(5.0f, 1.0f);
+    a.clearRadioUtilization();
 
     // Reaching here without the assert firing IS the assertion; check the object still works.
     TEST_ASSERT_TRUE(a.airtimeReport(TX_LOG, report, PERIODS_TO_LOG));
@@ -1384,6 +1423,8 @@ void setup()
     RUN_TEST(test_multi_day_sleep_clears_every_window);
     RUN_TEST(test_backwards_uptime_degrades_safely);
     RUN_TEST(test_no_public_method_takes_the_lock_twice);
+    RUN_TEST(test_radio_report_replaces_both_readings_until_stale_or_cleared);
+    RUN_TEST(test_smoothed_channel_utilization_follows_a_radio_report);
     exit(UNITY_END());
 }
 
