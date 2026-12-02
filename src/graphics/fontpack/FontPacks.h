@@ -47,7 +47,8 @@ bool isPackPath(const char *path);
 /// True for a path in kFontDir, or kFontDir itself, however written ("/fonts/x", "//fonts/./x")
 bool isInFontDir(const char *path);
 
-/// Starts receiving a pack for packPath (a file transfer) into a partial file. False: refused
+/// Starts receiving a pack for packPath (a file transfer): into a partial file, or into a free slot of the board's
+/// flash. False: refused (no free slot...)
 bool beginReceive(const char *packPath);
 
 /// Stores the next bytes of the pack being received
@@ -60,10 +61,11 @@ bool endReceive();
 /// Abandons the pack being received
 void abortReceive();
 
-/// Removes an installed pack, which can be in use. Any thread except the screen's
+/// Removes an installed pack (file or flash slot), which can be in use. Any thread except the screen's
 bool remove(const char *packPath);
 
-/// Removes every installed pack, which can be in use. Returns how many were removed. Any thread except the screen's
+/// Removes every installed pack (files and flash slots), which can be in use. Returns how many were removed. Any thread except
+/// the screen's
 int removeAll();
 
 /// True when the built-in fonts draw this code point themselves (ASCII, Latin-1, and the script of a language build
