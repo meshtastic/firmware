@@ -1,11 +1,13 @@
 # FAULT: a placement sets the MAX31865 DRDY line, which the slot wires, a setting the module does
-# not have, and a section the module does not set. Expect an ERROR for each, and exit 1.
+# not have, a section the module does not set, and the radio's Lora.Module, which a placement
+# cannot set. Expect an ERROR for each, and exit 1.
 General:
   AvailableDirectory: ../../../../bin/config.d/
 WisBlock:
   Host: raspberry-pi
   Carrier: rak6421
   Slots:
+    IOExtSlot1: { Module: RAK13300, Lora: { Module: bogus } }
     IOExtSlot2:
       Module: RAK12022
       MAX31865: { DRDY: 5, Bias: 1 }

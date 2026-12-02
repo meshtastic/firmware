@@ -702,6 +702,8 @@ assert "an SPI peripheral without a spidev is refused" 1 peripheral-no-spidev.ya
 	"MAX31865 has no spidev"
 assert "a peripheral on the display's spidev is refused" 1 peripheral-spidev-on-display.yaml check \
 	"MAX31865.spidev /dev/spidev1.0 is also used by Display"
+assert "a peripheral on a display's default spidev is refused" 1 peripheral-spidev-on-implicit-display.yaml check \
+	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
 assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
 	"LIS3DH.INT1 is GPIO 16"
 
@@ -736,12 +738,18 @@ assert "a placement with a wire count passes the check" 0 wisblock/rak6421-rtd-w
 assert "a placement cannot set a slot-wired line or an unknown setting" 1 wisblock/rak6421-setting-wired-by-slot.yaml check \
 	"WisBlock.Slots.IOExtSlot2.MAX31865.DRDY is wired by the slot and cannot be set here" \
 	"WisBlock.Slots.IOExtSlot2.MAX31865.Bias: the module has no such setting" \
-	"WisBlock.Slots.IOExtSlot2.LIS3DH: the module has no LIS3DH settings"
+	"WisBlock.Slots.IOExtSlot2.LIS3DH: the module has no LIS3DH settings" \
+	"WisBlock.Slots.IOExtSlot1.Lora.Module cannot be set in a placement"
 assert "a module name with a path in it is refused" 1 wisblock/rak6421-module-path.yaml check \
 	"WisBlock.Slots.IOExtSlot1 '../wisblock/module-rak13300' is not a name" \
 	"!could not be read"
 assert "a placement with every slot commented out is flagged" 0 wisblock/rak6421-no-slots.yaml check \
 	"WisBlock.Slots places no module"
+assert "a WisBlock value that is not a map is refused" 1 wisblock/wisblock-not-a-map.yaml check \
+	"WisBlock must map Host, Carrier and Slots"
+assert "an empty Lora mapping next to the placement is not a second source" 0 wisblock/rak6421-empty-lora-map.yaml check \
+	"!as well as by the WisBlock modules" \
+	"Configuration looks good."
 assert "two WisBlock placements are refused" 1 wisblock/rak6421-two-placements/config.yaml check \
 	"WisBlock is set in" \
 	"keep one placement"

@@ -1,6 +1,7 @@
 #ifndef ARCH_PORTDUINO_WASM
 
 #include "WisBlockConfig.h"
+#include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include <algorithm>
 #include <cctype>
@@ -329,6 +330,10 @@ bool Resolver::overridesFit(const YAML::Node &module, const YAML::Node &slot, co
             } else if (mentionsSignal(body[key], slot)) {
                 error(where + "." + section + "." + key + " is wired by the slot and cannot be set here");
                 fit = false;
+            } else if (const PeripheralKey *tunable = peripheralKey(section, key);
+                       !tunable || tunable->kind != PeripheralValue::Int) {
+                error(where + "." + section + "." + key + " cannot be set in a placement");
+                fit = false;
             }
         }
     }
@@ -393,6 +398,10 @@ void Resolver::placeModule(const YAML::Node &carrierSlots, const std::string &sl
 
 bool Resolver::run()
 {
+    if (!placement.IsMap()) {
+        error("WisBlock must map Host, Carrier and Slots");
+        return false;
+    }
     const std::string carrierName = placement["Carrier"].as<std::string>("");
     if (carrierName.empty()) {
         error("WisBlock.Carrier is not set");
@@ -491,7 +500,8 @@ void wisblockNoteFile(const YAML::Node &doc, const std::string &file)
         return;
     for (const auto &entry : doc) {
         const std::string section = entry.first.as<std::string>("");
-        if (section != "WisBlock" && section != "Meta" && !entry.second.IsNull())
+        const bool empty = entry.second.IsNull() || (entry.second.IsMap() && entry.second.size() == 0);
+        if (section != "WisBlock" && section != "Meta" && !empty)
             sectionFiles[section].push_back(file);
     }
     if (!doc["WisBlock"])

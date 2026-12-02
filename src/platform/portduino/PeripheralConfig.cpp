@@ -23,6 +23,32 @@ std::string devicePath(std::string path)
     return path;
 }
 
+std::string spidevOfHost(const std::string &path, int host)
+{
+    if (!path.empty())
+        return path;
+    return "/dev/spidev" + std::to_string(host & 0x0f) + "." + std::to_string(host >> 4);
+}
+
+bool displayOnSpi()
+{
+    switch (portduino_config.displayPanel) {
+    case no_screen:
+    case x11:
+    case fb:
+    case hub75:
+        return false;
+    default:
+        return true;
+    }
+}
+
+bool touchscreenOnSpi()
+{
+    return (portduino_config.touchscreenModule == xpt2046 || portduino_config.touchscreenModule == stmpe610) &&
+           portduino_config.touchscreenI2CAddr == -1;
+}
+
 std::string describePin(const pinMapping &pin)
 {
     return "GPIO " + std::to_string(pin.pin) + " (gpiochip" + std::to_string(pin.gpiochip) + " line " + std::to_string(pin.line) +
@@ -144,10 +170,11 @@ std::vector<std::string> peripheralProblems()
                               portduino_config.lora_module != use_transparent && portduino_config.lora_module != use_simradio;
     if (loraOnSpidev)
         spidevOwner[portduino_config.lora_spi_dev] = "Lora";
-    if (portduino_config.displayPanel != no_screen && !portduino_config.display_spi_dev.empty())
-        spidevOwner.emplace(portduino_config.display_spi_dev, "Display");
-    if (portduino_config.touchscreenModule != no_touchscreen && !portduino_config.touchscreen_spi_dev.empty())
-        spidevOwner.emplace(portduino_config.touchscreen_spi_dev, "Touchscreen");
+    if (displayOnSpi())
+        spidevOwner.emplace(spidevOfHost(portduino_config.display_spi_dev, portduino_config.display_spi_dev_int), "Display");
+    if (touchscreenOnSpi())
+        spidevOwner.emplace(spidevOfHost(portduino_config.touchscreen_spi_dev, portduino_config.touchscreen_spi_dev_int),
+                            "Touchscreen");
     for (const auto &peripheral : peripherals) {
         const std::string &path = peripheral.second.spidev;
         if (path.empty())
