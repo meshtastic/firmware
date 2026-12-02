@@ -258,6 +258,7 @@ bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type t
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE:
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST:
     case kNotHeldType:
+    case kListingTooLargeType:
     case kLegacyRefusalType:
         return true;
     default:
@@ -377,7 +378,7 @@ bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreFo
 bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass)
 {
     out = meshtastic_StoreForwardPlusPlus_init_default;
-    out.sfpp_message_type = kNotHeldType;
+    out.sfpp_message_type = kListingTooLargeType;
     writeScope(out, contentClass);
     return true;
 }

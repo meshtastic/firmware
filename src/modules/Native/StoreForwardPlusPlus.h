@@ -116,6 +116,8 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     void handleItemFrame(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // The source cannot serve these IDs: strike it for each without waiting out the pull deadline.
     void handleNotHeld(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
+    // The source cannot list its window in one request: stop waiting for pages.
+    void handleListingTooLarge(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     // Hands a recovered original to the local phone once, when its row is deliverable.
     void deliverRecovered(ChannelIndex index, const sfppframe::Replay &replay);
     // One INFO line per channel on an advert tick: row counts by class and state.

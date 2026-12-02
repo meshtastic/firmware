@@ -771,21 +771,27 @@ void StoreForwardPlusPlusModule::handleNotHeld(const meshtastic_MeshPacket &mp, 
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (!rootForPacket(mp, root))
         return;
-    if (t->sr_short_ids_count == 0) {
-        // A refusal with no IDs: the window is too large to list, so stop waiting for its pages.
-        if (!puller_.releaseListing(root, mp.from))
-            return;
-        sfppsr::Scope logScope;
-        copyScopeRoot(root, SFPP_HASH_SIZE, logScope, sfppsr::kWholeSetBucket);
-        logEnum("rx", "listing_too_large", logScope, mp.decoded.payload.size, mp.from, 0, 0, 1);
-        return;
-    }
     sfppsr::ShortIdList list;
     if (!sfppsr::parseShortIds(*t, list) || list.scope.contentClass != sfppsr::kTextClass)
         return;
     if (!puller_.noteNotHeld(root, mp.from, list.ids))
         return;
     logEnum("rx", "not_held", list.scope, mp.decoded.payload.size, mp.from, (int)list.ids.size(), 0, 1);
+}
+
+void StoreForwardPlusPlusModule::handleListingTooLarge(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t)
+{
+    if (mp.to != nodeDB->getNodeNum())
+        return; // only the requester acts on it
+    uint8_t root[SFPP_HASH_SIZE] = {0};
+    if (!rootForPacket(mp, root))
+        return;
+    // No IDs: the window is too large to list, so stop waiting for pages without charging the source.
+    if (!puller_.releaseListing(root, mp.from))
+        return;
+    sfppsr::Scope logScope;
+    copyScopeRoot(root, SFPP_HASH_SIZE, logScope, sfppsr::kWholeSetBucket);
+    logEnum("rx", "listing_too_large", logScope, mp.decoded.payload.size, mp.from, 0, 0, 1);
 }
 
 #endif // has include sqlite3

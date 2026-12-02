@@ -81,6 +81,10 @@ uint32_t codeToStoreSize(uint8_t code);
 constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kNotHeldType =
     meshtastic_StoreForwardPlusPlus_SFPP_message_type_NOT_HELD;
 
+// The answer to a listing request whose window does not fit one listing: no short IDs.
+constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kListingTooLargeType =
+    meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE;
+
 // The placeholder older archives used for either refusal; a receiver still reads it.
 constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kLegacyRefusalType =
     meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
@@ -128,7 +132,7 @@ bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &
 bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                   uint32_t contentClass = kTextClass);
 // A refusal with no IDs: the window is too large to list in one request and the requester must stop
-// waiting for pages. It still uses the legacy placeholder until the listing type is sent.
+// waiting for pages.
 bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);
 
 // Parse. False means the message must be discarded without an answer.

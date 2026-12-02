@@ -297,8 +297,14 @@ bool StoreForwardPlusPlusModule::handleReceivedProtobuf(const meshtastic_MeshPac
         case sfppsr::kNotHeldType:
             handleNotHeld(mp, t);
             break;
+        case sfppsr::kListingTooLargeType:
+            handleListingTooLarge(mp, t);
+            break;
         case sfppsr::kLegacyRefusalType: // older archives sent the placeholder for both refusals
-            handleNotHeld(mp, t);
+            if (t->sr_short_ids_count == 0)
+                handleListingTooLarge(mp, t);
+            else
+                handleNotHeld(mp, t);
             break;
         default:
             break; // retired or unbuilt types

@@ -7415,7 +7415,7 @@ void test_listing_over_255_pages_is_signalled()
     TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequestTo(LEARNER_NODE, PROVIDER_NODE)));
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
-    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE, typeOf(sent[0]));
     TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, sent[0].to);
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(sent[0]).sr_short_ids_count);
 }
@@ -7431,10 +7431,39 @@ void test_listing_that_overflows_the_queue_is_signalled()
     TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, listingRequestTo(LEARNER_NODE, PROVIDER_NODE)));
     std::vector<meshtastic_MeshPacket> sent = takeSent();
     TEST_ASSERT_EQUAL_UINT(1, sent.size());
-    TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, typeOf(sent[0]));
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE, typeOf(sent[0]));
     for (uint32_t tick = 0; tick < 8; tick++)
         for (const auto &out : drainProviderOne(2000))
             TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE, typeOf(out));
+}
+
+// The refusal releases the listing pull without charging the source a lost frame.
+void test_listing_too_large_releases_the_listing_pull()
+{
+    ingestProvider(1);
+    portduino_config.sfpp_db_path = dirB + "/";
+    learner = new TestSfppModule(); // blank: a full-window advert sends it to the listing fallback
+
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, runProviderOnce()));
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_REQUEST, decodeSfpp(request[0]).sfpp_message_type);
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).pullsInFlight());
+
+    meshtastic_StoreForwardPlusPlus refusal = meshtastic_StoreForwardPlusPlus_init_default;
+    refusal.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE;
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = PROVIDER_NODE;
+    mp.to = LEARNER_NODE;
+    mp.channel = 0;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
+                                                 &meshtastic_StoreForwardPlusPlus_msg, &refusal);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, mp));
+
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_FALSE(sfppHarness(*learner).ledger().isDemoted(PROVIDER_NODE, Time::getMillis()));
 }
 
 // The same listing request twice queues one listing, not two: the pages already queued for this
@@ -8322,6 +8351,7 @@ void setup()
     RUN_TEST(test_long_drain_outlives_the_requester_ttl);
     RUN_TEST(test_listing_over_255_pages_is_signalled);
     RUN_TEST(test_listing_that_overflows_the_queue_is_signalled);
+    RUN_TEST(test_listing_too_large_releases_the_listing_pull);
     RUN_TEST(test_repeat_listing_request_queues_one_listing);
     RUN_TEST(test_advert_flood_is_rate_limited);
     RUN_TEST(test_advert_spends_the_serving_budget);
