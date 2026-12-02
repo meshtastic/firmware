@@ -77,9 +77,12 @@ bool parseAdvertScope(uint32_t packed, AdvertScope &out);
 uint8_t storeSizeToCode(uint32_t storeSize);
 uint32_t codeToStoreSize(uint8_t code);
 
-// Placeholder type for the "not held" reply until the release wire assigns one: an addressed list
-// of the requested short IDs this archive cannot serve.
+// An addressed list of the requested short IDs this archive cannot serve.
 constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kNotHeldType =
+    meshtastic_StoreForwardPlusPlus_SFPP_message_type_NOT_HELD;
+
+// The placeholder older archives used for either refusal; a receiver still reads it.
+constexpr meshtastic_StoreForwardPlusPlus_SFPP_message_type kLegacyRefusalType =
     meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
 
 using sfppwire::kMaxShortIds;
@@ -125,7 +128,7 @@ bool buildAdvertRequest(uint32_t contentClass, meshtastic_StoreForwardPlusPlus &
 bool buildNotHeld(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                   uint32_t contentClass = kTextClass);
 // A refusal with no IDs: the window is too large to list in one request and the requester must stop
-// waiting for pages. It reuses the not-held type until the release wire assigns its own.
+// waiting for pages. It still uses the legacy placeholder until the listing type is sent.
 bool buildListingTooLarge(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);
 
 // Parse. False means the message must be discarded without an answer.

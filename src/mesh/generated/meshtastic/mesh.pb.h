@@ -589,7 +589,13 @@ typedef enum _meshtastic_StoreForwardPlusPlus_SFPP_message_type {
     /* Ask archives to advertise one content class now. Broadcast, every
  archive holding it answers; addressed, only that archive does. The answer
  is one broadcast ADVERT for that class, at most once per listing cooldown. */
-    meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST = 16
+    meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST = 16,
+    /* The answer to an ITEM_REQUEST naming short IDs this archive cannot serve.
+ It carries those IDs in sr_short_ids, so the requester strikes only them. */
+    meshtastic_StoreForwardPlusPlus_SFPP_message_type_NOT_HELD = 17,
+    /* The answer to an ENUM_REQUEST whose window does not fit one listing. It
+ carries no short IDs; the requester stops waiting for pages. */
+    meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE = 18
 } meshtastic_StoreForwardPlusPlus_SFPP_message_type;
 
 /* Frame op code for PTY session control and stream transport.
@@ -1357,6 +1363,18 @@ typedef struct _meshtastic_MqttClientProxyMessage {
     bool retained;
 } meshtastic_MqttClientProxyMessage;
 
+/* Where a recovered text came from and how old it was when delivered. Never
+ sent over the radio links; set only on a text recovered from an SF++ archive. */
+typedef struct _meshtastic_MeshPacket_RecoveredInfo {
+    /* Node number of the archive that served the recovered text. */
+    uint32_t archive;
+    /* Seconds between the archive first hearing the original and this delivery.
+ Placement is delivery time minus this age; rx_time itself stays delivery time. */
+    uint32_t age_s;
+    /* The serving archive verified the original sender's signature before serving it. */
+    bool origin_verified;
+} meshtastic_MeshPacket_RecoveredInfo;
+
 typedef PB_BYTES_ARRAY_T(256) meshtastic_MeshPacket_encrypted_t;
 typedef PB_BYTES_ARRAY_T(32) meshtastic_MeshPacket_public_key_t;
 /* A packet envelope sent/received over the mesh
@@ -1480,6 +1498,10 @@ typedef struct _meshtastic_MeshPacket {
  Which parity of the CSMA backoff slot grid this packet may be sent in; see SlotParity.
  Set by whoever queues the packet, and read by the radio driver when it draws the backoff. */
     meshtastic_MeshPacket_SlotParity slot_parity;
+    /* Present when this text was recovered from an SF++ archive rather than heard live.
+ rx_time stays the delivery time; the client places the text by subtracting age_s. */
+    bool has_recovered;
+    meshtastic_MeshPacket_RecoveredInfo recovered;
 } meshtastic_MeshPacket;
 
 /* The bluetooth to device link:
@@ -2144,8 +2166,8 @@ extern "C" {
 #define _meshtastic_Routing_Error_ARRAYSIZE ((meshtastic_Routing_Error)(meshtastic_Routing_Error_PKI_SEND_FAIL_PUBLIC_KEY+1))
 
 #define _meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN meshtastic_StoreForwardPlusPlus_SFPP_message_type_SFPP_MESSAGE_TYPE_UNSPECIFIED
-#define _meshtastic_StoreForwardPlusPlus_SFPP_message_type_MAX meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST
-#define _meshtastic_StoreForwardPlusPlus_SFPP_message_type_ARRAYSIZE ((meshtastic_StoreForwardPlusPlus_SFPP_message_type)(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST+1))
+#define _meshtastic_StoreForwardPlusPlus_SFPP_message_type_MAX meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE
+#define _meshtastic_StoreForwardPlusPlus_SFPP_message_type_ARRAYSIZE ((meshtastic_StoreForwardPlusPlus_SFPP_message_type)(meshtastic_StoreForwardPlusPlus_SFPP_message_type_LISTING_TOO_LARGE+1))
 
 #define _meshtastic_RemoteShell_OpCode_MIN meshtastic_RemoteShell_OpCode_OP_UNSET
 #define _meshtastic_RemoteShell_OpCode_MAX meshtastic_RemoteShell_OpCode_PONG
@@ -2218,6 +2240,7 @@ extern "C" {
 #define meshtastic_MeshPacket_slot_parity_ENUMTYPE meshtastic_MeshPacket_SlotParity
 
 
+
 #define meshtastic_MyNodeInfo_firmware_edition_ENUMTYPE meshtastic_FirmwareEdition
 
 #define meshtastic_LogRecord_level_ENUMTYPE meshtastic_LogRecord_Level
@@ -2275,7 +2298,8 @@ extern "C" {
 #define meshtastic_Waypoint_init_default         {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_default, 0, 0, 0}
 #define meshtastic_StatusMessage_init_default    {""}
 #define meshtastic_MqttClientProxyMessage_init_default {"", 0, {{0, {0}}}, 0}
-#define meshtastic_MeshPacket_init_default       {0, 0, 0, 0, {meshtastic_Data_init_default}, 0, false, 0, 0, 0, 0, _meshtastic_MeshPacket_Priority_MIN, false, 0, _meshtastic_MeshPacket_Delayed_MIN, 0, 0, {0, {0}}, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, _meshtastic_MeshPacket_AckProofStatus_MIN, _meshtastic_MeshPacket_SlotParity_MIN}
+#define meshtastic_MeshPacket_init_default       {0, 0, 0, 0, {meshtastic_Data_init_default}, 0, false, 0, 0, 0, 0, _meshtastic_MeshPacket_Priority_MIN, false, 0, _meshtastic_MeshPacket_Delayed_MIN, 0, 0, {0, {0}}, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, _meshtastic_MeshPacket_AckProofStatus_MIN, _meshtastic_MeshPacket_SlotParity_MIN, false, meshtastic_MeshPacket_RecoveredInfo_init_default}
+#define meshtastic_MeshPacket_RecoveredInfo_init_default {0, 0, 0}
 #define meshtastic_NodeInfo_init_default         {0, false, meshtastic_User_init_default, false, meshtastic_Position_init_default, 0, 0, false, meshtastic_DeviceMetrics_init_default, 0, 0, false, 0, 0, 0, 0, 0, 0, 0}
 #define meshtastic_MyNodeInfo_init_default       {0, 0, 0, {0, {0}}, "", _meshtastic_FirmwareEdition_MIN, 0}
 #define meshtastic_LogRecord_init_default        {"", 0, "", _meshtastic_LogRecord_Level_MIN}
@@ -2318,7 +2342,8 @@ extern "C" {
 #define meshtastic_Waypoint_init_zero            {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_zero, 0, 0, 0}
 #define meshtastic_StatusMessage_init_zero       {""}
 #define meshtastic_MqttClientProxyMessage_init_zero {"", 0, {{0, {0}}}, 0}
-#define meshtastic_MeshPacket_init_zero          {0, 0, 0, 0, {meshtastic_Data_init_zero}, 0, false, 0, 0, 0, 0, _meshtastic_MeshPacket_Priority_MIN, false, 0, _meshtastic_MeshPacket_Delayed_MIN, 0, 0, {0, {0}}, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, _meshtastic_MeshPacket_AckProofStatus_MIN, _meshtastic_MeshPacket_SlotParity_MIN}
+#define meshtastic_MeshPacket_init_zero          {0, 0, 0, 0, {meshtastic_Data_init_zero}, 0, false, 0, 0, 0, 0, _meshtastic_MeshPacket_Priority_MIN, false, 0, _meshtastic_MeshPacket_Delayed_MIN, 0, 0, {0, {0}}, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, _meshtastic_MeshPacket_AckProofStatus_MIN, _meshtastic_MeshPacket_SlotParity_MIN, false, meshtastic_MeshPacket_RecoveredInfo_init_zero}
+#define meshtastic_MeshPacket_RecoveredInfo_init_zero {0, 0, 0}
 #define meshtastic_NodeInfo_init_zero            {0, false, meshtastic_User_init_zero, false, meshtastic_Position_init_zero, 0, 0, false, meshtastic_DeviceMetrics_init_zero, 0, 0, false, 0, 0, 0, 0, 0, 0, 0}
 #define meshtastic_MyNodeInfo_init_zero          {0, 0, 0, {0, {0}}, "", _meshtastic_FirmwareEdition_MIN, 0}
 #define meshtastic_LogRecord_init_zero           {"", 0, "", _meshtastic_LogRecord_Level_MIN}
@@ -2457,6 +2482,9 @@ extern "C" {
 #define meshtastic_MqttClientProxyMessage_data_tag 2
 #define meshtastic_MqttClientProxyMessage_text_tag 3
 #define meshtastic_MqttClientProxyMessage_retained_tag 4
+#define meshtastic_MeshPacket_RecoveredInfo_archive_tag 1
+#define meshtastic_MeshPacket_RecoveredInfo_age_s_tag 2
+#define meshtastic_MeshPacket_RecoveredInfo_origin_verified_tag 3
 #define meshtastic_MeshPacket_from_tag           1
 #define meshtastic_MeshPacket_to_tag             2
 #define meshtastic_MeshPacket_channel_tag        3
@@ -2481,6 +2509,7 @@ extern "C" {
 #define meshtastic_MeshPacket_xeddsa_signed_tag  22
 #define meshtastic_MeshPacket_ack_proof_status_tag 23
 #define meshtastic_MeshPacket_slot_parity_tag    24
+#define meshtastic_MeshPacket_recovered_tag      25
 #define meshtastic_NodeInfo_num_tag              1
 #define meshtastic_NodeInfo_user_tag             2
 #define meshtastic_NodeInfo_position_tag         3
@@ -2821,10 +2850,19 @@ X(a, STATIC,   SINGULAR, UINT32,   tx_after,         20) \
 X(a, STATIC,   SINGULAR, UENUM,    transport_mechanism,  21) \
 X(a, STATIC,   SINGULAR, BOOL,     xeddsa_signed,    22) \
 X(a, STATIC,   SINGULAR, UENUM,    ack_proof_status,  23) \
-X(a, STATIC,   SINGULAR, UENUM,    slot_parity,      24)
+X(a, STATIC,   SINGULAR, UENUM,    slot_parity,      24) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  recovered,        25)
 #define meshtastic_MeshPacket_CALLBACK NULL
 #define meshtastic_MeshPacket_DEFAULT NULL
 #define meshtastic_MeshPacket_payload_variant_decoded_MSGTYPE meshtastic_Data
+#define meshtastic_MeshPacket_recovered_MSGTYPE meshtastic_MeshPacket_RecoveredInfo
+
+#define meshtastic_MeshPacket_RecoveredInfo_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, FIXED32,  archive,           1) \
+X(a, STATIC,   SINGULAR, UINT32,   age_s,             2) \
+X(a, STATIC,   SINGULAR, BOOL,     origin_verified,   3)
+#define meshtastic_MeshPacket_RecoveredInfo_CALLBACK NULL
+#define meshtastic_MeshPacket_RecoveredInfo_DEFAULT NULL
 
 #define meshtastic_NodeInfo_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   num,               1) \
@@ -3155,6 +3193,7 @@ extern const pb_msgdesc_t meshtastic_Waypoint_msg;
 extern const pb_msgdesc_t meshtastic_StatusMessage_msg;
 extern const pb_msgdesc_t meshtastic_MqttClientProxyMessage_msg;
 extern const pb_msgdesc_t meshtastic_MeshPacket_msg;
+extern const pb_msgdesc_t meshtastic_MeshPacket_RecoveredInfo_msg;
 extern const pb_msgdesc_t meshtastic_NodeInfo_msg;
 extern const pb_msgdesc_t meshtastic_MyNodeInfo_msg;
 extern const pb_msgdesc_t meshtastic_LogRecord_msg;
@@ -3200,6 +3239,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_StatusMessage_fields &meshtastic_StatusMessage_msg
 #define meshtastic_MqttClientProxyMessage_fields &meshtastic_MqttClientProxyMessage_msg
 #define meshtastic_MeshPacket_fields &meshtastic_MeshPacket_msg
+#define meshtastic_MeshPacket_RecoveredInfo_fields &meshtastic_MeshPacket_RecoveredInfo_msg
 #define meshtastic_NodeInfo_fields &meshtastic_NodeInfo_msg
 #define meshtastic_MyNodeInfo_fields &meshtastic_MyNodeInfo_msg
 #define meshtastic_LogRecord_fields &meshtastic_LogRecord_msg
@@ -3259,7 +3299,8 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_LockdownStatus_size           53
 #define meshtastic_LogRecord_size                426
 #define meshtastic_LowEntropyKey_size            0
-#define meshtastic_MeshPacket_size               456
+#define meshtastic_MeshPacket_RecoveredInfo_size 13
+#define meshtastic_MeshPacket_size               472
 #define meshtastic_MqttClientProxyMessage_size   501
 #define meshtastic_MyNodeInfo_size               83
 #define meshtastic_NeighborInfo_size             258

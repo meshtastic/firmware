@@ -45,6 +45,9 @@ PB_BIND(meshtastic_MqttClientProxyMessage, meshtastic_MqttClientProxyMessage, 2)
 PB_BIND(meshtastic_MeshPacket, meshtastic_MeshPacket, 2)
 
 
+PB_BIND(meshtastic_MeshPacket_RecoveredInfo, meshtastic_MeshPacket_RecoveredInfo, AUTO)
+
+
 PB_BIND(meshtastic_NodeInfo, meshtastic_NodeInfo, 2)
 
 

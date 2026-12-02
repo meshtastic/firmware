@@ -258,6 +258,7 @@ bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type t
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE:
     case meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT_REQUEST:
     case kNotHeldType:
+    case kLegacyRefusalType:
         return true;
     default:
         return false; // includes the retired item provide (9) and retention checkpoint (12)
@@ -414,7 +415,7 @@ bool parseShortIds(const meshtastic_StoreForwardPlusPlus &in, ShortIdList &out)
 {
     if (in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_REQUEST &&
         in.sfpp_message_type != meshtastic_StoreForwardPlusPlus_SFPP_message_type_ENUM_PROVIDE &&
-        in.sfpp_message_type != kNotHeldType)
+        in.sfpp_message_type != kNotHeldType && in.sfpp_message_type != kLegacyRefusalType)
         return false;
     if (!parseScope(in, out.scope))
         return false;

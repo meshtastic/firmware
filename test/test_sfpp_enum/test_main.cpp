@@ -1719,6 +1719,8 @@ void test_unknownShortIdRequestServesNothing()
     std::vector<meshtastic_MeshPacket> reply = drainProviderOne(2000);
     TEST_ASSERT_EQUAL_UINT(1, reply.size());
     TEST_ASSERT_EQUAL(sfppsr::kNotHeldType, decodeSfpp(reply[0]).sfpp_message_type);
+    TEST_ASSERT_NOT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE,
+                          decodeSfpp(reply[0]).sfpp_message_type); // its own type, not the old placeholder
     TEST_ASSERT_EQUAL_UINT32(LEARNER_NODE, reply[0].to);
     TEST_ASSERT_TRUE(containsId(listedIds(reply), 0xDEADBEEF));
 }
@@ -7218,6 +7220,31 @@ void test_lost_frame_is_reasked_within_two_pacer_slots()
     TEST_ASSERT_TRUE(sfppHarness(*learner).pullDeadline(0) <= Time::getMillis() + 2 * 2000 + 10000);
 }
 
+// An older archive still answers with the REQUEST_DONE placeholder; the requester reads it as not-held.
+void test_legacy_request_done_is_still_read_as_not_held()
+{
+    ingestProvider(3);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    constexpr pinsketch::Element kGhost = 0x0BADF00D;
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, kGhost, PROVIDER_NODE, 0, Time::getMillis()));
+
+    std::vector<meshtastic_MeshPacket> request = stepPuller(learner, LEARNER_NODE);
+    TEST_ASSERT_EQUAL_UINT(1, request.size());
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, request[0]));
+
+    // Rewrite the reply as the old placeholder would have sent it.
+    std::vector<meshtastic_MeshPacket> reply = drainProviderOne(2000);
+    TEST_ASSERT_EQUAL_UINT(1, reply.size());
+    meshtastic_StoreForwardPlusPlus legacy = decodeSfpp(reply[0]);
+    legacy.sfpp_message_type = meshtastic_StoreForwardPlusPlus_SFPP_message_type_REQUEST_DONE;
+    reply[0].decoded.payload.size = pb_encode_to_bytes(reply[0].decoded.payload.bytes, sizeof(reply[0].decoded.payload.bytes),
+                                                       &meshtastic_StoreForwardPlusPlus_msg, &legacy);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, reply[0]));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().quarantined(root, kGhost));
+}
+
 // A request for an ID whose only row is a content-less verified hole reads its zero-length blob safely
 // and serves no frame; the requester is told the ID is not held.
 void test_request_for_a_verified_hole_reads_an_empty_blob_safely()
@@ -8285,6 +8312,7 @@ void setup()
     RUN_TEST(test_evicted_row_is_not_advertised_and_opens_no_hole);
     RUN_TEST(test_known_unadvertised_id_does_not_skip_the_advertised_probe);
     RUN_TEST(test_not_held_reply_strikes_the_source_at_once);
+    RUN_TEST(test_legacy_request_done_is_still_read_as_not_held);
     RUN_TEST(test_advert_keeps_its_interval_while_serving_and_pulling);
     RUN_TEST(test_reply_larger_than_the_budget_completes_across_the_rollover);
     RUN_TEST(test_lost_frame_is_reasked_within_two_pacer_slots);
