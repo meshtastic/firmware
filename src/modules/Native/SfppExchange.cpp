@@ -90,7 +90,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
     // sendToMesh takes ownership and may free the packet; capture everything first. Enumeration
     // frames are protocol traffic, so no phone copy (which would read the packet after the send).
     const size_t payloadBytes = p->decoded.payload.size;
-    const ErrorCode res = sendSfppPacket(p, RX_SRC_LOCAL, false);
+    const ErrorCode res = sendSfppPacket(p, RX_SRC_LOCAL, false, type);
     if (res == ERRNO_SHOULD_RELEASE)
         return SendOutcome::Dropped; // handled locally, not an on-air send
     if (res != ERRNO_OK) {

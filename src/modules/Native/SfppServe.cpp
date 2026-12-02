@@ -4,7 +4,7 @@
 #include "SfppInternal.h"
 #include "StoreForwardPlusPlus.h"
 
-ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone)
+ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, RxSource src, bool ccToPhone, const char *type)
 {
     if ((!sfppmode::transmits(portduino_config.sfpp_mode))) {
         if (p)
@@ -12,6 +12,8 @@ ErrorCode StoreForwardPlusPlusModule::sendSfppPacket(meshtastic_MeshPacket *p, R
         return ERRNO_DISABLED;
     }
     if (!txAllowed(false)) {
+        LOG_DEBUG("SFPP-GATE refused %s ch=%.1f%% tx=%.1f%%", type, airTime->channelUtilizationPercent(),
+                  airTime->utilizationTXPercent());
         if (p)
             packetPool.release(p);
         return ERRNO_DISABLED;
