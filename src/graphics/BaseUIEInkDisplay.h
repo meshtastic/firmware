@@ -61,7 +61,8 @@ class BaseUIEInkDisplay : public OLEDDisplay, private concurrency::OSThread
 
   private:
     // Perform an update now, unconditionally. Returns true if a frame was pushed to the driver.
-    bool commit(Drivers::EInk::UpdateTypes type, bool blocking);
+    // countsFast: a FAST refresh counts towards the next FULL (not for UNLIMITED_FAST frames).
+    bool commit(Drivers::EInk::UpdateTypes type, bool blocking, bool countsFast);
 
     // Convert OLEDDisplay's column-major buffer into the panel's row-major MSB-left buffer, applying rotation.
     // Only while the driver is idle: it reads panelBuffer again when an update finishes.
@@ -70,7 +71,7 @@ class BaseUIEInkDisplay : public OLEDDisplay, private concurrency::OSThread
     uint32_t frameHash() const;    // of the OLEDDisplay buffer and panelRotation(), for frame-skip comparison
 
     // Decide FULL vs FAST from the frame flags and the FAST refreshes since the last FULL.
-    Drivers::EInk::UpdateTypes decide();
+    Drivers::EInk::UpdateTypes decide() const;
 
     // Pushes the frame held back while the panel was busy, once it is free
     int32_t runOnce() override;
@@ -84,11 +85,17 @@ class BaseUIEInkDisplay : public OLEDDisplay, private concurrency::OSThread
     frameFlagTypes frameFlags = BACKGROUND;
     bool framePending = false; // A frame arrived mid-refresh; runOnce() draws the buffer as it is then
     Drivers::EInk::UpdateTypes pendingType = Drivers::EInk::UpdateTypes::UNSPECIFIED; // FULL if any held frame was
+    bool pendingCountsFast = true; // commit()'s countsFast, for the newest held frame
     uint32_t lastDrawMsec = 0;
     static constexpr uint32_t FLUSH_POLL_MS = 20;
     uint32_t lastHash = 0;
 
-    // FAST refreshes since the last FULL
+    // Resends since a refresh last succeeded. Past the limit an unchanged frame isn't retried, in case the panel is dead.
+    static constexpr uint8_t MAX_FAILED_RETRIES = 3;
+    uint8_t failedRetries = 0;
+    bool lastBlocking = false; // Was the last refresh sent as blocking?
+
+    // Counted FAST refreshes sent since the last FULL
     uint16_t fastSinceFull = 0;
     uint8_t fastPerFull = 7;
 };
