@@ -83,6 +83,8 @@ class SfppServer
     size_t queueLength(NodeNum requester) const;
     size_t slotCount() const { return txQueues_.size(); }
     size_t windowUsed() const { return serveWindowSends_.size(); }
+    size_t serveOnceCount() const { return recentServes_.size(); }
+    size_t requesterShareCount() const { return requesterShares_.size(); }
 #endif
 
   private:

@@ -8415,6 +8415,71 @@ void test_root_change_drops_pending_pulls_and_holes()
     TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
 }
 
+// A root change also drops the server's old-root work, not only pulls and holes.
+void test_root_change_drops_server_frames_and_serve_once()
+{
+    ingestProvider(6);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
+    driveToItemRequest(learner, LEARNER_NODE);
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).peerScopeCount());
+
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirB, root));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, 0x4321, PROVIDER_NODE, 0, Time::getMillis(), 60 * 1000));
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirB, kBucket, ids));
+    TEST_ASSERT_TRUE(ids.size() >= 3);
+    for (int i = 0; i < 3; i++)
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, itemRequestTo(LEARNER2_NODE, LEARNER_NODE, ids[i])));
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).queueLength(LEARNER2_NODE));
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).serveOnceCount());
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).requesterShareCount());
+
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertRequestTo(NODENUM_BROADCAST)));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).advertAnswerPending());
+
+    changePrimaryKey();
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
+
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).queuedFrames().size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).serveOnceCount());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).requesterShareCount());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).peerScopeCount());
+    TEST_ASSERT_FALSE(sfppHarness(*learner).advertAnswerPending());
+}
+
+// The memcmp guard is exact: a tick on the same root keeps every pending piece.
+void test_a_same_root_reload_keeps_pending_work()
+{
+    ingestProvider(6);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
+    driveToItemRequest(learner, LEARNER_NODE);
+
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirB, root));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, 0x4322, PROVIDER_NODE, 0, Time::getMillis(), 60 * 1000));
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirB, kBucket, ids));
+    TEST_ASSERT_TRUE(ids.size() >= 3);
+    for (int i = 0; i < 3; i++)
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, itemRequestTo(LEARNER2_NODE, LEARNER_NODE, ids[i])));
+    TEST_ASSERT_GREATER_THAN(1, sfppHarness(*learner).queueLength(LEARNER2_NODE));
+
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
+
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).queueLength(LEARNER2_NODE));
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).serveOnceCount());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -8422,6 +8487,8 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_matchingAdvertSendsNothing);
     RUN_TEST(test_root_change_drops_pending_pulls_and_holes);
+    RUN_TEST(test_root_change_drops_server_frames_and_serve_once);
+    RUN_TEST(test_a_same_root_reload_keeps_pending_work);
     RUN_TEST(test_item_frame_kind_is_read_before_the_queue_slot_is_freed);
     RUN_TEST(test_missingTail1Converges);
     RUN_TEST(test_missingTail4Converges);

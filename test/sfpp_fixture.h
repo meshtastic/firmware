@@ -35,6 +35,9 @@ struct SfppTestProbe {
     using QueuedFrame = SfppServer::QueuedFrame;
     std::vector<QueuedFrame> queuedFrames() const { return module_.server_.queuedFrames(); }
     size_t queueLength(NodeNum requester) const { return module_.server_.queueLength(requester); }
+    size_t serveOnceCount() const { return module_.server_.serveOnceCount(); }
+    size_t requesterShareCount() const { return module_.server_.requesterShareCount(); }
+    size_t peerScopeCount() const { return module_.peerState_.scopeCount(); }
     size_t serveWindowUsed() const { return module_.server_.windowUsed(); }
     uint32_t perRequesterIntervalMs() const { return module_.server_.declaredIntervalMs(); }
     size_t requesterSlots() const { return module_.server_.slotCount(); }
@@ -102,6 +105,9 @@ class SfppHarness
     uint32_t pullDeadline(size_t index) const { return probe_.pullDeadline(index); }
     std::vector<SfppTestProbe::QueuedFrame> queuedFrames() const { return probe_.queuedFrames(); }
     size_t queueLength(NodeNum requester) const { return probe_.queueLength(requester); }
+    size_t serveOnceCount() const { return probe_.serveOnceCount(); }
+    size_t requesterShareCount() const { return probe_.requesterShareCount(); }
+    size_t peerScopeCount() const { return probe_.peerScopeCount(); }
     size_t serveWindowUsed() const { return probe_.serveWindowUsed(); }
     uint32_t perRequesterIntervalMs() const { return probe_.perRequesterIntervalMs(); }
     size_t requesterSlots() const { return probe_.requesterSlots(); }

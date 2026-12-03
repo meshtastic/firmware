@@ -66,6 +66,7 @@ class SfppPeerState
 #ifdef PIO_UNIT_TESTING
     // Inserts or updates a scope without an advert's summary, so a test can pin the cache.
     void testRememberScope(NodeNum peer, const uint8_t *root, const sfppsr::AdvertScope &scope, uint32_t nowMs);
+    size_t scopeCount() const { return scopes_.size(); }
 #endif
 
   private:
