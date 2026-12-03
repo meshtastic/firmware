@@ -269,6 +269,8 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     uint32_t lastDataPoll = 0;
     // PN4.0 threshold check of the current measurement: done, and the cumulative value it read
     bool pnThresholdPolled = false;
+    // The next read may skip the data-ready flag, which the threshold poll cleared
+    bool pnReadCredit = false;
     uint32_t pN4p0Cumulative = 0;
     uint32_t cleaningStarted = 0;
     _SENXXMeasurements senxxmeasurement{};

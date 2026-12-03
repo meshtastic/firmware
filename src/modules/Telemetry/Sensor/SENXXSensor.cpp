@@ -649,6 +649,7 @@ uint32_t SENXXSensor::wakeUpInternal()
 
     pmMeasureStarted = millis();
     pnThresholdPolled = false;
+    pnReadCredit = false;
     state = SENXX_MEASUREMENT;
     return SENXX_PM_WARMUP_MS_1;
 }
@@ -1000,8 +1001,8 @@ uint8_t SENXXSensor::getMeasurements()
         return 2;
     }
 
-    // The PN threshold poll clears the flag; its sample is the latest one, which a read always returns
-    bool dataReady = dataReadyBuffer[1] || pnThresholdPolled;
+    // The PN threshold poll clears the flag; its sample is the latest one, which the next read returns
+    bool dataReady = dataReadyBuffer[1] || pnReadCredit;
     uint32_t sinceLastDataPollMs = now - lastDataPoll;
     // Check if data is ready, and if since last time we requested is less than SENXX_POLL_INTERVAL
     if (!dataReady || (sinceLastDataPollMs < SENXX_POLL_INTERVAL)) {
@@ -1019,6 +1020,7 @@ uint8_t SENXXSensor::getMeasurements()
     }
 
     lastDataPoll = now;
+    pnReadCredit = false;
 
     return 0;
 }
@@ -1063,6 +1065,7 @@ int32_t SENXXSensor::pendingForReadyMs()
         if (!pnThresholdPolled) {
             if (readPNValues(true)) {
                 pnThresholdPolled = true;
+                pnReadCredit = true;
                 pN4p0Cumulative = senxxmeasurement.pN4p0;
             } else if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
                 // Unknown concentration: retry, and never read before the full warm-up
