@@ -27,6 +27,17 @@
 
 PositionModule *positionModule;
 
+// Deep sleep reboots, so wait while the user is typing or reading; recent input holds off for the screen timeout
+static bool recentInputHoldsOffSleep()
+{
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+    return inputBroker && inputBroker->hadInputWithinMs(
+                              Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs));
+#else
+    return false;
+#endif
+}
+
 PositionModule::PositionModule()
     : ProtobufModule("position", meshtastic_PortNum_POSITION_APP, &meshtastic_Position_msg), concurrency::OSThread("Position")
 {
@@ -434,22 +445,31 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
     if (IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
                   meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) &&
         config.power.is_power_saving) {
-        meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-        if (notification) {
-            notification->level = meshtastic_LogRecord_Level_INFO;
-            notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
-            notification->time = getValidTime(RTCQualityFromNet);
-            sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
-                    Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
-                        1000U);
-            service->sendClientNotification(notification);
-        }
         sleepOnNextExecution = true;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
+        sleepHeldOff = recentInputHoldsOffSleep();
+        if (sleepHeldOff)
+            LOG_DEBUG("Position sent, sleep held off while user input is recent");
+        else
+            announceSleep();
         setIntervalFromNow(FIVE_SECONDS_MS);
     }
 
     return true;
+}
+
+void PositionModule::announceSleep()
+{
+    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
+    if (notification) {
+        notification->level = meshtastic_LogRecord_Level_INFO;
+        notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
+        notification->time = getValidTime(RTCQualityFromNet);
+        sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
+                Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
+                    1000U);
+        service->sendClientNotification(notification);
+    }
+    LOG_DEBUG("Start next execution in 5s, then sleep");
 }
 
 #define RUNONCE_INTERVAL 5000;
@@ -523,14 +543,15 @@ uint32_t PositionModule::groundSpeedKmhToCmPerSec(uint32_t kmh)
 int32_t PositionModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
-        // Deep sleep reboots, so wait while the user is typing or reading; recent input holds off for the screen timeout
-        bool userActive = false;
-#if !MESHTASTIC_EXCLUDE_INPUTBROKER
-        userActive = inputBroker && inputBroker->hadInputWithinMs(
-                                        Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs));
-#endif
-        if (userActive) {
-            LOG_DEBUG("Hold off sleep, user input is recent");
+        if (recentInputHoldsOffSleep()) {
+            if (!sleepHeldOff)
+                LOG_DEBUG("Hold off sleep, user input is recent");
+            sleepHeldOff = true;
+        } else if (sleepHeldOff) {
+            // The phone was not told while sleep was held off: tell it now and sleep on the next run
+            sleepHeldOff = false;
+            announceSleep();
+            return FIVE_SECONDS_MS;
         } else {
             sleepOnNextExecution = false;
             uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
