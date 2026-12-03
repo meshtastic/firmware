@@ -8392,12 +8392,36 @@ void test_item_frame_kind_is_read_before_the_queue_slot_is_freed()
     TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*provider).queueLength(LEARNER_NODE));
 }
 
+// A channel/root change drops the pending pulls and holes keyed to the old root.
+void test_root_change_drops_pending_pulls_and_holes()
+{
+    ingestProvider(4);
+    buildLearnerFromCopy();
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 2));
+    driveToItemRequest(learner, LEARNER_NODE);
+
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(sfppHarness(*learner).ledger().noteHole(root, 0x1234, PROVIDER_NODE, 0, Time::getMillis(), 60 * 1000));
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).pullsInFlight());
+    TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).ledger().size());
+
+    changePrimaryKey();
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
+
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).ledger().size());
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).pullsInFlight());
+}
+
 void setup()
 {
     initializeTestEnvironment();
 
     UNITY_BEGIN();
     RUN_TEST(test_matchingAdvertSendsNothing);
+    RUN_TEST(test_root_change_drops_pending_pulls_and_holes);
     RUN_TEST(test_item_frame_kind_is_read_before_the_queue_slot_is_freed);
     RUN_TEST(test_missingTail1Converges);
     RUN_TEST(test_missingTail4Converges);
