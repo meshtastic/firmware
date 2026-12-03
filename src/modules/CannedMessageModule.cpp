@@ -27,6 +27,7 @@
 #include "input/SerialKeyboard.h"
 #include "main.h" // for cardkb_found
 #include "mesh/generated/meshtastic/cannedmessages.pb.h"
+#include "meshUtils.h"
 #include "modules/AdminModule.h"
 #include "modules/AtakPluginModule.h"
 #include "modules/ExternalNotificationModule.h" // for buzzer control
@@ -1014,7 +1015,7 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
 
     // All hardware keys fall through to here (CardKB, physical, etc.)
 
-    if (handleInputModeKey(event) || handleStrokeInput(event))
+    if (handleInputModeKey(event) || handleHangulInput(event) || handleStrokeInput(event))
         return true;
 
     if (event->kbchar == INPUT_BROKER_MSG_EMOTE_LIST) {
@@ -1135,20 +1136,47 @@ void CannedMessageModule::freetextChanged()
     notifyObservers(&e);
 }
 
-// Alt+Space: the compose screen switches between letters and strokes, when a stroke dictionary is installed
+// Alt+Space: the compose screen goes from letters to strokes, then to 한, then back to letters, each mode only when what
+// it needs is installed (a stroke dictionary; a font pack with Hangul)
 bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
 {
-#if HAS_STROKE_INPUT
+#if HAS_STROKE_INPUT || HAS_HANGUL_INPUT
     if (event->kbchar != INPUT_BROKER_MSG_STROKE_MODE)
         return false;
+    enum { LETTERS, STROKES, HANGUL, MODES };
+    bool available[MODES] = {true, false, false};
+    String missing;
+#if HAS_STROKE_INPUT
+    available[STROKES] = graphics::StrokeInput::available();
     graphics::StrokeInput::reset();
-    if (!strokeMode && !graphics::StrokeInput::available()) {
-        LOG_INFO("Stroke input: no dictionary at %s", graphics::StrokeInput::kDictPath);
-        if (screen)
-            screen->showSimpleBanner("No stroke dictionary", 2000);
-        return true;
+    missing += "stroke dictionary";
+#endif
+#if HAS_HANGUL_INPUT
+    available[HANGUL] = graphics::FontPacks::hasGlyph(0xAC00) && graphics::FontPacks::hasGlyph(0x3131); // 가, ㄱ
+    hangulCommit();
+    missing += missing.length() ? ", Hangul" : "Hangul";
+#endif
+    const int current = strokeMode ? STROKES : hangulMode ? HANGUL : LETTERS;
+    int next = LETTERS;
+    for (int i = 1; i < MODES; i++) {
+        const int mode = (current + i) % MODES;
+        if (available[mode]) {
+            next = mode;
+            break;
+        }
     }
-    strokeMode = !strokeMode;
+#if HAS_STROKE_INPUT
+    strokeMode = next == STROKES;
+#endif
+#if HAS_HANGUL_INPUT
+    hangulMode = next == HANGUL;
+#endif
+    if (current == LETTERS && next == LETTERS) {
+        missing = "No input mode: " + missing;
+        LOG_INFO("Input modes: %s", missing.c_str());
+        if (screen)
+            screen->showSimpleBanner(missing.c_str(), 2000);
+    }
     freetextChanged();
     return true;
 #else
@@ -1237,6 +1265,126 @@ bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
 #else
     (void)event;
     return false;
+#endif
+}
+
+// Korean input (나랏글), in 한 mode (Alt+Space, handleInputModeKey): the keys printed with a phone keypad's digits type its
+// 나랏글 keys: W E R (1 2 3) ㄱ ㄴ ㅏㅓ, S D F (4 5 6) ㄹ ㅁ ㅗㅜ, Z X C (7 8 9) ㅅ ㅇ ㅣ, A (*) 획추가, mic (0) ㅡ, Q (#)
+// 쌍자음. The syllable being composed stands at the cursor; space, punctuation, Enter and the cursor keys finish it, backspace
+// removes its last letter and Esc drops it. The other letters type nothing
+bool CannedMessageModule::handleHangulInput(const InputEvent *event)
+{
+#if HAS_HANGUL_INPUT
+    if (!hangulMode)
+        return false;
+    // The text changed elsewhere (sent, cleared): nothing is being composed any more
+    if (hangulShown.length() > 0 &&
+        (cursor < hangulShown.length() || freetext.substring(cursor - hangulShown.length(), cursor) != hangulShown))
+        hangulCommit();
+
+    if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
+        if (event->kbchar == INPUT_BROKER_MSG_MIC)
+            return hangulKey(HG_KEY_EU);
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(event->kbchar)));
+        static const char kKeys[] = "wersdfzxca"; // HG_KEY_G ... HG_KEY_STROKE
+        const char *at = c ? strchr(kKeys, c) : nullptr;
+        if (at)
+            return hangulKey(static_cast<hg_key>(at - kKeys));
+        if (c == 'q')
+            return hangulKey(HG_KEY_DOUBLE);
+        if (c >= 'a' && c <= 'z')
+            return true; // the other letters type nothing in Korean
+        hangulCommit();  // space, digits, punctuation: typed as usual after the syllable
+        return false;
+    }
+    if (!hg_composing_any(&hangul))
+        return false;
+    if (event->inputEvent == INPUT_BROKER_BACK) {
+        if (hg_backspace(&hangul) == HG_BACKSPACE_REJOINED) {
+            // The syllable before the one shown is composed again (그루 → 글): it leaves the finished text
+            const unsigned int shownStart = cursor - hangulShown.length();
+            const unsigned int prevStart = utf8PrevBoundary(freetext.c_str(), freetext.length(), shownStart);
+            freetext.remove(prevStart, shownStart - prevStart);
+            cursor -= shownStart - prevStart;
+        }
+        hangulShow("");
+        return true;
+    }
+    if (event->inputEvent == INPUT_BROKER_CANCEL) {
+        hg_init(&hangul);
+        hangulShow("");
+        return true;
+    }
+    hangulCommit(); // Enter, the cursor keys...: as usual, after the syllable
+    return false;
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+bool CannedMessageModule::hangulKey(hg_key key)
+{
+#if HAS_HANGUL_INPUT
+    // Room for what a key may finish and what stays composed (3 bytes each); otherwise the key does nothing
+    if (freetext.length() - hangulShown.length() + 3 * (HG_MAX_OUT + 2) > maxFreetextBytes())
+        return true;
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_press(&hangul, key, out);
+    String done;
+    for (int i = 0; i < n; i++)
+        done += WaypointUtils::utf8FromCodepoint(out[i]).c_str();
+    hangulShow(done);
+#else
+    (void)key;
+#endif
+    return true;
+}
+
+void CannedMessageModule::hangulShow(const String &done)
+{
+#if HAS_HANGUL_INPUT
+    uint32_t cps[HG_MAX_OUT];
+    const int n = hg_composing(&hangul, cps);
+    String composing;
+    for (int i = 0; i < n; i++)
+        composing += WaypointUtils::utf8FromCodepoint(cps[i]).c_str();
+    // In place of the syllable shown before
+    const unsigned int shown = hangulShown.length();
+    freetext.remove(cursor - shown, shown);
+    cursor -= shown;
+    hangulShown = insertFreetext(done + composing) ? composing : String();
+    freetextChanged();
+#else
+    (void)done;
+#endif
+}
+
+void CannedMessageModule::hangulCommit()
+{
+#if HAS_HANGUL_INPUT
+    hg_init(&hangul);
+    hangulShown = "";
+#endif
+}
+
+// The input mode, at the bottom of the compose screen
+void CannedMessageModule::drawHangulInput(OLEDDisplay *display, int16_t x, int16_t y)
+{
+#if HAS_HANGUL_INPUT
+    if (!hangulMode)
+        return;
+    const int lineH = FONT_HEIGHT_SMALL;
+    const int16_t lineY = y + display->getHeight() - lineH - 1;
+    display->setColor(BLACK);
+    display->fillRect(x, lineY - 2, display->getWidth(), y + display->getHeight() - (lineY - 2));
+    display->setColor(WHITE);
+    display->drawHorizontalLine(x, lineY - 2, display->getWidth());
+    graphics::UIRenderer::drawStringWithEmotes(display, x + BASEUI_BODY_LR_MARGIN, lineY, "한", lineH, 1, false);
+#else
+    (void)display;
+    (void)x;
+    (void)y;
 #endif
 }
 
@@ -2380,6 +2528,7 @@ void CannedMessageModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *st
                                  display->getWidth() - inputX - BASEUI_BODY_LR_MARGIN, FONT_HEIGHT_SMALL);
         }
         drawStrokeInput(display, x, y);
+        drawHangulInput(display, x, y);
 #endif
         return;
     }
