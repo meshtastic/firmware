@@ -1,7 +1,10 @@
 #pragma once
 
 #include "configuration.h"
-#include "graphics/fontpack/FontPacks.h" // HAS_STROKE_INPUT
+#include "graphics/fontpack/FontPacks.h" // HAS_STROKE_INPUT, HAS_HANGUL_INPUT
+#if HAS_HANGUL_INPUT
+#include "graphics/fontpack/hangul.h"
+#endif
 #include <OLEDDisplay.h>
 #include <functional>
 #include <string>
@@ -77,13 +80,13 @@ class VirtualKeyboard
     void deleteCharacter();
     void submitText();
 
-    // Input modes besides the letters, when what they need is installed: strokes (筆). In letter mode ';' becomes the
-    // mode key (a long press still types ';'); the mode has an EN key back to the letters
-    enum InputMode { MODE_LETTERS, MODE_STROKES };
+    // Input modes besides the letters, each when what it needs is installed: strokes (筆) and Korean (한). In letter mode
+    // ';' and '?' become their keys (a long press on '.' types the '?'); each mode has an EN key back to the letters
+    enum InputMode { MODE_LETTERS, MODE_STROKES, MODE_HANGUL };
     InputMode letterModeKey(const VirtualKey &key) const; // the mode a letter-layout key opens, MODE_LETTERS for none
     static const char *modeLabel(InputMode mode);
     void enterMode(InputMode mode);
-    bool handleModeKey(); // true when the press was the letters' mode key
+    bool handleModeKey(); // true when the press was one of the letters' mode keys
 
     // Stroke input (五笔画), with a stroke dictionary and font packs installed. As on a phone's stroke keypad, the strokes
     // and the wildcard make a 3 x 2 pad on the left, with the candidate pages and the mode key under it; three rows of
@@ -101,6 +104,25 @@ class VirtualKeyboard
     bool handleStrokePress(bool isLongPress); // true when the stroke layout took the press
     void pickCandidate(int index);
     bool isEmptyCandidate(int row, int col); // a candidate cell of the stroke layout with no candidate in it
+
+    // Korean (나랏글), with a pack that has Hangul: the phone's 12 keys, three cells wide (ㄱ ㄴ ㅏㅓ / ㄹ ㅁ ㅗㅜ / ㅅ ㅇ ㅣ /
+    // 획추가 ㅡ 쌍자음), then a column with the mode key and punctuation. The syllable being composed is shown at the end
+    // of the text, and finished by a space, ENTER, punctuation or the mode key
+#if HAS_HANGUL_INPUT
+    bool hangulAvailable = false;
+    bool hangulMode = false;
+    hg_state hangul{};
+#else
+    // Left out of the build (FONTPACK_INPUT_HANGUL=0): the Korean layout's code is dropped as never used
+    static constexpr bool hangulAvailable = false;
+    static constexpr bool hangulMode = false;
+#endif
+
+    bool handleHangulPress(bool isLongPress); // true when the Korean layout took the press
+    void commitHangul();                      // the syllable being composed goes into the text
+    std::string composingText() const;
+    std::string shownText() const;        // the text, and the syllable being composed
+    void stepHangulCursor(int direction); // left or right, a whole key at a time
 
     bool insertText(const std::string &text); // whole or not at all, within the length limit
     std::string keyLabel(int row, int col);   // a key's label in the current layout ("" for none)

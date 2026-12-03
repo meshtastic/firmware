@@ -45,6 +45,7 @@ enum input_broker_event {
 #define INPUT_BROKER_MSG_EMOTE_LIST 0x8F
 #define INPUT_BROKER_MSG_DELETE_WORD 0x17 // Ctrl+W: delete the word before the cursor
 #define INPUT_BROKER_MSG_STROKE_MODE 0x8E // switch the compose screen between Latin and stroke (五笔画) input
+#define INPUT_BROKER_MSG_MIC 0x8D         // the T-Deck Pro's mic key on its own (ㅡ in Korean input; nothing otherwise)
 
 // Which physical joystick/gamepad button produced an event, carried in InputEvent::kbchar
 // beside the action it is mapped to. Several buttons may share one action, so this is what
