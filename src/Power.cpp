@@ -1105,7 +1105,7 @@ void Power::shutdown()
 #if HAS_SCREEN
     if (screen) {
 #ifdef T_DECK_PRO
-        screen->showSimpleBanner("Device is powered off.\nConnect USB to start!",
+        screen->showSimpleBanner("Device is powered off.\nPress RESET to power on!",
                                  0); // T-Deck Pro has no power button
 #elif defined(USE_EINK)
         screen->showSimpleBanner("Shutting Down...",
