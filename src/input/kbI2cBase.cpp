@@ -741,16 +741,20 @@ int32_t KbI2cBase::runOnce()
     // repeats need a wake of their own
     const uint32_t dueMs = std::min({updateKeyboardLight(), TCAKeyboard->heldKeyDueMs(), q10Backspace.dueInMs()});
 #if defined(T_DECK_PRO)
-    // KB_INT wakes the thread; keep draining while the chip still holds keys, otherwise only the fallback poll
-    if (tcaRecheck)
-        return 0;
-    // Set here rather than returned: an edge during runOnce() sets 0 from the ISR, and a returned value would overwrite it
-    const uint32_t idle = std::min(TCA_FALLBACK_POLL_MS, dueMs);
-    setIntervalFromNow(idle);
-    if (::digitalRead(KB_INT) == LOW)
-        setIntervalFromNow(std::min<uint32_t>(idle, 20));
-    return RUN_SAME;
-#elif defined(MESHTASTIC_INCLUDE_INKHUD)
+    // KB_INT wakes the thread for the onboard TCA8418 only; another keyboard (CardKB) keeps the plain poll below
+    if (tcaInterruptThread == this) {
+        // Keep draining while the chip still holds keys, otherwise only the fallback poll
+        if (tcaRecheck)
+            return 0;
+        // Set here, not returned: an edge during runOnce() sets 0 from the ISR, which a returned value would overwrite
+        const uint32_t idle = std::min(TCA_FALLBACK_POLL_MS, dueMs);
+        setIntervalFromNow(idle);
+        if (::digitalRead(KB_INT) == LOW)
+            setIntervalFromNow(std::min<uint32_t>(idle, 20));
+        return RUN_SAME;
+    }
+#endif
+#if defined(MESHTASTIC_INCLUDE_INKHUD)
     return std::min<uint32_t>(100, dueMs); // CardKB hands out one key per read, so 300 ms makes typing crawl
 #else
     return std::min<uint32_t>(300, dueMs);
