@@ -7,6 +7,11 @@ extern bool osk_found;
 
 TrackballInterruptBase::TrackballInterruptBase(const char *name) : concurrency::OSThread(name), _originName(name) {}
 
+bool TrackballInterruptBase::directionTapCounts(bool held, uint32_t edgeTimeMs, uint32_t lastReleaseMs)
+{
+    return held || lastReleaseMs == 0 || (int32_t)(edgeTimeMs - lastReleaseMs) > (int32_t)DIRECTION_BOUNCE_MS;
+}
+
 TrackballInterruptBase::PressResult TrackballInterruptBase::updatePress(bool irqLatched, uint32_t irqTimeMs, bool pinLow)
 {
     if (pressDetected) {
@@ -137,18 +142,18 @@ int32_t TrackballInterruptBase::runOnce()
         const input_broker_event events[4] = {this->_eventUp, this->_eventDown, this->_eventLeft, this->_eventRight};
         const uint8_t pins[4] = {_pinUp, _pinDown, _pinLeft, _pinRight};
         for (int i = 0; i < 4 && e.inputEvent == INPUT_BROKER_NONE; i++) {
-            if (pressCount[i] == 0)
+            if (counters[i].count == 0)
                 continue;
             noInterrupts();
-            pressCount[i]--;
+            counters[i].count = counters[i].count - 1;
             interrupts();
             e.inputEvent = events[i];
         }
         for (int i = 0; i < 4 && e.inputEvent == INPUT_BROKER_NONE; i++) {
-            if (pins[i] == 255 || digitalRead(pins[i]) || !lastEdgeLow[i])
+            if (pins[i] == 255 || digitalRead(pins[i]) || !counters[i].low)
                 continue;
             const uint32_t now = Time::getMillis();
-            if (now - lastEdgeTime[i] >= LONG_PRESS_DURATION && now - lastRepeatTime >= DIRECTION_REPEAT_MS) {
+            if (now - counters[i].lastEdgeTime >= LONG_PRESS_DURATION && now - lastRepeatTime >= DIRECTION_REPEAT_MS) {
                 lastRepeatTime = now;
                 e.inputEvent = events[i];
             }
@@ -250,9 +255,7 @@ int32_t TrackballInterruptBase::runOnce()
         }
         if (event != INPUT_BROKER_NONE) {
             const bool held = !digitalRead(pin);
-            const bool afterRelease =
-                lastDirectionRelease == 0 || (int32_t)(lastInterruptTime - lastDirectionRelease) > (int32_t)DIRECTION_BOUNCE_MS;
-            if (held || afterRelease) {
+            if (directionTapCounts(held, lastInterruptTime, lastDirectionRelease)) {
                 e.inputEvent = event;
                 if (held) {
                     // Held: repeats after LONG_PRESS_DURATION, until the release is seen
@@ -363,11 +366,6 @@ void TrackballInterruptBase::intRightHandler()
 // PRESS_STABLE_MS (the bounces of a press or a release are faster)
 void TrackballInterruptBase::countEdge(int index, uint8_t pin)
 {
-    const uint32_t now = Time::getMillis();
-    const bool low = !digitalRead(pin);
-    if (low && !lastEdgeLow[index] && now - lastEdgeTime[index] >= PRESS_STABLE_MS && pressCount[index] < 255)
-        pressCount[index]++;
-    lastEdgeLow[index] = low;
-    lastEdgeTime[index] = now;
+    counters[index].edge(!digitalRead(pin), Time::getMillis(), PRESS_STABLE_MS);
 }
 #endif
