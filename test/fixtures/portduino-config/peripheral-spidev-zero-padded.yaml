@@ -1,0 +1,9 @@
+# FAULT: a display on spidev00.0, which opens spidev0.0, and a MAX31865 on spidev0.0. Expect an
+# ERROR that the two share one chip select, and exit 1.
+Lora:
+  Module: sim
+Display:
+  Panel: ILI9488
+  spidev: spidev00.0
+MAX31865:
+  spidev: spidev0.0

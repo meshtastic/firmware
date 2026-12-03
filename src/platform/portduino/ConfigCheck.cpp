@@ -4,8 +4,10 @@
 
 #include "configuration.h"
 
+#include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include "TransparentLink.h"
+#include "WisBlockConfig.h"
 #include "modules/Telemetry/Sensor/CommandSensorFields.h"
 
 #include "yaml-cpp/eventhandler.h"
@@ -19,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -45,7 +48,7 @@ const std::set<std::string> kLoraPinKeys = {"CS", "IRQ", "Busy", "Reset", "TXen"
 // Action names LinuxJoystick understands; anything else leaves the button unmapped.
 const std::set<std::string> kJoystickActions = {"select", "cancel", "back", "up", "down", "left", "right", "user", "userpress"};
 
-const std::map<std::string, std::set<std::string>> &schema()
+const std::map<std::string, std::set<std::string>> &fixedSchema()
 {
     static const std::map<std::string, std::set<std::string>> s = {
         {"Lora",
@@ -102,9 +105,22 @@ const std::map<std::string, std::set<std::string>> &schema()
         {"HostMetrics", {"ReportInterval", "Channel", "UserStringCommand"}},
         // A list, not a mapping: these are the keys of each entry. See checkCommandSensors().
         {"Sensors", {"Type", "Command", "Scale"}},
+        {"WisBlock", {"Host", "Carrier", "SolderBridges", "Slots"}},
         // Read by packaging/menu tooling rather than by meshtasticd itself.
         {"Meta", {}},
     };
+    return s;
+}
+
+const std::map<std::string, std::set<std::string>> &schema()
+{
+    static const std::map<std::string, std::set<std::string>> s = [] {
+        std::map<std::string, std::set<std::string>> m = fixedSchema();
+        for (const auto &spec : peripheralSpecs())
+            for (const auto &key : spec.keys)
+                m[spec.section].insert(key.name);
+        return m;
+    }();
     return s;
 }
 
@@ -591,7 +607,7 @@ struct ValueSpec {
     bool fatal; // read without a default: a bad value stops meshtasticd outright
 };
 
-const std::map<std::string, ValueSpec> &valueSpecs()
+const std::map<std::string, ValueSpec> &fixedValueSpecs()
 {
     static const std::map<std::string, ValueSpec> s = {
         {"Lora.spiSpeed", {kInt, false}},
@@ -690,6 +706,19 @@ const std::map<std::string, ValueSpec> &valueSpecs()
         {"Display.HUB75.PixelMapper", {kString, false}},
         {"Display.HUB75.PanelType", {kString, false}},
     };
+    return s;
+}
+
+const std::map<std::string, ValueSpec> &valueSpecs()
+{
+    static const std::map<std::string, ValueSpec> s = [] {
+        std::map<std::string, ValueSpec> m = fixedValueSpecs();
+        for (const auto &spec : peripheralSpecs())
+            for (const auto &key : spec.keys)
+                if (key.kind != PeripheralValue::Pin)
+                    m[std::string(spec.section) + "." + key.name] = {key.kind == PeripheralValue::Int ? kInt : kString, false};
+        return m;
+    }();
     return s;
 }
 
@@ -1012,6 +1041,53 @@ void checkMacAddress(const std::string &file, const YAML::Node &general, std::ve
     }
 }
 
+// Display and touchscreen host packing only understands bus 0-9 and device 0-7
+// (see spiHostFromDevicePath); the radio still opens its own string by name, so a
+// Lora path outside that range is reported as information rather than a fault.
+void checkSpidevPath(const std::string &file, const std::string &section, const YAML::Node &value, std::vector<Finding> &findings)
+{
+    if (!converts(value, kString))
+        return; // checkValueType() already reported it
+
+    const std::string text = value.as<std::string>("");
+    const bool isLora = section == "Lora";
+    if (isLora && text == "ch341")
+        return;
+    if (isLora && text.empty())
+        return; // the merged check reports this only if no later file supplies a path
+    if (section == "Touchscreen" && text.empty())
+        return; // no touchscreen bus was asked for
+
+    if (peripheralKey(section, "spidev")) {
+        static const std::regex form(R"(^(/dev/)?spidev[0-9]+\.[0-9]+$)");
+        if (!std::regex_match(text, form))
+            findings.push_back({kError, file, lineOf(value),
+                                section + ".spidev '" + text + "' is not a spidev path. Expected /dev/spidev<bus>.<device>"});
+        return;
+    }
+
+    if (text == "ch341") {
+        findings.push_back({kError, file, lineOf(value),
+                            section + ".spidev is 'ch341', which names a USB adapter rather than a SPI bus, so the " + section +
+                                " cannot use it"});
+        return;
+    }
+
+    if (text.empty() || spiHostFromDevicePath(text) < 0) {
+        const std::string what = text.empty() ? std::string("is empty") : "'" + text + "' is not a usable path";
+        if (isLora) {
+            findings.push_back({kInfo, file, lineOf(value),
+                                "Lora.spidev " + what +
+                                    ". The radio still opens that name directly, but display/touchscreen host packing "
+                                    "will not use it. Expected /dev/spidev<bus>.<device> with bus 0-9 and device 0-7"});
+        } else {
+            findings.push_back(
+                {kError, file, lineOf(value),
+                 section + ".spidev " + what + ". Expected /dev/spidev<bus>.<device> with bus 0-9 and device 0-7"});
+        }
+    }
+}
+
 void checkSection(const std::string &file, const std::string &section, const YAML::Node &body, std::vector<Finding> &findings)
 {
     const auto &allowed = schema().at(section);
@@ -1049,6 +1125,9 @@ void checkSection(const std::string &file, const std::string &section, const YAM
             checkRfSwitchTable(file, value, findings);
         } else if (section == "Lora" && key == "Module") {
             checkLoraModule(file, value, findings);
+        } else if (((section == "Lora" || section == "Display" || section == "Touchscreen") && key == "spidev") ||
+                   (peripheralKey(section, key) && peripheralKey(section, key)->kind == PeripheralValue::Spidev)) {
+            checkSpidevPath(file, section, value, findings);
         } else if (section == "Lora" && key == "TX_GAIN_LORA") {
             checkTxGain(file, value, findings);
         } else if (section == "Lora" && isIrqDioName(key)) {
@@ -1106,7 +1185,8 @@ void checkSection(const std::string &file, const std::string &section, const YAM
                     (key == "DC" || key == "CS" || key == "Backlight" || key == "BacklightPWMChannel" || key == "Reset")) ||
                    (section == "Touchscreen" && (key == "CS" || key == "IRQ")) ||
                    (section == "Input" && (key == "User" || key.rfind("Trackball", 0) == 0)) ||
-                   (section == "GPIO" && key == "User")) {
+                   (section == "GPIO" && key == "User") ||
+                   (peripheralKey(section, key) && peripheralKey(section, key)->kind == PeripheralValue::Pin)) {
             checkPinNode(file, section + "." + key, value, findings);
         }
     }
@@ -1280,6 +1360,9 @@ void checkPinValues(std::vector<Finding> &findings)
     for (const auto &pin : portduino_config.extra_pins)
         if (pin.enabled && pin.pin < 0 && !(loraPinsUnused && pin.config_section == "Lora"))
             report(pin.config_section + "." + pin.config_name);
+    for (const auto *pin : peripheralPins())
+        if (pin->pin < 0)
+            report(pin->config_section + "." + pin->config_name);
 }
 
 void checkMergedConfig(const PathIndex &paths, std::vector<Finding> &findings)
@@ -1287,6 +1370,8 @@ void checkMergedConfig(const PathIndex &paths, std::vector<Finding> &findings)
     const std::string merged = "(merged configuration)";
 
     checkPinValues(findings);
+    for (const auto &problem : peripheralProblems())
+        findings.push_back({kError, merged, 0, problem});
 
     if (portduino_config.lora_module == use_transparent && portduino_config.lora_transparent_device.empty())
         findings.push_back({kError, merged, 0,
@@ -1337,6 +1422,14 @@ void checkMergedConfig(const PathIndex &paths, std::vector<Finding> &findings)
                                         ", so frames from any node with that byte are dropped"});
         }
     }
+
+    // A later config file can still supply the radio path. Only the final merged
+    // value decides whether a hardware radio is left without one.
+    if (portduino_config.lora_spi_dev == "/dev/" && portduino_config.lora_module != use_simradio &&
+        portduino_config.lora_module != use_autoconf)
+        findings.push_back({kError, merged, 0,
+                            "Lora.spidev is empty, but a hardware radio needs a SPI device. Expected "
+                            "/dev/spidev<bus>.<device> with bus 0-9 and device 0-7"});
 
     // portduinoSetup() skips initGPIOPin() for every Lora pin when spidev is ch341, so a
     // gpiochip or line mapping written next to one is read, stored, and never used.
@@ -1525,6 +1618,11 @@ void checkMergedConfig(const PathIndex &paths, std::vector<Finding> &findings)
                             "at that setting's update interval"});
 }
 
+std::string describeSpiHost(int host)
+{
+    return "/dev/spidev" + std::to_string(host & 0x0F) + "." + std::to_string((host >> 4) & 0x0F);
+}
+
 void printSummary()
 {
     std::cout << "\nEffective radio configuration:\n";
@@ -1534,6 +1632,10 @@ void printSummary()
     if (!portduino_config.lora_spi_dev.empty())
         std::cout << "  spidev            : " << portduino_config.lora_spi_dev << "\n";
     std::cout << "  SPI speed         : " << portduino_config.spiSpeed << "\n";
+    if (portduino_config.displayPanel != no_screen)
+        std::cout << "  Display spidev    : " << describeSpiHost(portduino_config.display_spi_dev_int) << "\n";
+    if (portduino_config.touchscreenModule != no_touchscreen && portduino_config.touchscreenI2CAddr == -1)
+        std::cout << "  Touchscreen spidev: " << describeSpiHost(portduino_config.touchscreen_spi_dev_int) << "\n";
     if (portduino_config.dio3_tcxo_voltage)
         std::cout << "  DIO3 TCXO voltage : " << portduino_config.dio3_tcxo_voltage << " mV\n";
     if (portduino_config.tcxo_optional) {
@@ -1622,6 +1724,8 @@ int runConfigCheck(const std::vector<std::string> &configFiles)
     for (const auto &file : configFiles)
         checkFile(file, findings, paths, sectionOwners);
     checkCrossFileOverlap(paths, sectionOwners, findings);
+    for (const auto &finding : wisblockFindings())
+        findings.push_back({finding.error ? kError : kWarn, "(WisBlock) " + wisblockSourceFile(), 0, finding.message});
     checkMergedConfig(paths, findings);
 
     int errors = 0, warnings = 0;

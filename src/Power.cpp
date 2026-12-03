@@ -26,6 +26,7 @@
 #include "main.h"
 #include "memory/MemAudit.h"
 #include "meshUtils.h"
+#include "power/PowerBank.h"
 #include "power/PowerHAL.h"
 #include "power/SGM41562.h"
 #include "sleep.h"
@@ -458,6 +459,13 @@ class AnalogBatteryLevel : public HasBatteryLevel
         // Override variant or default ADC_MULTIPLIER if we have the override pref
         float operativeAdcMultiplier =
             config.power.adc_multiplier_override > 0 ? config.power.adc_multiplier_override : ADC_MULTIPLIER;
+        // The filter below holds a value scaled with the previous multiplier, so a runtime
+        // change would otherwise need ~1 min of convergence to show up. Rescale instead.
+        if (last_adc_multiplier != operativeAdcMultiplier) {
+            if (last_adc_multiplier > 0)
+                last_read_value *= operativeAdcMultiplier / last_adc_multiplier;
+            last_adc_multiplier = operativeAdcMultiplier;
+        }
         // Do not call analogRead() often.
         const uint32_t min_read_interval = 5000;
         if (!initial_read_done || !Throttle::isWithinTimespanMs(last_read_time_ms, min_read_interval)) {
@@ -678,6 +686,7 @@ class AnalogBatteryLevel : public HasBatteryLevel
     bool initial_read_done = false;
     float last_read_value = (OCV[NUM_OCV_POINTS - 1] * NUM_CELLS);
     uint32_t last_read_time_ms = 0;
+    float last_adc_multiplier = 0;
 #ifdef ARCH_STM32
     // 3300mV placeholder for STM32 errata where VREFINT factory calibration may be missing
     // (e.g. STM32U0, see DS14756 Rev 3 §2.4.1 "VREFINT offset")
@@ -998,6 +1007,8 @@ bool Power::setup()
     } else if (ads1115Init()) {
         found = true;
 #endif
+    } else if (powerBankInit()) {
+        found = true;
     } else if (analogInit()) {
         found = true;
     } else {
@@ -1094,7 +1105,7 @@ void Power::shutdown()
 #if HAS_SCREEN
     if (screen) {
 #ifdef T_DECK_PRO
-        screen->showSimpleBanner("Device is powered off.\nConnect USB to start!",
+        screen->showSimpleBanner("Device is powered off.\nPress RESET to power on!",
                                  0); // T-Deck Pro has no power button
 #elif defined(USE_EINK)
         screen->showSimpleBanner("Shutting Down...",
@@ -2276,6 +2287,46 @@ bool Power::meshSolarInit()
  * AnalogBatteryLevel
  */
 bool Power::meshSolarInit()
+{
+    return false;
+}
+#endif
+
+#if HAS_POWERBANK
+/**
+ * Battery and input state from a power-bank controller.
+ */
+class PowerBankBatteryLevel : public HasBatteryLevel
+{
+  public:
+    PowerBank *bank = nullptr;
+
+    virtual int getBatteryPercent() override { return read() ? status.batteryPercent : -1; }
+    virtual uint16_t getBattVoltage() override { return read() ? status.batteryMv : 0; }
+    virtual bool isBatteryConnect() override { return read(); }
+    virtual bool isVbusIn() override { return read() && status.inputPresent; }
+    virtual bool isCharging() override { return read() && status.charging; }
+
+  private:
+    PowerBankStatus status;
+
+    bool read() { return bank && bank->getStatus(status); }
+};
+
+PowerBankBatteryLevel powerBankLevel;
+PowerBank *powerBank = nullptr;
+
+bool Power::powerBankInit()
+{
+    powerBankLevel.bank = powerBankSetup();
+    if (!powerBankLevel.bank)
+        return false;
+    powerBank = powerBankLevel.bank;
+    batteryLevel = &powerBankLevel;
+    return true;
+}
+#else
+bool Power::powerBankInit()
 {
     return false;
 }
