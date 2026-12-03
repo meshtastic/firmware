@@ -1,6 +1,7 @@
 #pragma once
 #if HAS_SCREEN
 #include "ProtobufModule.h"
+#include "graphics/fontpack/FontPacks.h" // HAS_STROKE_INPUT
 #include "input/InputBroker.h"
 
 // ============================
@@ -79,6 +80,19 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     // Inserts UTF-8 text at the cursor and moves the cursor after it, when it fits whole within the byte limit (half
     // an emote label or a cut character would be garbage); false when it doesn't
     bool insertFreetext(const String &text);
+
+    bool handleInputModeKey(const InputEvent *event); // Alt+Space: letters or strokes
+    void freetextChanged();                           // redraws the compose screen after an edit
+
+    // === Stroke input (五笔画, with a stroke dictionary and font packs installed) ===
+#if HAS_STROKE_INPUT
+    bool strokeMode = false; // Alt+Space: keys type strokes, not letters
+#else
+    static constexpr bool strokeMode = false; // left out of the build (FONTPACK_INPUT_STROKES=0)
+#endif
+    bool handleStrokeInput(const InputEvent *event); // true when the event was a stroke-input key
+    void pickStrokeCandidate(int i);
+    void drawStrokeInput(OLEDDisplay *display, int16_t x, int16_t y);
 
     // === Emote Picker ===
     int handleEmotePickerInput(const InputEvent *event);

@@ -191,9 +191,9 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
                 break;
             }
 #if HAS_FONTPACKS
-            // The pack folder takes packs only, by their plain names: "/fonts//x.mfp" or "/fonts/./x.mfp" would reach
+            // The pack folder takes packs and the stroke dictionary, by their plain names: "/fonts//x.mfp" would reach
             // the same file without the pack checks
-            if (graphics::FontPacks::isInFontDir(filename) && !graphics::FontPacks::isPackPath(filename)) {
+            if (graphics::FontPacks::isInFontDir(filename) && !graphics::FontPacks::isInstallPath(filename)) {
                 LOG_WARN("XModem: %s is not a font pack name", filename);
                 sendControl(meshtastic_XModem_Control_NAK);
                 break;
@@ -201,8 +201,9 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
 #endif
 
 #if HAS_FONTPACKS
-            // A font pack goes to FontPacks: a partial file, checked and installed at the end
-            if (xmodemPacket.control == meshtastic_XModem_Control_SOH && graphics::FontPacks::isPackPath(filename)) {
+            // A font pack, or the stroke dictionary, goes to FontPacks: a partial file or a flash slot, checked and installed at
+            // the end
+            if (xmodemPacket.control == meshtastic_XModem_Control_SOH && graphics::FontPacks::isInstallPath(filename)) {
                 if (graphics::FontPacks::beginReceive(filename)) {
                     sendControl(meshtastic_XModem_Control_ACK);
                     isReceiving = true;
@@ -342,7 +343,7 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
         }
         // No transfer to a pack's name in progress (a repeated CAN, a CAN after the pack was refused): the file of that
         // name is the installed pack, which stays
-        if (!isReceiving && graphics::FontPacks::isPackPath(filename)) {
+        if (!isReceiving && graphics::FontPacks::isInstallPath(filename)) {
             sendControl(meshtastic_XModem_Control_ACK);
             break;
         }
