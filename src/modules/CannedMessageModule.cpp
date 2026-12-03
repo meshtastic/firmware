@@ -388,13 +388,20 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
         maxWidth = std::max(0, maxWidth - display->getStringWidth(counter) - display->getStringWidth(" "));
     }
     // The name is shortened first so the position and unread count stay visible; the suffix goes only when
-    // not even the start of a name ("To: #Lo...") fits beside it
+    // not even the start of the name (the whole name if shorter than "To: #Lo...") fits beside it
     const int suffixWidth = suffix[0] ? display->getStringWidth(suffix) : 0;
-    if (suffixWidth > 0 && maxWidth - suffixWidth < display->getStringWidth("To: #Lo..."))
+    const int minNameWidth = std::min(display->getStringWidth(header), display->getStringWidth("To: #Lo..."));
+    if (suffixWidth > 0 && maxWidth - suffixWidth < minNameWidth)
         suffix[0] = '\0';
     char truncatedHeader[128];
     graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader) - sizeof(suffix),
                                                    suffix[0] ? maxWidth - suffixWidth : maxWidth);
+    // A name starting with a wide emote can lose its first token; naming the channel matters more than the suffix
+    const size_t prefixLen = strlen("To: #");
+    if (suffix[0] && strncmp(truncatedHeader, header, prefixLen + 1) != 0) {
+        suffix[0] = '\0';
+        graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader), maxWidth);
+    }
     strncat(truncatedHeader, suffix, sizeof(truncatedHeader) - strlen(truncatedHeader) - 1);
     graphics::UIRenderer::drawStringWithEmotes(display, headerX, headerY, truncatedHeader, FONT_HEIGHT_SMALL, 1, false);
 }
