@@ -71,6 +71,8 @@ class SfppPuller
     // Expire, send a due request, then settle the quarantined holes a peer's sketch proves.
     void pump();
     bool pullInFlight() const { return !pulls_.empty(); }
+    // Drops every in-flight pull, listing and probe; used when the served root changes.
+    void forgetAll() { pulls_.clear(); }
 #ifdef PIO_UNIT_TESTING
     size_t pullCount() const { return pulls_.size(); }
     uint32_t pullDeadline(size_t index) const { return pulls_[index].deadlineMs; }

@@ -437,6 +437,13 @@ void HoleLedger::release(const uint8_t *root, pinsketch::Element id)
     persistHole(*hole);
 }
 
+void HoleLedger::forgetAll()
+{
+    for (auto &hole : holes_)
+        dropStoredHole(hole);
+    holes_.clear();
+}
+
 void HoleLedger::filled(const uint8_t *root, pinsketch::Element id)
 {
     forget(root, id);

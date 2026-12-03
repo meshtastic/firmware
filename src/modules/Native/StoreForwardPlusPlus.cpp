@@ -39,6 +39,10 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
 {
     uint8_t derived[SFPP_HASH_SIZE] = {0};
     const bool haveDerived = deriveRootFromChannel(0, derived);
+    if (haveDerived) {
+        memcpy(activeRoot_, derived, SFPP_HASH_SIZE);
+        haveActiveRoot_ = true;
+    }
     encryptedOk = true;
     isPromiscuous = true; // item frames addressed to other nodes are filed too
     const bool storeOk = store_.openStore(derived, haveDerived);
@@ -142,6 +146,13 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         LOG_WARN("No root hash found, not sending");
         return 10 * 1000;
     }
+    if (haveActiveRoot_ && memcmp(activeRoot_, root_hash_bytes, SFPP_HASH_SIZE) != 0) {
+        // Pulls and holes are keyed to the old root; a channel/root change leaves them pending.
+        puller_.forgetAll();
+        ledger_.forgetAll();
+    }
+    memcpy(activeRoot_, root_hash_bytes, SFPP_HASH_SIZE);
+    haveActiveRoot_ = true;
 
     // One bounded maintenance slice per tick: retention, boot healing, then a row-cap batch. A sweep
     // still owed keeps the next ticks short until it reaches the end of the store.

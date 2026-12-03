@@ -178,6 +178,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     SfppPuller puller_;
     uint8_t lastClockQuality_ = 0; // RTCQualityNone: a rise to NTP starts a healing sweep
     uint32_t testPullRefusals_ = 0;
+
+    // The root the puller and ledger are keyed to; a change drops their pending work.
+    uint8_t activeRoot_[SFPP_HASH_SIZE] = {0};
+    bool haveActiveRoot_ = false;
 };
 
 extern StoreForwardPlusPlusModule *storeForwardPlusPlusModule;

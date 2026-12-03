@@ -112,6 +112,8 @@ class HoleLedger
 
     // The object arrived: the hole is closed.
     void filled(const uint8_t *root, pinsketch::Element id);
+    // Drops every hole and its sources, in memory and in the ledger store.
+    void forgetAll();
 
     // The request can never be answered: forget the hole instead of treating it as arrived.
     void forget(const uint8_t *root, pinsketch::Element id);
