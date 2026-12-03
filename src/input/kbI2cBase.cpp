@@ -150,13 +150,19 @@ int32_t KbI2cBase::runOnce()
         int keyCount = Q10keyboard.keyCount();
         while (keyCount--) {
             const BBQ10Keyboard::KeyEvent key = Q10keyboard.keyEvent();
-            if (key.key == 0x08 && key.state == BBQ10Keyboard::StateLongPress)
+            if (key.key == 0x08 && key.state == BBQ10Keyboard::StatePress)
+                q10SkipBackspaceRelease = false; // a new press starts clean, in case the last release was lost
+            else if (key.key == 0x08 && key.state == BBQ10Keyboard::StateLongPress)
                 q10Backspace.press();
             else if (key.key != 0x08 && key.state == BBQ10Keyboard::StatePress)
-                q10Backspace.cancel(); // another key ends a hold, in case Backspace's release was lost
+                q10SkipBackspaceRelease |= q10Backspace.release(); // another key ends the hold, in case its release was lost
             // A hold that repeated has already deleted words: its release must not delete a character as well
-            if (key.key == 0x08 && key.state == BBQ10Keyboard::StateRelease && q10Backspace.release())
-                continue;
+            if (key.key == 0x08 && key.state == BBQ10Keyboard::StateRelease) {
+                const bool skip = q10Backspace.release() || q10SkipBackspaceRelease;
+                q10SkipBackspaceRelease = false;
+                if (skip)
+                    continue;
+            }
             if ((key.key != 0x00) && (key.state == BBQ10Keyboard::StateRelease)) {
                 InputEvent e = {};
                 e.inputEvent = INPUT_BROKER_NONE;
@@ -770,6 +776,7 @@ void KbI2cBase::notifyDeleteWord()
     e.kbchar = INPUT_BROKER_MSG_DELETE_WORD;
     e.source = this->_originName;
     this->notifyObservers(&e);
+    keyboardLightTyped(); // a held Backspace sends nothing else until its release
 }
 
 #if defined(T_DECK_PRO)

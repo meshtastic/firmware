@@ -49,6 +49,7 @@ class KbI2cBase : public Observable<const InputEvent *>, public concurrency::OST
 
     // The BB Q10 reports a long press: a held Backspace deletes a word at a time from then until its release
     HeldKeyRepeat q10Backspace;
+    bool q10SkipBackspaceRelease = false; // the hold repeated, then another key ended it before Backspace came up
     void notifyDeleteWord();
 
     void driveKeyboardLight(bool on);
