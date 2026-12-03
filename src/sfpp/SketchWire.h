@@ -110,6 +110,7 @@ struct Advert {
     uint8_t frameTotal = 1;
     uint32_t archivedClasses = 1;   // bit 0, text, when absent
     uint32_t signatureOverhead = 0; // 0 accepts unsigned broadcasts; nonzero is signed-only, at least 66
+    uint32_t advertSeq = 0;         // 0 is absent (an old archive); a verified advert with a non-newer value is a replay
 };
 
 struct ShortIdList {
@@ -146,7 +147,8 @@ struct RequestDone {
 
 // Build. Each returns false rather than emitting a message that would be rejected on arrival.
 bool buildWindowAdvert(const AdvertScope &storeScope, const SetSummary &summary, meshtastic_StoreForwardPlusPlus &out,
-                       uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1, uint32_t signatureOverhead = 0);
+                       uint32_t contentClass = kTextClass, uint32_t archivedClasses = 1, uint32_t signatureOverhead = 0,
+                       uint32_t advertSeq = 0);
 bool buildItemRequest(const std::vector<pinsketch::Element> &ids, meshtastic_StoreForwardPlusPlus &out,
                       uint32_t contentClass = kTextClass);
 bool buildEnumRequest(meshtastic_StoreForwardPlusPlus &out, uint32_t contentClass = kTextClass);

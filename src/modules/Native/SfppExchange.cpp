@@ -144,7 +144,8 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::advertiseWin
     copyScopeRoot(root_hash, root_hash_len, scope, sfppsr::kWholeSetBucket);
 
     meshtastic_StoreForwardPlusPlus msg;
-    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg, sfppsr::kTextClass, 1, ownSignatureOverhead()))
+    const uint32_t advertSeq = nextAdvertSeq();
+    if (!sfppsr::buildWindowAdvert(storeScope, summary, msg, sfppsr::kTextClass, 1, ownSignatureOverhead(), advertSeq))
         return SendOutcome::Dropped;
     const SendOutcome outcome =
         sendEnumMessage(msg, NODENUM_BROADCAST, "advert", scope, msg.message.size, port, SfppSendLane::Advert);
@@ -175,6 +176,12 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     uint8_t root[SFPP_HASH_SIZE] = {0};
     if (getOrDeriveRootFromChannel(mp.channel, root) == 0)
         return;
+    // Only a verified signature makes the sequence trustworthy; an unsigned or unverified advert
+    // is accepted as before, because it can be forged or replayed by anyone with the channel key.
+    if (mp.xeddsa_signed && advert.advertSeq != 0 && !acceptAdvertSeq(root, mp.from, advert.advertSeq, clock_.monoNowMs())) {
+        LOG_INFO("SFPP-ENUM advert replay dropped peer=0x%08x seq=%u", mp.from, (unsigned)advert.advertSeq);
+        return;
+    }
 
     peerState_.links().noteAdvert(mp.from, clock_.monoNowMs());
     peerState_.noteLink(mp.from, ledger_);

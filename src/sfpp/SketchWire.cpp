@@ -209,7 +209,7 @@ bool carriesSetFields(const meshtastic_StoreForwardPlusPlus &in)
     return in.message_hash.size != 0 || in.root_hash.size != 0 || in.message.size != 0 || in.scope != 0 || in.bucket != 0 ||
            in.sr_version != 0 || in.sr_count != 0 || in.sr_frame != 0 || in.sr_checksum != 0 || in.sr_short_ids_count != 0 ||
            in.frame != 0 || in.origin_verified || in.age != 0 || in.archived_classes != 0 || in.signature_overhead != 0 ||
-           in.encapsulated_to != 0;
+           in.advert_seq != 0 || in.encapsulated_to != 0;
 }
 
 bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
@@ -220,7 +220,7 @@ bool commonHeaderValid(const meshtastic_StoreForwardPlusPlus &in, Scope &scope)
         return false;
     if (in.root_hash.size != 0 || in.bucket != 0)
         return false; // the root and the bucket left the wire with versions 3 and 2
-    if (in.archived_classes != 0 || in.signature_overhead != 0)
+    if (in.archived_classes != 0 || in.signature_overhead != 0 || in.advert_seq != 0)
         return false; // advert-only fields
 
     scope = Scope();
@@ -281,11 +281,11 @@ bool isSetReconciliationType(meshtastic_StoreForwardPlusPlus_SFPP_message_type t
 bool hasSetReconciliationFields(const meshtastic_StoreForwardPlusPlus &msg)
 {
     return msg.sr_version != 0 || msg.sr_count != 0 || msg.sr_frame != 0 || msg.sr_checksum != 0 || msg.sr_short_ids_count != 0 ||
-           msg.archived_classes != 0 || msg.signature_overhead != 0;
+           msg.archived_classes != 0 || msg.signature_overhead != 0 || msg.advert_seq != 0;
 }
 
 bool buildWindowAdvert(const AdvertScope &storeScope, const SetSummary &summary, meshtastic_StoreForwardPlusPlus &out,
-                       uint32_t contentClass, uint32_t archivedClasses, uint32_t signatureOverhead)
+                       uint32_t contentClass, uint32_t archivedClasses, uint32_t signatureOverhead, uint32_t advertSeq)
 {
     const uint32_t packed = packAdvertScope(storeScope);
     AdvertScope checked;
@@ -308,6 +308,7 @@ bool buildWindowAdvert(const AdvertScope &storeScope, const SetSummary &summary,
     out.content_class = contentClass == kTextClass ? 0 : contentClass;
     out.archived_classes = archivedClasses == 1 ? 0 : archivedClasses; // text only is the absent field
     out.signature_overhead = signatureOverhead;
+    out.advert_seq = advertSeq;
     return true;
 }
 
@@ -347,6 +348,7 @@ bool parseWindowAdvert(const meshtastic_StoreForwardPlusPlus &in, Advert &out)
     out.archivedClasses = in.archived_classes == 0 ? 1 : in.archived_classes;
     // Any nonzero value is signed-only; a value below the XEdDSA overhead cannot widen what fits.
     out.signatureOverhead = in.signature_overhead == 0 ? 0 : std::max<uint32_t>(in.signature_overhead, kXeddsaSignatureOverhead);
+    out.advertSeq = in.advert_seq;
     return true;
 }
 
