@@ -2426,7 +2426,7 @@ void NodeDB::installDefaultDeviceState()
     snprintf(owner.long_name, sizeof(owner.long_name), "Meshtastic %04x", getNodeNum() & 0x0ffff);
 #endif
 
-    clampLongName(owner.long_name); // vendor userprefs may exceed the local cap
+    clampLongName(owner.long_name, sizeof(owner.long_name)); // vendor userprefs may exceed the local cap
 
 #ifdef USERPREFS_CONFIG_OWNER_SHORT_NAME
     snprintf(owner.short_name, sizeof(owner.short_name), (const char *)USERPREFS_CONFIG_OWNER_SHORT_NAME);
@@ -2907,7 +2907,7 @@ void NodeDB::loadFromDisk()
 
     // Devicestate saved by firmware that allowed 39-byte names gets clamped on
     // first load; from here on owner never carries more than the local cap.
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
                       &config);
