@@ -666,6 +666,8 @@ bool SENXXSensor::startCleaning()
     // RTCQuality::RTCQualityDevice
     SENXXState previousState = state;
     state = SENXX_CLEANING;
+    // Values are not updated while cleaning, so the next read needs the data-ready flag
+    pnReadCredit = false;
 
     // Note that cleaning command can only be run when the sensor is in measurement mode
     if (!sendCommand(SENXX_START_MEASUREMENT)) {
