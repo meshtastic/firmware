@@ -13,6 +13,7 @@ if [[ ${1:-} == --all ]]; then
 else
   all=0
   list=${1:?usage: check-native.sh <file-list> | --all}
+  [[ -f $list && -r $list ]] || { echo "cannot read the file list $list" >&2; exit 2; }
 fi
 if ((all)); then
   mapfile -t src < <(
@@ -29,10 +30,10 @@ fi
 (( ${#src[@]} )) || { echo "RESULT: CLEAN (no files)"; exit 0; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# syntaxError would hide a file cppcheck never analysed; native-only artefacts go in
-# bin/suppressions-native.txt, not the shared list.
-grep -v -x 'syntaxError' suppressions.txt > "$tmp/supp.txt"
-[[ -f bin/suppressions-native.txt ]] && cat bin/suppressions-native.txt >> "$tmp/supp.txt"
+# Native-only artefacts go in bin/suppressions-native.txt. No list may suppress an abandonment id,
+# which would hide a file cppcheck never analysed.
+ID='(preprocessorErrorDirective|syntaxError|toomanyconfigs|internalAstError|unknownMacro)'
+cat suppressions.txt bin/suppressions-native.txt 2>/dev/null | grep -Ev "^$ID(:|$)" > "$tmp/supp.txt"
 args=(--quiet --language=c++ --std=c++20
   --enable=warning,style,performance,portability,information
   --template='{file}:{line}: {severity} {id}: {message}' --inline-suppr
@@ -58,7 +59,6 @@ jobs=()
 nice -n 10 "$CC" "${jobs[@]}" "${args[@]}" "${src[@]}" > "$tmp/out" 2>&1
 status=$?
 grep -q '^cppcheck: error:' "$tmp/out" && { cat "$tmp/out"; exit 2; }
-ID='(preprocessorErrorDirective|syntaxError|toomanyconfigs|internalAstError|unknownMacro)'
 grep -E ": [a-z]+ $ID:" "$tmp/out" > "$tmp/abandoned"
 grep -E ': (error|warning|style|performance|portability) ' "$tmp/out" |
   grep -Ev ": [a-z]+ $ID:" > "$tmp/defects"

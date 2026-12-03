@@ -1,3 +1,0 @@
-// cppcheck 2.20 SymbolDatabase bailout on an included header, not a code defect;
-// the real build compiles this file. Recorded rather than hidden with a bare syntaxError.
-syntaxError:src/detect/ScanI2CTwoWire.cpp
