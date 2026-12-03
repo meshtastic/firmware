@@ -1358,7 +1358,7 @@ void Screen::setSSLFrames()
 
 #ifdef USE_EINK
 #ifndef SCREEN_PAUSED_MESSAGE
-#define SCREEN_PAUSED_MESSAGE "Screen Paused\nPress key to resume"
+#define SCREEN_PAUSED_MESSAGE "Screen Paused"
 #endif
 
 /// Determine which screensaver frame to use, then set the FrameCallback
