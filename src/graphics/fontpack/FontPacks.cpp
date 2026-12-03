@@ -9,7 +9,9 @@
 #include "graphics/fontpack/FileFontStore.h"
 #include "graphics/fontpack/FlashSlots.h"
 #include "graphics/fontpack/RawFlash.h"
+#include "graphics/fontpack/StrokeInput.h"
 #include "graphics/fontpack/fontpack.h"
+#include "graphics/fontpack/strokedict.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -327,17 +329,19 @@ void loadPacks()
             const FlashSlots::State state = s->state(i, &in);
             if (state == FlashSlots::State::Unreadable)
                 slotsPending = true;
-            if (state != FlashSlots::State::Pack || !endsWith(in.name, ".mfp"))
+            if (state != FlashSlots::State::Pack)
                 continue;
             // Cleared only for a newer copy read back: a header that failed to read again must not cost the only copy
             const int newest = s->find(in.name);
             FlashSlots::Info nw;
             if (newest >= 0 && newest != i && s->info(newest, nw) && nw.seq > in.seq) {
-                // An older pack of that name, left by a replacement interrupted before it was cleared: its slot is freed
+                // An older copy of that name, left by a replacement interrupted before it was cleared: its slot is freed
                 LOG_INFO("FontPacks: slot %d holds an older %s, cleared", i, in.name);
                 s->clear(i);
                 continue;
             }
+            if (!endsWith(in.name, ".mfp"))
+                continue; // the stroke dictionary has a slot too
             char label[80];
             snprintf(label, sizeof(label), "slot %d (%s)", i, in.name);
             addPack(std::unique_ptr<FontStore>(new SlotFontStore(s->device(), s->packAddr(i), in.size)), label);
@@ -481,6 +485,11 @@ void requestReload()
     reloadRequested = true;
 }
 
+bool isInstallPath(const char *path)
+{
+    return isPackPath(path) || (path && strcmp(path, kStrokeDictPath) == 0);
+}
+
 bool isPackPath(const char *path)
 {
     const size_t n = strlen(kFontDir);
@@ -532,6 +541,25 @@ fp_result checkPack(FontStore &store, const char *label)
     return r;
 }
 
+/// Checks what was received: a pack (structure and CRC), or the stroke dictionary (its reader's check)
+bool checkReceived(FontStore &store, const char *label)
+{
+#if HAS_STROKE_INPUT
+    if (strcmp(rxPackPath, kStrokeDictPath) != 0)
+        return checkPack(store, label) == FP_OK;
+    sd_dict d;
+    const uint32_t start = millis();
+    sd_result r = sd_open(&d, storeRead, &store, store.size());
+    if (r == SD_OK)
+        r = sd_verify(&d);
+    LOG_INFO("FontPacks: %s checked in %u ms: %s", label, (unsigned)(millis() - start),
+             r == SD_OK ? "OK" : "not a valid stroke dictionary");
+    return r == SD_OK;
+#else
+    return checkPack(store, label) == FP_OK;
+#endif
+}
+
 /// A received file pack: checks the partial file, then puts it in place of the pack of that name
 bool installFile()
 {
@@ -541,7 +569,7 @@ bool installFile()
             LOG_WARN("FontPacks: can't open %s", rxPartPath);
             return false;
         }
-        if (checkPack(store, rxPartPath) != FP_OK) {
+        if (!checkReceived(store, rxPartPath)) {
             store.close();
             concurrency::LockGuard s(spiLock);
             FSCom.remove(rxPartPath);
@@ -586,7 +614,7 @@ bool installSlot()
     char label[80];
     snprintf(label, sizeof(label), "slot %d", rxSlot);
     SlotFontStore store(s->device(), s->packAddr(rxSlot), rxSize);
-    if (checkPack(store, label) != FP_OK)
+    if (!checkReceived(store, label))
         return false; // the slot stays without a header: free
     closePacks();
     const char *name = baseName(rxPackPath);
@@ -640,6 +668,12 @@ bool packFits(const char *name)
 bool beginReceive(const char *packPath)
 {
     abortReceive();
+#if !HAS_STROKE_INPUT
+    if (strcmp(packPath, kStrokeDictPath) == 0) {
+        LOG_WARN("FontPacks: no stroke input in this build, %s refused", packPath);
+        return false;
+    }
+#endif
 #if defined(FONTPACK_FLASH_SLOTS)
     // A board with flash keeps its packs there: a file written meanwhile would be hidden by the flash's copy once it answers
     if (fontPackFlash() && !slots()) {
@@ -720,6 +754,12 @@ bool receive(const uint8_t *data, uint32_t len)
 bool endReceive()
 {
     bool ok = false;
+    // The dictionary in use is closed before it's replaced (StrokeInput opens it again); not under the pack lock, which
+    // its reads take
+#if HAS_STROKE_INPUT
+    if (rx != Rx::None && strcmp(rxPackPath, kStrokeDictPath) == 0)
+        StrokeInput::close();
+#endif
     if (rx == Rx::Slot) {
         ok = installSlot();
     } else if (rx == Rx::File) {
@@ -749,6 +789,10 @@ void abortReceive()
 
 bool remove(const char *packPath)
 {
+#if HAS_STROKE_INPUT
+    if (strcmp(packPath, kStrokeDictPath) == 0)
+        StrokeInput::close(); // not under the pack lock, which its reads take
+#endif
     concurrency::LockGuard g(&packLock());
     closePacks();
     // Removed when a copy was found and none can be left: a copy that couldn't be removed, or looked for, fails it
@@ -795,7 +839,7 @@ int removeAll()
         for (int i = 0; i < s->count(); i++) {
             FlashSlots::Info in;
             if (s->info(i, in) && endsWith(in.name, ".mfp") && s->clear(i))
-                removed++;
+                removed++; // packs only: the stroke dictionary stays
         }
     }
     {
@@ -822,6 +866,45 @@ int removeAll()
     }
     LOG_INFO("FontPacks: %d packs removed", removed);
     return removed;
+}
+
+namespace
+{
+/// A store read under the pack lock, which also keeps the flash awake while it's used
+class LockedStore : public FontStore
+{
+  public:
+    LockedStore(std::unique_ptr<FontStore> inner, bool inFlash) : inner(std::move(inner)), inFlash(inFlash) {}
+    uint32_t size() const override { return inner->size(); }
+    bool read(uint32_t offset, void *buf, uint32_t len) override
+    {
+        concurrency::LockGuard g(&packLock());
+        if (inFlash)
+            touchFlash();
+        return inner->read(offset, buf, len);
+    }
+
+  private:
+    std::unique_ptr<FontStore> inner;
+    bool inFlash;
+};
+} // namespace
+
+std::unique_ptr<FontStore> openInstalled(const char *path)
+{
+    concurrency::LockGuard g(&packLock());
+    if (FlashSlots *s = slots()) {
+        touchFlash();
+        const int i = s->find(baseName(path));
+        FlashSlots::Info in;
+        if (i >= 0 && s->info(i, in))
+            return std::unique_ptr<FontStore>(
+                new LockedStore(std::unique_ptr<FontStore>(new SlotFontStore(s->device(), s->packAddr(i), in.size)), true));
+    }
+    std::unique_ptr<FileFontStore> file(new FileFontStore());
+    if (!file->open(path))
+        return nullptr;
+    return std::unique_ptr<FontStore>(new LockedStore(std::move(file), false));
 }
 
 namespace

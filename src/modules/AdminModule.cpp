@@ -658,7 +658,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             graphics::FontPacks::removeAll();
             break;
         }
-        if (graphics::FontPacks::isPackPath(r->delete_file_request)) {
+        if (graphics::FontPacks::isInstallPath(r->delete_file_request)) {
             graphics::FontPacks::remove(r->delete_file_request);
             break;
         }
