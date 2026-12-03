@@ -166,6 +166,7 @@ jobs:
           mkdir -p "$HOME/.local/opt/cppcheck-2.20"
           tar -xzf cppcheck-linux-x64.tar.gz -C "$HOME/.local/opt/cppcheck-2.20"
           wget -q https://deb.debian.org/debian/pool/main/p/pcre3/libpcre3_8.39-15_amd64.deb
+          echo "993ea623ce5b42d67f653f2faaa7ef15e7c9d72bfcb93e22a1eaff7aa3532303  libpcre3_8.39-15_amd64.deb" | sha256sum -c -
           dpkg-deb -x libpcre3_8.39-15_amd64.deb "$HOME/.local/opt/cppcheck-2.20/lib"
           cat > "$HOME/.local/bin/cppcheck" <<'EOF'
           #!/bin/sh

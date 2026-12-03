@@ -15,15 +15,19 @@ else
   list=${1:?usage: check-native.sh <file-list> | --all}
   [[ -f $list && -r $list ]] || { echo "cannot read the file list $list" >&2; exit 2; }
 fi
+# src/mesh/generated/ is skipped: its *:path suppression would also hide a parse failure. For wider cover, keep
+# every *:path entry out of supp.txt instead and drop findings in those paths from the defects after the run.
 if ((all)); then
   mapfile -t src < <(
     { find src -name '*.cpp' | grep -v '^src/platform/'; find src/platform/portduino -name '*.cpp'; } |
       grep -v '^src/platform/portduino/wasm/' | grep -v '^src/nimble/' | grep -v '^src/mesh/wifi/' |
-      grep -v '^src/mesh/http/' | grep -v '^src/mesh/eth/' | grep -v '^src/modules/esp32/' | sort -u
+      grep -v '^src/mesh/http/' | grep -v '^src/mesh/eth/' | grep -v '^src/modules/esp32/' |
+      grep -v '^src/mesh/generated/' | sort -u
   )
   filter=("${src[@]}")
 else
-  mapfile -t filter < <(grep -E '^src/.*\.(cpp|h)$' "$list" | while read -r f; do [[ -f $f ]] && echo "$f"; done)
+  mapfile -t filter < <(grep -E '^src/.*\.(cpp|h)$' "$list" | grep -v '^src/mesh/generated/' |
+    while read -r f; do [[ -f $f ]] && echo "$f"; done)
   mapfile -t src < <(printf '%s\n' "${filter[@]}" | grep -E '\.cpp$' || true)
   (( ${#src[@]} )) || src=("${filter[@]}")
 fi
