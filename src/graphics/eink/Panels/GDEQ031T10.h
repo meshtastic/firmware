@@ -14,9 +14,9 @@ class GDEQ031T10 : public PanelProfile
     {
         prePowerOn();
         SPIClass *spi = beginSpi();
-        auto *drv = new NicheGraphics::Drivers::GDEQ031T10();
-        drv->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
-        return drv;
+        auto *driver = new NicheGraphics::Drivers::GDEQ031T10();
+        driver->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
+        return driver;
     }
 };
 } // namespace NicheGraphics::Panels
