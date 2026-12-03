@@ -107,7 +107,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
                                 meshtastic_PortNum port = meshtastic_PortNum_UNKNOWN_APP,
                                 SfppSendLane lane = SfppSendLane::Reply);
     void logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes, NodeNum peer, int ids,
-                 int frameIndex, int frameTotal, size_t sketchBytes = 0);
+                 int frameIndex, int frameTotal, size_t sketchBytes = 0, uint32_t advertSeq = 0);
     void handleEnumAdvert(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleEnumRequest(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
     void handleEnumProvide(const meshtastic_MeshPacket &mp, meshtastic_StoreForwardPlusPlus *t);
@@ -193,6 +193,7 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     static constexpr size_t kAdvertSeqRecordsMax = 32;
     static constexpr uint32_t kAdvertSeqTtlMs = 24u * 60u * 60u * 1000u;
     std::vector<AdvertSeqRecord> advertSeqs_;
+    uint32_t advertReplaysDropped_ = 0;
     bool acceptAdvertSeq(const uint8_t *root, NodeNum peer, uint32_t seq, uint32_t nowMs);
 
     // Persistent sender sequence: `next_block` in storeforwardpp.seq, one write per 256 adverts.

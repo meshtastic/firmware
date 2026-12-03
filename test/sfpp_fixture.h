@@ -34,6 +34,7 @@ struct SfppTestProbe {
 
     size_t advertSeqRecords() const { return module_.advertSeqs_.size(); }
     uint32_t advertSeqWarns() const { return module_.advertSeqWarns_; }
+    uint32_t advertReplaysDropped() const { return module_.advertReplaysDropped_; }
 
     using QueuedFrame = SfppServer::QueuedFrame;
     std::vector<QueuedFrame> queuedFrames() const { return module_.server_.queuedFrames(); }
@@ -108,6 +109,7 @@ class SfppHarness
     uint32_t pullDeadline(size_t index) const { return probe_.pullDeadline(index); }
     size_t advertSeqRecords() const { return probe_.advertSeqRecords(); }
     uint32_t advertSeqWarns() const { return probe_.advertSeqWarns(); }
+    uint32_t advertReplaysDropped() const { return probe_.advertReplaysDropped(); }
     std::vector<SfppTestProbe::QueuedFrame> queuedFrames() const { return probe_.queuedFrames(); }
     size_t queueLength(NodeNum requester) const { return probe_.queueLength(requester); }
     size_t serveOnceCount() const { return probe_.serveOnceCount(); }

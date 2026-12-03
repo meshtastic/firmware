@@ -8549,6 +8549,7 @@ void test_a_verified_lower_advert_is_dropped()
     TEST_ASSERT_EQUAL_UINT32(48u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 5, true)));
     TEST_ASSERT_EQUAL_UINT32(48u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*learner).advertReplaysDropped());
 }
 
 void test_a_higher_verified_advert_updates_the_record()

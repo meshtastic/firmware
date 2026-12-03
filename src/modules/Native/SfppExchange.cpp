@@ -14,6 +14,7 @@
 #include "sfpp/SfppFrame.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <unordered_set>
 #include <utility>
@@ -22,20 +23,25 @@
 // --- Repair exchange: adverts, listings, item requests and frames ---
 
 void StoreForwardPlusPlusModule::logEnum(const char *dir, const char *type, const sfppsr::Scope &scope, size_t payloadBytes,
-                                         NodeNum peer, int ids, int frameIndex, int frameTotal, size_t sketchBytes)
+                                         NodeNum peer, int ids, int frameIndex, int frameTotal, size_t sketchBytes,
+                                         uint32_t advertSeq)
 {
     char rootHex[9];
     formatRootHex(scope.rootPrefix, scope.rootPrefixLen, rootHex);
+    char seqText[24] = "";
+    if (type != nullptr && strcmp(type, "advert") == 0)
+        snprintf(seqText, sizeof(seqText), " advert_seq=%u", (unsigned)advertSeq);
 
     if (sketchBytes > 0)
-        LOG_INFO("SFPP-ENUM dir=%s type=%s root=%s bucket=%u payload=%u peer=0x%08x ids=%d frame=%d/%d sketch=%u", dir, type,
-                 rootHex, scope.bucket, (unsigned)payloadBytes, peer, ids, frameIndex, frameTotal, (unsigned)sketchBytes);
+        LOG_INFO("SFPP-ENUM dir=%s type=%s root=%s bucket=%u payload=%u peer=0x%08x ids=%d frame=%d/%d sketch=%u%s", dir, type,
+                 rootHex, scope.bucket, (unsigned)payloadBytes, peer, ids, frameIndex, frameTotal, (unsigned)sketchBytes,
+                 seqText);
     else if (ids >= 0)
-        LOG_INFO("SFPP-ENUM dir=%s type=%s root=%s bucket=%u payload=%u peer=0x%08x ids=%d frame=%d/%d", dir, type, rootHex,
-                 scope.bucket, (unsigned)payloadBytes, peer, ids, frameIndex, frameTotal);
+        LOG_INFO("SFPP-ENUM dir=%s type=%s root=%s bucket=%u payload=%u peer=0x%08x ids=%d frame=%d/%d%s", dir, type, rootHex,
+                 scope.bucket, (unsigned)payloadBytes, peer, ids, frameIndex, frameTotal, seqText);
     else
-        LOG_INFO("SFPP-ENUM dir=%s type=%s root=%s bucket=%u payload=%u peer=0x%08x", dir, type, rootHex, scope.bucket,
-                 (unsigned)payloadBytes, peer);
+        LOG_INFO("SFPP-ENUM dir=%s type=%s root=%s bucket=%u payload=%u peer=0x%08x%s", dir, type, rootHex, scope.bucket,
+                 (unsigned)payloadBytes, peer, seqText);
 }
 
 StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMessage(const meshtastic_StoreForwardPlusPlus &msg,
@@ -99,7 +105,7 @@ StoreForwardPlusPlusModule::SendOutcome StoreForwardPlusPlusModule::sendEnumMess
     }
 
     server_.consume(lane); // every kind of SF++ frame spends the one rolling window
-    logEnum("tx", type, scope, payloadBytes, to, ids, frameIndex, frameTotal, sketchBytes);
+    logEnum("tx", type, scope, payloadBytes, to, ids, frameIndex, frameTotal, sketchBytes, msg.advert_seq);
     return SendOutcome::Sent;
 }
 
@@ -179,7 +185,9 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     // Only a verified signature makes the sequence trustworthy; an unsigned or unverified advert
     // is accepted as before, because it can be forged or replayed by anyone with the channel key.
     if (mp.xeddsa_signed && advert.advertSeq != 0 && !acceptAdvertSeq(root, mp.from, advert.advertSeq, clock_.monoNowMs())) {
-        LOG_INFO("SFPP-ENUM advert replay dropped peer=0x%08x seq=%u", mp.from, (unsigned)advert.advertSeq);
+        advertReplaysDropped_++;
+        LOG_INFO("SFPP-ENUM advert replay dropped peer=0x%08x seq=%u total=%u", mp.from, (unsigned)advert.advertSeq,
+                 (unsigned)advertReplaysDropped_);
         return;
     }
 
@@ -190,7 +198,7 @@ void StoreForwardPlusPlusModule::handleEnumAdvert(const meshtastic_MeshPacket &m
     const SfppPeerState::AdvertUpdate advertUpdate =
         peerState_.noteAdvert(mp.from, root, advert.storeScope, advert, clock_.monoNowMs());
     const bool summaryChanged = advertUpdate.summaryChanged;
-    logEnum("rx", "advert", advert.scope, mp.decoded.payload.size, mp.from, -1, 0, 1, t->message.size);
+    logEnum("rx", "advert", advert.scope, mp.decoded.payload.size, mp.from, -1, 0, 1, t->message.size, advert.advertSeq);
     if ((!sfppmode::transmits(portduino_config.sfpp_mode)))
         return; // listen-only: never request
 
