@@ -14,9 +14,9 @@ class LCMEN2R13ECC1 : public PanelProfile
     {
         prePowerOn();
         SPIClass *spi = beginSpi();
-        auto *drv = new NicheGraphics::Drivers::LCMEN2R13ECC1();
-        drv->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
-        return drv;
+        auto *driver = new NicheGraphics::Drivers::LCMEN2R13ECC1();
+        driver->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
+        return driver;
     }
     uint8_t rotation() const override { return 3; }
 };
