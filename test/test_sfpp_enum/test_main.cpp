@@ -8479,9 +8479,11 @@ void test_a_same_root_reload_keeps_pending_work()
     TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).ledger().size());
     TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).queueLength(LEARNER2_NODE));
     TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).serveOnceCount());
+}
+
 // --- advert sequence (A5) ---
 
-meshtastic_MeshPacket advertWithSeq(uint32_t retentionHours, uint8_t windowEighths, uint32_t seq, bool verified)
+meshtastic_MeshPacket advertWithSeqFrom(NodeNum from, uint32_t retentionHours, uint8_t windowEighths, uint32_t seq, bool verified)
 {
     sfppsr::SetSummary summary(4);
     summary.add(0x1234, 0x5678);
@@ -8494,7 +8496,7 @@ meshtastic_MeshPacket advertWithSeq(uint32_t retentionHours, uint8_t windowEight
     TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summary, msg));
     msg.advert_seq = seq;
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-    p.from = PROVIDER_NODE;
+    p.from = from;
     p.to = NODENUM_BROADCAST;
     p.channel = 0;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
@@ -8503,6 +8505,11 @@ meshtastic_MeshPacket advertWithSeq(uint32_t retentionHours, uint8_t windowEight
         pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &msg);
     p.xeddsa_signed = verified;
     return p;
+}
+
+meshtastic_MeshPacket advertWithSeq(uint32_t retentionHours, uint8_t windowEighths, uint32_t seq, bool verified)
+{
+    return advertWithSeqFrom(PROVIDER_NODE, retentionHours, windowEighths, seq, verified);
 }
 
 void test_advert_carries_a_monotonic_sequence()
@@ -8544,6 +8551,37 @@ void test_a_verified_lower_advert_is_dropped()
     TEST_ASSERT_EQUAL_UINT32(48u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
 }
 
+void test_a_higher_verified_advert_updates_the_record()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 11, true)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 11, true))); // equal is not newer
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).advertSeqRecords());
+}
+
+void test_an_absent_advert_is_accepted_and_leaves_the_record()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).advertSeqRecords());
+    // A zero sequence is absent on the wire (an old archive): accepted, and it neither creates nor
+    // advances the record.
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 0, true)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).advertSeqRecords());
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 5, true)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+}
+
 void test_an_unverified_lower_advert_is_accepted()
 {
     ingestProvider(2);
@@ -8552,6 +8590,19 @@ void test_an_unverified_lower_advert_is_accepted()
     TEST_ASSERT_TRUE(readRoot(dirA, root));
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 5, false)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+}
+
+void test_advert_sequence_handles_a_serial_wrap()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 0xFFFFFFFEu, true)));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 1, true)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 0xFFFFFFFDu, true)));
     TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
 }
 
@@ -8565,6 +8616,63 @@ void test_advert_seq_record_expires_after_a_day()
     Time::setTestMillis(Time::getMillis() + 24u * 3600u * 1000u + 1000u);
     TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 5, true)));
     TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+}
+
+void test_a_root_change_clears_advert_sequence_records()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
+    TEST_ASSERT_EQUAL_UINT(1, sfppHarness(*learner).advertSeqRecords());
+
+    changePrimaryKey();
+    Time::setTestMillis(Time::getMillis() + 1000);
+    myNodeInfo.my_node_num = LEARNER_NODE;
+    learner->runOnce();
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*learner).advertSeqRecords());
+}
+
+void test_advert_sequence_table_evicts_the_oldest()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    portduino_config.sfpp_mode = sfppmode::Mode::Listen; // record adverts without opening exchanges
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    for (uint32_t i = 0; i < 33; i++)
+        TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeqFrom(0x1000u + i, 48, 0, 10, true)));
+    TEST_ASSERT_EQUAL_UINT(32, sfppHarness(*learner).advertSeqRecords());
+    // The first peer was evicted, so its lower sequence starts a fresh record and is accepted.
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeqFrom(0x1000u, 24, 0, 5, true)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(0x1000u, root));
+    TEST_ASSERT_EQUAL_UINT(32, sfppHarness(*learner).advertSeqRecords());
+}
+
+void test_max_advert_capacity_reserves_the_sequence_field()
+{
+    const size_t bodyMax = sfppframe::kMaxFrameBodyBytes;
+    const size_t capacity = sfppsr::maxAdvertCapacity(bodyMax);
+    TEST_ASSERT_GREATER_THAN(1, capacity);
+    sfppsr::SetSummary summary(capacity);
+    summary.add(1, 1);
+    sfppsr::AdvertScope scope;
+    scope.version = sfppsr::kAdvertSchemaVersion;
+    scope.retentionHours = 72;
+    scope.windowEighths = 7;
+    scope.storeSize = UINT32_MAX;
+    scope.pacingCode = 7;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summary, msg, 0xFFFFu, 0x7Fu, 0xFFFFu, UINT32_MAX));
+    // Every optional field at its widest, exactly as maxAdvertCapacity probes it.
+    msg.sr_count = UINT32_MAX;
+    msg.sr_checksum = UINT64_MAX;
+    uint8_t buf[512];
+    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    TEST_ASSERT_GREATER_THAN(0, len);
+    // fitsSignedBody leaves one byte for the Data bitfield at its widest.
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32((uint32_t)bodyMax, (uint32_t)(len + 1));
 }
 
 void test_advert_seq_on_a_non_advert_is_refused()
@@ -8586,16 +8694,49 @@ void test_advert_seq_on_a_non_advert_is_refused()
     TEST_ASSERT_EQUAL_UINT(0, drainProviderOne(100).size());
 }
 
+void test_advert_seq_on_an_item_frame_is_refused()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    const PacketId missing = ingested.back().id;
+    const char *text = ingested.back().text;
+    TEST_ASSERT_TRUE(deleteNewest(dirB, kBucket, 1));
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(
+        sfppHarness(*learner).ledger().noteHole(root, shortIdFor(missing, text), PROVIDER_NODE, 0, Time::getMillis()));
+
+    meshtastic_MeshPacket enc = makeEncryptedCopy(makeText(SENDER_NODE, missing, text, 0));
+    meshtastic_MeshPacket frame = itemFrameFrom(PROVIDER_NODE, missing, enc.encrypted.bytes, enc.encrypted.size);
+    frame.to = LEARNER_NODE;
+    meshtastic_StoreForwardPlusPlus body = decodeSfpp(frame);
+    body.advert_seq = 3;
+    frame.decoded.payload.size = pb_encode_to_bytes(frame.decoded.payload.bytes, sizeof(frame.decoded.payload.bytes),
+                                                    &meshtastic_StoreForwardPlusPlus_msg, &body);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, frame));
+    TEST_ASSERT_EQUAL_UINT32(0, countRows(dirB, missing));
+
+    meshtastic_MeshPacket again = itemFrameFrom(PROVIDER_NODE, missing, enc.encrypted.bytes, enc.encrypted.size);
+    again.to = LEARNER_NODE;
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, again));
+    TEST_ASSERT_EQUAL_UINT32(1, countRows(dirB, missing));
+}
+
 void test_unwritable_advert_seq_still_advertises()
 {
     const std::string path = dirA + "/storeforwardpp.seq";
+    std::remove(path.c_str()); // the constructor's load already wrote a block file
     TEST_ASSERT_EQUAL(0, mkdir(path.c_str(), 0755));
     delete provider;
     provider = new TestSfppModule();
     ingestProvider(2);
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*provider).advertSeqWarns());
     const meshtastic_MeshPacket advert = runProviderOnce();
     TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(advert));
     TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(advert).advert_seq);
+    const meshtastic_MeshPacket second = runProviderOnce();
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(second).advert_seq);
+    TEST_ASSERT_EQUAL_UINT32(1, sfppHarness(*provider).advertSeqWarns());
 }
 
 void setup()
@@ -8610,9 +8751,16 @@ void setup()
     RUN_TEST(test_advert_carries_a_monotonic_sequence);
     RUN_TEST(test_advert_seq_persists_across_a_restart);
     RUN_TEST(test_a_verified_lower_advert_is_dropped);
+    RUN_TEST(test_a_higher_verified_advert_updates_the_record);
+    RUN_TEST(test_an_absent_advert_is_accepted_and_leaves_the_record);
     RUN_TEST(test_an_unverified_lower_advert_is_accepted);
+    RUN_TEST(test_advert_sequence_handles_a_serial_wrap);
     RUN_TEST(test_advert_seq_record_expires_after_a_day);
+    RUN_TEST(test_a_root_change_clears_advert_sequence_records);
+    RUN_TEST(test_advert_sequence_table_evicts_the_oldest);
+    RUN_TEST(test_max_advert_capacity_reserves_the_sequence_field);
     RUN_TEST(test_advert_seq_on_a_non_advert_is_refused);
+    RUN_TEST(test_advert_seq_on_an_item_frame_is_refused);
     RUN_TEST(test_unwritable_advert_seq_still_advertises);
     RUN_TEST(test_item_frame_kind_is_read_before_the_queue_slot_is_freed);
     RUN_TEST(test_missingTail1Converges);
