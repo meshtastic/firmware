@@ -47,6 +47,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <sqlite3.h>
 #include <string>
@@ -8478,6 +8479,123 @@ void test_a_same_root_reload_keeps_pending_work()
     TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).ledger().size());
     TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).queueLength(LEARNER2_NODE));
     TEST_ASSERT_GREATER_THAN(0, sfppHarness(*learner).serveOnceCount());
+// --- advert sequence (A5) ---
+
+meshtastic_MeshPacket advertWithSeq(uint32_t retentionHours, uint8_t windowEighths, uint32_t seq, bool verified)
+{
+    sfppsr::SetSummary summary(4);
+    summary.add(0x1234, 0x5678);
+    sfppsr::AdvertScope scope;
+    scope.version = sfppsr::kAdvertSchemaVersion;
+    scope.retentionHours = (uint8_t)retentionHours;
+    scope.windowEighths = windowEighths;
+    scope.storeSize = 1;
+    meshtastic_StoreForwardPlusPlus msg;
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summary, msg));
+    msg.advert_seq = seq;
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = PROVIDER_NODE;
+    p.to = NODENUM_BROADCAST;
+    p.channel = 0;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &msg);
+    p.xeddsa_signed = verified;
+    return p;
+}
+
+void test_advert_carries_a_monotonic_sequence()
+{
+    ingestProvider(3);
+    const uint32_t first = decodeSfpp(runProviderOnce()).advert_seq;
+    const uint32_t second = decodeSfpp(runProviderOnce()).advert_seq;
+    TEST_ASSERT_GREATER_THAN(0, first);
+    TEST_ASSERT_EQUAL_UINT32(first + 1, second);
+}
+
+void test_advert_seq_persists_across_a_restart()
+{
+    const std::string path = dirA + "/storeforwardpp.seq";
+    {
+        std::ofstream out(path);
+        out << "1024\n";
+    }
+    delete provider;
+    provider = new TestSfppModule();
+    ingestProvider(3);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1024, decodeSfpp(advert).advert_seq);
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    TEST_ASSERT_EQUAL_STRING("1280", line.c_str());
+}
+
+void test_a_verified_lower_advert_is_dropped()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
+    TEST_ASSERT_EQUAL_UINT32(48u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 5, true)));
+    TEST_ASSERT_EQUAL_UINT32(48u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+}
+
+void test_an_unverified_lower_advert_is_accepted()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 5, false)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+}
+
+void test_advert_seq_record_expires_after_a_day()
+{
+    ingestProvider(2);
+    buildLearnerFromCopy();
+    uint8_t root[SFPP_HASH_SIZE];
+    TEST_ASSERT_TRUE(readRoot(dirA, root));
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(48, 0, 10, true)));
+    Time::setTestMillis(Time::getMillis() + 24u * 3600u * 1000u + 1000u);
+    TEST_ASSERT_TRUE(deliver(learner, LEARNER_NODE, advertWithSeq(24, 0, 5, true)));
+    TEST_ASSERT_EQUAL_UINT32(24u * 3600u, sfppHarness(*learner).peerWindowS(PROVIDER_NODE, root));
+}
+
+void test_advert_seq_on_a_non_advert_is_refused()
+{
+    ingestProvider(1);
+    meshtastic_StoreForwardPlusPlus req;
+    TEST_ASSERT_TRUE(sfppsr::buildItemRequest({0x0BADF00D}, req));
+    req.advert_seq = 7;
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = LEARNER_NODE;
+    p.to = PROVIDER_NODE;
+    p.channel = 0;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_StoreForwardPlusPlus_msg, &req);
+    TEST_ASSERT_TRUE(deliver(provider, PROVIDER_NODE, p));
+    TEST_ASSERT_EQUAL_UINT(0, takeSent().size());
+    TEST_ASSERT_EQUAL_UINT(0, drainProviderOne(100).size());
+}
+
+void test_unwritable_advert_seq_still_advertises()
+{
+    const std::string path = dirA + "/storeforwardpp.seq";
+    TEST_ASSERT_EQUAL(0, mkdir(path.c_str(), 0755));
+    delete provider;
+    provider = new TestSfppModule();
+    ingestProvider(2);
+    const meshtastic_MeshPacket advert = runProviderOnce();
+    TEST_ASSERT_EQUAL(meshtastic_StoreForwardPlusPlus_SFPP_message_type_ADVERT, typeOf(advert));
+    TEST_ASSERT_EQUAL_UINT32(0, decodeSfpp(advert).advert_seq);
 }
 
 void setup()
@@ -8489,6 +8607,13 @@ void setup()
     RUN_TEST(test_root_change_drops_pending_pulls_and_holes);
     RUN_TEST(test_root_change_drops_server_frames_and_serve_once);
     RUN_TEST(test_a_same_root_reload_keeps_pending_work);
+    RUN_TEST(test_advert_carries_a_monotonic_sequence);
+    RUN_TEST(test_advert_seq_persists_across_a_restart);
+    RUN_TEST(test_a_verified_lower_advert_is_dropped);
+    RUN_TEST(test_an_unverified_lower_advert_is_accepted);
+    RUN_TEST(test_advert_seq_record_expires_after_a_day);
+    RUN_TEST(test_advert_seq_on_a_non_advert_is_refused);
+    RUN_TEST(test_unwritable_advert_seq_still_advertises);
     RUN_TEST(test_item_frame_kind_is_read_before_the_queue_slot_is_freed);
     RUN_TEST(test_missingTail1Converges);
     RUN_TEST(test_missingTail4Converges);
