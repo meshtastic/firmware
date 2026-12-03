@@ -1,9 +1,12 @@
 #pragma once
 
 #include "configuration.h"
-#include "graphics/fontpack/FontPacks.h" // HAS_STROKE_INPUT, HAS_HANGUL_INPUT
+#include "graphics/fontpack/FontPacks.h" // HAS_STROKE_INPUT, HAS_HANGUL_INPUT, HAS_CYRILLIC_INPUT
 #if HAS_HANGUL_INPUT
 #include "graphics/fontpack/hangul.h"
+#endif
+#if HAS_CYRILLIC_INPUT
+#include "graphics/fontpack/cyrillic.h"
 #endif
 #include <OLEDDisplay.h>
 #include <functional>
@@ -62,6 +65,13 @@ class VirtualKeyboard
 
     uint8_t cursorRow;
     uint8_t cursorCol;
+
+    // Where draw() put the keys, for the long-press popup: each column's x and width, the top of the first row, the row
+    // height
+    int16_t drawnColX[KEYBOARD_COLS] = {};
+    int16_t drawnColW[KEYBOARD_COLS] = {};
+    int16_t drawnTop = 0;
+    int16_t drawnRowH = 0;
     // Timeout management for auto-exit
     uint32_t lastActivityTime;
     static const uint32_t TIMEOUT_MS = 60000; // 1 minute timeout
@@ -80,13 +90,15 @@ class VirtualKeyboard
     void deleteCharacter();
     void submitText();
 
-    // Input modes besides the letters, each when what it needs is installed: strokes (筆) and Korean (한). In letter mode
-    // ';' and '?' become their keys (a long press on '.' types the '?'); each mode has an EN key back to the letters
-    enum InputMode { MODE_LETTERS, MODE_STROKES, MODE_HANGUL };
+    // Input modes besides the letters, each when what it needs is installed: strokes (筆), Korean (한) and Cyrillic (Кир).
+    // In letter mode ';' ',' '?' become their keys (a long press still types the character; a long press on '.' gives
+    // the ones replaced); each mode has an EN key back to the letters
+    enum InputMode { MODE_LETTERS, MODE_STROKES, MODE_HANGUL, MODE_CYRILLIC };
     InputMode letterModeKey(const VirtualKey &key) const; // the mode a letter-layout key opens, MODE_LETTERS for none
     static const char *modeLabel(InputMode mode);
     void enterMode(InputMode mode);
-    bool handleModeKey(); // true when the press was one of the letters' mode keys
+    bool handleModeKey();        // true when the press was one of the letters' mode keys
+    bool openPunctuationPopup(); // '.' long press: false when no mode key replaced any punctuation
 
     // Stroke input (五笔画), with a stroke dictionary and font packs installed. As on a phone's stroke keypad, the strokes
     // and the wildcard make a 3 x 2 pad on the left, with the candidate pages and the mode key under it; three rows of
@@ -123,6 +135,33 @@ class VirtualKeyboard
     std::string composingText() const;
     std::string shownText() const;        // the text, and the syllable being composed
     void stepHangulCursor(int direction); // left or right, a whole key at a time
+
+    // Cyrillic (Russian, Ukrainian), with a font that has it: the phone's ЙЦУКЕН rows (cyrillic.h), ⇧ before я, then
+    // punctuation with the mode key. A press types the letter (a capital after ⇧: one letter, or all of them when
+    // pressed twice); a long press its other letters and the top row's digit, in a popup when there are several (е: ё є
+    // 5, и: і ї)
+#if HAS_CYRILLIC_INPUT
+    bool cyrillicAvailable = false;
+    bool cyrillicMode = false;
+#else
+    // Left out of the build (FONTPACK_INPUT_CYRILLIC=0): the Cyrillic layout's code is dropped as never used
+    static constexpr bool cyrillicAvailable = false;
+    static constexpr bool cyrillicMode = false;
+#endif
+    enum ShiftState : uint8_t { SHIFT_OFF, SHIFT_ONCE, SHIFT_LOCKED };
+    ShiftState cyrillicShift = SHIFT_OFF;
+    // The long-press popup: its choices, the one highlighted, the key it opened over (none open when popupCount is 0)
+    static constexpr int kMaxPopup = 3;
+    uint32_t popupChoices[kMaxPopup] = {};
+    int popupCount = 0;
+    int popupIndex = 0;
+    uint8_t popupRow = 0;
+    uint8_t popupCol = 0;
+
+    bool handleCyrillicPress(bool isLongPress); // true when the Cyrillic layout took the press
+    std::string choiceLabel(uint32_t cp) const; // a letter or a popup choice as typed now (a capital after ⇧)
+    void typeChoice(uint32_t cp);               // with the shift applied, which a single shift then leaves
+    void drawPopup(OLEDDisplay *display);
 
     bool insertText(const std::string &text); // whole or not at all, within the length limit
     std::string keyLabel(int row, int col);   // a key's label in the current layout ("" for none)
