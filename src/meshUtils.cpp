@@ -255,6 +255,17 @@ float parseDecimalFloat(const char *s)
     return static_cast<float>((negative ? -value : value) / scale);
 }
 
+static size_t utf8SequenceLengthForLead(uint8_t lead)
+{
+    if (lead >= 0xC2 && lead <= 0xDF)
+        return 2;
+    if (lead >= 0xE0 && lead <= 0xEF)
+        return 3;
+    if (lead >= 0xF0 && lead <= 0xF4)
+        return 4;
+    return 0;
+}
+
 size_t clampedUtf8Length(const char *text, size_t maxBytes)
 {
     if (!text)
@@ -264,10 +275,15 @@ size_t clampedUtf8Length(const char *text, size_t maxBytes)
     if (len <= maxBytes)
         return len;
 
-    size_t cut = maxBytes;
-    while (cut > 0 && ((uint8_t)text[cut] & 0xC0) == 0x80)
-        cut--;
-    return cut;
+    if (((uint8_t)text[maxBytes] & 0xC0) == 0x80) {
+        size_t lead = maxBytes;
+        while (lead > 0 && ((uint8_t)text[lead] & 0xC0) == 0x80)
+            lead--;
+        size_t sequenceLength = utf8SequenceLengthForLead((uint8_t)text[lead]);
+        if (sequenceLength > 1 && lead + sequenceLength > maxBytes)
+            return lead;
+    }
+    return maxBytes;
 }
 
 void clampLongName(char *longName)

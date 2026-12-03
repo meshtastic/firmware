@@ -241,6 +241,20 @@ void test_clamp_long_name_drops_partial_2byte_character_at_cut()
     TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaa", buf);
 }
 
+void test_clamp_long_name_keeps_complete_character_before_stray_continuation()
+{
+    // 22 ASCII then a complete 2-byte é ending exactly at the cap, followed by a stray continuation byte
+    char buf[40];
+    memset(buf, 'a', 22);
+    buf[22] = '\xC3';
+    buf[23] = '\xA9';
+    buf[24] = '\x80';
+    buf[25] = '\0';
+    clampLongName(buf);
+    TEST_ASSERT_EQUAL_INT(24, (int)strlen(buf));
+    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaa\xC3\xA9", buf);
+}
+
 void test_clamp_long_name_still_sanitizes_invalid_input()
 {
     char buf[40] = "Radio \x80 Tower";
@@ -284,6 +298,7 @@ void setup()
     RUN_TEST(test_clamp_long_name_truncates_39_bytes);
     RUN_TEST(test_clamp_long_name_drops_partial_4byte_emoji_at_cut);
     RUN_TEST(test_clamp_long_name_drops_partial_2byte_character_at_cut);
+    RUN_TEST(test_clamp_long_name_keeps_complete_character_before_stray_continuation);
     RUN_TEST(test_clamp_long_name_still_sanitizes_invalid_input);
 
     exit(UNITY_END());
