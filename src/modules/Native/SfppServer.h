@@ -56,6 +56,9 @@ class SfppServer
                       const sfppsr::Scope &scope, const char *type, pinsketch::Element id, meshtastic_PortNum port,
                       uint32_t windowS, SfppSendLane lane);
     void noteActivity(NodeNum to);
+    // Drops every queued frame, requester share and serve-once record; keeps the archive-wide
+    // serve window budget. Used when the served root changes.
+    void forgetAll();
     bool hasQueued(NodeNum to, pinsketch::Element id) const;
     bool hasListing(NodeNum to, const uint8_t *root, uint32_t windowS) const;
     bool anyPending() const;

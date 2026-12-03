@@ -7,6 +7,7 @@
 #include "sfpp/SfppHash.h"
 
 #include <cstdint>
+#include <cstring>
 
 class SfppScheduler
 {
@@ -17,6 +18,12 @@ class SfppScheduler
     const uint8_t *advertAnswerRoot() const { return advertAnswerRoot_; }
     meshtastic_PortNum advertAnswerPort() const { return advertAnswerPort_; }
     void clearAdvertAnswer() { advertAnswerPending_ = false; }
+    // Drop a pending answer for a root that is no longer served.
+    void forgetRoot()
+    {
+        advertAnswerPending_ = false;
+        memset(advertAnswerRoot_, 0, sizeof(advertAnswerRoot_));
+    }
     uint32_t lastAdvertAnswerMs() const { return advertAnswerMs_; }
 
     bool advertDue(uint32_t nowMs) const;

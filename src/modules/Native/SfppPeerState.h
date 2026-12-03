@@ -50,7 +50,9 @@ class SfppPeerState
     // The quantum shift that aligned the peer's last advertised window.
     void noteAdvertShift(NodeNum peer, const uint8_t *root, int shift);
 
-    const EnumPeerScope *scopeFor(NodeNum peer, const uint8_t *root) const;     // root-specific
+    const EnumPeerScope *scopeFor(NodeNum peer, const uint8_t *root) const;
+    // Drop cached scopes keyed to a root that is no longer served.
+    void forgetRoots() { scopes_.clear(); }                                     // root-specific
     const EnumPeerScope *knownSummary(NodeNum peer, const uint8_t *root) const; // summaryKnown
     uint32_t signatureOverhead(NodeNum peer) const;                             // root-blind, as before
     uint32_t peerWindowS(NodeNum peer, const uint8_t *root) const;

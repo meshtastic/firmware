@@ -147,9 +147,14 @@ int32_t StoreForwardPlusPlusModule::runOnce()
         return 10 * 1000;
     }
     if (haveActiveRoot_ && memcmp(activeRoot_, root_hash_bytes, SFPP_HASH_SIZE) != 0) {
-        // Pulls and holes are keyed to the old root; a channel/root change leaves them pending.
+        // Every piece keyed to the old root is dropped: pulls, holes, queued frames, serve-once,
+        // requester shares, cached peer scopes and a pending advert answer. The serve window budget
+        // is archive-wide, not root-keyed, and stays.
         puller_.forgetAll();
         ledger_.forgetAll();
+        server_.forgetAll();
+        scheduler_.forgetRoot();
+        peerState_.forgetRoots();
     }
     memcpy(activeRoot_, root_hash_bytes, SFPP_HASH_SIZE);
     haveActiveRoot_ = true;

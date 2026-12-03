@@ -146,6 +146,15 @@ bool SfppServer::hasListing(NodeNum to, const uint8_t *root, uint32_t windowS) c
     return false;
 }
 
+void SfppServer::forgetAll()
+{
+    txQueues_.clear();
+    requesterShares_.clear();
+    recentServes_.clear();
+    queueCursor_ = 0;
+    // serveWindowSends_ is the archive-wide budget, not root-keyed: keep it.
+}
+
 void SfppServer::noteActivity(NodeNum to)
 {
     const uint32_t now = clock_.monoNowMs();
