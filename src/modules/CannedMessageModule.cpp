@@ -351,24 +351,25 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
 {
     (void)buffer;
 
+    const bool composing = (runState == CANNED_MESSAGE_RUN_STATE_FREETEXT);
     char header[96];
+    char suffix[32] = "";
     if (this->dest == NODENUM_BROADCAST) {
         const char *channelName = channels.getName(this->channel);
         snprintf(header, sizeof(header), "To: #%s", channelName ? channelName : "?");
         // While composing, show where the channel picker is and the channel's unread count, e.g. "To: #Team (2/4) 3 new"
-        if (runState == CANNED_MESSAGE_RUN_STATE_FREETEXT) {
+        if (composing) {
             const std::vector<uint8_t> list = enabledChannelIndices();
             for (size_t i = 0; i < list.size() && list.size() > 1; ++i) {
                 if (list[i] == this->channel) {
-                    const size_t len = strlen(header);
-                    snprintf(header + len, sizeof(header) - len, " (%u/%u)", (unsigned)(i + 1), (unsigned)list.size());
+                    snprintf(suffix, sizeof(suffix), " (%u/%u)", (unsigned)(i + 1), (unsigned)list.size());
                     break;
                 }
             }
             const uint8_t unread = graphics::MessageRenderer::getUnreadCount(this->channel);
             if (unread > 0) {
-                const size_t len = strlen(header);
-                snprintf(header + len, sizeof(header) - len, " %u new", (unsigned)unread);
+                const size_t len = strlen(suffix);
+                snprintf(suffix + len, sizeof(suffix) - len, " %u new", (unsigned)unread);
             }
         }
     } else {
@@ -378,9 +379,22 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
     // First row of text: inset horizontally by the header L/R margin and pushed down by the header margin
     const int headerX = x + BASEUI_HEADER_LR_MARGIN;
     const int headerY = y + BASEUI_HEADER_MARGIN;
-    const int maxWidth = std::max(0, display->getWidth() - headerX - BASEUI_HEADER_LR_MARGIN);
-    char truncatedHeader[96];
-    graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader), maxWidth);
+    int maxWidth = std::max(0, display->getWidth() - headerX - BASEUI_HEADER_LR_MARGIN);
+    if (composing) {
+        // Keep clear of the right-aligned "N left" counter drawFrame() puts on the same row
+        char counter[16];
+        const unsigned int used = this->freetext.length();
+        snprintf(counter, sizeof(counter), "%u left", used < maxFreetextBytes() ? maxFreetextBytes() - used : 0);
+        maxWidth = std::max(0, maxWidth - display->getStringWidth(counter) - display->getStringWidth(" "));
+    }
+    // The name is shortened first so the position and unread count stay visible
+    const int suffixWidth = suffix[0] ? display->getStringWidth(suffix) : 0;
+    if (suffixWidth > maxWidth / 2)
+        suffix[0] = '\0';
+    char truncatedHeader[128];
+    graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader) - sizeof(suffix),
+                                                   suffix[0] ? maxWidth - suffixWidth : maxWidth);
+    strncat(truncatedHeader, suffix, sizeof(truncatedHeader) - strlen(truncatedHeader) - 1);
     graphics::UIRenderer::drawStringWithEmotes(display, headerX, headerY, truncatedHeader, FONT_HEIGHT_SMALL, 1, false);
 }
 
@@ -1033,15 +1047,17 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
         return true;
     }
 
-    // Rotary wheel, trackball or up/down arrows while composing: next / previous channel
-    if (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN) {
-        cycleFreetextChannel(1);
+#if !defined(USE_VIRTUAL_KEYBOARD)
+    // Rotary wheel, trackball or up/down arrows while composing: next / previous channel.
+    // Not on touch keyboards: taps arrive as USER_PRESS and their composer doesn't show the destination.
+    if (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN ||
+        event->inputEvent == INPUT_BROKER_ALT_PRESS || event->inputEvent == INPUT_BROKER_UP) {
+        lastTouchMillis = millis();
+        const bool next = (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN);
+        cycleFreetextChannel(next ? 1 : -1);
         return true;
     }
-    if (event->inputEvent == INPUT_BROKER_ALT_PRESS || event->inputEvent == INPUT_BROKER_UP) {
-        cycleFreetextChannel(-1);
-        return true;
-    }
+#endif
 
     // Backspace
     if (event->inputEvent == INPUT_BROKER_BACK && this->freetext.length() > 0) {
