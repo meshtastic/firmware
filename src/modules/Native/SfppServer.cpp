@@ -305,12 +305,13 @@ bool SfppServer::drainOne(uint32_t nowMs)
         auto &requester = txQueues_[idx];
         if (requester.queue.empty())
             continue;
+        const EnumOutgoing &out = requester.queue.front();
+        const bool itemFrame = out.id != 0; // out dangles once the queue pops it
         RequesterShare &share = shareFor(requester.to, nowMs);
         if (share.sentInWindow >= (fairShare == 0 ? 1 : fairShare)) {
             deferred = true;
             continue;
         }
-        const EnumOutgoing &out = requester.queue.front();
         if (!budgetAvailable(out.lane)) {
             deferred = true; // the queue stays pending until the window rolls over
             continue;

@@ -8368,12 +8368,37 @@ void test_clock_change_triggers_a_maintenance_pass()
     setenv("PATH", savedPath.c_str(), 1);
 }
 
+// The frame kind is read before the queue slot is freed: an out.id read after pop_front was a
+// heap-use-after-free under ASan (SfppServer.cpp:336 in the cap branch).
+void test_item_frame_kind_is_read_before_the_queue_slot_is_freed()
+{
+    portduino_config.sfpp_enum_drain_ms = 100;
+    ingestProvider(6);
+    std::vector<pinsketch::Element> ids;
+    TEST_ASSERT_TRUE(readShortIds(dirA, kBucket, ids));
+    TEST_ASSERT_EQUAL_UINT(6, ids.size());
+    takeSent();
+    runProviderOnce();
+    takeSent();
+    Time::setTestMillis(Time::getMillis() + kServeWindowMs);
+
+    requestItemsFrom(LEARNER_NODE, std::vector<pinsketch::Element>(ids.begin(), ids.end()));
+    uint32_t sent = 0;
+    for (uint32_t tick = 0; tick < 20 && sent < 6; tick++)
+        for (const auto &out : drainProviderOne(100))
+            if (typeOf(out) == meshtastic_StoreForwardPlusPlus_SFPP_message_type_ITEM_FRAME && out.to == LEARNER_NODE)
+                sent++;
+    TEST_ASSERT_EQUAL_UINT32(6, sent);
+    TEST_ASSERT_EQUAL_UINT(0, sfppHarness(*provider).queueLength(LEARNER_NODE));
+}
+
 void setup()
 {
     initializeTestEnvironment();
 
     UNITY_BEGIN();
     RUN_TEST(test_matchingAdvertSendsNothing);
+    RUN_TEST(test_item_frame_kind_is_read_before_the_queue_slot_is_freed);
     RUN_TEST(test_missingTail1Converges);
     RUN_TEST(test_missingTail4Converges);
     RUN_TEST(test_missingTail16Converges);
