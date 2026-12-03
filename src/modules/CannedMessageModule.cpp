@@ -1072,6 +1072,7 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
     if (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN ||
         event->inputEvent == INPUT_BROKER_ALT_PRESS || event->inputEvent == INPUT_BROKER_UP) {
         lastTouchMillis = millis();
+        payload = 0; // or the wake-up scheduled by the last key would apply it again
         const bool next = (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN);
         cycleFreetextChannel(next ? 1 : -1);
         return true;
