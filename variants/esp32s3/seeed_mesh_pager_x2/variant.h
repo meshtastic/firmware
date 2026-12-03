@@ -2,6 +2,8 @@
 
 // SenseCAP MeshPager X2
 
+#define HAS_SPA06 1 // SPA06-003 pressure/temperature sensor at 0x77
+
 #define INPUTBROKER_KEYPAD_READ_CALLBACK readKeypadState
 #ifdef __cplusplus
 #include <stdint.h>
