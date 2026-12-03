@@ -645,11 +645,12 @@ void test_largest_advert_and_fullest_listing_page_fit_signed()
     scope.storeSize = UINT32_MAX;
     scope.pacingCode = 7;
     meshtastic_StoreForwardPlusPlus advert;
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summaryOf(0, 64, capacity), advert, 0xFFFFu, 0x7Fu, 0xFFFFu));
+    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summaryOf(0, 64, capacity), advert, 0xFFFFu, 0x7Fu, 0xFFFFu, UINT32_MAX));
     advert.sr_count = UINT32_MAX;
     advert.sr_checksum = UINT64_MAX;
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(advert));
-    TEST_ASSERT_TRUE(sfppsr::buildWindowAdvert(scope, summaryOf(0, 64, capacity + 1), advert, 0xFFFFu, 0x7Fu, 0xFFFFu));
+    TEST_ASSERT_TRUE(
+        sfppsr::buildWindowAdvert(scope, summaryOf(0, 64, capacity + 1), advert, 0xFFFFu, 0x7Fu, 0xFFFFu, UINT32_MAX));
     advert.sr_count = UINT32_MAX;
     advert.sr_checksum = UINT64_MAX;
     TEST_ASSERT_GREATER_THAN_UINT32(MAX_LORA_PAYLOAD_LEN, signedPacketBytes(advert));

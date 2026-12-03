@@ -1281,7 +1281,7 @@ std::vector<std::string> filesMovedAside()
     if (DIR *d = opendir(dbDir.c_str())) {
         while (dirent *e = readdir(d)) {
             const std::string name = e->d_name;
-            if (name != "." && name != ".." && name != "storeforwardpp.db" && name != "storeforwardpp.db-journal")
+            if (name.rfind("storeforwardpp.db.", 0) == 0)
                 out.push_back(dbDir + "/" + name);
         }
         closedir(d);
