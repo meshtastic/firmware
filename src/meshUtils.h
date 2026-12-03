@@ -87,9 +87,11 @@ bool sanitizeUtf8(char *buf, size_t bufSize);
 // this, matching the slim NodeInfoLite storage width in deviceonly.proto.
 #define MAX_LONG_NAME_BYTES 24
 
+// Length to keep when limiting text to maxBytes without cutting through a UTF-8 character.
+size_t clampedUtf8Length(const char *text, size_t maxBytes);
+
 // Clamp a long_name buffer (at least MAX_LONG_NAME_BYTES + 1 bytes) in-place
-// to MAX_LONG_NAME_BYTES bytes of content, fixing any partial UTF-8 sequence
-// left at the cut.
+// to MAX_LONG_NAME_BYTES bytes, dropping any partial UTF-8 character at the cut.
 void clampLongName(char *longName);
 
 // Is a received Waypoint still live? The clients send expire == 0 for "never expires" and expire == 1

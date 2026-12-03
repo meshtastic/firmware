@@ -1,3 +1,8 @@
+// Tests sanitizeUtf8() and clampLongName() in src/meshUtils.cpp, plus WaypointUtils::utf8FromCodepoint().
+// sanitizeUtf8 must preserve valid UTF-8 and replace genuinely invalid input with '?', while clampLongName
+// must enforce the 24-byte long-name cap without splitting a multi-byte character at the cap.
+// Regression guarded: a clamped emoji or accented character degrading into trailing '?' bytes.
+//
 // Deliberately does NOT include TestUtil.h. This suite is pure-function - no NodeDB, no router, no
 // sockets, no PKC - so the harness-wide guards there (no listening sockets, force_simradio clear)
 // would assert conditions it cannot reach, and initializeTestEnvironment()'s RTC and OSThread setup
@@ -205,9 +210,10 @@ void test_clamp_long_name_truncates_39_bytes()
     buf[39] = '\0';
     clampLongName(buf);
     TEST_ASSERT_EQUAL_INT(MAX_LONG_NAME_BYTES, (int)strlen(buf));
+    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaaa", buf);
 }
 
-void test_clamp_long_name_fixes_partial_rune_at_cut()
+void test_clamp_long_name_drops_partial_4byte_emoji_at_cut()
 {
     // 22 ASCII then a 4-byte emoji straddling the 24-byte boundary
     char buf[40];
@@ -218,9 +224,28 @@ void test_clamp_long_name_fixes_partial_rune_at_cut()
     buf[25] = '\x99';
     buf[26] = '\0';
     clampLongName(buf);
-    TEST_ASSERT_EQUAL_INT(24, (int)strlen(buf));
-    TEST_ASSERT_EQUAL_INT('?', buf[22]);
-    TEST_ASSERT_EQUAL_INT('?', buf[23]);
+    TEST_ASSERT_EQUAL_INT(22, (int)strlen(buf));
+    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaa", buf);
+}
+
+void test_clamp_long_name_drops_partial_2byte_character_at_cut()
+{
+    // 23 ASCII then C3 A9 (é) straddling the 24-byte boundary
+    char buf[40];
+    memset(buf, 'a', 23);
+    buf[23] = '\xC3';
+    buf[24] = '\xA9';
+    buf[25] = '\0';
+    clampLongName(buf);
+    TEST_ASSERT_EQUAL_INT(23, (int)strlen(buf));
+    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaa", buf);
+}
+
+void test_clamp_long_name_still_sanitizes_invalid_input()
+{
+    char buf[40] = "Radio \x80 Tower";
+    clampLongName(buf);
+    TEST_ASSERT_EQUAL_STRING("Radio ? Tower", buf);
 }
 
 void setup()
@@ -257,7 +282,9 @@ void setup()
     RUN_TEST(test_clamp_long_name_short_unchanged);
     RUN_TEST(test_clamp_long_name_exact_cap_unchanged);
     RUN_TEST(test_clamp_long_name_truncates_39_bytes);
-    RUN_TEST(test_clamp_long_name_fixes_partial_rune_at_cut);
+    RUN_TEST(test_clamp_long_name_drops_partial_4byte_emoji_at_cut);
+    RUN_TEST(test_clamp_long_name_drops_partial_2byte_character_at_cut);
+    RUN_TEST(test_clamp_long_name_still_sanitizes_invalid_input);
 
     exit(UNITY_END());
 }

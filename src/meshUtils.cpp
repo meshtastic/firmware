@@ -255,8 +255,24 @@ float parseDecimalFloat(const char *s)
     return static_cast<float>((negative ? -value : value) / scale);
 }
 
+size_t clampedUtf8Length(const char *text, size_t maxBytes)
+{
+    if (!text)
+        return 0;
+
+    size_t len = strnlen(text, maxBytes + 1);
+    if (len <= maxBytes)
+        return len;
+
+    size_t cut = maxBytes;
+    while (cut > 0 && ((uint8_t)text[cut] & 0xC0) == 0x80)
+        cut--;
+    return cut;
+}
+
 void clampLongName(char *longName)
 {
-    longName[MAX_LONG_NAME_BYTES] = '\0';
+    size_t len = clampedUtf8Length(longName, MAX_LONG_NAME_BYTES);
+    longName[len] = '\0';
     sanitizeUtf8(longName, MAX_LONG_NAME_BYTES + 1);
 }
