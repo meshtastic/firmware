@@ -417,7 +417,7 @@ void StoreForwardPlusPlusModule::handleItemFrame(const meshtastic_MeshPacket &mp
 {
     if (t->bucket != 0)
         return; // the bucket field must be zero on the wire
-    if (t->archived_classes != 0 || t->signature_overhead != 0)
+    if (t->archived_classes != 0 || t->signature_overhead != 0 || t->advert_seq != 0)
         return; // advert-only fields
     // Filed only under the root of the channel the frame was decoded on.
     uint8_t root[SFPP_HASH_SIZE] = {0};

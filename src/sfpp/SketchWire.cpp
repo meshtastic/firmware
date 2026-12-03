@@ -44,7 +44,8 @@ size_t maxAdvertCapacity(size_t bodyMax)
         scope.storeSize = UINT32_MAX;
         scope.pacingCode = 7;
         meshtastic_StoreForwardPlusPlus msg;
-        if (!buildWindowAdvert(scope, summary, msg, 0xFFFFu, 0x7Fu, 0xFFFFu))
+        // The probe carries the sequence at its widest, so the ceiling leaves room for it on air.
+        if (!buildWindowAdvert(scope, summary, msg, 0xFFFFu, 0x7Fu, 0xFFFFu, UINT32_MAX))
             continue;
         // Every optional field at its widest: the count and checksum cost their full varints.
         msg.sr_count = UINT32_MAX;

@@ -54,6 +54,7 @@ StoreForwardPlusPlusModule::StoreForwardPlusPlusModule()
         return;
     }
     ledger_.attachStore(&store_);
+    loadAdvertSeq();
     this->setInterval(15 * 1000);
 }
 
@@ -150,13 +151,14 @@ int32_t StoreForwardPlusPlusModule::runOnce()
     }
     if (haveActiveRoot_ && memcmp(activeRoot_, root_hash_bytes, SFPP_HASH_SIZE) != 0) {
         // Every piece keyed to the old root is dropped: pulls, holes, queued frames, serve-once,
-        // requester shares, cached peer scopes and a pending advert answer. The serve window budget
-        // is archive-wide, not root-keyed, and stays.
+        // requester shares, cached peer scopes, advert sequence records and a pending advert answer.
+        // The serve window budget is archive-wide, not root-keyed, and stays.
         puller_.forgetAll();
         ledger_.forgetAll();
         server_.forgetAll();
         scheduler_.forgetRoot();
         peerState_.forgetRoots();
+        advertSeqs_.clear();
     }
     memcpy(activeRoot_, root_hash_bytes, SFPP_HASH_SIZE);
     haveActiveRoot_ = true;
@@ -562,6 +564,15 @@ bool StoreForwardPlusPlusModule::writeAdvertSeqBlock(uint32_t block)
     return rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+void StoreForwardPlusPlusModule::warnAdvertSeqOnce()
+{
+    if (advertSeqWarned_)
+        return;
+    LOG_WARN("SF++ advert sequence file is not writable; adverts will omit advert_seq");
+    advertSeqWarned_ = true;
+    advertSeqWarns_++;
+}
+
 void StoreForwardPlusPlusModule::loadAdvertSeq()
 {
     const std::string path = portduino_config.sfpp_db_path + "storeforwardpp.seq";
@@ -583,10 +594,8 @@ void StoreForwardPlusPlusModule::loadAdvertSeq()
     advertSeqBlockEnd_ = block + kAdvertSeqBlock;
     // Write the next block before this one is used: a crash only skips numbers, never reuses one.
     advertSeqWritable_ = writeAdvertSeqBlock(advertSeqBlockEnd_);
-    if (!advertSeqWritable_ && !advertSeqWarned_) {
-        LOG_WARN("SF++ advert sequence file is not writable; adverts will omit advert_seq");
-        advertSeqWarned_ = true;
-    }
+    if (!advertSeqWritable_)
+        warnAdvertSeqOnce();
 }
 
 uint32_t StoreForwardPlusPlusModule::nextAdvertSeq()
@@ -597,10 +606,7 @@ uint32_t StoreForwardPlusPlusModule::nextAdvertSeq()
         const uint32_t next = advertSeqBlockEnd_;
         if (!writeAdvertSeqBlock(next + kAdvertSeqBlock)) {
             advertSeqWritable_ = false;
-            if (!advertSeqWarned_) {
-                LOG_WARN("SF++ advert sequence file is not writable; adverts will omit advert_seq");
-                advertSeqWarned_ = true;
-            }
+            warnAdvertSeqOnce();
             return 0;
         }
         advertSeq_ = next;

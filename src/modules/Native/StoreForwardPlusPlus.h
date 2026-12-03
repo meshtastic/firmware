@@ -199,8 +199,10 @@ class StoreForwardPlusPlusModule : public ProtobufModule<meshtastic_StoreForward
     static constexpr uint32_t kAdvertSeqBlock = 256;
     bool advertSeqWritable_ = true;
     bool advertSeqWarned_ = false;
+    uint32_t advertSeqWarns_ = 0;
     uint32_t advertSeq_ = 0;
     uint32_t advertSeqBlockEnd_ = 0;
+    void warnAdvertSeqOnce();
     void loadAdvertSeq();
     uint32_t nextAdvertSeq();
     bool writeAdvertSeqBlock(uint32_t block);
