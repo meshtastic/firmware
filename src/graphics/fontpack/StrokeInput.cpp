@@ -203,6 +203,30 @@ uint32_t pick(int i)
     return cp;
 }
 
+int candidateCount()
+{
+    concurrency::LockGuard g(&inputLock());
+    return candidateTotal;
+}
+
+uint32_t candidateAt(int i)
+{
+    concurrency::LockGuard g(&inputLock());
+    return (i >= 0 && i < candidateTotal) ? candidates[i] : 0;
+}
+
+uint32_t pickAt(int i)
+{
+    concurrency::LockGuard g(&inputLock());
+    if (i < 0 || i >= candidateTotal)
+        return 0;
+    uint32_t cp = candidates[i];
+    strokeTotal = 0;
+    candidateTotal = 0;
+    currentPage = 0;
+    return cp;
+}
+
 } // namespace StrokeInput
 } // namespace graphics
 
