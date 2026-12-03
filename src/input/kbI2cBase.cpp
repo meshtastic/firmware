@@ -241,7 +241,8 @@ int32_t KbI2cBase::runOnce()
 
                 if (e.inputEvent != INPUT_BROKER_NONE) {
                     this->notifyObservers(&e);
-                    keyboardLightTyped();
+                    if (key.key != 0x13) // SYM alone is a modifier, not typing
+                        keyboardLightTyped();
                 }
             }
         }
