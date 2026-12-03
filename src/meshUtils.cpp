@@ -255,67 +255,14 @@ float parseDecimalFloat(const char *s)
     return static_cast<float>((negative ? -value : value) / scale);
 }
 
-static size_t validUtf8SequencePrefixLength(const char *text, size_t start, size_t len)
+void clampLongName(char *longName, size_t bufSize)
 {
-    uint8_t lead = (uint8_t)text[start];
-    size_t sequenceLength = 0;
-    uint8_t secondMin = 0x80;
-    uint8_t secondMax = 0xBF;
-
-    if (lead >= 0xC2 && lead <= 0xDF) {
-        sequenceLength = 2;
-    } else if (lead >= 0xE0 && lead <= 0xEF) {
-        sequenceLength = 3;
-        if (lead == 0xE0)
-            secondMin = 0xA0;
-        else if (lead == 0xED)
-            secondMax = 0x9F;
-    } else if (lead >= 0xF0 && lead <= 0xF4) {
-        sequenceLength = 4;
-        if (lead == 0xF0)
-            secondMin = 0x90;
-        else if (lead == 0xF4)
-            secondMax = 0x8F;
-    } else {
-        return 0;
+    sanitizeUtf8(longName, bufSize);
+    size_t cut = strnlen(longName, MAX_LONG_NAME_BYTES + 1);
+    if (cut > MAX_LONG_NAME_BYTES) {
+        cut = MAX_LONG_NAME_BYTES;
+        while (cut > 0 && ((uint8_t)longName[cut] & 0xC0) == 0x80)
+            cut--;
     }
-
-    size_t available = len - start;
-    if (available >= 2) {
-        uint8_t second = (uint8_t)text[start + 1];
-        if (second < secondMin || second > secondMax)
-            return 0;
-        for (size_t i = 2; i < sequenceLength && i < available; i++) {
-            if (((uint8_t)text[start + i] & 0xC0) != 0x80)
-                return 0;
-        }
-    }
-    return sequenceLength;
-}
-
-size_t clampedUtf8Length(const char *text, size_t maxBytes, size_t scanBytes)
-{
-    if (!text)
-        return 0;
-
-    size_t len = strnlen(text, scanBytes);
-    if (len <= maxBytes)
-        return len;
-
-    if (((uint8_t)text[maxBytes] & 0xC0) == 0x80) {
-        size_t lead = maxBytes;
-        while (lead > 0 && ((uint8_t)text[lead] & 0xC0) == 0x80)
-            lead--;
-        size_t sequenceLength = validUtf8SequencePrefixLength(text, lead, len);
-        if (sequenceLength > 1 && lead + sequenceLength > maxBytes)
-            return lead;
-    }
-    return maxBytes;
-}
-
-void clampLongName(char *longName, size_t scanBytes)
-{
-    size_t len = clampedUtf8Length(longName, MAX_LONG_NAME_BYTES, scanBytes);
-    longName[len] = '\0';
-    sanitizeUtf8(longName, MAX_LONG_NAME_BYTES + 1);
+    longName[cut] = '\0';
 }

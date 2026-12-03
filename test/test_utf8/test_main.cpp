@@ -297,17 +297,17 @@ void test_clamp_long_name_drops_valid_ed_prefix_crossing_cap()
     TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaa", buf);
 }
 
-void test_clamp_long_name_drops_incomplete_valid_prefix_at_end()
+void test_clamp_long_name_marks_incomplete_sequence_at_end()
 {
-    // ED 9F is a valid prefix even when the final continuation byte is absent from the input
+    // ED 9F with no final continuation byte was already invalid before the clamp, so it is sanitized, not dropped
     char buf[40];
     memset(buf, 'a', 23);
     buf[23] = '\xED';
     buf[24] = '\x9F';
     buf[25] = '\0';
     clampLongName(buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_INT(23, (int)strlen(buf));
-    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaa", buf);
+    TEST_ASSERT_EQUAL_INT(24, (int)strlen(buf));
+    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaa?", buf);
 }
 
 void test_clamp_long_name_still_sanitizes_invalid_input()
@@ -357,7 +357,7 @@ void setup()
     RUN_TEST(test_clamp_long_name_keeps_invalid_3byte_prefix_for_sanitizer);
     RUN_TEST(test_clamp_long_name_keeps_surrogate_prefix_for_sanitizer);
     RUN_TEST(test_clamp_long_name_drops_valid_ed_prefix_crossing_cap);
-    RUN_TEST(test_clamp_long_name_drops_incomplete_valid_prefix_at_end);
+    RUN_TEST(test_clamp_long_name_marks_incomplete_sequence_at_end);
     RUN_TEST(test_clamp_long_name_still_sanitizes_invalid_input);
 
     exit(UNITY_END());
