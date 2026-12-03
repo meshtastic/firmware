@@ -111,7 +111,7 @@ void TypeConversions::CopyUserToNodeInfoLite(meshtastic_NodeInfoLite *lite, cons
     if (!lite)
         return;
 
-    size_t longNameLen = clampedUtf8Length(user.long_name, MAX_LONG_NAME_BYTES);
+    size_t longNameLen = clampedUtf8Length(user.long_name, MAX_LONG_NAME_BYTES, sizeof(user.long_name));
     memset(lite->long_name, 0, sizeof(lite->long_name));
     memcpy(lite->long_name, user.long_name, longNameLen);
     sanitizeUtf8(lite->long_name, sizeof(lite->long_name));
