@@ -387,9 +387,10 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
         snprintf(counter, sizeof(counter), "%u left", used < maxFreetextBytes() ? maxFreetextBytes() - used : 0);
         maxWidth = std::max(0, maxWidth - display->getStringWidth(counter) - display->getStringWidth(" "));
     }
-    // The name is shortened first so the position and unread count stay visible
+    // The name is shortened first so the position and unread count stay visible; the suffix goes only when
+    // not even the start of a name ("To: #Lo...") fits beside it
     const int suffixWidth = suffix[0] ? display->getStringWidth(suffix) : 0;
-    if (suffixWidth > maxWidth / 2)
+    if (suffixWidth > 0 && maxWidth - suffixWidth < display->getStringWidth("To: #Lo..."))
         suffix[0] = '\0';
     char truncatedHeader[128];
     graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader) - sizeof(suffix),
