@@ -247,6 +247,45 @@ static bool sendsAsPki(NodeNum dest)
     return node && node->num != nodeDB->getNodeNum() && nodeInfoLiteHasUser(node) && node->public_key.size == 32;
 }
 
+// Indices of the channels a message can be sent on (disabled slots skipped)
+static std::vector<uint8_t> enabledChannelIndices()
+{
+    std::vector<uint8_t> list;
+    for (uint8_t i = 0; i < channels.getNumChannels(); ++i) {
+        if (channels.getByIndex(i).role != meshtastic_Channel_Role_DISABLED)
+            list.push_back(i);
+    }
+    return list;
+}
+
+void CannedMessageModule::cycleFreetextChannel(int step)
+{
+    const std::vector<uint8_t> list = enabledChannelIndices();
+    if (list.empty())
+        return;
+
+    // From a DM, the first turn lands on the current channel's slot (or the first one)
+    int pos = -1;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i] == channel)
+            pos = static_cast<int>(i);
+    }
+    const int count = static_cast<int>(list.size());
+    if (dest != NODENUM_BROADCAST && pos >= 0)
+        step = 0;
+    pos = (pos < 0) ? 0 : ((pos + step) % count + count) % count;
+
+    dest = NODENUM_BROADCAST;
+    channel = list[pos];
+    lastDest = dest;
+    lastChannel = channel;
+    lastDestSet = true;
+
+    requestFocus();
+    if (screen)
+        screen->forceDisplay(true);
+}
+
 static bool returnToCannedList = false;
 bool hasKeyForNode(const meshtastic_NodeInfoLite *node)
 {
@@ -316,6 +355,22 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
     if (this->dest == NODENUM_BROADCAST) {
         const char *channelName = channels.getName(this->channel);
         snprintf(header, sizeof(header), "To: #%s", channelName ? channelName : "?");
+        // While composing, show where the channel picker is and the channel's unread count, e.g. "To: #Team (2/4) 3 new"
+        if (runState == CANNED_MESSAGE_RUN_STATE_FREETEXT) {
+            const std::vector<uint8_t> list = enabledChannelIndices();
+            for (size_t i = 0; i < list.size() && list.size() > 1; ++i) {
+                if (list[i] == this->channel) {
+                    const size_t len = strlen(header);
+                    snprintf(header + len, sizeof(header) - len, " (%u/%u)", (unsigned)(i + 1), (unsigned)list.size());
+                    break;
+                }
+            }
+            const uint8_t unread = graphics::MessageRenderer::getUnreadCount(this->channel);
+            if (unread > 0) {
+                const size_t len = strlen(header);
+                snprintf(header + len, sizeof(header) - len, " %u new", (unsigned)unread);
+            }
+        }
     } else {
         snprintf(header, sizeof(header), "To: @%s", getNodeName(this->dest));
     }
@@ -975,6 +1030,16 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
         updateState(CANNED_MESSAGE_RUN_STATE_ACTION_SELECT);
         lastTouchMillis = millis();
         runOnce();
+        return true;
+    }
+
+    // Rotary wheel, trackball or up/down arrows while composing: next / previous channel
+    if (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN) {
+        cycleFreetextChannel(1);
+        return true;
+    }
+    if (event->inputEvent == INPUT_BROKER_ALT_PRESS || event->inputEvent == INPUT_BROKER_UP) {
+        cycleFreetextChannel(-1);
         return true;
     }
 

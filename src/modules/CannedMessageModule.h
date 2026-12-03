@@ -192,6 +192,8 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     int handleDestinationSelectionInput(const InputEvent *event, bool isUp, bool isDown, bool isSelect);
     bool handleMessageSelectorInput(const InputEvent *event, bool isUp, bool isDown, bool isSelect);
     bool handleFreeTextInput(const InputEvent *event);
+    // Moves the compose destination to the next (step > 0) or previous enabled channel (wheel, trackball, arrows)
+    void cycleFreetextChannel(int step);
     // Opens the on-screen keyboard prompt for the current destination.
     // Returns false when this device has no on-screen keyboard.
     bool showOnScreenKeyboard();
