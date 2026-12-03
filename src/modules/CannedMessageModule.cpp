@@ -23,6 +23,7 @@
 #include "graphics/draw/UIRenderer.h"
 #include "graphics/emotes.h"
 #include "graphics/fontpack/StrokeInput.h"
+#include "graphics/fontpack/cyrillic.h"
 #include "graphics/images.h"
 #include "input/SerialKeyboard.h"
 #include "main.h" // for cardkb_found
@@ -1020,7 +1021,7 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
 
     // All hardware keys fall through to here (CardKB, physical, etc.)
 
-    if (handleInputModeKey(event) || handleHangulInput(event) || handleStrokeInput(event))
+    if (handleInputModeKey(event) || handleHangulInput(event) || handleStrokeInput(event) || handleCyrillicInput(event))
         return true;
 
     if (event->kbchar == INPUT_BROKER_MSG_EMOTE_LIST) {
@@ -1141,15 +1142,15 @@ void CannedMessageModule::freetextChanged()
     notifyObservers(&e);
 }
 
-// Alt+Space: the compose screen goes from letters to strokes, then to 한, then back to letters, each mode only when what
-// it needs is installed (a stroke dictionary; a font pack with Hangul)
+// Alt+Space: the compose screen goes from letters to strokes, then to 한, then to Кир, then back to letters, each mode
+// only when what it needs is installed (a stroke dictionary; a font pack with Hangul; a font with Cyrillic)
 bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
 {
-#if HAS_STROKE_INPUT || HAS_HANGUL_INPUT
+#if HAS_STROKE_INPUT || HAS_HANGUL_INPUT || HAS_CYRILLIC_INPUT
     if (event->kbchar != INPUT_BROKER_MSG_STROKE_MODE)
         return false;
-    enum { LETTERS, STROKES, HANGUL, MODES };
-    bool available[MODES] = {true, false, false};
+    enum { LETTERS, STROKES, HANGUL, CYRILLIC, MODES };
+    bool available[MODES] = {true, false, false, false};
     String missing;
 #if HAS_STROKE_INPUT
     available[STROKES] = graphics::StrokeInput::available();
@@ -1161,7 +1162,12 @@ bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
     hangulCommit();
     missing += missing.length() ? ", Hangul" : "Hangul";
 #endif
-    const int current = strokeMode ? STROKES : hangulMode ? HANGUL : LETTERS;
+#if HAS_CYRILLIC_INPUT
+    available[CYRILLIC] = graphics::FontPacks::canDraw(0x0436) && graphics::FontPacks::canDraw(0x0416); // ж, Ж
+    cyrillicPrefix = false;
+    missing += missing.length() ? ", Cyrillic" : "Cyrillic";
+#endif
+    const int current = strokeMode ? STROKES : hangulMode ? HANGUL : cyrillicMode ? CYRILLIC : LETTERS;
     int next = LETTERS;
     for (int i = 1; i < MODES; i++) {
         const int mode = (current + i) % MODES;
@@ -1176,6 +1182,9 @@ bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
 #if HAS_HANGUL_INPUT
     hangulMode = next == HANGUL;
 #endif
+#if HAS_CYRILLIC_INPUT
+    cyrillicMode = next == CYRILLIC;
+#endif
     if (current == LETTERS && next == LETTERS) {
         missing = "No input mode: " + missing;
         LOG_INFO("Input modes: %s", missing.c_str());
@@ -1187,6 +1196,73 @@ bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
 #else
     (void)event;
     return false;
+#endif
+}
+
+// Cyrillic input (Russian, Ukrainian), in Кир mode (Alt+Space, handleInputModeKey): the letter keys type the ЙЦУКЕН
+// layout's letters (Q W E R ... й ц у к ...; with Shift, capitals). The letters a Russian PC has beside them, and the
+// Ukrainian ones, come after the mic key: mic, then H J E B U O M I Y R G for х ж э б ю ё ъ і ї є ґ (a hint shows
+// while it waits). Digits, punctuation and space type as usual
+bool CannedMessageModule::handleCyrillicInput(const InputEvent *event)
+{
+#if HAS_CYRILLIC_INPUT
+    if (!cyrillicMode)
+        return false;
+    if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
+        if (event->kbchar == INPUT_BROKER_MSG_MIC) {
+            cyrillicPrefix = !cyrillicPrefix; // mic twice: never mind
+            freetextChanged();
+            return true;
+        }
+        const char c = static_cast<char>(event->kbchar);
+        uint32_t cp = 0;
+        if (cyrillicPrefix) {
+            // A key with no letter after mic types its own, as if mic hadn't been pressed
+            cyrillicPrefix = false;
+            cp = cy_from_prefixed(c);
+            freetextChanged();
+        }
+        if (!cp)
+            cp = cy_from_qwerty(c);
+        if (!cp)
+            return false;
+        insertFreetext(String(WaypointUtils::utf8FromCodepoint(cp).c_str()));
+        freetextChanged();
+        return true;
+    }
+    if (cyrillicPrefix && event->inputEvent == INPUT_BROKER_CANCEL) {
+        cyrillicPrefix = false;
+        freetextChanged();
+        return true;
+    }
+    return false;
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+// The input mode at the bottom of the compose screen; above it, after mic, the letters it gives
+void CannedMessageModule::drawCyrillicInput(OLEDDisplay *display, int16_t x, int16_t y)
+{
+#if HAS_CYRILLIC_INPUT
+    if (!cyrillicMode)
+        return;
+    const int lineH = FONT_HEIGHT_SMALL;
+    const int16_t modeY = y + display->getHeight() - lineH - 1;
+    const int16_t topY = cyrillicPrefix ? modeY - lineH - 1 : modeY;
+    display->setColor(BLACK);
+    display->fillRect(x, topY - 2, display->getWidth(), y + display->getHeight() - (topY - 2));
+    display->setColor(WHITE);
+    display->drawHorizontalLine(x, topY - 2, display->getWidth());
+    if (cyrillicPrefix)
+        graphics::UIRenderer::drawStringWithEmotes(display, x + BASEUI_BODY_LR_MARGIN, topY, cy_prefix_hint(), lineH, 1, false);
+    graphics::UIRenderer::drawStringWithEmotes(display, x + BASEUI_BODY_LR_MARGIN, modeY, cyrillicPrefix ? "Кир  mic +" : "Кир",
+                                               lineH, 1, false);
+#else
+    (void)display;
+    (void)x;
+    (void)y;
 #endif
 }
 
@@ -2538,6 +2614,7 @@ void CannedMessageModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *st
         }
         drawStrokeInput(display, x, y);
         drawHangulInput(display, x, y);
+        drawCyrillicInput(display, x, y);
 #endif
         return;
     }

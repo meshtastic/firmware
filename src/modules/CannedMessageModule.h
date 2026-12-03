@@ -82,7 +82,7 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     // an emote label or a cut character would be garbage); false when it doesn't
     bool insertFreetext(const String &text);
 
-    bool handleInputModeKey(const InputEvent *event); // Alt+Space: letters, strokes, 한, as installed
+    bool handleInputModeKey(const InputEvent *event); // Alt+Space: letters, strokes, 한, Кир, as installed
     void freetextChanged();                           // redraws the compose screen after an edit
 
     // === Stroke input (五笔画, with a stroke dictionary and font packs installed) ===
@@ -108,6 +108,16 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     void hangulShow(const String &done); // puts what a key finished, then what's being composed, at the cursor
     void hangulCommit();                 // the syllable being composed stays as it is
     void drawHangulInput(OLEDDisplay *display, int16_t x, int16_t y);
+
+    // === Cyrillic input (ЙЦУКЕН, with a font that has Cyrillic) ===
+#if HAS_CYRILLIC_INPUT
+    bool cyrillicMode = false;   // Alt+Space: the letter keys type Cyrillic
+    bool cyrillicPrefix = false; // mic pressed: the next key types one of the letters without a key of their own
+#else
+    static constexpr bool cyrillicMode = false; // left out of the build (FONTPACK_INPUT_CYRILLIC=0)
+#endif
+    bool handleCyrillicInput(const InputEvent *event); // true when the event was a Cyrillic-input key
+    void drawCyrillicInput(OLEDDisplay *display, int16_t x, int16_t y);
 
     // === Emote Picker ===
     int handleEmotePickerInput(const InputEvent *event);
