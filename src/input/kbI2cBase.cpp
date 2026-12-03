@@ -147,8 +147,6 @@ int32_t KbI2cBase::runOnce()
 
     switch (kb_model) {
     case 0x11: { // BB Q10
-        if (q10Backspace.due())
-            notifyDeleteWord();
         int keyCount = Q10keyboard.keyCount();
         while (keyCount--) {
             const BBQ10Keyboard::KeyEvent key = Q10keyboard.keyEvent();
@@ -254,6 +252,9 @@ int32_t KbI2cBase::runOnce()
                 }
             }
         }
+        // After the drain: a release or another key read just now ends the hold before it repeats
+        if (q10Backspace.due())
+            notifyDeleteWord();
         break;
     }
     case 0x37: { // MPR121

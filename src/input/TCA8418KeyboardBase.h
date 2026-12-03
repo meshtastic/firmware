@@ -52,10 +52,11 @@ class TCA8418KeyboardBase
     virtual void setBacklight(bool on);
     // Steps a keyboard light with brightness levels to the next one; false when there is none, so Alt+B turns it off
     virtual bool nextBacklightLevel() { return false; }
-    // A held Backspace deletes a word at a time: the keyboard thread queues each repeat here and wakes for the next
+    // A held Backspace deletes a word at a time: the keyboard thread queues each repeat here and wakes for the next.
+    // Not while events wait in the FIFO: a release or another key among them ends the hold first.
     void repeatHeldKey()
     {
-        if (backspaceRepeat.due())
+        if (backspaceRepeat.dueInMs() == 0 && keyCount() == 0 && backspaceRepeat.due())
             queueEvent(DELETE_WORD);
     }
     uint32_t heldKeyDueMs() const { return backspaceRepeat.dueInMs(); }

@@ -116,6 +116,7 @@ void TDeckProKeyboard::pressed(uint8_t key)
     if (modifier) {
         heldModifiers |= modifier;
         usedModifiers &= ~modifier;
+        backspaceRepeat.cancel(); // like any other key, in case Backspace's release was lost
         return;
     }
 
