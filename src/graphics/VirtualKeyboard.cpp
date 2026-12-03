@@ -35,6 +35,21 @@ const char *const kPunctRow[] = {"，", "。", "？", "！", "、", "：", "；"
 } // namespace
 #endif
 
+#if HAS_HANGUL_INPUT
+namespace
+{
+// The Korean layout: the 나랏글 keys in hg_key order, three cells each, then columns 9 and 10 (the mode key, punctuation)
+constexpr int kHangulKeyCols = 3;
+constexpr int kHangulSideCol = 9;
+const char *const kHangulKeys[4][3] = {
+    {"ㄱ", "ㄴ", "ㅏㅓ"}, {"ㄹ", "ㅁ", "ㅗㅜ"}, {"ㅅ", "ㅇ", "ㅣ"}, {"획추가", "ㅡ", "쌍자음"}};
+const char *const kHangulKeysShort[3] = {"획", "ㅡ", "쌍"}; // the bottom row, on narrow screens
+const char *const kHangulSide[4] = {"", ".", ",", "?"};     // under the mode key
+// Room kept in the text for what a key may finish and what stays composed
+constexpr size_t kHangulReserve = 3 * (HG_MAX_OUT + 2);
+} // namespace
+#endif
+
 namespace
 {
 // Screens this wide or wider (the T5 E-Paper's 960 px) keep the right column's labels this far from the edge: the
@@ -51,6 +66,10 @@ VirtualKeyboard::VirtualKeyboard() : cursorRow(0), cursorCol(0), lastActivityTim
     cursorCol = 5;
 #if HAS_STROKE_INPUT
     strokesAvailable = StrokeInput::available();
+#endif
+#if HAS_HANGUL_INPUT
+    hangulAvailable = FontPacks::hasGlyph(0xAC00) && FontPacks::hasGlyph(0x3131); // 가, ㄱ
+    hg_init(&hangul);
 #endif
 }
 
@@ -206,7 +225,19 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
             int y = offsetY + keyboardStartY + row * cellH;
             int h = cellH;
             bool selected = row == cursorRow && col == cursorCol;
-            if (strokeMode && !isLastCol) {
+#if HAS_HANGUL_INPUT
+            if (hangulMode && !isLastCol) {
+                // Three cells per key, then the side column
+                if (col % kHangulKeyCols != 0 && col != kHangulSideCol)
+                    continue;
+                w = (col < kHangulSideCol ? colX[col + kHangulKeyCols] : colX[KEYBOARD_COLS - 1]) - x;
+                std::string label = keyLabel(row, col);
+                if (row == 3 && col < kHangulSideCol && textWidth(display, label) > w - 2)
+                    label = kHangulKeysShort[col / kHangulKeyCols];
+                drawLabeledKey(display, label, false, selected, x, y, w, h, false);
+            } else
+#endif
+                if (strokeMode && !isLastCol) {
                 std::string label = keyLabel(row, col);
                 if (!label.empty())
                     drawLabeledKey(display, label, false, selected, x, y, w, h, false);
@@ -230,6 +261,8 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
     display->setFont(FONT_SMALL);
     int headerHeight = 0;
     std::string header = headerText;
+    if (hangulMode)
+        header += header.empty() ? "한" : "  한";
 #if HAS_STROKE_INPUT
     // Stroke mode: the strokes typed so far after the header
     if (strokeMode) {
@@ -295,7 +328,7 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
         // Wrap text greedily into lines that fit maxTextWidth
         std::vector<std::string> lines;
         {
-            std::string remaining = inputText;
+            std::string remaining = shownText();
             while (!remaining.empty()) {
                 // Whole UTF-8 characters: a CJK character is 3 bytes
                 size_t bestLen = 0;
@@ -372,7 +405,7 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
             display->drawVerticalLine(caretX, cursorTop, cursorH);
         }
     } else {
-        std::string displayText = inputText;
+        std::string displayText = shownText();
         int textW = textWidth(display, displayText);
         std::string scrolled = displayText;
         if (textW > maxTextWidth) {
@@ -627,6 +660,10 @@ void VirtualKeyboard::moveCursorDown()
 void VirtualKeyboard::moveCursorLeft()
 {
     resetTimeout();
+    if (hangulMode) {
+        stepHangulCursor(-1);
+        return;
+    }
 
     if (cursorCol > 0) {
         cursorCol--;
@@ -646,6 +683,10 @@ void VirtualKeyboard::moveCursorLeft()
 void VirtualKeyboard::moveCursorRight()
 {
     resetTimeout();
+    if (hangulMode) {
+        stepHangulCursor(1);
+        return;
+    }
 
     if (cursorCol < KEYBOARD_COLS - 1) {
         cursorCol++;
@@ -679,7 +720,7 @@ bool VirtualKeyboard::isEmptyCandidate(int row, int col)
 void VirtualKeyboard::handlePress()
 {
     resetTimeout(); // Reset timeout on any input activity
-    if (strokeMode ? handleStrokePress(false) : handleModeKey())
+    if (hangulMode ? handleHangulPress(false) : strokeMode ? handleStrokePress(false) : handleModeKey())
         return;
 
     const VirtualKey &key = keyboard[cursorRow][cursorCol];
@@ -722,13 +763,19 @@ void VirtualKeyboard::handlePress()
 void VirtualKeyboard::handleLongPress()
 {
     resetTimeout(); // Reset timeout on any input activity
-    if (strokeMode && handleStrokePress(true))
+    if ((strokeMode && handleStrokePress(true)) || (hangulMode && handleHangulPress(true)))
         return;
 
     const VirtualKey &key = keyboard[cursorRow][cursorCol];
 
     // Don't handle press if the key is empty (but allow special keys)
     if (key.character == 0 && key.type == VK_CHAR) {
+        return;
+    }
+
+    // '.' gives the punctuation a mode key took the place of: '?' (한)
+    if (key.type == VK_CHAR && key.character == '.' && hangulAvailable) {
+        insertCharacter('?');
         return;
     }
 
@@ -812,6 +859,13 @@ std::string VirtualKeyboard::keyLabel(int row, int col)
 {
     if (col >= KEYBOARD_COLS - 1)
         return "";
+#if HAS_HANGUL_INPUT
+    if (hangulMode) {
+        if (col < kHangulSideCol)
+            return kHangulKeys[row][col / kHangulKeyCols];
+        return row == 0 ? modeLabel(MODE_LETTERS) : kHangulSide[row];
+    }
+#endif
 #if HAS_STROKE_INPUT
     if (!strokeMode)
         return "";
@@ -922,29 +976,141 @@ VirtualKeyboard::InputMode VirtualKeyboard::letterModeKey(const VirtualKey &key)
         return MODE_LETTERS;
     if (key.character == ';' && strokesAvailable)
         return MODE_STROKES;
+    if (key.character == '?' && hangulAvailable)
+        return MODE_HANGUL;
     return MODE_LETTERS;
 }
 
 const char *VirtualKeyboard::modeLabel(InputMode mode)
 {
-    return mode == MODE_STROKES ? "筆" : "EN";
+    return mode == MODE_STROKES ? "筆" : mode == MODE_HANGUL ? "한" : "EN";
 }
 
 void VirtualKeyboard::enterMode(InputMode mode)
 {
+    const InputMode from = strokeMode ? MODE_STROKES : hangulMode ? MODE_HANGUL : MODE_LETTERS;
+    commitHangul();
 #if HAS_STROKE_INPUT
     StrokeInput::reset();
     strokeMode = mode == MODE_STROKES;
 #endif
+#if HAS_HANGUL_INPUT
+    hangulMode = mode == MODE_HANGUL;
+#endif
     candidatePage = 0;
     if (mode == MODE_LETTERS) {
-        // On the mode key: ';' (2, 9)
-        cursorRow = 2;
+        // On the mode key of the mode just left: ';' (2, 9), '?' (3, 9)
+        cursorRow = from == MODE_HANGUL ? 3 : 2;
         cursorCol = 9;
     } else {
         cursorRow = 0;
         cursorCol = 0;
     }
+}
+
+void VirtualKeyboard::commitHangul()
+{
+#if HAS_HANGUL_INPUT
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_flush(&hangul, out);
+    for (int i = 0; i < n; i++)
+        inputText += WaypointUtils::utf8FromCodepoint(out[i]);
+#endif
+}
+
+std::string VirtualKeyboard::composingText() const
+{
+    std::string text;
+#if HAS_HANGUL_INPUT
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_composing(&hangul, out);
+    for (int i = 0; i < n; i++)
+        text += WaypointUtils::utf8FromCodepoint(out[i]);
+#endif
+    return text;
+}
+
+std::string VirtualKeyboard::shownText() const
+{
+    return hangulMode ? inputText + composingText() : inputText;
+}
+
+void VirtualKeyboard::stepHangulCursor(int direction)
+{
+#if HAS_HANGUL_INPUT
+    // The keys' first cells, the side column, the action column; past the end, the next or previous row
+    static const uint8_t cols[] = {0, 3, 6, kHangulSideCol, KEYBOARD_COLS - 1};
+    const int n = sizeof(cols) / sizeof(cols[0]);
+    int i = 0;
+    while (i < n - 1 && cols[i] < cursorCol)
+        i++;
+    i += direction;
+    if (i >= n) {
+        i = 0;
+        cursorRow = (cursorRow + 1) % KEYBOARD_ROWS;
+    } else if (i < 0) {
+        i = n - 1;
+        cursorRow = (cursorRow + KEYBOARD_ROWS - 1) % KEYBOARD_ROWS;
+    }
+    cursorCol = cols[i];
+#else
+    (void)direction;
+#endif
+}
+
+bool VirtualKeyboard::handleHangulPress(bool isLongPress)
+{
+#if HAS_HANGUL_INPUT
+    if (cursorCol == KEYBOARD_COLS - 1) {
+        // The action keys: BACK removes a letter of the syllable being composed, ESC drops it; ENTER and SPACE finish
+        // it, then act as in letter mode
+        switch (keyboard[cursorRow][cursorCol].type) {
+        case VK_BACKSPACE:
+            if (isLongPress) {
+                hg_init(&hangul);
+                return false;
+            }
+            switch (hg_backspace(&hangul)) {
+            case HG_BACKSPACE_REJOINED:
+                // The syllable before is composed again (그루 → 글): it leaves the finished text
+                inputText.erase(utf8PrevBoundary(inputText.c_str(), inputText.size(), inputText.size()));
+                return true;
+            case HG_BACKSPACE_DONE:
+                return true;
+            default:
+                return false;
+            }
+        case VK_ESC:
+            if (!hg_composing_any(&hangul))
+                return false;
+            hg_init(&hangul);
+            return true;
+        default:
+            commitHangul();
+            return false;
+        }
+    }
+    if (cursorCol == kHangulSideCol) {
+        if (cursorRow == 0) {
+            enterMode(MODE_LETTERS);
+        } else {
+            commitHangul();
+            insertText(kHangulSide[cursorRow]);
+        }
+        return true;
+    }
+    // A 나랏글 key, when the text has room for it
+    if (inputText.length() + kHangulReserve > kMaxTextBytes)
+        return true;
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_press(&hangul, (hg_key)(cursorRow * 3 + cursorCol / kHangulKeyCols), out);
+    for (int i = 0; i < n; i++)
+        inputText += WaypointUtils::utf8FromCodepoint(out[i]);
+    return true;
+#else
+    (void)isLongPress;
+    return false;
+#endif
 }
 
 void VirtualKeyboard::drawActionKey(OLEDDisplay *display, VirtualKeyType type, bool selected, int x, int y, int w, int h)

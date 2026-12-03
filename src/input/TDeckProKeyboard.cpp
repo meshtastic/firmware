@@ -57,8 +57,8 @@ static constexpr unsigned char TDeckProTapMap[_TCA8418_NUM_KEYS][4] = {
     {0x00, 0x00, 0x00},
     {0x00, 0x00, 0x00},
     {0x20, 0x00, 0x00, ALT_SPACE}, // Alt+Space: switch the input mode
-    {0x00, 0x00, '0'},
-    {0x00, 0x00, 0x00} // R_Shift, sym, space, mic, L_Shift
+    {Key::MIC, 0x00, '0'},         // mic: Korean input's ㅡ (0 on a phone's keypad)
+    {0x00, 0x00, 0x00}             // R_Shift, sym, space, mic, L_Shift
 };
 
 TDeckProKeyboard::TDeckProKeyboard() : TCA8418KeyboardBase(_TCA8418_ROWS, _TCA8418_COLS) {}
