@@ -89,8 +89,8 @@ bool NodeDB::migrateLegacyNodeDatabase()
                 slim.bitfield |= NODEINFO_BITFIELD_IS_IGNORED_MASK;
             if (legacy.has_user) {
                 slim.bitfield |= NODEINFO_BITFIELD_HAS_USER_MASK;
-                strncpy(slim.long_name, legacy.user.long_name, sizeof(slim.long_name));
-                slim.long_name[sizeof(slim.long_name) - 1] = '\0';
+                size_t longNameLen = clampedUtf8Length(legacy.user.long_name, MAX_LONG_NAME_BYTES);
+                memcpy(slim.long_name, legacy.user.long_name, longNameLen);
                 sanitizeUtf8(slim.long_name, sizeof(slim.long_name)); // replace bad bytes so nanopb encode never fails
                 strncpy(slim.short_name, legacy.user.short_name, sizeof(slim.short_name));
                 slim.short_name[sizeof(slim.short_name) - 1] = '\0';
