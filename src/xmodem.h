@@ -64,6 +64,10 @@ class XModemAdapter
     bool isReceiving = false;
     bool isTransmitting = false;
     bool isReceivingPack = false; // a font pack: received by FontPacks
+    // A font pack's last result, for an EOT the sender repeats (it didn't get the answer): the same answer again, and the
+    // pack isn't checked or installed twice. Cleared when a transfer starts or is cancelled
+    enum PackResult : uint8_t { PACK_NONE, PACK_INSTALLED, PACK_REJECTED };
+    PackResult packResult = PACK_NONE;
     bool isEOT = false;
 
     int retrans = MAXRETRANS;

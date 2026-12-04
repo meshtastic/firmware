@@ -662,6 +662,11 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             graphics::FontPacks::remove(r->delete_file_request);
             break;
         }
+        // Another name in the pack folder ("/fonts//x.mfp"): it could be a pack in use, removed without closing it
+        if (graphics::FontPacks::isInFontDir(r->delete_file_request)) {
+            LOG_WARN("Not deleting %s: not a font pack name", r->delete_file_request);
+            break;
+        }
 #endif
 #ifdef FSCom
         spiLock->lock();
