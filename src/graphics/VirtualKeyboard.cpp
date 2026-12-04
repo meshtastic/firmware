@@ -146,7 +146,7 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
 
     // Dynamic key geometry. A mode shows its name in the header (drawInputArea), even with no header text: room is kept
     // for it
-    const bool hasHeader = !headerText.empty() || strokeMode;
+    const bool hasHeader = !headerText.empty() || strokeMode || hangulMode;
     int cellH = KEY_HEIGHT;
     int keyboardStartY = 0;
     if (screenH <= 64) {
