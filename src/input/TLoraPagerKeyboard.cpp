@@ -161,6 +161,12 @@ void TLoraPagerKeyboard::pressed(uint8_t key)
 
     last_key = next_key;
     last_tap = now;
+
+    // Backspace (as this release will map it) starts a hold that deletes a word at a time; any other key ends one
+    if (TLoraPagerTapMod[next_key] && TLoraPagerTapMap[next_key][modifierFlag % TLoraPagerTapMod[next_key]] == Key::BSP)
+        backspaceRepeat.press();
+    else
+        backspaceRepeat.cancel();
 }
 
 void TLoraPagerKeyboard::released()
@@ -178,8 +184,9 @@ void TLoraPagerKeyboard::released()
     uint32_t now = millis();
     last_tap = now;
 
-    if (TLoraPagerTapMap[last_key][modifierFlag % TLoraPagerTapMod[last_key]] == Key::BL_TOGGLE) {
-        toggleBacklight();
+    // A hold that repeated has already deleted words: this release must not delete a character as well
+    if (backspaceRepeat.release()) {
+        modifierFlag = 0;
         return;
     }
 
@@ -195,23 +202,15 @@ void TLoraPagerKeyboard::hapticFeedback()
     drv.go();
 }
 
-// toggle brightness of the backlight in three steps
-void TLoraPagerKeyboard::toggleBacklight(bool off)
+// Two brightness levels; past the brighter one, Alt+B turns the light off and the next On starts dim again
+bool TLoraPagerKeyboard::nextBacklightLevel()
 {
-    if (off) {
-        brightness = 0;
-    } else {
-        if (brightness == 0) {
-            brightness = 40;
-        } else if (brightness == 40) {
-            brightness = 127;
-        } else if (brightness >= 127) {
-            brightness = 0;
-        }
+    if (brightness < 127) {
+        brightness = 127;
+        return true;
     }
-    LOG_DEBUG("Toggle backlight: %d", brightness);
-
-    setBacklight(true);
+    brightness = 40;
+    return false;
 }
 
 void TLoraPagerKeyboard::updateModifierFlag(uint8_t key)

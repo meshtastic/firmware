@@ -1,0 +1,8 @@
+WisBlock:
+  Type: io
+
+MAX31865:
+  spidev: SPI_CS
+  DRDY: IO6
+  # J3 1-2, J4 3-4. Set 2 (J3 2-3, J4 1-2 and 3-4) or 4 (J3 2-3) in the placement.
+  Wires: 3
