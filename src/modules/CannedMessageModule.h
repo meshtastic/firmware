@@ -194,6 +194,10 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     bool handleFreeTextInput(const InputEvent *event);
     // Moves the compose destination to the next (step > 0) or previous enabled channel (wheel, trackball, arrows)
     void cycleFreetextChannel(int step);
+#if HAS_TOUCHSCREEN && !defined(USE_VIRTUAL_KEYBOARD)
+    // The freetext position under a tap, from the text laid out as drawFrame() draws it.
+    unsigned int freetextIndexAt(OLEDDisplay *display, int16_t tapX, int16_t tapY);
+#endif
     // Opens the on-screen keyboard prompt for the current destination.
     // Returns false when this device has no on-screen keyboard.
     bool showOnScreenKeyboard();
