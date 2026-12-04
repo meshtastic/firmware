@@ -125,11 +125,13 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
     const int cellW = usableW / KEYBOARD_COLS;
     const int leftoverW = usableW - cellW * KEYBOARD_COLS; // spread over the left columns, left to right
 
-    // Dynamic key geometry
+    // Dynamic key geometry. A mode shows its name in the header (drawInputArea), even with no header text: room is kept
+    // for it
+    const bool hasHeader = !headerText.empty() || strokeMode;
     int cellH = KEY_HEIGHT;
     int keyboardStartY = 0;
     if (screenH <= 64) {
-        const int headerHeight = headerText.empty() ? 0 : (FONT_HEIGHT_SMALL - 2);
+        const int headerHeight = hasHeader ? (FONT_HEIGHT_SMALL - 2) : 0;
         const int gapBelowHeader = 0;
         const int singleLineBoxHeight = FONT_HEIGHT_SMALL;
         const int gapAboveKeyboard = 0;
@@ -147,7 +149,7 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
         // Guarantee at least 2 lines of input are visible by reducing cell height minimally if needed.
         // Replicate the spacing used in drawInputArea(): headerGap=1, box-to-header gap=1, gap above keyboard=1
         display->setFont(FONT_SMALL);
-        const int headerHeight = headerText.empty() ? 0 : (FONT_HEIGHT_SMALL + 1);
+        const int headerHeight = hasHeader ? (FONT_HEIGHT_SMALL + 1) : 0;
         const int headerToBoxGap = 1;
         const int gapAboveKb = 1;
         const int minBoxHeightForTwoLines = 2 * FONT_HEIGHT_SMALL + 2; // inner 1px top/bottom
@@ -485,14 +487,14 @@ void VirtualKeyboard::drawLabeledKey(OLEDDisplay *display, const std::string &ke
 {
     display->setFont(FONT_SMALL);
     int fontH = FONT_HEIGHT_SMALL;
-    int textWidth = this->textWidth(display, keyText);
+    int labelW = textWidth(display, keyText);
     // A word too wide for its key ("EN" on the Nodara's 20 px keys): the smaller font, where the screen's is larger
-    const bool smallFont = textWidth > width - 2 && FONT_HEIGHT_SMALL > _fontHeight(FONT_SMALL_LOCAL) &&
+    const bool smallFont = labelW > width - 2 && FONT_HEIGHT_SMALL > _fontHeight(FONT_SMALL_LOCAL) &&
                            std::all_of(keyText.begin(), keyText.end(), [](char c) { return c > ' ' && c < 0x7F; });
     if (smallFont) {
         display->setFont(FONT_SMALL_LOCAL);
         fontH = _fontHeight(FONT_SMALL_LOCAL);
-        textWidth = display->getStringWidth(keyText.c_str());
+        labelW = display->getStringWidth(keyText.c_str());
     }
     // Label alignment
     // - Rightmost action column: right-align text with a small right padding (~2px) so it hugs screen edge neatly.
@@ -500,12 +502,12 @@ void VirtualKeyboard::drawLabeledKey(OLEDDisplay *display, const std::string &ke
     int textX;
     if (isLastCol) {
         const int rightPad = display->getWidth() >= kLargeScreenWidth ? kLargeScreenRightPad : 1;
-        textX = x + width - textWidth - rightPad;
+        textX = x + width - labelW - rightPad;
         if (textX < x)
             textX = x; // guard
     } else {
         // Use ceil rounding for all screens (consistent with 128x64 behavior for numbers)
-        textX = x + (width - textWidth + 1) / 2;
+        textX = x + (width - labelW + 1) / 2;
     }
     int contentTop = y;
     int contentH = height;
@@ -517,7 +519,7 @@ void VirtualKeyboard::drawLabeledKey(OLEDDisplay *display, const std::string &ke
         } else if (isAction) {
             const int padX = 1;
             const int padY = 2;
-            int hlW = textWidth + padX * 2;
+            int hlW = labelW + padX * 2;
             int hlX = textX - padX;
 
             if (hlX < x) {
@@ -609,6 +611,9 @@ void VirtualKeyboard::moveCursorDelta(int dRow, int dCol)
         c = 0;
     cursorRow = (uint8_t)r;
     cursorCol = (uint8_t)c;
+    // Stroke layout: not onto an empty candidate cell (nothing drawn, the cursor unseen), but the last candidate of the row
+    while (isEmptyCandidate(cursorRow, cursorCol))
+        cursorCol--;
 }
 
 void VirtualKeyboard::moveCursorUp()
