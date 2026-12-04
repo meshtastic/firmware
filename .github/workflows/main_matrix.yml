@@ -189,10 +189,19 @@ jobs:
             [[ -f $f ]] && echo "$f"
           done > /tmp/cpp.txt
           # Changed headers stay in the list so the filter keeps defects located in them.
-          # A changed header can break an unchanged .cpp: add its direct includers.
-          while read -r h; do
-            git grep -l -F -e "$(basename "$h")" -- 'src/**/*.cpp' || true
-          done < <(grep -E '^src/.*\.h$' /tmp/changed.txt) >> /tmp/cpp.txt
+          # A changed header can break an unchanged .cpp: add its direct includers. A header with none is
+          # followed up through the headers that include it until .cpp files are reached.
+          includers() { git grep -l -E "#[[:space:]]*include[[:space:]]*[\"<](.*/)?$(basename "$2" | sed 's/[.]/[.]/g')[\">]" -- "$1" || true; }
+          declare -A seen=()
+          mapfile -t todo < <(grep -E '^src/.*\.h$' /tmp/changed.txt || true)
+          while (( ${#todo[@]} )); do
+            h=${todo[0]}; todo=("${todo[@]:1}")
+            [[ -n ${seen[$h]:-} ]] && continue
+            seen[$h]=1
+            cpp=$(includers 'src/**/*.cpp' "$h")
+            if [[ -n $cpp ]]; then echo "$cpp" >> /tmp/cpp.txt
+            else mapfile -t -O "${#todo[@]}" todo < <(includers 'src/**/*.h' "$h"); fi
+          done
           sort -u /tmp/cpp.txt -o /tmp/cpp.txt
           echo "count=$(wc -l < /tmp/cpp.txt)" >> "$GITHUB_OUTPUT"
       - name: cppcheck native

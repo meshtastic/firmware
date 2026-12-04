@@ -15,18 +15,16 @@ else
   list=${1:?usage: check-native.sh <file-list> | --all}
   [[ -f $list && -r $list ]] || { echo "cannot read the file list $list" >&2; exit 2; }
 fi
-# src/mesh/generated/ is skipped: its *:path suppression would also hide a parse failure. For wider cover, keep
-# every *:path entry out of supp.txt instead and drop findings in those paths from the defects after the run.
+# Keep only the native tree. src/mesh/generated/ is skipped too: every finding in it is suppressed anyway.
+native() {
+  grep -Ev '^src/(nimble|mesh/(wifi|http|eth|generated)|modules/esp32|platform/portduino/wasm)/' |
+    awk '!/^src\/platform\// || /^src\/platform\/portduino\//'
+}
 if ((all)); then
-  mapfile -t src < <(
-    { find src -name '*.cpp' | grep -v '^src/platform/'; find src/platform/portduino -name '*.cpp'; } |
-      grep -v '^src/platform/portduino/wasm/' | grep -v '^src/nimble/' | grep -v '^src/mesh/wifi/' |
-      grep -v '^src/mesh/http/' | grep -v '^src/mesh/eth/' | grep -v '^src/modules/esp32/' |
-      grep -v '^src/mesh/generated/' | sort -u
-  )
+  mapfile -t src < <(find src -name '*.cpp' | native | sort -u)
   filter=("${src[@]}")
 else
-  mapfile -t filter < <(grep -E '^src/.*\.(cpp|h)$' "$list" | grep -v '^src/mesh/generated/' |
+  mapfile -t filter < <(grep -E '^src/.*\.(cpp|h)$' "$list" | native |
     while read -r f; do [[ -f $f ]] && echo "$f"; done)
   mapfile -t src < <(printf '%s\n' "${filter[@]}" | grep -E '\.cpp$' || true)
   (( ${#src[@]} )) || src=("${filter[@]}")
@@ -34,10 +32,11 @@ fi
 (( ${#src[@]} )) || { echo "RESULT: CLEAN (no files)"; exit 0; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# Native-only artefacts go in bin/suppressions-native.txt. No list may suppress an abandonment id,
-# which would hide a file cppcheck never analysed.
+# No suppression may hide an abandonment (a file cppcheck never analysed, even via an included header): abandonment
+# ids are dropped, and every-id path entries (*:path) are kept out of cppcheck and applied to defects only, below.
 ID='(preprocessorErrorDirective|syntaxError|toomanyconfigs|internalAstError|unknownMacro)'
-cat suppressions.txt bin/suppressions-native.txt 2>/dev/null | grep -Ev "^$ID(:|$)" > "$tmp/supp.txt"
+cat suppressions.txt bin/suppressions-native.txt 2>/dev/null | grep -Ev "^$ID(:|$)" | grep -v '^\*:' > "$tmp/supp.txt"
+mapfile -t quiet < <(cat suppressions.txt bin/suppressions-native.txt 2>/dev/null | sed -n 's/^\*:\(.*\)$/\1/p')
 args=(--quiet --language=c++ --std=c++20
   --enable=warning,style,performance,portability,information
   --template='{file}:{line}: {severity} {id}: {message}' --inline-suppr
@@ -65,7 +64,11 @@ status=$?
 grep -q '^cppcheck: error:' "$tmp/out" && { cat "$tmp/out"; exit 2; }
 grep -E ": [a-z]+ $ID:" "$tmp/out" > "$tmp/abandoned"
 grep -E ': (error|warning|style|performance|portability) ' "$tmp/out" |
-  grep -Ev ": [a-z]+ $ID:" > "$tmp/defects"
+  grep -Ev ": [a-z]+ $ID:" | while IFS= read -r line; do
+    # shellcheck disable=SC2053 # q is a glob on purpose
+    for q in "${quiet[@]}"; do [[ ${line%%:*} == $q ]] && continue 2; done
+    printf '%s\n' "$line"
+  done > "$tmp/defects"
 : > "$tmp/report"
 for f in "${filter[@]}"; do grep -F "$f:" "$tmp/defects" >> "$tmp/report" || true; done
 sort -u "$tmp/report"
