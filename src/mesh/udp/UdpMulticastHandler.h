@@ -114,9 +114,21 @@ class UdpMulticastHandler final
         }
     }
 
+    static bool shouldSend(const meshtastic_MeshPacket *mp)
+    {
+        if (!mp) {
+            return false;
+        }
+        if (mp->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP) {
+            LOG_DEBUG("Skip sending UDP-sourced packet 0x%08x back over UDP", mp->id);
+            return false;
+        }
+        return true;
+    }
+
     bool onSend(const meshtastic_MeshPacket *mp)
     {
-        if (!isRunning || !mp || !udp) {
+        if (!shouldSend(mp) || !isRunning || !udp) {
             return false;
         }
 #if defined(ARCH_NRF52)
@@ -136,9 +148,6 @@ class UdpMulticastHandler final
             return false;
         }
 #endif
-        if (mp->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP) {
-            LOG_ERROR("Attempt to send UDP sourced packet over UDP");
-        }
         LOG_DEBUG("Broadcasting packet over UDP (id=%u)", mp->id);
         uint8_t buffer[meshtastic_MeshPacket_size];
         size_t encodedLength = pb_encode_to_bytes(buffer, sizeof(buffer), &meshtastic_MeshPacket_msg, mp);
