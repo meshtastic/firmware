@@ -65,8 +65,10 @@ class menuHandler
         DisplayUnits,
         MessageBubblesMenu,
         ThemeMenu,
+        KeyboardBacklightMenu,
         HamModeConfirm,
         LicensedToNormalConfirm,
+        NodeInfoChannelMenu,
 #if HAS_LORA_FEM
         LoraFemLnaToggleMenu
 #endif
@@ -98,6 +100,7 @@ class menuHandler
     static void replyMenu();
     static void deleteMessagesMenu();
     static void homeBaseMenu();
+    static void nodeInfoChannelMenu();
     static void textMessageBaseMenu();
     static void systemBaseMenu();
     static void favoriteBaseMenu();
@@ -139,6 +142,7 @@ class menuHandler
     static void displayUnitsMenu();
     static void messageBubblesMenu();
     static void themeMenu();
+    static void keyboardBacklightMenu();
     static void textMessageMenu();
     static void hamModeConfirmMenu();
     static void licensedToNormalConfirmMenu();
