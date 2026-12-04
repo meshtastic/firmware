@@ -1478,7 +1478,7 @@ void menuHandler::systemBaseMenu()
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == Notifications) {
-            menuHandler::menuQueue = menuHandler::BuzzerModeMenuPicker;
+            menuHandler::menuQueue = menuHandler::NotificationsMenu;
             screen->runNow();
         } else if (selected == ScreenOptions) {
             menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
@@ -2479,6 +2479,78 @@ void menuHandler::bluetoothToggleMenu()
         }
     };
     bannerOptions.InitialSelected = config.bluetooth.enabled ? 1 : 2;
+    screen->showOverlayBanner(bannerOptions);
+}
+
+static bool hasVibrationMotor()
+{
+#if defined(PIN_VIBRATION) || defined(HAS_DRV2605) || defined(UNPHONE)
+    return true;
+#else
+    return moduleConfig.external_notification.output_vibra != 0;
+#endif
+}
+
+void menuHandler::notificationsMenu()
+{
+    enum optionsNumbers { Back, Sounds, Vibration, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back"};
+    static int optionsEnumArray[enumEnd] = {Back};
+    int options = 1;
+
+    optionsArray[options] = "Sounds";
+    optionsEnumArray[options++] = Sounds;
+
+    if (hasVibrationMotor()) {
+        optionsArray[options] = "Vibration";
+        optionsEnumArray[options++] = Vibration;
+    }
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Notifications";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    bannerOptions.optionsCount = options;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Sounds) {
+            menuQueue = BuzzerModeMenuPicker;
+            screen->runNow();
+        } else if (selected == Vibration) {
+            menuQueue = VibrationToggleMenu;
+            screen->runNow();
+        } else if (selected == Back) {
+            menuQueue = SystemBaseMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::vibrationToggleMenu()
+{
+    static const char *optionsArray[] = {"Back", "Enabled", "Disabled"};
+    auto &extNotify = moduleConfig.external_notification;
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Vibration";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 3;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 0) {
+            menuQueue = NotificationsMenu;
+            screen->runNow();
+            return;
+        }
+        const bool enable = selected == 1;
+        auto &extNotify = moduleConfig.external_notification;
+        if (extNotify.alert_message_vibra == enable && extNotify.alert_bell_vibra == enable)
+            return;
+        extNotify.alert_message_vibra = enable;
+        extNotify.alert_bell_vibra = enable;
+        if (!enable && externalNotificationModule && externalNotificationModule->getExternal(1))
+            externalNotificationModule->setExternalState(1, false);
+        service->reloadConfig(SEGMENT_MODULECONFIG);
+    };
+    bannerOptions.InitialSelected = (extNotify.alert_message_vibra || extNotify.alert_bell_vibra) ? 1 : 2;
     screen->showOverlayBanner(bannerOptions);
 }
 
@@ -3510,6 +3582,12 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case BuzzerModeMenuPicker:
         BuzzerModeMenu();
+        break;
+    case NotificationsMenu:
+        notificationsMenu();
+        break;
+    case VibrationToggleMenu:
+        vibrationToggleMenu();
         break;
     case MuiPicker:
         switchToMUIMenu();
