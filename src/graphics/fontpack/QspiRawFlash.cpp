@@ -48,17 +48,20 @@ class QspiRawFlash : public RawFlash
   public:
     bool present() override
     {
-        if (!probed) {
+        // Settled once the chip answered, or nothing did (no chip). With its rail off, or after a failed start, there's no
+        // answer yet: asked again, at most every few seconds
+        if (!isPresent && !absent && (lastProbe == 0 || millis() - lastProbe >= kProbeRetryMs)) {
+            lastProbe = millis() | 1;
             isPresent = wake();
-            // With its rail off the chip can't answer: that's no answer yet, ask again when the rail is on
-            probed = isPresent || !railOff();
-            if (!probed && !railOffLogged) {
+            if (!isPresent && railOff() && !railOffLogged) {
                 LOG_WARN("FontPacks: the flash's power rail is off, flash not checked yet");
                 railOffLogged = true;
             }
         }
         return isPresent;
     }
+
+    bool settled() override { return isPresent || absent; }
 
     uint32_t size() const override { return FONTPACK_FLASH_QSPI_SIZE; }
     uint32_t eraseSize() const override { return SECTOR_SIZE; }
@@ -121,10 +124,14 @@ class QspiRawFlash : public RawFlash
     }
 
   private:
+    void clearBlockProtection(uint8_t maker, uint8_t sr1, uint8_t sr2); // by the chip's maker (its JEDEC ID)
+    // cppcheck-suppress uninitMemberVarPrivate ; a DMA bounce buffer, always written before it is read
     uint32_t bounce[PAGE_SIZE / 4]; // word-aligned, in RAM
     bool active = false;
     bool checked = false;
-    bool probed = false, isPresent = false;
+    static constexpr uint32_t kProbeRetryMs = 5000;
+    bool isPresent = false;
+    uint32_t lastProbe = 0; // millis() of the last check, 0 for none
     bool railOffLogged = false;
     bool absent = false;   // no chip answered: never start the QSPI again
     uint8_t jedec[3] = {}; // the ID read at the first start, checked at every wake
@@ -270,9 +277,14 @@ class QspiRawFlash : public RawFlash
         command(CMD_RELEASE_POWER_DOWN, nullptr, 0, nullptr, 0);
         delayMicroseconds(50);
         {
-            checked = true;
             uint8_t *id = jedec, sr1 = 0, sr2 = 0;
-            command(CMD_READ_JEDEC, nullptr, 0, id, 3);
+            // A command that fails says nothing about the chip: tried again later, not taken for "no chip"
+            if (!command(CMD_READ_JEDEC, nullptr, 0, id, 3)) {
+                LOG_WARN("FontPacks: QSPI flash ID not read, tried again later");
+                release();
+                return false;
+            }
+            checked = true;
             command(CMD_READ_SR1, nullptr, 0, &sr1, 1);
             command(CMD_READ_SR2, nullptr, 0, &sr2, 1);
             LOG_INFO("FontPacks: QSPI flash JEDEC %02x %02x %02x, SR1 %02x SR2 %02x", id[0], id[1], id[2], sr1, sr2);
@@ -283,18 +295,45 @@ class QspiRawFlash : public RawFlash
                 absent = true;
                 return false;
             }
-            // Block protection (SR1 BP bits, SR2 CMP) would make writes fail silently: clear it
-            if ((sr1 & 0x7C) || (sr2 & 0x40)) {
-                const uint8_t sr[2] = {(uint8_t)(sr1 & 0x83), (uint8_t)(sr2 & ~0x40)};
-                command(CMD_WRITE_ENABLE, nullptr, 0, nullptr, 0);
-                command(CMD_WRITE_SR, sr, 2, nullptr, 0);
-                waitReady();
-                LOG_INFO("FontPacks: QSPI flash block protection cleared");
-            }
+            // Block protection would make writes fail silently: clear it, where the status registers are known. The second
+            // byte of a status write is not the same register on every chip (a Macronix chip's configuration register,
+            // with one-time bits): only the first byte is written there
+            clearBlockProtection(id[0], sr1, sr2);
         }
         return true;
     }
 };
+
+void QspiRawFlash::clearBlockProtection(uint8_t maker, uint8_t sr1, uint8_t sr2)
+{
+    uint8_t sr[2];
+    uint32_t len;
+    switch (maker) {
+    case 0xC2: // Macronix (MX25R): BP0-BP3 in SR bits 2-5; no SR2 (0x35 reads nothing meaningful)
+        if (!(sr1 & 0x3C))
+            return;
+        sr[0] = sr1 & ~0x3C;
+        len = 1;
+        break;
+    case 0xEF: // Winbond, GigaDevice, Puya: BP0-BP4 in SR1 bits 2-6, CMP in SR2 bit 6, written together
+    case 0xC8:
+    case 0x85:
+        if (!(sr1 & 0x7C) && !(sr2 & 0x40))
+            return;
+        sr[0] = sr1 & 0x83;
+        sr[1] = sr2 & ~0x40;
+        len = 2;
+        break;
+    default:
+        if (sr1 & 0x7C)
+            LOG_WARN("FontPacks: QSPI flash (maker %02x) may be write-protected (SR1 %02x): not changed", maker, sr1);
+        return;
+    }
+    command(CMD_WRITE_ENABLE, nullptr, 0, nullptr, 0);
+    command(CMD_WRITE_SR, sr, len, nullptr, 0);
+    waitReady();
+    LOG_INFO("FontPacks: QSPI flash block protection cleared");
+}
 
 QspiRawFlash qspiFlash;
 

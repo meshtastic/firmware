@@ -32,6 +32,8 @@ class RamFlash : public RawFlash
     {
         if (addr > mem.size() || len > mem.size() - addr)
             return false;
+        if (addr < failTo && addr + len > failFrom) // a read error there (a chip not answering, a bad line)
+            return false;
         memcpy(buf, mem.data() + addr, len);
         return true;
     }
@@ -59,6 +61,7 @@ class RamFlash : public RawFlash
 
     std::vector<uint8_t> mem;
     int writesToUnerased = 0;
+    uint32_t failFrom = 0, failTo = 0; // reads overlapping [failFrom, failTo) fail
 };
 
 static constexpr uint32_t kSlotSize = 64 * 1024;
@@ -212,6 +215,22 @@ void test_damaged_header_is_a_free_slot(void)
     TEST_ASSERT_EQUAL(0, s.findFree());
 }
 
+void test_unreadable_header_is_not_a_free_slot(void)
+{
+    // A header that can't be read may hold a pack: an install must not take its slot and erase it
+    RamFlash flash(kSlotSize * kSlots);
+    FlashSlots s(flash, 0, kSlotSize, kSlots);
+    const std::vector<uint8_t> pack = packBytes(4000, 5);
+    TEST_ASSERT_TRUE(install(s, 0, "cjk16.mfp", pack));
+    flash.failFrom = 0;
+    flash.failTo = FlashSlots::kHeaderSize;
+    TEST_ASSERT_TRUE(s.state(0) == FlashSlots::State::Unreadable);
+    TEST_ASSERT_EQUAL(1, s.findFree());
+    // When it reads again, the pack is still there
+    flash.failTo = 0;
+    TEST_ASSERT_TRUE(storedEquals(s, 0, pack));
+}
+
 void test_slots_after_a_base_address(void)
 {
     // Slots from 1 MB in, as a board keeping something else at the start of the chip would have them
@@ -248,6 +267,7 @@ void setup()
     RUN_TEST(test_refuses_what_doesnt_fit);
     RUN_TEST(test_all_slots_full);
     RUN_TEST(test_damaged_header_is_a_free_slot);
+    RUN_TEST(test_unreadable_header_is_not_a_free_slot);
     RUN_TEST(test_slots_after_a_base_address);
     RUN_TEST(test_slot_store_reads_stay_inside_the_pack);
     exit(UNITY_END());

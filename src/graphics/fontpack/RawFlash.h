@@ -18,6 +18,10 @@ class RawFlash
     /// True when the device answers (an optional module may be missing): packs are kept as files otherwise
     virtual bool present() { return true; }
 
+    /// True when present() won't change any more: the device answered, or nothing will. False while it may still come
+    /// (a power rail off, a start that failed): its packs are looked for again later
+    virtual bool settled() { return true; }
+
     /// Bytes of the device
     virtual uint32_t size() const = 0;
 

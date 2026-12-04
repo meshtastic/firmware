@@ -32,13 +32,18 @@ class FlashSlots
     uint32_t maxPackSize() const { return slotSize - kHeaderSize; }
     uint32_t packAddr(int slot) const { return base + (uint32_t)slot * slotSize + kHeaderSize; }
 
+    /// What a slot holds: a pack (its header valid), nothing (free), or unknown (its header couldn't be read: it may
+    /// hold a pack)
+    enum class State { Empty, Pack, Unreadable };
+    State state(int slot, Info *out = nullptr);
+
     /// The slot's pack, when its header is valid
-    bool info(int slot, Info &out);
+    bool info(int slot, Info &out) { return state(slot, &out) == State::Pack; }
 
     /// The slot holding a pack of that name (the newest), or -1
     int find(const char *name);
 
-    /// A slot without a valid header, or -1
+    /// A slot without a valid header, or -1. A slot whose header can't be read is never taken: it may hold a pack
     int findFree();
 
     /// Starts writing a pack into a free slot (erases its header)
