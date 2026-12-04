@@ -7,6 +7,8 @@
 #include "configuration.h"
 #include "main.h"
 
+#include <algorithm>
+
 using namespace NicheGraphics;
 
 BaseUIEInkDisplay::BaseUIEInkDisplay(Drivers::EInk *driver, uint8_t rotation)
@@ -67,6 +69,10 @@ void BaseUIEInkDisplay::joinAsyncRefresh()
 // OLEDDisplayUi tick path. Honours rate-limit unless flags demand otherwise.
 void BaseUIEInkDisplay::display()
 {
+    // Skip OLEDDisplay::init()'s cleared buffer: the boot logo would wait behind its refresh until setup() returns
+    if (lastDrawMsec == 0 && std::all_of(buffer, buffer + displayBufferSize, [](uint8_t b) { return b == 0; }))
+        return;
+
     const bool demandFast = frameFlags & DEMAND_FAST;
     const bool cosmetic = frameFlags & COSMETIC;
     const bool unlimitedFast = frameFlags & UNLIMITED_FAST;
