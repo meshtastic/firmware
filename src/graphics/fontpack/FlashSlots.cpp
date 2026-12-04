@@ -19,6 +19,7 @@ constexpr uint16_t kVersion = 1;
 struct __attribute__((packed)) Header {
     char magic[4];
     uint16_t version;
+    // cppcheck-suppress unusedStructMember ; part of the format in the flash, written as 0 for later versions
     uint16_t reserved;
     uint32_t seq;
     uint32_t size;
@@ -33,21 +34,23 @@ uint32_t headerCrc(const Header &h)
 
 } // namespace
 
-bool FlashSlots::info(int slot, Info &out)
+FlashSlots::State FlashSlots::state(int slot, Info *out)
 {
     if (slot < 0 || slot >= slotCount)
-        return false;
+        return State::Empty;
     Header h;
     if (!flash.read(base + (uint32_t)slot * slotSize, &h, sizeof(h)))
-        return false;
+        return State::Unreadable;
     if (memcmp(h.magic, kMagic, 4) != 0 || h.version != kVersion || h.crc != headerCrc(h) || h.size == 0 ||
         h.size > maxPackSize())
-        return false;
-    memcpy(out.name, h.name, kNameSize);
-    out.name[kNameSize - 1] = '\0';
-    out.size = h.size;
-    out.seq = h.seq;
-    return true;
+        return State::Empty;
+    if (out) {
+        memcpy(out->name, h.name, kNameSize);
+        out->name[kNameSize - 1] = '\0';
+        out->size = h.size;
+        out->seq = h.seq;
+    }
+    return State::Pack;
 }
 
 int FlashSlots::find(const char *name)
@@ -65,8 +68,7 @@ int FlashSlots::find(const char *name)
 int FlashSlots::findFree()
 {
     for (int i = 0; i < slotCount; i++) {
-        Info in;
-        if (!info(i, in))
+        if (state(i) == State::Empty)
             return i;
     }
     return -1;

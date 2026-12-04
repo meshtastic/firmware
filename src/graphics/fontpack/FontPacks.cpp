@@ -140,6 +140,11 @@ std::unique_ptr<Pack> packs[FONTPACK_MAX_PACKS];
 int packCount = 0;
 bool loaded = false;
 std::atomic<bool> reloadRequested{false};
+// The flash slots couldn't all be looked at (the flash not answering yet, its power rail off, a header unreadable): the
+// packs are loaded again after kSlotRetryMs, until they could
+bool slotsPending = false;
+uint32_t slotsLookedAt = 0;
+constexpr uint32_t kSlotRetryMs = 30000;
 int maxLineHeight = 0;
 // Allocated only when a pack is installed: no RAM is used otherwise
 CacheEntry *cache = nullptr;
@@ -199,9 +204,10 @@ bool endsWith(const char *s, const char *suffix)
 FlashSlots *slots()
 {
 #if defined(FONTPACK_FLASH_SLOTS)
-    if (!fontPackFlash() || !fontPackFlash()->present())
+    RawFlash *flash = fontPackFlash();
+    if (!flash || !flash->present())
         return nullptr;
-    static FlashSlots s(*fontPackFlash(), FONTPACK_FLASH_BASE, FONTPACK_FLASH_SLOT_SIZE, FONTPACK_FLASH_SLOTS);
+    static FlashSlots s(*flash, FONTPACK_FLASH_BASE, FONTPACK_FLASH_SLOT_SIZE, FONTPACK_FLASH_SLOTS);
     return &s;
 #else
     return nullptr;
@@ -305,14 +311,28 @@ void loadPacks()
     cache = nullptr;
 
     // Packs in the board's flash slots (the newest of a name)
+    slotsPending = false;
+    slotsLookedAt = millis();
+    RawFlash *flash = fontPackFlash();
+    if (flash && !slots() && !flash->settled())
+        slotsPending = true;
     if (FlashSlots *s = slots()) {
         touchFlash();
         if (!flashIdle)
             flashIdle = new FlashIdle();
         for (int i = 0; i < s->count(); i++) {
             FlashSlots::Info in;
-            if (!s->info(i, in) || s->find(in.name) != i || !endsWith(in.name, ".mfp"))
+            const FlashSlots::State state = s->state(i, &in);
+            if (state == FlashSlots::State::Unreadable)
+                slotsPending = true;
+            if (state != FlashSlots::State::Pack || !endsWith(in.name, ".mfp"))
                 continue;
+            if (s->find(in.name) != i) {
+                // An older pack of that name, left by a replacement interrupted before it was cleared: its slot is freed
+                LOG_INFO("FontPacks: slot %d holds an older %s, cleared", i, in.name);
+                s->clear(i);
+                continue;
+            }
             char label[80];
             snprintf(label, sizeof(label), "slot %d (%s)", i, in.name);
             addPack(std::unique_ptr<FontStore>(new SlotFontStore(s->device(), s->packAddr(i), in.size)), label);
@@ -424,7 +444,7 @@ void closePacks()
 /// Loads the packs when needed. Pack lock held
 bool ensureLoaded()
 {
-    if (reloadRequested.exchange(false))
+    if (reloadRequested.exchange(false) || (loaded && slotsPending && millis() - slotsLookedAt >= kSlotRetryMs))
         closePacks();
     if (!loaded)
         loadPacks();
@@ -548,6 +568,8 @@ bool installFile()
 bool installSlot()
 {
     FlashSlots *s = slots();
+    if (!s) // the flash stopped answering (its power rail off): the slot stays without a header, free
+        return false;
     concurrency::LockGuard g(&packLock());
     touchFlash();
     char label[80];
@@ -620,7 +642,8 @@ bool receive(const uint8_t *data, uint32_t len)
     if (rx == Rx::Slot) {
         concurrency::LockGuard g(&packLock());
         touchFlash();
-        ok = slots()->write(rxSlot, rxSize, data, len);
+        FlashSlots *s = slots();
+        ok = s && s->write(rxSlot, rxSize, data, len);
     } else if (rx == Rx::File) {
         if (rxSize + len > rxRoom) {
             LOG_WARN("FontPacks: %s doesn't fit: remove a pack first (%u bytes kept free for the device)", rxPackPath,
@@ -731,10 +754,11 @@ namespace
 int32_t FlashIdle::runOnce()
 {
     const uint32_t used = lastFlashUse;
-    if (used && millis() - used > 2000 && rx == Rx::None) {
+    // Signed: touchFlash() stores millis() | 1, which can be a tick ahead of the millis() read here
+    if (used && (int32_t)(millis() - used) > 2000 && rx == Rx::None) {
         concurrency::LockGuard g(&packLock());
-        if (fontPackFlash())
-            fontPackFlash()->idle();
+        if (RawFlash *flash = fontPackFlash())
+            flash->idle();
         lastFlashUse = 0;
     }
     return 1000;
