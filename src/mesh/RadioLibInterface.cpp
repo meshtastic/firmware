@@ -7,6 +7,9 @@
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "configuration.h"
+#if HAS_LORA_FEM
+#include "LoRaFEMInterface.h"
+#endif
 #include "error.h"
 #include "main.h"
 #include "mesh-pb-constants.h"
@@ -17,6 +20,16 @@
 #include "PortduinoGlue.h"
 #include "meshUtils.h"
 #endif
+
+// The chip's RSSI includes any FEM LNA gain ahead of it; refer it to the antenna so it does not step when the LNA switches
+static int32_t rssiAtAntenna(int32_t chipRssi)
+{
+#if HAS_LORA_FEM
+    return chipRssi - loraFEMInterface.getRxLnaGainDb();
+#else
+    return chipRssi;
+#endif
+}
 
 void LockingArduinoHal::spiBeginTransaction()
 {
@@ -45,7 +58,7 @@ void LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
 
 RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
                                      RADIOLIB_PIN_TYPE busy, PhysicalLayer *_iface)
-    : NotifiedWorkerThread("RadioIf"), module(hal, cs, irq, rst, busy), iface(_iface)
+    : NotifiedWorkerThread("RadioIf"), csPin(cs), module(hal, cs, irq, rst, busy), iface(_iface)
 {
     instance = this;
 
@@ -124,6 +137,16 @@ void INTERRUPT_ATTR RadioLibInterface::isrTxLevel0()
 /** Our ISR code currently needs this to find our active instance
  */
 RadioLibInterface *RadioLibInterface::instance;
+
+bool RadioLibInterface::usesPin(uint32_t pin) const
+{
+    const uint32_t pins[] = {csPin, module.getIrq(), module.getRst(), module.getGpio(), rfSwitchRxPin, rfSwitchTxPin};
+    for (uint32_t p : pins) {
+        if (p != RADIOLIB_NC && p == pin)
+            return true;
+    }
+    return false;
+}
 
 /** At most one busyRx deferral line per this interval; the line carries the count it stands for. */
 #define BUSY_RX_LOG_INTERVAL_MS 30000
@@ -286,6 +309,7 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
     printPacket("enqueue for send", p);
 
     LOG_TRACE("txGood=%d,txRelay=%d,rxGood=%d,rxBad=%d", txGood, txRelay, rxGood, rxBad);
+    const meshtastic_MeshPacket *prevFront = txQueue.getFront();
     bool dropped = false;
     ErrorCode res = txQueue.enqueue(p, &dropped) ? ERRNO_OK : ERRNO_UNKNOWN;
 
@@ -299,8 +323,10 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
     }
 
     // set (random) transmit delay to let others reconfigure their radio,
-    // to avoid collisions and implement timing-based flooding
-    setTransmitDelay();
+    // to avoid collisions and implement timing-based flooding.
+    // Only allow shortening a pending TX timer when the front packet changed so
+    // queuing behind an existing front packet does not re-roll its contention delay.
+    setTransmitDelay(txQueue.getFront() != prevFront);
 
     return res;
 #else
@@ -373,6 +399,10 @@ void RadioLibInterface::updateNoiseFloor()
     }
 
     int16_t rssi;
+#if HAS_LORA_FEM
+    bool lnaWindowDone = false, lnaWasOn = false;
+    int16_t rssiOther = NOISE_FLOOR_INVALID;
+#endif
     {
         // Three chip reads from the main loop, which holds no sequence of its own: unlocked, the readout task can land
         // between them and wedge BUSY for RadioLib's whole timeout, same as canSendImmediately() above.
@@ -382,13 +412,46 @@ void RadioLibInterface::updateNoiseFloor()
         }
         lastNoiseFloorUpdate = Time::getMillis();
         rssi = getCurrentRSSI();
+#if HAS_LORA_FEM
+        // Pair the reading with one on the other RX path; the lock keeps a transmit from starting while the LNA is switched
+        if (loraFEMInterface.isLnaAuto()) {
+            lnaWasOn = loraFEMInterface.isLnaEnabled();
+            loraFEMInterface.setRxLnaPath(!lnaWasOn);
+            delayMicroseconds(loraFEMInterface.getLnaSettleUs());
+            rssiOther = getCurrentRSSI();
+            if (isValidNoiseRssi(rssi) && isValidNoiseRssi(rssiOther)) {
+                lnaWindowDone = loraFEMInterface.addLnaAutoSample(lnaWasOn ? rssi : rssiOther, lnaWasOn ? rssiOther : rssi);
+            }
+            loraFEMInterface.setRxLnaPath(loraFEMInterface.isLnaEnabled());
+        }
+#endif
     }
-    if (rssi == NOISE_FLOOR_INVALID || rssi >= 0 || rssi < NOISE_FLOOR_VALID_MIN) {
+    if (!isValidNoiseRssi(rssi)) {
         LOG_DEBUG_RADIO("Skipping invalid RSSI reading: %d", rssi);
         return;
     }
+#if HAS_LORA_FEM
+    if (loraFEMInterface.isLnaAuto()) {
+        LOG_DEBUG_RADIO("FEM LNA auto pair: %d dBm on, %d dBm bypassed", lnaWasOn ? rssi : rssiOther,
+                        lnaWasOn ? rssiOther : rssi);
+    }
+    if (lnaWindowDone) {
+        loraFEMInterface.saveLnaAutoDecision();
+        const bool lnaOn = loraFEMInterface.isLnaEnabled();
+        const float benefitDb = loraFEMInterface.getLnaAutoBenefitTenthsDb() / 10.0f;
+        if (lnaOn == lnaWasOn) {
+            LOG_DEBUG("FEM LNA auto: LNA buys %.1f dB, stays %s", benefitDb, lnaOn ? "in" : "bypassed");
+        } else {
+            LOG_INFO("FEM LNA auto: LNA buys %.1f dB, now %s", benefitDb, lnaOn ? "in" : "bypassed");
+            // The window holds readings from the old path; restart it rather than average across the switch
+            resetNoiseFloor();
+            return;
+        }
+    }
+#endif
 
-    noiseFloorSamples[currentSampleIndex] = (int32_t)rssi;
+    const int32_t sample = rssiAtAntenna(rssi);
+    noiseFloorSamples[currentSampleIndex] = sample;
     currentSampleIndex++;
 
     if (currentSampleIndex >= NOISE_FLOOR_SAMPLES) {
@@ -398,7 +461,7 @@ void RadioLibInterface::updateNoiseFloor()
 
     currentNoiseFloor = getAverageNoiseFloorInternal();
 
-    LOG_TRACE("Noise floor: %d dBm (samples: %d, latest: %d dBm)", currentNoiseFloor, getNoiseFloorSampleCountInternal(), rssi);
+    LOG_TRACE("Noise floor: %d dBm (samples: %d, latest: %d dBm)", currentNoiseFloor, getNoiseFloorSampleCountInternal(), sample);
 }
 
 uint8_t RadioLibInterface::getNoiseFloorSampleCountInternal() const
@@ -657,7 +720,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
     }
 }
 
-void RadioLibInterface::setTransmitDelay()
+void RadioLibInterface::setTransmitDelay(bool allowShorten)
 {
     meshtastic_MeshPacket *p = txQueue.getFront();
     if (!p) {
@@ -669,51 +732,45 @@ void RadioLibInterface::setTransmitDelay()
     // So we want to make sure the other side has had a chance to reconfigure its radio.
 
     if (p->tx_after) {
-        unsigned long add_delay = p->rx_rssi ? getTxDelayMsecWeighted(p) : getTxDelayMsec();
-        unsigned long now = Time::getMillis();
-        // skipZero, not timerEndsAtMillis: this is a clamp of three candidates rather than a plain
-        // now + delay, and `if (p->tx_after)` above is the read that takes 0 as "no delay wanted" -
-        // so a recomputation landing on 0 drops the CSMA backoff and the packet goes out at once.
-        //
-        // Narrow to uint32_t BEFORE skipZero, not after: add_delay is unsigned long, 64-bit on the
-        // portduino host, so the clamp can exceed UINT32_MAX there. skipZero on the wide value would
-        // pass 0x100000000 through as non-zero and the store to this uint32_t field would truncate it
-        // back to the 0 being avoided.
-        p->tx_after = Time::skipZero(
-            (uint32_t)min(max(p->tx_after + add_delay, now + add_delay), now + 2 * getTxDelayMsecWeightedWorst(p->rx_snr)));
-        scheduleTransmitDelayCompleted(p->tx_after - now);
+        uint32_t now = Time::getMillis();
+        if (Throttle::deadlinePassedAt(now, p->tx_after)) {
+            // The initial late rebroadcast window has elapsed; use SNR-weighted rebroadcast backoff
+            // while keeping tx_after non-zero so normal packets retain queue and eviction priority.
+            p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeighted(p));
+        }
+        scheduleTransmitDelayCompleted(p->tx_after - now, allowShorten);
     } else if (p->rx_snr == 0 && p->rx_rssi == 0) {
         /* We assume if rx_snr = 0 and rx_rssi = 0, the packet was generated locally.
          *   This assumption is valid because of the offset generated by the radio to account for the noise
          *   floor.
          */
-        startTransmitTimer(true);
+        startTransmitTimer(true, allowShorten);
     } else {
         // If there is a SNR, start a timer scaled based on that SNR.
         LOG_TRACE("rx_snr found. hop_limit:%d rx_snr:%f", p->hop_limit, p->rx_snr);
-        startTransmitTimerRebroadcast(p);
+        startTransmitTimerRebroadcast(p, allowShorten);
     }
 }
 
-void RadioLibInterface::startTransmitTimer(bool withDelay)
+void RadioLibInterface::startTransmitTimer(bool withDelay, bool allowShorten)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
     if (!txQueue.empty()) {
         uint32_t delay = !withDelay ? 1 : getTxDelayMsec();
-        scheduleTransmitDelayCompleted(delay); // This will implicitly enable
+        scheduleTransmitDelayCompleted(delay, allowShorten); // This will implicitly enable
     }
 }
 
-void RadioLibInterface::startTransmitTimerRebroadcast(meshtastic_MeshPacket *p)
+void RadioLibInterface::startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
     if (!txQueue.empty()) {
         uint32_t delay = getTxDelayMsecWeighted(p);
-        scheduleTransmitDelayCompleted(delay); // This will implicitly enable
+        scheduleTransmitDelayCompleted(delay, allowShorten); // This will implicitly enable
     }
 }
 
-void RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay)
+void RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay, bool allowShorten)
 {
     // Where the driver wants it, fire at once so the radio thread writes the payload while RX runs, then wait out the
     // rest of the backoff
@@ -722,7 +779,11 @@ void RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay)
         txStageDueMs = Time::timerEndsAtMillis(delay);
         delay = 1;
     }
-    notifyLater(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+    if (allowShorten) {
+        notifyLaterOrShorten(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+    } else {
+        notifyLater(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+    }
 }
 
 /**
@@ -733,6 +794,12 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
     // Look for non-late packets only, so we don't do this twice!
     meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false);
     if (p) {
+        if (shouldRebroadcastEarlyLikeRouter(p)) {
+            // Keep the early slot, a late relay would defeat its purpose
+            if (!txQueue.enqueue(p))
+                packetPool.release(p);
+            return;
+        }
         p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
         bool dropped = false;
         if (txQueue.enqueue(p, &dropped)) {
@@ -1389,7 +1456,7 @@ void RadioLibInterface::readOutFromTask()
         clearReadIrqs();
     }
     f.info.snr = iface->getSNR();
-    f.info.rssi = lround(iface->getRSSI());
+    f.info.rssi = rssiAtAntenna(lround(iface->getRSSI()));
     f.info.len = (uint16_t)len;
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a
     // resume it never left it - and its packet status describes the frame it is receiving now, not this one.

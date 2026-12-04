@@ -542,6 +542,10 @@ void InkHUD::MenuApplet::execute(MenuItem item)
         inkhud->openAlignStick();
         break;
 
+    case ALIGN_KEYBOARD:
+        inkhud->openAlignKeyboard();
+        break;
+
     case LAYOUT:
         // Todo: smarter incrementing of tile count
         settings->userTiles.count++;
@@ -986,10 +990,6 @@ void InkHUD::MenuApplet::execute(MenuItem item)
         applyDeviceRole(meshtastic_Config_DeviceConfig_Role_ROUTER);
         break;
 
-    case SET_ROLE_REPEATER:
-        applyDeviceRole(meshtastic_Config_DeviceConfig_Role_REPEATER);
-        break;
-
     // Presets
     case SET_PRESET_LONG_SLOW:
         applyLoRaPreset(PRESET(LONG_SLOW));
@@ -1422,6 +1422,8 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
         items.push_back(MenuItem("Rotate", MenuAction::ROTATE, MenuPage::OPTIONS));
         if (settings->joystick.enabled && !inkhud->twoWayRocker)
             items.push_back(MenuItem("Align Joystick", MenuAction::ALIGN_JOYSTICK, MenuPage::EXIT));
+        if (inkhud->physicalKeyboard)
+            items.push_back(MenuItem("Align Keyboard", MenuAction::ALIGN_KEYBOARD, MenuPage::EXIT));
         items.push_back(MenuItem("Notifications", MenuAction::TOGGLE_NOTIFICATIONS, MenuPage::OPTIONS,
                                  &settings->optionalFeatures.notifications));
         items.push_back(MenuItem("Battery Icon", MenuAction::TOGGLE_BATTERY_ICON, MenuPage::OPTIONS,
@@ -1990,7 +1992,6 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
         items.push_back(MenuItem("Client", MenuAction::SET_ROLE_CLIENT, MenuPage::EXIT));
         items.push_back(MenuItem("Client Mute", MenuAction::SET_ROLE_CLIENT_MUTE, MenuPage::EXIT));
         items.push_back(MenuItem("Router", MenuAction::SET_ROLE_ROUTER, MenuPage::EXIT));
-        items.push_back(MenuItem("Repeater", MenuAction::SET_ROLE_REPEATER, MenuPage::EXIT));
         items.push_back(MenuItem("Exit", MenuPage::EXIT));
         break;
     }

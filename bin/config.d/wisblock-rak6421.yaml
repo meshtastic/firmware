@@ -1,0 +1,26 @@
+Meta:
+  name: RAK6421 WisBlock modules
+  support: official
+  compatible:
+    - raspberry-pi
+
+# Uncomment one module per slot. A module works in either IO extension slot.
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+#    IOExtSlot1: RAK13300
+#    IOExtSlot1: RAK13302
+#    IOExtSlot1: RAK12022
+#    IOExtSlot2: RAK13300
+#    IOExtSlot2: RAK13302
+#    IOExtSlot2: RAK12022
+#    IOExtSlot2: { Module: RAK12022, MAX31865: { Wires: 4 } }
+#    SensorSlotA: RAK1901
+#    SensorSlotA: RAK1904
+#    SensorSlotB: RAK1901
+#    SensorSlotB: RAK1904
+#    SensorSlotC: RAK1901
+#    SensorSlotC: RAK1904
+#    SensorSlotD: RAK1901
+#    SensorSlotD: RAK1904
