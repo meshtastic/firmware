@@ -112,6 +112,7 @@
 #endif
 
 #if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+#include "AmbientLightingThread.h"
 #include "modules/ExternalNotificationModule.h"
 #endif
 #if !MESHTASTIC_EXCLUDE_RANGETEST && !MESHTASTIC_EXCLUDE_GPS
@@ -327,6 +328,9 @@ void setupModules()
 #endif
 #if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
     externalNotificationModule = new ExternalNotificationModule();
+    if (ambientLightingThread) {
+        ambientLightingThread->observe(&externalNotificationModule->ambientColorChanged);
+    }
 #endif
 #if !MESHTASTIC_EXCLUDE_RANGETEST && !MESHTASTIC_EXCLUDE_GPS
     if (moduleConfig.has_range_test && moduleConfig.range_test.enabled)
