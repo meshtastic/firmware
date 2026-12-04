@@ -1,14 +1,11 @@
 #pragma once
 
+#include "AmbientColor.h"
+#include "Observer.h"
 #include "SinglePortModule.h"
 #include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "input/InputBroker.h"
-
-#ifdef HAS_RGB_LED
-#include "AmbientLightingThread.h"
-extern AmbientLightingThread *ambientLightingThread;
-#endif
 
 // Drive a single WS2812 as the notification LED (M1/M2-style LED_NOTIFICATION
 // but addressable). A variant defines NEOPIXEL_STATUS_NOTIFICATION_PIN to
@@ -79,6 +76,9 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     /// When the current nag cycle ends. Meaningful only while isNagging is set; never test it for a
     /// magic value.
     uint32_t nagCycleCutoff = 0;
+
+    /// Notified from setExternalState() with the colour the ambient LEDs should show; all zero when off.
+    Observable<const AmbientColor *> ambientColorChanged;
 
     void setExternalState(uint8_t index = 0, bool on = false);
     bool getExternal(uint8_t index = 0);
