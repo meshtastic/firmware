@@ -754,10 +754,11 @@ bool receive(const uint8_t *data, uint32_t len)
 bool endReceive()
 {
     bool ok = false;
-    // The dictionary in use is closed before it's replaced (StrokeInput opens it again); not under the pack lock, which
-    // its reads take
+    // The dictionary in use is closed before it's replaced, and again once it is (the keyboard may have opened the old
+    // one meanwhile): StrokeInput then opens the new one. Not under the pack lock, which its reads take
 #if HAS_STROKE_INPUT
-    if (rx != Rx::None && strcmp(rxPackPath, kStrokeDictPath) == 0)
+    const bool dictionary = rx != Rx::None && strcmp(rxPackPath, kStrokeDictPath) == 0;
+    if (dictionary)
         StrokeInput::close();
 #endif
     if (rx == Rx::Slot) {
@@ -771,6 +772,10 @@ bool endReceive()
         ok = installFile();
     }
     rx = Rx::None;
+#if HAS_STROKE_INPUT
+    if (dictionary)
+        StrokeInput::close();
+#endif
     return ok;
 }
 
@@ -793,39 +798,45 @@ bool remove(const char *packPath)
     if (strcmp(packPath, kStrokeDictPath) == 0)
         StrokeInput::close(); // not under the pack lock, which its reads take
 #endif
-    concurrency::LockGuard g(&packLock());
-    closePacks();
     // Removed when a copy was found and none can be left: a copy that couldn't be removed, or looked for, fails it
     bool found = false, left = false;
-    if (FlashSlots *s = slots()) {
-        touchFlash();
-        for (int i = 0; i < s->count(); i++) {
-            FlashSlots::Info in;
-            const FlashSlots::State state = s->state(i, &in);
-            if (state == FlashSlots::State::Unreadable) {
-                left = true;
-            } else if (state == FlashSlots::State::Pack && strcmp(in.name, baseName(packPath)) == 0) {
-                found = true;
-                left = !s->clear(i) || left;
+    {
+        concurrency::LockGuard g(&packLock());
+        closePacks();
+        if (FlashSlots *s = slots()) {
+            touchFlash();
+            for (int i = 0; i < s->count(); i++) {
+                FlashSlots::Info in;
+                const FlashSlots::State state = s->state(i, &in);
+                if (state == FlashSlots::State::Unreadable) {
+                    left = true;
+                } else if (state == FlashSlots::State::Pack && strcmp(in.name, baseName(packPath)) == 0) {
+                    found = true;
+                    left = !s->clear(i) || left;
+                }
             }
         }
-    }
 #if defined(FONTPACK_FLASH_SLOTS)
-    else if (fontPackFlash()) {
-        left = true; // the flash isn't answering: its copy can't be looked for
-    }
-#endif
-    {
-        concurrency::LockGuard s(spiLock);
-        if (FSCom.exists(packPath)) {
-            found = true;
-            left = !FSCom.remove(packPath) || left;
+        else if (fontPackFlash()) {
+            left = true; // the flash isn't answering: its copy can't be looked for
         }
-    }
+#endif
+        {
+            concurrency::LockGuard s(spiLock);
+            if (FSCom.exists(packPath)) {
+                found = true;
+                left = !FSCom.remove(packPath) || left;
+            }
+        }
+    } // the pack lock let go: StrokeInput::close() below waits for the keyboard, whose reads take it
     LOG_INFO("FontPacks: %s %s", packPath,
              left    ? "not removed (a copy may be left: try again)"
              : found ? "removed"
                      : "not found");
+#if HAS_STROKE_INPUT
+    if (strcmp(packPath, kStrokeDictPath) == 0)
+        StrokeInput::close(); // again: the keyboard may have opened it meanwhile
+#endif
     return found && !left;
 }
 

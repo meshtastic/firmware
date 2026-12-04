@@ -5,6 +5,7 @@
 #include "DebugConfiguration.h"
 #include "concurrency/LockGuard.h"
 #include "graphics/fontpack/strokedict.h"
+#include <Arduino.h> // millis
 #include <memory>
 
 namespace graphics
@@ -24,6 +25,10 @@ concurrency::Lock &inputLock()
 std::unique_ptr<FontStore> store; // FontPacks::openInstalled: a flash slot or a file
 sd_dict dict;
 enum class State { Closed, Open, Missing } state = State::Closed;
+// Missing (none installed, or it couldn't be read): looked for again after this long, so a dictionary installed while
+// it was missing, or storage that reads again, is found without a reboot
+constexpr uint32_t kMissingRetryMs = 10000;
+uint32_t missingSince = 0;
 
 uint8_t strokes[SD_MAX_STROKES];
 int strokeTotal = 0;
@@ -52,9 +57,10 @@ bool openLocked()
 {
     if (state == State::Open)
         return true;
-    if (state == State::Missing)
+    if (state == State::Missing && millis() - missingSince < kMissingRetryMs)
         return false;
     state = State::Missing;
+    missingSince = millis();
     store = FontPacks::openInstalled(kDictPath);
     if (!store)
         return false;
