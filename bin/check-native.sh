@@ -2,6 +2,7 @@
 # cppcheck the native (portduino) build, which the check matrix never covers: every
 # native env is board_level = extra, and `pio check -e native` abandons each file at
 # a #error. Usage: check-native.sh <file-list> | --all
+# CPPCHECK_BUILD_DIR keeps per-file results: a rerun re-analyses only files whose code or includes changed.
 # Exit: 0 clean, 1 defects, 2 setup error, 3 a file was not analysed or the canary missed.
 set -uo pipefail
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -59,7 +60,9 @@ grep -q arrayIndexOutOfBounds "$tmp/canary.out" && grep -q nullPointer "$tmp/can
   { echo "RESULT: CANARY MISSED (the check is hollow)"; exit 3; }
 jobs=()
 (( ${#src[@]} > 1 )) && jobs=(-j"${CPPCHECK_JOBS:-2}")
-nice -n 10 "$CC" "${jobs[@]}" "${args[@]}" "${src[@]}" > "$tmp/out" 2>&1
+cache=()
+[[ -n ${CPPCHECK_BUILD_DIR:-} ]] && { mkdir -p "$CPPCHECK_BUILD_DIR" || exit 2; cache=(--cppcheck-build-dir="$CPPCHECK_BUILD_DIR"); }
+nice -n 10 "$CC" "${jobs[@]}" "${cache[@]}" "${args[@]}" "${src[@]}" > "$tmp/out" 2>&1
 status=$?
 grep -q '^cppcheck: error:' "$tmp/out" && { cat "$tmp/out"; exit 2; }
 grep -E ": [a-z]+ $ID:" "$tmp/out" > "$tmp/abandoned"
@@ -70,7 +73,9 @@ grep -E ': (error|warning|style|performance|portability) ' "$tmp/out" |
     printf '%s\n' "$line"
   done > "$tmp/defects"
 : > "$tmp/report"
-for f in "${filter[@]}"; do grep -F "$f:" "$tmp/defects" >> "$tmp/report" || true; done
+# --all reports every defect in our tree, headers included; a file list reports only its own files.
+if ((all)); then grep -E '^(src|variants)/' "$tmp/defects" > "$tmp/report" || true
+else for f in "${filter[@]}"; do grep -F "$f:" "$tmp/defects" >> "$tmp/report" || true; done; fi
 sort -u "$tmp/report"
 if (( $(wc -l < "$tmp/report") > 0 )); then
   echo "RESULT: $(wc -l < "$tmp/report") defect(s); $(wc -l < "$tmp/abandoned") not analysed"

@@ -148,13 +148,12 @@ jobs:
   check-native:
     # No native env is in the check matrix (every native env is board_level=extra),
     # so the ARCH_PORTDUINO branches are never analysed. `pio check -e native`
-    # abandons every file at a #error, so call cppcheck directly.
-    if: contains(fromJSON('["pull_request", "workflow_dispatch"]'), github.event_name)
+    # abandons every file at a #error, so call cppcheck directly. Every run checks the whole
+    # native tree; the cached build dir means only files whose code or includes changed are re-analysed.
+    if: contains(fromJSON('["pull_request", "workflow_dispatch"]'), github.event_name) || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -165,7 +164,7 @@ jobs:
           echo "dd3200855145ba1337e0495f7b48304f9b4e31630533c64f810b6c74f148a09d  cppcheck-linux-x64.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.local/opt/cppcheck-2.20"
           tar -xzf cppcheck-linux-x64.tar.gz -C "$HOME/.local/opt/cppcheck-2.20"
-          wget -q https://deb.debian.org/debian/pool/main/p/pcre3/libpcre3_8.39-15_amd64.deb
+          wget -q https://snapshot.debian.org/archive/debian/20221223T031011Z/pool/main/p/pcre3/libpcre3_8.39-15_amd64.deb
           echo "993ea623ce5b42d67f653f2faaa7ef15e7c9d72bfcb93e22a1eaff7aa3532303  libpcre3_8.39-15_amd64.deb" | sha256sum -c -
           dpkg-deb -x libpcre3_8.39-15_amd64.deb "$HOME/.local/opt/cppcheck-2.20/lib"
           cat > "$HOME/.local/bin/cppcheck" <<'EOF'
@@ -179,39 +178,20 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/cppcheck" --version
       - run: pip install -U platformio && pio pkg install -e native
-      - name: Changed sources
-        id: changed
-        if: github.event_name == 'pull_request'
-        run: |
-          base='${{ github.event.pull_request.base.sha }}'
-          git diff --name-only --diff-filter=ACMR -M "$base"...HEAD -- 'src' > /tmp/changed.txt
-          grep -E '^src/.*\.(cpp|h)$' /tmp/changed.txt | while read -r f; do
-            [[ -f $f ]] && echo "$f"
-          done > /tmp/cpp.txt
-          # Changed headers stay in the list so the filter keeps defects located in them.
-          # A changed header can break an unchanged .cpp: add its direct includers. A header with none is
-          # followed up through the headers that include it until .cpp files are reached.
-          includers() { git grep -l -E "#[[:space:]]*include[[:space:]]*[\"<](.*/)?$(basename "$2" | sed 's/[.]/[.]/g')[\">]" -- "$1" || true; }
-          declare -A seen=()
-          mapfile -t todo < <(grep -E '^src/.*\.h$' /tmp/changed.txt || true)
-          while (( ${#todo[@]} )); do
-            h=${todo[0]}; todo=("${todo[@]:1}")
-            [[ -n ${seen[$h]:-} ]] && continue
-            seen[$h]=1
-            cpp=$(includers 'src/**/*.cpp' "$h")
-            if [[ -n $cpp ]]; then echo "$cpp" >> /tmp/cpp.txt
-            else mapfile -t -O "${#todo[@]}" todo < <(includers 'src/**/*.h' "$h"); fi
-          done
-          sort -u /tmp/cpp.txt -o /tmp/cpp.txt
-          echo "count=$(wc -l < /tmp/cpp.txt)" >> "$GITHUB_OUTPUT"
+      - name: Restore cppcheck results
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/cppcheck-native
+          key: cppcheck-native-${{ github.sha }}
+          restore-keys: cppcheck-native-
       - name: cppcheck native
-        if: github.event_name == 'workflow_dispatch' || steps.changed.outputs.count != '0'
-        run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            ./bin/check-native.sh /tmp/cpp.txt
-          else
-            ./bin/check-native.sh --all
-          fi
+        run: CPPCHECK_JOBS=4 CPPCHECK_BUILD_DIR="$HOME/.cache/cppcheck-native" ./bin/check-native.sh --all
+      - name: Save cppcheck results
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/cppcheck-native
+          key: cppcheck-native-${{ github.sha }}
 
   build:
     needs: [setup, version]
