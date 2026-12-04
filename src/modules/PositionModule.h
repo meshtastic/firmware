@@ -98,6 +98,9 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     // mesh. Keeps the local view alive now that mesh position sharing is opt-in. Returns true
     // only when a packet was handed to the phone queue.
     bool sendOurPositionToPhone();
+    // Tells the phone a tracker deep sleep follows in 5 s
+    void announceSleep();
+    bool sleepHeldOff = false; // a pending deep sleep waits on recent user input, not yet announced
     bool hasSentPositionToPhone = false;
     uint32_t lastPhoneSendMs = 0;
     static constexpr uint32_t sendToPhoneIntervalMs = 60 * 1000; // Matches telemetry's local cadence
