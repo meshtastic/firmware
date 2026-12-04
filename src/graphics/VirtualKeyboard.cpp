@@ -1223,13 +1223,16 @@ bool VirtualKeyboard::handleCyrillicPress(bool isLongPress)
             typeChoice(letter);
             return true;
         }
-        // The other letters the screen can draw (a pack without ґ: not offered), and the top row's digit
+        // The other letters the screen can draw as they'd be typed (after ⇧, the capital: a pack without Ґ doesn't offer
+        // it), and the top row's digit
         uint32_t choices[CY_MAX_ALTERNATES];
         const int n = cy_alternates(letter, cursorRow, cursorCol, choices);
         popupCount = 0;
-        for (int i = 0; i < n && popupCount < kMaxPopup; i++)
-            if (choices[i] < 0x80 || FontPacks::canDraw(choices[i]))
+        for (int i = 0; i < n && popupCount < kMaxPopup; i++) {
+            const uint32_t shown = cyrillicShift != SHIFT_OFF ? cy_upper(choices[i]) : choices[i];
+            if (shown < 0x80 || FontPacks::canDraw(shown))
                 popupChoices[popupCount++] = choices[i];
+        }
         if (popupCount <= 1) {
             typeChoice(popupCount == 1 ? popupChoices[0] : letter);
             popupCount = 0;
@@ -1324,11 +1327,13 @@ std::string VirtualKeyboard::choiceLabel(uint32_t cp) const
 void VirtualKeyboard::typeChoice(uint32_t cp)
 {
     const std::string text = choiceLabel(cp);
+    // A single ⇧ is used up by the letter it capitalised, once typed (not when the text is full)
+    if (insertText(text)) {
 #if HAS_CYRILLIC_INPUT
-    if (cy_is_lower(cp) && cyrillicShift == SHIFT_ONCE)
-        cyrillicShift = SHIFT_OFF;
+        if (cy_is_lower(cp) && cyrillicShift == SHIFT_ONCE)
+            cyrillicShift = SHIFT_OFF;
 #endif
-    insertText(text);
+    }
 }
 
 void VirtualKeyboard::drawPopup(OLEDDisplay *display)

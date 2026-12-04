@@ -643,8 +643,8 @@ int CannedMessageModule::handleInputEvent(const InputEvent *event)
 void CannedMessageModule::updateState(cannedMessageModuleRunState newState, bool shouldRequestFocus)
 {
     runState = newState;
-    // Leaving the compose screen (sent, timed out, cancelled): strokes typed and a syllable being composed stay behind,
-    // or the next message would start with them
+    // Leaving the compose screen (sent, timed out, cancelled): strokes typed, a syllable being composed and a Cyrillic mic
+    // prefix stay behind, or the next message would start with them
     if (runState != CANNED_MESSAGE_RUN_STATE_FREETEXT) {
 #if HAS_STROKE_INPUT
         graphics::StrokeInput::reset();
@@ -652,6 +652,9 @@ void CannedMessageModule::updateState(cannedMessageModuleRunState newState, bool
 #if HAS_HANGUL_INPUT
         hg_init(&hangul);
         hangulShown = "";
+#endif
+#if HAS_CYRILLIC_INPUT
+        cyrillicPrefix = false;
 #endif
     }
     if (inputBroker) {
