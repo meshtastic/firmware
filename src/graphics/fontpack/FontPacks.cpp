@@ -293,12 +293,12 @@ void loadPacks()
     static_assert(FONTPACK_CACHE_SIZE >= 2 && FONTPACK_CACHE_SIZE_PSRAM >= 2, "the glyph cache's sets hold two entries");
     int entries = FONTPACK_CACHE_SIZE;
 #if defined(ARCH_ESP32) && defined(BOARD_HAS_PSRAM)
-    entries = FONTPACK_CACHE_SIZE_PSRAM;
-    cache = static_cast<CacheEntry *>(ps_calloc(entries, sizeof(CacheEntry)));
-    if (!cache)
-        entries = FONTPACK_CACHE_SIZE;
+    // In PSRAM, a larger cache; in RAM, the usual one when PSRAM can't give it
+    cache = static_cast<CacheEntry *>(ps_calloc(FONTPACK_CACHE_SIZE_PSRAM, sizeof(CacheEntry)));
+    if (cache)
+        entries = FONTPACK_CACHE_SIZE_PSRAM;
+    else
 #endif
-    if (!cache)
         cache = static_cast<CacheEntry *>(calloc(entries, sizeof(CacheEntry)));
     if (!cache) {
         LOG_WARN("FontPacks: no memory for the glyph cache, packs not used");

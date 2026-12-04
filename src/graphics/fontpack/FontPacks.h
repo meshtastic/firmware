@@ -4,7 +4,8 @@
 
 // Font packs: glyphs for the code points the built-in fonts don't have (CJK, ...), installed at run time as .mfp files
 // (see https://github.com/Kongduino/MeshtasticFontPacks). Set MESHTASTIC_EXCLUDE_FONTPACKS to leave them out.
-#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_FONTPACKS
+// Not on nRF52: their filesystem (28 KB) can't hold a pack and the room the device keeps free (FONTPACK_FS_RESERVE)
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_FONTPACKS && !defined(ARCH_NRF52)
 #include "FSCommon.h"
 #ifdef FSCom
 #define HAS_FONTPACKS 1
