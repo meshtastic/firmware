@@ -379,19 +379,20 @@ static meshtastic_Config_LoRaConfig borrowedLora;
 static bool hasBorrowedLora = false;
 static bool committingConfig = false;
 
-// The fields a borrow sets directly: the radio's identity on the air.
+// The fields a borrow sets directly: the radio's identity on the air. A beacon switch clears override_frequency.
 static void copyRfIdentity(meshtastic_Config_LoRaConfig &to, const meshtastic_Config_LoRaConfig &from)
 {
     to.region = from.region;
     to.use_preset = from.use_preset;
     to.modem_preset = from.modem_preset;
     to.channel_num = from.channel_num;
+    to.override_frequency = from.override_frequency;
 }
 
 static bool sameRfIdentity(const meshtastic_Config_LoRaConfig &a, const meshtastic_Config_LoRaConfig &b)
 {
     return a.region == b.region && a.use_preset == b.use_preset && a.modem_preset == b.modem_preset &&
-           a.channel_num == b.channel_num;
+           a.channel_num == b.channel_num && a.override_frequency == b.override_frequency;
 }
 
 // Copy into out every field the operator changed since the borrow - live differs from borrowedLora. Walks the

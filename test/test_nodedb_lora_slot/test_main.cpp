@@ -500,6 +500,44 @@ static void test_borrow_clampedTxPowerIsNotCommitted(void)
 }
 
 /*
+ * Under test: RadioInterface::loraConfigToReport() and captureConfiguredRadio() between a borrow's start and its
+ * reprogram (src/mesh/RadioInterface.cpp).
+ * Why: MeshBeaconModule's switch marks the slot transient, rewrites config.lora - clearing override_frequency so the
+ * beacon tunes by slot - and only then calls reconfigure(), which records what the borrow wrote. Until that record
+ * exists the committed config is rebuilt from the live one with only the RF identity put back, so a field the switch
+ * writes but the identity leaves out reads as this node's own.
+ * Regression guarded: a save landing in that window (meshtasticd's web server thread) committing override_frequency 0,
+ * dropping the home override from the snapshot and from flash.
+ */
+static void test_borrow_overrideClearedBeforeTheReprogramIsNotCommitted(void)
+{
+    BorrowingRadio radio;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 0;
+    config.lora.override_frequency = 906.875f;
+    radio.commitConfig(); // home, committed; a reprogram outside a borrow also forgets any earlier borrow's record
+    const float homeOverride = config.lora.override_frequency;
+
+    // The beacon switch up to its reconfigure()
+    db->setLoraSlotTransient(true);
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+    config.lora.channel_num = 3;
+    config.lora.override_frequency = 0;
+
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(homeOverride, RadioInterface::loraConfigToReport().override_frequency,
+                                    "a client is told the home override, not the switch's cleared one");
+    RadioInterface::captureConfiguredRadio(); // a save before the switch reprograms
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(homeOverride, RadioInterface::configuredLoraConfig().override_frequency,
+                                    "and the commit keeps it");
+
+    radio.reconfigure(); // the switch's reprogram records the borrow
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(homeOverride, RadioInterface::loraConfigToReport().override_frequency,
+                                    "and so does every report after it");
+}
+
+/*
  * Under test: Channels::generateHash() during a borrow (src/mesh/Channels.cpp).
  * Why: any config or channel save runs resetRadioConfig() -> channels.onConfigChanged(), which rebuilds every hash.
  * A blank name is the preset's display name, so a rebuild mid-beacon hashed the visited preset's name - and the
@@ -567,6 +605,7 @@ NDB_TEST_ENTRY void setup()
     RUN_TEST(test_noBorrow_reportsTheLiveRadio);
     RUN_TEST(test_borrow_operatorEditMidBorrowIsCommitted);
     RUN_TEST(test_borrow_clampedTxPowerIsNotCommitted);
+    RUN_TEST(test_borrow_overrideClearedBeforeTheReprogramIsNotCommitted);
     RUN_TEST(test_borrow_channelRebuildKeepsTheHomeHash);
     exit(UNITY_END());
 }
