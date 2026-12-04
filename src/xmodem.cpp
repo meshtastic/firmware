@@ -340,6 +340,12 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
             sendControl(meshtastic_XModem_Control_ACK);
             break;
         }
+        // No transfer to a pack's name in progress (a repeated CAN, a CAN after the pack was refused): the file of that
+        // name is the installed pack, which stays
+        if (!isReceiving && graphics::FontPacks::isPackPath(filename)) {
+            sendControl(meshtastic_XModem_Control_ACK);
+            break;
+        }
 #endif
         sendControl(meshtastic_XModem_Control_ACK);
         spiLock->lock();

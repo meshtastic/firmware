@@ -254,6 +254,10 @@ void test_generateLines_cjk_kinsokuAtEveryWidth(void)
     for (int width = narrowest; width <= narrowest + 160; width += 3) {
         auto lines = generateLines(&d, "", text, width);
         TEST_ASSERT_EQUAL_STRING(text, joined(lines).c_str());
+        // Wrapped where it must be: the rules below are checked on real line starts and ends
+        assertAllFit(d, lines, width);
+        if (widthOf(d, text) > width)
+            TEST_ASSERT_TRUE(lines.size() > 1);
         for (size_t i = 1; i < lines.size(); ++i) {
             char msg[96];
             snprintf(msg, sizeof(msg), "width %d, line %u", width, (unsigned)i);

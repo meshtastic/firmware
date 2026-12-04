@@ -154,6 +154,13 @@ bool storeRead(void *ctx, uint32_t off, void *buf, uint32_t len)
     return false;
 }
 
+// A pack being checked before it's installed: its reads touch no lookup state (the check runs without the pack lock,
+// while the screen may be looking glyphs up)
+bool checkRead(void *ctx, uint32_t off, void *buf, uint32_t len)
+{
+    return static_cast<FontStore *>(ctx)->read(off, buf, len);
+}
+
 const char *resultName(fp_result r)
 {
     switch (r) {
@@ -421,7 +428,7 @@ fp_result checkPack(FontStore &store, const char *label)
 {
     fp_pack pack = {};
     const uint32_t start = millis();
-    fp_result r = fp_open(&pack, storeRead, &store, store.size());
+    fp_result r = fp_open(&pack, checkRead, &store, store.size());
     if (r == FP_OK)
         r = fp_verify(&pack);
     LOG_INFO("FontPacks: %s checked in %u ms: %s", label, (unsigned)(millis() - start), resultName(r));
@@ -482,8 +489,11 @@ bool beginReceive(const char *packPath)
     concurrency::LockGuard s(spiLock);
     if (!FSCom.exists(kFontDir))
         FSCom.mkdir(kFontDir);
-    if (FSCom.exists(rxPartPath))
-        FSCom.remove(rxPartPath);
+    // A partial file left over must go: opened for writing, some platforms append to it
+    if (FSCom.exists(rxPartPath) && !FSCom.remove(rxPartPath)) {
+        LOG_WARN("FontPacks: can't remove the old %s", rxPartPath);
+        return false;
+    }
     // The pack must not fill the filesystem the device itself needs. Measured once (it walks the filesystem); 0 where the
     // platform can't tell
     rxRoom = UINT32_MAX;

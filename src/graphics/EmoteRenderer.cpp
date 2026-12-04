@@ -54,6 +54,8 @@ size_t utf8CharLen(uint8_t c)
 
 uint32_t utf8CodePoint(const char *s, size_t len)
 {
+    if (len == 0)
+        return 0xFFFD;
     const uint8_t c = static_cast<uint8_t>(s[0]);
     const size_t n = utf8CharLen(c);
     if (n > len)
@@ -137,9 +139,15 @@ bool canBreakBetween(uint32_t prev, uint32_t next)
 // Bytes the UTF-8 char at s[pos] occupies, clamped to what actually remains. A truncated multi-byte
 // lead (e.g. a lone 0xF0) near the end otherwise makes a walker read past the buffer - the payload of
 // a TEXT message is opaque bytes, so such truncated sequences are attacker-reachable.
+// A character's bytes from s[pos]: one for a byte that doesn't start a whole, valid sequence, as the drawing consumes it
+// (measuring, wrapping and drawing step through a line alike)
 static inline size_t utf8CharLenClamped(const char *s, size_t pos, size_t len)
 {
-    return std::min(utf8CharLen(static_cast<uint8_t>(s[pos])), len - pos);
+    const size_t n = std::min(utf8CharLen(static_cast<uint8_t>(s[pos])), len - pos);
+    for (size_t k = 1; k < n; k++)
+        if ((static_cast<uint8_t>(s[pos + k]) & 0xC0) != 0x80)
+            return 1;
+    return n;
 }
 
 static inline bool isPossibleEmoteLead(uint8_t c)
@@ -198,6 +206,16 @@ static inline size_t ignorableModifierLenAt(const char *s, size_t pos, size_t le
     if (isSkinToneAt(s, pos, len))
         return 4;
     return 0;
+}
+
+// A modifier that is never drawn (variation selectors, skin tones, tags), for layout and drawing: the ones emote
+// matching ignores, and the others isInvisibleModifier knows (U+FE0E...), which have no glyph of their own
+static inline size_t invisibleLenAt(const char *s, size_t pos, size_t len)
+{
+    if (const size_t n = ignorableModifierLenAt(s, pos, len))
+        return n;
+    const size_t n = utf8CharLenClamped(s, pos, len);
+    return n > 1 && isInvisibleModifier(utf8CodePoint(s + pos, n)) ? n : 0;
 }
 
 const Emote *findEmoteByLabel(const char *label, const Emote *emoteSet, int emoteCount)
@@ -334,7 +352,7 @@ static LineMetrics analyzeLineInternal(OLEDDisplay *display, const char *line, s
             continue;
         }
 
-        const size_t skipLen = ignorableModifierLenAt(line, i, lineLen);
+        const size_t skipLen = invisibleLenAt(line, i, lineLen);
         if (skipLen) {
             i += skipLen;
             continue;
@@ -480,7 +498,7 @@ size_t truncateToWidth(OLEDDisplay *display, const char *line, char *out, size_t
         }
 
         if (advance == 0) {
-            const size_t skipLen = ignorableModifierLenAt(line, i, lineLen);
+            const size_t skipLen = invisibleLenAt(line, i, lineLen);
             if (skipLen) {
                 i += skipLen;
                 cut = i;
@@ -547,7 +565,7 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const char *line, 
             continue;
         }
 
-        const size_t skipLen = ignorableModifierLenAt(line, i, lineLen);
+        const size_t skipLen = invisibleLenAt(line, i, lineLen);
         if (skipLen) {
             i += skipLen;
             continue;
@@ -569,7 +587,7 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const char *line, 
             if (fauxBold && next + 1 < lineLen && line[next] == '*' && line[next + 1] == '*')
                 break;
 
-            if (ignorableModifierLenAt(line, next, lineLen))
+            if (invisibleLenAt(line, next, lineLen))
                 break;
 
             size_t nextMatchLen = 0;
