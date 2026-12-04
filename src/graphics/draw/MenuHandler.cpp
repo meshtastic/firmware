@@ -2559,14 +2559,30 @@ void menuHandler::vibrationMenu()
         else
             return;
 
-        if (!extNotify.alert_message_vibra && !extNotify.alert_bell_vibra && externalNotificationModule &&
-            externalNotificationModule->getExternal(1))
+        const bool vibraOn = extNotify.alert_message_vibra || extNotify.alert_bell_vibra;
+        if (!vibraOn && externalNotificationModule && externalNotificationModule->getExternal(1))
             externalNotificationModule->setExternalState(1, false);
+
+        bool needsReboot = false;
+        if (vibraOn && !extNotify.enabled) {
+            extNotify.enabled = true;
+            needsReboot = true;
+        }
+#ifdef PIN_VIBRATION
+        if (vibraOn && !extNotify.output_vibra) {
+            extNotify.output_vibra = PIN_VIBRATION;
+            needsReboot = true;
+        }
+#endif
         service->reloadConfig(SEGMENT_MODULECONFIG);
+        if (needsReboot) {
+            rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
+            return;
+        }
         menuQueue = VibrationMenu; // reopen so the new state is shown
         screen->runNow();
     };
-    bannerOptions.InitialSelected = 1;
+    bannerOptions.InitialSelected = 0;
     screen->showOverlayBanner(bannerOptions);
 }
 
