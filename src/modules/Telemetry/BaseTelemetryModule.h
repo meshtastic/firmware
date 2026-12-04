@@ -2,6 +2,9 @@
 
 #include "DebugConfiguration.h"
 #include "NodeDB.h"
+#include "TelemetrySleep.h"
+#include "Throttle.h"
+#include "UptimeClock.h"
 #include "configuration.h"
 #include "sleep.h"
 
@@ -42,4 +45,57 @@ class BaseTelemetryModule
     // While sleepOnNextExecution is pending, counts how often the deep sleep was postponed
     // because doPreflightSleep() vetoed it (e.g. radio still transmitting)
     uint32_t preflightSleepDeferrals = 0;
+
+    /// Time to this module's next mesh send, 0 while it is due
+    virtual uint32_t msUntilNextSend() { return UINT32_MAX; }
+
+    /// A module that sends from a power-saving SENSOR registers here at init, so another module's send does not
+    /// sleep the node while it is still due
+    void registerForSharedSleep()
+    {
+        uint8_t &count = sleepRegistryCount();
+        for (uint8_t i = 0; i < count; i++)
+            if (sleepRegistry()[i] == this)
+                return;
+        if (count < MAX_SLEEP_MODULES)
+            sleepRegistry()[count++] = this;
+    }
+
+    /**
+     * Call while a deep sleep is pending: true once no registered module is still due to send (or after
+     * TELEMETRY_SLEEP_MAX_WAIT_MS), with sleepMs set to the shortest time to a send. Otherwise the caller
+     * reschedules and asks again.
+     */
+    bool readyForSharedSleep(uint32_t ownIntervalMs, uint32_t &sleepMs)
+    {
+        const bool waitStarting = !sharedSleepWaitStartMs;
+        if (waitStarting)
+            sharedSleepWaitStartMs = Time::skipZero(Time::getMillis());
+        uint32_t untilSendMs[MAX_SLEEP_MODULES];
+        const uint8_t count = sleepRegistryCount();
+        for (uint8_t i = 0; i < count; i++)
+            untilSendMs[i] = sleepRegistry()[i]->msUntilNextSend();
+        if (!telemetrySleepDecision(untilSendMs, count, Throttle::hasElapsed(sharedSleepWaitStartMs, TELEMETRY_SLEEP_MAX_WAIT_MS),
+                                    ownIntervalMs, sleepMs)) {
+            if (waitStarting)
+                LOG_DEBUG("Deep sleep waits for another telemetry module to send");
+            return false;
+        }
+        sharedSleepWaitStartMs = 0;
+        return true;
+    }
+
+  private:
+    static constexpr uint8_t MAX_SLEEP_MODULES = 4; // Environment, Air Quality, Power, Health
+    static BaseTelemetryModule **sleepRegistry()
+    {
+        static BaseTelemetryModule *modules[MAX_SLEEP_MODULES] = {};
+        return modules;
+    }
+    static uint8_t &sleepRegistryCount()
+    {
+        static uint8_t count = 0;
+        return count;
+    }
+    uint32_t sharedSleepWaitStartMs = 0;
 };

@@ -1,0 +1,32 @@
+#pragma once
+
+#include <stdint.h>
+
+/// Longest a power-saving SENSOR stays awake for another telemetry module that is still due to send
+#define TELEMETRY_SLEEP_MAX_WAIT_MS 60000
+
+/**
+ * Deep sleep decision shared by the telemetry modules of a power-saving SENSOR, so one module's send does not sleep
+ * the node while another is still due.
+ * @param untilSendMs each module's time to its next mesh send, 0 while it is due
+ * @param maxWaitReached TELEMETRY_SLEEP_MAX_WAIT_MS has passed since the first module was ready to sleep
+ * @param fallbackMs sleep time when no module reports one
+ * @param sleepMs set to the shortest time to a send when this returns true
+ * @return true to sleep now
+ */
+inline bool telemetrySleepDecision(const uint32_t *untilSendMs, uint8_t count, bool maxWaitReached, uint32_t fallbackMs,
+                                   uint32_t &sleepMs)
+{
+    uint32_t shortest = UINT32_MAX;
+    bool anyDue = false;
+    for (uint8_t i = 0; i < count; i++) {
+        if (untilSendMs[i] == 0)
+            anyDue = true;
+        else if (untilSendMs[i] < shortest)
+            shortest = untilSendMs[i];
+    }
+    if (anyDue && !maxWaitReached)
+        return false;
+    sleepMs = shortest == UINT32_MAX ? fallbackMs : shortest;
+    return true;
+}

@@ -49,6 +49,7 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *p) override;
     virtual int32_t runOnce() override;
+    uint32_t msUntilNextSend() override;
     /** Called to get current Air Quality data
     @return true if it contains valid data
     */
