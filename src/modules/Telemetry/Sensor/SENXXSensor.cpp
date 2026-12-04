@@ -304,7 +304,6 @@ bool SENXXSensor::idle(bool checkState)
     // starting the measure mode
 
     if (checkState) {
-        // If the stabilisation period is not passed for a model with a VOC sensor, don't go to idle
         if (hasVOC) {
             // Get VOC state before going to idle mode
             vocValid = false;
@@ -317,11 +316,6 @@ bool SENXXSensor::idle(bool checkState)
                 if (now) {
                     vocTime = now;
                 }
-            }
-
-            // SEN54/55 keep the gas engine running in RHT/Gas-only mode, so only SEN6X waits for it to settle
-            if (isSen6xFamily() && !(vocStateStable() && vocValid)) {
-                return true;
             }
         }
         // Save state and prefs (on all models)
@@ -651,12 +645,6 @@ uint32_t SENXXSensor::wakeUpInternal()
     return SENXX_PM_WARMUP_MS_1;
 }
 
-bool SENXXSensor::vocStateStable()
-{
-    uint32_t sinceFirstMeasureStarted = (millis() - rhtGasMeasureStarted) / 1000;
-    return sinceFirstMeasureStarted > SENXX_VOC_STATE_WARMUP_S;
-}
-
 bool SENXXSensor::startCleaning()
 {
     // Note: we only should enter here if we have a valid RTC with at least
@@ -767,10 +755,10 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     // If reconcileTimeDependentState() just started a cleaning cycle, leave state as
     // SENXX_CLEANING - idle(false) would send SENXX_STOP_MEASUREMENT and clobber it
     // mid-cycle. pendingForReadyMs() will poll it to completion once the scheduler starts.
-    rhtGasMeasureStarted = millis();
+    warnGasInOneShot();
     if (state != SENXX_CLEANING) {
-        if (running == SENXX_MEASUREMENT && (!oneShotMode || (isSen6xFamily() && hasVOC))) {
-            // Continuous mode, or a SEN6X keeping its gas engine on: PM is already warm
+        if (running == SENXX_MEASUREMENT && !oneShotMode) {
+            // Continuous mode: PM is already warm
             state = SENXX_MEASUREMENT;
             pmMeasureStarted = millis() - SENXX_PM_WARMUP_MS_2;
         } else if (running == SENXX_RHTGAS_ONLY && oneShotMode) {
@@ -786,8 +774,12 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
 SENXXSensor::SENXXState SENXXSensor::runningMode()
 {
-    // Measured values are only readable while measuring; PM is unknown in RHT/Gas-only mode
-    if (!readValues()) {
+    // Measured values are only readable while measuring; PM is unknown in RHT/Gas-only mode. Retried, so a
+    // transient I2C error does not reset a running sensor
+    bool read = false;
+    for (uint8_t attempt = 0; attempt < 3 && !(read = readValues()); attempt++)
+        delay(20);
+    if (!read) {
         return SENXX_IDLE;
     }
     if (senxxmeasurement.pM2p5 != UINT16_MAX) {
@@ -1450,6 +1442,15 @@ void SENXXSensor::setMode(bool setOneShot)
 {
     oneShotMode = setOneShot;
     LOG_INFO("%s: %s mode", sensorName, oneShotMode ? "One shot" : "Continuous");
+    warnGasInOneShot();
+}
+
+void SENXXSensor::warnGasInOneShot()
+{
+    // SEN6X has no RHT/Gas-only mode: stopping it between reads restarts the VOC/NOx algorithms
+    if (isSen6xFamily() && hasVOC && oneShotMode)
+        LOG_WARN("%s: one-shot mode stops the sensor between reads, VOC/NOx are not reported. Use continuous mode for them",
+                 sensorName);
 }
 
 AdminMessageHandleResult SENXXSensor::handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,

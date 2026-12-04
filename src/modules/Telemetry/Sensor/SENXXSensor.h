@@ -41,13 +41,6 @@ Time after which the co2 sensor in some SEN6X variants give stable data
 #define SENXX_VOC_VALID_TIME 600
 #define SENXX_VOC_VALID_DATE 1514764800
 
-/*
-Time after which a SEN6X with VOC can stop, as the warmup period has passed (it needs
-to recover the state each time). SEN54/55 go to RHT/Gas-only mode instead, which keeps
-the gas engine running.
-Note: for Testing 5' is enough. Sensirion recommends 1h
-*/
-#define SENXX_VOC_STATE_WARMUP_S 3600
 #define SENXX_VOC_STATE_BUFFER_SIZE 8
 
 /* Sensirion recommends taking a reading after 15 seconds,
@@ -215,6 +208,7 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     // Recommendation: if it has VOC / NOx, suggest NOT to use oneShot mode
     bool oneShotMode = true;
     void setMode(bool setOneShot);
+    void warnGasInOneShot();
     bool vocStateValid();
 
     // Tracks getRTCQuality() across calls so we can notice the moment a real clock
@@ -265,7 +259,6 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     // quality improves mid-session (see checkRTCQualityImproved()), which would corrupt
     // these short elapsed-time computations. millis() is immune to that and wraps only every ~49 days.
     uint32_t pmMeasureStarted = 0;
-    uint32_t rhtGasMeasureStarted = 0;
     uint32_t lastDataPoll = 0;
     // PN4.0 threshold check of the current measurement: done, and the cumulative value it read
     bool pnThresholdPolled = false;
@@ -300,7 +293,6 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
 
     bool vocStateFromSensor();
     bool vocStateToSensor();
-    bool vocStateStable();
     uint32_t pendingPollMs(uint32_t now);
     bool vocStateRecent(uint32_t now);
 
