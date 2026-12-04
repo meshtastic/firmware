@@ -641,6 +641,12 @@ int CannedMessageModule::handleInputEvent(const InputEvent *event)
 void CannedMessageModule::updateState(cannedMessageModuleRunState newState, bool shouldRequestFocus)
 {
     runState = newState;
+    // Leaving the compose screen (sent, timed out, cancelled): strokes typed stay behind, or the next message would start
+    // with them
+#if HAS_STROKE_INPUT
+    if (runState != CANNED_MESSAGE_RUN_STATE_FREETEXT)
+        graphics::StrokeInput::reset();
+#endif
     if (inputBroker) {
         if (runState == CANNED_MESSAGE_RUN_STATE_FREETEXT) {
             inputBroker->menuMode =

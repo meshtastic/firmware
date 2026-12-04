@@ -694,10 +694,11 @@ bool receive(const uint8_t *data, uint32_t len)
 bool endReceive()
 {
     bool ok = false;
-    // The dictionary in use is closed before it's replaced (StrokeInput opens it again); not under the pack lock, which
-    // its reads take
+    // The dictionary in use is closed before it's replaced, and again once it is (the keyboard may have opened the old
+    // one meanwhile): StrokeInput then opens the new one. Not under the pack lock, which its reads take
 #if HAS_STROKE_INPUT
-    if (rx != Rx::None && strcmp(rxPackPath, kStrokeDictPath) == 0)
+    const bool dictionary = rx != Rx::None && strcmp(rxPackPath, kStrokeDictPath) == 0;
+    if (dictionary)
         StrokeInput::close();
 #endif
     if (rx == Rx::Slot) {
@@ -711,6 +712,10 @@ bool endReceive()
         ok = installFile();
     }
     rx = Rx::None;
+#if HAS_STROKE_INPUT
+    if (dictionary)
+        StrokeInput::close();
+#endif
     return ok;
 }
 
@@ -750,6 +755,10 @@ bool remove(const char *packPath)
             ok = FSCom.remove(packPath) || ok;
     }
     LOG_INFO("FontPacks: %s %s", packPath, ok ? "removed" : "not found");
+#if HAS_STROKE_INPUT
+    if (strcmp(packPath, kStrokeDictPath) == 0)
+        StrokeInput::close(); // again: the keyboard may have opened it meanwhile
+#endif
     return ok;
 }
 

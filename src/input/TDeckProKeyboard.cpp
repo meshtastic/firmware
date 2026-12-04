@@ -13,6 +13,14 @@ static constexpr uint32_t POP_GAP_US = 2000;
 
 using Key = TCA8418KeyboardBase::TCA8418Key;
 
+// Alt+Space switches the input mode where the font packs bring some; elsewhere it types a space, as before
+#include "graphics/fontpack/FontPacks.h"
+#if HAS_FONTPACKS
+#define ALT_SPACE Key::STROKE_MODE
+#else
+#define ALT_SPACE 0x00
+#endif
+
 static constexpr uint32_t MODIFIER_TIMEOUT_MS = 1500;
 
 static constexpr unsigned char TDeckProTapMap[_TCA8418_NUM_KEYS][4] = {
@@ -48,7 +56,7 @@ static constexpr unsigned char TDeckProTapMap[_TCA8418_NUM_KEYS][4] = {
     {0x00, 0x00, 0x00}, // Ent, $, m, n, b, v, c, x, z, alt
     {0x00, 0x00, 0x00},
     {0x00, 0x00, 0x00},
-    {0x20, 0x00, 0x00, Key::STROKE_MODE}, // Alt+Space: switch the input mode
+    {0x20, 0x00, 0x00, ALT_SPACE}, // Alt+Space: switch the input mode
     {0x00, 0x00, '0'},
     {0x00, 0x00, 0x00} // R_Shift, sym, space, mic, L_Shift
 };

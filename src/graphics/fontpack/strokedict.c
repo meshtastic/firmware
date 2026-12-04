@@ -338,12 +338,14 @@ int sd_lookup(const sd_dict *dict, const uint8_t *strokes, int n, int skip, uint
     uint32_t off = 0;
     if (fixed > 0 && !first_at_or_after(dict, &s, strokes, fixed, &off))
         return 0;
-    candidate best[SD_MAX_CANDIDATES];
+    candidate best[SD_MAX_CANDIDATES] = {{0}};
     int count = 0, limit = skip + max;
     uint32_t found = 0;
     while (off < dict->entries_size) {
         entry e;
-        if (!scan_entry(&s, off, &e) || compare(&e, strokes, fixed) != 0)
+        if (!scan_entry(&s, off, &e))
+            return 0; // a read error or a damaged entry: no candidates, rather than some of them
+        if (compare(&e, strokes, fixed) != 0)
             break;
         if (matches(&e, strokes, n)) {
             found++;
