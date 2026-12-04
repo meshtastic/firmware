@@ -89,9 +89,12 @@ size_t usedFsBytes()
 
 struct Pack {
     std::unique_ptr<FontStore> store; // the pack's file
-    fp_pack pack;
+    fp_pack pack = {};
     uint8_t *metrics = nullptr; // the pack's metrics table in RAM, when small enough
     uint8_t *index = nullptr;   // the pack's lookup index in RAM, when small enough
+    Pack() = default;
+    Pack(const Pack &) = delete; // it owns metrics and index
+    Pack &operator=(const Pack &) = delete;
     ~Pack()
     {
         free(metrics);
@@ -213,6 +216,37 @@ void addPack(std::unique_ptr<FontStore> store, const char *label)
     packs[packCount++] = std::move(p);
 }
 
+// A pack's file name as listed, kept for its path: "/fonts/" and the name fit the 64-byte paths
+constexpr size_t kListedName = 56;
+
+/// The names of the packs in kFontDir (bare, ".mfp"), up to max of them; the folder is walked to its end, its other files
+/// taking no room. The count found, which can be more than max. spiLock held
+int listPacks(char (*names)[kListedName + 1], int max)
+{
+    int found = 0;
+    File dir = FSCom.open(kFontDir, FILE_O_READ);
+    if (!dir)
+        return 0;
+    if (!dir.isDirectory()) {
+        dir.close();
+        return 0;
+    }
+    // name()[0]: the Adafruit LittleFS nrf52 glue can return an entry with an empty name at the end (see getFiles)
+    for (File file = dir.openNextFile(); file && file.name()[0]; file = dir.openNextFile()) {
+        // ESP32 lists full paths, the other platforms bare names
+        const char *slash = strrchr(file.name(), '/');
+        const char *name = slash ? slash + 1 : file.name();
+        if (!file.isDirectory() && endsWith(name, ".mfp") && strlen(name) <= kListedName) {
+            if (found < max)
+                snprintf(names[found], kListedName + 1, "%s", name);
+            found++;
+        }
+        file.close();
+    }
+    dir.close();
+    return found;
+}
+
 /// Pack lock held
 void loadPacks()
 {
@@ -222,21 +256,21 @@ void loadPacks()
     free(cache);
     cache = nullptr;
 
-    std::vector<meshtastic_FileInfo> files;
+    // More names than packs: a pack that can't be opened leaves its place to the next
+    constexpr int kMaxListed = FONTPACK_MAX_PACKS * 2;
+    char names[kMaxListed][kListedName + 1];
+    int listed;
     {
         concurrency::LockGuard g(spiLock);
         if (!FSCom.exists(kFontDir))
             FSCom.mkdir(kFontDir);
-        files = getFiles(kFontDir, 0, FONTPACK_MAX_PACKS * 2);
+        listed = listPacks(names, kMaxListed);
     }
-    for (const auto &info : files) {
-        // ESP32 lists full paths, the other platforms bare names
-        const char *slash = strrchr(info.file_name, '/');
-        const char *name = slash ? slash + 1 : info.file_name;
-        if (!endsWith(name, ".mfp"))
-            continue;
+    if (listed > kMaxListed)
+        LOG_WARN("FontPacks: %d packs in %s, the first %d looked at", listed, kFontDir, kMaxListed);
+    for (int i = 0; i < listed && i < kMaxListed; i++) {
         char path[64];
-        snprintf(path, sizeof(path), "%s/%s", kFontDir, name);
+        snprintf(path, sizeof(path), "%s/%s", kFontDir, names[i]);
         std::unique_ptr<FileFontStore> store(new FileFontStore());
         if (!store->open(path)) {
             LOG_WARN("FontPacks: can't open %s", path);
@@ -249,6 +283,7 @@ void loadPacks()
         LOG_DEBUG("FontPacks: none installed");
         return;
     }
+    static_assert(FONTPACK_CACHE_SIZE >= 2 && FONTPACK_CACHE_SIZE_PSRAM >= 2, "the glyph cache's sets hold two entries");
     int entries = FONTPACK_CACHE_SIZE;
 #if defined(ARCH_ESP32) && defined(BOARD_HAS_PSRAM)
     entries = FONTPACK_CACHE_SIZE_PSRAM;
@@ -354,7 +389,20 @@ bool isPackPath(const char *path)
 {
     const size_t n = strlen(kFontDir);
     return path && strncmp(path, kFontDir, n) == 0 && path[n] == '/' && !strchr(path + n + 1, '/') &&
-           endsWith(path + n + 1, ".mfp") && strlen(path + n + 1) > 4;
+           endsWith(path + n + 1, ".mfp") && strlen(path + n + 1) > 4 && strlen(path + n + 1) <= kMaxPackName;
+}
+
+bool isInFontDir(const char *path)
+{
+    if (!path)
+        return false;
+    // The first component that isn't empty or ".": "//fonts", "/./fonts/x" are the pack folder too
+    const char *p = path;
+    while (*p == '/' || (p[0] == '.' && (p[1] == '/' || p[1] == '\0')))
+        p += *p == '/' ? 1 : 1 + (p[1] == '/');
+    const char *dir = kFontDir + 1; // without its '/'
+    const size_t n = strlen(dir);
+    return strncmp(p, dir, n) == 0 && (p[n] == '/' || p[n] == '\0');
 }
 
 namespace
@@ -371,7 +419,7 @@ uint32_t rxRoom = UINT32_MAX; // the bytes the pack may take (free space minus t
 /// Checks the pack in a store (structure and CRC)
 fp_result checkPack(FontStore &store, const char *label)
 {
-    fp_pack pack;
+    fp_pack pack = {};
     const uint32_t start = millis();
     fp_result r = fp_open(&pack, storeRead, &store, store.size());
     if (r == FP_OK)
@@ -396,17 +444,30 @@ bool installFile()
             return false;
         }
     }
-    // Close the packs (one may be the pack being replaced), then put the new one in place
+    // Close the packs (one may be the pack being replaced), then put the new one in place. LittleFS's rename replaces the
+    // pack in one step; where a rename can't replace a file, the old pack is kept aside until the new one is in place
     concurrency::LockGuard g(&packLock());
     closePacks();
     bool ok;
     {
         concurrency::LockGuard s(spiLock);
-        if (FSCom.exists(rxPackPath))
-            FSCom.remove(rxPackPath);
         ok = FSCom.rename(rxPartPath, rxPackPath);
+        if (!ok && FSCom.exists(rxPackPath)) {
+            char oldPath[sizeof(rxPackPath) + 4];
+            snprintf(oldPath, sizeof(oldPath), "%s.old", rxPackPath);
+            FSCom.remove(oldPath);
+            if (FSCom.rename(rxPackPath, oldPath)) {
+                ok = FSCom.rename(rxPartPath, rxPackPath);
+                if (ok)
+                    FSCom.remove(oldPath);
+                else
+                    FSCom.rename(oldPath, rxPackPath); // the old pack back
+            }
+        }
+        if (!ok)
+            FSCom.remove(rxPartPath);
     }
-    LOG_INFO("FontPacks: %s %s", rxPackPath, ok ? "installed" : "not installed (rename failed)");
+    LOG_INFO("FontPacks: %s %s", rxPackPath, ok ? "installed" : "not installed (rename failed, the old pack kept)");
     return ok;
 }
 
@@ -506,22 +567,27 @@ int removeAll()
     int removed = 0;
     {
         concurrency::LockGuard s(spiLock);
-        if (FSCom.exists(kFontDir)) {
-            std::vector<meshtastic_FileInfo> files = getFiles(kFontDir, 0, FONTPACK_MAX_PACKS * 2);
-            for (const auto &info : files) {
-                // ESP32 lists full paths, the other platforms bare names
-                const char *slash = strrchr(info.file_name, '/');
-                const char *name = slash ? slash + 1 : info.file_name;
-                if (!endsWith(name, ".mfp"))
-                    continue;
+        // A few names at a time, until none is left (or none of them can be removed)
+        constexpr int kBatch = 4;
+        char names[kBatch][kListedName + 1];
+        for (;;) {
+            const int listed = listPacks(names, kBatch);
+            int removedNow = 0;
+            for (int i = 0; i < listed && i < kBatch; i++) {
                 char path[64];
-                snprintf(path, sizeof(path), "%s/%s", kFontDir, name);
+                snprintf(path, sizeof(path), "%s/%s", kFontDir, names[i]);
                 if (FSCom.remove(path))
-                    removed++;
+                    removedNow++;
+            }
+            removed += removedNow;
+            if (listed <= kBatch || removedNow == 0) {
+                if (listed > removedNow)
+                    LOG_WARN("FontPacks: %d packs could not be removed", listed - removedNow);
+                break;
             }
         }
     }
-    LOG_INFO("FontPacks: all packs removed (%d)", removed);
+    LOG_INFO("FontPacks: %d packs removed", removed);
     return removed;
 }
 

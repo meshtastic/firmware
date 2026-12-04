@@ -1,5 +1,14 @@
-// The font pack reader (graphics/fontpack/fontpack.c): a pack's glyphs are found and read, and a damaged or hostile pack
-// is refused or gives missing glyphs, never a read outside the pack.
+// The font pack reader in src/graphics/fontpack/fontpack.c: fp_open and fp_verify (a pack's header, tables and CRC),
+// fp_find (a code point's glyph, through the ranges or the lookup index of fp_load_index), fp_read_bitmap, and
+// fp_utf8_next (the UTF-8 decoding the renderers share).
+//
+// Why: a pack is a file received over the air or the phone API, and the reader runs on the screen thread with no
+// memory protection. A pack's glyphs must be found and drawn as they were made, and a damaged or hostile pack must be
+// refused, or give missing glyphs (a box), never a read outside the pack or a crash.
+//
+// Regressions guarded: a lookup reading past a table's declared length; a damaged pack (truncated, a bad CRC, offsets
+// out of range) accepted; the metrics table or the lookup index in RAM giving other glyphs than the pack itself;
+// malformed UTF-8 decoded into more or fewer characters than its bytes hold.
 
 #include "TestUtil.h"
 #include "configuration.h"

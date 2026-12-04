@@ -177,6 +177,9 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
         }
         if ((xmodemPacket.seq == 0) && !isReceiving && !isTransmitting) {
             // NULL packet has the destination filename
+#if HAS_FONTPACKS
+            packResult = PACK_NONE;
+#endif
             strncpy(filename, (const char *)xmodemPacket.buffer.bytes, sizeof(filename) - 1);
             filename[sizeof(filename) - 1] = '\0';
 
@@ -187,6 +190,15 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
                 sendControl(meshtastic_XModem_Control_NAK);
                 break;
             }
+#if HAS_FONTPACKS
+            // The pack folder takes packs only, by their plain names: "/fonts//x.mfp" or "/fonts/./x.mfp" would reach
+            // the same file without the pack checks
+            if (graphics::FontPacks::isInFontDir(filename) && !graphics::FontPacks::isPackPath(filename)) {
+                LOG_WARN("XModem: %s is not a font pack name", filename);
+                sendControl(meshtastic_XModem_Control_NAK);
+                break;
+            }
+#endif
 
 #if HAS_FONTPACKS
             // A font pack goes to FontPacks: a partial file, checked and installed at the end
@@ -303,7 +315,10 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
             // The pack is checked and installed (in place of the one in use) before the transfer is acknowledged
             isReceivingPack = false;
             isReceiving = false;
-            sendControl(graphics::FontPacks::endReceive() ? meshtastic_XModem_Control_ACK : meshtastic_XModem_Control_NAK);
+            packResult = graphics::FontPacks::endReceive() ? PACK_INSTALLED : PACK_REJECTED;
+        }
+        if (packResult != PACK_NONE) {
+            sendControl(packResult == PACK_INSTALLED ? meshtastic_XModem_Control_ACK : meshtastic_XModem_Control_NAK);
             break;
         }
 #endif
@@ -317,6 +332,7 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
     case meshtastic_XModem_Control_CAN:
         // Cancel transmission and remove file
 #if HAS_FONTPACKS
+        packResult = PACK_NONE;
         if (isReceivingPack) {
             graphics::FontPacks::abortReceive();
             isReceivingPack = false;

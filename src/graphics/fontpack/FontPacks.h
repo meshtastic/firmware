@@ -37,8 +37,14 @@ void reload();
 /// Asks for a reload at the next use of the packs, from any thread
 void requestReload();
 
-/// True for a path where a pack is installed: kFontDir/<name>.mfp
+/// The longest pack file name, ".mfp" included: it fits the paths the packs are opened by
+constexpr size_t kMaxPackName = 48;
+
+/// True for a path where a pack is installed: kFontDir/<name>.mfp, the name at most kMaxPackName bytes
 bool isPackPath(const char *path);
+
+/// True for a path in kFontDir, or kFontDir itself, however written ("/fonts/x", "//fonts/./x")
+bool isInFontDir(const char *path);
 
 /// Starts receiving a pack for packPath (a file transfer) into a partial file. False: refused
 bool beginReceive(const char *packPath);
