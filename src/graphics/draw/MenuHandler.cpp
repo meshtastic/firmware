@@ -2516,7 +2516,7 @@ void menuHandler::notificationsMenu()
             menuQueue = BuzzerModeMenuPicker;
             screen->runNow();
         } else if (selected == Vibration) {
-            menuQueue = VibrationToggleMenu;
+            menuQueue = VibrationMenu;
             screen->runNow();
         } else if (selected == Back) {
             menuQueue = SystemBaseMenu;
@@ -2526,31 +2526,47 @@ void menuHandler::notificationsMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
-void menuHandler::vibrationToggleMenu()
+void menuHandler::vibrationMenu()
 {
-    static const char *optionsArray[] = {"Back", "Enabled", "Disabled"};
-    auto &extNotify = moduleConfig.external_notification;
+    enum optionsNumbers { Back, AlertMessage, AlertBell, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back"};
+    static int optionsEnumArray[enumEnd] = {Back};
+    const auto &extNotify = moduleConfig.external_notification;
+    int options = 1;
+
+    optionsArray[options] = extNotify.alert_message_vibra ? "Message: On" : "Message: Off";
+    optionsEnumArray[options++] = AlertMessage;
+
+    optionsArray[options] = extNotify.alert_bell_vibra ? "Bell: On" : "Bell: Off";
+    optionsEnumArray[options++] = AlertBell;
+
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Vibration";
     bannerOptions.optionsArrayPtr = optionsArray;
-    bannerOptions.optionsCount = 3;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    bannerOptions.optionsCount = options;
     bannerOptions.bannerCallback = [](int selected) -> void {
-        if (selected == 0) {
+        if (selected == Back) {
             menuQueue = NotificationsMenu;
             screen->runNow();
             return;
         }
-        const bool enable = selected == 1;
         auto &extNotify = moduleConfig.external_notification;
-        if (extNotify.alert_message_vibra == enable && extNotify.alert_bell_vibra == enable)
+        if (selected == AlertMessage)
+            extNotify.alert_message_vibra = !extNotify.alert_message_vibra;
+        else if (selected == AlertBell)
+            extNotify.alert_bell_vibra = !extNotify.alert_bell_vibra;
+        else
             return;
-        extNotify.alert_message_vibra = enable;
-        extNotify.alert_bell_vibra = enable;
-        if (!enable && externalNotificationModule && externalNotificationModule->getExternal(1))
+
+        if (!extNotify.alert_message_vibra && !extNotify.alert_bell_vibra && externalNotificationModule &&
+            externalNotificationModule->getExternal(1))
             externalNotificationModule->setExternalState(1, false);
         service->reloadConfig(SEGMENT_MODULECONFIG);
+        menuQueue = VibrationMenu; // reopen so the new state is shown
+        screen->runNow();
     };
-    bannerOptions.InitialSelected = (extNotify.alert_message_vibra || extNotify.alert_bell_vibra) ? 1 : 2;
+    bannerOptions.InitialSelected = 1;
     screen->showOverlayBanner(bannerOptions);
 }
 
@@ -3586,8 +3602,8 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case NotificationsMenu:
         notificationsMenu();
         break;
-    case VibrationToggleMenu:
-        vibrationToggleMenu();
+    case VibrationMenu:
+        vibrationMenu();
         break;
     case MuiPicker:
         switchToMUIMenu();

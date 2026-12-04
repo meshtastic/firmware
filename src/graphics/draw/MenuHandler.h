@@ -32,7 +32,7 @@ class menuHandler
         ResetNodeDbMenu,
         BuzzerModeMenuPicker,
         NotificationsMenu,
-        VibrationToggleMenu,
+        VibrationMenu,
         MuiPicker,
         BrightnessPicker,
         RebootMenu,
@@ -115,7 +115,7 @@ class menuHandler
     static void GPSPositionBroadcastMenu();
     static void BuzzerModeMenu();
     static void notificationsMenu();
-    static void vibrationToggleMenu();
+    static void vibrationMenu();
     static void switchToMUIMenu();
     static void nodeListMenu();
     static void radarBearingsMenu();
