@@ -1,0 +1,4 @@
+# FAULT: a MAX31865 section with no spidev. Expect an ERROR that meshtasticd cannot reach it, and
+# exit 1.
+MAX31865:
+  Wires: 3

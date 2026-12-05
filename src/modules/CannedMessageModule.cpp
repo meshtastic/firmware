@@ -26,6 +26,7 @@
 #include "main.h" // for cardkb_found
 #include "mesh/generated/meshtastic/cannedmessages.pb.h"
 #include "modules/AdminModule.h"
+#include "modules/AtakPluginModule.h"
 #include "modules/ExternalNotificationModule.h" // for buzzer control
 extern MessageStore messageStore;
 #if HAS_TRACKBALL
@@ -46,6 +47,7 @@ extern MessageStore messageStore;
 
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
+#include <climits>
 
 // Remove Canned message screen if no action is taken for some milliseconds
 #define INACTIVATE_AFTER_MS 20000
@@ -85,8 +87,31 @@ CannedMessageModule::CannedMessageModule()
     }
 }
 
+// TAK_TRACKER sends channel broadcasts only
+static bool allowsDirectMessages()
+{
+    return config.device.role != meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
+}
+
+static const char *const NO_DMS_BANNER = "No DMs in TAK Tracker mode";
+
+static bool refusesDirectMessage(NodeNum dest)
+{
+    if (isBroadcast(dest) || allowsDirectMessages())
+        return false;
+    LOG_WARN("No DMs in TAK Tracker mode, not sending to 0x%08x", dest);
+    return true;
+}
+
 void CannedMessageModule::LaunchWithDestination(NodeNum newDest, uint8_t newChannel)
 {
+    if (refusesDirectMessage(newDest == 0 ? NODENUM_BROADCAST : newDest)) {
+        // Shown from runOnce(): a menu banner callback clears any banner raised now
+        pendingDmRefusal = true;
+        setIntervalFromNow(0);
+        return;
+    }
+
     // Do NOT override explicit broadcast replies
 
     if (newDest == 0) {
@@ -176,6 +201,12 @@ bool CannedMessageModule::showOnScreenKeyboard()
 
 void CannedMessageModule::LaunchFreetextWithDestination(NodeNum newDest, uint8_t newChannel)
 {
+    if (refusesDirectMessage(newDest == 0 ? NODENUM_BROADCAST : newDest)) {
+        pendingDmRefusal = true;
+        setIntervalFromNow(0);
+        return;
+    }
+
     // Do NOT override explicit broadcast replies
 
     if (newDest == 0) {
@@ -208,6 +239,13 @@ void CannedMessageModule::LaunchFreetextWithDestination(NodeNum newDest, uint8_t
     notifyObservers(&e);
 
     LOG_TRACE("[CannedMessage] LaunchFreetextWithDestination dest=0x%08x ch=%d", dest, channel);
+}
+
+// Whether sendText PKC-encrypts a message to dest
+static bool sendsAsPki(NodeNum dest)
+{
+    const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(dest);
+    return node && node->num != nodeDB->getNodeNum() && nodeInfoLiteHasUser(node) && node->public_key.size == 32;
 }
 
 static bool returnToCannedList = false;
@@ -335,7 +373,7 @@ void CannedMessageModule::updateDestinationSelectionList()
     // Preallocate space to reduce reallocation
     this->filteredNodes.reserve(numMeshNodes);
 
-    for (size_t i = 0; i < numMeshNodes; ++i) {
+    for (size_t i = 0; allowsDirectMessages() && i < numMeshNodes; ++i) {
         meshtastic_NodeInfoLite *node = nodeDB->getMeshNodeByIndex(i);
         if (!node || node->num == myNodeNum || !nodeInfoLiteHasUser(node) || node->public_key.size != 32)
             continue;
@@ -407,10 +445,39 @@ static size_t firstWrappedTokenLen(const char *text)
     return graphics::EmoteRenderer::utf8CharLen(static_cast<uint8_t>(text[0]));
 }
 
-static void drawWrappedEmoteText(OLEDDisplay *display, int x, int y, const char *text, int maxWidth, int minimumRowHeight,
-                                 int emoteSpacing = 2)
+// Freetext edits and cursor moves go by whole characters and emotes, so the cursor never lands inside one
+static size_t nextTokenBoundary(const String &text, size_t from)
 {
-    // Wrap onto multiple rows without splitting emotes.
+    const size_t len = text.length();
+    if (from >= len)
+        return len;
+    return from + std::min(std::max<size_t>(firstWrappedTokenLen(text.c_str() + from), 1), len - from);
+}
+
+// The last character or emote boundary before index (0 at the start)
+static size_t prevTokenBoundary(const String &text, size_t index)
+{
+    size_t boundary = 0;
+    for (size_t i = 0; i < index && i < text.length(); i = nextTokenBoundary(text, i))
+        boundary = i;
+    return boundary;
+}
+
+// The first character or emote boundary after index (the end of text at most)
+static size_t nextTokenBoundaryAfter(const String &text, size_t index)
+{
+    size_t i = 0;
+    while (i <= index && i < text.length())
+        i = nextTokenBoundary(text, i);
+    return i;
+}
+
+// Wrap text onto rows without splitting emotes, calling onLine(offset, line, rowY, rowHeight) for each row: line is the
+// row's text, which starts at text[offset]. drawWrappedEmoteText() draws these rows; freetextIndexAt() hit-tests them.
+template <typename OnLine>
+static void layoutWrappedEmoteText(OLEDDisplay *display, int y, const char *text, int maxWidth, int minimumRowHeight,
+                                   int emoteSpacing, OnLine onLine)
+{
     if (!display || !text || maxWidth <= 0)
         return;
 
@@ -450,7 +517,7 @@ static void drawWrappedEmoteText(OLEDDisplay *display, int x, int y, const char 
 
         if (lineBuffer[0]) {
             const int rowHeight = getRowHeightForEmoteText(lineBuffer, minimumRowHeight, emoteSpacing);
-            drawCenteredEmoteText(display, x, yCursor, rowHeight, lineBuffer, emoteSpacing);
+            onLine(offset, static_cast<const char *>(lineBuffer), yCursor, rowHeight);
             yCursor += rowHeight;
         }
 
@@ -458,6 +525,15 @@ static void drawWrappedEmoteText(OLEDDisplay *display, int x, int y, const char 
         while (offset < textLen && text[offset] == ' ')
             ++offset;
     }
+}
+
+static void drawWrappedEmoteText(OLEDDisplay *display, int x, int y, const char *text, int maxWidth, int minimumRowHeight,
+                                 int emoteSpacing = 2)
+{
+    layoutWrappedEmoteText(display, y, text, maxWidth, minimumRowHeight, emoteSpacing,
+                           [&](size_t, const char *line, int rowY, int rowHeight) {
+                               drawCenteredEmoteText(display, x, rowY, rowHeight, line, emoteSpacing);
+                           });
 }
 /**
  * Main input event dispatcher for CannedMessageModule.
@@ -922,6 +998,19 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
         }
         return true;
     }
+#if HAS_TOUCHSCREEN && !defined(USE_VIRTUAL_KEYBOARD)
+    // Tap in the text: move the cursor to the tapped character. Long press still sends.
+    if (event->inputEvent == INPUT_BROKER_USER_PRESS && event->source && strcmp(event->source, "touchscreen1") == 0 && screen) {
+        cursor = freetextIndexAt(screen->getDisplayDevice(), event->touchX, event->touchY);
+        lastTouchMillis = millis();
+        requestFocus();
+        UIFrameEvent e;
+        e.action = UIFrameEvent::Action::REDRAW_ONLY;
+        notifyObservers(&e);
+        return true;
+    }
+#endif
+
     // Confirm select (Enter)
     bool isSelect = isSelectEvent(event);
     if (isSelect) {
@@ -938,6 +1027,17 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
         updateState(CANNED_MESSAGE_RUN_STATE_ACTION_SELECT);
         lastTouchMillis = millis();
         runOnce();
+        return true;
+    }
+
+    // Delete the word before the cursor (a held Backspace); consumed even when empty, so a long hold can't close the editor
+    if (event->kbchar == INPUT_BROKER_MSG_DELETE_WORD) {
+        if (this->freetext.length() > 0) {
+            payload = INPUT_BROKER_MSG_DELETE_WORD;
+            lastTouchMillis = millis();
+            requestFocus();
+            runOnce();
+        }
         return true;
     }
 
@@ -1063,6 +1163,12 @@ int CannedMessageModule::handleEmotePickerInput(const InputEvent *event)
 
 void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const char *message, bool wantReplies)
 {
+    if (refusesDirectMessage(dest)) {
+        if (screen)
+            screen->showSimpleBanner(NO_DMS_BANNER, 2000);
+        return;
+    }
+
     lastDest = dest;
     lastChannel = channel;
     lastDestSet = true;
@@ -1075,40 +1181,42 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
     p->want_ack = true;
     p->decoded.dest = dest; // Mirror picker: NODENUM_BROADCAST or node->num
 
-    this->lastSentNode = dest;
-    this->incoming = dest;
-
-    // Manually find the node by number to check PKI capability
-    meshtastic_NodeInfoLite *node = nullptr;
-    size_t numMeshNodes = nodeDB->getNumMeshNodes();
-    for (size_t i = 0; i < numMeshNodes; ++i) {
-        meshtastic_NodeInfoLite *n = nodeDB->getMeshNodeByIndex(i);
-        if (n && n->num == dest) {
-            node = n;
-            break;
-        }
-    }
-
-    NodeNum myNodeNum = nodeDB->getNodeNum();
-    if (node && node->num != myNodeNum && nodeInfoLiteHasUser(node) && node->public_key.size == 32) {
+    if (sendsAsPki(dest)) {
         p->pki_encrypted = true;
         p->channel = 0; // force PKI
     }
 
-    // Track this packet’s request ID for matching ACKs
-    this->lastRequestId = p->id;
+    // What history records: all of the text, unless GeoChat had to cut it
+    size_t textLen = strlen(message);
 
-    // Copy payload, never past its buffer
-    size_t copyLen = strlen(message);
-    if (copyLen > sizeof(p->decoded.payload.bytes))
-        copyLen = sizeof(p->decoded.payload.bytes);
-    p->decoded.payload.size = copyLen;
-    memcpy(p->decoded.payload.bytes, message, p->decoded.payload.size);
+#if !MESHTASTIC_EXCLUDE_ATAK
+    // GeoChat carries the text alone, so send_bell doesn't apply to it
+    if (AtakPluginModule::sendsTextAsGeoChat()) {
+        if (!AtakPluginModule::setGeoChatPayload(p, message, textLen, &textLen)) {
+            packetPool.release(p);
+            return;
+        }
+    } else
+#endif
+    {
+        // Copy payload, never past its buffer
+        size_t copyLen = textLen;
+        if (copyLen > sizeof(p->decoded.payload.bytes))
+            copyLen = sizeof(p->decoded.payload.bytes);
+        p->decoded.payload.size = copyLen;
+        memcpy(p->decoded.payload.bytes, message, p->decoded.payload.size);
 
-    if (moduleConfig.canned_message.send_bell && p->decoded.payload.size + 1 < meshtastic_Constants_DATA_PAYLOAD_LEN) {
-        p->decoded.payload.bytes[p->decoded.payload.size++] = 7;
-        p->decoded.payload.bytes[p->decoded.payload.size] = '\0';
+        if (moduleConfig.canned_message.send_bell && p->decoded.payload.size + 1 < meshtastic_Constants_DATA_PAYLOAD_LEN) {
+            p->decoded.payload.bytes[p->decoded.payload.size++] = 7;
+            p->decoded.payload.bytes[p->decoded.payload.size] = '\0';
+        }
     }
+
+    // Track this packet’s request ID for matching ACKs. Only now: a failed build above must leave
+    // the previous packet's ACK context whole.
+    this->lastSentNode = dest;
+    this->incoming = dest;
+    this->lastRequestId = p->id;
 
     this->waitingForAck = true;
 
@@ -1133,7 +1241,7 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
 
     sm.sender = nodeDB->getNodeNum(); // us
     sm.channelIndex = channel;
-    size_t len = strnlen(message, MAX_MESSAGE_SIZE - 1);
+    size_t len = std::min(textLen, (size_t)(MAX_MESSAGE_SIZE - 1));
     sm.textOffset = MessageStore::storeText(message, len);
     sm.textLength = len;
 
@@ -1178,6 +1286,12 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
 
 int32_t CannedMessageModule::runOnce()
 {
+    if (this->pendingDmRefusal) {
+        this->pendingDmRefusal = false;
+        if (screen)
+            screen->showSimpleBanner(NO_DMS_BANNER, 2000);
+    }
+
     // A menu asked to compose freetext on the on-screen keyboard; the menu banner is gone
     // by now, so it is safe to bring the keyboard up.
     if (this->pendingOskLaunch) {
@@ -1373,12 +1487,12 @@ int32_t CannedMessageModule::runOnce()
         switch (this->payload) {
         case INPUT_BROKER_LEFT:
             if (this->runState == CANNED_MESSAGE_RUN_STATE_FREETEXT && this->cursor > 0) {
-                this->cursor--;
+                this->cursor = prevTokenBoundary(this->freetext, this->cursor);
             }
             break;
         case INPUT_BROKER_RIGHT:
             if (this->runState == CANNED_MESSAGE_RUN_STATE_FREETEXT && this->cursor < this->freetext.length()) {
-                this->cursor++;
+                this->cursor = nextTokenBoundaryAfter(this->freetext, this->cursor);
             }
             break;
         default:
@@ -1390,17 +1504,24 @@ int32_t CannedMessageModule::runOnce()
             case 0x08: // backspace
                 if (this->freetext.length() > 0) {
                     if (this->cursor > 0) {
-                        if (this->cursor == this->freetext.length()) {
-                            this->freetext = this->freetext.substring(0, this->freetext.length() - 1);
-                        } else {
-                            this->freetext = this->freetext.substring(0, this->cursor - 1) +
-                                             this->freetext.substring(this->cursor, this->freetext.length());
-                        }
-                        this->cursor--;
+                        const unsigned int start = prevTokenBoundary(this->freetext, this->cursor);
+                        this->freetext = this->freetext.substring(0, start) + this->freetext.substring(this->cursor);
+                        this->cursor = start;
                     }
                 } else {
                 }
                 break;
+            case INPUT_BROKER_MSG_DELETE_WORD: {
+                // Back over any spaces, then over the word before them
+                unsigned int start = this->cursor;
+                while (start > 0 && this->freetext[start - 1] == ' ')
+                    start--;
+                while (start > 0 && this->freetext[start - 1] != ' ')
+                    start--;
+                this->freetext = this->freetext.substring(0, start) + this->freetext.substring(this->cursor);
+                this->cursor = start;
+                break;
+            }
             case INPUT_BROKER_MSG_TAB: // Tab key: handled by input handler
                 return 0;
             case INPUT_BROKER_LEFT:
@@ -2230,9 +2351,9 @@ ProcessMessage CannedMessageModule::handleReceived(const meshtastic_MeshPacket &
                 this->ack = isAck;
                 waitingForAck = false;
             } else if (isAck) {
-                // Relay ACK → mark as RELAYED, still no final ACK
+                // A relay ACK is not a delivery, so stay in waitingForAck. Clearing it here makes the
+                // guard at the top reject the destination's own ACK and this stays RELAYED for good.
                 this->ack = false;
-                waitingForAck = false;
             } else {
                 // Explicit failure
                 this->ack = false;
@@ -2429,6 +2550,15 @@ void CannedMessageModule::handleSetCannedMessageModuleMessages(const char *from_
 
 unsigned int CannedMessageModule::maxFreetextBytes() const
 {
+#if !MESHTASTIC_EXCLUDE_ATAK
+    // GeoChat leaves less room than a plain text payload. If the lookup fails (0), keep the plain
+    // limit rather than wipe the draft; the send cuts the text to fit.
+    if (AtakPluginModule::sendsTextAsGeoChat()) {
+        const bool pki = sendsAsPki(dest);
+        if (const size_t limit = AtakPluginModule::maxGeoChatBytes(dest, pki ? 0 : channel, pki))
+            return limit;
+    }
+#endif
     // Below the payload size (meshtastic_Constants_DATA_PAYLOAD_LEN, 233)
     return 200 - (moduleConfig.canned_message.send_bell ? 1 : 0);
 }
@@ -2438,5 +2568,55 @@ String CannedMessageModule::drawWithCursor(String text, int cursor)
     String result = text.substring(0, cursor) + "_" + text.substring(cursor);
     return result;
 }
+
+#if HAS_TOUCHSCREEN && !defined(USE_VIRTUAL_KEYBOARD)
+unsigned int CannedMessageModule::freetextIndexAt(OLEDDisplay *display, int16_t tapX, int16_t tapY)
+{
+    if (!display)
+        return cursor;
+
+    // Same string, origin, width and font as drawFrame()'s freetext; its '_' marks the cursor
+    const String drawn = drawWithCursor(freetext, cursor);
+    const int inputX = BASEUI_BODY_LR_MARGIN;
+    const int inputY = FONT_HEIGHT_SMALL + BASEUI_HEADER_MARGIN;
+    constexpr int emoteSpacing = 2;
+    display->setFont(FONT_SMALL);
+
+    // The row under the tap; above the first row that row, below the last row the last
+    size_t rowOffset = 0;
+    std::string rowText;
+    bool rowFound = false;
+    layoutWrappedEmoteText(display, inputY, drawn.c_str(), display->getWidth() - inputX - BASEUI_BODY_LR_MARGIN,
+                           FONT_HEIGHT_SMALL, emoteSpacing, [&](size_t offset, const char *line, int rowY, int rowHeight) {
+                               if (rowFound)
+                                   return;
+                               rowOffset = offset;
+                               rowText = line;
+                               rowFound = tapY < rowY + rowHeight;
+                           });
+
+    // The boundary between characters (or whole emotes) nearest the tap
+    size_t best = 0;
+    int bestDistance = INT_MAX;
+    for (size_t i = 0;;) {
+        const int width = graphics::EmoteRenderer::measureStringWithEmotes(display, rowText.substr(0, i), graphics::emotes,
+                                                                           graphics::numEmotes, emoteSpacing);
+        const int distance = abs(inputX + width - tapX);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = i;
+        }
+        if (i >= rowText.size())
+            break;
+        i += std::max<size_t>(firstWrappedTokenLen(rowText.c_str() + i), 1);
+    }
+
+    // Back to a freetext index: positions past the '_' shift down by its one byte
+    const unsigned int drawnIndex = rowOffset + best;
+    const unsigned int index = drawnIndex <= cursor ? drawnIndex : drawnIndex - 1;
+    // A '_' inside an emote splits it in the drawn row, so snap to a whole character or emote of the draft
+    return index >= freetext.length() ? freetext.length() : prevTokenBoundary(freetext, index + 1);
+}
+#endif
 
 #endif
