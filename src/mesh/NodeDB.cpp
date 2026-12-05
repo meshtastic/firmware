@@ -258,7 +258,7 @@ namespace
 std::map<NodeNum, meshtastic_PositionLite> *s_decodePositionsTarget = nullptr;
 #endif
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
-std::map<NodeNum, meshtastic_DeviceMetrics> *s_decodeTelemetryTarget = nullptr;
+std::map<NodeNum, CachedDeviceMetrics> *s_decodeTelemetryTarget = nullptr;
 #endif
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTDB
 std::map<NodeNum, PackedEnvironmentMetrics> *s_decodeEnvironmentTarget = nullptr;
@@ -273,7 +273,7 @@ std::map<NodeNum, meshtastic_StatusMessage> *s_decodeStatusTarget = nullptr;
 const std::map<NodeNum, meshtastic_PositionLite> *s_encodePositionsSource = nullptr;
 #endif
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
-const std::map<NodeNum, meshtastic_DeviceMetrics> *s_encodeTelemetrySource = nullptr;
+const std::map<NodeNum, CachedDeviceMetrics> *s_encodeTelemetrySource = nullptr;
 #endif
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTDB
 const std::map<NodeNum, PackedEnvironmentMetrics> *s_encodeEnvironmentSource = nullptr;
@@ -393,10 +393,10 @@ bool meshtastic_NodeDatabase_callback(pb_istream_t *istream, pb_ostream_t *ostre
             if (s_encodeTelemetrySource)
                 return encodeSatelliteMap<meshtastic_NodeTelemetryEntry>(
                     ostream, iter, meshtastic_NodeTelemetryEntry_fields, *s_encodeTelemetrySource,
-                    [](meshtastic_NodeTelemetryEntry &e, NodeNum num, const meshtastic_DeviceMetrics &v) {
+                    [](meshtastic_NodeTelemetryEntry &e, NodeNum num, const CachedDeviceMetrics &v) {
                         e.num = num;
                         e.has_device_metrics = true;
-                        e.device_metrics = v;
+                        e.device_metrics = v.metrics;
                     });
 #endif
             const auto *vec = static_cast<const std::vector<meshtastic_NodeTelemetryEntry> *>(iter->pData);
@@ -412,8 +412,11 @@ bool meshtastic_NodeDatabase_callback(pb_istream_t *istream, pb_ostream_t *ostre
             if (pb_decode(istream, meshtastic_NodeTelemetryEntry_fields, &entry)) {
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
                 if (s_decodeTelemetryTarget) {
-                    if (entry.has_device_metrics && isUsableSatelliteKey(entry.num))
-                        (*s_decodeTelemetryTarget)[entry.num] = entry.device_metrics;
+                    if (entry.has_device_metrics && isUsableSatelliteKey(entry.num)) {
+                        auto &slot = (*s_decodeTelemetryTarget)[entry.num];
+                        slot.metrics = entry.device_metrics;
+                        slot.captureTime = 0; // nodes.proto has no capture-time field yet
+                    }
                     return true;
                 }
 #endif
@@ -486,8 +489,11 @@ bool meshtastic_NodeDatabase_callback(pb_istream_t *istream, pb_ostream_t *ostre
             if (pb_decode(istream, meshtastic_NodeEnvironmentEntry_fields, &entry)) {
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTDB
                 if (s_decodeEnvironmentTarget) {
-                    if (entry.has_environment_metrics && isUsableSatelliteKey(entry.num))
-                        (*s_decodeEnvironmentTarget)[entry.num].pack(entry.environment_metrics);
+                    if (entry.has_environment_metrics && isUsableSatelliteKey(entry.num)) {
+                        auto &slot = (*s_decodeEnvironmentTarget)[entry.num];
+                        slot.pack(entry.environment_metrics);
+                        slot.captureTime = 0; // nodes.proto has no capture-time field yet
+                    }
                     return true;
                 }
 #endif
@@ -2115,28 +2121,40 @@ bool NodeDB::copyNodePosition(NodeNum n, meshtastic_PositionLite &out) const
 #endif
 }
 
-bool NodeDB::copyNodeTelemetry(NodeNum n, meshtastic_DeviceMetrics &out) const
+bool NodeDB::copyNodeTelemetry(NodeNum n, meshtastic_DeviceMetrics &out, uint32_t *captureTime) const
 {
 #if MESHTASTIC_EXCLUDE_TELEMETRYDB
     (void)n;
     (void)out;
+    (void)captureTime;
     return false;
 #else
     concurrency::LockGuard guard(&satelliteMutex);
-    return copySatelliteEntry(nodeTelemetry, n, out);
+    auto it = nodeTelemetry.find(n);
+    if (it == nodeTelemetry.end())
+        return false;
+    out = it->second.metrics;
+    if (captureTime)
+        *captureTime = it->second.captureTime;
+    return true;
 #endif
 }
 
-bool NodeDB::copyNodeEnvironment(NodeNum n, meshtastic_EnvironmentMetrics &out) const
+bool NodeDB::copyNodeEnvironment(NodeNum n, meshtastic_EnvironmentMetrics &out, uint32_t *captureTime) const
 {
 #if MESHTASTIC_EXCLUDE_ENVIRONMENTDB
     (void)n;
     (void)out;
+    (void)captureTime;
     return false;
 #else
     concurrency::LockGuard guard(&satelliteMutex);
     auto it = nodeEnvironment.find(n);
-    return it != nodeEnvironment.end() && it->second.unpack(out);
+    if (it == nodeEnvironment.end() || !it->second.unpack(out))
+        return false;
+    if (captureTime)
+        *captureTime = it->second.captureTime;
+    return true;
 #endif
 }
 
@@ -3922,7 +3940,9 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
         concurrency::LockGuard guard(&satelliteMutex);
         evictSatelliteOverCap(*this, nodeTelemetry, nodeId);
-        nodeTelemetry[nodeId] = t.variant.device_metrics;
+        auto &slot = nodeTelemetry[nodeId];
+        slot.metrics = t.variant.device_metrics;
+        slot.captureTime = t.time;
 #endif
 
     } else if (t.which_variant == meshtastic_Telemetry_environment_metrics_tag) {
@@ -3934,7 +3954,9 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTDB
         concurrency::LockGuard guard(&satelliteMutex);
         evictSatelliteOverCap(*this, nodeEnvironment, nodeId);
-        nodeEnvironment[nodeId].pack(t.variant.environment_metrics);
+        auto &slot = nodeEnvironment[nodeId];
+        slot.captureTime = t.time;
+        slot.pack(t.variant.environment_metrics);
 #endif
 
     } else {

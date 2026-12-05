@@ -115,8 +115,10 @@ bool NodeDB::migrateLegacyNodeDatabase()
                 nodePositions[legacy.num] = legacy.position;
 #endif
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
-            if (legacy.has_device_metrics)
-                nodeTelemetry[legacy.num] = legacy.device_metrics;
+            if (legacy.has_device_metrics) {
+                nodeTelemetry[legacy.num].metrics = legacy.device_metrics;
+                nodeTelemetry[legacy.num].captureTime = 0;
+            }
 #endif
         }
 #if !MESHTASTIC_EXCLUDE_POSITIONDB
