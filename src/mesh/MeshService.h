@@ -225,6 +225,10 @@ class MeshService
 
     bool isToPhoneQueueEmpty();
 
+    /// Room for a client-only telemetry reading: one queued packet does not block it, and the last free slot stays for
+    /// mesh traffic (a node with no client fills the queue, so it then sends none)
+    bool hasToPhoneRoomForTelemetry();
+
     ErrorCode sendQueueStatusToPhone(const meshtastic_QueueStatus &qs, ErrorCode res, uint32_t mesh_packet_id);
 
     /// Seconds since the packet arrived, or SINCE_UNKNOWN if it carries no trustworthy rx_time.

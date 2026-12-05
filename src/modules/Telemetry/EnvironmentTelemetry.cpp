@@ -725,7 +725,7 @@ void EnvironmentTelemetryModule::captureReading(uint32_t nowMs, const TelemetryC
     // A reading the store refused does not count as the previous one for deltaSecs
     schedule.onRead(nowMs, onCadence, valid && stored, cadence.readMs, sharedReadAnchorMs(this));
 
-    if (valid && phoneConnected && service->isToPhoneQueueEmpty() && sendTelemetry(NODENUM_BROADCAST, true) && stored)
+    if (valid && phoneConnected && service->hasToPhoneRoomForTelemetry() && sendTelemetry(NODENUM_BROADCAST, true) && stored)
         history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
 }
 
