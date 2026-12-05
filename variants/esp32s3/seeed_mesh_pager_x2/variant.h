@@ -178,8 +178,8 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
-#define HAS_SHT4X   // Temperature/Humidity on I2C
 #define HAS_LSM6DSO // IMU (Accel/Gyro) on I2C
+#define HAS_SPA06 1 // SPA06-003 pressure/temperature sensor at 0x77
 
 // RTC
 #define YSN8900E_RTC 0x32
