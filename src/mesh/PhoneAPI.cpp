@@ -1376,6 +1376,12 @@ bool lastHeardIsWallClock(const meshtastic_NodeInfoLite *header)
     return header && header->last_heard >= MIN_PLAUSIBLE_EPOCH;
 }
 
+/// Clockless telemetry producers can report boot-relative seconds; those are unknown wall-clock times.
+uint32_t wallClockCaptureTimeOrZero(uint32_t captureTime)
+{
+    return captureTime >= MIN_PLAUSIBLE_EPOCH ? captureTime : 0;
+}
+
 } // namespace
 
 // Replayed packets deliberately leave rx_rssi absent. NodeInfoLite stores no RSSI, and
@@ -1423,8 +1429,8 @@ meshtastic_MeshPacket PhoneAPI::makeReplayTelemetryPacket(const meshtastic_NodeI
     meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_default;
     pkt.from = header->num;
     pkt.to = NODENUM_BROADCAST;
-    pkt.rx_time = captureTime;
-    pkt.has_rx_time = captureTime != 0;
+    pkt.rx_time = wallClockCaptureTimeOrZero(captureTime);
+    pkt.has_rx_time = pkt.rx_time != 0;
     pkt.id = makeReplayPacketId(header->num, pkt.rx_time, meshtastic_Telemetry_device_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
@@ -1535,8 +1541,8 @@ meshtastic_MeshPacket PhoneAPI::makeReplayEnvironmentPacket(const meshtastic_Nod
     meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_default;
     pkt.from = header->num;
     pkt.to = NODENUM_BROADCAST;
-    pkt.rx_time = captureTime;
-    pkt.has_rx_time = captureTime != 0;
+    pkt.rx_time = wallClockCaptureTimeOrZero(captureTime);
+    pkt.has_rx_time = pkt.rx_time != 0;
     pkt.id = makeReplayPacketId(header->num, pkt.rx_time, meshtastic_Telemetry_environment_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
