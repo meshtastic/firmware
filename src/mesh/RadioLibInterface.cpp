@@ -852,8 +852,12 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
 #endif
     // Keep this behind `if (p)`: completeSending() also runs on every setStandby(), where a hook
     // undoing its own pre-TX switch would recurse back through reconfigure().
-    if (p)
+    if (p) {
+        // unset-sentinel-ok: txCompleted is the armed flag, so 0 is a legal stamp
+        lastTxEndMs = Time::getMillis();
+        txCompleted = true;
         RadioTxHooks::packetReleased(this, p);
+    }
     return p;
 }
 
