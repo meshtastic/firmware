@@ -68,6 +68,16 @@ void test_module_due_during_the_wait_bounds_the_sleep()
     TEST_ASSERT_EQUAL_UINT32(TELEMETRY_SLEEP_MIN_MS, sleepMs);
 }
 
+// Regression guarded: a sub-second entry from a module that has not requested sleep yet rounded to a 0 s sleep, which
+// can leave an RP2040 without a wake source.
+void test_sleep_is_never_shorter_than_the_minimum()
+{
+    const uint32_t untilSendMs[] = {300, 300000};
+    uint32_t sleepMs = 0;
+    TEST_ASSERT_TRUE(telemetrySleepDecision(untilSendMs, 2, false, 300000, sleepMs));
+    TEST_ASSERT_EQUAL_UINT32(TELEMETRY_SLEEP_MIN_MS, sleepMs);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -78,6 +88,7 @@ void setup()
     RUN_TEST(test_falls_back_to_the_callers_interval);
     RUN_TEST(test_requested_module_is_not_due);
     RUN_TEST(test_module_due_during_the_wait_bounds_the_sleep);
+    RUN_TEST(test_sleep_is_never_shorter_than_the_minimum);
     exit(UNITY_END());
 }
 

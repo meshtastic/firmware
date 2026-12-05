@@ -40,5 +40,7 @@ inline bool telemetrySleepDecision(const uint32_t *untilSendMs, uint8_t count, b
     if (anyDue && !maxWaitReached)
         return false;
     sleepMs = shortest == UINT32_MAX ? fallbackMs : shortest;
+    if (sleepMs < TELEMETRY_SLEEP_MIN_MS) // a zero-second sleep can leave a board without a wake source
+        sleepMs = TELEMETRY_SLEEP_MIN_MS;
     return true;
 }

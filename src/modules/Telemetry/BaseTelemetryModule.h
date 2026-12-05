@@ -72,10 +72,10 @@ class BaseTelemetryModule
         if (waitStarting) {
             sharedSleepWaitStartMs = Time::skipZero(Time::getMillis());
             // Counted from now, also after a failed read
-            const uint32_t untilSendMs = msUntilNextSend();
-            sharedSleepNextSendMs = untilSendMs ? untilSendMs : ownIntervalMs;
+            const uint32_t ownUntilSendMs = msUntilNextSend();
+            sharedSleepNextSendMs = ownUntilSendMs ? ownUntilSendMs : ownIntervalMs;
         }
-        uint32_t untilSendMs[MAX_SLEEP_MODULES];
+        uint32_t untilSendMs[MAX_SLEEP_MODULES] = {};
         const uint8_t count = sleepRegistryCount();
         // cppcheck-suppress unsignedLessThanZero ; count is set at runtime by registerForSharedSleep()
         for (uint8_t i = 0; i < count; i++)
