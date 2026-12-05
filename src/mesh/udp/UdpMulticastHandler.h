@@ -27,7 +27,23 @@
 class UdpMulticastHandler final
 {
   public:
+#ifdef PIO_UNIT_TESTING
+    using TestWriteHook = bool (*)(const uint8_t *data, size_t len, IPAddress ip, uint16_t port, void *ctx);
+
+    UdpMulticastHandler() : isRunning(false), testWriteHook(nullptr), testWriteCtx(nullptr)
+    {
+        udpIpAddress = IPAddress(239, 0, 0, 69);
+    }
+
+    void setTestTransportForUnitTest(bool running, TestWriteHook hook, void *ctx = nullptr)
+    {
+        isRunning = running;
+        testWriteHook = hook;
+        testWriteCtx = ctx;
+    }
+#else
     UdpMulticastHandler() : isRunning(false) { udpIpAddress = IPAddress(239, 0, 0, 69); }
+#endif
 
     void start()
     {
@@ -128,29 +144,42 @@ class UdpMulticastHandler final
 
     bool onSend(const meshtastic_MeshPacket *mp)
     {
-        if (!shouldSend(mp) || !isRunning || !udp) {
+        if (!shouldSend(mp) || !isRunning) {
+            return false;
+        }
+#ifdef PIO_UNIT_TESTING
+        const bool useTestWriter = (testWriteHook != nullptr);
+#else
+        constexpr bool useTestWriter = false;
+#endif
+        if (!useTestWriter && !udp) {
             return false;
         }
 #if defined(ARCH_NRF52)
-        if (!isEthernetAvailable()) {
+        if (!useTestWriter && !isEthernetAvailable()) {
             return false;
         }
 #elif defined(USE_WS5500)
-        if (!ETH.connected()) {
+        if (!useTestWriter && !ETH.connected()) {
             return false;
         }
 #elif defined(USE_CH390D)
-        if (!CH390.isConnected()) {
+        if (!useTestWriter && !CH390.isConnected()) {
             return false;
         }
 #elif !defined(ARCH_PORTDUINO)
-        if (WiFi.status() != WL_CONNECTED) {
+        if (!useTestWriter && WiFi.status() != WL_CONNECTED) {
             return false;
         }
 #endif
         LOG_DEBUG("Broadcasting packet over UDP (id=%u)", mp->id);
         uint8_t buffer[meshtastic_MeshPacket_size];
         size_t encodedLength = pb_encode_to_bytes(buffer, sizeof(buffer), &meshtastic_MeshPacket_msg, mp);
+#ifdef PIO_UNIT_TESTING
+        if (testWriteHook) {
+            return testWriteHook(buffer, encodedLength, udpIpAddress, UDP_MULTICAST_DEFAUL_PORT, testWriteCtx);
+        }
+#endif
         return udp.writeTo(buffer, encodedLength, udpIpAddress, UDP_MULTICAST_DEFAUL_PORT);
     }
 
@@ -158,5 +187,9 @@ class UdpMulticastHandler final
     IPAddress udpIpAddress;
     AsyncUDP udp;
     bool isRunning;
+#ifdef PIO_UNIT_TESTING
+    TestWriteHook testWriteHook;
+    void *testWriteCtx;
+#endif
 };
 #endif // HAS_UDP_MULTICAST
