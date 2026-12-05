@@ -1,0 +1,5 @@
+# FAULT: MAX31865 Wires: 5. The converter supports 2, 3 or 4 wires. Expect an ERROR giving the
+# range, and exit 1.
+MAX31865:
+  spidev: spidev0.1
+  Wires: 5

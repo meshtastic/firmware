@@ -810,7 +810,7 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
         char longName[sizeof(o.long_name)];
         strncpy(longName, o.long_name, sizeof(longName));
         longName[sizeof(longName) - 1] = '\0';
-        clampLongName(longName);
+        clampLongName(longName, sizeof(longName));
         changed |= strcmp(owner.long_name, longName);
         strncpy(owner.long_name, longName, sizeof(owner.long_name));
         owner.long_name[sizeof(owner.long_name) - 1] = '\0';
@@ -1930,7 +1930,7 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     else
         strncpy(owner.long_name, p.call_sign, sizeof(owner.long_name));
     owner.long_name[sizeof(owner.long_name) - 1] = '\0';
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
     // short_name is optional per the schema, so a blank one keeps the name the node already had
     if (!isBlankName(p.short_name)) {
         strncpy(owner.short_name, p.short_name, sizeof(owner.short_name));
