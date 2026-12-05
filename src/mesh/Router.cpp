@@ -306,8 +306,9 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
     return true;
 }
 
-Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy)
-    : scopedRouter(r), previous(r.receivedFrame)
+Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy, bool suppressUdp)
+    : scopedRouter(r), previous(r.receivedFrame), previousUdpEmitted(r.receivedFrameEmittedToUdp),
+      previousUdpSuppressed(r.receivedFrameUdpSuppressed)
 {
     if (frame && frame->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
         frame = nullptr; // Arrived decoded (phone, MQTT downlink): there is no ciphertext to forward
@@ -316,11 +317,15 @@ Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshP
         frame = owned;
     }
     scopedRouter.receivedFrame = frame;
+    scopedRouter.receivedFrameEmittedToUdp = false;
+    scopedRouter.receivedFrameUdpSuppressed = suppressUdp;
 }
 
 Router::ReceivedFrameScope::~ReceivedFrameScope()
 {
     scopedRouter.receivedFrame = previous;
+    scopedRouter.receivedFrameEmittedToUdp = previousUdpEmitted;
+    scopedRouter.receivedFrameUdpSuppressed = previousUdpSuppressed;
     packetPool.release(owned); // release() handles nullptr
 }
 
@@ -688,11 +693,9 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         packetPool.release(p_decoded);
     }
 
-#if HAS_UDP_MULTICAST
-    if (udpHandler && config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST) {
-        udpHandler->onSend(const_cast<meshtastic_MeshPacket *>(p));
-    }
-#endif
+    const bool matchesReceivedFrame = receivedFrame && p->from == receivedFrame->from && p->id == receivedFrame->id;
+    if (!(matchesReceivedFrame && receivedFrameUdpSuppressed) && sendToUdp(p) && matchesReceivedFrame)
+        receivedFrameEmittedToUdp = true;
 
     // Only already-encrypted frames (relayed, phone-sourced) reach here oversized; perhapsEncode()
     // bounds everything it encodes. No NAK: p->channel is a wire hash by now, not an index.
@@ -1722,10 +1725,20 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
         if (traceRouteModule && src != RX_SRC_LOCAL)
             traceRouteModule->updateRoute(*p);
 #endif
+        bool relayedToUdp = false;
         {
             // RoutingModule queues the relay from here; it forwards p_encrypted's payload rather than re-encoding p
             ReceivedFrameScope frame(*this, p_encrypted);
             MeshModule::callModules(*p, src);
+            relayedToUdp = frame.wasEmittedToUdp();
+        }
+
+        // Forward LoRa receptions that did not pass through Router::send() (e.g., hop_limit == 0,
+        // isToUs, next_hop mismatch, CLIENT_MUTE, or duty-cycle abort) with original hop_limit/relay_node.
+        if (!relayedToUdp && src == RX_SRC_RADIO && decodedState == DecodeState::DECODE_SUCCESS &&
+            p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && !isFromUs(p) &&
+            p_encrypted != nullptr && p_encrypted->which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
+            sendToUdp(p_encrypted);
         }
 
 #if !MESHTASTIC_EXCLUDE_MQTT
@@ -1771,6 +1784,51 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 
     packetPool.release(p_encrypted); // Release the encrypted packet (release() handles nullptr)
 }
+
+bool Router::sendToUdp(const meshtastic_MeshPacket *p)
+{
+#if HAS_UDP_MULTICAST
+    if (udpHandler && (config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST)) {
+        return udpHandler->onSend(p);
+    }
+#else
+    (void)p;
+#endif
+    return false;
+}
+
+#if HAS_UDP_MULTICAST
+bool Router::wasOpaqueUdpForwarded(NodeNum from, PacketId id) const
+{
+    if (id == 0)
+        return false;
+    for (const auto &seen : opaqueUdpSeen) {
+        if (seen.from == from && seen.id == id)
+            return true;
+    }
+    return false;
+}
+
+void Router::noteOpaqueUdpForwarded(NodeNum from, PacketId id)
+{
+    if (id == 0 || wasOpaqueUdpForwarded(from, id))
+        return;
+    opaqueUdpSeen[opaqueUdpNext] = {from, id};
+    opaqueUdpNext = (opaqueUdpNext + 1) % opaqueUdpCapacity;
+}
+
+void Router::perhapsForwardOpaqueToUdp(const meshtastic_MeshPacket *p)
+{
+    if (p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || isFromUs(p) || p->id == 0 ||
+        p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        return;
+
+    if (wasOpaqueUdpForwarded(p->from, p->id))
+        return;
+    if (sendToUdp(p))
+        noteOpaqueUdpForwarded(p->from, p->id);
+}
+#endif
 
 void Router::perhapsUplinkOpaquePki(meshtastic_MeshPacket *p)
 {
@@ -1885,7 +1943,26 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         // generate it here from the still-encrypted packet before opaque relay.
         if (isFromUs(p))
             perhapsGenerateImplicitAckForOwnOverheard(p);
-        relayOpaquePacket(p);
+#if HAS_UDP_MULTICAST
+        const bool alreadyForwardedToUdp = wasOpaqueUdpForwarded(p->from, p->id);
+#else
+        constexpr bool alreadyForwardedToUdp = false;
+#endif
+        bool relayedToUdp = false;
+        {
+            ReceivedFrameScope frame(*this, p, false, alreadyForwardedToUdp);
+            relayOpaquePacket(p);
+            relayedToUdp = frame.wasEmittedToUdp();
+        }
+#if HAS_UDP_MULTICAST
+        if (relayedToUdp) {
+            noteOpaqueUdpForwarded(p->from, p->id);
+        } else if (!alreadyForwardedToUdp) {
+            perhapsForwardOpaqueToUdp(p);
+        }
+#else
+        (void)relayedToUdp;
+#endif
         perhapsUplinkOpaquePki(p);
         packetPool.release(p);
         return;

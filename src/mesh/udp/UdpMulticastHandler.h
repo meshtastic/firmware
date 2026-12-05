@@ -114,6 +114,15 @@ class UdpMulticastHandler final
         }
     }
 
+    static meshtastic_MeshPacket prepareForTransmit(const meshtastic_MeshPacket &mp)
+    {
+        meshtastic_MeshPacket out = mp;
+        // Local RF next-hop targeting applies only to our radio interface; clear it before emitting
+        // onto UDP so remote gateways or virtual nodes do not drop the packet on next_hop mismatch.
+        out.next_hop = NO_NEXT_HOP_PREFERENCE;
+        return out;
+    }
+
     bool onSend(const meshtastic_MeshPacket *mp)
     {
         if (!isRunning || !mp || !udp) {
@@ -140,8 +149,9 @@ class UdpMulticastHandler final
             LOG_ERROR("Attempt to send UDP sourced packet over UDP");
         }
         LOG_DEBUG("Broadcasting packet over UDP (id=%u)", mp->id);
+        const meshtastic_MeshPacket out = prepareForTransmit(*mp);
         uint8_t buffer[meshtastic_MeshPacket_size];
-        size_t encodedLength = pb_encode_to_bytes(buffer, sizeof(buffer), &meshtastic_MeshPacket_msg, mp);
+        size_t encodedLength = pb_encode_to_bytes(buffer, sizeof(buffer), &meshtastic_MeshPacket_msg, &out);
         return udp.writeTo(buffer, encodedLength, udpIpAddress, UDP_MULTICAST_DEFAUL_PORT);
     }
 
