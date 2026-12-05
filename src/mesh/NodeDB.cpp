@@ -967,12 +967,14 @@ template <typename Map> bool evictStalestSatellite(NodeDB &db, Map &map)
 
 // Keep `map` within MAX_SATELLITE_NODES ahead of inserting `incoming` (the
 // tier-1/tier-2 split: only the freshest MAX_SATELLITE_NODES nodes carry
-// satellite payloads). Caller holds satelliteMutex.
+// satellite payloads), and stop it growing while heap is low. Caller holds satelliteMutex.
 template <typename Map> void evictSatelliteOverCap(NodeDB &db, Map &map, NodeNum incoming)
 {
-    if (map.size() < MAX_SATELLITE_NODES || map.count(incoming))
+    if (map.count(incoming))
         return;
-    evictStalestSatellite(db, map);
+    // Free heap is read only for a new key, the one case where the insert allocates
+    if (satelliteInsertMustEvict(map.size(), false, memGet.getFreeHeap()))
+        evictStalestSatellite(db, map);
 }
 } // namespace
 
@@ -2813,6 +2815,11 @@ void NodeDB::loadFromDisk()
     // Avoid push_back's power-of-2 capacity growth wasting RAM at small N.
     nodeDatabase.nodes.reserve(MAX_NUM_NODES);
 
+    // The legacy migration needs my_node_num to spare our own satellites, so load the
+    // device state before the node DB instead of after it.
+    const auto deviceStateLoad = loadProto(deviceStateFileName, meshtastic_DeviceState_size, sizeof(meshtastic_DeviceState),
+                                           &meshtastic_DeviceState_msg, &devicestate);
+
     auto state = loadProto(nodeDatabaseFileName, getMaxNodesAllocatedSize(), sizeof(meshtastic_NodeDatabase),
                            &meshtastic_NodeDatabase_msg, &nodeDatabase);
     if (nodeDatabase.version < DEVICESTATE_MIN_VER) {
@@ -2859,18 +2866,13 @@ void NodeDB::loadFromDisk()
                  nodeDatabase.nodes.size(), posCount, telCount, envCount, statusCount);
     }
 
-    // Left UNTRIMMED on purpose: trim/demote/satellite-cap/self-pin/rewrite all
-    // run in nodeDBSelfCare() once getNodeNum() is valid (still 0 here on a cold
-    // boot, so we could only assume index 0 == self - the very bug being fixed).
+    // Left UNTRIMMED on purpose: trim/demote/satellite-cap/self-pin/rewrite all run
+    // in nodeDBSelfCare(), which pins self wherever the loaded file placed it.
 #if WARM_NODE_COUNT > 0
     // Load the warm tier so its on-disk snapshot is available before the node DB
     // is exercised (and before nodeDBSelfCare() demotes any overflow into it).
     warmStore.load();
 #endif
-
-    // static DeviceState scratch; We no longer read into a tempbuf because this structure is 15KB of valuable RAM
-    state = loadProto(deviceStateFileName, meshtastic_DeviceState_size, sizeof(meshtastic_DeviceState),
-                      &meshtastic_DeviceState_msg, &devicestate);
 
     // See https://github.com/meshtastic/firmware/issues/4184#issuecomment-2269390786
     // It is very important to try and use the saved prefs even if we fail to read meshtastic_DeviceState.  Because most of our
@@ -2880,7 +2882,7 @@ void NodeDB::loadFromDisk()
     // if (state != LoadFileResult::LOAD_SUCCESS) {
     //    installDefaultDeviceState(); // Our in RAM copy might now be corrupt
     //} else {
-    if ((state != LoadFileResult::LOAD_SUCCESS) || (devicestate.version < DEVICESTATE_MIN_VER)) {
+    if ((deviceStateLoad != LoadFileResult::LOAD_SUCCESS) || (devicestate.version < DEVICESTATE_MIN_VER)) {
         LOG_WARN("Devicestate %d is old or invalid, discard", devicestate.version);
         installDefaultDeviceState();
 
