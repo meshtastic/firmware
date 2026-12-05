@@ -689,6 +689,57 @@ void test_replayed_telemetry_with_boot_relative_capture_time_stays_time_unknown(
     TEST_ASSERT_EQUAL_FLOAT(21.5f, replayed.variant.environment_metrics.temperature);
 }
 
+// Replayed ids are a dedup contract: unchanged history keeps one id, while a new cached sample must
+// not. Unknown wall-clock time still carries the sender's distinguishing boot-relative capture value,
+// so two such samples must not collapse to the same id merely because rx_time is correctly absent.
+void test_replayed_boot_relative_telemetry_id_tracks_capture_time()
+{
+    seedRemoteNode(SEEDED_NODE_A);
+
+    auto storeMetrics = [](uint32_t captureTime) {
+        meshtastic_Telemetry device = meshtastic_Telemetry_init_zero;
+        device.time = captureTime;
+        device.which_variant = meshtastic_Telemetry_device_metrics_tag;
+        device.variant.device_metrics.has_battery_level = true;
+        device.variant.device_metrics.battery_level = 64;
+        nodeDB->updateTelemetry(SEEDED_NODE_A, device);
+
+        meshtastic_Telemetry environment = meshtastic_Telemetry_init_zero;
+        environment.time = captureTime;
+        environment.which_variant = meshtastic_Telemetry_environment_metrics_tag;
+        environment.variant.environment_metrics.has_temperature = true;
+        environment.variant.environment_metrics.temperature = 21.5f;
+        nodeDB->updateTelemetry(SEEDED_NODE_A, environment);
+    };
+
+    storeMetrics(BOOT_RELATIVE_CAPTURE_TIME);
+    startHandshake(FULL_DUMP_NONCE);
+    DumpTranscript first;
+    TEST_ASSERT_TRUE(drainUntilComplete(first));
+
+    meshtastic_MeshPacket packet;
+    meshtastic_Telemetry replayed;
+    TEST_ASSERT_TRUE(readTelemetryReplay(packet, replayed, meshtastic_Telemetry_device_metrics_tag));
+    TEST_ASSERT_FALSE(packet.has_rx_time);
+    const uint32_t firstDeviceId = packet.id;
+    TEST_ASSERT_TRUE(readTelemetryReplay(packet, replayed, meshtastic_Telemetry_environment_metrics_tag));
+    TEST_ASSERT_FALSE(packet.has_rx_time);
+    const uint32_t firstEnvironmentId = packet.id;
+    TEST_ASSERT_TRUE(drainToIdle());
+
+    storeMetrics(BOOT_RELATIVE_CAPTURE_TIME + 60);
+    startHandshake(SECOND_NONCE);
+    DumpTranscript second;
+    TEST_ASSERT_TRUE(drainUntilComplete(second));
+
+    TEST_ASSERT_TRUE(readTelemetryReplay(packet, replayed, meshtastic_Telemetry_device_metrics_tag));
+    TEST_ASSERT_FALSE(packet.has_rx_time);
+    TEST_ASSERT_TRUE_MESSAGE(firstDeviceId != packet.id, "unknown-time device samples collapsed to one replay id");
+    TEST_ASSERT_TRUE(readTelemetryReplay(packet, replayed, meshtastic_Telemetry_environment_metrics_tag));
+    TEST_ASSERT_FALSE(packet.has_rx_time);
+    TEST_ASSERT_TRUE_MESSAGE(firstEnvironmentId != packet.id, "unknown-time environment samples collapsed to one replay id");
+}
+
 // A packet queued while the client is still consuming config is not announced by onNotify().
 // Once config completes, re-arm the transport so the queued packet cannot sleep until later traffic.
 void test_packet_queued_mid_sync_is_announced_after_complete()
@@ -877,6 +928,7 @@ void setup()
     RUN_TEST(test_replayed_telemetry_uses_capture_time_after_later_nodeinfo);
     RUN_TEST(test_replayed_telemetry_with_unknown_capture_time_stays_time_unknown);
     RUN_TEST(test_replayed_telemetry_with_boot_relative_capture_time_stays_time_unknown);
+    RUN_TEST(test_replayed_boot_relative_telemetry_id_tracks_capture_time);
 
     printf("\n=== queued traffic and renumbering ===\n");
     RUN_TEST(test_packet_queued_mid_sync_is_announced_after_complete);
