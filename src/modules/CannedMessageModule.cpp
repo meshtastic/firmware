@@ -1159,8 +1159,8 @@ bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
 
 // Stroke input (五笔画), in stroke mode (Alt+Space, handleInputModeKey): W E R S D (printed 1 to 5) type 横 竖 撇 点 折
 // and A (printed *) any stroke; the candidates show at the bottom of the screen. Space or Enter takes the first, Sym + 1
-// to 9 the others, Alt + left/right pages, backspace removes a stroke, Esc clears them. With no strokes typed, keys other
-// than the stroke keys type as usual (digits, punctuation, space)
+// to 9 the others, Alt + left/right pages, backspace removes a stroke, a held backspace or Esc all of them. With no strokes
+// typed, keys other than the stroke keys type as usual (digits, punctuation, space)
 bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
 {
 #if HAS_STROKE_INPUT
@@ -1169,6 +1169,11 @@ bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
         return false;
 
     const bool composing = SI::strokeCount() > 0;
+    if (composing && event->kbchar == INPUT_BROKER_MSG_DELETE_WORD) {
+        SI::reset(); // a held Backspace deletes the character being typed, strokes and all
+        freetextChanged();
+        return true;
+    }
     if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
         const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(event->kbchar)));
         uint8_t stroke = 0;
