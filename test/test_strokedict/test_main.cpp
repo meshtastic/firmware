@@ -1,0 +1,202 @@
+// The stroke dictionary reader (graphics/fontpack/strokedict.c): candidates for the first strokes of a character, best
+// first, with wildcards and pages; a damaged or hostile dictionary is refused or gives no candidates, never a read
+// outside it.
+
+#include "TestUtil.h"
+#include "configuration.h"
+#include "graphics/fontpack/strokedict.h"
+#include <cstring>
+#include <string>
+#include <unity.h>
+#include <vector>
+
+// 8 characters: 一 h, 二 hh, 三 hhh, 十 hs, 人 pn, 大 hpn, 天 hhpn, 口 szh (h s p n z: 横 竖 撇 点 折), ranked with
+// Unihan, made with MeshtasticFontPacks' mkstrokedict.py --top-depth 1 --top-k 8 (444 bytes)
+static const uint8_t kDict[] = {
+    0x4D, 0x53, 0x44, 0x4B, 0x01, 0x00, 0x30, 0x00, 0xBC, 0x01, 0x00, 0x00, 0x6C, 0x94, 0x5C, 0xCB, 0x08, 0x00, 0x00, 0x00, 0xA8,
+    0x00, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x00, 0xE4, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0xE8, 0x00,
+    0x00, 0x00, 0xD4, 0x00, 0x00, 0x00, 0x00, 0x4E, 0x00, 0x27, 0x59, 0x00, 0x29, 0x59, 0x00, 0x41, 0x53, 0x00, 0x09, 0x4E, 0x00,
+    0x8C, 0x4E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE3, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xBA, 0x4E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x20, 0x00, 0x4E, 0x00, 0x00, 0x00, 0x02, 0x24, 0x8C, 0x4E, 0x00, 0x06, 0x00, 0x03, 0x24, 0x80, 0x09, 0x4E, 0x00, 0x05,
+    0x00, 0x04, 0x25, 0xC0, 0x29, 0x59, 0x00, 0x03, 0x00, 0x02, 0x28, 0x41, 0x53, 0x00, 0x04, 0x00, 0x03, 0x2E, 0x00, 0x27, 0x59,
+    0x00, 0x02, 0x00, 0x03, 0x54, 0x80, 0xE3, 0x53, 0x00, 0x07, 0x00, 0x02, 0x70, 0xBA, 0x4E, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x6E, 0x61, 0x6D, 0x65, 0x3D, 0x74, 0x69, 0x6E, 0x79, 0x0A, 0x74, 0x61, 0x62, 0x6C, 0x65, 0x3D, 0x74, 0x69, 0x6E, 0x79,
+    0x2D, 0x73, 0x74, 0x72, 0x6F, 0x6B, 0x65, 0x73, 0x2E, 0x74, 0x78, 0x74, 0x0A, 0x73, 0x74, 0x61, 0x6E, 0x64, 0x61, 0x72, 0x64,
+    0x73, 0x3D, 0x68, 0x6B, 0x20, 0x74, 0x77, 0x20, 0x63, 0x6E, 0x0A, 0x70, 0x72, 0x65, 0x66, 0x65, 0x72, 0x3D, 0x68, 0x6B, 0x20,
+    0x74, 0x77, 0x20, 0x63, 0x6E, 0x0A, 0x72, 0x61, 0x6E, 0x6B, 0x69, 0x6E, 0x67, 0x3D, 0x55, 0x6E, 0x69, 0x68, 0x61, 0x6E, 0x20,
+    0x31, 0x38, 0x2E, 0x30, 0x2E, 0x30, 0x3A, 0x20, 0x6B, 0x48, 0x61, 0x6E, 0x79, 0x75, 0x50, 0x69, 0x6E, 0x6C, 0x75, 0x2C, 0x20,
+    0x6B, 0x53, 0x69, 0x6D, 0x70, 0x6C, 0x69, 0x66, 0x69, 0x65, 0x64, 0x56, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x2C, 0x20, 0x6B,
+    0x54, 0x72, 0x61, 0x64, 0x69, 0x74, 0x69, 0x6F, 0x6E, 0x61, 0x6C, 0x56, 0x61, 0x72, 0x69, 0x61, 0x6E, 0x74, 0x2C, 0x20, 0x6B,
+    0x47, 0x72, 0x61, 0x64, 0x65, 0x4C, 0x65, 0x76, 0x65, 0x6C, 0x2C, 0x20, 0x6B, 0x54, 0x47, 0x48, 0x0A, 0x6C, 0x69, 0x63, 0x65,
+    0x6E, 0x73, 0x65, 0x3D, 0x43, 0x43, 0x2D, 0x42, 0x59, 0x2D, 0x53, 0x41, 0x2D, 0x34, 0x2E, 0x30, 0x0A, 0x63, 0x72, 0x65, 0x61,
+    0x74, 0x65, 0x64, 0x3D, 0x32, 0x30, 0x32, 0x36, 0x2D, 0x31, 0x32, 0x2D, 0x30, 0x33, 0x54, 0x30, 0x32, 0x3A, 0x35, 0x32, 0x3A,
+    0x34, 0x33, 0x5A,
+};
+
+struct Store {
+    std::vector<uint8_t> bytes;
+};
+
+static bool storeRead(void *ctx, uint32_t off, void *buf, uint32_t len)
+{
+    Store *s = static_cast<Store *>(ctx);
+    if (off > s->bytes.size() || len > s->bytes.size() - off)
+        return false;
+    memcpy(buf, s->bytes.data() + off, len);
+    return true;
+}
+
+static Store dictStore()
+{
+    Store s;
+    s.bytes.assign(kDict, kDict + sizeof(kDict));
+    return s;
+}
+
+// The candidates for strokes written as letters (h s p n z, ? for any), as a UTF-8 string, and their total
+static std::string lookUp(const sd_dict &d, const char *letters, int skip = 0, int max = SD_MAX_CANDIDATES,
+                          uint32_t *total = nullptr)
+{
+    uint8_t strokes[SD_MAX_STROKES];
+    int n = 0;
+    for (const char *c = letters; *c; c++)
+        strokes[n++] = sd_stroke_value(*c);
+    uint32_t out[SD_MAX_CANDIDATES];
+    const int got = sd_lookup(&d, strokes, n, skip, out, max, total);
+    std::string s;
+    for (int i = 0; i < got; i++) {
+        const uint32_t cp = out[i]; // all in the BMP here
+        s += (char)(0xE0 | (cp >> 12));
+        s += (char)(0x80 | ((cp >> 6) & 0x3F));
+        s += (char)(0x80 | (cp & 0x3F));
+    }
+    return s;
+}
+
+void setUp(void) {}
+void tearDown(void) {}
+
+void test_open_and_verify(void)
+{
+    Store s = dictStore();
+    sd_dict d;
+    TEST_ASSERT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    TEST_ASSERT_EQUAL(SD_OK, sd_verify(&d));
+    TEST_ASSERT_EQUAL_UINT32(8, d.entry_count);
+}
+
+void test_lookups(void)
+{
+    Store s = dictStore();
+    sd_dict d;
+    TEST_ASSERT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    uint32_t total = 0;
+    TEST_ASSERT_EQUAL_STRING("一大天十三二", lookUp(d, "h", 0, SD_MAX_CANDIDATES, &total).c_str()); // the top table
+    TEST_ASSERT_EQUAL_UINT32(6, total);
+    TEST_ASSERT_EQUAL_STRING("天三二", lookUp(d, "hh").c_str());
+    TEST_ASSERT_EQUAL_STRING("三", lookUp(d, "hhh").c_str());
+    TEST_ASSERT_EQUAL_STRING("大", lookUp(d, "hp").c_str());
+    TEST_ASSERT_EQUAL_STRING("人", lookUp(d, "pn").c_str());
+    TEST_ASSERT_EQUAL_STRING("口", lookUp(d, "s").c_str());
+    TEST_ASSERT_EQUAL_STRING("天", lookUp(d, "hhpn").c_str());
+    TEST_ASSERT_EQUAL_STRING("", lookUp(d, "z").c_str());
+    TEST_ASSERT_EQUAL_STRING("", lookUp(d, "hhhhh").c_str());
+}
+
+void test_wildcards(void)
+{
+    Store s = dictStore();
+    sd_dict d;
+    TEST_ASSERT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    TEST_ASSERT_EQUAL_STRING("人", lookUp(d, "?n").c_str());
+    TEST_ASSERT_EQUAL_STRING("大天十三二", lookUp(d, "h?").c_str());
+}
+
+void test_pages(void)
+{
+    Store s = dictStore();
+    sd_dict d;
+    TEST_ASSERT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    uint32_t total = 0;
+    TEST_ASSERT_EQUAL_STRING("一大", lookUp(d, "h", 0, 2, &total).c_str());
+    TEST_ASSERT_EQUAL_UINT32(6, total);
+    TEST_ASSERT_EQUAL_STRING("天十", lookUp(d, "h", 2, 2).c_str());
+    TEST_ASSERT_EQUAL_STRING("三二", lookUp(d, "h", 4, 2).c_str());
+    TEST_ASSERT_EQUAL_STRING("", lookUp(d, "h", 6, 2).c_str());
+}
+
+void test_invalid_input(void)
+{
+    Store s = dictStore();
+    sd_dict d;
+    TEST_ASSERT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    uint8_t bad[] = {1, 9};
+    uint32_t out[4];
+    TEST_ASSERT_EQUAL(0, sd_lookup(&d, bad, 2, 0, out, 4, nullptr));
+    TEST_ASSERT_EQUAL(0, sd_lookup(&d, bad, 0, 0, out, 4, nullptr));
+    TEST_ASSERT_EQUAL(0, sd_lookup(&d, bad, 1, SD_MAX_CANDIDATES, out, 4, nullptr)); // past the pages
+    TEST_ASSERT_EQUAL(1, sd_stroke_value('h'));
+    TEST_ASSERT_EQUAL(5, sd_stroke_value('z'));
+    TEST_ASSERT_EQUAL(SD_STROKE_ANY, sd_stroke_value('?'));
+    TEST_ASSERT_EQUAL(0, sd_stroke_value('x'));
+}
+
+void test_refuses_damaged_dictionaries(void)
+{
+    sd_dict d;
+    {
+        Store s = dictStore();
+        s.bytes[0] ^= 0xFF;
+        TEST_ASSERT_EQUAL(SD_ERR_MAGIC, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    }
+    {
+        Store s = dictStore();
+        s.bytes[s.bytes.size() - 1] ^= 0x01;
+        TEST_ASSERT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+        TEST_ASSERT_EQUAL(SD_ERR_CRC, sd_verify(&d));
+    }
+    {
+        Store s = dictStore();
+        s.bytes.resize(s.bytes.size() / 2);
+        TEST_ASSERT_NOT_EQUAL(SD_OK, sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()));
+    }
+}
+
+// Every single-byte change: the dictionary is refused, or its lookups stay inside it (the store refuses reads past
+// its end, and the lookups must neither crash nor hang)
+void test_damaged_bytes_never_read_outside(void)
+{
+    const char *inputs[] = {"h", "hh", "hpn", "?n", "h?", "?", "szh"};
+    for (size_t i = 0; i < sizeof(kDict); i++) {
+        for (uint8_t v : {(uint8_t)0x00, (uint8_t)0xFF, (uint8_t)(kDict[i] ^ 0x80)}) {
+            Store s = dictStore();
+            s.bytes[i] = v;
+            sd_dict d;
+            if (sd_open(&d, storeRead, &s, (uint32_t)s.bytes.size()) != SD_OK)
+                continue;
+            for (const char *in : inputs)
+                lookUp(d, in);
+        }
+    }
+    TEST_PASS();
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_open_and_verify);
+    RUN_TEST(test_lookups);
+    RUN_TEST(test_wildcards);
+    RUN_TEST(test_pages);
+    RUN_TEST(test_invalid_input);
+    RUN_TEST(test_refuses_damaged_dictionaries);
+    RUN_TEST(test_damaged_bytes_never_read_outside);
+    exit(UNITY_END());
+}
+
+void loop() {}
