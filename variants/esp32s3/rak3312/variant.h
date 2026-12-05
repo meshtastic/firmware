@@ -37,9 +37,11 @@
 
 #define BUTTON_NEED_PULLUP
 
+#ifndef WISBLOCK_PLACEMENT
 #define HAS_SDCARD
 #define SDCARD_USE_SPI1
 #define SDCARD_CS SPI_CS
+#endif
 
 #define I2C_SDA1 PIN_WIRE1_SDA
 #define I2C_SCL1 PIN_WIRE1_SCL
