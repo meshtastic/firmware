@@ -26,8 +26,13 @@ template <typename Sensors> uint32_t prepareSensorsForRead(Sensors &sensors, uin
     uint32_t pendingMs = 0;
 
     for (auto *sensor : sensors) {
-        if (!sensor->canSleep())
+        if (!sensor->canSleep()) {
+            // Never put to sleep (e.g. SCD4X in low-power mode), but it restarts measuring after a reboot or deep sleep
+            const int32_t pending = sensor->isActive() ? sensor->pendingForReadyMs() : 0;
+            if (pending > 0 && (uint32_t)pending > pendingMs)
+                pendingMs = pending;
             continue;
+        }
 
         if (!sensor->isActive()) {
             const uint32_t lead = sensor->wakeUpTimeMs() > 0 ? sensor->wakeUpTimeMs() : 0;

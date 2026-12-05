@@ -12,6 +12,8 @@
 // Max speed 400kHz
 #define SCD4X_I2C_CLOCK_SPEED 400000
 #define SCD4X_WARMUP_MS 5000
+// Low-power periodic mode measures every 30 s: the first reading after a start takes that long
+#define SCD4X_LOW_POWER_WARMUP_MS 32000
 #define SCD4X_MAX_RETRIES 3
 
 class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
