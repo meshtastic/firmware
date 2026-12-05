@@ -18,6 +18,7 @@
 
 #if ARCH_PORTDUINO && HAS_UDP_MULTICAST && !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 
+#include "main.h"
 #include "mesh/udp/UdpMulticastHandler.h"
 #include "support/AuthPipelineHarness.h"
 #include <vector>
