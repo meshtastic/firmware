@@ -39,6 +39,10 @@ bool LSM6DSOXSensor::init()
 
 int32_t LSM6DSOXSensor::runOnce()
 {
+    sensors_event_t accel, gyro, temp;
+    if (sensor.getEvent(&accel, &gyro, &temp))
+        publishCompassAccelSample(accel.acceleration.x, accel.acceleration.y, accel.acceleration.z);
+
     if (config.display.wake_on_tap_or_motion && sensor.awake()) {
         wakeScreen();
         return 500;
