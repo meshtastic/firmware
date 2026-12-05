@@ -26,6 +26,8 @@ static const uint32_t TIME_VALIDATION_WARNING_INTERVAL_MS = 15000; // 15 seconds
 
 // Set when the hardware RTC answers but its clock is not counting, so whatever it returns is stale.
 static bool rtcStalled = false;
+// Set while the last read of the hardware RTC failed; the next successful read clears it.
+static bool rtcReadFailed = false;
 
 static void onTimeSourceQualityChanged(RTCQuality oldQuality, RTCQuality newQuality)
 {
@@ -53,7 +55,7 @@ RTCQuality getRTCQuality()
 
 bool hasWorkingHardwareRTC()
 {
-    return rtc_found.address != ScanI2C::ADDRESS_NONE.address && !rtcStalled;
+    return rtc_found.address != ScanI2C::ADDRESS_NONE.address && !rtcStalled && !rtcReadFailed;
 }
 
 // stuff that really should be in in the instance instead...
@@ -172,7 +174,7 @@ RTCSetResult readFromRTC()
             return RTCSetResultInvalidTime;
 
         PCF8xRTC rtc;
-        const uint64_t now = Time::getMicrosMonotonic();
+        uint64_t now = Time::getMicrosMonotonic();
 
 #if WIRE_INTERFACES_COUNT == 2
         TwoWire &rtcBus = *ScanI2CTwoWire::fetchI2CBus(rtc_found);
@@ -182,11 +184,13 @@ RTCSetResult readFromRTC()
         tm t;
         if (!rtc.begin(rtcBus, PCF_RTC_ADDRESS, PCF_RTC_CHIP)) {
             LOG_WARN("%s not responding at 0x%02X", rtc.chipName(), PCF_RTC_ADDRESS);
+            rtcReadFailed = true;
             return RTCSetResultInvalidTime;
         }
         if (!rtc.getTime(t)) {
             // Only the chip itself can tell us the oscillator stopped, so ask after begin() worked.
             LOG_WARN("%s read failed%s", rtc.chipName(), rtc.lostPower() ? " (oscillator stopped)" : "");
+            rtcReadFailed = true;
             return RTCSetResultInvalidTime;
         }
         tv.tv_sec = gm_mktime(&t);
@@ -195,16 +199,27 @@ RTCSetResult readFromRTC()
         // A PCF8563 whose clock is not running still reads back cleanly with VL clear, returning the last
         // time written on every boot. Read again across a seconds boundary once per boot to catch that.
         if (!stallChecked && currentQuality == RTCQualityNone) {
-            stallChecked = true;
             delay(1100);
             tm t2;
-            if (rtc.getTime(t2) && gm_mktime(&t2) <= tv.tv_sec) {
+            if (!rtc.getTime(t2)) {
+                // Unconfirmed: stay untrusted and run the check again on the next read.
+                LOG_WARN("%s confirming read failed", rtc.chipName());
+                rtcReadFailed = true;
+                return RTCSetResultInvalidTime;
+            }
+            stallChecked = true;
+            if (gm_mktime(&t2) <= tv.tv_sec) {
                 LOG_WARN("%s clock is not counting (%02d:%02d:%02d on both reads), ignore it as a time source", rtc.chipName(),
                          t.tm_hour, t.tm_min, t.tm_sec);
                 rtcStalled = true;
                 return RTCSetResultInvalidTime;
             }
+            // Seed from the confirmed, newer reading
+            now = Time::getMicrosMonotonic();
+            t = t2;
+            tv.tv_sec = gm_mktime(&t);
         }
+        rtcReadFailed = false;
         uint32_t printableEpoch = tv.tv_sec; // Print lib only supports 32 bit but time_t can be 64 bit on some platforms
 
 #ifdef BUILD_EPOCH
@@ -745,6 +760,7 @@ void resetRTCStateForTests()
 {
     currentQuality = RTCQualityNone;
     rtcStalled = false;
+    rtcReadFailed = false;
     timeStartUs = 0;
     zeroOffsetUs = 0;
     rateTrimPpb = 0;

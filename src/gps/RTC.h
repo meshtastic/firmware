@@ -45,7 +45,7 @@ enum RTCSetResult {
 
 RTCQuality getRTCQuality();
 
-/// True if a hardware RTC was found and its clock is counting, so it can be trusted as a time source
+/// True if a hardware RTC was found, its last read succeeded and its clock is counting, so it can be trusted as a time source
 bool hasWorkingHardwareRTC();
 
 extern uint32_t lastSetFromPhoneNtpOrGps;
