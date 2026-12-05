@@ -61,28 +61,38 @@ class BaseTelemetryModule
             sleepRegistry()[count++] = this;
     }
 
+    enum class SharedSleep { Wait, SendAgain, Sleep };
+
     /**
-     * Call while a deep sleep is pending: true once no registered module is still due to send (or after
-     * TELEMETRY_SLEEP_MAX_WAIT_MS), with sleepMs set to the shortest time to a send. Otherwise the caller
-     * reschedules and asks again.
+     * Call while a deep sleep is pending. Sleep: no registered module is still due to send (or
+     * TELEMETRY_SLEEP_MAX_WAIT_MS has passed), sleepMs is set to the shortest time to a send. Wait: reschedule and
+     * ask again. SendAgain: this module's own next send came due while it waited, so it sends before sleeping.
      */
-    bool readyForSharedSleep(uint32_t ownIntervalMs, uint32_t &sleepMs)
+    SharedSleep sharedSleepStep(uint32_t ownIntervalMs, uint32_t &sleepMs)
     {
         const bool waitStarting = !sharedSleepWaitStartMs;
-        if (waitStarting)
+        if (waitStarting) {
             sharedSleepWaitStartMs = Time::skipZero(Time::getMillis());
+            // Counted from now, also after a failed read, so this module's own turn no longer holds the node awake
+            const uint32_t untilSendMs = msUntilNextSend();
+            sharedSleepNextSendMs = untilSendMs ? untilSendMs : ownIntervalMs;
+        } else if (!untilSharedSleepSendMs()) {
+            sharedSleepWaitStartMs = 0;
+            return SharedSleep::SendAgain;
+        }
         uint32_t untilSendMs[MAX_SLEEP_MODULES];
         const uint8_t count = sleepRegistryCount();
+        // cppcheck-suppress unsignedLessThanZero ; count is set at runtime by registerForSharedSleep()
         for (uint8_t i = 0; i < count; i++)
-            untilSendMs[i] = sleepRegistry()[i]->msUntilNextSend();
+            untilSendMs[i] = sleepRegistry()[i]->untilSharedSleepSendMs();
         if (!telemetrySleepDecision(untilSendMs, count, Throttle::hasElapsed(sharedSleepWaitStartMs, TELEMETRY_SLEEP_MAX_WAIT_MS),
                                     ownIntervalMs, sleepMs)) {
             if (waitStarting)
                 LOG_DEBUG("Deep sleep waits for another telemetry module to send");
-            return false;
+            return SharedSleep::Wait;
         }
         sharedSleepWaitStartMs = 0;
-        return true;
+        return SharedSleep::Sleep;
     }
 
   private:
@@ -97,5 +107,11 @@ class BaseTelemetryModule
         static uint8_t count = 0;
         return count;
     }
-    uint32_t sharedSleepWaitStartMs = 0;
+    /// Time to this module's next send as the shared sleep counts it: from its own sleep request once it made one
+    uint32_t untilSharedSleepSendMs()
+    {
+        return sharedSleepWaitStartMs ? Throttle::remainingMs(sharedSleepWaitStartMs, sharedSleepNextSendMs) : msUntilNextSend();
+    }
+    uint32_t sharedSleepWaitStartMs = 0; // set while this module waits to sleep
+    uint32_t sharedSleepNextSendMs = 0;  // its next send, counted from sharedSleepWaitStartMs
 };

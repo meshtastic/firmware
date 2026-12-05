@@ -156,11 +156,14 @@ int32_t AirQualityTelemetryModule::runOnce()
             return PREFLIGHT_SLEEP_RETRY_MS;
         uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.air_quality_interval,
                                                                    default_telemetry_broadcast_interval_secs);
-        if (!readyForSharedSleep(nightyNightMs, nightyNightMs))
+        const SharedSleep step = sharedSleepStep(nightyNightMs, nightyNightMs);
+        if (step == SharedSleep::Wait)
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
-        doDeepSleep(nightyNightMs, true, false);
+        if (step == SharedSleep::Sleep) {
+            LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
+            doDeepSleep(nightyNightMs, true, false);
+        }
     }
 
     uint32_t result = UINT32_MAX;
