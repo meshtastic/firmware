@@ -1382,6 +1382,19 @@ uint32_t wallClockCaptureTimeOrZero(uint32_t captureTime)
     return captureTime >= MIN_PLAUSIBLE_EPOCH ? captureTime : 0;
 }
 
+/// Stable input for replay ids: capture time when present, otherwise the encoded metrics content.
+template <typename T> uint32_t replayIdTime(uint32_t captureTime, const pb_msgdesc_t *fields, const T &metrics)
+{
+    if (captureTime != 0)
+        return captureTime;
+    uint8_t bytes[meshtastic_EnvironmentMetrics_size];
+    size_t len = pb_encode_to_bytes(bytes, sizeof(bytes), fields, &metrics);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++)
+        h = (h ^ bytes[i]) * 16777619u;
+    return h;
+}
+
 } // namespace
 
 // Replayed packets deliberately leave rx_rssi absent. NodeInfoLite stores no RSSI, and
@@ -1431,7 +1444,8 @@ meshtastic_MeshPacket PhoneAPI::makeReplayTelemetryPacket(const meshtastic_NodeI
     pkt.to = NODENUM_BROADCAST;
     pkt.rx_time = wallClockCaptureTimeOrZero(captureTime);
     pkt.has_rx_time = pkt.rx_time != 0;
-    pkt.id = makeReplayPacketId(header->num, captureTime, meshtastic_Telemetry_device_metrics_tag);
+    pkt.id = makeReplayPacketId(header->num, replayIdTime(captureTime, &meshtastic_DeviceMetrics_msg, metrics),
+                                meshtastic_Telemetry_device_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
     pkt.via_mqtt = nodeInfoLiteViaMqtt(header);
@@ -1543,7 +1557,8 @@ meshtastic_MeshPacket PhoneAPI::makeReplayEnvironmentPacket(const meshtastic_Nod
     pkt.to = NODENUM_BROADCAST;
     pkt.rx_time = wallClockCaptureTimeOrZero(captureTime);
     pkt.has_rx_time = pkt.rx_time != 0;
-    pkt.id = makeReplayPacketId(header->num, captureTime, meshtastic_Telemetry_environment_metrics_tag);
+    pkt.id = makeReplayPacketId(header->num, replayIdTime(captureTime, &meshtastic_EnvironmentMetrics_msg, env),
+                                meshtastic_Telemetry_environment_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
     pkt.via_mqtt = nodeInfoLiteViaMqtt(header);
