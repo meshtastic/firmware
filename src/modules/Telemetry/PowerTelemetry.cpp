@@ -32,16 +32,25 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
                              bool show_date);
 }
 
+uint32_t PowerTelemetryModule::msUntilNeededAwake()
+{
+    // Counted from its last sleep request once it made one, so a failed read does not hold the node awake
+    const uint32_t intervalMs = Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.power_update_interval,
+                                                                        default_telemetry_broadcast_interval_secs, numOnlineNodes,
+                                                                        TrafficType::TELEMETRY);
+    const uint32_t since = lastSleepRequestMs
+                               ? lastSleepRequestMs
+                               : (transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_POWER_TELEMETRY) : 0);
+    return since ? Throttle::remainingMs(since, intervalMs) : 0;
+}
+
 int32_t PowerTelemetryModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.power_update_interval,
-                                                                   default_telemetry_broadcast_interval_secs);
-        LOG_DEBUG("Sleep for %ims, then awake to send metrics again", nightyNightMs);
-        doDeepSleep(nightyNightMs, true, false);
+        enterSharedDeepSleep(); // returns only when another module's read or publish is too close to sleep
     }
 
     /*
@@ -86,6 +95,8 @@ int32_t PowerTelemetryModule::runOnce()
 
         // it's possible to have this module enabled, only for displaying values on the screen.
         // therefore, we should only enable the sensor loop if measurement is also enabled
+        if (result != UINT32_MAX && isPowerSavingSensor())
+            registerForSharedSleep();
         return result == UINT32_MAX ? disable() : setStartDelay();
 #else
         return disable();
@@ -318,6 +329,7 @@ bool PowerTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
             LOG_WARN("Power telemetry unavailable this cycle, sleep without sending");
         sleepOnNextExecution = true;
         preflightSleepDeferrals = 0;
+        lastSleepRequestMs = Time::skipZero(Time::getMillis());
         LOG_DEBUG("Start next execution in 5s, then sleep");
         setIntervalFromNow(FIVE_SECONDS_MS);
     }
