@@ -1418,15 +1418,13 @@ meshtastic_MeshPacket PhoneAPI::makeReplayPositionPacket(const meshtastic_NodeIn
 }
 
 meshtastic_MeshPacket PhoneAPI::makeReplayTelemetryPacket(const meshtastic_NodeInfoLite *header,
-                                                          const meshtastic_DeviceMetrics &metrics)
+                                                          const meshtastic_DeviceMetrics &metrics, uint32_t captureTime)
 {
     meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_default;
     pkt.from = header->num;
     pkt.to = NODENUM_BROADCAST;
-    // No native timestamp on telemetry packets here; use last_heard.
-    pkt.rx_time = header->last_heard;
-    // Present only when last_heard is a genuine epoch - see lastHeardIsWallClock().
-    pkt.has_rx_time = lastHeardIsWallClock(header);
+    pkt.rx_time = captureTime;
+    pkt.has_rx_time = captureTime != 0;
     pkt.id = makeReplayPacketId(header->num, pkt.rx_time, meshtastic_Telemetry_device_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
@@ -1519,9 +1517,10 @@ void PhoneAPI::prefetchReplayTelemetry()
             NodeNum num = replayTelemetryOrder[replayTelemetryIndex++];
             const meshtastic_NodeInfoLite *header = nodeDB->getMeshNode(num);
             meshtastic_DeviceMetrics dm;
-            if (!header || !nodeDB->copyNodeTelemetry(num, dm))
+            uint32_t captureTime = 0;
+            if (!header || !nodeDB->copyNodeTelemetry(num, dm, &captureTime))
                 continue;
-            replayQueue.push_back(makeReplayTelemetryPacket(header, dm));
+            replayQueue.push_back(makeReplayTelemetryPacket(header, dm, captureTime));
             added = true;
         }
     }
@@ -1531,14 +1530,13 @@ void PhoneAPI::prefetchReplayTelemetry()
 }
 
 meshtastic_MeshPacket PhoneAPI::makeReplayEnvironmentPacket(const meshtastic_NodeInfoLite *header,
-                                                            const meshtastic_EnvironmentMetrics &env)
+                                                            const meshtastic_EnvironmentMetrics &env, uint32_t captureTime)
 {
     meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_default;
     pkt.from = header->num;
     pkt.to = NODENUM_BROADCAST;
-    pkt.rx_time = header->last_heard;
-    // Present only when last_heard is a genuine epoch - see lastHeardIsWallClock().
-    pkt.has_rx_time = lastHeardIsWallClock(header);
+    pkt.rx_time = captureTime;
+    pkt.has_rx_time = captureTime != 0;
     pkt.id = makeReplayPacketId(header->num, pkt.rx_time, meshtastic_Telemetry_environment_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
@@ -1586,9 +1584,10 @@ void PhoneAPI::prefetchReplayEnvironment()
             NodeNum num = replayEnvironmentOrder[replayEnvironmentIndex++];
             const meshtastic_NodeInfoLite *header = nodeDB->getMeshNode(num);
             meshtastic_EnvironmentMetrics env;
-            if (!header || !nodeDB->copyNodeEnvironment(num, env))
+            uint32_t captureTime = 0;
+            if (!header || !nodeDB->copyNodeEnvironment(num, env, &captureTime))
                 continue;
-            replayQueue.push_back(makeReplayEnvironmentPacket(header, env));
+            replayQueue.push_back(makeReplayEnvironmentPacket(header, env, captureTime));
             added = true;
         }
     }

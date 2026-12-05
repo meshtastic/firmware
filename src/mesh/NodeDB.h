@@ -300,10 +300,16 @@ struct LoraSlotSnapshot {
 /// Normalises to the modem fields actually in force, so editing a dormant one is not a slot change.
 LoraSlotSnapshot loraSlotSnapshotFrom(const meshtastic_Config_LoRaConfig &lora, const char *primaryChannelName);
 
+struct CachedDeviceMetrics {
+    meshtastic_DeviceMetrics metrics{};
+    uint32_t captureTime = 0; // Telemetry.time; 0 means unknown
+};
+
 /// An EnvironmentMetrics held protobuf-encoded. A real sensor sets a handful of its 38 optional fields, so this is
 /// ~15-40 B where the decoded struct is 304 B. The bytes are exactly what nodes.proto stores for the submessage.
 struct PackedEnvironmentMetrics {
     std::vector<uint8_t> bytes;
+    uint32_t captureTime = 0; // Telemetry.time; 0 means unknown
 
     bool pack(const meshtastic_EnvironmentMetrics &metrics);
     bool unpack(meshtastic_EnvironmentMetrics &out) const;
@@ -331,7 +337,7 @@ class NodeDB
     std::map<NodeNum, meshtastic_PositionLite> nodePositions;
 #endif
 #if !MESHTASTIC_EXCLUDE_TELEMETRYDB
-    std::map<NodeNum, meshtastic_DeviceMetrics> nodeTelemetry;
+    std::map<NodeNum, CachedDeviceMetrics> nodeTelemetry;
 #endif
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTDB
     std::map<NodeNum, PackedEnvironmentMetrics> nodeEnvironment;
@@ -574,8 +580,8 @@ class NodeDB
     // Thread-safe satellite-map accessors. Return false if absent or the
     // corresponding DB is compiled out.
     bool copyNodePosition(NodeNum n, meshtastic_PositionLite &out) const;
-    bool copyNodeTelemetry(NodeNum n, meshtastic_DeviceMetrics &out) const;
-    bool copyNodeEnvironment(NodeNum n, meshtastic_EnvironmentMetrics &out) const;
+    bool copyNodeTelemetry(NodeNum n, meshtastic_DeviceMetrics &out, uint32_t *captureTime = nullptr) const;
+    bool copyNodeEnvironment(NodeNum n, meshtastic_EnvironmentMetrics &out, uint32_t *captureTime = nullptr) const;
     bool copyNodeStatus(NodeNum n, meshtastic_StatusMessage &out) const;
     std::vector<NodeNum> snapshotPositionNodeNums(NodeNum exclude) const;
     std::vector<NodeNum> snapshotTelemetryNodeNums(NodeNum exclude) const;
