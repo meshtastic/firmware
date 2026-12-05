@@ -91,6 +91,8 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
 #include "Sensor/SHTXXSensor.h"
 #endif
 
+#include "Sensor/STS3XSensor.h"
+
 #if __has_include(<SparkFun_MLX90632_Arduino_Library.h>)
 #include "Sensor/MLX90632Sensor.h"
 #endif
@@ -401,6 +403,8 @@ void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
     // TODO Can we scan for multiple sensors connected on the same bus?
     addSensor<SHTXXSensor>(i2cScanner, ScanI2C::DeviceType::SHTXX);
 #endif
+    // After SHTXX so that, with both on the bus, the SHTxx temperature sent with its humidity wins
+    addSensor<STS3XSensor>(i2cScanner, ScanI2C::DeviceType::STS3X);
 #if __has_include(<Adafruit_DS248x.h>)
     addSensor<DS248XSensor>(i2cScanner, ScanI2C::DeviceType::DS248X);
 #endif

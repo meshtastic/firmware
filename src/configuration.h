@@ -334,6 +334,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define ADS1X15_ADDR_ALT1 0x49
 #define ADS1X15_ADDR_ALT2 0x4A
 #define ADS1X15_ADDR_ALT3 0x4B
+#define STS3X_ADDR 0x4A       // same as ADS1X15_ADDR_ALT2
+#define STS3X_ADDR_ALT 0x4B   // same as ADS1X15_ADDR_ALT3
 #define DS248X_ADDR 0x18      // same as MCP9808_ADDR, STK8BXX_ADDR and LIS3DH_ADDR
 #define DS248X_ADDR_ALT1 0x19 // same as LIS3DH_ADDR_ALT and BMA423_ADDR
 #define DS248X_ADDR_ALT2 0x1A // same as CST328_ADDR
