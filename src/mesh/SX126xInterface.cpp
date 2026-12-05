@@ -132,6 +132,7 @@ bool SX126xInterface::reinitChip()
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
 
+    programmedTxPowerValid = false; // begin() resets the chip
     int res = beginChip(useRegulatorLDO);
     // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
     // follow it so logs and later begin() calls reflect the oscillator actually in use.

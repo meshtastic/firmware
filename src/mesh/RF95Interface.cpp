@@ -205,6 +205,7 @@ bool RF95Interface::reinitChip()
         power = 17;
 #endif
 
+    programmedTxPowerValid = false; // begin() resets the chip
     int res = lora->begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
     LOG_INFO("RF95 init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
