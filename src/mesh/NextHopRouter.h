@@ -145,7 +145,9 @@ class NextHopRouter : public FloodingRouter
         PacketId id = 0; // 0 == empty/unused slot
     };
     OpaqueSeen opaqueSeen[OPAQUE_SEEN_MAX] = {};
-    uint8_t opaqueSeenNext = 0; // ring write cursor (round-robin eviction)
+    uint32_t opaqueHeardFromSenderMask = 0; // bit i tracks whether opaqueSeen[i] was heard directly on its first hop
+    uint8_t opaqueSeenNext = 0;             // ring write cursor (round-robin eviction)
+    static_assert(OPAQUE_SEEN_MAX <= 32, "opaqueHeardFromSenderMask width");
 
     /**
      * Should this incoming filter be dropped?
@@ -157,7 +159,7 @@ class NextHopRouter : public FloodingRouter
     bool relayOpaquePacket(const meshtastic_MeshPacket *p) override;
     // Dedup helper for relayOpaquePacket: true if (from,id) is already recorded; otherwise records it
     // (round-robin eviction) and returns false. Pure function of the table - no clock.
-    bool opaqueWasSeenRecently(NodeNum from, PacketId id);
+    bool opaqueWasSeenRecently(NodeNum from, PacketId id, bool isDirect = false, bool *wasDirectOut = nullptr);
 
     /**
      * Look for packets we need to relay

@@ -101,6 +101,9 @@ template <class T> class SX128xInterface : public RadioLibInterface
     /** setStandby()'s body, returning the standby error instead of asserting - for callers that can recover */
     int16_t trySetStandby();
 
+    int8_t clipChipOutputPower(int8_t targetDbm) override;
+    int16_t applyRuntimeTxPower(int8_t targetDbm) override;
+
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override
     {

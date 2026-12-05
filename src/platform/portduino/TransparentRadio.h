@@ -35,6 +35,8 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     bool findInTxQueue(NodeNum from, PacketId id) override;
     bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) override;
     void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override;
+    void clampToFillInWindow(NodeNum from, PacketId id, bool reducedPower) override;
+    bool updatePendingFillInHopStart(NodeNum from, PacketId id, uint8_t candidateHopStart) override;
     meshtastic_QueueStatus getQueueStatus() override;
     bool canSleep(bool deepSleep = false) override { return txQueue.empty(); }
     /// The chip is on the device, which checks it when we push LORA_24 and keeps its own region if it can't.

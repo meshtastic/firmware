@@ -6,6 +6,7 @@
 #include "PointerQueue.h"
 #include "airtime.h"
 #include "error.h"
+#include <array>
 #include <memory>
 #include <meshUtils.h> // for pow_of_2
 
@@ -252,6 +253,29 @@ class RadioInterface
     /** If the packet is not already in the late rebroadcast window, move it there */
     virtual void clampToLateRebroadcastWindow(NodeNum from, PacketId id) { return; }
 
+    /** Move a queued packet into the late rebroadcast window as a zero-hop fill-in relay, optionally at reduced TX power */
+    virtual void clampToFillInWindow(NodeNum from, PacketId id, bool reducedPower)
+    {
+        (void)from;
+        (void)id;
+        (void)reducedPower;
+    }
+
+    /** Tighten hop_start on an already-queued fill-in packet without reverting its late fill-in state */
+    virtual bool updatePendingFillInHopStart(NodeNum from, PacketId id, uint8_t candidateHopStart)
+    {
+        (void)from;
+        (void)id;
+        (void)candidateHopStart;
+        return false;
+    }
+
+    /** Track whether a queued packet should use reduced fill-in TX power */
+    static constexpr size_t MAX_FILLIN_TAGS = MAX_TX_QUEUE + 2;
+    void markFillInPacket(const meshtastic_MeshPacket *p, bool reducedPower);
+    bool isFillInPacket(const meshtastic_MeshPacket *p, bool *reducedPowerOut = nullptr) const;
+    void clearFillInPacket(const meshtastic_MeshPacket *p);
+
     /**
      * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
      * @return Whether a pending packet was removed
@@ -319,7 +343,20 @@ class RadioInterface
                                                  meshtastic_Config_LoRaConfig_ModemPreset preset);
 
   protected:
-    int8_t power = 17; // Set by applyModemConfig()
+    int8_t power = 17;       // Set by applyModemConfig()
+    int8_t fillInPower = 11; // Set by limitPower()
+
+    virtual int8_t clipChipOutputPower(int8_t targetDbm) { return targetDbm; }
+    int8_t computeChipPower(int16_t requestedDbm, int8_t loraMaxPower, bool logInfo);
+    int16_t estimateRadiatedPower(int8_t chipPower) const;
+
+    struct FillInTag {
+        const meshtastic_MeshPacket *pkt = nullptr;
+        NodeNum from = 0;
+        PacketId id = 0;
+        bool reducedPower = false;
+    };
+    std::array<FillInTag, MAX_FILLIN_TAGS> fillInTags{};
 
     float savedFreq;
     uint32_t savedChannelNum;
