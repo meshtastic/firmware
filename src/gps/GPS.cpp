@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstring> // Include for strstr
+#include <optional>
 #include <vector>
 
 #include "configuration.h"
@@ -1500,36 +1501,35 @@ void GPS::writePinRFEN(bool on)
 #endif
 }
 
+#ifdef HAS_PMU
+static std::optional<XPowersPowerChannel_t> gpsPowerChannel()
+{
+    if (!pmu_found || !PMU)
+        return std::nullopt;
+
+    const uint8_t model = PMU->getChipModel();
+    if (model == XPOWERS_AXP192)
+        return XPOWERS_LDO3;
+    if (model == XPOWERS_AXP2101) {
+        if (HW_VENDOR == meshtastic_HardwareModel_TBEAM)
+            return XPOWERS_ALDO3;
+        if (HW_VENDOR == meshtastic_HardwareModel_LILYGO_TBEAM_S3_CORE)
+            return XPOWERS_ALDO4;
+        if (HW_VENDOR == meshtastic_HardwareModel_T_WATCH_ULTRA || HW_VENDOR == meshtastic_HardwareModel_T_WATCH_S3)
+            return XPOWERS_BLDO1;
+    }
+    return std::nullopt;
+}
+#endif
+
 // Enable / Disable GPS with PMU, if present
 void GPS::setPowerPMU(bool on)
 {
-    // We only have PMUs on the T-Beam, and that board has a tiny battery to save GPS ephemera,
-    // so treat as a standby.
 #ifdef HAS_PMU
-    // Abort: if no PMU
-    if (!pmu_found)
+    const auto channel = gpsPowerChannel();
+    if (!channel)
         return;
-
-    // Abort: if PMU not initialized
-    if (!PMU)
-        return;
-
-    uint8_t model = PMU->getChipModel();
-    if (model == XPOWERS_AXP2101) {
-        if (HW_VENDOR == meshtastic_HardwareModel_TBEAM) {
-            // t-beam v1.2 GNSS power channel
-            on ? PMU->enablePowerOutput(XPOWERS_ALDO3) : PMU->disablePowerOutput(XPOWERS_ALDO3);
-        } else if (HW_VENDOR == meshtastic_HardwareModel_LILYGO_TBEAM_S3_CORE) {
-            // t-beam-s3-core GNSS power channel
-            on ? PMU->enablePowerOutput(XPOWERS_ALDO4) : PMU->disablePowerOutput(XPOWERS_ALDO4);
-        } else if (HW_VENDOR == meshtastic_HardwareModel_T_WATCH_ULTRA || HW_VENDOR == meshtastic_HardwareModel_T_WATCH_S3) {
-            // t-watch-ultra / t-watch-s3-plus GNSS power channel
-            on ? PMU->enablePowerOutput(XPOWERS_BLDO1) : PMU->disablePowerOutput(XPOWERS_BLDO1);
-        }
-    } else if (model == XPOWERS_AXP192) {
-        // t-beam v1.1 GNSS  power channel
-        on ? PMU->enablePowerOutput(XPOWERS_LDO3) : PMU->disablePowerOutput(XPOWERS_LDO3);
-    }
+    on ? PMU->enablePowerOutput(*channel) : PMU->disablePowerOutput(*channel);
     LOG_DEBUG_GPS("PMU %s", on ? "on" : "off");
 #endif
 }
@@ -2242,6 +2242,28 @@ static void gpsPpsIsr()
 }
 #endif
 
+static bool canDisableGpsWithoutProbe(int8_t enGpio)
+{
+    bool hasEnablePin = enGpio > 0;
+    if (HW_VENDOR == meshtastic_HardwareModel_RAK4631 || HW_VENDOR == meshtastic_HardwareModel_WISMESH_TAP) {
+        // InputBroker initializes after the GPS factory, so its configured inputs also reserve EN.
+        hasEnablePin = hasEnablePin && !rotaryEncoderInterruptImpl1 && !upDownInterruptImpl1 &&
+                       !moduleConfig.canned_message.rotary1_enabled && !moduleConfig.canned_message.updown1_enabled;
+#if defined(INPUTDRIVER_TWO_WAY_ROCKER) && defined(INPUTDRIVER_TWO_WAY_ROCKER_LEFT) && defined(INPUTDRIVER_TWO_WAY_ROCKER_RIGHT)
+        hasEnablePin = false;
+#endif
+    }
+    if (hasEnablePin)
+        return true;
+
+    // A standby/wake pin can still require a model-specific sleep command (e.g. PA1010D).
+#ifdef HAS_PMU
+    return gpsPowerChannel().has_value();
+#else
+    return false;
+#endif
+}
+
 std::unique_ptr<GPS> GPS::createGps()
 {
     int8_t _rx_gpio = config.position.rx_gpio;
@@ -2295,7 +2317,7 @@ std::unique_ptr<GPS> GPS::createGps()
 
     GpioVirtPin *virtPin = new GpioVirtPin();
     new_gps->enablePin = virtPin; // Always at least populate a virtual pin
-    if (_en_gpio) {
+    if (_en_gpio > 0) {
         GpioPin *p = new GpioHwPin(_en_gpio);
 
         if (!GPS_EN_ACTIVE) { // Need to invert the pin before hardware
@@ -2329,8 +2351,23 @@ std::unique_ptr<GPS> GPS::createGps()
     LOG_DEBUG("Use " NMEA_MSG_GXGSA " for 3DFIX and PDOP");
 #endif
 
-    // Make sure the GPS is awake before performing any init.
-    new_gps->up();
+    // Power-saving trackers clear their stored position later in PositionModule.
+    const bool sleepyTracker =
+        config.power.is_power_saving && (config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER ||
+                                         config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER);
+    // UART-only receivers still need discovery before a model-specific sleep command can be sent.
+    if (config.position.fixed_position && (localPosition.latitude_i != 0 || localPosition.longitude_i != 0) && !sleepyTracker &&
+        canDisableGpsWithoutProbe(_en_gpio)) {
+        LOG_INFO("Using fixed position; skip GPS probe");
+        new_gps->disable();
+#ifdef PIN_GPS_SWITCH
+        // Only a later switch edge should re-enable the GPS.
+        lastState = digitalRead(PIN_GPS_SWITCH);
+#endif
+    } else {
+        // Make sure the GPS is awake before performing any init.
+        new_gps->up();
+    }
 
 #ifdef PIN_GPS_RESET
     if (GPS_RESET_IN_USE) {
