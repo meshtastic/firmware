@@ -3806,12 +3806,18 @@ int8_t getHopsAway(const meshtastic_MeshPacket &p, int8_t defaultIfUnknown)
 size_t NodeDB::getNumOnlineMeshNodes(bool localOnly)
 {
     size_t numseen = 0;
+    const uint32_t nowUptimeSecs = Time::getUptimeSecs();
 
     // FIXME this implementation is kinda expensive
     for (int i = 0; i < numMeshNodes; i++) {
-        if (localOnly && nodeInfoLiteViaMqtt(&meshNodes->at(i)))
+        const meshtastic_NodeInfoLite *n = &meshNodes->at(i);
+        if (localOnly && nodeInfoLiteViaMqtt(n))
             continue;
-        if (sinceLastSeen(&meshNodes->at(i)) < NUM_ONLINE_SECS)
+        // Heard while the clock was untrusted: no last_heard yet, only an uptime stamp in heardAt
+        uint32_t heardAtUptimeSecs = 0;
+        const bool heardRecentlyThisBoot =
+            getHeardAtUptimeSecs(n->num, heardAtUptimeSecs) && nowUptimeSecs - heardAtUptimeSecs < NUM_ONLINE_SECS;
+        if (heardRecentlyThisBoot || sinceLastSeen(n) < NUM_ONLINE_SECS)
             numseen++;
     }
 
