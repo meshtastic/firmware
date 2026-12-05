@@ -6,7 +6,8 @@
 // capture time stored with it rather than acquire the node's moving last_heard. If these
 // assertions are deleted, the #12120 regression returns: an hours-old battery or environment
 // reading is charted as current whenever a later NodeInfo moves last_heard, and a record with
-// no known capture time is presented as freshly received instead of time-unknown.
+// no epoch capture time - unset, or a boot-relative count from a clockless sender - is presented
+// as freshly received instead of time-unknown.
 #include "MeshTypes.h"
 #include "TestUtil.h"
 #include <unity.h>
@@ -142,6 +143,7 @@ void seedRemoteNode(NodeNum num)
 constexpr uint32_t DEVICE_CAPTURE_TIME = 1791629254;
 constexpr uint32_t ENVIRONMENT_CAPTURE_TIME = 1791629300;
 constexpr uint32_t LATER_NODEINFO_TIME = 1791629434;
+constexpr uint32_t BOOT_RELATIVE_CAPTURE_TIME = 300;
 
 /// Move last_heard exactly the way a later NODEINFO_APP reception does.
 void hearNodeInfoAt(NodeNum num, uint32_t rxTime)
@@ -643,6 +645,50 @@ void test_replayed_telemetry_with_unknown_capture_time_stays_time_unknown()
     TEST_ASSERT_EQUAL_UINT32(0, replayed.time);
 }
 
+// Clockless telemetry producers use getTime() without a quality gate, so a small nonzero
+// Telemetry.time can be boot-relative rather than an epoch. Replaying it as rx_time would call a few
+// minutes of uptime a January 1970 wall-clock capture; it must become the same explicit unknown as 0.
+void test_replayed_telemetry_with_boot_relative_capture_time_stays_time_unknown()
+{
+    seedRemoteNode(SEEDED_NODE_A);
+
+    meshtastic_Telemetry device = meshtastic_Telemetry_init_zero;
+    device.time = BOOT_RELATIVE_CAPTURE_TIME;
+    device.which_variant = meshtastic_Telemetry_device_metrics_tag;
+    device.variant.device_metrics.has_battery_level = true;
+    device.variant.device_metrics.battery_level = 64;
+    nodeDB->updateTelemetry(SEEDED_NODE_A, device);
+
+    meshtastic_Telemetry environment = meshtastic_Telemetry_init_zero;
+    environment.time = BOOT_RELATIVE_CAPTURE_TIME;
+    environment.which_variant = meshtastic_Telemetry_environment_metrics_tag;
+    environment.variant.environment_metrics.has_temperature = true;
+    environment.variant.environment_metrics.temperature = 21.5f;
+    nodeDB->updateTelemetry(SEEDED_NODE_A, environment);
+
+    hearNodeInfoAt(SEEDED_NODE_A, LATER_NODEINFO_TIME);
+
+    startHandshake(FULL_DUMP_NONCE);
+    DumpTranscript t;
+    TEST_ASSERT_TRUE(drainUntilComplete(t));
+
+    meshtastic_MeshPacket packet;
+    meshtastic_Telemetry replayed;
+    TEST_ASSERT_TRUE_MESSAGE(readTelemetryReplay(packet, replayed, meshtastic_Telemetry_device_metrics_tag),
+                             "device telemetry replay missing after config_complete_id");
+    TEST_ASSERT_FALSE(packet.has_rx_time);
+    TEST_ASSERT_EQUAL_UINT32(0, packet.rx_time);
+    TEST_ASSERT_EQUAL_UINT32(0, replayed.time);
+    TEST_ASSERT_EQUAL_UINT32(64, replayed.variant.device_metrics.battery_level);
+
+    TEST_ASSERT_TRUE_MESSAGE(readTelemetryReplay(packet, replayed, meshtastic_Telemetry_environment_metrics_tag),
+                             "environment telemetry replay missing after config_complete_id");
+    TEST_ASSERT_FALSE(packet.has_rx_time);
+    TEST_ASSERT_EQUAL_UINT32(0, packet.rx_time);
+    TEST_ASSERT_EQUAL_UINT32(0, replayed.time);
+    TEST_ASSERT_EQUAL_FLOAT(21.5f, replayed.variant.environment_metrics.temperature);
+}
+
 // A packet queued while the client is still consuming config is not announced by onNotify().
 // Once config completes, re-arm the transport so the queued packet cannot sleep until later traffic.
 void test_packet_queued_mid_sync_is_announced_after_complete()
@@ -830,6 +876,7 @@ void setup()
     printf("\n=== telemetry replay timestamps ===\n");
     RUN_TEST(test_replayed_telemetry_uses_capture_time_after_later_nodeinfo);
     RUN_TEST(test_replayed_telemetry_with_unknown_capture_time_stays_time_unknown);
+    RUN_TEST(test_replayed_telemetry_with_boot_relative_capture_time_stays_time_unknown);
 
     printf("\n=== queued traffic and renumbering ===\n");
     RUN_TEST(test_packet_queued_mid_sync_is_announced_after_complete);
