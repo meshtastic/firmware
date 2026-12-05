@@ -1,6 +1,8 @@
 #pragma once
 #if HAS_SCREEN
 #include "ProtobufModule.h"
+#include "graphics/fontpack/FontPacks.h" // HAS_STROKE_INPUT, HAS_HANGUL_INPUT
+#include "graphics/fontpack/hangul.h"
 #include "input/InputBroker.h"
 
 // ============================
@@ -76,6 +78,36 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     String drawWithCursor(String text, int cursor);
     // The most bytes the free text may take (the bell, when on, takes one)
     unsigned int maxFreetextBytes() const;
+    // Inserts UTF-8 text at the cursor and moves the cursor after it, when it fits whole within the byte limit (half
+    // an emote label or a cut character would be garbage); false when it doesn't
+    bool insertFreetext(const String &text);
+
+    bool handleInputModeKey(const InputEvent *event); // Alt+Space: letters, strokes, 한, as installed
+    void freetextChanged();                           // redraws the compose screen after an edit
+
+    // === Stroke input (五笔画, with a stroke dictionary and font packs installed) ===
+#if HAS_STROKE_INPUT
+    bool strokeMode = false; // Alt+Space: keys type strokes, not letters
+#else
+    static constexpr bool strokeMode = false; // left out of the build (FONTPACK_INPUT_STROKES=0)
+#endif
+    bool handleStrokeInput(const InputEvent *event); // true when the event was a stroke-input key
+    void pickStrokeCandidate(int i);
+    void drawStrokeInput(OLEDDisplay *display, int16_t x, int16_t y);
+
+    // === Korean input (나랏글, with a Hangul font pack) ===
+#if HAS_HANGUL_INPUT
+    bool hangulMode = false; // Alt+Space: the keys printed with the phone keypad's digits type 나랏글
+#else
+    static constexpr bool hangulMode = false; // left out of the build (FONTPACK_INPUT_HANGUL=0)
+#endif
+    hg_state hangul{};
+    String hangulShown;                              // the syllable being composed, as it stands before the cursor
+    bool handleHangulInput(const InputEvent *event); // true when the event was a Korean-input key
+    bool hangulKey(hg_key key);
+    void hangulShow(const String &done); // puts what a key finished, then what's being composed, at the cursor
+    void hangulCommit();                 // the syllable being composed stays as it is
+    void drawHangulInput(OLEDDisplay *display, int16_t x, int16_t y);
 
     // === Emote Picker ===
     int handleEmotePickerInput(const InputEvent *event);
