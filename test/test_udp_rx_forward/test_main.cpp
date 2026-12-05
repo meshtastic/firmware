@@ -174,8 +174,8 @@ void test_lora_packet_to_us_with_ack_still_forwards_original_to_udp(void)
     pipelineRouting->deliverAcks = true;
 
     const RelayIdentity us = installOurIdentity();
-    useDHKey(us.priv);
     const RelayIdentity sender = makeIdentity(REMOTE_NODE);
+    useDHKey(us.priv);
     mockNodeDB->addNode(REMOTE_NODE);
     mockNodeDB->setPublicKey(REMOTE_NODE, sender.pub);
 
