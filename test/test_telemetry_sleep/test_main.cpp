@@ -49,6 +49,25 @@ void test_falls_back_to_the_callers_interval()
     TEST_ASSERT_EQUAL_UINT32(900000, sleepMs);
 }
 
+// A module that has requested sleep (sent, or its read failed) never counts as due again in this wake.
+void test_requested_module_is_not_due()
+{
+    TEST_ASSERT_EQUAL_UINT32(300000, telemetrySleepEntry(true, 300000));
+    TEST_ASSERT_EQUAL_UINT32(TELEMETRY_SLEEP_MIN_MS, telemetrySleepEntry(true, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, telemetrySleepEntry(false, 0));
+}
+
+// Regression guarded: Environment (30 s interval) requested sleep, then came due while Air Quality held the node
+// awake. When Air Quality's cap ends the wait, the node must not sleep for Air Quality's 300 s: it sleeps briefly and
+// Environment sends on the next wake.
+void test_module_due_during_the_wait_bounds_the_sleep()
+{
+    const uint32_t untilSendMs[] = {telemetrySleepEntry(true, 0), telemetrySleepEntry(true, 240000)};
+    uint32_t sleepMs = 0;
+    TEST_ASSERT_TRUE(telemetrySleepDecision(untilSendMs, 2, false, 300000, sleepMs));
+    TEST_ASSERT_EQUAL_UINT32(TELEMETRY_SLEEP_MIN_MS, sleepMs);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -57,6 +76,8 @@ void setup()
     RUN_TEST(test_sleeps_for_the_shortest_time_to_a_send);
     RUN_TEST(test_sleeps_after_the_max_wait_even_if_one_is_still_due);
     RUN_TEST(test_falls_back_to_the_callers_interval);
+    RUN_TEST(test_requested_module_is_not_due);
+    RUN_TEST(test_module_due_during_the_wait_bounds_the_sleep);
     exit(UNITY_END());
 }
 

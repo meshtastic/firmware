@@ -425,14 +425,11 @@ int32_t EnvironmentTelemetryModule::runOnce()
             return PREFLIGHT_SLEEP_RETRY_MS;
         uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.environment_update_interval,
                                                                    default_telemetry_broadcast_interval_secs);
-        const SharedSleep step = sharedSleepStep(nightyNightMs, nightyNightMs);
-        if (step == SharedSleep::Wait)
+        if (!readyForSharedSleep(nightyNightMs, nightyNightMs))
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        if (step == SharedSleep::Sleep) {
-            LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
-            doDeepSleep(nightyNightMs, true, false);
-        }
+        LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
+        doDeepSleep(nightyNightMs, true, false);
     }
 
     uint32_t result = UINT32_MAX;
