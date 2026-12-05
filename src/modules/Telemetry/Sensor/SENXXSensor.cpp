@@ -648,6 +648,8 @@ uint32_t SENXXSensor::wakeUpInternal()
     delay(50); // From Sensirion Datasheet
 
     pmMeasureStarted = millis();
+    pnThresholdPolled = false;
+    pnReadCredit = false;
     state = SENXX_MEASUREMENT;
     return SENXX_PM_WARMUP_MS_1;
 }
@@ -664,6 +666,8 @@ bool SENXXSensor::startCleaning()
     // RTCQuality::RTCQualityDevice
     SENXXState previousState = state;
     state = SENXX_CLEANING;
+    // Values are not updated while cleaning, so the next read needs the data-ready flag
+    pnReadCredit = false;
 
     // Note that cleaning command can only be run when the sensor is in measurement mode
     if (!sendCommand(SENXX_START_MEASUREMENT)) {
@@ -999,7 +1003,8 @@ uint8_t SENXXSensor::getMeasurements()
         return 2;
     }
 
-    bool dataReady = dataReadyBuffer[1];
+    // The PN threshold poll clears the flag; its sample is the latest one, which the next read returns
+    bool dataReady = dataReadyBuffer[1] || pnReadCredit;
     uint32_t sinceLastDataPollMs = now - lastDataPoll;
     // Check if data is ready, and if since last time we requested is less than SENXX_POLL_INTERVAL
     if (!dataReady || (sinceLastDataPollMs < SENXX_POLL_INTERVAL)) {
@@ -1017,6 +1022,7 @@ uint8_t SENXXSensor::getMeasurements()
     }
 
     lastDataPoll = now;
+    pnReadCredit = false;
 
     return 0;
 }
@@ -1024,6 +1030,13 @@ uint8_t SENXXSensor::getMeasurements()
 int32_t SENXXSensor::wakeUpTimeMs()
 {
     return SENXX_PM_WARMUP_MS_2;
+}
+
+// getMeasurements() refuses data within SENXX_POLL_INTERVAL of the last poll, so ready is not ready before that
+uint32_t SENXXSensor::pendingPollMs(uint32_t now)
+{
+    const uint32_t sincePoll = now - lastDataPoll;
+    return lastDataPoll && sincePoll < SENXX_POLL_INTERVAL ? SENXX_POLL_INTERVAL - sincePoll : 0;
 }
 
 int32_t SENXXSensor::pendingForReadyMs()
@@ -1048,28 +1061,38 @@ int32_t SENXXSensor::pendingForReadyMs()
             return SENXX_PM_WARMUP_MS_1 - sincePmMeasureStarted;
         }
 
-        // Get PN values to check if we are above or below threshold
-        readPNValues(true);
-        lastDataPoll = now;
+        // Get PN values to check if we are above or below threshold, once per measurement. Kept apart from
+        // senxxmeasurement, which a differential read from getMetrics() can overwrite, and from lastDataPoll,
+        // so a high concentration is read at once
+        if (!pnThresholdPolled) {
+            if (readPNValues(true)) {
+                pnThresholdPolled = true;
+                pnReadCredit = true;
+                pN4p0Cumulative = senxxmeasurement.pN4p0;
+            } else if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
+                // Unknown concentration: retry, and never read before the full warm-up
+                return min((uint32_t)SENXX_POLL_INTERVAL, SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted);
+            }
+        }
 
         // If the reading is low (the threshold is in #/cm3) and second warmUp hasn't passed we return to come back later
-        if ((senxxmeasurement.pN4p0 / 100) < SENXX_PN4P0_CONC_THD && sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
+        if ((pN4p0Cumulative / 100) < SENXX_PN4P0_CONC_THD && sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
             state = SENXX_MEASUREMENT_2;
             // Report how many seconds are pending to cover the first warm up period
-            return SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted;
+            return max(SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted, pendingPollMs(now));
         }
         // CO2 sensor has an additional warmup time
         if (hasCO2 && sincePmMeasureStarted < SEN6X_CO2_WARMUP_MS) {
-            return SEN6X_CO2_WARMUP_MS - sincePmMeasureStarted;
+            return max(SEN6X_CO2_WARMUP_MS - sincePmMeasureStarted, pendingPollMs(now));
         }
-        return 0;
+        return pendingPollMs(now);
     }
     case SENXX_MEASUREMENT_2: {
         if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
             // Report how many seconds are pending to cover the first warm up period
             return SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted;
         }
-        return 0;
+        return pendingPollMs(now);
     }
     case SENXX_CLEANING: {
         uint32_t sinceCleaningStarted = now - cleaningStarted;
