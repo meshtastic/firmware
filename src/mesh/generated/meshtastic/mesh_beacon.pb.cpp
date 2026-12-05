@@ -9,4 +9,7 @@
 PB_BIND(meshtastic_MeshBeacon, meshtastic_MeshBeacon, AUTO)
 
 
+PB_BIND(meshtastic_CustomModem, meshtastic_CustomModem, AUTO)
+
+
 

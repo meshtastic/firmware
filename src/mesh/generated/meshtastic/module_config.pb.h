@@ -137,7 +137,12 @@ typedef enum _meshtastic_ModuleConfig_MeshBeaconConfig_Flags {
     /* When both text and offer content are present, split the beacon into a separate
  MESH_BEACON_APP (offer only) and TEXT_MESSAGE_APP (text only) packet, so firmware
  that only decodes TEXT_MESSAGE_APP still receives the human-readable text. */
-    meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT = 4
+    meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT = 4,
+    /* Advertise this radio's own LoRa settings, read when each beacon is sent, instead of
+ broadcast_offer_region, broadcast_offer_preset and broadcast_offer_frequency_slot. On
+ custom settings (Config.LoRaConfig.use_preset false) the offer carries them as
+ MeshBeacon.offer_custom_modem, with offer_frequency_slot or offer_override_frequency. */
+    meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS = 8
 } meshtastic_ModuleConfig_MeshBeaconConfig_Flags;
 
 /* Struct definitions */
@@ -497,7 +502,7 @@ typedef struct _meshtastic_ModuleConfig_MeshBeaconConfig_BroadcastTarget {
 
 /* MeshBeacon module config */
 typedef struct _meshtastic_ModuleConfig_MeshBeaconConfig {
-    /* Bitwise-OR of Flags values (listen / broadcast / legacy-split toggles). */
+    /* Bitwise-OR of Flags values. Firmware clears bits that name no flag. */
     uint32_t flags;
     /* Frequency slot to advertise, 1-based, matching Config.LoRaConfig.channel_num.
  Unset means the receiver derives it from the advertised region, channel name and
@@ -511,7 +516,10 @@ typedef struct _meshtastic_ModuleConfig_MeshBeaconConfig {
  max_size is 61 because it counts the terminator, which is what leaves a client a
  round 60. */
     char broadcast_message[61];
-    /* Optional channel (name + PSK) to advertise in the MeshBeacon offer_channel field. */
+    /* Optional channel (name + PSK) to advertise in the MeshBeacon offer_channel field.
+ Firmware clears id, channel_num and module_settings, which describe a node's own copy of a
+ channel rather than the channel a listener joins. use_aead, uplink_enabled and
+ downlink_enabled are kept. */
     bool has_broadcast_offer_channel;
     meshtastic_ChannelSettings broadcast_offer_channel;
     /* Optional region to advertise in the MeshBeacon offer_region field. */
@@ -519,7 +527,7 @@ typedef struct _meshtastic_ModuleConfig_MeshBeaconConfig {
     /* Optional modem preset to advertise in the MeshBeacon offer_preset field. */
     bool has_broadcast_offer_preset;
     meshtastic_Config_LoRaConfig_ModemPreset broadcast_offer_preset;
-    /* How often to broadcast, in seconds. Min 3600 (1 h), default 3600. */
+    /* How often to broadcast, in seconds. Min 3600 (1 h), max 864000 (10 days), default 3600. */
     uint32_t broadcast_interval_secs;
     /* Broadcast destination list.
  The broadcaster sends one beacon copy per distinct destination, in sequence, temporarily
@@ -635,8 +643,8 @@ extern "C" {
 #define _meshtastic_ModuleConfig_CannedMessageConfig_InputEventChar_ARRAYSIZE ((meshtastic_ModuleConfig_CannedMessageConfig_InputEventChar)(meshtastic_ModuleConfig_CannedMessageConfig_InputEventChar_BACK+1))
 
 #define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_MIN meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_NONE
-#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_MAX meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT
-#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_ARRAYSIZE ((meshtastic_ModuleConfig_MeshBeaconConfig_Flags)(meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT+1))
+#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_MAX meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS
+#define _meshtastic_ModuleConfig_MeshBeaconConfig_Flags_ARRAYSIZE ((meshtastic_ModuleConfig_MeshBeaconConfig_Flags)(meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_OFFER_OWN_SETTINGS+1))
 
 
 

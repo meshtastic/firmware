@@ -12,10 +12,25 @@
 #endif
 
 /* Struct definitions */
+/* Custom LoRa modulation, for a mesh that runs no modem preset.
+ Values use the units of the matching Config.LoRaConfig fields. */
+typedef struct _meshtastic_CustomModem {
+    /* Bandwidth as Config.LoRaConfig.bandwidth, which is an encoded value rather than literal kHz:
+ 8 means 7.8, 10 means 10.4, 16 means 15.6, 21 means 20.8, 31 means 31.25, 42 means 41.7,
+ 62 means 62.5, 200 means 203.125, 400 means 406.25, 800 means 812.5, 1600 means 1625.
+ Other values are taken as kHz. */
+    uint32_t bandwidth;
+    /* Spreading factor, as Config.LoRaConfig.spread_factor. */
+    uint32_t spread_factor;
+    /* Coding rate denominator, as Config.LoRaConfig.coding_rate (5 means 4/5). */
+    uint32_t coding_rate;
+} meshtastic_CustomModem;
+
 /* Payload for MESH_BEACON_APP packets.
  Periodically broadcast by nodes in beacon mode.
  Listeners deliver the text message to the local inbox and cache any offered
- channel/preset for the client app to act on - the firmware never auto-applies them. */
+ channel, modulation and frequency for the client app to act on - the firmware never
+ auto-applies them. */
 typedef struct _meshtastic_MeshBeacon {
     /* Human-readable beacon message. Max 100 bytes enforced by firmware on send. */
     char message[61];
@@ -23,10 +38,11 @@ typedef struct _meshtastic_MeshBeacon {
  A client app may offer to switch the user to this channel; firmware never applies it automatically. */
     bool has_offer_channel;
     meshtastic_ChannelSettings offer_channel;
-    /* Optional region being advertised alongside offer_preset. */
+    /* Optional region being advertised alongside offer_preset or offer_custom_modem. */
     meshtastic_Config_LoRaConfig_RegionCode offer_region;
     /* Optional modem preset being advertised.
- Combined with offer_region, tells a client "there is a mesh on this preset/region". */
+ Combined with offer_region, tells a client "there is a mesh on this preset/region".
+ Never set together with offer_custom_modem. */
     bool has_offer_preset;
     meshtastic_Config_LoRaConfig_ModemPreset offer_preset;
     /* Frequency slot this mesh uses, 1-based, matching Config.LoRaConfig.channel_num.
@@ -35,9 +51,22 @@ typedef struct _meshtastic_MeshBeacon {
  covers both a region with a mandated slot and a mesh on the default name hash.
  PRESENT means this mesh deliberately deviates from what derivation would produce; a
  client should still validate the result against its own region before offering to join.
- Do not send 0 - it is the same as omitting the field. */
+ Do not send 0 - it is the same as omitting the field.
+ Always set with offer_custom_modem unless offer_override_frequency is, since a receiver
+ cannot derive a slot for custom settings. Never set together with offer_override_frequency. */
     bool has_offer_frequency_slot;
     uint32_t offer_frequency_slot;
+    /* Custom LoRa settings being advertised, for a mesh that runs no preset
+ (Config.LoRaConfig.use_preset false). A joiner sets use_preset false and these values.
+ Never set together with offer_preset. */
+    bool has_offer_custom_modem;
+    meshtastic_CustomModem offer_custom_modem;
+    /* Frequency in MHz the advertised mesh uses, matching Config.LoRaConfig.override_frequency,
+ for a mesh off the slot grid. Lies inside offer_region's band, including half the
+ bandwidth on each side; a client validates that against its own region before offering
+ to join. Never set together with offer_frequency_slot. */
+    bool has_offer_override_frequency;
+    float offer_override_frequency;
 } meshtastic_MeshBeacon;
 
 
@@ -46,15 +75,22 @@ extern "C" {
 #endif
 
 /* Initializer values for message structs */
-#define meshtastic_MeshBeacon_init_default       {"", false, meshtastic_ChannelSettings_init_default, _meshtastic_Config_LoRaConfig_RegionCode_MIN, false, _meshtastic_Config_LoRaConfig_ModemPreset_MIN, false, 0}
-#define meshtastic_MeshBeacon_init_zero          {"", false, meshtastic_ChannelSettings_init_zero, _meshtastic_Config_LoRaConfig_RegionCode_MIN, false, _meshtastic_Config_LoRaConfig_ModemPreset_MIN, false, 0}
+#define meshtastic_MeshBeacon_init_default       {"", false, meshtastic_ChannelSettings_init_default, _meshtastic_Config_LoRaConfig_RegionCode_MIN, false, _meshtastic_Config_LoRaConfig_ModemPreset_MIN, false, 0, false, meshtastic_CustomModem_init_default, false, 0}
+#define meshtastic_CustomModem_init_default      {0, 0, 0}
+#define meshtastic_MeshBeacon_init_zero          {"", false, meshtastic_ChannelSettings_init_zero, _meshtastic_Config_LoRaConfig_RegionCode_MIN, false, _meshtastic_Config_LoRaConfig_ModemPreset_MIN, false, 0, false, meshtastic_CustomModem_init_zero, false, 0}
+#define meshtastic_CustomModem_init_zero         {0, 0, 0}
 
 /* Field tags (for use in manual encoding/decoding) */
+#define meshtastic_CustomModem_bandwidth_tag     1
+#define meshtastic_CustomModem_spread_factor_tag 2
+#define meshtastic_CustomModem_coding_rate_tag   3
 #define meshtastic_MeshBeacon_message_tag        1
 #define meshtastic_MeshBeacon_offer_channel_tag  2
 #define meshtastic_MeshBeacon_offer_region_tag   3
 #define meshtastic_MeshBeacon_offer_preset_tag   4
 #define meshtastic_MeshBeacon_offer_frequency_slot_tag 5
+#define meshtastic_MeshBeacon_offer_custom_modem_tag 6
+#define meshtastic_MeshBeacon_offer_override_frequency_tag 7
 
 /* Struct field encoding specification for nanopb */
 #define meshtastic_MeshBeacon_FIELDLIST(X, a) \
@@ -62,19 +98,32 @@ X(a, STATIC,   SINGULAR, STRING,   message,           1) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  offer_channel,     2) \
 X(a, STATIC,   SINGULAR, UENUM,    offer_region,      3) \
 X(a, STATIC,   OPTIONAL, UENUM,    offer_preset,      4) \
-X(a, STATIC,   OPTIONAL, UINT32,   offer_frequency_slot,   5)
+X(a, STATIC,   OPTIONAL, UINT32,   offer_frequency_slot,   5) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  offer_custom_modem,   6) \
+X(a, STATIC,   OPTIONAL, FLOAT,    offer_override_frequency,   7)
 #define meshtastic_MeshBeacon_CALLBACK NULL
 #define meshtastic_MeshBeacon_DEFAULT NULL
 #define meshtastic_MeshBeacon_offer_channel_MSGTYPE meshtastic_ChannelSettings
+#define meshtastic_MeshBeacon_offer_custom_modem_MSGTYPE meshtastic_CustomModem
+
+#define meshtastic_CustomModem_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   bandwidth,         1) \
+X(a, STATIC,   SINGULAR, UINT32,   spread_factor,     2) \
+X(a, STATIC,   SINGULAR, UINT32,   coding_rate,       3)
+#define meshtastic_CustomModem_CALLBACK NULL
+#define meshtastic_CustomModem_DEFAULT NULL
 
 extern const pb_msgdesc_t meshtastic_MeshBeacon_msg;
+extern const pb_msgdesc_t meshtastic_CustomModem_msg;
 
 /* Defines for backwards compatibility with code written before nanopb-0.4.0 */
 #define meshtastic_MeshBeacon_fields &meshtastic_MeshBeacon_msg
+#define meshtastic_CustomModem_fields &meshtastic_CustomModem_msg
 
 /* Maximum encoded size of messages (where known) */
 #define MESHTASTIC_MESHTASTIC_MESH_BEACON_PB_H_MAX_SIZE meshtastic_MeshBeacon_size
-#define meshtastic_MeshBeacon_size               148
+#define meshtastic_CustomModem_size              18
+#define meshtastic_MeshBeacon_size               173
 
 #ifdef __cplusplus
 } /* extern "C" */

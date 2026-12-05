@@ -34,6 +34,8 @@
 #define default_node_info_broadcast_secs 3 * 60 * 60
 #define default_neighbor_info_broadcast_secs 6 * 60 * 60
 #define default_mesh_beacon_min_broadcast_interval_secs 3600
+// Under 49.7 days, where beaconIntervalMs()'s secs * 1000 wraps a uint32_t.
+#define default_mesh_beacon_max_broadcast_interval_secs (10 * 24 * 60 * 60)
 #define min_node_info_broadcast_secs 60 * 60 // No regular broadcasts of more than once an hour
 #define min_neighbor_info_broadcast_secs 4 * 60 * 60
 #define default_map_publish_interval_secs 60 * 60
