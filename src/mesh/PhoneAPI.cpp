@@ -1431,7 +1431,7 @@ meshtastic_MeshPacket PhoneAPI::makeReplayTelemetryPacket(const meshtastic_NodeI
     pkt.to = NODENUM_BROADCAST;
     pkt.rx_time = wallClockCaptureTimeOrZero(captureTime);
     pkt.has_rx_time = pkt.rx_time != 0;
-    pkt.id = makeReplayPacketId(header->num, pkt.rx_time, meshtastic_Telemetry_device_metrics_tag);
+    pkt.id = makeReplayPacketId(header->num, captureTime, meshtastic_Telemetry_device_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
     pkt.via_mqtt = nodeInfoLiteViaMqtt(header);
@@ -1543,7 +1543,7 @@ meshtastic_MeshPacket PhoneAPI::makeReplayEnvironmentPacket(const meshtastic_Nod
     pkt.to = NODENUM_BROADCAST;
     pkt.rx_time = wallClockCaptureTimeOrZero(captureTime);
     pkt.has_rx_time = pkt.rx_time != 0;
-    pkt.id = makeReplayPacketId(header->num, pkt.rx_time, meshtastic_Telemetry_environment_metrics_tag);
+    pkt.id = makeReplayPacketId(header->num, captureTime, meshtastic_Telemetry_environment_metrics_tag);
     pkt.channel = header->channel;
     pkt.rx_snr = header->snr;
     pkt.via_mqtt = nodeInfoLiteViaMqtt(header);
