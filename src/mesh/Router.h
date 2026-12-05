@@ -216,7 +216,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     class ReceivedFrameScope
     {
       public:
-        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false);
+        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false, bool suppressUdp = false);
         ~ReceivedFrameScope();
         ReceivedFrameScope(const ReceivedFrameScope &) = delete;
         ReceivedFrameScope &operator=(const ReceivedFrameScope &) = delete;
@@ -227,6 +227,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
         Router &scopedRouter;
         const meshtastic_MeshPacket *previous;
         bool previousUdpEmitted;
+        bool previousUdpSuppressed;
         meshtastic_MeshPacket *owned = nullptr;
     };
 
@@ -247,6 +248,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     const meshtastic_MeshPacket *receivedFrame = nullptr;
     /// Set by Router::send() when the active receivedFrame was already emitted via sendToUdp().
     bool receivedFrameEmittedToUdp = false;
+    /// Set by ReceivedFrameScope when an opaque copy was already forwarded to UDP and RF relay must skip UDP.
+    bool receivedFrameUdpSuppressed = false;
 
     /**
      * Every (non duplicate) packet this node receives will be passed through this method.  This allows subclasses to
@@ -301,6 +304,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     uint8_t opaqueUplinkNext = 0;
 
 #if HAS_UDP_MULTICAST
+    /// Returns true when an opaque LoRa (from, id) is already in the UDP dedup ring.
+    bool wasOpaqueUdpForwarded(NodeNum from, PacketId id) const;
+
     /// Record an opaque LoRa (from, id) already emitted to UDP via Router::send() so a later
     /// duplicate copy that skips LoRa relay does not re-emit onto UDP.
     void noteOpaqueUdpForwarded(NodeNum from, PacketId id);

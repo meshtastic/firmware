@@ -306,8 +306,9 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
     return true;
 }
 
-Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy)
-    : scopedRouter(r), previous(r.receivedFrame), previousUdpEmitted(r.receivedFrameEmittedToUdp)
+Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy, bool suppressUdp)
+    : scopedRouter(r), previous(r.receivedFrame), previousUdpEmitted(r.receivedFrameEmittedToUdp),
+      previousUdpSuppressed(r.receivedFrameUdpSuppressed)
 {
     if (frame && frame->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
         frame = nullptr; // Arrived decoded (phone, MQTT downlink): there is no ciphertext to forward
@@ -317,12 +318,14 @@ Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshP
     }
     scopedRouter.receivedFrame = frame;
     scopedRouter.receivedFrameEmittedToUdp = false;
+    scopedRouter.receivedFrameUdpSuppressed = suppressUdp;
 }
 
 Router::ReceivedFrameScope::~ReceivedFrameScope()
 {
     scopedRouter.receivedFrame = previous;
     scopedRouter.receivedFrameEmittedToUdp = previousUdpEmitted;
+    scopedRouter.receivedFrameUdpSuppressed = previousUdpSuppressed;
     packetPool.release(owned); // release() handles nullptr
 }
 
@@ -690,8 +693,8 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         packetPool.release(p_decoded);
     }
 
-    sendToUdp(p);
-    if (receivedFrame && p->from == receivedFrame->from && p->id == receivedFrame->id)
+    const bool matchesReceivedFrame = receivedFrame && p->from == receivedFrame->from && p->id == receivedFrame->id;
+    if (!(matchesReceivedFrame && receivedFrameUdpSuppressed) && sendToUdp(p) && matchesReceivedFrame)
         receivedFrameEmittedToUdp = true;
 
     // Only already-encrypted frames (relayed, phone-sourced) reach here oversized; perhapsEncode()
@@ -1795,14 +1798,21 @@ bool Router::sendToUdp(const meshtastic_MeshPacket *p)
 }
 
 #if HAS_UDP_MULTICAST
-void Router::noteOpaqueUdpForwarded(NodeNum from, PacketId id)
+bool Router::wasOpaqueUdpForwarded(NodeNum from, PacketId id) const
 {
     if (id == 0)
-        return;
+        return false;
     for (const auto &seen : opaqueUdpSeen) {
         if (seen.from == from && seen.id == id)
-            return;
+            return true;
     }
+    return false;
+}
+
+void Router::noteOpaqueUdpForwarded(NodeNum from, PacketId id)
+{
+    if (id == 0 || wasOpaqueUdpForwarded(from, id))
+        return;
     opaqueUdpSeen[opaqueUdpNext] = {from, id};
     opaqueUdpNext = (opaqueUdpNext + 1) % opaqueUdpCapacity;
 }
@@ -1813,13 +1823,10 @@ void Router::perhapsForwardOpaqueToUdp(const meshtastic_MeshPacket *p)
         p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
         return;
 
-    for (const auto &seen : opaqueUdpSeen) {
-        if (seen.from == p->from && seen.id == p->id)
-            return;
-    }
-    opaqueUdpSeen[opaqueUdpNext] = {p->from, p->id};
-    opaqueUdpNext = (opaqueUdpNext + 1) % opaqueUdpCapacity;
-    sendToUdp(p);
+    if (wasOpaqueUdpForwarded(p->from, p->id))
+        return;
+    if (sendToUdp(p))
+        noteOpaqueUdpForwarded(p->from, p->id);
 }
 #endif
 
@@ -1936,16 +1943,21 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         // generate it here from the still-encrypted packet before opaque relay.
         if (isFromUs(p))
             perhapsGenerateImplicitAckForOwnOverheard(p);
+#if HAS_UDP_MULTICAST
+        const bool alreadyForwardedToUdp = wasOpaqueUdpForwarded(p->from, p->id);
+#else
+        constexpr bool alreadyForwardedToUdp = false;
+#endif
         bool relayedToUdp = false;
         {
-            ReceivedFrameScope frame(*this, p);
+            ReceivedFrameScope frame(*this, p, false, alreadyForwardedToUdp);
             relayOpaquePacket(p);
             relayedToUdp = frame.wasEmittedToUdp();
         }
 #if HAS_UDP_MULTICAST
         if (relayedToUdp) {
             noteOpaqueUdpForwarded(p->from, p->id);
-        } else {
+        } else if (!alreadyForwardedToUdp) {
             perhapsForwardOpaqueToUdp(p);
         }
 #else
