@@ -1276,7 +1276,7 @@ bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
 // Korean input (나랏글), in 한 mode (Alt+Space, handleInputModeKey): the keys printed with a phone keypad's digits type its
 // 나랏글 keys: W E R (1 2 3) ㄱ ㄴ ㅏㅓ, S D F (4 5 6) ㄹ ㅁ ㅗㅜ, Z X C (7 8 9) ㅅ ㅇ ㅣ, A (*) 획추가, mic (0) ㅡ, Q (#)
 // 쌍자음. The syllable being composed stands at the cursor; space, punctuation, Enter and the cursor keys finish it, backspace
-// removes its last letter and Esc drops it. The other letters type nothing
+// removes its last letter (a held one the whole word) and Esc drops it. The other letters type nothing
 bool CannedMessageModule::handleHangulInput(const InputEvent *event)
 {
 #if HAS_HANGUL_INPUT
@@ -1287,6 +1287,10 @@ bool CannedMessageModule::handleHangulInput(const InputEvent *event)
         (cursor < hangulShown.length() || freetext.substring(cursor - hangulShown.length(), cursor) != hangulShown))
         hangulCommit();
 
+    if (event->kbchar == INPUT_BROKER_MSG_DELETE_WORD) {
+        hangulCommit(); // a held Backspace deletes the word, the syllable being composed with it
+        return false;
+    }
     if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
         if (event->kbchar == INPUT_BROKER_MSG_MIC)
             return hangulKey(HG_KEY_EU);
