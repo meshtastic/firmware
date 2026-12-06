@@ -91,7 +91,7 @@ MPR121Keyboard::MPR121Keyboard() : m_wire(nullptr), m_addr(0), readCallback(null
 {
     // LOG_DEBUG("MPR121 @ %02x", m_addr);
     state = Init;
-    last_key = -1;
+    last_key = UINT8_MAX;
     last_tap = 0L;
     char_idx = 0;
     queue = "";
@@ -177,7 +177,7 @@ void MPR121Keyboard::reset()
     delay(20);
     writeRegister(_MPR121_REG_CONFIG2, 0x21);
     delay(20);
-    // Enter run mode by Seting partial filter calibration tracking, disable proximity detection, enable 12 channels
+    // Enter run mode by setting partial filter calibration tracking, disable proximity detection, enable 12 channels
     writeRegister(_MPR121_REG_ELECTRODE_CONFIG,
                   ECR_CALIBRATION_TRACK_FROM_FULL_FILTER | ECR_PROXIMITY_DETECTION_OFF | ECR_TOUCH_DETECTION_12CH);
     delay(100);
@@ -286,10 +286,10 @@ void MPR121Keyboard::pressed(uint16_t keyRegister)
         return;
     }
     if (keyCount(keyRegister) != 1) {
-        LOG_DEBUG("Multipress");
+        LOG_INPUT("Multipress");
         return;
     } else {
-        LOG_DEBUG("Pressed");
+        LOG_INPUT("Pressed");
     }
     uint16_t buttonState = keyRegister & _KEY_MASK;
     uint8_t next_pin = 0;
@@ -299,7 +299,7 @@ void MPR121Keyboard::pressed(uint16_t keyRegister)
         }
     }
     uint8_t next_key = MPR121_KeyMap[next_pin];
-    LOG_DEBUG("MPR121 Pin: %i Key: %i", next_pin, next_key);
+    LOG_INPUT("MPR121 Pin: %i Key: %i", next_pin, next_key);
     uint32_t now = millis();
     int32_t tap_interval = now - last_tap;
     if (tap_interval < 0) {
@@ -327,7 +327,7 @@ void MPR121Keyboard::held(uint16_t keyRegister)
     if (keyCount(keyRegister) != 1) {
         return;
     }
-    LOG_DEBUG("Held");
+    LOG_INPUT("Held");
     uint16_t buttonState = keyRegister & _KEY_MASK;
     uint8_t next_key = 0;
     for (uint8_t i = 0; i < 12; ++i) {
@@ -348,7 +348,7 @@ void MPR121Keyboard::held(uint16_t keyRegister)
         state = HeldLong; // heldlong will allow this function to still fire, but prevent a "release"
         queueEvent(MPR121_LongPressMap[last_key]);
         last_tap = now;
-        LOG_DEBUG("Long Press Key: %i Map: %i", last_key, MPR121_LongPressMap[last_key]);
+        LOG_INPUT("Long Press Key: %i Map: %i", last_key, MPR121_LongPressMap[last_key]);
     }
     return;
 }
@@ -359,18 +359,18 @@ void MPR121Keyboard::released()
         return;
     }
     // would clear longpress callback... later.
-    if (last_key < 0 || last_key > _NUM_KEYS) { // reset to idle if last_key out of bounds
-        last_key = -1;
+    if (last_key >= _NUM_KEYS) { // reset to idle if last_key out of bounds
+        last_key = UINT8_MAX;
         state = Idle;
         return;
     }
-    LOG_DEBUG("Released");
+    LOG_INPUT("Released");
     if (char_idx > 0 && TapMod[last_key] > 1) {
         queueEvent(MPR121_BSP);
-        LOG_DEBUG("Multi Press, Backspace");
+        LOG_INPUT("Multi Press, Backspace");
     }
     queueEvent(MPR121_TapMap[last_key][(char_idx % TapMod[last_key])]);
-    LOG_DEBUG("Key Press: %i Index:%i if %i Map: %i", last_key, char_idx, TapMod[last_key],
+    LOG_INPUT("Key Press: %i Index:%i if %i Map: %i", last_key, char_idx, TapMod[last_key],
               MPR121_TapMap[last_key][(char_idx % TapMod[last_key])]);
 }
 

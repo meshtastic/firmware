@@ -1,4 +1,5 @@
 #include "MeshModule.h"
+#include "AckProof.h"
 #include "Channels.h"
 #include "MeshService.h"
 #include "NodeDB.h"
@@ -10,6 +11,7 @@
 std::vector<MeshModule *> *MeshModule::modules;
 
 const meshtastic_MeshPacket *MeshModule::currentRequest;
+RxSource MeshModule::currentRequestSource = RX_SRC_RADIO;
 uint8_t MeshModule::numPeriodicModules = 0;
 
 /**
@@ -18,13 +20,19 @@ uint8_t MeshModule::numPeriodicModules = 0;
  */
 meshtastic_MeshPacket *MeshModule::currentReply;
 
-MeshModule::MeshModule(const char *_name) : name(_name)
+MeshModule::MeshModule(const char *_name, meshtastic_PortNum _ourPortNum) : name(_name), ourPortNum(_ourPortNum)
 {
     // Can't trust static initializer order, so we check each time
     if (!modules)
         modules = new std::vector<MeshModule *>();
 
     modules->push_back(this);
+}
+
+bool MeshModule::replyPortMatches(meshtastic_PortNum modulePort, const meshtastic_MeshPacket &mp)
+{
+    return modulePort != meshtastic_PortNum_UNKNOWN_APP && mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+           mp.decoded.portnum == modulePort;
 }
 
 void MeshModule::setup() {}
@@ -46,7 +54,7 @@ int32_t MeshModule::setStartDelay()
 }
 
 meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex,
-                                               uint8_t hopLimit)
+                                               uint8_t hopLimit, const meshtastic_MeshPacket *relaySource)
 {
     meshtastic_Routing c = meshtastic_Routing_init_default;
 
@@ -57,6 +65,8 @@ meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, Nod
     // So we manually call pb_encode_to_bytes and specify routing port number
     // auto p = allocDataProtobuf(c);
     meshtastic_MeshPacket *p = router->allocForSending();
+    if (!p)
+        return nullptr;
     p->decoded.portnum = meshtastic_PortNum_ROUTING_APP;
     p->decoded.payload.size =
         pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_Routing_msg, &c);
@@ -67,8 +77,28 @@ meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, Nod
     p->to = to;
     p->decoded.request_id = idFrom;
     p->channel = chIndex;
+    // When this ack reports an overheard rebroadcast of our own packet, carry that copy's relaying node
+    // and the link metrics (RSSI/SNR) we heard it at, so the phone can attribute them to the relayer. The
+    // ack is delivered locally (to == us), so Router::send() is bypassed and won't overwrite these.
+    if (relaySource) {
+        p->relay_node = relaySource->relay_node;
+        // rx_rssi has explicit presence: has_rx_rssi has to travel with it or the reading never encodes
+        p->has_rx_rssi = relaySource->has_rx_rssi;
+        p->rx_rssi = relaySource->rx_rssi;
+        p->rx_snr = relaySource->rx_snr;
+        // The transport the copy was heard on decides in ReliableRouter::sniffReceived() whether the ack
+        // ends the LoRa retries.
+        p->transport_mechanism = relaySource->transport_mechanism;
+    }
+#if !(MESHTASTIC_EXCLUDE_PKI)
+    // Prove to the original sender that this ack came from the node holding their pairwise key.
+    // No-op unless we hold an authoritative key for `to`. Must follow the request_id and payload
+    // assignments above: the proof covers request_id and is appended to the payload.
+    ackProofAttach(p);
+#endif
+
     if (err != meshtastic_Routing_Error_NONE)
-        LOG_WARN("Alloc an err=%d,to=0x%x,idFrom=0x%x,id=0x%x", err, to, idFrom, p->id);
+        LOG_WARN("Alloc an err=%d,to=0x%08x,idFrom=0x%08x,id=0x%08x", err, to, idFrom, p->id);
 
     return p;
 }
@@ -79,13 +109,15 @@ meshtastic_MeshPacket *MeshModule::allocErrorResponse(meshtastic_Routing_Error e
     uint8_t channelIndex =
         p->which_payload_variant == meshtastic_MeshPacket_decoded_tag ? p->channel : channels.getPrimaryIndex();
     auto r = allocAckNak(err, getFrom(p), p->id, channelIndex);
+    if (!r) // pool exhausted; callers treat a null reply as "no response"
+        return nullptr;
 
     setReplyTo(r, *p);
 
     return r;
 }
 
-void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
+void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src)
 {
     // LOG_DEBUG("In call modules");
     bool moduleFound = false;
@@ -105,6 +137,8 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
         auto &pi = **i;
 
         pi.currentRequest = &mp;
+        pi.currentRequestSource = src;
+        pi.ignoreRequest = false;
 
         /// We only call modules that are interested in the packet (and the message is destined to us or we are promiscious)
         bool wantsPacket = (isDecoded || pi.encryptedOk) && (pi.isPromiscuous || toUs) && pi.wantPacket(&mp);
@@ -117,8 +151,6 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
         assert(!pi.myReply); // If it is !null it means we have a bug, because it should have been sent the previous time
 
         if (wantsPacket) {
-            LOG_DEBUG("Module '%s' wantsPacket=%d", pi.name, wantsPacket);
-
             moduleFound = true;
 
             /// received channel (or NULL if not decoded)
@@ -144,8 +176,6 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
             } else {
                 ProcessMessage handled = pi.handleReceived(mp);
 
-                pi.alterReceived(mp);
-
                 // Possibly send replies (but only if the message was directed to us specifically, i.e. not for promiscious
                 // sniffing) also: we only let the one module send a reply, once that happens, remaining modules are not
                 // considered
@@ -155,17 +185,26 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
                 // better solution (FIXME) would be to let phones have their own distinct addresses and we 'route' to them like
                 // any other node.
                 if (isDecoded && mp.decoded.want_response && toUs && (!isFromUs(&mp) || isToUs(&mp)) && !currentReply) {
-                    pi.sendResponse(mp);
+                    if (replyPortMatches(pi.ourPortNum, mp)) {
+                        pi.sendResponse(mp);
+                        LOG_INFO("Asked module '%s' to send a response", pi.name);
+                    } else {
+                        LOG_DEBUG("Module '%s' can't respond on portnum=%d", pi.name, mp.decoded.portnum);
+                    }
                     ignoreRequest = ignoreRequest || pi.ignoreRequest; // If at least one module asks it, we may ignore a request
-                    LOG_INFO("Asked module '%s' to send a response", pi.name);
-                } else {
-                    LOG_DEBUG("Module '%s' considered", pi.name);
                 }
 
                 // If the requester didn't ask for a response we might need to discard unused replies to prevent memory leaks
                 if (pi.myReply) {
-                    LOG_DEBUG("Discard an unneeded response");
-                    packetPool.release(pi.myReply);
+                    if (pi.myReply->decoded.portnum == meshtastic_PortNum_ROUTING_APP && !currentReply && isDecoded &&
+                        !mp.decoded.want_response && mp.want_ack && isToUs(&mp)) {
+                        // A refusal NAK takes the place of the plain ACK ReliableRouter would otherwise send
+                        currentReply = pi.myReply;
+                        currentReply->want_ack = false;
+                    } else {
+                        LOG_DEBUG("Discard an unneeded response");
+                        packetPool.release(pi.myReply);
+                    }
                     pi.myReply = NULL;
                 }
 
@@ -178,6 +217,10 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
 
         pi.currentRequest = NULL;
     }
+
+    // callModules never sees a filtered duplicate, so this is a fresh processing: the cache keeps its latest answer
+    if (isDecoded && mp.want_ack && isToUs(&mp))
+        router->rememberRefusal(getFrom(&mp), mp.id, meshtastic_Routing_Error_NONE);
 
     if (isDecoded && mp.decoded.want_response && toUs) {
         if (currentReply) {
@@ -197,6 +240,16 @@ void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
             routingModule->sendAckNak(meshtastic_Routing_Error_NO_RESPONSE, getFrom(&mp), mp.id, mp.channel,
                                       routingModule->getHopLimitForResponse(mp));
         }
+    } else if (currentReply && toUs) {
+        printPacket("Send refusal", currentReply);
+        meshtastic_Routing refusal = meshtastic_Routing_init_default;
+        if (currentReply->decoded.portnum == meshtastic_PortNum_ROUTING_APP &&
+            pb_decode_from_bytes(currentReply->decoded.payload.bytes, currentReply->decoded.payload.size,
+                                 meshtastic_Routing_fields, &refusal) &&
+            refusal.which_variant == meshtastic_Routing_error_reason_tag)
+            router->rememberRefusal(getFrom(&mp), mp.id, refusal.error_reason); // so a retransmitted duplicate is NAKed too
+        service->sendToMesh(currentReply);
+        currentReply = NULL;
     }
 
     if (!moduleFound && isDecoded) {

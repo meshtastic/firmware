@@ -52,8 +52,6 @@ extern "C" {
 #define LED_BLUE PIN_LED1
 #define LED_GREEN PIN_LED2
 
-#define LED_CONN PIN_GREEN
-
 #define LED_STATE_ON 0 // State when LED is lit
 
 /*
@@ -163,7 +161,6 @@ External serial flash WP25R1635FZUIL0
 
 // Controls power for all peripherals (eink + GPS + LoRa + Sensor)
 #define PIN_POWER_EN (0 + 12)
-// #define PIN_POWER_EN1 (0 + 13)
 
 #define PIN_SPI1_MISO                                                                                                            \
     (32 + 7) // FIXME not really needed, but for now the SPI code requires something to be defined, pick an used GPIO
@@ -180,8 +177,8 @@ External serial flash WP25R1635FZUIL0
 #define PIN_GPS_STANDBY (32 + 2) // An output to wake GPS, low means allow sleep, high means force wake
 // Seems to be missing on this new board
 #define PIN_GPS_PPS (32 + 4) // Pulse per second input from the GPS
-#define GPS_TX_PIN (32 + 8)  // This is for bits going TOWARDS the CPU
-#define GPS_RX_PIN (32 + 9)  // This is for bits going TOWARDS the GPS
+#define GPS_TX_PIN (32 + 8)  // This is for bits going TOWARDS the GPS
+#define GPS_RX_PIN (32 + 9)  // This is for bits going TOWARDS the CPU
 
 #define GPS_THREAD_INTERVAL 50
 
@@ -191,7 +188,6 @@ External serial flash WP25R1635FZUIL0
 // PCF8563 RTC Module
 #define PIN_RTC_INT (0 + 16) // Interrupt from the PCF8563 RTC
 #define PCF8563_RTC 0x51
-#define HAS_RTC 1
 
 /*
  * SPI Interfaces

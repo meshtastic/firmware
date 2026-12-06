@@ -5,6 +5,8 @@
 #include <Arduino.h>
 #include <functional>
 
+#if !MESHTASTIC_EXCLUDE_WEBSERVER
+
 void initWebServer();
 void createSSLCert();
 
@@ -17,6 +19,8 @@ class WebServerThread : private concurrency::OSThread
     WebServerThread();
     uint32_t requestRestart = 0;
     void markActivity();
+    /// Run on the next loop pass instead of waiting out the idle interval.
+    void wake() { setIntervalFromNow(0); }
 
   protected:
     virtual int32_t runOnce() override;
@@ -24,3 +28,21 @@ class WebServerThread : private concurrency::OSThread
 };
 
 extern WebServerThread *webServerThread;
+
+#else
+// Stub implementations when web server is excluded
+inline void initWebServer() {}
+inline void createSSLCert() {}
+
+class WebServerThread
+{
+  public:
+    WebServerThread() {}
+    uint32_t requestRestart = 0;
+    void markActivity() {}
+    void wake() {}
+};
+
+inline WebServerThread *webServerThread = nullptr;
+
+#endif

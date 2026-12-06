@@ -50,7 +50,7 @@ extern "C" {
 
 #define PIN_LED1 (32 + 7) // P1.07 Blue D2
 
-#define LED_PIN PIN_LED1
+#define LED_POWER PIN_LED1
 
 #define LED_BLUE -1
 #define LED_STATE_ON 1 // State when LED is lit
@@ -113,7 +113,6 @@ extern "C" {
 #define GPS_RTC_INT -1
 #define GPS_RESETB_OUT -1
 
-#define BATTERY_PIN -1
 #define ADC_MULTIPLIER (2.0F)
 
 #define ADC_RESOLUTION 14

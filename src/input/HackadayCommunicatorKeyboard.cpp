@@ -106,8 +106,8 @@ static unsigned char HackadayCommunicatorTapMap[_TCA8418_NUM_KEYS][2] = {{},
                                                                          {}};
 
 HackadayCommunicatorKeyboard::HackadayCommunicatorKeyboard()
-    : TCA8418KeyboardBase(_TCA8418_ROWS, _TCA8418_COLS), modifierFlag(0), last_modifier_time(0), last_key(-1), next_key(-1),
-      last_tap(0L), char_idx(0), tap_interval(0)
+    : TCA8418KeyboardBase(_TCA8418_ROWS, _TCA8418_COLS), modifierFlag(0), last_modifier_time(0), last_key(UINT8_MAX),
+      next_key(UINT8_MAX), last_tap(0L), char_idx(0), tap_interval(0)
 {
     reset();
 }
@@ -141,13 +141,12 @@ void HackadayCommunicatorKeyboard::pressed(uint8_t key)
     if (state == Init || state == Busy) {
         return;
     }
-    LOG_DEBUG("Key pressed: %u", key);
+    LOG_INPUT("Key pressed: %u", key);
 
     if (modifierFlag && (millis() - last_modifier_time > _TCA8418_MULTI_TAP_THRESHOLD)) {
         modifierFlag = 0;
     }
 
-    uint8_t next_key = 0;
     int row = (key - 1) / 10;
     int col = (key - 1) % 10;
     if (row >= _TCA8418_ROWS || col >= _TCA8418_COLS) {
@@ -179,6 +178,13 @@ void HackadayCommunicatorKeyboard::pressed(uint8_t key)
 
     last_key = next_key;
     last_tap = now;
+
+    // Backspace (as this release will map it) starts a hold that deletes a word at a time; any other key ends one
+    if (HackadayCommunicatorTapMod[next_key] &&
+        HackadayCommunicatorTapMap[next_key][modifierFlag % HackadayCommunicatorTapMod[next_key]] == Key::BSP)
+        backspaceRepeat.press();
+    else
+        backspaceRepeat.cancel();
 }
 
 void HackadayCommunicatorKeyboard::released()
@@ -187,14 +193,20 @@ void HackadayCommunicatorKeyboard::released()
         return;
     }
 
-    if (last_key < 0 || last_key >= _TCA8418_NUM_KEYS) {
-        last_key = -1;
+    if (last_key >= _TCA8418_NUM_KEYS) {
+        last_key = UINT8_MAX;
         state = Idle;
         return;
     }
 
     uint32_t now = millis();
     last_tap = now;
+
+    // A hold that repeated has already deleted words: this release must not delete a character as well
+    if (backspaceRepeat.release()) {
+        modifierFlag = 0;
+        return;
+    }
     if (HackadayCommunicatorTapMod[last_key])
         queueEvent(HackadayCommunicatorTapMap[last_key][modifierFlag % HackadayCommunicatorTapMod[last_key]]);
     if (isModifierKey(last_key) == false)

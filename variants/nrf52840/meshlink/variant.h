@@ -32,8 +32,7 @@ extern "C" {
 #define PIN_LED1 (24) // Built in white led for status
 #define LED_BLUE PIN_LED1
 
-#define LED_STATE_ON 0 // State when LED is litted
-#define LED_INVERTED 1
+#define LED_STATE_ON 0 // State when LED is lit
 
 // Testing USB detection
 // #define NRF_APM
@@ -121,8 +120,8 @@ static const uint8_t SCK = PIN_SPI_SCK;
 
 #define PIN_GPS_PPS (26) // Pulse per second input from the GPS
 
-#define GPS_TX_PIN PIN_SERIAL1_TX // This is for bits going TOWARDS the CPU
-#define GPS_RX_PIN PIN_SERIAL1_RX // This is for bits going TOWARDS the GPS
+#define GPS_TX_PIN PIN_SERIAL1_TX // This is for bits going TOWARDS the GPS
+#define GPS_RX_PIN PIN_SERIAL1_RX // This is for bits going TOWARDS the CPU
 
 // #define GPS_THREAD_INTERVAL 50
 

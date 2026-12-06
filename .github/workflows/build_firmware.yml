@@ -12,6 +12,9 @@ on:
       pio_env:
         required: true
         type: string
+    secrets:
+      MEMBROWSE_API_KEY:
+        required: false
 
 permissions: read-all
 
@@ -23,11 +26,9 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload-firmware.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-          ref: ${{github.event.pull_request.head.ref}}
-          repository: ${{github.event.pull_request.head.repo.full_name}}
 
       - name: Build ${{ inputs.platform }}
         id: build
@@ -111,7 +112,7 @@ jobs:
           echo "</details>" >> $GITHUB_STEP_SUMMARY
 
       - name: Store binaries as an artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         id: upload-firmware
         with:
           name: firmware-${{ inputs.platform }}-${{ inputs.pio_env }}-${{ inputs.version }}
@@ -120,6 +121,8 @@ jobs:
             release/*.mt.json
             release/*.bin
             release/*.elf
+            release/*.ld
+            release/*.map
             release/*.uf2
             release/*.hex
             release/*.zip
@@ -127,10 +130,23 @@ jobs:
             release/device-*.bat
 
       - name: Store manifests as an artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         id: upload-manifest
         with:
           name: manifest-${{ inputs.platform }}-${{ inputs.pio_env }}-${{ inputs.version }}
           overwrite: true
           path: |
             release/*.mt.json
+
+  # Memory report on MemBrowse from this build's artifact. PRs and pushes only: merge-queue,
+  # nightly and release runs rebuild commits MemBrowse already has.
+  membrowse:
+    needs: pio-build
+    if: github.repository == 'meshtastic/firmware' && contains(fromJSON('["push", "pull_request"]'), github.event_name)
+    uses: ./.github/workflows/membrowse_report.yml
+    with:
+      version: ${{ inputs.version }}
+      platform: ${{ inputs.platform }}
+      pio_env: ${{ inputs.pio_env }}
+    secrets:
+      MEMBROWSE_API_KEY: ${{ secrets.MEMBROWSE_API_KEY }}

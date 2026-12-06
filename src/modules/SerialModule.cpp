@@ -3,9 +3,10 @@
 #include "MeshService.h"
 #include "NMEAWPL.h"
 #include "NodeDB.h"
-#include "RTC.h"
 #include "Router.h"
 #include "configuration.h"
+#include "gps/RTC.h"
+#include "meshUtils.h"
 #include <Arduino.h>
 #include <Throttle.h>
 
@@ -41,7 +42,10 @@
     KNOWN PROBLEMS
         * Until the module is initialized by the startup sequence, the TX pin is in a floating
           state. Device connected to that pin may see this as "noise".
-        * Will not work on Linux device targets.
+        * On meshtasticd the port is SerialModule.Path in config.yaml, not rxd/txd pins: a tty, or
+          pty:<link> for a PTY meshtasticd creates. WS85 is not supported there.
+        * On meshtasticd a tty is opened once at startup: if it goes away (a USB adapter
+          unplugged) nothing reopens it until meshtasticd restarts.
 
 
 */
@@ -49,8 +53,60 @@
 #include "meshSolarApp.h"
 #endif
 
-#if (defined(ARCH_ESP32) || defined(ARCH_NRF52) || defined(ARCH_RP2040) || defined(ARCH_STM32WL)) &&                             \
-    !defined(CONFIG_IDF_TARGET_ESP32S2) && !defined(CONFIG_IDF_TARGET_ESP32C3)
+static void rejectSerialConfig(const char *warning, meshtastic_ClientNotification_NotificationType type)
+{
+    LOG_ERROR(warning);
+#ifndef PIO_UNIT_TESTING
+    meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
+    if (cn) {
+        cn->level = meshtastic_LogRecord_Level_ERROR;
+        cn->type = type;
+        cn->time = getValidTime(RTCQualityFromNet);
+        snprintf(cn->message, sizeof(cn->message), "%s", warning);
+        service->sendClientNotification(cn);
+    }
+#endif
+}
+
+// Outside the architecture guard on purpose: config validation, not serial I/O. See SerialModule.h.
+bool serialConfigIsValid(const meshtastic_ModuleConfig_SerialConfig &config)
+{
+    if (config.override_console_serial_port && !IS_ONE_OF(config.mode, meshtastic_ModuleConfig_SerialConfig_Serial_Mode_NMEA,
+                                                          meshtastic_ModuleConfig_SerialConfig_Serial_Mode_CALTOPO,
+                                                          meshtastic_ModuleConfig_SerialConfig_Serial_Mode_MS_CONFIG)) {
+        rejectSerialConfig("Invalid Serial config: override console serial port is only supported in NMEA, CalTopo, or MS "
+                           "Config output-only modes.",
+                           meshtastic_ClientNotification_NotificationType_SERIAL_CONSOLE_OVERRIDE_INVALID);
+        return false;
+    }
+
+    // Only an enabled module opens the UART, so a disabled config with stale pins must still save (the way out).
+    // UART pin arguments are 8-bit (nRF52 setPins, ESP32 begin), so 303 would wrap onto pin 47.
+    if (config.enabled && (config.rxd > UINT8_MAX || config.txd > UINT8_MAX)) {
+        char warning[96];
+        snprintf(warning, sizeof(warning), "Invalid Serial config: RX/TX pin %u is out of range.",
+                 (unsigned)(config.rxd > UINT8_MAX ? config.rxd : config.txd));
+        rejectSerialConfig(warning, meshtastic_ClientNotification_NotificationType_UNSET);
+        return false;
+    }
+    if (config.enabled && ((config.rxd && isRadioPin(config.rxd)) || (config.txd && isRadioPin(config.txd)))) {
+        char warning[96];
+        snprintf(warning, sizeof(warning), "Invalid Serial config: RX/TX pin %u is used by the LoRa radio.",
+                 (unsigned)(config.rxd && isRadioPin(config.rxd) ? config.rxd : config.txd));
+        rejectSerialConfig(warning, meshtastic_ClientNotification_NotificationType_UNSET); // no protobuf type for this yet
+        return false;
+    }
+
+    return true;
+}
+
+#if HAS_SERIAL_MODULE
+
+#ifdef ARCH_PORTDUINO
+#include "HostSerialStream.h"
+#include "PortduinoGlue.h"
+#include "concurrency/LockGuard.h"
+#endif
 
 #define RX_BUFFER 256
 #define TIMEOUT 250
@@ -63,6 +119,11 @@
 SerialModule *serialModule;
 SerialModuleRadio *serialModuleRadio;
 
+#ifdef ARCH_PORTDUINO
+// Serial1 belongs to GPS.SerialPath, so the module gets its own host tty.
+static HostSerialStream serialModulePort;
+#define SERIAL_PRINT_OBJECT serialModulePort
+#else
 #ifndef SERIAL_PRINT_PORT
 #define SERIAL_PRINT_PORT 2
 #endif
@@ -76,6 +137,7 @@ SerialModuleRadio *serialModuleRadio;
 #else
 #error "Unsupported SERIAL_PRINT_PORT value. Allowed values are 0, 1, or 2."
 #endif
+#endif // ARCH_PORTDUINO
 
 SerialModule::SerialModule() : StreamAPI(&SERIAL_PRINT_OBJECT), concurrency::OSThread("Serial")
 {
@@ -86,28 +148,7 @@ static Print *serialPrint = &SERIAL_PRINT_OBJECT;
 char serialBytes[512];
 size_t serialPayloadSize;
 
-bool SerialModule::isValidConfig(const meshtastic_ModuleConfig_SerialConfig &config)
-{
-    if (config.override_console_serial_port && !IS_ONE_OF(config.mode, meshtastic_ModuleConfig_SerialConfig_Serial_Mode_NMEA,
-                                                          meshtastic_ModuleConfig_SerialConfig_Serial_Mode_CALTOPO,
-                                                          meshtastic_ModuleConfig_SerialConfig_Serial_Mode_MS_CONFIG)) {
-        const char *warning =
-            "Invalid Serial config: override console serial port is only supported in NMEA and CalTopo output-only modes.";
-        LOG_ERROR(warning);
-#if !IS_RUNNING_TESTS
-        meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
-        cn->level = meshtastic_LogRecord_Level_ERROR;
-        cn->time = getValidTime(RTCQualityFromNet);
-        snprintf(cn->message, sizeof(cn->message), "%s", warning);
-        service->sendClientNotification(cn);
-#endif
-        return false;
-    }
-
-    return true;
-}
-
-SerialModuleRadio::SerialModuleRadio() : MeshModule("SerialModuleRadio")
+SerialModuleRadio::SerialModuleRadio() : SinglePortModule("SerialModuleRadio", meshtastic_PortNum_SERIAL_APP)
 {
     switch (moduleConfig.serial.mode) {
     case meshtastic_ModuleConfig_SerialConfig_Serial_Mode_TEXTMSG:
@@ -155,13 +196,33 @@ int32_t SerialModule::runOnce()
     if (!moduleConfig.serial.enabled)
         return disable();
 
-    if (moduleConfig.serial.override_console_serial_port || (moduleConfig.serial.rxd && moduleConfig.serial.txd)) {
+    // A config saved before the pin check existed would take the radio's pins and boot-loop the node
+    if (moduleConfig.serial.rxd > UINT8_MAX || moduleConfig.serial.txd > UINT8_MAX ||
+        (moduleConfig.serial.rxd && isRadioPin(moduleConfig.serial.rxd)) ||
+        (moduleConfig.serial.txd && isRadioPin(moduleConfig.serial.txd))) {
+        LOG_ERROR("Serial module not started: RX/TX pin %u/%u is out of range or overlaps the LoRa radio",
+                  (unsigned)moduleConfig.serial.rxd, (unsigned)moduleConfig.serial.txd);
+        return disable();
+    }
+
+#ifdef ARCH_PORTDUINO
+    // The console is meshtasticd's log, so only a configured host tty can carry the module.
+    const bool portConfigured = !portduino_config.serial_module_path.empty();
+#else
+    const bool portConfigured =
+        moduleConfig.serial.override_console_serial_port || (moduleConfig.serial.rxd && moduleConfig.serial.txd);
+#endif
+    if (portConfigured) {
         if (firstTime) {
             // Interface with the serial peripheral from in here.
             LOG_INFO("Init serial peripheral interface");
 
             uint32_t baud = getBaudRate();
 
+#ifdef ARCH_PORTDUINO
+            if (!serialModulePort.begin(portduino_config.serial_module_path, baud))
+                return disable();
+#else
             if (moduleConfig.serial.override_console_serial_port) {
 #ifdef RP2040_SLOW_CLOCK
                 Serial2.flush();
@@ -226,6 +287,7 @@ int32_t SerialModule::runOnce()
             Serial.begin(baud, SERIAL_8N1);
             Serial.setTimeout(moduleConfig.serial.timeout > 0 ? moduleConfig.serial.timeout : TIMEOUT);
 #endif
+#endif // ARCH_PORTDUINO
             serialModuleRadio = new SerialModuleRadio();
 
             firstTime = 0;
@@ -250,16 +312,26 @@ int32_t SerialModule::runOnce()
                     uint32_t readIndex = 0;
                     const meshtastic_NodeInfoLite *tempNodeInfo = nodeDB->readNextMeshNode(readIndex);
                     while (tempNodeInfo != NULL) {
-                        if (tempNodeInfo->has_user && nodeDB->hasValidPosition(tempNodeInfo)) {
-                            printWPL(outbuf, sizeof(outbuf), tempNodeInfo->position, tempNodeInfo->user.long_name, true);
-                            serialPrint->printf("%s", outbuf);
+                        if (nodeInfoLiteHasUser(tempNodeInfo) && nodeDB->hasValidPosition(tempNodeInfo)) {
+                            meshtastic_PositionLite pos;
+                            if (nodeDB->copyNodePosition(tempNodeInfo->num, pos)) {
+                                printWPL(outbuf, sizeof(outbuf), pos, tempNodeInfo->long_name, true);
+                                serialPrint->printf("%s", outbuf);
+                            }
                         }
                         tempNodeInfo = nodeDB->readNextMeshNode(readIndex);
                     }
                 }
             }
+#ifdef ARCH_PORTDUINO
+            else if (IS_ONE_OF(moduleConfig.serial.mode, meshtastic_ModuleConfig_SerialConfig_Serial_Mode_DEFAULT,
+                               meshtastic_ModuleConfig_SerialConfig_Serial_Mode_SIMPLE,
+                               meshtastic_ModuleConfig_SerialConfig_Serial_Mode_TEXTMSG)) {
+                readHostSerial();
+            }
+#endif
 
-#if SERIAL_PRINT_PORT != 0
+#if !defined(ARCH_PORTDUINO) && SERIAL_PRINT_PORT != 0
             else if ((moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_WS85)) {
                 processWXSerial();
 
@@ -297,6 +369,55 @@ int32_t SerialModule::runOnce()
     }
 }
 
+#ifdef ARCH_PORTDUINO
+// Never blocks the main loop as Stream::readBytes() would: take what is buffered and send once the
+// line idles for serial.timeout or the payload fills.
+void SerialModule::readHostSerial()
+{
+    while (serialModulePort.available() > 0 && serialPayloadSize < meshtastic_Constants_DATA_PAYLOAD_LEN) {
+        int c = serialModulePort.read();
+        if (c < 0)
+            break;
+        serialBytes[serialPayloadSize++] = (char)c;
+        lastHostRxMs = millis();
+    }
+    const uint32_t idleMs = moduleConfig.serial.timeout > 0 ? moduleConfig.serial.timeout : TIMEOUT;
+    if (serialPayloadSize > 0 &&
+        (serialPayloadSize >= meshtastic_Constants_DATA_PAYLOAD_LEN || !Throttle::isWithinTimespanMs(lastHostRxMs, idleMs))) {
+        serialModuleRadio->sendPayload();
+        serialPayloadSize = 0;
+    }
+}
+
+bool SerialModule::finishPendingFrame()
+{
+    concurrency::LockGuard guard(&streamLock);
+    return frameWriter.finishPendingFrame(serialModulePort);
+}
+
+bool SerialModule::hasRetainedFrame()
+{
+    concurrency::LockGuard guard(&streamLock);
+    return !frameWriter.isIdle();
+}
+
+// A retained log frame still points into the log buffer, so it must not be re-encoded under it.
+bool SerialModule::canEncodeLogRecord()
+{
+    concurrency::LockGuard guard(&streamLock);
+    return frameWriter.isIdle();
+}
+
+bool SerialModule::writeFrame(uint8_t *buf, size_t len, bool bestEffort)
+{
+    if (len == 0 || !canWrite)
+        return false;
+    const size_t totalLen = buildFrameHeader(buf, len);
+    concurrency::LockGuard guard(&streamLock);
+    return frameWriter.writeFrame(serialModulePort, buf, totalLen, bestEffort);
+}
+#endif
+
 /**
  * Sends telemetry packet over the mesh network.
  *
@@ -309,6 +430,8 @@ int32_t SerialModule::runOnce()
 void SerialModule::sendTelemetry(meshtastic_Telemetry m)
 {
     meshtastic_MeshPacket *p = router->allocForSending();
+    if (!p)
+        return;
     p->decoded.portnum = meshtastic_PortNum_TELEMETRY_APP;
     p->decoded.payload.size =
         pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_Telemetry_msg, &m);
@@ -324,18 +447,6 @@ void SerialModule::sendTelemetry(meshtastic_Telemetry m)
 }
 
 /**
- * Allocates a new mesh packet for use as a reply to a received packet.
- *
- * @return A pointer to the newly allocated mesh packet.
- */
-meshtastic_MeshPacket *SerialModuleRadio::allocReply()
-{
-    auto reply = allocDataPacket(); // Allocate a packet for sending
-
-    return reply;
-}
-
-/**
  * Sends a payload to a specified destination node.
  *
  * @param dest The destination node number.
@@ -344,7 +455,9 @@ meshtastic_MeshPacket *SerialModuleRadio::allocReply()
 void SerialModuleRadio::sendPayload(NodeNum dest, bool wantReplies)
 {
     const meshtastic_Channel *ch = (boundChannel != NULL) ? &channels.getByName(boundChannel) : NULL;
-    meshtastic_MeshPacket *p = allocReply();
+    meshtastic_MeshPacket *p = allocDataPacket();
+    if (!p)
+        return;
     p->to = dest;
     if (ch != NULL) {
         p->channel = ch->index;
@@ -374,7 +487,7 @@ ProcessMessage SerialModuleRadio::handleReceived(const meshtastic_MeshPacket &mp
         }
 
         auto &p = mp.decoded;
-        // LOG_DEBUG("Received text msg self=0x%0x, from=0x%0x, to=0x%0x, id=%d, msg=%.*s",
+        // LOG_DEBUG("Received text msg self=0x%08x, from=0x%08x, to=0x%08x, id=%d, msg=%.*s",
         //          nodeDB->getNodeNum(), mp.from, mp.to, mp.id, p.payload.size, p.payload.bytes);
 
         if (isFromUs(&mp)) {
@@ -391,7 +504,7 @@ ProcessMessage SerialModuleRadio::handleReceived(const meshtastic_MeshPacket &mp
                     lastRxID = mp.id;
                     // LOG_DEBUG("* * Message came this device");
                     // serialPrint->println("* * Message came this device");
-                    serialPrint->printf("%s", p.payload.bytes);
+                    serialPrint->printf("%.*s", (int)p.payload.size, p.payload.bytes);
                 }
             }
         } else {
@@ -401,25 +514,26 @@ ProcessMessage SerialModuleRadio::handleReceived(const meshtastic_MeshPacket &mp
                 serialPrint->write(p.payload.bytes, p.payload.size);
             } else if (moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_TEXTMSG) {
                 meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(getFrom(&mp));
-                const char *sender = (node && node->has_user) ? node->user.short_name : "???";
+                const char *sender = nodeInfoLiteHasUser(node) ? node->short_name : "???";
                 serialPrint->println();
-                serialPrint->printf("%s: %s", sender, p.payload.bytes);
+                serialPrint->printf("%s: %.*s", sender, (int)p.payload.size, p.payload.bytes);
                 serialPrint->println();
             } else if ((moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_NMEA ||
                         moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_CALTOPO) &&
                        HAS_GPS) {
                 // Decode the Payload some more
                 meshtastic_Position scratch;
-                meshtastic_Position *decoded = NULL;
                 if (mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag && mp.decoded.portnum == ourPortNum) {
                     memset(&scratch, 0, sizeof(scratch));
+                    // A payload that fails to decode leaves nothing to report, so say nothing.
                     if (pb_decode_from_bytes(p.payload.bytes, p.payload.size, &meshtastic_Position_msg, &scratch)) {
-                        decoded = &scratch;
+                        // send position packet as WPL to the serial port
+                        const meshtastic_NodeInfoLite *senderNode = nodeDB->getMeshNode(getFrom(&mp));
+                        const char *senderName = senderNode ? senderNode->long_name : "";
+                        printWPL(outbuf, sizeof(outbuf), scratch, senderName,
+                                 moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_CALTOPO);
+                        serialPrint->printf("%s", outbuf);
                     }
-                    // send position packet as WPL to the serial port
-                    printWPL(outbuf, sizeof(outbuf), *decoded, nodeDB->getMeshNode(getFrom(&mp))->user.long_name,
-                             moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_CALTOPO);
-                    serialPrint->printf("%s", outbuf);
                 }
             }
         }
@@ -533,7 +647,7 @@ ParsedLine parseLine(const char *line)
  */
 void SerialModule::processWXSerial()
 {
-#if SERIAL_PRINT_PORT != 0 && !defined(ARCH_STM32WL) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+#if !defined(ARCH_PORTDUINO) && SERIAL_PRINT_PORT != 0 && !defined(ARCH_STM32WL) && !defined(CONFIG_IDF_TARGET_ESP32C6)
 
     static unsigned int lastAveraged = 0;
     static unsigned int averageIntervalMillis = 300000; // 5 minutes hard coded.
@@ -594,14 +708,14 @@ void SerialModule::processWXSerial()
                         if (strlen(parsed.name) > 0) {
                             if (strcmp(parsed.name, "WindDir") == 0) {
                                 strlcpy(windDir, parsed.value, sizeof(windDir));
-                                double radians = GeoCoord::toRadians(strtof(windDir, nullptr));
+                                double radians = GeoCoord::toRadians(parseDecimalFloat(windDir));
                                 dir_sum_sin += sin(radians);
                                 dir_sum_cos += cos(radians);
                                 dirCount++;
                                 gotwind = true;
                             } else if (strcmp(parsed.name, "WindSpeed") == 0) {
                                 strlcpy(windVel, parsed.value, sizeof(windVel));
-                                float newv = strtof(windVel, nullptr);
+                                float newv = parseDecimalFloat(windVel);
                                 velSum += newv;
                                 velCount++;
                                 if (newv < lull || lull == -1) {
@@ -610,27 +724,27 @@ void SerialModule::processWXSerial()
                                 gotwind = true;
                             } else if (strcmp(parsed.name, "WindGust") == 0) {
                                 strlcpy(windGust, parsed.value, sizeof(windGust));
-                                float newg = strtof(windGust, nullptr);
+                                float newg = parseDecimalFloat(windGust);
                                 if (newg > gust) {
                                     gust = newg;
                                 }
                                 gotwind = true;
                             } else if (strcmp(parsed.name, "BatVoltage") == 0) {
                                 strlcpy(batVoltage, parsed.value, sizeof(batVoltage));
-                                batVoltageF = strtof(batVoltage, nullptr);
+                                batVoltageF = parseDecimalFloat(batVoltage);
                                 break; // last possible data we want so break
                             } else if (strcmp(parsed.name, "CapVoltage") == 0) {
                                 strlcpy(capVoltage, parsed.value, sizeof(capVoltage));
-                                capVoltageF = strtof(capVoltage, nullptr);
+                                capVoltageF = parseDecimalFloat(capVoltage);
                             } else if (strcmp(parsed.name, "GXTS04Temp") == 0 || strcmp(parsed.name, "Temperature") == 0) {
                                 strlcpy(temperature, parsed.value, sizeof(temperature));
-                                temperatureF = strtof(temperature, nullptr);
+                                temperatureF = parseDecimalFloat(temperature);
                             } else if (strcmp(parsed.name, "RainIntSum") == 0) {
                                 strlcpy(rainStr, parsed.value, sizeof(rainStr));
-                                rainSum = int(strtof(rainStr, nullptr));
+                                rainSum = int(parseDecimalFloat(rainStr));
                             } else if (strcmp(parsed.name, "Rain") == 0) {
                                 strlcpy(rainStr, parsed.value, sizeof(rainStr));
-                                rain = strtof(rainStr, nullptr);
+                                rain = parseDecimalFloat(rainStr);
                             }
                         }
 
@@ -648,10 +762,10 @@ void SerialModule::processWXSerial()
     }
     if (gotwind) {
 
-        LOG_INFO("WS8X : %i %.1fg%.1f %.1fv %.1fv %.1fC rain: %.1f, %i sum", atoi(windDir), strtof(windVel, nullptr),
-                 strtof(windGust, nullptr), batVoltageF, capVoltageF, temperatureF, rain, rainSum);
+        LOG_INFO("WS8X : %i %.1fg%.1f %.1fv %.1fv %.1fC rain: %.1f, %i sum", atoi(windDir), parseDecimalFloat(windVel),
+                 parseDecimalFloat(windGust), batVoltageF, capVoltageF, temperatureF, rain, rainSum);
     }
-    if (gotwind && !Throttle::isWithinTimespanMs(lastAveraged, averageIntervalMillis)) {
+    if (gotwind && !Throttle::isWithinTimespanMs(lastAveraged, averageIntervalMillis) && velCount > 0 && dirCount > 0) {
         // calculate averages and send to the mesh
         float velAvg = 1.0 * velSum / velCount;
 
@@ -664,6 +778,7 @@ void SerialModule::processWXSerial()
         if (dirAvg < 0) {
             dirAvg += 360.0;
         }
+        // unset-sentinel-ok: gotwind carries the armed state; no read tests this for 0
         lastAveraged = millis();
 
         // make a telemetry packet with the data
