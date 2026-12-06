@@ -119,6 +119,20 @@ uint32_t BaseTelemetryModule::sharedReadAnchorMs(const BaseTelemetryModule *self
     return 0;
 }
 
+bool BaseTelemetryModule::sendsWithThisWake(uint32_t untilSendMs, uint32_t intervalMs) const
+{
+    uint32_t gridMs = UINT32_MAX;
+    for (uint8_t i = 0; i < numSleepParticipants; i++) {
+        BaseTelemetryModule *p = sleepParticipants[i];
+        if (p == this || !p->readGridStampMs())
+            continue;
+        const uint32_t needed = p->msUntilNeededAwake();
+        if (needed < gridMs)
+            gridMs = needed;
+    }
+    return gridMs != UINT32_MAX && untilSendMs < gridMs && intervalMs >= gridMs;
+}
+
 void BaseTelemetryModule::enterSharedDeepSleep()
 {
     const uint32_t sleepMs = sharedSleepBudgetMs();

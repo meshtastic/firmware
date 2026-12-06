@@ -41,6 +41,9 @@ class PowerTelemetryModule : private concurrency::OSThread,
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *p) override;
     virtual int32_t runOnce() override;
     uint32_t msUntilNeededAwake() override;
+    bool isTelemetryBusy() override;
+    uint32_t meshIntervalMs() const;
+    uint32_t untilMeshSendMs() const;
     /** Called to get current Power telemetry data
     @return true if it contains valid data
     */
@@ -56,7 +59,8 @@ class PowerTelemetryModule : private concurrency::OSThread,
     meshtastic_MeshPacket *lastMeasurementPacket;
     uint32_t sendToPhoneIntervalMs = SECONDS_IN_MINUTE * 1000; // Send to phone every minute
     uint32_t lastSentToPhone = 0;
-    uint32_t lastSleepRequestMs = 0; // when it last asked to deep sleep, sent or not
+    uint32_t lastSleepRequestMs = 0;    // when it last asked to deep sleep, sent or not
+    bool sendAttemptedThisWake = false; // every deep-sleep wake-up is a reboot, so this resets per wake
     uint32_t sensor_read_error_count = 0;
 };
 

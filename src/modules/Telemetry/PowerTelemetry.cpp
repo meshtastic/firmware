@@ -32,16 +32,29 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
                              bool show_date);
 }
 
+uint32_t PowerTelemetryModule::meshIntervalMs() const
+{
+    return Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.power_update_interval,
+                                                   default_telemetry_broadcast_interval_secs, numOnlineNodes,
+                                                   TrafficType::TELEMETRY);
+}
+
+uint32_t PowerTelemetryModule::untilMeshSendMs() const
+{
+    const uint32_t lastTelemetry = transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_POWER_TELEMETRY) : 0;
+    return lastTelemetry ? Throttle::remainingMs(lastTelemetry, meshIntervalMs()) : 0;
+}
+
 uint32_t PowerTelemetryModule::msUntilNeededAwake()
 {
     // Counted from its last sleep request once it made one, so a failed read does not hold the node awake
-    const uint32_t intervalMs = Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.power_update_interval,
-                                                                        default_telemetry_broadcast_interval_secs, numOnlineNodes,
-                                                                        TrafficType::TELEMETRY);
-    const uint32_t since = lastSleepRequestMs
-                               ? lastSleepRequestMs
-                               : (transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_POWER_TELEMETRY) : 0);
-    return since ? Throttle::remainingMs(since, intervalMs) : 0;
+    return lastSleepRequestMs ? Throttle::remainingMs(lastSleepRequestMs, meshIntervalMs()) : untilMeshSendMs();
+}
+
+bool PowerTelemetryModule::isTelemetryBusy()
+{
+    // Keeps the node awake for its send in this wake-up, once per wake
+    return !firstTime && !sendAttemptedThisWake && sendsWithThisWake(untilMeshSendMs(), meshIntervalMs());
 }
 
 int32_t PowerTelemetryModule::runOnce()
@@ -95,9 +108,14 @@ int32_t PowerTelemetryModule::runOnce()
 
         // it's possible to have this module enabled, only for displaying values on the screen.
         // therefore, we should only enable the sensor loop if measurement is also enabled
-        if (result != UINT32_MAX && isPowerSavingSensor())
-            registerForSharedSleep();
-        return result == UINT32_MAX ? disable() : setStartDelay();
+        if (result == UINT32_MAX)
+            return disable();
+        if (!isPowerSavingSensor())
+            return setStartDelay();
+        // Sends on each wake right away, as Environment and Air Quality do: the module start delay would keep the node
+        // awake about 100 s per wake
+        registerForSharedSleep();
+        return result;
 #else
         return disable();
 #endif
@@ -106,12 +124,21 @@ int32_t PowerTelemetryModule::runOnce()
         if (!moduleConfig.telemetry.power_measurement_enabled)
             return disable();
 
-        uint32_t lastTelemetry = transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_POWER_TELEMETRY) : 0;
-        if (((lastTelemetry == 0) || !Throttle::isWithinTimespanMs(lastTelemetry, sendToMeshIntervalMs)) &&
-            airTime->isTxAllowedAirUtil()) {
+        const uint32_t untilSendMs = untilMeshSendMs();
+        const bool powerSaving = isPowerSavingSensor();
+        const bool meshDue =
+            untilSendMs == 0 || (powerSaving && !sendAttemptedThisWake && sendsWithThisWake(untilSendMs, sendToMeshIntervalMs));
+        if (meshDue && powerSaving)
+            sendAttemptedThisWake = true; // sent or not, its turn in this wake-up is over
+        if (meshDue && airTime->isTxAllowedAirUtil()) {
             sendTelemetry();
             if (transmitHistory)
                 transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_POWER_TELEMETRY);
+        } else if (powerSaving) {
+            // No client-only readings on a deep-sleeping SENSOR. Until its turn, check often enough to send with the
+            // other modules' reads
+            if (!sleepOnNextExecution && !sendAttemptedThisWake)
+                return 2000;
         } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
                    (service->hasToPhoneRoomForTelemetry())) {
             // Just send to phone when it's not our time to send to mesh yet
