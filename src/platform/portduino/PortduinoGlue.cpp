@@ -7,9 +7,11 @@
 #include "target_specific.h"
 
 #include "ConfigCheck.h"
+#include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include "SHA256.h"
 #include "UptimeClock.h"
+#include "WisBlockConfig.h"
 #include "api/ServerAPI.h"
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
@@ -26,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -473,6 +476,17 @@ std::string cleanupNameForAutoconf(std::string name)
  * use portduino specific init code (such as gpioBind) to setup portduino on their host machine,
  * before running 'arduino' code.
  */
+#ifndef ARCH_PORTDUINO_WASM
+static void refusePeripheralConflicts()
+{
+    const std::vector<std::string> problems = peripheralProblems();
+    for (const auto &problem : problems)
+        std::cout << "Config: ERROR " << problem << std::endl;
+    if (!problems.empty())
+        exit(EXIT_FAILURE);
+}
+#endif
+
 void portduinoSetup()
 {
     int max_GPIO = 0;
@@ -559,6 +573,13 @@ void portduinoSetup()
         }
     }
 
+#ifndef ARCH_PORTDUINO_WASM
+    if (!wisblockResolve() && !configCheck)
+        exit(EXIT_FAILURE);
+    if (!configCheck && !portduino_config.force_simradio && portduino_config.lora_module != use_autoconf)
+        refusePeripheralConflicts();
+#endif
+
     // Applied after every config source: ConfigDirectory entries can set Lora.Module
     // too, and -s must win over all of them, including in --check / --output-yaml.
     if (portduino_config.force_simradio) {
@@ -589,6 +610,7 @@ void portduinoSetup()
 
     // If LoRa `Module: auto` (default in config.yaml),
     // attempt to auto config based on Product Strings
+    const bool radioFromProductFile = portduino_config.lora_module == use_autoconf;
     if (portduino_config.lora_module == use_autoconf) {
         bool found_hat = false;
         bool found_rak_eeprom = false;
@@ -877,6 +899,11 @@ void portduinoSetup()
     HardwareRNG::seed(seed);
     randomSeed(seed);
 
+#ifndef ARCH_PORTDUINO_WASM
+    if (radioFromProductFile)
+        refusePeripheralConflicts();
+#endif
+
     std::string defaultGpioChipName = gpioChipName + std::to_string(portduino_config.lora_default_gpiochip);
 
     std::set<int> used_pins;
@@ -892,15 +919,25 @@ void portduinoSetup()
             max_GPIO = i.pin;
         }
     }
+#ifndef ARCH_PORTDUINO_WASM
+    for (const auto *i : peripheralPins()) {
+        if (i->pin > max_GPIO) {
+            max_GPIO = i->pin;
+        }
+    }
+#endif
 
     gpioInit(max_GPIO + 1); // Done here so we can inform Portduino how many GPIOs we need.
+
+    // A ch341 adapter drives its Lora pins over USB, and a transparent radio has none here: leave those lines alone.
+    const bool loraPinsUnused = portduino_config.lora_spi_dev == "ch341" || portduino_config.lora_module == use_transparent;
 
     // Need to bind all the configured GPIO pins so they're not simulated
     // TODO: If one of these fails, we should log and terminate
     for (const auto *i : portduino_config.all_pins) {
         // In the case of a ch341 Lora device, we don't want to touch the system GPIO lines for Lora
         // Those GPIO are handled in our usermode driver instead.
-        if (i->config_section == "Lora" && portduino_config.lora_spi_dev == "ch341") {
+        if (i->config_section == "Lora" && loraPinsUnused) {
             continue;
         }
         if (i->enabled) {
@@ -919,7 +956,7 @@ void portduinoSetup()
     for (auto i : portduino_config.extra_pins) {
         // In the case of a ch341 Lora device, we don't want to touch the system GPIO lines for Lora
         // Those GPIO are handled in our usermode driver instead.
-        if (i.config_section == "Lora" && portduino_config.lora_spi_dev == "ch341") {
+        if (i.config_section == "Lora" && loraPinsUnused) {
             continue;
         }
         if (i.enabled) {
@@ -934,9 +971,18 @@ void portduinoSetup()
             }
         }
     }
+#ifndef ARCH_PORTDUINO_WASM
+    for (const auto *i : peripheralPins()) {
+        if (initGPIOPin(i->pin, gpioChipName + std::to_string(i->gpiochip), i->line) != ERRNO_OK) {
+            printf("Error setting %s.%s (line %d). It may not exist, or may already be in use.\n", i->config_section.c_str(),
+                   i->config_name.c_str(), i->line);
+            exit(EXIT_FAILURE);
+        }
+    }
+#endif
 
     // In one test, this dance seemed necessary to trigger the pin to detect properly.
-    if (portduino_config.lora_pa_detect_pin.enabled) {
+    if (portduino_config.lora_pa_detect_pin.enabled && portduino_config.lora_module != use_transparent) {
         pinMode(portduino_config.lora_pa_detect_pin.pin, INPUT_PULLDOWN);
         sleep(1);
         if (digitalRead(portduino_config.lora_pa_detect_pin.pin) == LOW) {
@@ -966,7 +1012,7 @@ void portduinoSetup()
     for (auto i : portduino_config.extra_pins) {
         // In the case of a ch341 Lora device, we don't want to touch the system GPIO lines for Lora
         // Those GPIO are handled in our usermode driver instead.
-        if (i.config_section == "Lora" && portduino_config.lora_spi_dev == "ch341") {
+        if (i.config_section == "Lora" && loraPinsUnused) {
             continue;
         }
         if (i.enabled && i.default_high) {
@@ -1054,6 +1100,18 @@ bool loadConfig(const char *configPath)
     YAML::Node yamlConfig;
     try {
         yamlConfig = YAML::LoadFile(configPath);
+    } catch (YAML::Exception &e) {
+        if (!configCheck)
+            std::cout << "*** Exception " << e.what() << std::endl;
+        return false;
+    }
+    wisblockNoteFile(yamlConfig, configPath);
+    return applyConfig(yamlConfig);
+}
+
+bool applyConfig(YAML::Node yamlConfig)
+{
+    try {
         if (yamlConfig["Logging"]) {
             if (yamlConfig["Logging"]["LogLevel"].as<std::string>("info") == "trace") {
                 portduino_config.logoutputlevel = level_trace;
@@ -1116,6 +1174,8 @@ bool loadConfig(const char *configPath)
                     exit(EXIT_FAILURE);
                 }
             }
+            if (yamlConfig["Lora"]["TransparentDevice"])
+                portduino_config.lora_transparent_device = yamlConfig["Lora"]["TransparentDevice"].as<std::string>("");
             if (yamlConfig["Lora"]["SX126X_MAX_POWER"])
                 portduino_config.sx126x_max_power = yamlConfig["Lora"]["SX126X_MAX_POWER"].as<int>(22);
             if (yamlConfig["Lora"]["SX128X_MAX_POWER"])
@@ -1145,7 +1205,7 @@ bool loadConfig(const char *configPath)
             }
 
             if (portduino_config.lora_module != use_autoconf && portduino_config.lora_module != use_simradio &&
-                !portduino_config.force_simradio) {
+                portduino_config.lora_module != use_transparent && !portduino_config.force_simradio) {
                 portduino_config.dio2_as_rf_switch = yamlConfig["Lora"]["DIO2_AS_RF_SWITCH"].as<bool>(false);
                 portduino_config.dio3_tcxo_voltage = yamlConfig["Lora"]["DIO3_TCXO_VOLTAGE"].as<float>(0) * 1000;
                 if (portduino_config.dio3_tcxo_voltage == 0 && yamlConfig["Lora"]["DIO3_TCXO_VOLTAGE"].as<bool>(false)) {
@@ -1180,23 +1240,51 @@ bool loadConfig(const char *configPath)
             }
 
             portduino_config.spiSpeed = yamlConfig["Lora"]["spiSpeed"].as<int>(2000000);
+            if (yamlConfig["Lora"]["IgnoreRelayNodes"]) {
+                const YAML::Node relayNodes = yamlConfig["Lora"]["IgnoreRelayNodes"];
+                if (!relayNodes.IsSequence()) {
+                    std::cout << "Lora.IgnoreRelayNodes must be a list of node numbers!" << std::endl;
+                    if (!configCheck)
+                        exit(EXIT_FAILURE);
+                } else {
+                    for (const auto &entry : relayNodes) {
+                        uint32_t node = 0;
+                        if (!nodeNumberFromYaml(entry, node)) {
+                            const std::string written = entry.Scalar().empty() ? entry.Tag() : entry.Scalar();
+                            std::cout << "Lora.IgnoreRelayNodes: '" << written << "' is not a node number!" << std::endl;
+                            if (!configCheck)
+                                exit(EXIT_FAILURE);
+                            continue;
+                        }
+                        if (std::find(portduino_config.ignore_relay_nodes.begin(), portduino_config.ignore_relay_nodes.end(),
+                                      node) == portduino_config.ignore_relay_nodes.end())
+                            portduino_config.ignore_relay_nodes.push_back(node);
+                    }
+                }
+            }
             portduino_config.lora_usb_serial_num = yamlConfig["Lora"]["USB_Serialnum"].as<std::string>("");
             portduino_config.lora_usb_pid = yamlConfig["Lora"]["USB_PID"].as<int>(0x5512);
             portduino_config.lora_usb_vid = yamlConfig["Lora"]["USB_VID"].as<int>(0x1A86);
 
             portduino_config.lora_spi_dev = yamlConfig["Lora"]["spidev"].as<std::string>("spidev0.0");
-            if (portduino_config.lora_spi_dev != "ch341") {
-                portduino_config.lora_spi_dev = "/dev/" + portduino_config.lora_spi_dev;
-                if (portduino_config.lora_spi_dev.length() == 14) {
-                    int x = portduino_config.lora_spi_dev.at(11) - '0';
-                    int y = portduino_config.lora_spi_dev.at(13) - '0';
-                    // Pretty sure this is always true
-                    if (x >= 0 && x < 10 && y >= 0 && y < 10) {
-                        // I believe this bit of weirdness is specifically for the new GUI
-                        portduino_config.lora_spi_dev_int = x + y << 4;
-                        portduino_config.display_spi_dev_int = portduino_config.lora_spi_dev_int;
-                        portduino_config.touchscreen_spi_dev_int = portduino_config.lora_spi_dev_int;
+            if (portduino_config.lora_module == use_transparent) {
+                portduino_config.lora_spi_dev = ""; // the radio is on the other node, so leave the SPI bus alone
+            } else if (portduino_config.lora_spi_dev != "ch341") {
+                if (portduino_config.lora_spi_dev.rfind("/dev/", 0) != 0)
+                    portduino_config.lora_spi_dev = "/dev/" + portduino_config.lora_spi_dev;
+                const int host = spiHostFromDevicePath(portduino_config.lora_spi_dev);
+                if (host >= 0) {
+                    portduino_config.lora_spi_dev_int = host;
+                    // Let a display/touchscreen from an earlier config file keep its own bus.
+                    // The touchscreen follows the display when it has no spidev of its own.
+                    if (portduino_config.display_spi_dev.empty()) {
+                        portduino_config.display_spi_dev_int = host;
+                        if (portduino_config.touchscreen_spi_dev.empty())
+                            portduino_config.touchscreen_spi_dev_int = host;
                     }
+                } else {
+                    LOG_WARN("Lora.spidev \"%s\" is not a usable spidev path; display and touch keep their own bus",
+                             portduino_config.lora_spi_dev.c_str());
                 }
             }
             if (yamlConfig["Lora"]["rfswitch_table"]) {
@@ -1276,6 +1364,10 @@ bool loadConfig(const char *configPath)
                 }
             }
         }
+        // Only a file that names Path changes it, so a later config.d file cannot clear it by omission.
+        if (yamlConfig["SerialModule"] && yamlConfig["SerialModule"]["Path"]) {
+            portduino_config.serial_module_path = yamlConfig["SerialModule"]["Path"].as<std::string>("");
+        }
         if (yamlConfig["GPIO"]["ExtraPins"]) {
             for (auto extra_pin : yamlConfig["GPIO"]["ExtraPins"]) {
                 portduino_config.extra_pins.push_back(pinMapping());
@@ -1289,6 +1381,7 @@ bool loadConfig(const char *configPath)
         if (yamlConfig["I2C"]) {
             portduino_config.i2cdev = yamlConfig["I2C"]["I2CDevice"].as<std::string>("");
         }
+        peripheralsRead(yamlConfig);
         if (yamlConfig["Display"]) {
 
             for (const auto &screen_name : portduino_config.screen_names) {
@@ -1313,13 +1406,17 @@ bool loadConfig(const char *configPath)
             portduino_config.displayInvert = yamlConfig["Display"]["Invert"].as<bool>(false);
             portduino_config.displayBusFrequency = yamlConfig["Display"]["BusFrequency"].as<int>(40000000);
             if (yamlConfig["Display"]["spidev"]) {
-                portduino_config.display_spi_dev = "/dev/" + yamlConfig["Display"]["spidev"].as<std::string>("spidev0.1");
-                if (portduino_config.display_spi_dev.length() == 14) {
-                    int x = portduino_config.display_spi_dev.at(11) - '0';
-                    int y = portduino_config.display_spi_dev.at(13) - '0';
-                    if (x >= 0 && x < 10 && y >= 0 && y < 10) {
-                        portduino_config.display_spi_dev_int = x + y << 4;
-                        portduino_config.touchscreen_spi_dev_int = portduino_config.display_spi_dev_int;
+                portduino_config.display_spi_dev = yamlConfig["Display"]["spidev"].as<std::string>("spidev0.1");
+                if (!portduino_config.display_spi_dev.empty()) {
+                    if (portduino_config.display_spi_dev.rfind("/dev/", 0) != 0)
+                        portduino_config.display_spi_dev = "/dev/" + portduino_config.display_spi_dev;
+                    const int host = spiHostFromDevicePath(portduino_config.display_spi_dev);
+                    if (host >= 0) {
+                        portduino_config.display_spi_dev_int = host;
+                        if (portduino_config.touchscreen_spi_dev.empty())
+                            portduino_config.touchscreen_spi_dev_int = host;
+                    } else {
+                        LOG_WARN("Display.spidev \"%s\" is not a usable spidev path", portduino_config.display_spi_dev.c_str());
                     }
                 }
             }
@@ -1376,13 +1473,16 @@ bool loadConfig(const char *configPath)
             portduino_config.touchscreenRotate = yamlConfig["Touchscreen"]["Rotate"].as<int>(-1);
             portduino_config.touchscreenI2CAddr = yamlConfig["Touchscreen"]["I2CAddr"].as<int>(-1);
             if (yamlConfig["Touchscreen"]["spidev"]) {
-                portduino_config.touchscreen_spi_dev = "/dev/" + yamlConfig["Touchscreen"]["spidev"].as<std::string>("");
-                if (portduino_config.touchscreen_spi_dev.length() == 14) {
-                    int x = portduino_config.touchscreen_spi_dev.at(11) - '0';
-                    int y = portduino_config.touchscreen_spi_dev.at(13) - '0';
-                    if (x >= 0 && x < 10 && y >= 0 && y < 10) {
-                        portduino_config.touchscreen_spi_dev_int = x + y << 4;
-                    }
+                portduino_config.touchscreen_spi_dev = yamlConfig["Touchscreen"]["spidev"].as<std::string>("");
+                if (!portduino_config.touchscreen_spi_dev.empty()) {
+                    if (portduino_config.touchscreen_spi_dev.rfind("/dev/", 0) != 0)
+                        portduino_config.touchscreen_spi_dev = "/dev/" + portduino_config.touchscreen_spi_dev;
+                    const int host = spiHostFromDevicePath(portduino_config.touchscreen_spi_dev);
+                    if (host >= 0)
+                        portduino_config.touchscreen_spi_dev_int = host;
+                    else
+                        LOG_WARN("Touchscreen.spidev \"%s\" is not a usable spidev path",
+                                 portduino_config.touchscreen_spi_dev.c_str());
                 }
             }
         }
@@ -1463,6 +1563,8 @@ bool loadConfig(const char *configPath)
 
         if (yamlConfig["Webserver"]) {
             portduino_config.webserverport = (yamlConfig["Webserver"]["Port"]).as<int>(-1);
+            portduino_config.webserver_http_port = (yamlConfig["Webserver"]["HTTPPort"]).as<int>(-1);
+            portduino_config.webserver_http_bind_all = (yamlConfig["Webserver"]["HTTPBindAll"]).as<bool>(false);
             portduino_config.webserver_root_path =
                 (yamlConfig["Webserver"]["RootPath"]).as<std::string>("/usr/share/meshtasticd/web");
             portduino_config.webserver_ssl_key_path =
@@ -1616,10 +1718,7 @@ bool loadConfig(const char *configPath)
                 std::getline(infile, portduino_config.mac_address);
             }
 
-            // https://stackoverflow.com/a/20326454
-            portduino_config.mac_address.erase(
-                std::remove(portduino_config.mac_address.begin(), portduino_config.mac_address.end(), ':'),
-                portduino_config.mac_address.end());
+            std::erase(portduino_config.mac_address, ':');
         }
     } catch (YAML::Exception &e) {
         // The check report repeats this against the file it came from, so printing it
@@ -1628,6 +1727,51 @@ bool loadConfig(const char *configPath)
             std::cout << "*** Exception " << e.what() << std::endl;
         return false;
     }
+    return true;
+}
+#endif // !ARCH_PORTDUINO_WASM
+
+// Accepts `0xea618fb4` (yaml-cpp reads this as a number), `!a28e145b` (a local YAML tag on an empty
+// scalar), or decimal. Node number 0 is refused: its low byte would collide with NO_RELAY_NODE.
+#ifndef ARCH_PORTDUINO_WASM
+bool nodeNumberFromYaml(const YAML::Node &node, uint32_t &out)
+{
+    if (!node.IsScalar())
+        return false;
+
+    std::string text = node.Scalar();
+    bool hex = false;
+    // An unquoted `!xxxxxxxx` arrives as a tag with an empty scalar; a quoted one as a string.
+    if (text.empty() && node.Tag().size() > 1 && node.Tag()[0] == '!') {
+        text = node.Tag().substr(1);
+        hex = true;
+    } else if (!text.empty() && text[0] == '!') {
+        text = text.substr(1);
+        hex = true;
+    }
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text = text.substr(2);
+        hex = true;
+    }
+    if (text.empty() || text.size() > (hex ? 8 : 10))
+        return false;
+
+    uint64_t value = 0;
+    for (char c : text) {
+        int digit;
+        if (c >= '0' && c <= '9')
+            digit = c - '0';
+        else if (hex && c >= 'a' && c <= 'f')
+            digit = c - 'a' + 10;
+        else if (hex && c >= 'A' && c <= 'F')
+            digit = c - 'A' + 10;
+        else
+            return false;
+        value = value * (hex ? 16 : 10) + static_cast<uint64_t>(digit);
+    }
+    if (value == 0 || value > UINT32_MAX)
+        return false;
+    out = static_cast<uint32_t>(value);
     return true;
 }
 #endif // !ARCH_PORTDUINO_WASM
@@ -1699,9 +1843,48 @@ std::string adminKeyToBase64(const std::array<uint8_t, 32> &key)
     return out;
 }
 
+static bool parseSpidevNumber(const char *&cursor, unsigned &value)
+{
+    if (*cursor < '0' || *cursor > '9')
+        return false;
+    value = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        const unsigned digit = (unsigned)(*cursor - '0');
+        if (value > (std::numeric_limits<unsigned>::max() - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+        ++cursor;
+    }
+    return true;
+}
+
+int spiHostFromDevicePath(const std::string &devicePath)
+{
+    std::string name = devicePath;
+    const std::string devPrefix = "/dev/";
+    if (name.rfind(devPrefix, 0) == 0)
+        name.erase(0, devPrefix.size());
+
+    if (name.rfind("spidev", 0) != 0)
+        return -1;
+
+    // Digit-only fields: reject signs, whitespace and overflow rather than
+    // letting scanf's %u accept them.
+    const char *cursor = name.c_str() + 6;
+    unsigned bus = 0;
+    unsigned device = 0;
+    if (!parseSpidevNumber(cursor, bus) || *cursor++ != '.' || !parseSpidevNumber(cursor, device) || *cursor != '\0')
+        return -1;
+    // HardwareSPI turns the bus into one decimal character and the device into a
+    // signed high nibble, so only 0-9 and 0-7 round-trip through it.
+    if (bus > 9 || device > 7)
+        return -1;
+    return (int)(bus | (device << 4));
+}
+
 bool MAC_from_string(std::string mac_str, uint8_t *dmac)
 {
-    mac_str.erase(std::remove(mac_str.begin(), mac_str.end(), ':'), mac_str.end());
+    std::erase(mac_str, ':');
     if (mac_str.length() != 12) {
         return false;
     }

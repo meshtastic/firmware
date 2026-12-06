@@ -310,10 +310,10 @@ void test_D2e_clamp_long_name(void)
 {
     rngSeed(BASE_SEED ^ 0x5555);
     for (unsigned k = 0; k < 20000; k++) {
-        char buf[MAX_LONG_NAME_BYTES + 1 + 8]; // extra slack; clampLongName only touches [0, 24]
+        char buf[MAX_LONG_NAME_BYTES + 1 + 8]; // extra slack for sanitize-then-cut
         for (size_t i = 0; i < sizeof(buf); i++)
             buf[i] = (char)rngByte();
-        clampLongName(buf);
+        clampLongName(buf, sizeof(buf));
         TEST_ASSERT_TRUE_MESSAGE(strlen(buf) <= MAX_LONG_NAME_BYTES, "clampLongName exceeded the byte cap");
         TEST_ASSERT_TRUE_MESSAGE(isValidUtf8(buf), "clampLongName left invalid UTF-8");
     }

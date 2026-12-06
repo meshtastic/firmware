@@ -74,7 +74,8 @@ meshtastic_PositionLite TypeConversions::ConvertToPositionLite(meshtastic_Positi
     meshtastic_PositionLite lite = meshtastic_PositionLite_init_default;
     lite.latitude_i = position.latitude_i;
     lite.longitude_i = position.longitude_i;
-    lite.altitude = position.altitude;
+    // PositionLite has no presence flag and reads 0 as "no altitude", so store a real 0 m reading as 1 m.
+    lite.altitude = position.has_altitude ? (position.altitude != 0 ? position.altitude : 1) : 0;
     lite.location_source = position.location_source;
     lite.time = position.time;
     lite.precision_bits = position.precision_bits;
@@ -110,9 +111,10 @@ void TypeConversions::CopyUserToNodeInfoLite(meshtastic_NodeInfoLite *lite, cons
     if (!lite)
         return;
 
-    strncpy(lite->long_name, user.long_name, sizeof(lite->long_name));
-    lite->long_name[sizeof(lite->long_name) - 1] = '\0';
-    sanitizeUtf8(lite->long_name, sizeof(lite->long_name));
+    char longName[sizeof(user.long_name)];
+    memcpy(longName, user.long_name, sizeof(longName));
+    clampLongName(longName, sizeof(longName));
+    strncpy(lite->long_name, longName, sizeof(lite->long_name));
     strncpy(lite->short_name, user.short_name, sizeof(lite->short_name));
     lite->short_name[sizeof(lite->short_name) - 1] = '\0';
     sanitizeUtf8(lite->short_name, sizeof(lite->short_name));
