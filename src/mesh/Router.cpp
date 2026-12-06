@@ -94,8 +94,7 @@ static ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
 }
 
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
-// A waypoint the user marked local-only. It is stored on this device and never put on the air.
-static bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
 {
     if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag || p->decoded.portnum != meshtastic_PortNum_WAYPOINT_APP)
         return false;
@@ -105,7 +104,7 @@ static bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
     return wp.local_only;
 }
 #else
-static bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *)
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *)
 {
     return false;
 }
@@ -682,12 +681,12 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         }
     }
 
-    // A local-only waypoint is stored by the loopback in sendLocal() and stops here. Marking a place must not
-    // announce the place.
+    // Backstop for a local-only waypoint that did not come through ReliableRouter::send(). Not ERRNO_OK: the packet
+    // is released here, and a caller told it was sent would copy freed memory.
     if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
         LOG_DEBUG("Hold local-only waypoint 0x%08x on this device", p->id);
         packetPool.release(p);
-        return ERRNO_OK;
+        return ERRNO_DISABLED;
     }
 
     // If the packet is not yet encrypted, do so now

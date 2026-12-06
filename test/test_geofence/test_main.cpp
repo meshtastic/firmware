@@ -340,6 +340,15 @@ static void test_resolvePrivacy_exitMarginHoldsUsInside()
     TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, kLon111m, true, 100));
 }
 
+static void test_resolvePrivacy_zoneAtNullIslandStillResolves()
+{
+    // resolvePrivacyPrecision itself is pure; the null-island guard lives in evaluateOurPosition. Pin the pure
+    // behaviour so the guard cannot be quietly moved here and change what "no fix" means.
+    std::deque<StoredWaypoint> wps{makeZone(1, 13, 200, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, true, 0));
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, false, 0));
+}
+
 static void test_resolvePrivacy_marginNeverRevivesAShapelessZone()
 {
     // radius 0 means "no circle"; the margin must not turn it into one.
@@ -394,6 +403,7 @@ void setup()
     RUN_TEST(test_resolvePrivacy_noFixFailsClosed);
     RUN_TEST(test_resolvePrivacy_noFixWithNoZonesLeavesPrecisionAlone);
     RUN_TEST(test_resolvePrivacy_exitMarginHoldsUsInside);
+    RUN_TEST(test_resolvePrivacy_zoneAtNullIslandStillResolves);
     RUN_TEST(test_resolvePrivacy_marginNeverRevivesAShapelessZone);
     exit(UNITY_END());
 }

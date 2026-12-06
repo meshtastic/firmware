@@ -748,6 +748,12 @@ void PositionModule::handleNewPosition()
 {
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
     const meshtastic_NodeInfoLite *node2 = service->refreshLocalMeshNode(); // should guarantee there is now a position
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+    // Our own GPS moving is the main way we cross a privacy zone, so re-resolve the clamp before anything sends.
+    if (geofenceModule)
+        geofenceModule->evaluateOurPosition(localPosition.latitude_i, localPosition.longitude_i,
+                                            nodeDB->hasLocalPositionSinceBoot(), Time::stampMillis());
+#endif
     // We limit our GPS broadcasts to a max rate
     if (nodeDB->hasValidPosition(node2)) {
         meshtastic_PositionLite selfPos;

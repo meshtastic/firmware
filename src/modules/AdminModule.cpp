@@ -1445,7 +1445,8 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
         meshtastic_Channel &ch = channels.getByIndex(i);
         if (ch.role == meshtastic_Channel_Role_DISABLED || !ch.settings.has_module_settings)
             continue;
-        uint32_t allowed = getPositionPrecisionForChannel(i);
+        // Durable value only: this is written back to the channel, and a privacy zone must not outlive the zone.
+        uint32_t allowed = getStoredPositionPrecisionForChannel(i);
         if (allowed != ch.settings.module_settings.position_precision) {
             ch.settings.module_settings.position_precision = allowed;
             clamped = true;

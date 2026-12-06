@@ -158,6 +158,11 @@ void GeofenceModule::applyPrivacyClamp(uint32_t precisionBits)
 
 void GeofenceModule::evaluateOurPosition(int32_t ptLat_i, int32_t ptLon_i, bool haveFix, uint32_t nowMs)
 {
+    // Same null-island convention as evaluatePosition(): no coordinates is not a position at (0, 0), and treating it
+    // as one would place us outside every real zone and start the exit dwell.
+    if (ptLat_i == 0 && ptLon_i == 0)
+        haveFix = false;
+
     const bool clamped = getPositionPrivacyClamp() != POSITION_PRIVACY_CLAMP_NONE;
     const uint32_t margin = clamped ? PRIVACY_ZONE_EXIT_MARGIN_M : 0;
     const uint32_t matched =

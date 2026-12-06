@@ -13,8 +13,12 @@
 // Configured precision as-is; does NOT apply the public-key clamp -- use the channelIndex overload for the on-wire value.
 uint32_t getPositionPrecisionForChannel(const meshtastic_Channel &channel);
 
-// Configured precision, clamped to MAX_POSITION_PRECISION_PUBLIC_KEY when the channel's effective key is publicly
-// decryptable, and to any privacy zone we are currently inside.
+// Durable on-wire precision: the stored value with the event-channel, DISABLED-role and public-key rules applied.
+// Derived only from configuration, so this is the one safe to write back to a channel or to judge another node by.
+uint32_t getStoredPositionPrecisionForChannel(uint8_t channelIndex);
+
+// getStoredPositionPrecisionForChannel(), further clamped by any privacy zone we are inside. Use this for anything
+// about to put our own position on the wire; never persist it.
 uint32_t getPositionPrecisionForChannel(uint8_t channelIndex);
 
 // No privacy zone is currently holding our precision down.

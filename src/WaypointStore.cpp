@@ -18,7 +18,8 @@
 namespace
 {
 
-constexpr uint8_t WAYPOINT_STORE_VERSION = 3;
+// 4: the two new Waypoint fields widened meshtastic_Waypoint_size, so StoredWaypointRecord's stride changed.
+constexpr uint8_t WAYPOINT_STORE_VERSION = 4;
 constexpr const char *WAYPOINT_STORE_FILENAME = "/Waypoints_default.wpts";
 
 #ifndef WAYPOINT_AUTOSAVE_INTERVAL_SEC

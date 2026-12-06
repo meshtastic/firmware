@@ -32,6 +32,14 @@ ErrorCode ReliableRouter::send(meshtastic_MeshPacket *p)
         return meshtastic_Routing_Error_NOT_AUTHORIZED;
     }
 
+    // Before the retransmission record is armed: a local-only waypoint is never acked, so retrying it would only
+    // NAK the client for a waypoint that was stored correctly.
+    if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
+        LOG_DEBUG("Hold local-only waypoint 0x%08x on this device", p->id);
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+
     const GlobalPacketId key(p);
     const bool retransmitting = p->want_ack;
 
