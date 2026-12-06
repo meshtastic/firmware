@@ -217,12 +217,6 @@ FlashSlots *slots()
 // When the flash was last used (0: idle); FlashIdle lets it power down after 2 s
 std::atomic<uint32_t> lastFlashUse{0};
 
-void touchFlash()
-{
-    if (slots())
-        lastFlashUse = millis() | 1;
-}
-
 class FlashIdle : public concurrency::OSThread
 {
   public:
@@ -232,6 +226,16 @@ class FlashIdle : public concurrency::OSThread
     int32_t runOnce() override;
 };
 FlashIdle *flashIdle = nullptr;
+
+/// The flash is in use: FlashIdle (started by its first use) powers it down once it's left alone. Pack lock held
+void touchFlash()
+{
+    if (slots()) {
+        lastFlashUse = millis() | 1;
+        if (!flashIdle)
+            flashIdle = new FlashIdle();
+    }
+}
 
 /// Adds a pack to the packs in use. Pack lock held
 void addPack(std::unique_ptr<FontStore> store, const char *label)
@@ -318,8 +322,6 @@ void loadPacks()
         slotsPending = true;
     if (FlashSlots *s = slots()) {
         touchFlash();
-        if (!flashIdle)
-            flashIdle = new FlashIdle();
         for (int i = 0; i < s->count(); i++) {
             FlashSlots::Info in;
             const FlashSlots::State state = s->state(i, &in);
@@ -327,7 +329,10 @@ void loadPacks()
                 slotsPending = true;
             if (state != FlashSlots::State::Pack || !endsWith(in.name, ".mfp"))
                 continue;
-            if (s->find(in.name) != i) {
+            // Cleared only for a newer copy read back: a header that failed to read again must not cost the only copy
+            const int newest = s->find(in.name);
+            FlashSlots::Info nw;
+            if (newest >= 0 && newest != i && s->info(newest, nw) && nw.seq > in.seq) {
                 // An older pack of that name, left by a replacement interrupted before it was cleared: its slot is freed
                 LOG_INFO("FontPacks: slot %d holds an older %s, cleared", i, in.name);
                 s->clear(i);
@@ -355,6 +360,12 @@ void loadPacks()
     for (int i = 0; i < listed && i < kMaxListed; i++) {
         char path[64];
         snprintf(path, sizeof(path), "%s/%s", kFontDir, names[i]);
+        if (FlashSlots *s = slots()) {
+            if (s->find(names[i]) >= 0) {
+                LOG_INFO("FontPacks: %s not used: a slot holds that pack", path);
+                continue;
+            }
+        }
         std::unique_ptr<FileFontStore> store(new FileFontStore());
         if (!store->open(path)) {
             LOG_WARN("FontPacks: can't open %s", path);
@@ -590,11 +601,59 @@ bool installSlot()
     return true;
 }
 
+/// Whether a pack of that name would be used once installed: it replaces one, or fewer than FONTPACK_MAX_PACKS are
+/// installed. Pack lock held
+bool packFits(const char *name)
+{
+    int installed = 0;
+    FlashSlots *s = slots();
+    if (s) {
+        touchFlash();
+        for (int i = 0; i < s->count(); i++) {
+            FlashSlots::Info in;
+            if (s->info(i, in) && endsWith(in.name, ".mfp")) {
+                if (strcmp(in.name, name) == 0)
+                    return true;
+                if (s->find(in.name) == i) // an older copy left by an interrupted replacement isn't counted
+                    installed++;
+            }
+        }
+    }
+    constexpr int kMaxListed = FONTPACK_MAX_PACKS * 2;
+    char names[kMaxListed][kListedName + 1];
+    int listed;
+    {
+        concurrency::LockGuard g(spiLock);
+        listed = listPacks(names, kMaxListed);
+    }
+    for (int i = 0; i < listed && i < kMaxListed; i++) {
+        if (strcmp(names[i], name) == 0)
+            return true;
+        if (!s || s->find(names[i]) < 0) // a file a slot of its name hides isn't used
+            installed++;
+    }
+    return installed < FONTPACK_MAX_PACKS && listed <= kMaxListed;
+}
+
 } // namespace
 
 bool beginReceive(const char *packPath)
 {
     abortReceive();
+#if defined(FONTPACK_FLASH_SLOTS)
+    // A board with flash keeps its packs there: a file written meanwhile would be hidden by the flash's copy once it answers
+    if (fontPackFlash() && !slots()) {
+        LOG_WARN("FontPacks: the flash isn't answering, %s refused: try again", packPath);
+        return false;
+    }
+#endif
+    if (endsWith(packPath, ".mfp")) {
+        concurrency::LockGuard g(&packLock());
+        if (!packFits(baseName(packPath))) {
+            LOG_WARN("FontPacks: %d packs installed, %s refused: remove one first", FONTPACK_MAX_PACKS, packPath);
+            return false;
+        }
+    }
     snprintf(rxPackPath, sizeof(rxPackPath), "%s", packPath);
     rxSize = 0;
     if (FlashSlots *s = slots()) {
@@ -692,22 +751,38 @@ bool remove(const char *packPath)
 {
     concurrency::LockGuard g(&packLock());
     closePacks();
-    bool ok = false;
+    // Removed when a copy was found and none can be left: a copy that couldn't be removed, or looked for, fails it
+    bool found = false, left = false;
     if (FlashSlots *s = slots()) {
         touchFlash();
         for (int i = 0; i < s->count(); i++) {
             FlashSlots::Info in;
-            if (s->info(i, in) && strcmp(in.name, baseName(packPath)) == 0)
-                ok = s->clear(i) || ok;
+            const FlashSlots::State state = s->state(i, &in);
+            if (state == FlashSlots::State::Unreadable) {
+                left = true;
+            } else if (state == FlashSlots::State::Pack && strcmp(in.name, baseName(packPath)) == 0) {
+                found = true;
+                left = !s->clear(i) || left;
+            }
         }
     }
+#if defined(FONTPACK_FLASH_SLOTS)
+    else if (fontPackFlash()) {
+        left = true; // the flash isn't answering: its copy can't be looked for
+    }
+#endif
     {
         concurrency::LockGuard s(spiLock);
-        if (FSCom.exists(packPath))
-            ok = FSCom.remove(packPath) || ok;
+        if (FSCom.exists(packPath)) {
+            found = true;
+            left = !FSCom.remove(packPath) || left;
+        }
     }
-    LOG_INFO("FontPacks: %s %s", packPath, ok ? "removed" : "not found");
-    return ok;
+    LOG_INFO("FontPacks: %s %s", packPath,
+             left    ? "not removed (a copy may be left: try again)"
+             : found ? "removed"
+                     : "not found");
+    return found && !left;
 }
 
 int removeAll()
@@ -753,10 +828,12 @@ namespace
 {
 int32_t FlashIdle::runOnce()
 {
+    // Under the pack lock, which every use of the flash takes: none comes between the check and the power-down. An upload
+    // that stalls (or whose sender left) lets it power down too: its next write wakes it
+    concurrency::LockGuard g(&packLock());
     const uint32_t used = lastFlashUse;
     // Signed: touchFlash() stores millis() | 1, which can be a tick ahead of the millis() read here
-    if (used && (int32_t)(millis() - used) > 2000 && rx == Rx::None) {
-        concurrency::LockGuard g(&packLock());
+    if (used && (int32_t)(millis() - used) > 2000) {
         if (RawFlash *flash = fontPackFlash())
             flash->idle();
         lastFlashUse = 0;
@@ -835,8 +912,11 @@ int draw(OLEDDisplay *display, int x, int y, int fontHeight, uint32_t cp)
             return e.glyph.advance; // blank (a space)
         if (e.bitmapCached)
             bits = e.bitmap;
-        else if (fp_read_bitmap(&packs[e.packIndex]->pack, &e.glyph, buf, sizeof(buf)))
-            bits = buf;
+        else {
+            touchFlash(); // read from the pack each time: the flash's idle timer starts again
+            if (fp_read_bitmap(&packs[e.packIndex]->pack, &e.glyph, buf, sizeof(buf)))
+                bits = buf;
+        }
     }
     if (!bits) {
         // Tofu: an empty box from a quarter of the line to the bottom of the ink
