@@ -805,7 +805,7 @@ static RoutingAuthVerdict evaluateRoutingAuth(const meshtastic_MeshPacket &wire,
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         concurrency::LockGuard g(cryptLock);
         if (!checkXeddsaReceivePolicy(&authenticated)) {
-            LOG_WARN("Already-decoded packet rejected by routing signature policy");
+            LOG_WARN("Already-decoded packet rejected by signature policy");
             return RoutingAuthVerdict::REJECT;
         }
 #endif
@@ -813,11 +813,11 @@ static RoutingAuthVerdict evaluateRoutingAuth(const meshtastic_MeshPacket &wire,
     }
     const DecodeState state = perhapsDecode(&authenticated);
     if (state == DecodeState::DECODE_POLICY_REJECT) {
-        LOG_WARN("Packet rejected by routing signature policy");
+        LOG_WARN("Packet rejected by signature policy");
         return RoutingAuthVerdict::REJECT;
     }
     if (state == DecodeState::DECODE_FATAL) {
-        LOG_WARN("Fatal decode error during routing authentication");
+        LOG_WARN("Fatal decode error, drop packet");
         return RoutingAuthVerdict::REJECT;
     }
     if (state == DecodeState::DECODE_FAILURE) {
@@ -827,7 +827,7 @@ static RoutingAuthVerdict evaluateRoutingAuth(const meshtastic_MeshPacket &wire,
             LOG_WARN("Decryptable packet failed decoding, relay opaquely");
             return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
         }
-        LOG_WARN("Decryptable packet failed routing authentication");
+        LOG_WARN("Decryptable packet failed decoding, drop");
         return RoutingAuthVerdict::REJECT;
     }
 

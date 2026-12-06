@@ -205,7 +205,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     bool authorizedLicensedSigner = false;
     // Could tighten responses further by tracking the last public key queried.
     if (licensedRemote) {
-        const bool directedAdmin = nodeDB && mp.to == nodeDB->getNodeNum() && !isBroadcast(mp.to) &&
+        const bool directedAdmin = mp.to == nodeDB->getNodeNum() && !isBroadcast(mp.to) &&
                                    mp.decoded.portnum == meshtastic_PortNum_ADMIN_APP && !mp.pki_encrypted;
         if (!directedAdmin || !mp.xeddsa_signed || mp.public_key.size != 32) {
             LOG_INFO("Ignore licensed admin payload without a directed Router-verified signature");
@@ -277,7 +277,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             // that pointer is unrelated, so the path was unsafe.)
 
             // Automatically favorite the node that is using the admin key
-            auto remoteNode = nodeDB ? nodeDB->getMeshNode(mp.from) : nullptr;
+            auto remoteNode = nodeDB->getMeshNode(mp.from);
             if (remoteNode && !nodeInfoLiteIsFavorite(remoteNode)) {
                 if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE) {
                     // Special case for CLIENT_BASE: is_favorite has special meaning, and we don't want to automatically set it
@@ -799,7 +799,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     if (mp.decoded.want_response && !myReply) {
         myReply = allocErrorResponse(meshtastic_Routing_Error_NONE, &mp);
     }
-    if (licensedRemote && myReply && !redactLicensedReply(*myReply)) {
+    // Re-check the mode: this request may have just switched the node into licensed operation.
+    if ((licensedRemote || (owner.is_licensed && mp.from != 0)) && myReply && !redactLicensedReply(*myReply)) {
         LOG_WARN("Drop licensed admin reply that could not be checked for sensitive fields");
         packetPool.release(myReply);
         myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
@@ -907,6 +908,7 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
                         licensedIdentityMigrationMessage);
 #endif
         owner.is_licensed = o.is_licensed;
+        sessionPasskeyValid = false; // a passkey seen in plaintext must not outlive the mode
         if (channels.ensureLicensedOperation()) {
             warnLicensedMode();
             channelsSanitized = true;
@@ -2016,6 +2018,8 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
         owner.short_name[sizeof(owner.short_name) - 1] = '\0';
         sanitizeUtf8(owner.short_name, sizeof(owner.short_name));
     }
+    if (!owner.is_licensed)
+        sessionPasskeyValid = false;
     owner.is_licensed = true;
     config.lora.override_duty_cycle = true;
     config.lora.tx_power = p.tx_power;

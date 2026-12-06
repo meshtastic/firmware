@@ -54,7 +54,10 @@ class MockRouter : public Router
 class MockMeshService : public MeshService
 {
   public:
-    // These tests have no PhoneAPI reader, so drain queued packet copies before teardown.
+    // No PhoneAPI reader exists in these tests, so packets the receive pipeline forwards to the phone
+    // (MeshService::sendToPhone enqueues pooled copies into toPhoneQueue) would leak at teardown. Drain
+    // the queue like the phone would. This surfaced once sendLocal() began dispatching local packets
+    // through handleReceived() directly rather than via the (mock-overridden) enqueueReceivedMessage().
     ~MockMeshService()
     {
         while (meshtastic_MeshPacket *p = getForPhone())
