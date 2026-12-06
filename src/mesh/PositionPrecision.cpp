@@ -14,6 +14,18 @@ uint32_t getPositionPrecisionForChannel(const meshtastic_Channel &channel)
     return 0;
 }
 
+static uint32_t positionPrivacyClamp = POSITION_PRIVACY_CLAMP_NONE;
+
+void setPositionPrivacyClamp(uint32_t precisionBits)
+{
+    positionPrivacyClamp = precisionBits;
+}
+
+uint32_t getPositionPrivacyClamp()
+{
+    return positionPrivacyClamp;
+}
+
 uint32_t getPositionPrecisionForChannel(uint8_t channelIndex)
 {
     // Event-channel privacy takes precedence over every stored precision and key policy.
@@ -29,6 +41,9 @@ uint32_t getPositionPrecisionForChannel(uint8_t channelIndex)
     if (precision > MAX_POSITION_PRECISION_PUBLIC_KEY && channels.usesPublicKey(channelIndex)) {
         precision = MAX_POSITION_PRECISION_PUBLIC_KEY;
     }
+    // A privacy zone is the user saying "not from here", so it outranks whatever the channel is configured for.
+    if (precision > positionPrivacyClamp)
+        precision = positionPrivacyClamp;
     return precision;
 }
 

@@ -15,6 +15,8 @@
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
 #include "input/InputBroker.h"
 #endif
+#include <algorithm>
+
 #include "gps/GPSLog.h"
 #include "gps/GeoCoord.h"
 #include "gps/RTC.h"
@@ -132,8 +134,14 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
     precision = getPositionPrecisionForChannel(mp.channel);
 
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
-    if (geofenceModule && !isLocal)
-        geofenceModule->evaluatePosition(sender, p);
+    if (geofenceModule) {
+        // Other nodes' positions raise geofence alerts; our own decides whether a privacy zone holds our precision down.
+        if (isLocal)
+            geofenceModule->evaluateOurPosition(p.latitude_i, p.longitude_i, nodeDB->hasLocalPositionSinceBoot(),
+                                                Time::stampMillis());
+        else
+            geofenceModule->evaluatePosition(sender, p);
+    }
 #endif
 
     return false; // Let others look at this message also if they want
@@ -384,7 +392,8 @@ bool PositionModule::sendOurPosition()
 }
 
 // Position broadcasts are opt-in per channel in 2.8, but our own position still plays to the
-// connected phone/UI at full precision, like telemetry does. This copy never touches the mesh.
+// connected phone/UI at full precision, like telemetry does. This copy never touches the mesh,
+// except that a privacy zone still applies: the point of a zone is that nothing leaves at full precision.
 // Returns true only when a packet was actually handed to the phone queue, so the caller can
 // hold off the cadence stamp (and retry soon) after a guard or allocation failure.
 bool PositionModule::sendOurPositionToPhone()
@@ -392,7 +401,8 @@ bool PositionModule::sendOurPositionToPhone()
     if (!config.position.fixed_position && !nodeDB->hasLocalPositionSinceBoot())
         return false; // Same stale-restored-position guard as sendOurPosition()
 
-    meshtastic_MeshPacket *p = allocPositionPacket(32);
+    const uint32_t phonePrecision = std::min<uint32_t>(32, getPositionPrivacyClamp());
+    meshtastic_MeshPacket *p = allocPositionPacket(phonePrecision);
     if (p == nullptr)
         return false;
 

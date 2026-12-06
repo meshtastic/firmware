@@ -13,8 +13,18 @@
 // Configured precision as-is; does NOT apply the public-key clamp -- use the channelIndex overload for the on-wire value.
 uint32_t getPositionPrecisionForChannel(const meshtastic_Channel &channel);
 
-// Configured precision, clamped to MAX_POSITION_PRECISION_PUBLIC_KEY when the channel's effective key is publicly decryptable.
+// Configured precision, clamped to MAX_POSITION_PRECISION_PUBLIC_KEY when the channel's effective key is publicly
+// decryptable, and to any privacy zone we are currently inside.
 uint32_t getPositionPrecisionForChannel(uint8_t channelIndex);
+
+// No privacy zone is currently holding our precision down.
+#define POSITION_PRIVACY_CLAMP_NONE UINT32_MAX
+
+// Precision ceiling from a position privacy zone we are inside. Held in RAM and resolved at send time, so a zone costs no
+// flash write, no radio reconfigure and no reboot. GeofenceModule owns the value; every send path reads it through
+// getPositionPrecisionForChannel().
+void setPositionPrivacyClamp(uint32_t precisionBits);
+uint32_t getPositionPrivacyClamp();
 
 // The channel our position goes out on: the lowest index with a non-zero on-wire precision (disabled and event
 // channels never qualify). Returns false when position sharing is off on every channel.

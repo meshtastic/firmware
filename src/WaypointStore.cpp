@@ -198,6 +198,13 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
     clearWireNotificationPreferences(entry.waypoint);
     entry.receivedTime = packet.rx_time ? packet.rx_time : getTime();
     entry.creatorNodeNum = getFrom(&packet);
+    if (!locallyAuthored) {
+        // Local-only is a claim about where a waypoint came from, so only we can make it about our own. Dropping the
+        // precision with it keeps a remote waypoint from shaping what we share.
+        entry.waypoint.local_only = false;
+        entry.waypoint.has_inside_position_precision = false;
+        entry.waypoint.inside_position_precision = 0;
+    }
 
     if (stored)
         *stored = entry;
@@ -341,6 +348,10 @@ void WaypointStore::loadFromFlash()
     g_waypointStoreHasUnsavedChanges = false;
     g_lastWaypointAutoSaveMs = Time::getMillis();
 #endif
+
+    // Observers are built before the store is loaded, so without this a privacy zone restored from flash would not
+    // reach GeofenceModule until the next waypoint change.
+    notifyChanged();
 }
 
 void WaypointStore::clearAllWaypoints()

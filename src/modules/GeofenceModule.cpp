@@ -7,6 +7,7 @@
 #include "gps/GeoCoord.h"
 #include "gps/RTC.h"
 #include "mesh/NodeDB.h"
+#include "mesh/PositionPrecision.h"
 #include "mesh/Throttle.h"
 #include <cstring>
 
@@ -21,6 +22,12 @@
 GeofenceModule *geofenceModule;
 
 static constexpr size_t GEOFENCE_MAX_CROSSING = 256;
+
+// Hysteresis is asymmetric on purpose. Clamp on the first fix inside a zone, but release only once we have been clear of
+// every zone for the dwell: a precision that flaps at the boundary draws the boundary for anyone watching.
+static constexpr uint32_t PRIVACY_ZONE_EXIT_DWELL_MS = 60 * 1000;
+// Metres a circular zone must be cleared by before the dwell starts. Box zones rely on the dwell alone.
+static constexpr uint32_t PRIVACY_ZONE_EXIT_MARGIN_M = 50;
 
 GeofenceModule::GeofenceModule()
 {
@@ -109,10 +116,71 @@ bool GeofenceModule::shouldTrack(const meshtastic_Waypoint &wp, uint8_t notifica
     return true;
 }
 
+bool GeofenceModule::isPrivacyZone(const meshtastic_Waypoint &wp, NodeNum creator, NodeNum ourNode)
+{
+    // Anything that reached us over the air is geometry only. Honouring a remote precision would let any node mute
+    // another node's position.
+    if (!wp.local_only || creator != ourNode)
+        return false;
+    if (!wp.has_inside_position_precision)
+        return false;
+    return hasGeofence(wp);
+}
+
+uint32_t GeofenceModule::resolvePrivacyPrecision(const std::deque<StoredWaypoint> &waypoints, NodeNum ourNode, int32_t ptLat_i,
+                                                 int32_t ptLon_i, bool haveFix, uint32_t extraRadiusMeters)
+{
+    uint32_t clamp = POSITION_PRIVACY_CLAMP_NONE;
+    for (const StoredWaypoint &entry : waypoints) {
+        const meshtastic_Waypoint &wp = entry.waypoint;
+        if (!isPrivacyZone(wp, entry.creatorNodeNum, ourNode))
+            continue;
+        // Keep radius 0 meaning "no circle" even while the exit margin is applied.
+        const uint32_t radius = wp.geofence_radius ? wp.geofence_radius + extraRadiusMeters : 0;
+        const bool matched =
+            !haveFix || insideAny(ptLat_i, ptLon_i, wp.latitude_i, wp.longitude_i, radius, wp.has_bounding_box, wp.bounding_box);
+        if (matched && wp.inside_position_precision < clamp)
+            clamp = wp.inside_position_precision;
+    }
+    return clamp;
+}
+
+void GeofenceModule::applyPrivacyClamp(uint32_t precisionBits)
+{
+    if (getPositionPrivacyClamp() == precisionBits)
+        return;
+    if (precisionBits == POSITION_PRIVACY_CLAMP_NONE)
+        LOG_INFO("Privacy zone: clear, sharing our position at the configured precision again");
+    else
+        LOG_INFO("Privacy zone: hold our position to %u bits", precisionBits);
+    setPositionPrivacyClamp(precisionBits);
+}
+
+void GeofenceModule::evaluateOurPosition(int32_t ptLat_i, int32_t ptLon_i, bool haveFix, uint32_t nowMs)
+{
+    const bool clamped = getPositionPrivacyClamp() != POSITION_PRIVACY_CLAMP_NONE;
+    const uint32_t margin = clamped ? PRIVACY_ZONE_EXIT_MARGIN_M : 0;
+    const uint32_t matched =
+        resolvePrivacyPrecision(waypointStore.getWaypoints(), nodeDB->getNodeNum(), ptLat_i, ptLon_i, haveFix, margin);
+
+    if (matched != POSITION_PRIVACY_CLAMP_NONE) {
+        privacyInsideMs = nowMs;
+        applyPrivacyClamp(matched);
+        return;
+    }
+    // Outside every zone, but hold the clamp until we have stayed outside for the dwell.
+    if (clamped && Throttle::isWithinTimespanMs(privacyInsideMs, PRIVACY_ZONE_EXIT_DWELL_MS))
+        return;
+    applyPrivacyClamp(POSITION_PRIVACY_CLAMP_NONE);
+}
+
 int GeofenceModule::onWaypointStoreChanged(const WaypointStore *)
 {
     crossingCount = 0;
     crossingInside.reset();
+    // Zones may have just loaded from flash or changed under us. Re-resolve with whatever fix we have; before the first
+    // fix of the boot this fails closed, so a node that wakes up at home does not announce it.
+    evaluateOurPosition(localPosition.latitude_i, localPosition.longitude_i, nodeDB->hasLocalPositionSinceBoot(), millis());
     return 0;
 }
 

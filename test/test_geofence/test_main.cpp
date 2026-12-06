@@ -240,6 +240,113 @@ static void test_classify_exitFiresOnlyWhenEnabled()
     TEST_ASSERT_TRUE(GeofenceModule::classify(false, true, false, false, false) == Crossing::None);
 }
 
+// --- Privacy zones: a local-only waypoint that holds our own position down ---
+
+static const NodeNum kUs = 0x1111AAAA;
+static const NodeNum kThem = 0x2222BBBB;
+
+static StoredWaypoint makeZone(uint32_t id, uint32_t precision, uint32_t radius, NodeNum creator, bool localOnly)
+{
+    StoredWaypoint entry;
+    entry.waypoint = meshtastic_Waypoint_init_zero;
+    entry.waypoint.id = id;
+    entry.waypoint.has_latitude_i = true;
+    entry.waypoint.has_longitude_i = true;
+    entry.waypoint.geofence_radius = radius;
+    entry.waypoint.local_only = localOnly;
+    entry.waypoint.has_inside_position_precision = true;
+    entry.waypoint.inside_position_precision = precision;
+    entry.creatorNodeNum = creator;
+    return entry;
+}
+
+static void test_isPrivacyZone_acceptsOurOwnLocalOnlyZone()
+{
+    StoredWaypoint z = makeZone(1, 13, 200, kUs, true);
+    TEST_ASSERT_TRUE(GeofenceModule::isPrivacyZone(z.waypoint, z.creatorNodeNum, kUs));
+}
+
+static void test_isPrivacyZone_rejectsWaypointFromTheMesh()
+{
+    // Same payload, but authored elsewhere: a remote node must not be able to mute our position.
+    StoredWaypoint z = makeZone(1, 13, 200, kThem, true);
+    TEST_ASSERT_FALSE(GeofenceModule::isPrivacyZone(z.waypoint, z.creatorNodeNum, kUs));
+}
+
+static void test_isPrivacyZone_rejectsSharedWaypoint()
+{
+    StoredWaypoint z = makeZone(1, 13, 200, kUs, false);
+    TEST_ASSERT_FALSE(GeofenceModule::isPrivacyZone(z.waypoint, z.creatorNodeNum, kUs));
+}
+
+static void test_isPrivacyZone_rejectsZoneWithoutPrecision()
+{
+    StoredWaypoint z = makeZone(1, 13, 200, kUs, true);
+    z.waypoint.has_inside_position_precision = false;
+    TEST_ASSERT_FALSE(GeofenceModule::isPrivacyZone(z.waypoint, z.creatorNodeNum, kUs));
+}
+
+static void test_isPrivacyZone_rejectsZoneWithoutGeometry()
+{
+    StoredWaypoint z = makeZone(1, 13, 0, kUs, true);
+    TEST_ASSERT_FALSE(GeofenceModule::isPrivacyZone(z.waypoint, z.creatorNodeNum, kUs));
+}
+
+static void test_resolvePrivacy_insideClampsToZonePrecision()
+{
+    std::deque<StoredWaypoint> wps{makeZone(1, 13, 200, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, true, 0));
+}
+
+static void test_resolvePrivacy_outsideLeavesPrecisionAlone()
+{
+    // ~111 m east of a 50 m zone.
+    std::deque<StoredWaypoint> wps{makeZone(1, 13, 50, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(POSITION_PRIVACY_CLAMP_NONE,
+                             GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, kLon111m, true, 0));
+}
+
+static void test_resolvePrivacy_mostRestrictiveZoneWins()
+{
+    std::deque<StoredWaypoint> wps{makeZone(1, 16, 400, kUs, true), makeZone(2, 11, 400, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(11, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, true, 0));
+}
+
+static void test_resolvePrivacy_zeroPrecisionWithholdsPosition()
+{
+    std::deque<StoredWaypoint> wps{makeZone(1, 0, 200, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(0, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, true, 0));
+}
+
+static void test_resolvePrivacy_noFixFailsClosed()
+{
+    // Far outside the zone, but with no fix we cannot prove that, so the zone still applies.
+    std::deque<StoredWaypoint> wps{makeZone(1, 13, 50, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, kLon111m * 100, false, 0));
+}
+
+static void test_resolvePrivacy_noFixWithNoZonesLeavesPrecisionAlone()
+{
+    std::deque<StoredWaypoint> wps;
+    TEST_ASSERT_EQUAL_UINT32(POSITION_PRIVACY_CLAMP_NONE, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, false, 0));
+}
+
+static void test_resolvePrivacy_exitMarginHoldsUsInside()
+{
+    // 111 m east of a 50 m zone: outside bare, inside once a 100 m exit margin is applied.
+    std::deque<StoredWaypoint> wps{makeZone(1, 13, 50, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(POSITION_PRIVACY_CLAMP_NONE,
+                             GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, kLon111m, true, 0));
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, kLon111m, true, 100));
+}
+
+static void test_resolvePrivacy_marginNeverRevivesAShapelessZone()
+{
+    // radius 0 means "no circle"; the margin must not turn it into one.
+    std::deque<StoredWaypoint> wps{makeZone(1, 13, 0, kUs, true)};
+    TEST_ASSERT_EQUAL_UINT32(POSITION_PRIVACY_CLAMP_NONE, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, true, 100));
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -275,6 +382,19 @@ void setup()
     RUN_TEST(test_classify_noTransitionNeverNotifies);
     RUN_TEST(test_classify_enterFiresOnlyWhenEnabled);
     RUN_TEST(test_classify_exitFiresOnlyWhenEnabled);
+    RUN_TEST(test_isPrivacyZone_acceptsOurOwnLocalOnlyZone);
+    RUN_TEST(test_isPrivacyZone_rejectsWaypointFromTheMesh);
+    RUN_TEST(test_isPrivacyZone_rejectsSharedWaypoint);
+    RUN_TEST(test_isPrivacyZone_rejectsZoneWithoutPrecision);
+    RUN_TEST(test_isPrivacyZone_rejectsZoneWithoutGeometry);
+    RUN_TEST(test_resolvePrivacy_insideClampsToZonePrecision);
+    RUN_TEST(test_resolvePrivacy_outsideLeavesPrecisionAlone);
+    RUN_TEST(test_resolvePrivacy_mostRestrictiveZoneWins);
+    RUN_TEST(test_resolvePrivacy_zeroPrecisionWithholdsPosition);
+    RUN_TEST(test_resolvePrivacy_noFixFailsClosed);
+    RUN_TEST(test_resolvePrivacy_noFixWithNoZonesLeavesPrecisionAlone);
+    RUN_TEST(test_resolvePrivacy_exitMarginHoldsUsInside);
+    RUN_TEST(test_resolvePrivacy_marginNeverRevivesAShapelessZone);
     exit(UNITY_END());
 }
 
