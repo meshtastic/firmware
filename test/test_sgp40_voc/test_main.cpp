@@ -112,6 +112,30 @@ void test_long_gap_discards_the_baseline()
     TEST_ASSERT_EQUAL_UINT32(Sgp40VocEstimator::SAMPLE_INTERVAL_MS, est.conditionedForMs());
 }
 
+void test_dropped_reads_count_toward_the_long_gap()
+{
+    Sgp40VocEstimator est;
+    makeConditioned(est);
+    uint16_t idx = 0;
+    // A slow read is dropped, but its time still counts: the algorithm has not been fed for it.
+    TEST_ASSERT_FALSE(est.update(STEADY_SRAW, Sgp40VocEstimator::MAX_GAP_MS, &idx));
+    TEST_ASSERT_TRUE(est.conditioned());
+    // The next on-cadence read takes the total past the resume window, so the baseline restarts.
+    TEST_ASSERT_FALSE(est.update(STEADY_SRAW, NOMINAL, &idx));
+    TEST_ASSERT_FALSE(est.conditioned());
+    TEST_ASSERT_EQUAL_UINT32(Sgp40VocEstimator::SAMPLE_INTERVAL_MS, est.conditionedForMs());
+}
+
+void test_a_short_dropped_read_does_not_reset()
+{
+    Sgp40VocEstimator est;
+    makeConditioned(est);
+    uint16_t idx = 0;
+    TEST_ASSERT_FALSE(est.update(STEADY_SRAW, 60000, &idx)); // dropped, well inside the window
+    TEST_ASSERT_TRUE(est.update(STEADY_SRAW, NOMINAL, &idx));
+    TEST_ASSERT_TRUE(est.conditioned());
+}
+
 void test_gap_inside_the_window_keeps_conditioning()
 {
     Sgp40VocEstimator est;
@@ -180,6 +204,8 @@ void setup()
     RUN_TEST(test_cadence_window_accepts_modest_jitter);
     RUN_TEST(test_off_cadence_samples_are_dropped_not_fed);
     RUN_TEST(test_long_gap_discards_the_baseline);
+    RUN_TEST(test_dropped_reads_count_toward_the_long_gap);
+    RUN_TEST(test_a_short_dropped_read_does_not_reset);
     RUN_TEST(test_gap_inside_the_window_keeps_conditioning);
     RUN_TEST(test_reset_rearms_the_gate);
     RUN_TEST(test_compensation_ticks_defaults_and_range);

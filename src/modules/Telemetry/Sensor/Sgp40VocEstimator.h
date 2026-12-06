@@ -1,5 +1,8 @@
 #pragma once
 
+// Builds without the environmental libraries (native-wasm) have no vendor algorithm and no SGP40.
+#if __has_include(<VOCGasIndexAlgorithm.h>)
+
 #include <VOCGasIndexAlgorithm.h>
 #include <stdint.h>
 
@@ -33,8 +36,9 @@ class Sgp40VocEstimator
     Sgp40VocEstimator() : algorithm(static_cast<float>(SAMPLE_INTERVAL_MS) / 1000.0f) {}
 
     /**
-     * Feed one raw tick. elapsedMs is the gap since the previous accepted sample; pass 0 for the
-     * first sample after construction or reset.
+     * Feed one raw tick. elapsedMs is the gap since the previous read, whether or not that read
+     * was accepted; pass 0 for the first sample after construction or reset. Gaps of dropped
+     * reads add up, so a run of them past MAX_GAP_MS still resets the baseline.
      *
      * Off-cadence samples are dropped rather than fed, because a wrong interval is worse for the
      * baseline than a missing one. Returns true and writes vocIndexOut only once conditioned.
@@ -52,4 +56,7 @@ class Sgp40VocEstimator
   private:
     VOCGasIndexAlgorithm algorithm;
     uint32_t conditionedMs = 0;
+    uint32_t sinceFedMs = 0; // time since the algorithm was last fed, across dropped reads
 };
+
+#endif

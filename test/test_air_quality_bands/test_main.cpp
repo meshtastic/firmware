@@ -11,6 +11,7 @@
 #include <unity.h>
 
 #include "modules/Telemetry/AirQualityBands.h"
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 
@@ -109,6 +110,17 @@ void test_voc_and_iaq_disagree_at_the_same_number()
     TEST_ASSERT_TRUE(iaqBand(100) == IaqBand::Good);
 }
 
+void test_index_from_float_stays_in_range()
+{
+    // A packet can carry any float; the conversion must never leave uint16_t's range.
+    TEST_ASSERT_EQUAL_UINT16(0, airquality::indexFromFloat(NAN));
+    TEST_ASSERT_EQUAL_UINT16(0, airquality::indexFromFloat(-5.0f));
+    TEST_ASSERT_EQUAL_UINT16(0, airquality::indexFromFloat(-1e9f));
+    TEST_ASSERT_EQUAL_UINT16(150, airquality::indexFromFloat(150.7f));
+    TEST_ASSERT_EQUAL_UINT16(65535, airquality::indexFromFloat(70000.0f));
+    TEST_ASSERT_EQUAL_UINT16(65535, airquality::indexFromFloat(1e9f));
+}
+
 } // namespace
 
 void setup()
@@ -125,6 +137,7 @@ void setup()
     RUN_TEST(test_voc_boundaries);
     RUN_TEST(test_voc_baseline_is_not_annotated);
     RUN_TEST(test_voc_and_iaq_disagree_at_the_same_number);
+    RUN_TEST(test_index_from_float_stays_in_range);
 
     exit(UNITY_END());
 }

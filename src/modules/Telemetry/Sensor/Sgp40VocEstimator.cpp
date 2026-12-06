@@ -1,17 +1,21 @@
 #include "Sgp40VocEstimator.h"
 
+#if __has_include(<VOCGasIndexAlgorithm.h>)
+
 #include <math.h>
 
 void Sgp40VocEstimator::reset()
 {
     algorithm.reset();
     conditionedMs = 0;
+    sinceFedMs = 0;
 }
 
 bool Sgp40VocEstimator::update(uint16_t sraw, uint32_t elapsedMs, uint16_t *vocIndexOut)
 {
     if (elapsedMs != 0) {
-        if (elapsedMs > MAX_GAP_MS) {
+        sinceFedMs = elapsedMs > UINT32_MAX - sinceFedMs ? UINT32_MAX : sinceFedMs + elapsedMs;
+        if (sinceFedMs > MAX_GAP_MS) {
             // Past Sensirion's resume window: the learned baseline no longer describes this air.
             reset();
         } else if (elapsedMs < SAMPLE_INTERVAL_MS / 2 || elapsedMs > SAMPLE_INTERVAL_MS * 2) {
@@ -20,6 +24,7 @@ bool Sgp40VocEstimator::update(uint16_t sraw, uint32_t elapsedMs, uint16_t *vocI
     }
 
     const int32_t index = algorithm.process(static_cast<int32_t>(sraw));
+    sinceFedMs = 0;
 
     // Charge conditioning at the nominal interval, which is what the algorithm charges its own
     // uptime; counting real elapsed time here would drift out of step with its blackout.
@@ -45,3 +50,5 @@ void Sgp40VocEstimator::compensationTicks(float rh, float tempC, uint16_t *rhTic
     if (isfinite(tempC) && tempC >= -45.0f && tempC <= 130.0f)
         *tTicks = static_cast<uint16_t>(lroundf((tempC + 45.0f) * 65535.0f / 175.0f));
 }
+
+#endif

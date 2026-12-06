@@ -81,4 +81,13 @@ const char *vocBandLabel(VocBand b)
     }
 }
 
+uint16_t indexFromFloat(float idx)
+{
+    if (!(idx > 0.0f)) // also catches NaN
+        return 0;
+    if (idx >= 65535.0f)
+        return 65535;
+    return static_cast<uint16_t>(idx);
+}
+
 } // namespace airquality

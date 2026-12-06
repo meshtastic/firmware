@@ -29,6 +29,11 @@ const char *iaqBandLabelShort(IaqBand b); // "Light", for 128px panels
 enum class VocBand : uint8_t { Normal, Elevated, High };
 
 VocBand vocBand(uint16_t vocIdx);
+
+// A received index as a whole number. The value is an unvalidated float off the wire, and
+// converting one outside uint16_t's range is undefined, so NaN and negatives give 0 and large
+// values stop at 65535.
+uint16_t indexFromFloat(float idx);
 const char *vocBandLabel(VocBand b); // nullptr for Normal: the baseline is not annotated
 
 } // namespace airquality

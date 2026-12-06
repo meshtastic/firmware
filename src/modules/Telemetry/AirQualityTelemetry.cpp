@@ -385,7 +385,7 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     if (m.has_form_formaldehyde)
         entries.push_back("HCHO: " + String(m.form_formaldehyde) + "ppb");
     if (m.has_pm_voc_idx) {
-        const uint16_t voc = (uint16_t)m.pm_voc_idx;
+        const uint16_t voc = airquality::indexFromFloat(m.pm_voc_idx);
         String vocStr = "VOC: " + String(voc);
         // Band word only where there is room; 100 is the device's own baseline and is left bare.
         if (graphics::currentResolution == graphics::ScreenResolution::High) {
@@ -396,7 +396,7 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     }
     // No band for NOx: its baseline is 1, not 100, and Sensirion publishes nothing to band it with.
     if (m.has_pm_nox_idx)
-        entries.push_back("NOx: " + String((uint16_t)m.pm_nox_idx));
+        entries.push_back("NOx: " + String(airquality::indexFromFloat(m.pm_nox_idx)));
 
     // The render list is the gate: a field that draws can never report "No Telemetry".
     if (entries.empty()) {
