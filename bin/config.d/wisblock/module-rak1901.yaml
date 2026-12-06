@@ -1,0 +1,5 @@
+WisBlock:
+  Type: sensor
+
+I2C:
+  I2CDevice: I2C
