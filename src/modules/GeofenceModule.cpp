@@ -130,7 +130,7 @@ bool GeofenceModule::isPrivacyZone(const meshtastic_Waypoint &wp, NodeNum creato
 uint32_t GeofenceModule::resolvePrivacyPrecision(const std::deque<StoredWaypoint> &waypoints, NodeNum ourNode, int32_t ptLat_i,
                                                  int32_t ptLon_i, bool haveFix, uint32_t extraRadiusMeters)
 {
-    uint32_t clamp = POSITION_PRIVACY_CLAMP_NONE;
+    uint32_t tightest = POSITION_PRIVACY_CLAMP_NONE;
     for (const StoredWaypoint &entry : waypoints) {
         const meshtastic_Waypoint &wp = entry.waypoint;
         if (!isPrivacyZone(wp, entry.creatorNodeNum, ourNode))
@@ -139,10 +139,10 @@ uint32_t GeofenceModule::resolvePrivacyPrecision(const std::deque<StoredWaypoint
         const uint32_t radius = wp.geofence_radius ? wp.geofence_radius + extraRadiusMeters : 0;
         const bool matched =
             !haveFix || insideAny(ptLat_i, ptLon_i, wp.latitude_i, wp.longitude_i, radius, wp.has_bounding_box, wp.bounding_box);
-        if (matched && wp.inside_position_precision < clamp)
-            clamp = wp.inside_position_precision;
+        if (matched && wp.inside_position_precision < tightest)
+            tightest = wp.inside_position_precision;
     }
-    return clamp;
+    return tightest;
 }
 
 void GeofenceModule::applyPrivacyClamp(uint32_t precisionBits)
