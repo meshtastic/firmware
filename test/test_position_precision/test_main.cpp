@@ -1,9 +1,9 @@
 // Position precision, channel selection and the event-channel coordinate gate.
 //
 // Why: precision and channel choice decide whether a position is shared at all; the event
-// policy is a privacy boundary.
-// Regression guarded: a precision clamp that keeps extra bits, or an event-channel
-// coordinate passing the gate.
+// policy is a privacy boundary, and PKI determines whether channel precision applies.
+// Regression guarded: a precision clamp that keeps extra bits, an event-channel coordinate
+// passing the gate, or a one-way direct position being treated as a channel exchange.
 
 #include "Channels.h"
 #include "GeoCoord.h"
@@ -317,6 +317,24 @@ static meshtastic_MeshPacket makeDecodedPacket(meshtastic_PortNum portnum, uint8
     return packet;
 }
 
+static void test_positionPki_distinguishesDirectSendFromChannelExchange()
+{
+    config.security.private_key.size = 32;
+    owner.is_licensed = false;
+
+    auto packet = makeDecodedPacket(meshtastic_PortNum_POSITION_APP, 0);
+    packet.to = 0x12345678;
+
+    TEST_ASSERT_TRUE(willUsePki(&packet));
+
+    packet.decoded.want_response = true;
+    TEST_ASSERT_FALSE(willUsePki(&packet));
+
+    packet.decoded.want_response = false;
+    packet.decoded.request_id = 42;
+    TEST_ASSERT_FALSE(willUsePki(&packet));
+}
+
 static void test_eventCoordinatePolicy_coversPortsAndExcludesPki()
 {
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL && defined(USERPREFS_CHANNEL_0_PSK)
@@ -483,6 +501,7 @@ void setup()
     RUN_TEST(test_geocoord_extreme_coords_no_oob);
     RUN_TEST(test_getPositionPrecisionForChannel_eventChannelClampedToZero);
     RUN_TEST(test_eventChannelIdentity_usesEffectiveKeyAndSurvivesReorder);
+    RUN_TEST(test_positionPki_distinguishesDirectSendFromChannelExchange);
     RUN_TEST(test_eventCoordinatePolicy_coversPortsAndExcludesPki);
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL && defined(USERPREFS_CHANNEL_0_PSK)
     RUN_TEST(test_eventCoordinatePolicy_doesNotClassifyOpaquePacketsByHash);

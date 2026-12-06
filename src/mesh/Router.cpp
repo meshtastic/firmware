@@ -656,7 +656,7 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         return meshtastic_Routing_Error_NOT_AUTHORIZED;
     }
 
-    if (isFromUs(p)) {
+    if (isFromUs(p) && !(p->pki_encrypted || willUsePki(p))) {
         if (!applyPositionPrecisionForChannel(*p, p->channel)) {
             LOG_ERROR("Drop malformed position packet before send");
             packetPool.release(p);
@@ -1259,7 +1259,8 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
            config.security.private_key.size == 32 && !isBroadcast(p->to) &&
            // Some portnums either make no sense to send with PKC
            p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && p->decoded.portnum != meshtastic_PortNum_NODEINFO_APP &&
-           p->decoded.portnum != meshtastic_PortNum_ROUTING_APP && p->decoded.portnum != meshtastic_PortNum_POSITION_APP &&
+           p->decoded.portnum != meshtastic_PortNum_ROUTING_APP &&
+           (p->decoded.portnum != meshtastic_PortNum_POSITION_APP || p->decoded.want_response || p->decoded.request_id != 0) &&
            // We allow Key Verification messages to be sent without a known destination key, since the point of those messages is
            // to exchange keys. The first exchange (no usable key yet) falls through to channel encryption; the follow-on packet
            // uses the pending key resolved into haveDestKey/destKey above.
