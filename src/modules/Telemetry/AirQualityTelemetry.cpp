@@ -199,7 +199,7 @@ int32_t AirQualityTelemetryModule::runOnce()
             airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
             airTime->isTxAllowedAirUtil();
 
-        bool phoneAllowed = service->isToPhoneQueueEmpty();
+        bool phoneAllowed = service->hasToPhoneRoomForTelemetry();
 
         // Wake up the sensor in either one of these conditions:
         // - We can publish the data on the mesh shortly
