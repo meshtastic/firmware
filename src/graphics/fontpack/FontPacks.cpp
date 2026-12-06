@@ -601,21 +601,34 @@ int removeAll()
     return removed;
 }
 
+// The characters the locale's built-in font draws: those Screen.h's customFontTableLookup maps, no more (the others it
+// drops, and a pack may hold them)
 bool builtinCovers(uint32_t cp)
 {
     if (cp < 0x100) // ASCII and Latin-1: every built-in font
         return true;
 #if defined(OLED_RU) || defined(OLED_UA)
-    if (cp >= 0x400 && cp <= 0x45F)
+    // А-я, Ё ё Є є І і Ї ї Ґ ґ
+    if ((cp >= 0x410 && cp <= 0x44F) || cp == 0x401 || cp == 0x451 || cp == 0x404 || cp == 0x454 || cp == 0x406 || cp == 0x456 ||
+        cp == 0x407 || cp == 0x457 || cp == 0x490 || cp == 0x491)
         return true;
 #endif
 #if defined(OLED_GR)
-    if (cp >= 0x370 && cp <= 0x3FF)
+    // ; ΄ ΅ Ά · Έ Ή Ί Ό Ύ-ώ (U+03A2 unassigned)
+    if (cp == 0x37E || (cp >= 0x384 && cp <= 0x38A) || cp == 0x38C || (cp >= 0x38E && cp <= 0x3CE && cp != 0x3A2))
         return true;
 #endif
-#if defined(OLED_PL) || defined(OLED_CS)
+#if defined(OLED_PL)
     if (cp >= 0x100 && cp <= 0x17F)
         return true;
+#endif
+#if defined(OLED_CS)
+    // Č č Ď ď Ě ě Ĺ ĺ Ľ ľ Ň ň Ŕ ŕ Ř ř Š š Ť ť Ů ů Ž ž
+    static const uint16_t cs[] = {0x10C, 0x10D, 0x10E, 0x10F, 0x11A, 0x11B, 0x139, 0x13A, 0x13D, 0x13E, 0x147, 0x148,
+                                  0x154, 0x155, 0x158, 0x159, 0x160, 0x161, 0x164, 0x165, 0x16E, 0x16F, 0x17D, 0x17E};
+    for (uint16_t c : cs)
+        if (cp == c)
+            return true;
 #endif
     return false;
 }
