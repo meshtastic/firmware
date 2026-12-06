@@ -41,7 +41,7 @@ void test_one_queued_packet_leaves_room()
 }
 
 // With no client draining the queue it fills up: telemetry stops before the last free slot, which stays for mesh
-// traffic.
+// traffic. Also DeviceTelemetry's second packet (local stats) after its reading at two free slots.
 void test_no_room_with_one_slot_left()
 {
     for (int i = 0; i < MAX_RX_TOPHONE - 2; i++)
