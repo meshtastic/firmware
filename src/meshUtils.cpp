@@ -255,8 +255,14 @@ float parseDecimalFloat(const char *s)
     return static_cast<float>((negative ? -value : value) / scale);
 }
 
-void clampLongName(char *longName)
+void clampLongName(char *longName, size_t bufSize)
 {
-    longName[MAX_LONG_NAME_BYTES] = '\0';
-    sanitizeUtf8(longName, MAX_LONG_NAME_BYTES + 1);
+    sanitizeUtf8(longName, bufSize);
+    size_t cut = strnlen(longName, MAX_LONG_NAME_BYTES + 1);
+    if (cut > MAX_LONG_NAME_BYTES) {
+        cut = MAX_LONG_NAME_BYTES;
+        while (cut > 0 && ((uint8_t)longName[cut] & 0xC0) == 0x80)
+            cut--;
+    }
+    longName[cut] = '\0';
 }
