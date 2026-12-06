@@ -1,0 +1,82 @@
+#include "configuration.h"
+
+#if !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR && __has_include(<SensirionI2CSgp40.h>)
+
+#include "../mesh/generated/meshtastic/telemetry.pb.h"
+#include "SGP40Sensor.h"
+#include "UptimeClock.h"
+#include "mesh/Throttle.h"
+
+// Drop the published index if sampling stalls, rather than freezing a stale baseline on the wire.
+#define SGP40_SAMPLE_FRESH_MS (6 * Sgp40VocEstimator::SAMPLE_INTERVAL_MS)
+
+SGP40Sensor::SGP40Sensor() : TelemetrySensor(meshtastic_TelemetrySensorType_SGP40, "SGP40") {}
+
+bool SGP40Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
+{
+    LOG_INFO("Init sensor: %s", sensorName);
+
+    // A deep-sleeping node wakes further apart than Sensirion's 600s resume window, so the
+    // baseline can never condition - it would burn the hotplate all year to report nothing.
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && config.power.is_power_saving) {
+        LOG_WARN("%s: VOC Index needs continuous sampling, unsupported on a power-saving SENSOR node", sensorName);
+        return false;
+    }
+
+    _bus = bus;
+    _address = dev->address.address;
+    _port = dev->address.port;
+
+    sgp40.begin(*_bus);
+
+    // An SGP41 answers at the same address; a serial-number read tells them apart cheaply.
+    uint16_t serial[3] = {0};
+    if (sgp40.getSerialNumber(serial, 3) != SGP40_NO_ERROR) {
+        LOG_ERROR("%s: serial number read failed", sensorName);
+        return false;
+    }
+
+    status = 1;
+    LOG_INFO("%s Enabled", sensorName);
+
+    initI2CSensor();
+    return true;
+}
+
+int32_t SGP40Sensor::runOnce()
+{
+    if (!status)
+        return INT32_MAX; // never initialised: stop the module polling us
+
+    const uint32_t now = Time::skipZero(Time::getMillis());
+    const uint32_t elapsed = lastSampleMs ? now - lastSampleMs : 0;
+
+    uint16_t sraw = 0;
+    if (sgp40.measureRawSignal(compensationRh, compensationT, sraw) != SGP40_NO_ERROR) {
+        LOG_WARN("%s: raw measurement failed", sensorName);
+        return Sgp40VocEstimator::SAMPLE_INTERVAL_MS;
+    }
+    lastSampleMs = now;
+
+    uint16_t index = 0;
+    if (estimator.update(sraw, elapsed, &index)) {
+        lastVocIndex = index;
+        lastIndexMs = now;
+    }
+
+    return Sgp40VocEstimator::SAMPLE_INTERVAL_MS;
+}
+
+bool SGP40Sensor::getMetrics(meshtastic_Telemetry *measurement)
+{
+    if (!lastIndexMs || !Throttle::isWithinTimespanMs(lastIndexMs, SGP40_SAMPLE_FRESH_MS))
+        return false;
+
+    measurement->variant.air_quality_metrics.has_pm_voc_idx = true;
+    measurement->variant.air_quality_metrics.pm_voc_idx = (float)lastVocIndex;
+
+    LOG_DEBUG("Got %s reading: voc_idx=%u", sensorName, lastVocIndex);
+    return true;
+}
+
+#endif
