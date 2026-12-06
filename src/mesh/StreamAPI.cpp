@@ -7,6 +7,7 @@
 #include "Throttle.h"
 #include "concurrency/LockGuard.h"
 #include "gps/RTC.h"
+#include "meshUtils.h"
 
 #define START1 0x94
 #define START2 0xc3
@@ -31,6 +32,12 @@ int32_t StreamAPI::runOncePart(char *buf, uint16_t bufLen)
         result = 0;
     checkConnectionTimeout();
     return result;
+}
+
+/// Report undelivered output so idle-sleep decisions keep the drain alive.
+bool StreamAPI::hasPendingOutput()
+{
+    return canWrite && (hasRetainedFrame() || available());
 }
 
 /**
@@ -80,12 +87,9 @@ int32_t StreamAPI::handleRecStream(const char *buf, uint16_t bufLen)
 {
     uint16_t index = 0;
     while (bufLen > index) { // Currently we never want to block
-        int cInt = buf[index++];
-        if (cInt < 0)
-            break; // We ran out of characters (even though available said otherwise) - this can happen on rf52 adafruit
-                   // arduino
-
-        uint8_t c = (uint8_t)cInt;
+        // Unlike stream->read(), a buffer byte has no EOF sentinel: bufLen already bounds the loop,
+        // and a signed-char comparison would treat any byte >= 0x80 (START1 included) as EOF.
+        uint8_t c = (uint8_t)buf[index++];
 
         // Use the read pointer for a little state machine, first look for framing, then length bytes, then payload
         size_t ptr = rxPtr;
@@ -99,8 +103,10 @@ int32_t StreamAPI::handleRecStream(const char *buf, uint16_t bufLen)
             if (c != START1)
                 rxPtr = 0;     // failed to find framing
         } else if (ptr == 1) { // looking for START2
+            // A byte that fails START2 can itself be the START1 of the real frame (0x94 0x94 0xc3
+            // ...), so re-test it here: discarding it drops the frame behind a single stray marker.
             if (c != START2)
-                rxPtr = 0;                             // failed to find framing
+                rxPtr = (c == START1) ? 1 : 0;
         } else if (ptr >= HEADER_LEN - 1) {            // we have at least read our 4 byte framing
             uint32_t len = (rxBuf[2] << 8) + rxBuf[3]; // big endian 16 bit length follows framing
 
@@ -155,8 +161,10 @@ int32_t StreamAPI::readStream()
                 if (c != START1)
                     rxPtr = 0;     // failed to find framing
             } else if (ptr == 1) { // looking for START2
+                // A byte that fails START2 can itself be the START1 of the real frame (0x94 0x94
+                // 0xc3 ...): discarding it drops the frame behind a single stray marker.
                 if (c != START2)
-                    rxPtr = 0;                             // failed to find framing
+                    rxPtr = (c == START1) ? 1 : 0;
             } else if (ptr >= HEADER_LEN - 1) {            // we have at least read our 4 byte framing
                 uint32_t len = (rxBuf[2] << 8) + rxBuf[3]; // big endian 16 bit length follows framing
 
@@ -266,6 +274,8 @@ void StreamAPI::emitLogRecord(meshtastic_LogRecord_Level level, const char *src,
     if (num_printed > 0 && fromRadioScratchLog.log_record.message[num_printed - 1] ==
                                '\n') // Strip any ending newline, because we have records for framing instead.
         fromRadioScratchLog.log_record.message[num_printed - 1] = '\0';
+    // nanopb refuses to encode invalid UTF-8
+    sanitizeUtf8(fromRadioScratchLog.log_record.message, sizeof(fromRadioScratchLog.log_record.message));
 
     size_t len =
         pb_encode_to_bytes(txBufLog + HEADER_LEN, meshtastic_FromRadio_size, &meshtastic_FromRadio_msg, &fromRadioScratchLog);

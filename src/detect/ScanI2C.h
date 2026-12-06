@@ -16,6 +16,7 @@ class ScanI2C
         RTC_PCF8563,
         RTC_PCF85063,
         RTC_RX8130CE,
+        RTC_YSN8900E,
         CARDKB,
         TDECKKB,
         BBQ10KB,
@@ -42,6 +43,7 @@ class ScanI2C
         QMC5883L,
         HMC5883L,
         MMC5983MA,
+        QMC6309,
         PMSA003I,
         QMA6100P,
         MPU6050,
@@ -50,6 +52,7 @@ class ScanI2C
         BMA423,
         BQ24295,
         LSM6DS3,
+        AW35615,
         TCA9535,
         TCA9555,
         VEML7700,
@@ -96,16 +99,27 @@ class ScanI2C
         CST3530,
         BMI270,
         SEN5X,
+        SEN6X,
         SFA30,
         CW2015,
         SCD30,
-        ADS1115,
+        ADS1X15,
+        ADS1X15_ALT,
         IIS2MDCTR,
         ISM330DHCX,
         SPA06,
+        STC8HKB, // STC8H companion-MCU keypad (ThinkNode-M9)
         DS248X,
-        HM330X
-   } DeviceType;
+        HM330X,
+        AS3935,
+        GT911,
+        LP5814,
+        ES8311,
+        ES7243E,
+        BMM350,
+        LSM6DSOX,
+        CW2217,
+    } DeviceType;
 
     // typedef uint8_t DeviceAddress;
     typedef enum I2CPort {

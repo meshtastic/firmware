@@ -1,3 +1,4 @@
+#include "UptimeClock.h"
 #include "configuration.h"
 #if HAS_SCREEN
 #include "CompassRenderer.h"
@@ -20,9 +21,13 @@
 #include "graphics/TFTColorRegions.h"
 #include "graphics/TFTPalette.h"
 #include "graphics/TimeFormatters.h"
+#include "graphics/draw/NotificationRenderer.h"
 #include "graphics/images.h"
 #include "main.h"
 #include "target_specific.h"
+#ifdef COMPASS_SENSOR_DEBUG
+#include "motion/MotionSensor.h"
+#endif
 #include <OLEDDisplay.h>
 #include <cstring>
 #include <gps/RTC.h>
@@ -87,8 +92,9 @@ static inline StandardCompassNeedlePoints computeStandardCompassNeedlePoints(int
     // between north/south halves to prevent seam bleed while rotating.
     const float scaledDiam = compassDiam * 0.76f;
     const float gapNormHalf = (centerGapPx * 0.5f) / scaledDiam;
-    const float sinHeading = sinf(headingRadian);
-    const float cosHeading = cosf(headingRadian);
+    // Double sin/cos on purpose: GeoCoord already links them, sinf/cosf would add ~3 KB of float libm.
+    const float sinHeading = sin(double(headingRadian));
+    const float cosHeading = cos(double(headingRadian));
 
     StandardCompassNeedlePoints points{};
     transformNeedlePoint(0.0f, -0.5f, sinHeading, cosHeading, scaledDiam, compassX, compassY, points.northTipX, points.northTipY);
@@ -275,8 +281,8 @@ static inline void drawCompassCardinalLabels(OLEDDisplay *display, int16_t compa
 {
     const float northAngle = getCompassRingAngleOffset(heading);
     const float radius = compassRadius - 1.0f;
-    const float sinNorth = sinf(northAngle);
-    const float cosNorth = cosf(northAngle);
+    const float sinNorth = sin(double(northAngle));
+    const float cosNorth = cos(double(northAngle));
 
     const int16_t nX = compassX + static_cast<int16_t>(radius * sinNorth);
     const int16_t nY = compassY - static_cast<int16_t>(radius * cosNorth);
@@ -306,10 +312,10 @@ static inline void drawCompassDegreeMarkers(OLEDDisplay *display, int16_t compas
 
     display->setColor(WHITE);
     constexpr float kStepAngle = 15.0f * DEG_TO_RAD;
-    const float sinStep = sinf(kStepAngle);
-    const float cosStep = cosf(kStepAngle);
-    float sinAngle = sinf(baseAngle);
-    float cosAngle = cosf(baseAngle);
+    const float sinStep = sin(double(kStepAngle));
+    const float cosStep = cos(double(kStepAngle));
+    float sinAngle = sin(double(baseAngle));
+    float cosAngle = cos(double(baseAngle));
     bool isMajor = true;
     for (int tick = 0; tick < 24; tick++) {
         const int16_t tickLen = isMajor ? majorLen : minorLen;
@@ -448,7 +454,8 @@ static bool computeBottomCompassPlacement(OLEDDisplay *display, int16_t xOffset,
                                           int16_t margin, int16_t *compassX, int16_t *compassY, int16_t *compassRadius)
 {
     // Return false when content leaves no room for a readable compass.
-    int availableHeight = SCREEN_HEIGHT - yBelowContent - bottomReserved - margin;
+    int availableHeight =
+        SCREEN_HEIGHT - yBelowContent - bottomReserved - margin - BASEUI_HEADER_MARGIN - BASEUI_BELOW_HEADER_MARGIN;
     if (availableHeight < FONT_HEIGHT_SMALL * 2) {
         return false;
     }
@@ -513,14 +520,55 @@ extern GeoCoord geoCoord;
 // Threshold values for the GPS lock accuracy bar display
 extern uint32_t dopThresholds[5];
 
+// A phone position older than this is treated as stale and not labelled "Phone GPS".
+static constexpr uint32_t PHONE_POSITION_MAX_AGE_SECS = 30 * 60;
+
+// The phone's clock can run a little ahead of the node's, so a fresh phone position may carry a time
+// slightly in the future. Without this allowance the label flickered to "No GPS" until the node's clock caught up.
+static constexpr uint32_t PHONE_CLOCK_SKEW_SECS = 5 * 60;
+
+// Age in seconds of the current localPosition, or UINT32_MAX if it has no usable time
+// (no RTC time yet, no position time, or a position time more than PHONE_CLOCK_SKEW_SECS in the future).
+static uint32_t localPositionAgeSecs()
+{
+    const uint32_t now = getValidTime(RTCQualityFromNet);
+    if (now == 0 || localPosition.time == 0 || localPosition.time > now + PHONE_CLOCK_SKEW_SECS)
+        return UINT32_MAX;
+    return localPosition.time > now ? 0 : now - localPosition.time;
+}
+
+// True when the position to show came from the phone (or another client) and is recent:
+// - no fixed position and no onboard GPS lock,
+// - localPosition has coordinates that weren't produced by the onboard GPS (LOC_INTERNAL),
+// - its timestamp is recent. A position restored from flash after a reboot keeps its old time,
+//   so it ages out here instead of being shown as a live phone position.
+static bool usingPhonePosition(const meshtastic::GPSStatus *gps)
+{
+    return !config.position.fixed_position && !(gps && gps->getHasLock()) &&
+           (localPosition.latitude_i != 0 || localPosition.longitude_i != 0) &&
+           localPosition.location_source != meshtastic_Position_LocSource_LOC_INTERNAL &&
+           localPositionAgeSecs() <= PHONE_POSITION_MAX_AGE_SECS;
+}
+
+// Feed geoCoord from whichever source is active (phone position or onboard/fixed GPS).
+static void updateGeoCoordFromSource(const meshtastic::GPSStatus *gps)
+{
+    if (usingPhonePosition(gps))
+        geoCoord.updateCoords(localPosition.latitude_i, localPosition.longitude_i, localPosition.altitude);
+    else if (gps)
+        geoCoord.updateCoords(int32_t(gps->getLatitude()), int32_t(gps->getLongitude()), int32_t(gps->getAltitude()));
+}
+
 // Draw GPS status summary (satellite icon + status text).
-// Handles all GPS states: disabled / not present / fixed position / no lock / sat count.
+// Handles all GPS states: disabled / not present / fixed position / phone / no lock / sat count.
 void UIRenderer::drawGps(OLEDDisplay *display, int16_t x, int16_t y, const meshtastic::GPSStatus *gps, bool center)
 {
     char textString[12];
     if (config.position.fixed_position) {
         // Fixed position overrides live GPS state, regardless of gps_mode
         snprintf(textString, sizeof(textString), "Fixed GPS");
+    } else if (usingPhonePosition(gps)) {
+        snprintf(textString, sizeof(textString), "Phone GPS");
     } else if (config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT) {
         snprintf(textString, sizeof(textString), "No GPS");
     } else if (config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
@@ -541,9 +589,11 @@ void UIRenderer::drawGps(OLEDDisplay *display, int16_t x, int16_t y, const mesht
 
     // Draw satellite image
     if (currentResolution == ScreenResolution::High) {
-        NodeListRenderer::drawScaledXBitmap16x16(x, y - 2, imgGPS_width, imgGPS_height, imgGPS, display);
+        const int iconSlack = FONT_HEIGHT_SMALL - (imgGPS_height * 2);
+        const int iconY = y + (iconSlack > 0 ? iconSlack / 2 : 0);
+        NodeListRenderer::drawScaledXBitmap16x16(x, iconY, imgGPS_width, imgGPS_height, imgGPS, display);
     } else {
-        display->drawXbm(x + 1, y + 1, imgGPS_width, imgGPS_height, imgGPS);
+        display->drawXbm(x + 1, y + 3, imgGPS_width, imgGPS_height, imgGPS);
     }
 
     display->drawString(x + textOffset, y, textString);
@@ -552,14 +602,15 @@ void UIRenderer::drawGps(OLEDDisplay *display, int16_t x, int16_t y, const mesht
 void UIRenderer::drawGpsAltitude(OLEDDisplay *display, int16_t x, int16_t y, const meshtastic::GPSStatus *gps)
 {
     char displayLine[32];
-    if (!gps->getIsConnected() && !config.position.fixed_position) {
+    const bool phone = usingPhonePosition(gps);
+    if (!gps->getIsConnected() && !config.position.fixed_position && !phone) {
         // displayLine = "No GPS Module";
         // display->drawString(x + (SCREEN_WIDTH - (display->getStringWidth(displayLine))) / 2, y, displayLine);
-    } else if (!gps->getHasLock() && !config.position.fixed_position) {
+    } else if (!gps->getHasLock() && !config.position.fixed_position && !phone) {
         // displayLine = "No GPS Lock";
         // display->drawString(x + (SCREEN_WIDTH - (display->getStringWidth(displayLine))) / 2, y, displayLine);
     } else {
-        geoCoord.updateCoords(int32_t(gps->getLatitude()), int32_t(gps->getLongitude()), int32_t(gps->getAltitude()));
+        updateGeoCoordFromSource(gps);
         if (config.display.units == meshtastic_Config_DisplayConfig_DisplayUnits_IMPERIAL)
             snprintf(displayLine, sizeof(displayLine), "Altitude: %.0fft", geoCoord.getAltitude() * METERS_TO_FEET);
         else
@@ -574,20 +625,21 @@ void UIRenderer::drawGpsCoordinates(OLEDDisplay *display, int16_t x, int16_t y, 
 {
     auto gpsFormat = uiconfig.gps_format;
     char displayLine[32];
+    const bool phone = usingPhonePosition(gps);
 
-    if (!gps->getIsConnected() && !config.position.fixed_position) {
+    if (!gps->getIsConnected() && !config.position.fixed_position && !phone) {
         if (strcmp(mode, "line1") == 0) {
             strcpy(displayLine, "No GPS present");
-            display->drawString(x, y, displayLine);
+            display->drawString(x + BASEUI_BODY_LR_MARGIN, y, displayLine);
         }
-    } else if (!gps->getHasLock() && !config.position.fixed_position) {
+    } else if (!gps->getHasLock() && !config.position.fixed_position && !phone) {
         if (strcmp(mode, "line1") == 0) {
             strcpy(displayLine, gps->getHasTime() ? "GPS Time Only" : "No GPS Lock");
-            display->drawString(x, y, displayLine);
+            display->drawString(x + BASEUI_BODY_LR_MARGIN, y, displayLine);
         }
     } else {
 
-        geoCoord.updateCoords(int32_t(gps->getLatitude()), int32_t(gps->getLongitude()), int32_t(gps->getAltitude()));
+        updateGeoCoordFromSource(gps);
 
         if (gpsFormat != meshtastic_DeviceUIConfig_GpsCoordinateFormat_DMS) {
             char coordinateLine_1[22];
@@ -662,13 +714,14 @@ void UIRenderer::drawGpsCoordinates(OLEDDisplay *display, int16_t x, int16_t y, 
             }
 
             if (strcmp(mode, "line1") == 0) {
-                display->drawString(x, y, coordinateLine_1);
+                display->drawString(x + BASEUI_BODY_LR_MARGIN, y, coordinateLine_1);
             } else if (strcmp(mode, "line2") == 0) {
-                display->drawString(x, y, coordinateLine_2);
+                display->drawString(x + BASEUI_BODY_LR_MARGIN, y, coordinateLine_2);
             } else if (strcmp(mode, "combined") == 0) {
                 display->drawString(x, y, coordinateLine_1);
                 if (coordinateLine_2[0] != '\0') {
-                    display->drawString(x + display->getStringWidth(coordinateLine_1), y, coordinateLine_2);
+                    display->drawString(x + BASEUI_BODY_LR_MARGIN + display->getStringWidth(coordinateLine_1), y,
+                                        coordinateLine_2);
                 }
             }
 
@@ -680,12 +733,12 @@ void UIRenderer::drawGpsCoordinates(OLEDDisplay *display, int16_t x, int16_t y, 
             snprintf(coordinateLine_2, sizeof(coordinateLine_2), "Lon: %3i° %2i' %2u\" %1c", geoCoord.getDMSLonDeg(),
                      geoCoord.getDMSLonMin(), geoCoord.getDMSLonSec(), geoCoord.getDMSLonCP());
             if (strcmp(mode, "line1") == 0) {
-                display->drawString(x, y, coordinateLine_1);
+                display->drawString(x + BASEUI_BODY_LR_MARGIN, y, coordinateLine_1);
             } else if (strcmp(mode, "line2") == 0) {
-                display->drawString(x, y, coordinateLine_2);
+                display->drawString(x + BASEUI_BODY_LR_MARGIN, y, coordinateLine_2);
             } else { // both
-                display->drawString(x, y, coordinateLine_1);
-                display->drawString(x, y + 10, coordinateLine_2);
+                display->drawString(x + BASEUI_BODY_LR_MARGIN, y, coordinateLine_1);
+                display->drawString(x + BASEUI_BODY_LR_MARGIN, y + 10, coordinateLine_2);
             }
         }
     }
@@ -930,6 +983,7 @@ void UIRenderer::drawFavoriteNode(OLEDDisplay *display, OLEDDisplayUiState *stat
     }
 #endif
 
+    y += BASEUI_BELOW_HEADER_MARGIN;
     // ===== DYNAMIC ROW STACKING WITH YOUR MACROS =====
     // 1. Each potential info row has a macro-defined Y position (not regular increments!).
     // 2. Each row is only shown if it has valid data.
@@ -965,14 +1019,24 @@ void UIRenderer::drawFavoriteNode(OLEDDisplay *display, OLEDDisplayUiState *stat
 #endif
 #if GRAPHICS_TFT_COLORING_ENABLED
         const int usernameWidth = UIRenderer::measureStringWithEmotes(display, username);
+
+        // Check the row gap to make sure we don't turn the next line a color
+        const int usernameRowGap = getTextPositions(display)[line + 1] - getTextPositions(display)[line];
+        const int usernameMaxHighlightHeight =
+            (usernameRowGap > 0 && usernameRowGap < FONT_HEIGHT_SMALL) ? usernameRowGap : FONT_HEIGHT_SMALL;
+
+        // Once in awhile we need some extra padding, this can be tweaked as necessary. Initially for T096 sized LCDs
+        constexpr int kUsernameHighlightPad = 2;
+        const int usernameHighlightHeight = usernameMaxHighlightHeight + kUsernameHighlightPad;
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
         if (nodeInfoLiteHasXeddsaSigned(node)) {
             setAndRegisterTFTColorRole(TFTColorRole::FavoriteNodeBGHighlight, TFTPalette::Yellow, TFTPalette::Black,
-                                       x + usernameWidth, getTextPositions(display)[line], username_buffer, FONT_HEIGHT_SMALL);
+                                       x + usernameWidth, getTextPositions(display)[line], username_buffer,
+                                       usernameHighlightHeight);
         }
 #endif
         setAndRegisterTFTColorRole(TFTColorRole::FavoriteNodeBGHighlight, TFTPalette::Yellow, TFTPalette::Black, x,
-                                   getTextPositions(display)[line], usernameWidth, FONT_HEIGHT_SMALL);
+                                   getTextPositions(display)[line], usernameWidth, usernameHighlightHeight);
 #endif
         UIRenderer::drawStringWithEmotes(display, x + username_buffer, getTextPositions(display)[line++], username,
                                          FONT_HEIGHT_SMALL, 1, false);
@@ -1301,7 +1365,7 @@ void UIRenderer::drawFavoriteNode(OLEDDisplay *display, OLEDDisplayUiState *stat
 }
 
 // ****************************
-// * Device Focused Screen    *
+// *        Home Frame        *
 // ****************************
 void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
@@ -1310,6 +1374,7 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     display->setFont(FONT_SMALL);
     int line = 1;
     const meshtastic_NodeInfoLite *ourNode = nodeDB->getMeshNode(nodeDB->getNodeNum());
+    bool origBold = config.display.heading_bold;
 
     // === Header ===
     if (currentResolution == ScreenResolution::UltraLow) {
@@ -1317,11 +1382,11 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     } else {
         graphics::drawCommonHeader(display, x, y, "");
     }
+    y += BASEUI_BELOW_HEADER_MARGIN;
 
     // === Content below header ===
 
     // === First Row: Region / Channel Utilization and Uptime ===
-    bool origBold = config.display.heading_bold;
     config.display.heading_bold = false;
 
     const bool compactPanel = graphics::isCompactPanel(display);
@@ -1330,19 +1395,20 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
         const char *txdisabled = "Transmit Disabled";
         if (compactPanel) {
             int textWidth = display->getStringWidth(txdisabled);
-            display->drawString((SCREEN_WIDTH - textWidth) / 2, getTextPositions(display)[line], txdisabled);
+            display->drawString((SCREEN_WIDTH - textWidth) / 2, getTextPositions(display)[line] + y, txdisabled);
         } else {
-            display->drawString(x, getTextPositions(display)[line], txdisabled);
+            display->drawString(x + BASEUI_BODY_LR_MARGIN, getTextPositions(display)[line] + y, txdisabled);
         }
     } else if (compactPanel) {
         // No room for a separate left/right column layout - center it instead.
-        drawNodes(display, x, getTextPositions(display)[line] + 2, nodeStatus, -1, false, "online", true);
+        drawNodes(display, x, getTextPositions(display)[line] + y + 2, nodeStatus, -1, false, "online", true);
     } else {
         // Display Region and Channel Utilization
         if (currentResolution == ScreenResolution::UltraLow) {
-            drawNodes(display, x, getTextPositions(display)[line] + 2, nodeStatus, -1, false, "online");
+            drawNodes(display, x, getTextPositions(display)[line] + y + 2, nodeStatus, -1, false, "online");
         } else {
-            drawNodes(display, x + 1, getTextPositions(display)[line] + 2, nodeStatus, -1, false, "online");
+            drawNodes(display, x + BASEUI_BODY_LR_MARGIN, getTextPositions(display)[line] + y + 2, nodeStatus, -1, false,
+                      "online");
         }
     }
     char uptimeStr[32] = "";
@@ -1350,7 +1416,8 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
         getUptimeStr(millis(), "Up: ", uptimeStr, sizeof(uptimeStr));
     }
     if (!compactPanel) {
-        display->drawString(SCREEN_WIDTH - display->getStringWidth(uptimeStr), getTextPositions(display)[line++], uptimeStr);
+        display->drawString(SCREEN_WIDTH - display->getStringWidth(uptimeStr) - BASEUI_BODY_LR_MARGIN,
+                            getTextPositions(display)[line++] + y, uptimeStr);
     } else {
         line++;
     }
@@ -1359,7 +1426,7 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     config.display.heading_bold = false;
 
 #if HAS_GPS
-    UIRenderer::drawGps(display, x, getTextPositions(display)[line], gpsStatus, compactPanel);
+    UIRenderer::drawGps(display, x + BASEUI_BODY_LR_MARGIN, getTextPositions(display)[line] + y, gpsStatus, compactPanel);
 #endif
 
 #if defined(OLED_TINY)
@@ -1371,7 +1438,7 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
         char chUtilStr[16];
         snprintf(chUtilStr, sizeof(chUtilStr), "ChUtil %d%%", chutil_percent);
         int chUtilWidth = display->getStringWidth(chUtilStr);
-        display->drawString((SCREEN_WIDTH - chUtilWidth) / 2, getTextPositions(display)[line++], chUtilStr);
+        display->drawString((SCREEN_WIDTH - chUtilWidth) / 2, getTextPositions(display)[line++] + y, chUtilStr);
 
         // === Node Identity: long name (falls back to short), truncated with "..." if too wide ===
         const char *longName = (nodeInfoLiteHasUser(ourNode) && ourNode->long_name[0]) ? ourNode->long_name : "";
@@ -1381,14 +1448,14 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
         UIRenderer::truncateStringWithEmotes(display, rawName, nodeName, sizeof(nodeName), SCREEN_WIDTH - 4);
         int textWidth = UIRenderer::measureStringWithEmotes(display, nodeName);
         int nameX = (SCREEN_WIDTH - textWidth) / 2;
-        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++], nodeName, FONT_HEIGHT_SMALL, 1,
+        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + y, nodeName, FONT_HEIGHT_SMALL, 1,
                                          false);
     } else {
         // === Node Identity ===
         const char *shortName = owner.short_name[0] ? owner.short_name : "";
         int textWidth = UIRenderer::measureStringWithEmotes(display, shortName);
         int nameX = (SCREEN_WIDTH - textWidth) / 2;
-        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++], shortName, FONT_HEIGHT_SMALL, 1,
+        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + y, shortName, FONT_HEIGHT_SMALL, 1,
                                          false);
     }
 #else
@@ -1397,9 +1464,11 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
         int batV = powerStatus->getBatteryVoltageMv() / 1000;
         int batCv = (powerStatus->getBatteryVoltageMv() % 1000) / 10;
         snprintf(batStr, sizeof(batStr), "%01d.%02dV", batV, batCv);
-        display->drawString(x + SCREEN_WIDTH - display->getStringWidth(batStr), getTextPositions(display)[line++], batStr);
+        display->drawString(x + SCREEN_WIDTH - BASEUI_BODY_LR_MARGIN - display->getStringWidth(batStr),
+                            getTextPositions(display)[line++] + y, batStr);
     } else {
-        display->drawString(x + SCREEN_WIDTH - display->getStringWidth("USB"), getTextPositions(display)[line++], "USB");
+        display->drawString(x + SCREEN_WIDTH - BASEUI_BODY_LR_MARGIN - display->getStringWidth("USB"),
+                            getTextPositions(display)[line++] + y, "USB");
     }
 
     config.display.heading_bold = origBold;
@@ -1410,9 +1479,8 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     int chutil_percent = static_cast<int>(airTime->channelUtilizationPercent() + 0.5f);
     snprintf(chUtilPercentage, sizeof(chUtilPercentage), "%d%%", chutil_percent);
 
-    int chUtil_x = (currentResolution == ScreenResolution::High) ? display->getStringWidth(chUtil) + 10
-                                                                 : display->getStringWidth(chUtil) + 5;
-    int chUtil_y = getTextPositions(display)[line] + 3;
+    int chUtil_width = display->getStringWidth(chUtil);
+    int chUtil_y = getTextPositions(display)[line] + 3 + y;
 
     int chutil_bar_width = (currentResolution == ScreenResolution::High) ? 100 : 50;
     int chutil_bar_max_fill = chutil_bar_width - 2; // Account for border
@@ -1430,10 +1498,15 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     }
     const int raw_chutil_percent = chutil_percent;
 
-    // With BT disabled we pin this row left to make room for the extra "BT off" indicator.
-    const int starting_position = config.bluetooth.enabled ? x : 0;
+    // Center the row; with BT disabled reserve the width of the extra "BT off" indicator.
+    int starting_position =
+        (SCREEN_WIDTH - chUtil_width - chutil_bar_width - extraoffset - display->getStringWidth(chUtilPercentage));
+    if (!config.bluetooth.enabled) {
+        starting_position -= (display->getStringWidth("BT off") + extraoffset);
+    }
+    starting_position /= 2;
 
-    display->drawString(starting_position, getTextPositions(display)[line], chUtil);
+    display->drawString(starting_position, getTextPositions(display)[line] + y, chUtil);
 
     // Force 61% or higher to show a full 100% bar, text would still show related percent.
     if (chutil_percent >= 61) {
@@ -1443,7 +1516,7 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     int fillRight = computeChannelUtilizationFill(chutil_percent, chutil_bar_max_fill);
 
     // Draw outline
-    display->drawRect(starting_position + chUtil_x, chUtil_y, chutil_bar_width, chutil_bar_height);
+    display->drawRect(starting_position + chUtil_width, chUtil_y, chutil_bar_width, chutil_bar_height);
 
     // Fill progress
     if (fillRight > 0) {
@@ -1455,16 +1528,18 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
             UtilizationFillColor = TFTPalette::Medium;
         }
         setAndRegisterTFTColorRole(TFTColorRole::UtilizationFill, UtilizationFillColor, TFTPalette::Black,
-                                   starting_position + chUtil_x + 1, chUtil_y + 1, fillRight, chutil_bar_height - 2);
+                                   starting_position + chUtil_width + 1, chUtil_y + 1, fillRight, chutil_bar_height - 2);
 #endif
-        display->fillRect(starting_position + chUtil_x + 1, chUtil_y + 1, fillRight, chutil_bar_height - 2);
+        display->fillRect(starting_position + chUtil_width + 1, chUtil_y + 1, fillRight, chutil_bar_height - 2);
     }
 
-    display->drawString(starting_position + chUtil_x + chutil_bar_width + extraoffset, getTextPositions(display)[line],
+    display->drawString(starting_position + chUtil_width + chutil_bar_width + extraoffset, getTextPositions(display)[line] + y,
                         chUtilPercentage);
 
     if (!config.bluetooth.enabled) {
-        display->drawString(SCREEN_WIDTH - display->getStringWidth("BT off"), getTextPositions(display)[line], "BT off");
+        display->drawString(starting_position + chUtil_width + chutil_bar_width + extraoffset +
+                                display->getStringWidth(chUtilPercentage) + extraoffset,
+                            getTextPositions(display)[line] + y, "BT off");
     }
 
     line += 1;
@@ -1488,21 +1563,28 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     if (SCREEN_WIDTH - UIRenderer::measureStringWithEmotes(display, combinedName) > 10) {
         textWidth = UIRenderer::measureStringWithEmotes(display, combinedName);
         nameX = (SCREEN_WIDTH - textWidth) / 2;
-        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + yOffset, combinedName,
+        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + yOffset + y, combinedName,
                                          FONT_HEIGHT_SMALL, 1, false);
     } else {
         // === LongName Centered ===
         textWidth = UIRenderer::measureStringWithEmotes(display, longName);
         nameX = (SCREEN_WIDTH - textWidth) / 2;
-        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++], longName, FONT_HEIGHT_SMALL, 1,
+        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + y, longName, FONT_HEIGHT_SMALL, 1,
                                          false);
 
         // === ShortName Centered ===
         textWidth = UIRenderer::measureStringWithEmotes(display, shortName);
         nameX = (SCREEN_WIDTH - textWidth) / 2;
-        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++], shortName, FONT_HEIGHT_SMALL, 1,
+        UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + y, shortName, FONT_HEIGHT_SMALL, 1,
                                          false);
     }
+#ifdef SHOW_STEP_COUNTER
+    std::string stepsLine = "Steps: " + std::to_string(screen->steps);
+    textWidth = UIRenderer::measureStringWithEmotes(display, stepsLine.c_str());
+    nameX = (SCREEN_WIDTH - textWidth) / 2;
+    UIRenderer::drawStringWithEmotes(display, nameX, getTextPositions(display)[line++] + y, stepsLine.c_str(), FONT_HEIGHT_SMALL,
+                                     1, false);
+#endif
 #endif
     graphics::drawCommonFooter(display, x, y);
 }
@@ -1773,21 +1855,42 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
 
     // === Header ===
     graphics::drawCommonHeader(display, x, y, titleStr);
+    y += BASEUI_BELOW_HEADER_MARGIN;
     const int *textPos = getTextPositions(display);
     const bool compactPanel = graphics::isCompactPanel(display);
+
+#ifdef COMPASS_SENSOR_DEBUG
+    // Optional raw IMU accel + magnetometer x/y/z readout for on-device axis/sign tuning.
+    {
+        char dbg[40];
+        float sx = 0, sy = 0, sz = 0;
+        uint32_t age = 0;
+        if (MotionSensor::getLatestCompassAccelSample(sx, sy, sz, age))
+            snprintf(dbg, sizeof(dbg), "A %.2f %.2f %.2f", sx, sy, sz);
+        else
+            snprintf(dbg, sizeof(dbg), "A ---");
+        display->drawString(x, textPos[line++], dbg);
+
+        if (MotionSensor::getLatestCompassMagSample(sx, sy, sz, age))
+            snprintf(dbg, sizeof(dbg), "M %.2f %.2f %.2f", sx, sy, sz);
+        else
+            snprintf(dbg, sizeof(dbg), "M ---");
+        display->drawString(x, textPos[line++], dbg);
+    }
+#endif
 
     // === First Row: My Location ===
 #if HAS_GPS
     bool origBold = config.display.heading_bold;
     config.display.heading_bold = false;
 
-    UIRenderer::drawGps(display, x, textPos[line++], gpsStatus, compactPanel);
+    UIRenderer::drawGps(display, x + BASEUI_BODY_LR_MARGIN, textPos[line++] + y, gpsStatus, compactPanel);
 
     config.display.heading_bold = origBold;
 
     // === Update GeoCoord ===
-    geoCoord.updateCoords(int32_t(gpsStatus->getLatitude()), int32_t(gpsStatus->getLongitude()),
-                          int32_t(gpsStatus->getAltitude()));
+    const bool phonePosition = usingPhonePosition(gpsStatus);
+    updateGeoCoordFromSource(gpsStatus);
 
     const meshtastic_NodeInfoLite *ourNode = nodeDB->getMeshNode(nodeDB->getNodeNum());
     const bool hasOwnPositionFix = (ourNode && nodeDB->hasValidPosition(ourNode));
@@ -1825,8 +1928,8 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     }
 
     // GPS data (coordinates/altitude) is available whenever GPS is enabled or a fixed position is set.
-    const bool hasGpsData =
-        config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED || config.position.fixed_position;
+    const bool hasGpsData = config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ||
+                            config.position.fixed_position || phonePosition;
 
     // Compact panels: GPS status row above is shared; scroll down for coordinates+elevation.
 #if defined(OLED_COMPACT_UI)
@@ -1880,8 +1983,17 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     // If GPS is off or not present (and position isn't fixed), no need to display these parts
     if (hasGpsData) {
         // === Second Row: Last GPS Fix ===
-        if (gpsStatus->getLastFixMillis() > 0) {
-            uint32_t delta = millis() - gpsStatus->getLastFixMillis();
+        // When showing the phone's position, "Last:" is the age of the last phone update instead.
+        uint32_t delta = 0;
+        bool haveLast = false;
+        if (phonePosition) {
+            delta = localPositionAgeSecs() * 1000; // usingPhonePosition() guarantees a valid, bounded age
+            haveLast = true;
+        } else if (gpsStatus->getLastFixMillis() > 0) {
+            delta = millis() - gpsStatus->getLastFixMillis();
+            haveLast = true;
+        }
+        if (haveLast) {
             char uptimeStr[32];
 #if defined(USE_EINK)
             // E-Ink: skip seconds, show only days/hours/mins
@@ -1891,18 +2003,18 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
             getUptimeStr(delta, "Last: ", uptimeStr, sizeof(uptimeStr), true);
 #endif
 
-            display->drawString(0, textPos[line++], uptimeStr);
+            display->drawString(x + BASEUI_BODY_LR_MARGIN, textPos[line++] + y, uptimeStr);
         } else {
-            display->drawString(0, textPos[line++], "Last: ?");
+            display->drawString(x + BASEUI_BODY_LR_MARGIN, textPos[line++] + y, "Last: ?");
         }
 
         // === Third Row: Line 1 GPS Info ===
-        UIRenderer::drawGpsCoordinates(display, x, textPos[line++], gpsStatus, "line1");
+        UIRenderer::drawGpsCoordinates(display, x, textPos[line++] + y, gpsStatus, "line1");
 
         if (uiconfig.gps_format != meshtastic_DeviceUIConfig_GpsCoordinateFormat_OLC &&
             uiconfig.gps_format != meshtastic_DeviceUIConfig_GpsCoordinateFormat_MLS) {
             // === Fourth Row: Line 2 GPS Info ===
-            UIRenderer::drawGpsCoordinates(display, x, textPos[line++], gpsStatus, "line2");
+            UIRenderer::drawGpsCoordinates(display, x, textPos[line++] + y, gpsStatus, "line2");
         }
 
         // === Final Row: Altitude ===
@@ -1913,21 +2025,21 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
         } else {
             snprintf(altitudeLine, sizeof(altitudeLine), "Alt: %.0im", alt);
         }
-        display->drawString(x, textPos[line++], altitudeLine);
+        display->drawString(x + BASEUI_BODY_LR_MARGIN, textPos[line++] + y, altitudeLine);
     }
 #if !defined(OLED_TINY)
     // === Draw Compass ===
     if (validHeading || statusLine1) {
         // --- Compass Rendering: landscape (wide) screens use original side-aligned logic ---
         if (SCREEN_WIDTH > SCREEN_HEIGHT) {
-            const int16_t topY = textPos[1];
-            const int16_t bottomY = SCREEN_HEIGHT - (FONT_HEIGHT_SMALL - 1); // nav row height
+            const int16_t topY = textPos[1] + y;
+            const int16_t bottomY = SCREEN_HEIGHT - (FONT_HEIGHT_SMALL - 1) - y; // nav row height
             const int16_t usableHeight = bottomY - topY - 5;
 
             int16_t compassRadius = usableHeight / 2;
             if (compassRadius < 8)
                 compassRadius = 8;
-            const int16_t compassX = x + SCREEN_WIDTH - compassRadius - 8;
+            const int16_t compassX = x + BASEUI_BODY_LR_MARGIN + SCREEN_WIDTH - compassRadius - 8;
 
             // Center vertically and nudge down slightly to keep "N" clear of header
             const int16_t compassY = topY + (usableHeight / 2) + ((FONT_HEIGHT_SMALL - 1) / 2) + 2;
@@ -2062,7 +2174,11 @@ void UIRenderer::drawNavigationBar(OLEDDisplay *display, OLEDDisplayUiState *sta
         lastFrameChangeTime = millis();
     }
 
+#ifdef OLED_HUGE
+    const int iconSize = 24;
+#else
     const int iconSize = (currentResolution == ScreenResolution::High) ? 16 : 8;
+#endif
     const int spacing = (currentResolution == ScreenResolution::High) ? 8 : 4;
     const int bigOffset = (currentResolution == ScreenResolution::High) ? 1 : 0;
     const bool compactPanel = graphics::isCompactPanel(display);
@@ -2071,7 +2187,7 @@ void UIRenderer::drawNavigationBar(OLEDDisplay *display, OLEDDisplayUiState *sta
     if (totalIcons == 0)
         return;
 
-        // Compact panels: briefly show current frame's icon+title centered, then nothing.
+    // Compact panels: briefly show current frame's icon+title centered, then nothing.
 #if defined(OLED_COMPACT_UI)
     if (compactPanel) {
         const bool introVisible = millis() - lastFrameChangeTime <= ICON_DISPLAY_DURATION_MS_COMPACT;
@@ -2130,7 +2246,11 @@ void UIRenderer::drawNavigationBar(OLEDDisplay *display, OLEDDisplayUiState *sta
     }
 #endif
 
+#if BASEUI_HEADER_LR_MARGIN
+    const int navPadding = BASEUI_HEADER_LR_MARGIN;
+#else
     const int navPadding = compactPanel ? 8 : ((currentResolution == ScreenResolution::High) ? 24 : 12);
+#endif
 
     int usableWidth = SCREEN_WIDTH - (navPadding * 2);
     if (usableWidth < iconSize)
@@ -2157,15 +2277,18 @@ void UIRenderer::drawNavigationBar(OLEDDisplay *display, OLEDDisplayUiState *sta
     if (navBarVisible && !navBarPrevVisible) {
         EINK_ADD_FRAMEFLAG(display, DEMAND_FAST); // Fast refresh when showing nav bar
         cosmeticRefreshDone = false;
-        navBarLastShown = millis();
+        navBarLastShown = Time::skipZero(Time::getMillis());
     }
 
     if (!navBarVisible && navBarPrevVisible) {
-        EINK_ADD_FRAMEFLAG(display, DEMAND_FAST); // Fast refresh when hiding nav bar
-        navBarLastShown = millis();               // Mark when it disappeared
+        EINK_ADD_FRAMEFLAG(display, DEMAND_FAST);            // Fast refresh when hiding nav bar
+        navBarLastShown = Time::skipZero(Time::getMillis()); // Mark when it disappeared
     }
 
-    if (!navBarVisible && navBarLastShown != 0 && !cosmeticRefreshDone) {
+    // Not while the on-screen keyboard is up: its key presses demand fast refreshes, and COSMETIC would override that.
+    // The cleanup runs on a later frame, once the keyboard has closed
+    if (!navBarVisible && navBarLastShown != 0 && !cosmeticRefreshDone &&
+        NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
         if (millis() - navBarLastShown > 10000) {  // 10s after hidden
             EINK_ADD_FRAMEFLAG(display, COSMETIC); // One-time ghost cleanup
             cosmeticRefreshDone = true;
@@ -2230,12 +2353,15 @@ void UIRenderer::drawNavigationBar(OLEDDisplay *display, OLEDDisplayUiState *sta
             display->setColor(BLACK);
 #endif
         }
-
+#ifdef OLED_HUGE
+        NodeListRenderer::drawScaledXBitmap3x(x, y, 8, 8, icon, display);
+#else
         if (currentResolution == ScreenResolution::High) {
             NodeListRenderer::drawScaledXBitmap16x16(x, y, 8, 8, icon, display);
         } else {
             display->drawXbm(x, y, iconSize, iconSize, icon);
         }
+#endif
 
         if (isActive) {
             display->setColor(WHITE);

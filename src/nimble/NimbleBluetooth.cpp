@@ -1,6 +1,7 @@
 #include "configuration.h"
 #if !MESHTASTIC_EXCLUDE_BLUETOOTH
 #include "BluetoothCommon.h"
+#include "HardwareRNG.h"
 #include "NimbleBluetooth.h"
 #include "PowerFSM.h"
 #include "StaticPointerQueue.h"
@@ -650,10 +651,23 @@ class NimbleBluetoothLogRadioCallback : public BLECharacteristicCallbacks
     }
 };
 
+// RANDOM_PIN: install a passkey drawn from the hardware RNG. Not Arduino random(), which silently switches to the
+// seeded software PRNG once anything calls randomSeed().
+static void installRandomPasskey()
+{
+    uint32_t r = 0;
+    HardwareRNG::fill(reinterpret_cast<uint8_t *>(&r), sizeof(r));
+    BLESecurity::setPassKey(true, r % 900000u + 100000u);
+}
+
 class NimbleBluetoothSecurityCallback : public BLESecurityCallbacks
 {
     void onPassKeyNotify(uint32_t passkey) override
     {
+        // The stack has already copied this passkey into the pairing, so replacing it now gives the next pairing a
+        // fresh one.
+        if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_RANDOM_PIN)
+            installRandomPasskey();
         LOG_INFO("*** Enter passkey %06u on the peer side ***", passkey);
         powerFSM.trigger(EVENT_BLUETOOTH_PAIR);
         meshtastic::BluetoothStatus newStatus(std::to_string(passkey));
@@ -768,6 +782,11 @@ class NimbleBluetoothServerCallback : public BLEServerCallbacks
 
         LOG_INFO("BLE conn %u peer MTU %u (target %u)", connHandle, pServer->getPeerMTU(connHandle), kPreferredBleMtu);
         pServer->updateConnParams(connHandle, 6, 12, 0, 200);
+
+        // checkIsConnected() reads this handle. In NO_PIN mode the link is never encrypted, so
+        // onAuthenticationComplete() never runs; without this, PhoneAPI's next notify treats the
+        // client as gone and closes its session mid-config while the link stays up.
+        nimbleBluetoothConnHandle = connHandle;
     }
 
     void onDisconnect(BLEServer *pServer, struct ble_gap_conn_desc *desc)
@@ -940,7 +959,7 @@ void NimbleBluetooth::setup()
         // Set the passkey
         if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_RANDOM_PIN) {
             LOG_INFO("Use random passkey");
-            security.setPassKey(false); // generate a random passkey
+            installRandomPasskey(); // replaced after each pairing, in onPassKeyNotify()
         } else {
             LOG_INFO("Use fixed passkey");
             security.setPassKey(true, config.bluetooth.fixed_pin);
@@ -1025,13 +1044,16 @@ void NimbleBluetooth::setupService()
 
     // Setup the battery service
     BLEService *batteryService = bleServer->createService(BLEUUID((uint16_t)0x180f)); // 0x180F is the Battery Service
-    BLE2904 *batteryLevelDescriptor = new BLE2904();
-    batteryLevelDescriptor->setFormat(BLE2904::FORMAT_UINT8);
-    batteryLevelDescriptor->setNamespace(1);
-    batteryLevelDescriptor->setUnit(0x27ad);
+    // Static like the callback objects above: setupService() re-runs on every BLE re-enable, and
+    // the framework never frees descriptors (~BLECharacteristic is empty), so a heap allocation
+    // here leaks one BLE2904 per cycle.
+    static BLE2904 batteryLevelDescriptor;
+    batteryLevelDescriptor.setFormat(BLE2904::FORMAT_UINT8);
+    batteryLevelDescriptor.setNamespace(1);
+    batteryLevelDescriptor.setUnit(0x27ad);
     BatteryCharacteristic = batteryService->createCharacteristic( // 0x2A19 is the Battery Level characteristic)
         (uint16_t)0x2a19, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-    BatteryCharacteristic->addDescriptor(batteryLevelDescriptor);
+    BatteryCharacteristic->addDescriptor(&batteryLevelDescriptor);
     // Seed an initial 0-100 level so an early read of 0x2A19 returns a valid value.
     uint8_t initialLevel = (powerStatus && powerStatus->getHasBattery()) ? powerStatus->getBatteryChargePercent() : 0;
     if (initialLevel > 100)

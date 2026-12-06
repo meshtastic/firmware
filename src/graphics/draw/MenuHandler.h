@@ -13,12 +13,14 @@ class menuHandler
         LoraPicker,
         DeviceRolePicker,
         RadioPresetPicker,
+        TXEnabledMenu,
         FrequencySlot,
         NoTimeoutLoraPicker,
         TzPicker,
         TwelveHourPicker,
         ClockFacePicker,
         ClockMenu,
+        TrackingViewPicker,
         PositionBaseMenu,
         NodeBaseMenu,
         GpsToggleMenu,
@@ -36,7 +38,12 @@ class menuHandler
         NodePickerMenu,
         ManageNodeMenu,
         RemoveFavorite,
+        WaypointBaseMenu,
+        GeofenceWaypointMenu,
+        GeofenceOptionsMenu,
+        RemoveWaypointMenu,
         TestMenu,
+        HostPowerOffMenu,
         NumberTest,
         EnvironmentTelemetryMenu,
         EnvironmentTelemetrySourceMenu,
@@ -58,8 +65,13 @@ class menuHandler
         DisplayUnits,
         MessageBubblesMenu,
         ThemeMenu,
+        KeyboardBacklightMenu,
         HamModeConfirm,
-        LicensedToNormalConfirm
+        LicensedToNormalConfirm,
+        NodeInfoChannelMenu,
+#if HAS_LORA_FEM
+        LoraFemLnaToggleMenu
+#endif
     };
     static screenMenus menuQueue;
     static uint32_t pickedNodeNum; // node selected by NodePicker for ManageNodeMenu
@@ -70,6 +82,7 @@ class menuHandler
     static void loraMenu();
     static void deviceRolePicker();
     static void radioPresetPicker();
+    static void txEnabledMenu();
     static void FrequencySlotPicker();
     static void handleMenuSwitch(OLEDDisplay *display);
     static void showConfirmationBanner(const char *message, std::function<void()> onConfirm);
@@ -77,11 +90,17 @@ class menuHandler
     static void TZPicker();
     static void twelveHourPicker();
     static void clockFacePicker();
+    static void trackingViewPicker();
+    // Set the menu to re-open when the user picks "Back" from trackingViewPicker.
+    // Caller invokes this immediately before queueing TrackingViewPicker so the
+    // picker can return to its actual parent menu (or MenuNone to dismiss).
+    static void setTrackingViewPickerReturn(screenMenus target);
     static void messageResponseMenu();
     static void messageViewModeMenu();
     static void replyMenu();
     static void deleteMessagesMenu();
     static void homeBaseMenu();
+    static void nodeInfoChannelMenu();
     static void textMessageBaseMenu();
     static void systemBaseMenu();
     static void favoriteBaseMenu();
@@ -95,6 +114,7 @@ class menuHandler
     static void BuzzerModeMenu();
     static void switchToMUIMenu();
     static void nodeListMenu();
+    static void radarBearingsMenu();
     static void resetNodeDBMenu();
     static void BrightnessPickerMenu();
     static void rebootMenu();
@@ -103,8 +123,13 @@ class menuHandler
     static void manageNodeMenu();
     static void addFavoriteMenu();
     static void removeFavoriteMenu();
+    static void waypointBaseMenu();
+    static void geofenceWaypointMenu();
+    static void geofenceOptionsMenu();
+    static void removeWaypointMenu();
     static void traceRouteMenu();
     static void testMenu();
+    static void hostPowerOffMenu();
     static void numberTest();
     static void environmentTelemetryMenu();
     static void environmentTelemetrySourceMenu();
@@ -117,13 +142,22 @@ class menuHandler
     static void displayUnitsMenu();
     static void messageBubblesMenu();
     static void themeMenu();
+    static void keyboardBacklightMenu();
     static void textMessageMenu();
     static void hamModeConfirmMenu();
     static void licensedToNormalConfirmMenu();
+#if HAS_LORA_FEM
+    static void LoRaFEMLNAToggleMenu();
+#endif
 
     // Lifted out of its banner-callback lambda so it is reachable without a Screen. The lambda only
     // ever runs via screen->showOverlayBanner(), which is why nothing here was unit-testable.
     static void toggleNodeMuted(uint32_t nodeNum); // uint32_t, matching pickedNodeNum above
+
+    // Preset a region selection should leave installed. `lora` is the config as it stands *before*
+    // the selection is written.
+    static meshtastic_Config_LoRaConfig_ModemPreset presetForRegionSelection(const meshtastic_Config_LoRaConfig &lora,
+                                                                             meshtastic_Config_LoRaConfig_RegionCode selected);
 
   private:
     static void saveUIConfig();
@@ -159,6 +193,9 @@ using NodeNameOption = MenuOption<bool>;
 using PositionMenuOption = MenuOption<int>;
 using ManageNodeOption = MenuOption<int>;
 using ClockFaceOption = MenuOption<bool>;
+#if HAS_LORA_FEM
+using LoRaFEMLNAToggleOption = MenuOption<meshtastic_Config_LoRaConfig_FEM_LNA_Mode>;
+#endif
 
 } // namespace graphics
 #endif

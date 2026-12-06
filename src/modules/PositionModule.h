@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+
 #include "Default.h"
 #include "ProtobufModule.h"
 #include "concurrency/OSThread.h"
@@ -24,6 +26,16 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     /// We force a rebroadcast if the radio settings change
     uint32_t currentGeneration = 0;
 
+    /// Monotonic counter for the position packets we send, so receivers can detect lost updates.
+    /// This must not live in localPosition: every new GPS fix overwrites that struct wholesale and
+    /// would reset the counter back to 1 on each fix.
+    ///
+    /// Starts at UINT32_MAX on purpose: the increment in allocPositionPacket() wraps to 0, and a
+    /// zero-valued field is not serialized in proto3. So the first packet after a boot omits
+    /// seq_number entirely, which tells a receiver "this device just restarted" and lets it tell a
+    /// reboot apart from a lost packet. Every following packet counts up 1, 2, 3, ...
+    uint32_t positionSequenceNumber = UINT32_MAX;
+
   public:
     /** Constructor
      * name is for debugging output
@@ -31,10 +43,17 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     PositionModule();
 
     /**
-     * Send our position into the mesh
+     * Send our position into the mesh. True only when the router took the packet.
      */
-    void sendOurPosition(NodeNum dest, bool wantReplies = false, uint8_t channel = 0);
-    void sendOurPosition();
+    bool sendOurPosition(NodeNum dest, bool wantReplies = false, uint8_t channel = 0);
+    bool sendOurPosition();
+
+    /**
+     * Answer a position request that arrived on a channel we never share position on (the event channel):
+     * the reply goes out on the position channel at that channel's precision, tagged as a reply to req.
+     * Subject to the same reply throttle as allocReply(). No-op when no channel carries positions.
+     */
+    void replyOnPositionChannel(const meshtastic_MeshPacket &req);
 
     void handleNewPosition();
 
@@ -51,6 +70,11 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     // still honors the cadence.
     static bool shouldSendPositionToPhone(bool hasValidPosition, bool phoneQueueEmpty, bool everSentToPhone, uint32_t nowMs,
                                           uint32_t lastSentMs, uint32_t intervalMs);
+    // Copy the altitude fields position_flags selects, keeping the source's presence so an altitude
+    // nobody supplied is not broadcast as 0 m.
+    static void copyAltitudeFields(meshtastic_Position &to, const meshtastic_Position &from, uint32_t flags);
+    // Position.ground_speed is km/h; TAKPacketV2.speed is cm/s. Rounds to nearest, saturates at UINT32_MAX.
+    static uint32_t groundSpeedKmhToCmPerSec(uint32_t kmh);
 
   protected:
     /** Called to handle a particular incoming message
@@ -59,8 +83,6 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Position *p) override;
 
-    virtual void alterReceivedProtobuf(meshtastic_MeshPacket &mp, meshtastic_Position *p) override;
-
     /** Messages can be received that have the want_response bit set.  If set, this callback will be invoked
      * so that subclasses can (optionally) send a response back to the original sender.  */
     virtual meshtastic_MeshPacket *allocReply() override;
@@ -68,23 +90,30 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     /** Does our periodic broadcast */
     virtual int32_t runOnce() override;
 
+    meshtastic_MeshPacket *allocAtakPli();
+
   private:
     meshtastic_MeshPacket *allocPositionPacket(uint32_t atPrecision);
     // Streams our own position to the connected phone/UI at full precision without touching the
     // mesh. Keeps the local view alive now that mesh position sharing is opt-in. Returns true
     // only when a packet was handed to the phone queue.
     bool sendOurPositionToPhone();
+    // Tells the phone a tracker deep sleep follows in 5 s
+    void announceSleep();
+    bool sleepHeldOff = false; // a pending deep sleep waits on recent user input, not yet announced
     bool hasSentPositionToPhone = false;
     uint32_t lastPhoneSendMs = 0;
     static constexpr uint32_t sendToPhoneIntervalMs = 60 * 1000; // Matches telemetry's local cadence
     struct SmartPosition getDistanceTraveledSinceLastSend(meshtastic_PositionLite currentPosition);
+    // Broadcast early when we have moved far enough since the last send, subject to the minimum
+    // interval. Stamps the cadence and the last-sent coords only on a send that went out.
+    void trySmartBroadcast(const meshtastic_PositionLite &selfPos, uint32_t nowMs);
     // True when our position is unchanged since the last broadcast: it truncates to the same
     // precision grid cell, so re-sending would be a duplicate that traffic management dedups
     // downstream anyway. Used to hold stationary broadcasts to a 12h floor. useConfiguredPrecision
     // gauges movement at our own configured (unclamped) precision rather than the on-wire
     // (public-clamped) precision - trackers report finer movement.
     bool positionUnchangedSinceLastSend(const meshtastic_PositionLite &selfPos, bool useConfiguredPrecision);
-    meshtastic_MeshPacket *allocAtakPli();
     void trySetRtc(meshtastic_Position p, bool isLocal, bool forceUpdate = false);
     uint32_t precision;
     void sendLostAndFoundText();

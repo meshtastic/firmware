@@ -1,4 +1,5 @@
 #include "Router.h"
+#include "AdminKeys.h"
 #include "Channels.h"
 #include "CryptoEngine.h"
 #include "MeshRadio.h"
@@ -13,9 +14,15 @@
 #include "mesh-pb-constants.h"
 #include "meshUtils.h"
 #include "modules/RoutingModule.h"
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+#include "modules/TraceRouteModule.h"
+#endif
 #include <ErriezCRC32.h>
 #include <pb_decode.h>
 #include <pb_encode.h>
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL && !MESHTASTIC_EXCLUDE_GPS
+#include "modules/PositionModule.h"
+#endif
 #if HAS_TRAFFIC_MANAGEMENT
 #endif
 #if HAS_VARIABLE_HOPS
@@ -25,11 +32,17 @@
 #include "mqtt/MQTT.h"
 #endif
 #include "Default.h"
-#if ARCH_PORTDUINO
 #include "Throttle.h"
+#if ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
 #include "serialization/MeshPacketSerializer.h"
 #endif
+#include <algorithm>
+
+// The size checks below budget for the tag that encryptPacketCCM actually appends, so the
+// two constants must not drift apart.
+static_assert(MESHTASTIC_AEAD_OVERHEAD == CryptoEngine::AEAD_TAG_SIZE,
+              "MESHTASTIC_AEAD_OVERHEAD must match CryptoEngine::AEAD_TAG_SIZE");
 
 #define MAX_RX_FROMRADIO                                                                                                         \
     4 // max number of packets destined to our queue, we dispatch packets quickly so it doesn't need to be big
@@ -68,6 +81,84 @@ Allocator<meshtastic_MeshPacket> &packetPool = staticPool;
 #endif
 
 static uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1] __attribute__((__aligned__));
+
+static ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
+{
+    ChannelIndex chIndex = p->channel;
+    if (nodeDB && isFromUs(p) && !chIndex && !p->pki_encrypted && !isBroadcast(p->to)) {
+        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(p->to);
+        if (node)
+            chIndex = node->channel;
+    }
+    return chIndex;
+}
+
+bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
+{
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
+    if (p->pki_encrypted || willUsePki(p)) {
+        return false;
+    }
+    // From us, to us: never leaves the device (sendLocal delivers it locally). This is how the phone
+    // hands a GPS-less node its fix and time, so it shares nothing and must not be blocked.
+    if (isFromUs(p) && isToUs(p)) {
+        return false;
+    }
+    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
+        return isCoordinatePortnum(p->decoded.portnum) && channels.isEventChannel(getEffectiveChannelIndex(p));
+    }
+    return false;
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL && !MESHTASTIC_EXCLUDE_GPS
+// A remote node's unicast position request to us. Only the reply is generated for these; the packet
+// itself is still dropped by the caller.
+static bool isEventChannelPositionRequestForUs(const meshtastic_MeshPacket *p)
+{
+    return p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+           p->decoded.portnum == meshtastic_PortNum_POSITION_APP && p->decoded.want_response && isToUs(p) && !isFromUs(p);
+}
+#endif
+
+bool coerceCoordinatePacketToPositionChannel(meshtastic_MeshPacket *p)
+{
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
+    if (!isBlockedEventCoordinatePacket(p))
+        return false;
+    uint8_t positionChannel;
+    if (!findPositionChannel(positionChannel))
+        return false;
+    LOG_DEBUG("Coerce coordinate packet 0x%08x from event channel to position channel %u", p->id, positionChannel);
+    p->channel = positionChannel;
+    return true;
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+bool willUsePki(const meshtastic_MeshPacket *p)
+{
+#if !(MESHTASTIC_EXCLUDE_PKI)
+    if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag || !isFromUs(p))
+        return false;
+    bool haveDestKey = false;
+    if (p->decoded.portnum == meshtastic_PortNum_KEY_VERIFICATION_APP) {
+        meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
+        haveDestKey = nodeDB->copyPublicKey(p->to, destKey);
+        if (!haveDestKey && p->pki_encrypted)
+            haveDestKey = crypto->getPendingPublicKey(p->to, destKey);
+    }
+    return wouldEncryptWithPKC(p, getEffectiveChannelIndex(p), haveDestKey);
+#else
+    (void)p;
+    return false;
+#endif
+}
 
 struct RoutingAuthCache {
     bool valid = false;
@@ -141,7 +232,6 @@ void resetRoutingAuthEvaluationCount()
     }
 }
 #endif
-
 /**
  * Constructor
  *
@@ -158,8 +248,8 @@ Router::Router() : concurrency::OSThread("Router"), fromRadioQueue(MAX_RX_FROMRA
     fromRadioQueue.setReader(this);
 
     // init Lockguard for crypt operations
-    assert(!cryptLock);
-    cryptLock = new concurrency::Lock();
+    if (!cryptLock)
+        cryptLock = new concurrency::Lock();
     if (!routingAuthCacheLock)
         routingAuthCacheLock = new concurrency::Lock();
     // Runtime default for the auth-cache snapshot policy. Keep it here, saves flash.
@@ -196,8 +286,13 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
     // (non-deterministic, depends on NodeDB order). resolveLastByte() reports a collision instead, and
     // we re-check the favorite/router predicate on the single resolved node. On ambiguity/none we
     // decrement (the safe default).
-    NodeNum resolved = 0;
-    if (nodeDB->resolveUniqueLastByte(p->relay_node, /*requireDirectNeighbor=*/false, &resolved)) {
+    // The relay was heard over the air, so a fresh direct neighbor with the byte is the likeliest sender; only when there
+    // is none do favorites and routers further out count, so a far node sharing the byte no longer costs the hop
+    ResolvedNode relay = nodeDB->resolveLastByte(p->relay_node, /*requireDirectNeighbor=*/true);
+    if (relay.status == LastByteResolution::None)
+        relay = nodeDB->resolveLastByte(p->relay_node, /*requireDirectNeighbor=*/false);
+    if (relay.status == LastByteResolution::Unique) {
+        const NodeNum resolved = relay.num;
         const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(resolved);
         if (node && nodeInfoLiteIsFavorite(node) && nodeInfoLiteHasUser(node) &&
             IS_ONE_OF(node->role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
@@ -209,6 +304,42 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
 
     // No unambiguous favorite router match found, decrement hop_limit
     return true;
+}
+
+Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy)
+    : scopedRouter(r), previous(r.receivedFrame)
+{
+    if (frame && frame->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        frame = nullptr; // Arrived decoded (phone, MQTT downlink): there is no ciphertext to forward
+    if (frame && copy) {
+        owned = packetPool.allocCopy(*frame);
+        frame = owned;
+    }
+    scopedRouter.receivedFrame = frame;
+}
+
+Router::ReceivedFrameScope::~ReceivedFrameScope()
+{
+    scopedRouter.receivedFrame = previous;
+    packetPool.release(owned); // release() handles nullptr
+}
+
+void Router::useReceivedPayload(meshtastic_MeshPacket *relay) const
+{
+    const meshtastic_MeshPacket *frame = receivedFrame;
+    if (!frame || relay->which_payload_variant != meshtastic_MeshPacket_decoded_tag || frame->from != relay->from ||
+        frame->id != relay->id || frame->to != relay->to)
+        return;
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+    // The route was updated in the decoded payload, so the received ciphertext no longer matches it
+    if (relay->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
+        return;
+#endif
+    fixPriority(relay); // Priority is derived from the decoded payload, which is about to be replaced
+    relay->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    relay->encrypted = frame->encrypted;
+    relay->channel = frame->channel; // The channel hash as received, not the local index decoding resolved
+    relay->pki_encrypted = frame->pki_encrypted;
 }
 
 /**
@@ -266,14 +397,14 @@ PacketId generatePacketId()
 
     rollingPacketId &= ID_COUNTER_MASK;                                    // Mask out the top 22 bits
     PacketId id = rollingPacketId | random(UINT32_MAX & 0x7fffffff) << 10; // top 22 bits
-    LOG_DEBUG("Partially randomized packet id %u", id);
+    LOG_TRACE("Partially randomized packet id 0x%08x", id);
     return id;
 }
 
 RxTimeStamp computeRxTimeStamp()
 {
     const bool haveTime = getRTCQuality() >= RTCQualityFromNet;
-    return {haveTime ? getValidTime(RTCQualityFromNet) : Time::getMillis(), haveTime};
+    return {haveTime ? getValidTime(RTCQualityFromNet) : Time::getUptimeSecs(), haveTime};
 }
 
 void stampRxTime(meshtastic_MeshPacket *p)
@@ -300,13 +431,44 @@ meshtastic_MeshPacket *Router::allocForSending()
     return p;
 }
 
+void Router::rememberRefusal(NodeNum from, PacketId id, meshtastic_Routing_Error err)
+{
+    if (id == 0)
+        return;
+    uint8_t slot = nextRefusalSlot;
+    for (uint8_t i = 0; i < REFUSAL_CACHE_SIZE; i++) {
+        if (refusals[i].error != 0 && refusals[i].from == from && refusals[i].id == id) {
+            if (err == meshtastic_Routing_Error_NONE) {
+                refusals[i].error = 0; // the latest processing accepted it, so a duplicate must not replay the old refusal
+                return;
+            }
+            slot = i; // same request refused again: overwrite in place
+            break;
+        }
+    }
+    if (err == meshtastic_Routing_Error_NONE)
+        return;
+    if (slot == nextRefusalSlot)
+        nextRefusalSlot = (nextRefusalSlot + 1) % REFUSAL_CACHE_SIZE;
+    refusals[slot] = {from, id, Time::skipZero(Time::getMillis()), (uint8_t)err};
+}
+
+meshtastic_Routing_Error Router::refusalFor(NodeNum from, PacketId id) const
+{
+    for (const RefusalRecord &r : refusals) {
+        if (r.error != 0 && r.from == from && r.id == id && Throttle::isWithinTimespanMs(r.atMsec, REFUSAL_TTL_MSEC))
+            return (meshtastic_Routing_Error)r.error;
+    }
+    return meshtastic_Routing_Error_NONE;
+}
+
 /**
  * Send an ack or a nak packet back towards whoever sent idFrom
  */
 void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                        bool ackWantsAck)
+                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
 {
-    routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck);
+    routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
 }
 
 void Router::abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p)
@@ -350,7 +512,16 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
         abortSendAndNak(meshtastic_Routing_Error_NO_INTERFACE, p);
 
         return ERRNO_NO_INTERFACES;
+    } else if (config.lora.transparent_mode) {
+        // Ahead of the loopback and the reliable/next-hop bookkeeping: none of it applies when nothing goes out.
+        packetPool.release(p);
+        return ERRNO_DISABLED;
     } else {
+        // Coordinates never go out on the event channel: any local originator (phone, module, UI) that aimed
+        // one there is moved onto the position channel instead. Before the loopback below so the local copy
+        // carries the channel it will actually be sent on.
+        coerceCoordinatePacketToPositionChannel(p);
+
         // If we are sending a broadcast, we also treat it as if we just received it ourself
         // this allows local apps (and PCs) to see broadcasts sourced locally. Only the loopback
         // handleReceived is deferred when nested; send(p) below still transmits immediately.
@@ -360,10 +531,10 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 
         // don't override if a channel was requested and no need to set it when PKI is enforced
         if (!p->channel && !p->pki_encrypted && !isBroadcast(p->to)) {
-            meshtastic_NodeInfoLite const *node = nodeDB->getMeshNode(p->to);
-            if (node) {
-                p->channel = node->channel;
-                LOG_DEBUG("localSend to channel %d", p->channel);
+            ChannelIndex chIndex = getEffectiveChannelIndex(p);
+            if (chIndex) {
+                p->channel = chIndex;
+                LOG_TRACE("localSend to channel %d", p->channel);
             }
         }
 
@@ -390,11 +561,17 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         return meshtastic_Routing_Error_BAD_REQUEST;
     } // should have already been handled by sendLocal
 
+    // In transparent mode the client owns the air: nothing generated on-device goes out.
+    if (config.lora.transparent_mode) {
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+
     // Abort sending if we are violating the duty cycle
     float effectiveDutyCycle = getEffectiveDutyCycle();
     if (!config.lora.override_duty_cycle && effectiveDutyCycle < 100) {
         float hourlyTxPercent = airTime->utilizationTXPercent();
-        if (hourlyTxPercent > effectiveDutyCycle) {
+        if (!airUtilAllowsTx(hourlyTxPercent, effectiveDutyCycle)) {
             uint8_t silentMinutes = airTime->getSilentMinutes(hourlyTxPercent, effectiveDutyCycle);
 
             LOG_WARN("Duty cycle limit exceeded, abort send, retry in %d mins", silentMinutes);
@@ -404,6 +581,7 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
                 cn->has_reply_id = true;
                 cn->reply_id = p->id;
                 cn->level = meshtastic_LogRecord_Level_WARNING;
+                cn->type = meshtastic_ClientNotification_NotificationType_DUTY_CYCLE_LIMIT_EXCEEDED;
                 cn->time = getValidTime(RTCQualityFromNet);
                 snprintf(cn->message, sizeof(cn->message), "Duty cycle limit exceeded. You can send again in %d mins",
                          silentMinutes);
@@ -446,7 +624,6 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
 
             // Never exceed user-configured hop_limit
             if (variableHopLimit < p->hop_limit) {
-                LOG_DEBUG("[HOPSCALE] hop_limit %u -> %u for portnum %u", p->hop_limit, variableHopLimit, p->decoded.portnum);
                 p->hop_limit = variableHopLimit;
             }
             break;
@@ -473,6 +650,12 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     fixPriority(p); // Before encryption, fix the priority if it's unset
     // Position precision is an originator-only privacy policy. Relays keep
     // p->from as the original sender, so do not rewrite their POSITION_APP payload.
+    if (isBlockedEventCoordinatePacket(p)) {
+        LOG_DEBUG("Suppress coordinate send on event (everyone) channel");
+        packetPool.release(p);
+        return meshtastic_Routing_Error_NOT_AUTHORIZED;
+    }
+
     if (isFromUs(p)) {
         if (!applyPositionPrecisionForChannel(*p, p->channel)) {
             LOG_ERROR("Drop malformed position packet before send");
@@ -511,8 +694,38 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     }
 #endif
 
+    // Only already-encrypted frames (relayed, phone-sourced) reach here oversized; perhapsEncode()
+    // bounds everything it encodes. No NAK: p->channel is a wire hash by now, not an index.
+    if (p->encrypted.size > MAX_RADIO_PAYLOAD_LEN) {
+        LOG_WARN("Drop 0x%08x: payload %u exceeds radio capacity %u", p->id, (unsigned)p->encrypted.size,
+                 (unsigned)MAX_RADIO_PAYLOAD_LEN);
+        packetPool.release(p);
+        return meshtastic_Routing_Error_TOO_LARGE;
+    }
+
     assert(iface); // This should have been detected already in sendLocal (or we just received a packet from outside)
     return iface->send(p);
+}
+
+ErrorCode Router::sendTransparent(meshtastic_MeshPacket *p)
+{
+    if (!iface) {
+        packetPool.release(p);
+        return ERRNO_NO_INTERFACES;
+    }
+    // No duty-cycle or channel-utilization check: airtime rules are the client's in this mode.
+    if (p->encrypted.size > MAX_RADIO_PAYLOAD_LEN) {
+        packetPool.release(p);
+        return meshtastic_Routing_Error_TOO_LARGE;
+    }
+
+    fixPriority(p); // queue ordering only; nothing on the air changes
+    ErrorCode res = iface->send(p);
+    if (res == ERRNO_SHOULD_RELEASE) { // the radio declined a no-LoRa destination without taking ownership
+        packetPool.release(p);
+        res = meshtastic_Routing_Error_BAD_REQUEST;
+    }
+    return res;
 }
 
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
@@ -529,7 +742,7 @@ bool Router::cancelSending(NodeNum from, PacketId id)
 /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
 bool Router::findInTxQueue(NodeNum from, PacketId id)
 {
-    return iface->findInTxQueue(from, id);
+    return iface && iface->findInTxQueue(from, id);
 }
 
 /**
@@ -542,62 +755,6 @@ void Router::sniffReceived(const meshtastic_MeshPacket *p, const meshtastic_Rout
 }
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
-/** Size a decoded Data as the sender's signedDataFits() gate would have, with padding stripped:
- * unknown fields inside Data.payload survive in payload.size and would otherwise let a forger
- * inflate an unsigned broadcast past the signable budget. Returns false only if sizing failed.
- * Sizing only what this build's schema decodes, so a signable type that later grows needs its
- * legitimate maximum re-checked against the budget or honest unsigned broadcasts get dropped. */
-static bool canonicalSignableSize(meshtastic_Data *d, size_t *size)
-{
-    const pb_msgdesc_t *fields = nullptr;
-    switch (d->portnum) {
-    case meshtastic_PortNum_POSITION_APP:
-        fields = &meshtastic_Position_msg;
-        break;
-    case meshtastic_PortNum_TELEMETRY_APP:
-        fields = &meshtastic_Telemetry_msg;
-        break;
-    case meshtastic_PortNum_WAYPOINT_APP:
-        fields = &meshtastic_Waypoint_msg;
-        break;
-    case meshtastic_PortNum_NODEINFO_APP:
-        fields = &meshtastic_User_msg;
-        break;
-    default:
-        break;
-    }
-
-    if (fields) {
-        // Scratch kept off the stack: these decoded structs are large for the smaller MCU targets.
-        // Safe as file-static state because both callers of checkXeddsaReceivePolicy hold cryptLock.
-        static union {
-            // cppcheck-suppress unusedStructMember ; written by pb_decode through &inner
-            meshtastic_Position position;
-            // cppcheck-suppress unusedStructMember ; written by pb_decode through &inner
-            meshtastic_Telemetry telemetry;
-            // cppcheck-suppress unusedStructMember ; written by pb_decode through &inner
-            meshtastic_Waypoint waypoint;
-            // cppcheck-suppress unusedStructMember ; written by pb_decode through &inner
-            meshtastic_User user;
-        } inner;
-
-        memset(&inner, 0, sizeof(inner));
-        size_t canonicalPayload;
-        if (pb_decode_from_bytes(d->payload.bytes, d->payload.size, fields, &inner) &&
-            pb_get_encoded_size(&canonicalPayload, fields, &inner) && canonicalPayload <= d->payload.size) {
-            // Only the length matters when sizing a bytes field, so swap it in place instead of
-            // copying the whole Data; restored below because modules still need the real payload.
-            const pb_size_t prevSize = d->payload.size;
-            d->payload.size = (pb_size_t)canonicalPayload;
-            const bool sized = pb_get_encoded_size(size, &meshtastic_Data_msg, d);
-            d->payload.size = prevSize;
-            return sized;
-        }
-    }
-
-    return pb_get_encoded_size(size, &meshtastic_Data_msg, d);
-}
-
 enum class NodeInfoBootstrapResult { NOT_APPLICABLE, VERIFIED, INVALID };
 
 static NodeInfoBootstrapResult verifyFirstContactNodeInfo(meshtastic_MeshPacket *p)
@@ -608,8 +765,7 @@ static NodeInfoBootstrapResult verifyFirstContactNodeInfo(meshtastic_MeshPacket 
     meshtastic_User user = meshtastic_User_init_zero;
     if (!pb_decode_from_bytes(p->decoded.payload.bytes, p->decoded.payload.size, &meshtastic_User_msg, &user) ||
         user.public_key.size != 32 || crc32Buffer(user.public_key.bytes, user.public_key.size) != p->from ||
-        !crypto->xeddsa_verify(user.public_key.bytes, p->from, p->id, p->decoded.portnum, p->decoded.payload.bytes,
-                               p->decoded.payload.size, p->decoded.xeddsa_signature.bytes)) {
+        !crypto->xeddsa_verify(user.public_key.bytes, p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
         return NodeInfoBootstrapResult::INVALID;
     }
 
@@ -624,14 +780,33 @@ static NodeInfoBootstrapResult verifyFirstContactNodeInfo(meshtastic_MeshPacket 
     return NodeInfoBootstrapResult::VERIFIED;
 }
 
+/** A NodeInfo verified against a stored key must claim that same key, and the key must hash to the
+ * sender's node number as first contact requires. An undecodable or keyless payload has nothing to compare. */
+static bool signedNodeInfoConsistent(const meshtastic_MeshPacket *p, const uint8_t *signerKey)
+{
+    if (p->decoded.portnum != meshtastic_PortNum_NODEINFO_APP)
+        return true;
+    meshtastic_User user = meshtastic_User_init_zero;
+    if (!pb_decode_from_bytes(p->decoded.payload.bytes, p->decoded.payload.size, &meshtastic_User_msg, &user) ||
+        user.public_key.size != 32)
+        return true;
+    return memcmp(user.public_key.bytes, signerKey, 32) == 0 && crc32Buffer(user.public_key.bytes, 32) == p->from;
+}
+
 bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
 {
-    const auto policy = config.security.packet_signature_policy;
-    const bool strict = policy == meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
-    const bool compatible = policy == meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
+    // An AES-CCM channel overrides the policy: its tag authenticates every packet, so Strict does not
+    // apply there. A bad signature still drops the packet in every mode.
+    const bool strict = config.security.packet_signature_policy ==
+                            meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT &&
+                        !channels.isAEADEnabled(p->channel);
 
     // Only a signature we verify below may mark this packet signed; never trust an inbound flag.
     p->xeddsa_signed = false;
+    // Every hop rewrites a traceroute, so a signature on one cannot verify past its first hop: ignore it,
+    // and never require one, even in Strict.
+    if (p->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
+        return true;
     if (p->decoded.xeddsa_signature.size == XEDDSA_SIGNATURE_SIZE) {
         meshtastic_NodeInfoLite_public_key_t senderKey = {0, {0}};
         meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(p->from);
@@ -639,18 +814,22 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
         // key mark its own node a signer, the trust loop #11116 closed on the decrypt path.
         if (nodeDB->copyPublicKeyAuthoritative(p->from, senderKey)) {
             p->xeddsa_signed =
-                crypto->xeddsa_verify(senderKey.bytes, p->from, p->id, p->decoded.portnum, p->decoded.payload.bytes,
-                                      p->decoded.payload.size, p->decoded.xeddsa_signature.bytes);
+                crypto->xeddsa_verify(senderKey.bytes, p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes);
+            if (p->xeddsa_signed && !signedNodeInfoConsistent(p, senderKey.bytes)) {
+                LOG_WARN("Signed NodeInfo from 0x%08x claims a key that did not sign it, drop", p->from);
+                p->xeddsa_signed = false;
+                return false;
+            }
             if (p->xeddsa_signed) {
-                // Learn this node as a signer, so a later unsigned signable broadcast from it is dropped
-                // A warm-tier key must be re-admitted before setting the signer bit; otherwise Balanced
-                // forgets downgrade protection as soon as the node is evicted from the hot store.
+                // Learn this node as a signer, so Balanced and Strict refuse its unsigned identity updates.
+                // A warm-tier key must be re-admitted before setting the signer bit; otherwise that
+                // protection is forgotten as soon as the node is evicted from the hot store.
                 if (!node)
                     node = nodeDB->getOrCreateMeshNode(p->from);
                 if (!node)
                     return false;
                 nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_HAS_XEDDSA_SIGNED_MASK, true);
-                LOG_DEBUG("Verified XEdDSA signature from 0x%08x", p->from);
+                LOG_TRACE("Verified XEdDSA signature from 0x%08x", p->from);
             } else {
                 LOG_WARN("XEdDSA signature verify failed from 0x%08x, drop", p->from);
                 return false;
@@ -669,32 +848,18 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
         }
     } else if (p->decoded.xeddsa_signature.size != 0) {
         // A signature field that is neither empty nor a full 64 bytes is malformed - honest
-        // senders emit only those two sizes (perhapsEncode sets 0 or XEDDSA_SIGNATURE_SIZE). Drop
-        // it: a crafted partial signature would otherwise land in the unsigned branch below while
-        // its bytes inflated the size estimate, letting a forged broadcast dodge the downgrade drop.
+        // senders emit only those two sizes (perhapsEncode sets 0 or XEDDSA_SIGNATURE_SIZE).
         LOG_WARN("Malformed XEdDSA signature (%u bytes) from 0x%08x, drop", (unsigned)p->decoded.xeddsa_signature.size, p->from);
         return false;
-    } else {
-        if (p->pki_encrypted)
-            return true;
-        if (strict) {
-            LOG_WARN("Drop unsigned packet from 0x%08x in Strict signature mode", p->from);
-            return false;
-        }
-        if (compatible)
-            return true;
-
-        // Balanced rejects only what a signer always signs: non-PKI broadcasts whose signed encoding
-        // would have fit, plus unicasts on ham where licensed senders sign too. Mirrors perhapsEncode.
-        if (nodeDB->isKnownXeddsaSigner(p->from) && (isBroadcast(p->to) || owner.is_licensed)) {
-            size_t canonicalSize;
-            if (!canonicalSignableSize(&p->decoded, &canonicalSize))
-                return true; // can't size it; never drop on a sizing failure
-            if (canonicalSize + XEDDSA_SIGNATURE_FIELD_BYTES + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN) {
-                LOG_WARN("Drop unsigned packet from 0x%08x that previously signed", p->from);
-                return false;
-            }
-        }
+    } else if (strict && !p->pki_encrypted && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP &&
+               p->decoded.portnum != meshtastic_PortNum_KEY_VERIFICATION_APP) {
+        // Only Strict drops a packet for being unsigned; Balanced and Compatible accept it, even from a
+        // known signer, and NodeDB::refusesUnsignedIdentity() guards that signer's identity instead.
+        // Acks and other routing packets are exempt: an ack carries its own proof (AckProof.h). So is key
+        // verification: its bootstrap messages precede any key to sign with, and the security number the
+        // users exchange authenticates the handshake.
+        LOG_WARN("Drop unsigned packet from 0x%08x in Strict signature mode", p->from);
+        return false;
     }
     return true;
 }
@@ -702,6 +867,13 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
 
 RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
 {
+    // Only our own ack verification sets this. Cleared before the cache compare and both copies below,
+    // so neither the auth cache nor the MQTT/UDP uplink snapshot can carry an inbound value onward.
+    // It must stay ahead of routingAuthCacheMatches(): that compare is a memcmp over the whole packet,
+    // so a sender varying this field would otherwise miss the cache and force a fresh authentication
+    // on every packet.
+    p->ack_proof_status = meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
+
     // Routing still needs the original encrypted representation for byte-for-byte relay and for
     // MQTT uplink. Authenticate a copy here; handleReceived() performs the normal in-place decode
     // only after stateful routing filters have completed.
@@ -738,6 +910,12 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
         return RoutingAuthVerdict::REJECT;
     }
     if (state == DecodeState::DECODE_FAILURE) {
+        // One-byte hash collisions are indistinguishable from tampering, so relay opaquely
+        // instead of blackholing; isFromUs stays REJECT to keep forged senders off the ACK path.
+        if (!isToUs(p) && !isFromUs(p)) {
+            LOG_WARN("Decryptable packet failed decoding, relay opaquely");
+            return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
+        }
         LOG_WARN("Decryptable packet failed decoding, drop");
         return RoutingAuthVerdict::REJECT;
     }
@@ -758,19 +936,25 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
 static uint32_t adminKeyFallbackTokens = ADMIN_KEY_FALLBACK_BURST;
 static uint32_t adminKeyFallbackRefillMs = 0;
 
+#ifdef PIO_UNIT_TESTING
+// The refill stamp is a timestamp, so it is only meaningful against the clock that produced it.
+// A suite that swaps between the real and the virtual clock leaves a stamp from the other
+// timebase, and the next unsigned subtraction reads as a near-infinite gap: the bucket silently
+// refills to full. Re-stamp when the clock changes.
+void resetAdminKeyFallbackBudget()
+{
+    adminKeyFallbackTokens = ADMIN_KEY_FALLBACK_BURST;
+    adminKeyFallbackRefillMs = Time::getMillis();
+}
+#endif
+
 static bool adminKeyFallbackAllowed()
 {
-    bool haveAdminKey = false;
-    for (int i = 0; i < 3; i++) {
-        if (config.security.admin_key[i].size == 32) {
-            haveAdminKey = true;
-            break;
-        }
-    }
-    if (!haveAdminKey)
+    if (!AdminKeys::any())
         return false; // nothing to try, so do not spend a token
 
-    uint32_t now = millis();
+    // Injectable clock so the budget can be tested without sleeping, and without racing a slow host.
+    uint32_t now = Time::getMillis();
     if (adminKeyFallbackRefillMs == 0)
         adminKeyFallbackRefillMs = now;
     uint32_t elapsed = now - adminKeyFallbackRefillMs;
@@ -833,7 +1017,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
         licensedPkiCandidate = true;
     } else if (pkiCandidate) {
         pkiAttempted = true;
-        LOG_DEBUG("Attempt PKI decryption");
+        LOG_TRACE("Attempt PKI decryption");
         // Resolve the sender's key only for actual PKI-decrypt candidates, not every encrypted channel
         // packet: copyPublicKeyForDecrypt() can fall through to a linear scan of TrafficManagement's large
         // NodeInfo cache. It returns authoritative keys (hot/warm), or a cold-tier cache key only when it is
@@ -857,11 +1041,12 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
             viaPendingKey = havePendingKey;
         }
         if (!decrypted && adminKeyFallbackAllowed()) {
-            for (int i = 0; i < 3 && !decrypted; i++) {
-                if (config.security.admin_key[i].size != 32)
-                    continue;
+            for (size_t i = 0, n = AdminKeys::count(); i < n && !decrypted; i++) {
+                const uint8_t *adminKey = AdminKeys::keyAt(i);
+                if (!adminKey)
+                    break;
                 remotePublic.size = 32;
-                memcpy(remotePublic.bytes, config.security.admin_key[i].bytes, 32);
+                memcpy(remotePublic.bytes, adminKey, 32);
 
                 if (crypto->decryptCurve25519(p->from, remotePublic, p->id, rawSize, p->encrypted.bytes, bytes)) {
                     decrypted = true;
@@ -873,7 +1058,6 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                 adminKeyFallbackRefund();
         }
         if (decrypted) {
-            LOG_INFO("PKI Decryption worked");
             meshtastic_Data decodedtmp;
             memset(&decodedtmp, 0, sizeof(decodedtmp));
             size_t payloadSize = rawSize - MESHTASTIC_PKC_OVERHEAD;
@@ -922,15 +1106,32 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                 // we have to copy into a scratch buffer, because these bytes are a union with the decoded protobuf. Create a
                 // fresh copy for each decrypt attempt.
                 memcpy(bytes, p->encrypted.bytes, rawSize);
-                // Try to decrypt the packet if we can
-                crypto->decrypt(p->from, p->id, rawSize, bytes);
+
+                size_t decryptedSize = rawSize;
+
+                if (channels.isAEADEnabled(chIndex)) {
+                    // AEAD decryption - no CTR fallback
+                    if (rawSize <= MESHTASTIC_AEAD_OVERHEAD) {
+                        LOG_ERROR("Packet too small for AEAD (size=%d)", rawSize);
+                        continue;
+                    }
+                    CryptoKey k = channels.getKey(chIndex);
+                    if (!crypto->decryptPacketCCM(k, p->from, p->to, p->id, rawSize, p->encrypted.bytes, bytes)) {
+                        LOG_WARN("AEAD authentication failed for ch %d", chIndex);
+                        continue; // reject - no fallback to CTR
+                    }
+                    decryptedSize = rawSize - MESHTASTIC_AEAD_OVERHEAD;
+                } else {
+                    // Standard AES-CTR decryption
+                    crypto->decrypt(p->from, p->id, rawSize, bytes);
+                }
 
                 // printBytes("plaintext", bytes, p->encrypted.size);
 
                 // Take those raw bytes and convert them back into a well structured protobuf we can understand
                 meshtastic_Data decodedtmp;
                 memset(&decodedtmp, 0, sizeof(decodedtmp));
-                if (!pb_decode_from_bytes(bytes, rawSize, &meshtastic_Data_msg, &decodedtmp)) {
+                if (!pb_decode_from_bytes(bytes, decryptedSize, &meshtastic_Data_msg, &decodedtmp)) {
                     LOG_DEBUG("Invalid protobufs in received mesh packet id=0x%08x (bad psk?)", p->id);
                 } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
                     LOG_DEBUG("Invalid portnum (bad psk?)");
@@ -961,6 +1162,13 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 
         if (p->decoded.has_bitfield)
             p->decoded.want_response |= p->decoded.bitfield & BITFIELD_WANT_RESPONSE_MASK;
+
+        if (isBlockedEventCoordinatePacket(p)) {
+            // want_response is already merged above: a position request on the event channel is still
+            // answered (on the position channel) even though its coordinates are dropped.
+            LOG_DEBUG("Decoded coordinate packet on event channel; suppress payload logging");
+            return DecodeState::DECODE_SUCCESS;
+        }
 
         /* Not actually ever used.
         // Decompress if needed. jm
@@ -1003,7 +1211,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                         JSONFile.close();
                     }
                     JSONFile.open(portduino_config.JSONFilename + "_" + datetime, std::ios::out | std::ios::app);
-                    fileage = millis();
+                    fileage = Time::skipZero(Time::getMillis());
                 }
             }
             if (portduino_config.JSONFilter == (_meshtastic_PortNum)0 || portduino_config.JSONFilter == p->decoded.portnum) {
@@ -1059,6 +1267,36 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
            // to handle the case where the remote node has our key, but we don't have theirs.
            !(p->decoded.portnum == meshtastic_PortNum_KEY_VERIFICATION_APP && !haveDestKey);
 }
+
+/**
+ * PKC fallback for an ack that has no channel in common with the sender.
+ *
+ * PKI needs only the two keys, so a DM can reach us over a channel we do not carry. Its ack is a
+ * ROUTING packet, which wouldEncryptWithPKC() excludes, so it would be channel-encoded, fail at
+ * setActiveByIndex() with NO_CHANNEL, and never be sent - leaving the sender to retransmit to
+ * exhaustion for a message that was in fact delivered.
+ *
+ * This is the one place an ack is deliberately made opaque to relays. Normally that costs next-hop
+ * learning and intermediate retransmission cancel, which is why ROUTING is PKC-excluded in general;
+ * here there is no readable alternative to lose, because without this the ack does not exist.
+ *
+ * Scoped as tightly as that argument reaches: a unicast ROUTING packet we originate, carrying a
+ * request_id, to a destination whose key we hold, under the same ham/sim/private-key preconditions
+ * PKC always has - and only when the channel index does not resolve. It tests channels.getHash()
+ * rather than setActiveByIndex() so the predicate has no side effect; generateHash already returns
+ * -1 for an invalid key, so the two agree on which indexes are unusable. The range check has to come
+ * first and stay first: getHash() is a bare hashes[i] with no bounds test of its own.
+ */
+static bool ackNeedsPkcFallback(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
+{
+    return isFromUs(p) &&
+#if ARCH_PORTDUINO
+           !portduino_config.force_simradio &&
+#endif
+           !owner.is_licensed && config.security.private_key.size == 32 && haveDestKey && !isBroadcast(p->to) &&
+           p->decoded.portnum == meshtastic_PortNum_ROUTING_APP && p->decoded.request_id != 0 &&
+           (chIndex >= MAX_NUM_CHANNELS || channels.getHash(chIndex) < 0);
+}
 #endif
 
 /** Return 0 for success or a Routing_Error code for failure
@@ -1081,16 +1319,23 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             // verification at every XEdDSA-enabled receiver that knows our key.
             p->decoded.xeddsa_signature.size = 0;
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
-            // Licensed packets stay plaintext, so sign both broadcasts and unicasts. Normal mode
-            // continues to sign broadcasts only. Use the exact encoded size: a payload-size heuristic
-            // where we sign-then-fail-TOO_LARGE breaks packets that
-            // were deliverable unsigned, and perhapsDecode() applies the mirror-image rule when
-            // deciding whether an unsigned broadcast from a known signer is a downgrade.
-            if (!p->pki_encrypted && (owner.is_licensed || isBroadcast(p->to)) && signedDataFits(&p->decoded)) {
-                if (crypto->xeddsa_sign(p->from, p->id, p->decoded.portnum, p->decoded.payload.bytes, p->decoded.payload.size,
-                                        p->decoded.xeddsa_signature.bytes)) {
+            // Compatible never signs, and an AES-CCM channel's tag already authenticates the packet.
+            // NodeInfo and position are signed even when unicast: they are PKI-excluded, so a signature is their
+            // only authentication, and a NodeInfo carries the key a peer will use for PKI. Ham mode has no PKI, so
+            // it signs the unicasts PKI would otherwise cover; an ack carries its ack proof instead (AckProof.h).
+            // A traceroute is never signed: every hop rewrites it. Use the exact encoded size: signing then
+            // failing TOO_LARGE would break packets deliverable unsigned.
+            const bool signingPolicy = config.security.packet_signature_policy !=
+                                       meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
+            const bool hamInPlaceOfPki = owner.is_licensed && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP;
+            const bool signableDestination = hamInPlaceOfPki || isBroadcast(p->to) ||
+                                             p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
+                                             p->decoded.portnum == meshtastic_PortNum_POSITION_APP;
+            if (signingPolicy && !channels.isAEADEnabled(p->channel) && !p->pki_encrypted && signableDestination &&
+                p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && signedDataFits(&p->decoded)) {
+                if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
                     p->decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
-                    LOG_DEBUG("XEdDSA signed packet 0x%08x", p->id);
+                    LOG_TRACE("XEdDSA signed packet 0x%08x", p->id);
                 }
             }
 #endif
@@ -1152,9 +1397,18 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             crypto->getPendingPublicKey(p->to, destKey)) {
             haveDestKey = true;
         }
+        const bool ackFallback = ackNeedsPkcFallback(p, chIndex, haveDestKey);
+        if (ackFallback)
+            LOG_INFO("No usable channel %d for ack of 0x%08x, send it over PKC", chIndex, p->decoded.request_id);
+
         // We may want to retool things so we can send a PKC packet when the client specifies a key and nodenum, even if the node
         // is not in the local nodedb
-        if (wouldEncryptWithPKC(p, chIndex, haveDestKey)) {
+        //
+        // ackFallback is tested first so an out-of-range chIndex short-circuits: wouldEncryptWithPKC
+        // reaches channels.getName(chIndex) before its portnum exclusion, and getByIndex() logs
+        // "Invalid channel index" on the way past. Without the short-circuit this path would print
+        // an error and then go on to encode the packet successfully.
+        if (ackFallback || wouldEncryptWithPKC(p, chIndex, haveDestKey)) {
             LOG_DEBUG("Use PKI");
             if (numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_PKC_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
                 return meshtastic_Routing_Error_TOO_LARGE;
@@ -1177,38 +1431,38 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             numbytes += MESHTASTIC_PKC_OVERHEAD;
             p->channel = 0;
             p->pki_encrypted = true;
-        } else {
+        } else
+#endif
+        {
             if (p->pki_encrypted == true) {
                 // Client specifically requested PKI encryption
                 return meshtastic_Routing_Error_PKI_FAILED;
             }
+            const bool useAead = channels.isAEADEnabled(chIndex);
+            if (useAead && numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_AEAD_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
+                return meshtastic_Routing_Error_TOO_LARGE;
+
             hash = channels.setActiveByIndex(chIndex);
 
             // Now that we are encrypting the packet channel should be the hash (no longer the index)
             p->channel = hash;
-            if (hash < 0) {
-                // No suitable channel could be found for
+            if (hash < 0)
                 return meshtastic_Routing_Error_NO_CHANNEL;
-            }
-            crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
-            memcpy(p->encrypted.bytes, bytes, numbytes);
-        }
-#else
-        if (p->pki_encrypted == true) {
-            // Client specifically requested PKI encryption
-            return meshtastic_Routing_Error_PKI_FAILED;
-        }
-        hash = channels.setActiveByIndex(chIndex);
 
-        // Now that we are encrypting the packet channel should be the hash (no longer the index)
-        p->channel = hash;
-        if (hash < 0) {
-            // No suitable channel could be found for
-            return meshtastic_Routing_Error_NO_CHANNEL;
+            if (useAead) {
+                // AEAD (AES-CCM) authenticated encryption path
+                CryptoKey k = channels.getKey(chIndex);
+                if (!crypto->encryptPacketCCM(k, getFrom(p), p->to, p->id, numbytes, bytes, p->encrypted.bytes)) {
+                    LOG_ERROR("AEAD encryption failed for ch %d", chIndex);
+                    return meshtastic_Routing_Error_BAD_REQUEST;
+                }
+                numbytes += MESHTASTIC_AEAD_OVERHEAD;
+            } else {
+                // Standard AES-CTR encryption path
+                crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
+                memcpy(p->encrypted.bytes, bytes, numbytes);
+            }
         }
-        crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
-        memcpy(p->encrypted.bytes, bytes, numbytes);
-#endif
 
         // Copy back into the packet and set the variant type
         p->encrypted.size = numbytes;
@@ -1387,11 +1641,10 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
             printPacket("handleReceived(REMOTE)", p);
 
 #if MESHTASTIC_PREHOP_DROP
-        // Pre-hop firmware drop, post-decode half: the bitfield that proves the origin populated hop_start is
-        // encrypted under the channel key, so it can only be evaluated now that the packet is decoded. A packet
-        // whose hop_start is still missing/unknown comes from pre-hop firmware - keep it out of module
-        // processing, admin handling, phone delivery, MQTT and rebroadcast. Local-origin packets are exempt.
-        if (!isFromUs(p) && classifyHopStart(*p) != HopStartStatus::VALID) {
+        // Pre-hop firmware drop, post-decode half: a packet whose hop_start is still missing/unknown comes
+        // from pre-hop firmware - keep it out of module processing, admin handling, phone delivery, MQTT
+        // and rebroadcast.
+        if (shouldSkipHandleForPostDecodeHop(*p)) {
             logHopStartDrop(*p, "post-decode pre-hop drop");
             cancelSending(p->from, p->id);
             skipHandle = true;
@@ -1436,6 +1689,26 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
             cancelSending(p->from, p->id);
             skipHandle = true;
         }
+
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
+        // Discard coordinate-bearing packets that arrive on the event ("everyone")
+        // channel: don't process, store in NodeDB, or rebroadcast them.
+        if (!skipHandle && isBlockedEventCoordinatePacket(p)) {
+            // A position request addressed to us is still answered, on our position channel at that
+            // channel's precision, so "request position" from a node that only shares the event channel
+            // with us resolves where positions actually live. The requester's own coordinates are
+            // still dropped: not stored, not forwarded to the phone, not relayed, not published.
+            // Builds without the position module (MESHTASTIC_EXCLUDE_GPS, e.g. repeaters) have nothing
+            // to answer with, and neither the symbol nor the global exists to link against.
+#if !MESHTASTIC_EXCLUDE_GPS
+            if (isEventChannelPositionRequestForUs(p) && positionModule)
+                positionModule->replyOnPositionChannel(*p);
+#endif
+            LOG_DEBUG("Drop coordinate packet on event (everyone) channel");
+            cancelSending(p->from, p->id);
+            skipHandle = true;
+        }
+#endif
     } else {
         printPacket("packet decoding failed or skipped (no PSK?)", p);
     }
@@ -1443,20 +1716,25 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
     // call modules here
     // If this could be a spoofed packet, don't let the modules see it.
     if (!skipHandle) {
-        MeshModule::callModules(*p, src);
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+        // Modules get the packet read-only; traceroute is the one payload a relay rewrites, so the hop is added here
+        // first. Our own loopback is left alone, as callModules() never showed it to the module.
+        if (traceRouteModule && src != RX_SRC_LOCAL)
+            traceRouteModule->updateRoute(*p);
+#endif
+        {
+            // RoutingModule queues the relay from here; it forwards p_encrypted's payload rather than re-encoding p
+            ReceivedFrameScope frame(*this, p_encrypted);
+            MeshModule::callModules(*p, src);
+        }
 
 #if !MESHTASTIC_EXCLUDE_MQTT
         if (p_encrypted == nullptr) {
             LOG_WARN("p_encrypted null, skip MQTT publish");
         } else {
-            // Mark as pki_encrypted if it is not yet decoded and MQTT encryption is also enabled, hash matches and it's a DM not
-            // to us (because we would be able to decrypt it)
-            if (decodedState == DecodeState::DECODE_OPAQUE && moduleConfig.mqtt.encryption_enabled && p->channel == 0x00 &&
-                !isBroadcast(p->to) && !isToUs(p))
-                p_encrypted->pki_encrypted = true;
-            // After potentially altering it, publish received message to MQTT if we're not the original transmitter of the packet
-            if ((decodedState == DecodeState::DECODE_SUCCESS || p_encrypted->pki_encrypted) && moduleConfig.mqtt.enabled &&
-                !isFromUs(p) && mqtt) {
+            // Publish received message to MQTT if we're not the original transmitter of the packet. PKI DMs we can't
+            // decrypt never get here; perhapsUplinkOpaquePki() publishes those.
+            if (decodedState == DecodeState::DECODE_SUCCESS && moduleConfig.mqtt.enabled && !isFromUs(p) && mqtt) {
                 if (decodedState == DecodeState::DECODE_SUCCESS && p->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP &&
                     moduleConfig.mqtt.encryption_enabled) {
                     // For TRACEROUTE_APP packets release the original encrypted packet and encrypt a new from the changed packet
@@ -1486,7 +1764,36 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 #endif
     }
 
+    // After the modules, which may have just admitted the sender. Every decoded radio packet is a hear, also
+    // one skipped above (a disabled module, a filtered port): RoutingModule only records those it delivers.
+    if (src == RX_SRC_RADIO && decodedState == DecodeState::DECODE_SUCCESS && nodeDB)
+        nodeDB->noteRfHear(*p);
+
     packetPool.release(p_encrypted); // Release the encrypted packet (release() handles nullptr)
+}
+
+void Router::perhapsUplinkOpaquePki(meshtastic_MeshPacket *p)
+{
+#if !MESHTASTIC_EXCLUDE_MQTT
+    // Only a PKI-shaped DM between two other nodes: a DM to us would have decrypted, and a still-encrypted
+    // packet is publishable only with MQTT encryption enabled.
+    if (!mqtt || !moduleConfig.mqtt.enabled || !moduleConfig.mqtt.encryption_enabled || p->via_mqtt || p->channel != 0 ||
+        p->id == 0 || isBroadcast(p->to) || isToUs(p) || isFromUs(p))
+        return;
+
+    for (const auto &seen : opaqueUplinkSeen) {
+        if (seen.from == p->from && seen.id == p->id)
+            return;
+    }
+    opaqueUplinkSeen[opaqueUplinkNext] = {p->from, p->id};
+    opaqueUplinkNext = (opaqueUplinkNext + 1) % opaqueUplinkCapacity;
+
+    p->pki_encrypted = true;
+    stampRxTime(p);
+    mqtt->onSend(*p, *p, 0);
+#else
+    (void)p;
+#endif
 }
 
 void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
@@ -1499,6 +1806,33 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         LOG_TRACE("%s", MeshPacketSerializer::JsonSerializeEncrypted(p).c_str());
     }
 #endif
+    // Transparent mode: hand every LoRa frame to the client untouched - no filtering, decryption, history,
+    // modules or relay. Non-LoRa ingress (MQTT, UDP) has no client to go to in this mode.
+    if (config.lora.transparent_mode) {
+        if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && service) {
+            service->handleTransparentFromRadio(p);
+        } else {
+            packetPool.release(p);
+        }
+        return;
+    }
+
+#if ARCH_PORTDUINO
+    // Testing knob: drop frames transmitted by a listed relay byte before dedup, so the same packet
+    // relayed by another node still arrives.
+    if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && p->relay_node != NO_RELAY_NODE &&
+        !portduino_config.ignore_relay_nodes.empty()) {
+        const auto lowByteMatches = [&](uint32_t num) { return nodeDB->getLastByteOfNodeNum(num) == p->relay_node; };
+        if (std::find_if(portduino_config.ignore_relay_nodes.begin(), portduino_config.ignore_relay_nodes.end(),
+                         lowByteMatches) != portduino_config.ignore_relay_nodes.end()) {
+            clearRoutingAuthCache();
+            LOG_DEBUG("Ignore relay, frame from 0x%08x relayed by 0x%x", p->from, p->relay_node);
+            packetPool.release(p);
+            return;
+        }
+    }
+#endif
+
     // assert(radioConfig.has_preferences);
     if (is_in_repeated(config.lora.ignore_incoming, p->from)) {
         clearRoutingAuthCache();
@@ -1545,7 +1879,14 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         return;
     }
     if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY) {
+        // A packet we originated but cannot decrypt (a PKI DM we sent, overheard being rebroadcast)
+        // is opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit
+        // ACK that marks a DM "Delivered to mesh" never fires. The ACK is header-only (from/id), so
+        // generate it here from the still-encrypted packet before opaque relay.
+        if (isFromUs(p))
+            perhapsGenerateImplicitAckForOwnOverheard(p);
         relayOpaquePacket(p);
+        perhapsUplinkOpaquePki(p);
         packetPool.release(p);
         return;
     }
@@ -1553,6 +1894,15 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
     if (shouldFilterReceived(p)) {
         clearRoutingAuthCache();
         LOG_DEBUG("Incoming msg filtered from 0x%08x", p->from);
+        packetPool.release(p);
+        return;
+    }
+
+    // Echoes of packets we sent are in PacketHistory, so the filter above consumed them (implicit ACK,
+    // dupe). Our number on anything else is not new inbound traffic: keep it from modules and the phone.
+    if (isFromUs(p)) {
+        clearRoutingAuthCache();
+        LOG_DEBUG("Drop received packet 0x%08x with our own node number", p->id);
         packetPool.release(p);
         return;
     }

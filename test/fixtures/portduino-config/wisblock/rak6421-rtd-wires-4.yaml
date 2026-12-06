@@ -1,0 +1,10 @@
+# CLEAN. A RAK12022 in IO extension slot 2 with its jumpers set for a 4-wire probe, given in the
+# placement. Expect Wires: 4 on the MAX31865 next to its spidev0.1 and DRDY on GPIO18.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300
+    IOExtSlot2: { Module: RAK12022, MAX31865: { Wires: 4 } }

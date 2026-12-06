@@ -131,7 +131,7 @@ static const uint8_t A0 = PIN_A0;
 #define PIN_SPI1_SCK PIN_EINK_SCLK
 
 // GPS pins
-// #define GPS_DEBUG
+// #define GPS_DEBUG 1
 #define GPS_L76K
 #define GPS_BAUDRATE 9600
 #define HAS_GPS 1
@@ -141,13 +141,13 @@ static const uint8_t A0 = PIN_A0;
 #define GPS_EN_ACTIVE 1
 #define PIN_GPS_STANDBY (32 + 13) // wakeup pin
 #define PIN_GPS_PPS (32 + 15)
-#define GPS_TX_PIN (32 + 10) // L76K module RX PIN
-#define GPS_RX_PIN (0 + 29)  // L76K module TX PIN
+#define GPS_TX_PIN (0 + 29)  // MCU TX -> L76K module RX PIN
+#define GPS_RX_PIN (32 + 10) // MCU RX <- L76K module TX PIN
 
 #define GPS_THREAD_INTERVAL 50
 
-#define PIN_SERIAL1_RX GPS_TX_PIN
-#define PIN_SERIAL1_TX GPS_RX_PIN
+#define PIN_SERIAL1_RX GPS_RX_PIN
+#define PIN_SERIAL1_TX GPS_TX_PIN
 
 // SPI Interfaces
 #define SPI_INTERFACES_COUNT 2

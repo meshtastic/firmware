@@ -9,12 +9,17 @@ This directory contains C++ unit tests that run on the host machine via Platform
 ```bash
 ./bin/run-tests.sh                          # all suites
 ./bin/run-tests.sh -f test_traffic_management  # single suite
-./bin/run-tests.sh -f test_traffic_management > /tmp/test_out.txt 2>&1; tail -5 /tmp/test_out.txt
+./bin/run-tests.sh -f test_traffic_management --quiet   # prints only the RESULT: line - the mode for tool calls
+./bin/run-tests.sh --status                 # a run in progress? else the last verdict, marked STALE if the tree changed since
+./bin/run-tests.sh --wait                   # attach to the run in progress; exits with its verdict
+./bin/run-tests.sh --abort                  # stop it (the whole build tree); its log is kept
 ```
 
-Exit codes: 0 = GREEN, 1 = RED, 2 = AMBER, 3 = FILTERED.
+Exit codes: 0 = GREEN, 1 = RED, 2 = AMBER, 3 = FILTERED, 4 = BUSY (a run is already in progress; nothing started), 5 = ABORTED, 6 = UNSUPPORTED host.
 
-**The harness is Linux-only, by choice.** `bin/run-tests.sh` and the per-suite isolation it drives need bash 4+ and GNU coreutils/find (`find -printf`, `md5sum`), and the script refuses to start anywhere else rather than degrade quietly - a shared-state check that silently mis-hashes a sandbox still prints a verdict, and that verdict would be worthless. The `native-macos` PlatformIO env is a **build** target for `meshtasticd`, not a test host; the isolation wrapper is registered for `env:native` and `env:coverage` only. On macOS or Windows, run the suite in a container: `./bin/test-native-docker.sh`.
+**The `RESULT:` line is the only verdict.** pio prints `[PASSED]` per suite and `N succeeded` per invocation long before the wrapper has decided anything, so a captured output file looks green within the first minute; grade on the final `RESULT:` line and nothing else. One run at a time per checkout: a second invocation is refused with `BUSY` rather than started, because two `pio` jobs share `.pio/build/` and wipe each other's objects. Never look for a run with `pgrep` - ask `--status`. The last verdict and its log live in `.pio/runtests/`; an interrupted run records `ABORTED`, not nothing.
+
+**The harness is Linux-only, by choice.** `bin/run-tests.sh` and the per-suite isolation it drives need bash 4+ and GNU coreutils/find (`find -printf`, `md5sum`), and the script refuses to start anywhere else rather than degrade quietly - a shared-state check that silently mis-hashes a sandbox still prints a verdict, and that verdict would be worthless. The `native-macos` PlatformIO env is a **build** target for `meshtasticd`, not a test host; the isolation wrapper is registered for `env:native` and `env:coverage` only. On Windows, `bin\run-tests.cmd <same args>` forwards into WSL with the exit code passed through; on macOS, or without WSL, run the suite in a container: `./bin/test-native-docker.sh`.
 
 **`-f` is not a gate.** A filtered run can pass while a full run fails, because filtering removes the suites that _create_ the state a later suite trips over. Iterate with `-f`; gate on a full run.
 
@@ -32,6 +37,8 @@ Exit codes: 0 = GREEN, 1 = RED, 2 = AMBER, 3 = FILTERED.
 Randomisation costs one `pio` invocation per suite (about 4.7s each), because PlatformIO orders suites by its own directory walk and `-f` only selects.
 
 > **Copilot interface note:** When running tests via the Copilot chat interface, edits made through the chat may not be reflected in the on-disk files that the test binary reads. If tests pass in chat but fail locally (or vice versa), verify the files on disk match what you expect before trusting the result. Always confirm with a local terminal run.
+
+**Never add `--without-building` to a test run.** PlatformIO links every native test program to the single `$BUILD_DIR/$PROGNAME` path and attributes Unity output by text alone, so a run that only builds beforehand executes whichever suite was linked last under _every_ suite's name - all reporting PASSED. Build once with `--without-testing` to warm the shared src objects if you like; the run itself must still build. `bin/check-test-attribution.py` grades the JUnit reports for exactly this and is wired into both `bin/run-tests.sh` (RED) and CI.
 
 **Raw `pio test` (no sanitizers, no verdict logic)** - use when you need to override the env or inspect verbose Unity output:
 
@@ -83,10 +90,10 @@ tail -15 /tmp/test_out.txt
 These wrappers are handy when local host dependencies are missing or when you want repeatable commands.
 
 ```bash
-# Run native tests in Docker (recommended on macOS / non-Linux hosts)
+# Run native tests in Docker through bin/run-tests.sh (recommended on macOS / non-Linux hosts)
 ./bin/test-native-docker.sh
 
-# Pass normal PlatformIO test args through to Dockerized test run
+# Pass run-tests.sh args through (-f filters, --quiet prints only the RESULT line)
 ./bin/test-native-docker.sh -f test_your_module
 
 # Force Docker image rebuild (after dependency changes)
@@ -108,7 +115,7 @@ pio run -e native && ./bin/test-simulator.sh
 Notes:
 
 - The repository script name is `./bin/test-simulator.sh` (there is no `test-native-simulator.sh`).
-- `./bin/test-native-docker.sh` is the closest match to CI behavior for native tests and avoids host package setup.
+- `./bin/test-native-docker.sh` is the closest match to CI behavior for native tests and avoids host package setup. Its verdict is the `RESULT:` line and exit code from `bin/run-tests.sh`.
 
 ### System Dependencies (Ubuntu/Debian)
 
@@ -117,7 +124,7 @@ The native build requires several system libraries. Install them all at once:
 ```bash
 sudo apt-get install -y \
   libbluetooth-dev libgpiod-dev libyaml-cpp-dev libjsoncpp-dev openssl libssl-dev \
-  libulfius-dev liborcania-dev libusb-1.0-0-dev libi2c-dev libuv1-dev
+  libulfius-dev liborcania-dev libusb-1.0-0-dev libi2c-dev libuv1-dev libavahi-client-dev
 ```
 
 See `.github/actions/setup-native/action.yml` for the canonical list.
@@ -467,8 +474,8 @@ Unity suite, because what it asserts - the exit status and printed report of
 `meshtasticd --check`, and the fact that a normal run still refuses a bad config - are
 properties of the process, not of a linkable function. Fixtures live in
 `test/fixtures/portduino-config/` (see the README there); CI runs it in
-`test_native.yml`. It is not counted in `native-suite-count`, which only tracks `test_*`
-directories.
+`test_native.yml`. It is not a `test_*` directory, so it sits outside the suite count the
+harness derives from `test/`.
 
 ```bash
 pio run -e native && ./bin/test-config-check.sh
@@ -476,10 +483,11 @@ pio run -e native && ./bin/test-config-check.sh
 
 ## Existing Test Suites
 
-**This table is a description, not an inventory.** The canonical suite total lives in
-`test/native-suite-count`, is machine-checked against `test/test_*` on every full run and in CI
-(`test_native.yml`), and is the only number that should be trusted or quoted. Entries below carry
-per-suite descriptions the count cannot; do not infer completeness from the row count.
+**This table is a description, not an inventory.** The canonical suite total is the number of
+`test_*` directories under `test/`, detected on the fly by `bin/run-tests.sh` on every full run
+and cross-checked against the suites that actually ran. That derived count is the only number
+that should be trusted or quoted. Entries below carry per-suite descriptions the count cannot;
+do not infer completeness from the row count.
 
 | Suite                        | Module Under Test             |
 | ---------------------------- | ----------------------------- |
@@ -489,7 +497,6 @@ per-suite descriptions the count cannot; do not infer completeness from the row 
 | `test_crypto`                | CryptoEngine                  |
 | `test_default`               | Default configuration helpers |
 | `test_hop_scaling`           | Hop scaling algorithm         |
-| `test_http_content_handler`  | HTTP handling                 |
 | `test_mac_from_string`       | MAC address parsing           |
 | `test_mesh_module`           | Module framework              |
 | `test_meshpacket_serializer` | Packet serialization          |
