@@ -1159,8 +1159,9 @@ bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
 
 // Stroke input (五笔画), in stroke mode (Alt+Space, handleInputModeKey): W E R S D (printed 1 to 5) type 横 竖 撇 点 折
 // and A (printed *) any stroke; the candidates show at the bottom of the screen. Space or Enter takes the first, Sym + 1
-// to 9 the others, Alt + left/right pages, backspace removes a stroke, a held backspace or Esc all of them. With no strokes
-// typed, keys other than the stroke keys type as usual (digits, punctuation, space)
+// to 9 the others, Z/X or Alt + left/right page (the T-Deck Pro's keyboard has no arrows), backspace removes a stroke, a
+// held backspace or Esc all of them. With no strokes typed, keys other than the stroke keys type as usual (digits,
+// punctuation, space)
 bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
 {
 #if HAS_STROKE_INPUT
@@ -1210,6 +1211,14 @@ bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
         }
         if (composing && c == ' ') {
             pickStrokeCandidate(0);
+            return true;
+        }
+        if (composing && (c == 'z' || c == 'x')) {
+            if (c == 'z')
+                SI::prevPage();
+            else
+                SI::nextPage();
+            freetextChanged();
             return true;
         }
         if (composing || (c >= 'a' && c <= 'z'))
