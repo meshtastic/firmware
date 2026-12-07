@@ -3233,10 +3233,13 @@ void menuHandler::batteryCalibrationMenu()
                 screen->runNow();
             }
         } else if (selected == Reset) {
+#if !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
             if (batteryCalibrationSampler) {
                 batteryCalibrationSampler->resetSamples();
-                batteryCalibrationModule->stopCalibration();
+                if (batteryCalibrationModule)
+                    batteryCalibrationModule->stopCalibration();
             }
+#endif
             config.power.ocv_count = 0;
             for (size_t i = 0; i < NUM_OCV_POINTS; ++i) {
                 config.power.ocv[i] = 0;
@@ -3284,10 +3287,8 @@ void menuHandler::batteryCalibrationConfirmMenu()
             if (batteryCalibrationModule) {
                 batteryCalibrationModule->startCalibration();
                 IF_SCREEN(screen->showSimpleBanner(
-             
+
                     "Calibration started.\nUse device as normal.\nDo not charge until battery dies.", 5000));
-            } else if (batteryCalibrationSampler) {
-                batteryCalibrationSampler->resetSamples();
             }
         } else {
             menuHandler::menuQueue = menuHandler::BatteryCalibrationMenu;

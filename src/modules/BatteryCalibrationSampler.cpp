@@ -2,7 +2,7 @@
 #include "configuration.h"
 #include "modules/BatteryCalibrationModule.h"
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
 
 #include "Power.h"
 #include "mesh/NodeDB.h"

@@ -2,7 +2,7 @@
 
 #include "configuration.h"
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
 
 #include "concurrency/OSThread.h"
 

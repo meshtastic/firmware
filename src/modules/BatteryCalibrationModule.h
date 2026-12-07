@@ -14,7 +14,7 @@ class BatteryCalibrationModule : public SinglePortModule
     bool persistCalibrationOcv();
     void handleSampleUpdate();
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
     bool wantUIFrame() override { return true; }
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y) override;
 #endif
@@ -27,7 +27,7 @@ class BatteryCalibrationModule : public SinglePortModule
     bool calibrationActive = false;
     bool calibrationOcvValid = false;
     uint16_t calibrationOcv[NUM_OCV_POINTS]{};
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
     void computeGraphBounds(OLEDDisplay *display, int16_t x, int16_t y, int16_t &graphX, int16_t &graphY, int16_t &graphW,
                             int16_t &graphH);
     void drawBatteryGraph(OLEDDisplay *display, int16_t graphX, int16_t graphY, int16_t graphW, int16_t graphH,

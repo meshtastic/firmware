@@ -11,7 +11,7 @@ BatteryCalibrationModule::BatteryCalibrationModule() : SinglePortModule("battery
     batteryCalibrationModule = this;
 }
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
 void BatteryCalibrationModule::startCalibration()
 {
     calibrationActive = true;
@@ -46,7 +46,7 @@ bool BatteryCalibrationModule::persistCalibrationOcv()
     return true;
 }
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
 void BatteryCalibrationModule::handleSampleUpdate()
 {
     if (!calibrationActive) {
@@ -64,7 +64,7 @@ ProcessMessage BatteryCalibrationModule::handleReceived(const meshtastic_MeshPac
     return ProcessMessage::CONTINUE;
 }
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
 // Plausibility bounds for a calibrated per-cell curve. A run that never discharged, or one taken
 // across a charger reconnect, produces a table that would read worse than the variant default.
 static constexpr uint16_t kMinPerCellMv = 2000;
@@ -171,7 +171,7 @@ bool BatteryCalibrationModule::computeOcvFromSamples(uint16_t *, size_t)
 }
 #endif
 
-#if HAS_SCREEN
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
 void BatteryCalibrationModule::computeGraphBounds(OLEDDisplay *display, int16_t x, int16_t y, int16_t &graphX, int16_t &graphY,
                                                   int16_t &graphW, int16_t &graphH)
 {
