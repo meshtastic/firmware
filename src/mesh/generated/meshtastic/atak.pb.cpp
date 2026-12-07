@@ -63,6 +63,9 @@ PB_BIND(meshtastic_TAKEnvironment, meshtastic_TAKEnvironment, AUTO)
 PB_BIND(meshtastic_SensorFov, meshtastic_SensorFov, AUTO)
 
 
+PB_BIND(meshtastic_TAKDetection, meshtastic_TAKDetection, AUTO)
+
+
 PB_BIND(meshtastic_TakTalkMessage, meshtastic_TakTalkMessage, AUTO)
 
 
@@ -82,6 +85,18 @@ PB_BIND(meshtastic_Marti, meshtastic_Marti, AUTO)
 
 
 PB_BIND(meshtastic_TAKPacketV2, meshtastic_TAKPacketV2, 2)
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
