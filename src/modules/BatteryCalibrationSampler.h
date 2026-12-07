@@ -14,7 +14,12 @@ class BatteryCalibrationSampler : private concurrency::OSThread
         uint32_t timestampMs;
     };
 
-    static constexpr uint16_t kMaxSamples = 1024;
+    // 4KB of BatterySample. Sized by what can be drawn and what the curve needs, not by how
+    // long a discharge runs: downsampleSamples() doubles the interval when full, so history is
+    // unbounded and this only sets resolution. 512 still exceeds the width of every panel but
+    // the largest eink, and the 11-point curve is extracted by interpolation across the whole
+    // run, so it is far more than that needs.
+    static constexpr uint16_t kMaxSamples = 512;
     static constexpr uint32_t kBaseSampleIntervalMs = 5000;
     BatteryCalibrationSampler();
 
