@@ -9,9 +9,11 @@
 #include "RadioInterface.h"
 #include "concurrency/OSThread.h"
 #include "meshtastic/admin.pb.h"
+#include "meshtastic/telemetry.pb.h"
 
 /** meshtasticd's radio for Lora.Module "transparent": another node's LoRa chip, reached over its client API while
- *  that node runs LoRaConfig.transparent_mode. Routing, encryption and airtime accounting all stay here. */
+ *  that node runs LoRaConfig.transparent_mode. Routing, encryption and airtime accounting stay here; the device's
+ *  own utilisation figures, polled from it, take precedence while fresh. */
 class TransparentRadio : public RadioInterface, protected concurrency::OSThread
 {
   public:
@@ -62,6 +64,8 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     static constexpr size_t FRAME_HEADER_LEN = 4;
     static constexpr uint32_t BOOT_TEXT_BYTES = 64;      // plain text on a Ready link: the device rebooted
     static constexpr uint32_t BOOT_TEXT_QUIET_MS = 2000; // let a `rebooted` frame that follows the text win
+    // The device's own airtime figures see what ours cannot: failed receptions and frames it refused.
+    static constexpr uint32_t STATS_POLL_INTERVAL_MS = 60 * 1000;
 
     void setState(State next);
     void startHandshake();
@@ -73,10 +77,14 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     void parseByte(uint8_t c);
     void handleFromRadio();
     void handleAdminReply(const meshtastic_MeshPacket &p);
+    void handleDeviceTelemetry(const meshtastic_MeshPacket &p);
+    bool requestDeviceStats();
     void notifyRefusal(const char *difference);
     void pushConfig();
     meshtastic_Config_LoRaConfig desiredLoraConfig() const;
     bool sendAdmin(const meshtastic_AdminMessage &msg, bool wantResponse, PacketId *idOut = nullptr);
+    bool sendToDevice(meshtastic_PortNum port, const pb_msgdesc_t *fields, const void *msg, bool wantResponse,
+                      PacketId *idOut = nullptr);
     bool sendHeartbeat();
     bool writeToRadio();
     bool forward(const meshtastic_MeshPacket *p);
@@ -100,6 +108,7 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     uint32_t reconnectIntervalMs = RECONNECT_MIN_MS;
     uint32_t stateSinceMs = 0;
     uint32_t lastWriteMs = 0;
+    uint32_t lastStatsPollMs = 0; // also set on reaching Ready, so the first poll waits one interval
 
     NodeNum deviceNodeNum = 0;
     uint32_t deviceRebootCount = 0; // MyNodeInfo.reboot_count at the handshake
@@ -113,12 +122,12 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     bool refusalNotified = false; // one client notification per config change, not one per timed retry
     int32_t deviceQueueFree = -1; // unknown until the device reports a QueueStatus
 
-    uint8_t rxBuf[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE];
+    uint8_t rxBuf[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE] = {};
     size_t rxPtr = 0;
     uint32_t bootTextBytes = 0; // bytes outside any frame since the last decoded one, while Ready
     uint32_t bootTextAtMs = 0;  // when the last of them arrived
     uint32_t lastRxMs = 0;      // when the last byte was read
-    uint8_t txFrame[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE];
+    uint8_t txFrame[FRAME_HEADER_LEN + MAX_TO_FROM_RADIO_SIZE] = {};
     meshtastic_FromRadio fromRadio = meshtastic_FromRadio_init_zero;
     meshtastic_ToRadio toRadio = meshtastic_ToRadio_init_zero;
 };
