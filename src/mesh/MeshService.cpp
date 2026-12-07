@@ -696,7 +696,7 @@ bool MeshService::isToPhoneQueueEmpty()
 
 bool MeshService::hasToPhoneRoomForTelemetry()
 {
-    return toPhoneQueue.numFree() > 1;
+    return toPhoneQueue.numUsed() < TOPHONE_TELEMETRY_MAX_QUEUED;
 }
 
 uint32_t MeshService::GetTimeSinceMeshPacket(const meshtastic_MeshPacket *mp)
