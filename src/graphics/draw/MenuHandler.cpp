@@ -3248,7 +3248,7 @@ void menuHandler::batteryCalibrationMenu()
                 nodeDB->saveToDisk(SEGMENT_CONFIG);
             }
             IF_SCREEN(screen->showSimpleBanner("OCV array reset.\nRebooting...", 2000));
-            rebootAtMsec = (millis() + DEFAULT_REBOOT_SECONDS * 1000);
+            rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
             screen->runNow();
         } else if (selected == Apply) {
             if (batteryCalibrationModule && batteryCalibrationModule->isCalibrationActive()) {
