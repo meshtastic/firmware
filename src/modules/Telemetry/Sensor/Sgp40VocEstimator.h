@@ -46,6 +46,11 @@ class Sgp40VocEstimator
     bool update(uint16_t sraw, uint32_t elapsedMs, uint16_t *vocIndexOut);
 
     bool conditioned() const { return conditionedMs >= CONDITIONING_MS; }
+
+    /// The learned baseline, for Sensirion's resume after a short interruption. False until conditioned.
+    bool getState(float *mean, float *stdDev);
+    /// Resume a baseline saved moments ago (a controlled reboot); skips conditioning.
+    bool resume(float mean, float stdDev);
     uint32_t conditionedForMs() const { return conditionedMs; }
     void reset();
 

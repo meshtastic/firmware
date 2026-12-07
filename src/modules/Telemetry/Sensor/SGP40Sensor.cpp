@@ -3,9 +3,12 @@
 #if !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR && __has_include(<SensirionI2CSgp40.h>)
 
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
+#include "FSCommon.h"
 #include "SGP40Sensor.h"
+#include "SafeFile.h"
 #include "UptimeClock.h"
 #include "mesh/Throttle.h"
+#include "sleep.h"
 
 // Drop the published index if sampling stalls, rather than freezing a stale baseline on the wire.
 #define SGP40_SAMPLE_FRESH_MS (6 * Sgp40VocEstimator::SAMPLE_INTERVAL_MS)
@@ -38,6 +41,8 @@ bool SGP40Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
     status = 1;
     LOG_INFO("%s Enabled", sensorName);
+    loadState();
+    rebootObserver.observe(&notifyReboot);
 
     initI2CSensor();
     return true;
@@ -80,6 +85,49 @@ bool SGP40Sensor::getMetrics(meshtastic_Telemetry *measurement)
 
     LOG_DEBUG("Got %s reading: voc_idx=%u", sensorName, lastVocIndex);
     return true;
+}
+
+namespace
+{
+struct Sgp40State {
+    uint32_t magic;
+    float mean;
+    float stdDev;
+};
+constexpr uint32_t SGP40_STATE_MAGIC = 0x53475034; // "SGP4"
+} // namespace
+
+void SGP40Sensor::loadState()
+{
+#ifdef FSCom
+    Sgp40State state = {};
+    bool haveBlob = false;
+    spiLock->lock();
+    auto file = FSCom.open(stateFileName, FILE_O_READ);
+    if (file) {
+        haveBlob = file.read((uint8_t *)&state, sizeof(state)) == sizeof(state);
+        file.close();
+        FSCom.remove(stateFileName); // one use only: a later power cut must not resume it
+    }
+    spiLock->unlock();
+
+    if (haveBlob && state.magic == SGP40_STATE_MAGIC && estimator.resume(state.mean, state.stdDev))
+        LOG_INFO("%s VOC baseline resumed from before the reboot", sensorName);
+#endif
+}
+
+int SGP40Sensor::beforeReboot(void *)
+{
+#ifdef FSCom
+    Sgp40State state = {SGP40_STATE_MAGIC, 0, 0};
+    if (!estimator.getState(&state.mean, &state.stdDev))
+        return 0;
+    auto file = SafeFile(stateFileName, true);
+    file.write((uint8_t *)&state, sizeof(state));
+    if (!file.close())
+        LOG_WARN("Can't write %s state (File: %s)", sensorName, stateFileName);
+#endif
+    return 0;
 }
 
 #endif

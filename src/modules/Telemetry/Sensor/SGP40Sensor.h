@@ -3,6 +3,7 @@
 #if !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR && __has_include(<SensirionI2CSgp40.h>)
 
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
+#include "Observer.h"
 #include "Sgp40VocEstimator.h"
 #include "TelemetrySensor.h"
 #include <SensirionI2CSgp40.h>
@@ -23,6 +24,14 @@ class SGP40Sensor : public TelemetrySensor
     // device's own learned baseline, so a constant offset here largely cancels out.
     uint16_t compensationRh = 0x8000;
     uint16_t compensationT = 0x6666;
+
+    // Saved only on a controlled reboot and used once on the next boot, so a power cut or a long
+    // power-off never resumes a stale baseline (Sensirion allows resuming within 10 minutes).
+    static constexpr const char *stateFileName = "/prefs/sgp40.dat";
+    void loadState();
+    int beforeReboot(void *unused);
+    CallbackObserver<SGP40Sensor, void *> rebootObserver =
+        CallbackObserver<SGP40Sensor, void *>(this, &SGP40Sensor::beforeReboot);
 
   public:
     SGP40Sensor();

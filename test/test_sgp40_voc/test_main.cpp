@@ -155,6 +155,34 @@ void test_reset_rearms_the_gate()
     TEST_ASSERT_EQUAL_UINT32(0, est.conditionedForMs());
 }
 
+void test_saved_baseline_resumes_without_conditioning()
+{
+    Sgp40VocEstimator est;
+    float mean = 0, stdDev = 0;
+    TEST_ASSERT_FALSE(est.getState(&mean, &stdDev)); // nothing to save before conditioning
+    makeConditioned(est);
+    TEST_ASSERT_TRUE(est.getState(&mean, &stdDev));
+
+    // A fresh estimator, as after a reboot, publishes once past the algorithm's 45 s blackout.
+    Sgp40VocEstimator resumed;
+    TEST_ASSERT_TRUE(resumed.resume(mean, stdDev));
+    TEST_ASSERT_TRUE(resumed.conditioned());
+    uint16_t idx = 0;
+    bool published = resumed.update(STEADY_SRAW, 0, &idx);
+    for (int i = 0; i < 10 && !published; i++)
+        published = resumed.update(STEADY_SRAW, NOMINAL, &idx);
+    TEST_ASSERT_TRUE(published);
+    TEST_ASSERT_GREATER_THAN_UINT16(0, idx);
+}
+
+void test_resume_rejects_a_bad_state()
+{
+    Sgp40VocEstimator est;
+    TEST_ASSERT_FALSE(est.resume(NAN, 50.0f));
+    TEST_ASSERT_FALSE(est.resume(30000.0f, 0.0f));
+    TEST_ASSERT_FALSE(est.conditioned());
+}
+
 void test_compensation_ticks_defaults_and_range()
 {
     uint16_t rh = 0, t = 0;
@@ -208,6 +236,8 @@ void setup()
     RUN_TEST(test_a_short_dropped_read_does_not_reset);
     RUN_TEST(test_gap_inside_the_window_keeps_conditioning);
     RUN_TEST(test_reset_rearms_the_gate);
+    RUN_TEST(test_saved_baseline_resumes_without_conditioning);
+    RUN_TEST(test_resume_rejects_a_bad_state);
     RUN_TEST(test_compensation_ticks_defaults_and_range);
 
     exit(UNITY_END());

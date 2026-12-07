@@ -4,6 +4,24 @@
 
 #include <math.h>
 
+bool Sgp40VocEstimator::getState(float *mean, float *stdDev)
+{
+    if (!conditioned())
+        return false;
+    algorithm.get_states(*mean, *stdDev);
+    return isfinite(*mean) && isfinite(*stdDev);
+}
+
+bool Sgp40VocEstimator::resume(float mean, float stdDev)
+{
+    if (!isfinite(mean) || !isfinite(stdDev) || stdDev <= 0)
+        return false;
+    algorithm.set_states(mean, stdDev);
+    conditionedMs = CONDITIONING_MS;
+    sinceFedMs = 0;
+    return true;
+}
+
 void Sgp40VocEstimator::reset()
 {
     algorithm.reset();
