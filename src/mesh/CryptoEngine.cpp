@@ -293,7 +293,7 @@ bool CryptoEngine::ensurePkiKeys(meshtastic_Config_SecurityConfig &security, mes
  * @param bytesOut Output buffer to be populated with encrypted ciphertext.
  */
 bool CryptoEngine::encryptCurve25519(uint32_t toNode, uint32_t fromNode, meshtastic_NodeInfoLite_public_key_t remotePublic,
-                                     uint64_t packetNum, size_t numBytes, const uint8_t *bytes, uint8_t *bytesOut)
+                                     uint32_t packetId, size_t numBytes, const uint8_t *bytes, uint8_t *bytesOut)
 {
     uint8_t *auth;
     // The extra nonce must be unpredictable: use the hardware RNG, falling back to the
@@ -309,7 +309,7 @@ bool CryptoEngine::encryptCurve25519(uint32_t toNode, uint32_t fromNode, meshtas
     if (!setCryptoSharedSecret(remotePublic.bytes)) {
         return false;
     }
-    initNonce(fromNode, packetNum, extraNonceTmp);
+    initNonce(fromNode, packetId, extraNonceTmp);
 
     // Calculate the shared secret with the destination node and encrypt
     aes_ccm_ae(shared_key, 32, nonce, 8, bytes, numBytes, nullptr, 0, bytesOut, auth);
@@ -329,7 +329,7 @@ bool CryptoEngine::encryptCurve25519(uint32_t toNode, uint32_t fromNode, meshtas
  * @param bytes Buffer containing ciphertext input.
  * @param bytesOut Output buffer to be populated with decrypted plaintext.
  */
-bool CryptoEngine::decryptCurve25519(uint32_t fromNode, meshtastic_NodeInfoLite_public_key_t remotePublic, uint64_t packetNum,
+bool CryptoEngine::decryptCurve25519(uint32_t fromNode, meshtastic_NodeInfoLite_public_key_t remotePublic, uint32_t packetId,
                                      size_t numBytes, const uint8_t *bytes, uint8_t *bytesOut)
 {
     const uint8_t *auth = bytes + numBytes - 12; // set to last 8 bytes of text?
@@ -346,7 +346,7 @@ bool CryptoEngine::decryptCurve25519(uint32_t fromNode, meshtastic_NodeInfoLite_
         return false;
     }
 
-    initNonce(fromNode, packetNum, extraNonce);
+    initNonce(fromNode, packetId, extraNonce);
     return aes_ccm_ad(shared_key, 32, nonce, 8, bytes, numBytes - 12, nullptr, 0, auth, bytesOut);
 }
 
@@ -585,7 +585,7 @@ static void initAad(uint32_t fromNode, uint32_t toNode, uint8_t *aad)
     memcpy(aad + sizeof(uint32_t), &toNode, sizeof(uint32_t));
 }
 
-bool CryptoEngine::encryptPacketCCM(const CryptoKey &psk, uint32_t fromNode, uint32_t toNode, uint64_t packetId, size_t numBytes,
+bool CryptoEngine::encryptPacketCCM(const CryptoKey &psk, uint32_t fromNode, uint32_t toNode, uint32_t packetId, size_t numBytes,
                                     const uint8_t *plaintext, uint8_t *ciphertextWithTag)
 {
     // length is int8_t and the aes_ccm_* key length is size_t, so the -1 "invalid key"
@@ -602,7 +602,7 @@ bool CryptoEngine::encryptPacketCCM(const CryptoKey &psk, uint32_t fromNode, uin
                       ciphertextWithTag + numBytes) == 0;
 }
 
-bool CryptoEngine::decryptPacketCCM(const CryptoKey &psk, uint32_t fromNode, uint32_t toNode, uint64_t packetId,
+bool CryptoEngine::decryptPacketCCM(const CryptoKey &psk, uint32_t fromNode, uint32_t toNode, uint32_t packetId,
                                     size_t totalBytes, const uint8_t *ciphertextWithTag, uint8_t *plaintext)
 {
     if (psk.length <= 0) {
@@ -633,7 +633,7 @@ void CryptoEngine::setKey(const CryptoKey &k)
  *
  * @param bytes is updated in place
  */
-void CryptoEngine::encryptPacket(uint32_t fromNode, uint64_t packetId, size_t numBytes, uint8_t *bytes)
+void CryptoEngine::encryptPacket(uint32_t fromNode, uint32_t packetId, size_t numBytes, uint8_t *bytes)
 {
     if (key.length > 0) {
         initNonce(fromNode, packetId);
@@ -645,7 +645,7 @@ void CryptoEngine::encryptPacket(uint32_t fromNode, uint64_t packetId, size_t nu
     }
 }
 
-void CryptoEngine::decrypt(uint32_t fromNode, uint64_t packetId, size_t numBytes, uint8_t *bytes)
+void CryptoEngine::decrypt(uint32_t fromNode, uint32_t packetId, size_t numBytes, uint8_t *bytes)
 {
     // For CTR, the implementation is the same
     encryptPacket(fromNode, packetId, numBytes, bytes);
@@ -681,16 +681,29 @@ void CryptoEngine::encryptAESCtr(CryptoKey _key, uint8_t *_nonce, size_t numByte
 
 /**
  * Init our 128 bit nonce for a new packet
+ *
+ * 0            4            8            12           16
+ * +------------+------------+------------+------------+
+ * |  packetId  | extraNonce |  fromNode  |  counter   |
+ * +------------+------------+------------+------------+
+ *
+ * |<--- 13 bytes used for AES-CCM nonce ---->|
+ * |<-------- 16 bytes used for AES-CTR nonce -------->|
+ *
+ * extraNonce is non-zero only on the PKC path, which sends it in the clear beside the MAC;
+ * both channel paths, AES-CTR and the AES-CCM AEAD, leave it 0. counter is the AES-CTR block
+ * counter: it starts at 0 and encryptAESCtr's setCounterSize(4) makes it the only part CTR
+ * increments. AES-CCM takes the first 13 bytes, so it reads byte 12 as nonce, not as counter.
  */
-void CryptoEngine::initNonce(uint32_t fromNode, uint64_t packetId, uint32_t extraNonce)
+void CryptoEngine::initNonce(uint32_t fromNode, uint32_t packetId, uint32_t extraNonce)
 {
     memset(nonce, 0, sizeof(nonce));
 
     // use memcpy to avoid breaking strict-aliasing
-    memcpy(nonce, &packetId, sizeof(uint64_t));
-    memcpy(nonce + sizeof(uint64_t), &fromNode, sizeof(uint32_t));
+    memcpy(nonce, &packetId, sizeof(uint32_t));
     if (extraNonce)
         memcpy(nonce + sizeof(uint32_t), &extraNonce, sizeof(uint32_t));
+    memcpy(nonce + sizeof(uint32_t) * 2, &fromNode, sizeof(uint32_t));
 }
 #ifndef HAS_CUSTOM_CRYPTO_ENGINE
 CryptoEngine *crypto = new CryptoEngine;
