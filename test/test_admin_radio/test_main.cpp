@@ -2955,11 +2955,13 @@ void setup()
     RUN_TEST(test_presetForRegionSelection_firstNonUsSelectionKeepsCurrentPreset);
     RUN_TEST(test_presetForRegionSelection_respectsAPresetAlreadyChosen);
     RUN_TEST(test_presetForRegionSelection_ignoresNodesOnRawModemSettings);
+#endif
+
+    // Admin owner change announced past the routine NodeInfo throttle
     RUN_TEST(test_setOwner_announcesOnSave);
     RUN_TEST(test_setOwner_unchangedNameDoesNotAnnounce);
     RUN_TEST(test_setOwner_inTransaction_announcesOnceAtCommit);
     RUN_TEST(test_setOwner_abandonedTransaction_announcesOnRetire);
-#endif
 
     exit(UNITY_END());
 }
