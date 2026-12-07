@@ -640,24 +640,29 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
         entries.push_back(aqi);
 
         // === IAQ alert logic ===
-        // A step up in band bypasses the cooldown: a fast climb through two bands would
-        // otherwise show only the first banner and never reach the buzzer.
-        if (isLocalTelemetry && alertBand) {
-            const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
-            if (alertBand > lastAlertBand || cooledDown) {
-                LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg);
-                screen->showSimpleBanner(bannerMsg, 3000);
+        // Only our own reading may touch the alert state. In Mesh display mode this frame also
+        // draws remote nodes, and letting a remote one re-arm the ladder would replay the banner
+        // and buzzer for local air that has not recovered.
+        if (isLocalTelemetry) {
+            if (!alertBand) {
+                lastAlertBand = 0; // back under the threshold: re-arm escalation
+            } else {
+                // A step up in band bypasses the cooldown: a fast climb through two bands would
+                // otherwise show only the first banner and never reach the buzzer.
+                const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
+                if (alertBand > lastAlertBand || cooledDown) {
+                    LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg);
+                    screen->showSimpleBanner(bannerMsg, 3000);
 
-                // Only buzz if IAQ is over 200
-                if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute()) {
-                    playLongBeep();
+                    // Only buzz if IAQ is over 200
+                    if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute()) {
+                        playLongBeep();
+                    }
+
+                    lastAlertMs = Time::skipZero(Time::getMillis());
+                    lastAlertBand = alertBand;
                 }
-
-                lastAlertMs = Time::skipZero(Time::getMillis());
-                lastAlertBand = alertBand;
             }
-        } else if (!alertBand) {
-            lastAlertBand = 0; // back under the threshold: re-arm escalation
         }
     }
     if (m.voltage != 0 || m.current != 0)
