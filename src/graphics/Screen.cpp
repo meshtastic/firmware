@@ -53,8 +53,8 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #include "draw/NotificationRenderer.h"
 #include "draw/PowerBankPage.h"
 #include "draw/UIRenderer.h"
-#include "modules/BatteryCalibrationModule.h"
 #include "graphics/TFTColorRegions.h"
+#include "modules/BatteryCalibrationModule.h"
 #include "modules/CannedMessageModule.h"
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/EnvironmentTelemetry.h"
