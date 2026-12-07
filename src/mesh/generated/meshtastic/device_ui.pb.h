@@ -81,6 +81,15 @@ typedef enum _meshtastic_Language {
     meshtastic_Language_TRADITIONAL_CHINESE = 31
 } meshtastic_Language;
 
+typedef enum _meshtastic_DeviceUIConfig_KeyboardBacklightMode {
+    /* Off, until turned on from the keyboard or the menu. */
+    meshtastic_DeviceUIConfig_KeyboardBacklightMode_OFF = 0,
+    /* On while the screen is on. */
+    meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON = 1,
+    /* On at each key press, off again after a few seconds without one. */
+    meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING = 2
+} meshtastic_DeviceUIConfig_KeyboardBacklightMode;
+
 /* How the GPS coordinates are displayed on the OLED screen. */
 typedef enum _meshtastic_DeviceUIConfig_GpsCoordinateFormat {
     /* GPS coordinates are displayed in the normal decimal degrees format:
@@ -106,15 +115,6 @@ typedef enum _meshtastic_DeviceUIConfig_GpsCoordinateFormat {
  Described here: https://en.wikipedia.org/wiki/Maidenhead_Locator_System */
     meshtastic_DeviceUIConfig_GpsCoordinateFormat_MLS = 6
 } meshtastic_DeviceUIConfig_GpsCoordinateFormat;
-
-typedef enum _meshtastic_DeviceUIConfig_KeyboardBacklightMode {
-    /* Off, until turned on from the keyboard or the menu. */
-    meshtastic_DeviceUIConfig_KeyboardBacklightMode_OFF = 0,
-    /* On while the screen is on. */
-    meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON = 1,
-    /* On at each key press, off again after a few seconds without one. */
-    meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING = 2
-} meshtastic_DeviceUIConfig_KeyboardBacklightMode;
 
 /* Struct definitions */
 typedef struct _meshtastic_NodeFilter {
@@ -229,13 +229,13 @@ extern "C" {
 #define _meshtastic_Language_MAX meshtastic_Language_TRADITIONAL_CHINESE
 #define _meshtastic_Language_ARRAYSIZE ((meshtastic_Language)(meshtastic_Language_TRADITIONAL_CHINESE+1))
 
-#define _meshtastic_DeviceUIConfig_GpsCoordinateFormat_MIN meshtastic_DeviceUIConfig_GpsCoordinateFormat_DEC
-#define _meshtastic_DeviceUIConfig_GpsCoordinateFormat_MAX meshtastic_DeviceUIConfig_GpsCoordinateFormat_MLS
-#define _meshtastic_DeviceUIConfig_GpsCoordinateFormat_ARRAYSIZE ((meshtastic_DeviceUIConfig_GpsCoordinateFormat)(meshtastic_DeviceUIConfig_GpsCoordinateFormat_MLS+1))
-
 #define _meshtastic_DeviceUIConfig_KeyboardBacklightMode_MIN meshtastic_DeviceUIConfig_KeyboardBacklightMode_OFF
 #define _meshtastic_DeviceUIConfig_KeyboardBacklightMode_MAX meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING
 #define _meshtastic_DeviceUIConfig_KeyboardBacklightMode_ARRAYSIZE ((meshtastic_DeviceUIConfig_KeyboardBacklightMode)(meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING+1))
+
+#define _meshtastic_DeviceUIConfig_GpsCoordinateFormat_MIN meshtastic_DeviceUIConfig_GpsCoordinateFormat_DEC
+#define _meshtastic_DeviceUIConfig_GpsCoordinateFormat_MAX meshtastic_DeviceUIConfig_GpsCoordinateFormat_MLS
+#define _meshtastic_DeviceUIConfig_GpsCoordinateFormat_ARRAYSIZE ((meshtastic_DeviceUIConfig_GpsCoordinateFormat)(meshtastic_DeviceUIConfig_GpsCoordinateFormat_MLS+1))
 
 #define meshtastic_DeviceUIConfig_theme_ENUMTYPE meshtastic_Theme
 #define meshtastic_DeviceUIConfig_language_ENUMTYPE meshtastic_Language
