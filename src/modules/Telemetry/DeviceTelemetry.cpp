@@ -38,13 +38,14 @@ int32_t DeviceTelemetryModule::runOnce()
     } else if (service->hasToPhoneRoomForTelemetry()) {
         // Just send to phone when it's not our time to send to mesh yet
         // Only while the to-phone queue has room (a client is draining it)
-        sendTelemetry(NODENUM_BROADCAST, true);
-        // A second packet: it may not take the slot kept for mesh traffic either
-        if ((lastSentStatsToPhone == 0 || Throttle::hasElapsed(lastSentStatsToPhone, sendStatsToPhoneIntervalMs)) &&
-            service->hasToPhoneRoomForTelemetry()) {
+        // Local stats are due every 15 min and go first, so a queue that keeps only one slot for telemetry cannot
+        // starve them; the reading then waits a minute
+        if (lastSentStatsToPhone == 0 || Throttle::hasElapsed(lastSentStatsToPhone, sendStatsToPhoneIntervalMs)) {
             sendLocalStatsToPhone();
             lastSentStatsToPhone = Time::skipZero(Time::getMillis());
         }
+        if (service->hasToPhoneRoomForTelemetry())
+            sendTelemetry(NODENUM_BROADCAST, true);
     }
     return sendToPhoneIntervalMs;
 }
