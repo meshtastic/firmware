@@ -46,4 +46,7 @@ class MeshPacketQueue
 
     /* Attempt to find a packet from this queue. Return true if it was found. */
     bool find(const NodeNum from, const PacketId id);
+
+    /** Priority of the queued packet, or UNSET if it is not queued. */
+    meshtastic_MeshPacket_Priority getPriority(const NodeNum from, const PacketId id);
 };

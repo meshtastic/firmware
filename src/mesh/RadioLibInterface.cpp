@@ -387,6 +387,11 @@ bool RadioLibInterface::findInTxQueue(NodeNum from, PacketId id)
     return txQueue.find(from, id);
 }
 
+meshtastic_MeshPacket_Priority RadioLibInterface::getTxQueuePriority(NodeNum from, PacketId id)
+{
+    return txQueue.getPriority(from, id);
+}
+
 void RadioLibInterface::updateNoiseFloor()
 {
     // Only sample from idle receive mode. TX/RX-critical paths must return to radio work quickly.

@@ -745,6 +745,11 @@ bool Router::findInTxQueue(NodeNum from, PacketId id)
     return iface && iface->findInTxQueue(from, id);
 }
 
+meshtastic_MeshPacket_Priority Router::getTxQueuePriority(NodeNum from, PacketId id)
+{
+    return iface ? iface->getTxQueuePriority(from, id) : meshtastic_MeshPacket_Priority_UNSET;
+}
+
 /**
  * Every (non duplicate) packet this node receives will be passed through this method.  This allows subclasses to
  * update routing tables etc... based on what we overhear (even for messages not destined to our node)

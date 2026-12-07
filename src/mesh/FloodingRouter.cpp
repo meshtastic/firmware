@@ -153,7 +153,7 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
 
     // Only a duplicate of a packet we still have queued can cancel anything, or take a tracker slot
     if (roleAllowsCancelingDupe(p) && findInTxQueue(p->from, p->id)) {
-        if (favoriteMayHaveMissedBroadcast(p)) {
+        if (favoriteMayHaveMissedBroadcast(p) && isClientBaseFillInPriority(getTxQueuePriority(p->from, p->id))) {
             // The relayer we just heard may be out of our favorite's range, so fill in late instead of dropping
             if (iface)
                 iface->clampToLateRebroadcastWindow(getFrom(p), p->id);

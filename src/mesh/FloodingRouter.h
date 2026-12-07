@@ -76,6 +76,13 @@ class FloodingRouter : public Router
     // CLIENT_BASE: true while a favorited direct neighbor has not been heard relaying this broadcast itself
     bool favoriteMayHaveMissedBroadcast(const meshtastic_MeshPacket *p);
 
+    // CLIENT_BASE fills in only relays fixPriority() ranked HIGH from their decoded payload: text and admin.
+    // An undecodable relay ranks DEFAULT or RELIABLE, and a routing packet ranks ACK.
+    static constexpr bool isClientBaseFillInPriority(meshtastic_MeshPacket_Priority priority)
+    {
+        return priority >= meshtastic_MeshPacket_Priority_HIGH && priority < meshtastic_MeshPacket_Priority_ACK;
+    }
+
     // Return true if we are a rebroadcaster
     bool isRebroadcaster();
 };

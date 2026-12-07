@@ -150,6 +150,11 @@ bool SimRadio::findInTxQueue(NodeNum from, PacketId id)
     return txQueue.find(from, id);
 }
 
+meshtastic_MeshPacket_Priority SimRadio::getTxQueuePriority(NodeNum from, PacketId id)
+{
+    return txQueue.getPriority(from, id);
+}
+
 void SimRadio::onNotify(uint32_t notification)
 {
     switch (notification) {

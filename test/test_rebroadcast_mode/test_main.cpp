@@ -17,6 +17,11 @@
 //                      and on an upgraded copy. Re-encoding the decoded copy instead drops any field
 //                      this build does not know and changes the frame on the air, so the frames here
 //                      carry one: a relay that re-encodes fails on size and bytes.
+//   relay priority     priority is not carried over the air, so the relay copy ranks itself from the
+//                      payload it decoded, before the received ciphertext replaces it: a text frame
+//                      ranks HIGH, a frame we cannot read ranks DEFAULT. CLIENT_BASE fills in only
+//                      HIGH relays (FloodingRouter::isClientBaseFillInPriority, test_nexthop_routing),
+//                      so a relay ranked from its ciphertext would never be filled in.
 //
 // The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
@@ -393,6 +398,31 @@ void test_upgraded_copy_is_relayed_with_its_received_ciphertext(void)
     assertRelayedAsReceived(upgraded, pipelineRadio->lastSent());
 }
 
+// Mutation killed: dropping fixPriority() from Router::useReceivedPayload() ranks the relay from its
+// ciphertext in Router::send(), i.e. DEFAULT.
+void test_readable_text_relay_ranks_high(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    const meshtastic_MeshPacket received = makeChannelFrameWithUnknownField(REMOTE_NODE, NODENUM_BROADCAST, 0xADAF0003);
+
+    runPipelineIngress(received);
+    drainPhoneQueue();
+    assertRelayedAsReceived(received, pipelineRadio->lastSent());
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_Priority_HIGH, pipelineRadio->lastSent()->priority,
+                              "a text relay ranks HIGH from its decoded payload, though it goes out as ciphertext");
+}
+
+// Control for the case above: a frame on a channel we do not hold is relayed, but never ranks as text.
+void test_unreadable_relay_ranks_default(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    runPipelineIngress(makeUnknownChannelBroadcast(0xADAF0004));
+    drainPhoneQueue();
+    TEST_ASSERT_NOT_NULL_MESSAGE(pipelineRadio->lastSent(), "an unreadable broadcast is relayed in ALL");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_Priority_DEFAULT, pipelineRadio->lastSent()->priority,
+                              "a relay we cannot read ranks DEFAULT, below what CLIENT_BASE fills in");
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -410,6 +440,8 @@ void setup()
     RUN_TEST(test_relay_decision_ignores_signature_policy);
     RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
     RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
+    RUN_TEST(test_readable_text_relay_ranks_high);
+    RUN_TEST(test_unreadable_relay_ranks_default);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);

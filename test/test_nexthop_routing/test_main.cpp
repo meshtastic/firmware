@@ -2,7 +2,7 @@
 //   M1 - NodeDB::resolveLastByte / resolveUniqueLastByte (ambiguity-aware last-byte resolution)
 //   M2 - NextHopRouter::getNextHop strict-neighbor gate + Router::shouldDecrementHopLimit favorite check
 //   M3 - NextHopRouter route-health freshness / failure decay
-//   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in for favorited direct neighbors
+//   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in of text and admin for favorited direct neighbors
 // Also: perhapsRebroadcast() caches a relay's portnum in RepeatScalingModule only once the radio queue
 // takes the copy, so a declined relay cannot evict the cache entry of a packet still queued.
 //
@@ -275,6 +275,9 @@ class DupeQueueRadioInterface : public RadioInterface
     // The duplicate's packet is always queued here; perhapsCancelDupe() acts only on a queued one
     bool findInTxQueue(NodeNum, PacketId) override { return true; }
 
+    // A text relay by default, the class CLIENT_BASE fills in
+    meshtastic_MeshPacket_Priority getTxQueuePriority(NodeNum, PacketId) override { return queuedPriority; }
+
     void clampToLateRebroadcastWindow(NodeNum, PacketId) override { clampCount++; }
 
     uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
@@ -286,6 +289,7 @@ class DupeQueueRadioInterface : public RadioInterface
 
     uint32_t cancelCount = 0;
     uint32_t clampCount = 0;
+    meshtastic_MeshPacket_Priority queuedPriority = meshtastic_MeshPacket_Priority_HIGH;
 };
 
 class ReliableRouterTestShim : public ReliableRouter
@@ -835,6 +839,13 @@ void test_hoplimit_preserve_favorite_router_of_unknown_distance(void)
 // the favorite itself, resolved unambiguously from its last byte. Regressions guarded: favorites
 // silently starved of channel traffic again (fill-in lost), or every broadcast relayed even when
 // the favorite already has it (cancel lost), or the behavior leaking into other roles or DMs.
+//
+// The fill-in is also limited to relays the base could decode and that fixPriority() ranked HIGH
+// (text, admin) or ALERT. Filling in every broadcast - position, telemetry, NodeInfo, frames it
+// cannot read - made a CLIENT_BASE cost nearly as much airtime as a ROUTER_LATE. Priority is not
+// carried over the air; the relay copy gets it from its decoded payload (test_rebroadcast_mode
+// pins that). Regressions guarded: the fill-in widening back to every broadcast (the DEFAULT,
+// RESPONSE and ACK cases), or text losing it (the HIGH cases above).
 // ===========================================================================
 
 static constexpr NodeNum kFavoriteNeighbor = 0x000033CC; // last byte 0xCC
@@ -956,6 +967,50 @@ void test_clientBase_direct_message_keeps_cancel(void)
 
     TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
     TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+// The favorite may have missed the broadcast in every case below; only the queued relay's priority varies.
+static void expectClientBaseDupeOutcome(meshtastic_MeshPacket_Priority queued, bool fillsIn)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+    radio->queuedPriority = queued;
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(fillsIn ? 0 : 1, radio->cancelCount, fillsIn ? "kept to fill in" : "cancelled as a client");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(fillsIn ? 1 : 0, radio->clampCount, fillsIn ? "moved late" : "not moved late");
+}
+
+// Position, telemetry, NodeInfo, and any frame the base could not decrypt all rank DEFAULT.
+void test_clientBase_default_priority_relay_keeps_cancel(void)
+{
+    expectClientBaseDupeOutcome(meshtastic_MeshPacket_Priority_DEFAULT, false);
+}
+
+// The class just below HIGH: replies such as a NodeInfo or position answer.
+void test_clientBase_response_priority_relay_keeps_cancel(void)
+{
+    expectClientBaseDupeOutcome(meshtastic_MeshPacket_Priority_RESPONSE, false);
+}
+
+void test_clientBase_alert_priority_relay_fills_in(void)
+{
+    expectClientBaseDupeOutcome(meshtastic_MeshPacket_Priority_ALERT, true);
+}
+
+// Upper bound: a routing packet ranks above HIGH but is no fill-in.
+void test_clientBase_ack_priority_relay_keeps_cancel(void)
+{
+    expectClientBaseDupeOutcome(meshtastic_MeshPacket_Priority_ACK, false);
+}
+
+// The radio's default answer when the copy is not queued or the interface keeps no queue.
+void test_clientBase_unset_priority_relay_keeps_cancel(void)
+{
+    expectClientBaseDupeOutcome(meshtastic_MeshPacket_Priority_UNSET, false);
 }
 
 void test_client_role_ignores_favorite_neighbor(void)
@@ -1595,6 +1650,11 @@ void setup()
     RUN_TEST(test_clientBase_distant_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
+    RUN_TEST(test_clientBase_default_priority_relay_keeps_cancel);
+    RUN_TEST(test_clientBase_response_priority_relay_keeps_cancel);
+    RUN_TEST(test_clientBase_alert_priority_relay_fills_in);
+    RUN_TEST(test_clientBase_ack_priority_relay_keeps_cancel);
+    RUN_TEST(test_clientBase_unset_priority_relay_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
 
     int result = UNITY_END();

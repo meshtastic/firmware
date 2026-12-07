@@ -219,6 +219,12 @@ class RadioInterface
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) { return false; }
 
+    /** Priority of the packet waiting in the TxQueue, or UNSET if none is queued. */
+    virtual meshtastic_MeshPacket_Priority getTxQueuePriority(NodeNum from, PacketId id)
+    {
+        return meshtastic_MeshPacket_Priority_UNSET;
+    }
+
     // methods from radiohead
 
     /// Initialise the Driver transport hardware and software.

@@ -146,6 +146,12 @@ bool MeshPacketQueue::find(const NodeNum from, const PacketId id)
     return getPacketFromQueue(from, id) != NULL;
 }
 
+meshtastic_MeshPacket_Priority MeshPacketQueue::getPriority(const NodeNum from, const PacketId id)
+{
+    const meshtastic_MeshPacket *p = getPacketFromQueue(from, id);
+    return p ? p->priority : meshtastic_MeshPacket_Priority_UNSET;
+}
+
 /**
  * Attempt to find a lower-priority packet in the queue and replace it with the provided one.
  * @return True if the replacement succeeded, false otherwise

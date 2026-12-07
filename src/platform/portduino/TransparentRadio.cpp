@@ -132,6 +132,11 @@ bool TransparentRadio::findInTxQueue(NodeNum from, PacketId id)
     return txQueue.find(from, id);
 }
 
+meshtastic_MeshPacket_Priority TransparentRadio::getTxQueuePriority(NodeNum from, PacketId id)
+{
+    return txQueue.getPriority(from, id);
+}
+
 bool TransparentRadio::removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt)
 {
     meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, hop_limit_lt);
