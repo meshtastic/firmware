@@ -4,8 +4,8 @@
 
 #if HAS_SCREEN
 
+#include "Power.h"
 #include "mesh/NodeDB.h"
-#include "power.h"
 #include <Arduino.h>
 
 BatteryCalibrationSampler *batteryCalibrationSampler;

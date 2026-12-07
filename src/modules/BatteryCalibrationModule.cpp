@@ -1,7 +1,7 @@
 #include "BatteryCalibrationModule.h"
+#include "Power.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
-#include "power.h"
 #include <algorithm>
 
 BatteryCalibrationModule *batteryCalibrationModule;
@@ -65,6 +65,12 @@ ProcessMessage BatteryCalibrationModule::handleReceived(const meshtastic_MeshPac
 }
 
 #if HAS_SCREEN
+// Plausibility bounds for a calibrated per-cell curve. A run that never discharged, or one taken
+// across a charger reconnect, produces a table that would read worse than the variant default.
+static constexpr uint16_t kMinPerCellMv = 2000;
+static constexpr uint16_t kMaxPerCellMv = 4500;
+static constexpr uint16_t kMinSpanMv = 100;
+
 bool BatteryCalibrationModule::computeOcvFromSamples(uint16_t *ocvOut, size_t ocvCount)
 {
     const BatteryCalibrationSampler::BatterySample *samples = nullptr;
@@ -130,6 +136,32 @@ bool BatteryCalibrationModule::computeOcvFromSamples(uint16_t *ocvOut, size_t oc
             timeFraction * (static_cast<float>(nextSample->voltageMv) - static_cast<float>(prevSample->voltageMv));
         ocvOut[i] = static_cast<uint16_t>(voltage);
     }
+
+    // Samples are pack voltage; the table the percent lookup consults is per cell, since
+    // AnalogBatteryLevel divides by NUM_CELLS before comparing against it.
+    for (size_t i = 0; i < ocvCount; ++i) {
+        ocvOut[i] = static_cast<uint16_t>(ocvOut[i] / NUM_CELLS);
+    }
+
+    // The lookup divides by OCV[i - 1] - OCV[i]. Hand-authored tables are strictly decreasing so
+    // that is never zero; a sampled one has no such guarantee, and li-ion's discharge plateau
+    // makes equal neighbours likely across only 11 points.
+    for (size_t i = 1; i < ocvCount; ++i) {
+        if (ocvOut[i] >= ocvOut[i - 1]) {
+            if (ocvOut[i - 1] <= kMinPerCellMv) {
+                LOG_WARN("Calibration curve not monotonic above %umV per cell, discarding", kMinPerCellMv);
+                return false;
+            }
+            ocvOut[i] = static_cast<uint16_t>(ocvOut[i - 1] - 1);
+        }
+    }
+
+    const uint16_t span = static_cast<uint16_t>(ocvOut[0] - ocvOut[ocvCount - 1]);
+    if (ocvOut[0] > kMaxPerCellMv || ocvOut[ocvCount - 1] < kMinPerCellMv || span < kMinSpanMv) {
+        LOG_WARN("Calibration curve implausible per cell (%u..%umV), discarding", ocvOut[ocvCount - 1], ocvOut[0]);
+        return false;
+    }
+
     return true;
 }
 #else

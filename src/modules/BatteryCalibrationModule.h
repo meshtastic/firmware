@@ -1,8 +1,8 @@
 #pragma once
 
 #include "BatteryCalibrationSampler.h"
+#include "Power.h"
 #include "SinglePortModule.h"
-#include "power.h"
 
 class BatteryCalibrationModule : public SinglePortModule
 {
