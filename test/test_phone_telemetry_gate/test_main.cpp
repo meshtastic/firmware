@@ -8,6 +8,7 @@
 #include "MeshService.h"
 #include "TestUtil.h"
 #include "mesh-pb-constants.h"
+#include "platform/portduino/PortduinoGlue.h"
 #include <Arduino.h>
 #include <unity.h>
 
@@ -83,6 +84,35 @@ void test_undrained_queue_keeps_room_for_mesh_traffic()
     TEST_ASSERT_EQUAL_INT(meshPackets, positions);
 }
 
+// A to-phone queue no larger than the cap (Portduino's General.MaxMessageQueue) still keeps its last slot for mesh
+// traffic: a position received after the readings is queued, not dropped.
+void test_small_queue_keeps_last_slot_for_mesh_traffic()
+{
+    delete testService;
+    const int savedMax = portduino_config.maxtophone;
+    portduino_config.maxtophone = MeshService::TOPHONE_TELEMETRY_MAX_QUEUED;
+    testService = new MeshService();
+    portduino_config.maxtophone = savedMax;
+
+    int ownReadings = 0;
+    for (int module = 0; module < 4; module++) {
+        if (testService->hasToPhoneRoomForTelemetry()) {
+            queueForPhone(meshtastic_PortNum_TELEMETRY_APP);
+            ownReadings++;
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(MeshService::TOPHONE_TELEMETRY_MAX_QUEUED - 1, ownReadings);
+
+    queueForPhone(meshtastic_PortNum_POSITION_APP);
+    int positions = 0;
+    while (meshtastic_MeshPacket *p = testService->getForPhone()) {
+        if (p->decoded.portnum == meshtastic_PortNum_POSITION_APP)
+            positions++;
+        packetPool.release(p);
+    }
+    TEST_ASSERT_EQUAL_INT(1, positions);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -90,6 +120,7 @@ void setup()
     RUN_TEST(test_one_queued_packet_leaves_room);
     RUN_TEST(test_no_room_at_the_queued_cap);
     RUN_TEST(test_undrained_queue_keeps_room_for_mesh_traffic);
+    RUN_TEST(test_small_queue_keeps_last_slot_for_mesh_traffic);
     exit(UNITY_END());
 }
 
