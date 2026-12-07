@@ -119,6 +119,7 @@ class ScanI2C
         BMM350,
         LSM6DSOX,
         CW2217,
+        STS3X,
     } DeviceType;
 
     // typedef uint8_t DeviceAddress;

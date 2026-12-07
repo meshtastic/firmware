@@ -2,6 +2,7 @@
 #include "configuration.h"
 #include "detect/DS248XDetection.h"
 #include "detect/INA219Detection.h"
+#include "detect/STS3XDetection.h"
 #include "detect/ScanI2C.h"
 
 #if !MESHTASTIC_EXCLUDE_I2C
@@ -270,6 +271,21 @@ bool detectSHT21SerialNumber(TwoWire *i2cBus, uint8_t address)
     return crcSHT2X(&serialA[0], 1) == serialA[1] && crcSHT2X(&serialA[2], 1) == serialA[3] &&
            crcSHT2X(&serialA[4], 1) == serialA[5] && crcSHT2X(&serialA[6], 1) == serialA[7] &&
            crcSHT2X(&serialB[0], 2) == serialB[2] && crcSHT2X(&serialB[3], 2) == serialB[5];
+}
+
+static bool detectSTS3X(TwoWire *i2cBus, uint8_t address)
+{
+    i2cBus->beginTransmission(address);
+    i2cBus->write((uint8_t)0xF3); // read status register
+    i2cBus->write((uint8_t)0x2D);
+    if (i2cBus->endTransmission() != 0)
+        return false;
+    if (i2cBus->requestFrom(address, (uint8_t)3) != 3)
+        return false;
+    const uint8_t msb = i2cBus->read();
+    const uint8_t lsb = i2cBus->read();
+    const uint8_t crc = i2cBus->read();
+    return matchesSts3xStatusReply(msb, lsb, crc);
 }
 #endif
 
@@ -1247,13 +1263,20 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             }
 
             case ADS1X15_ADDR_ALT1:
-            case ADS1X15_ADDR_ALT2:
-            case ADS1X15_ADDR_ALT3: {
+            case ADS1X15_ADDR_ALT2:   // same as STS3X_ADDR
+            case ADS1X15_ADDR_ALT3: { // same as STS3X_ADDR_ALT
                 if (isAds1x15(addr)) {
                     type = ADS1X15_ALT;
                     logFoundDevice("ADS1X15_ALT", (uint8_t)addr.address);
                     break;
                 }
+#if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+                if ((addr.address == STS3X_ADDR || addr.address == STS3X_ADDR_ALT) &&
+                    detectSTS3X(i2cBus, (uint8_t)addr.address)) {
+                    type = STS3X;
+                    logFoundDevice("STS3x", (uint8_t)addr.address);
+                }
+#endif
                 break;
             }
 
