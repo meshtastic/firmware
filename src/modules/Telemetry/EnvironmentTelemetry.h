@@ -95,6 +95,11 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     bool shouldDisplayRemoteNode(NodeNum nodeNum) const;
 
     bool firstTime = 1;
+    // IAQ banner state. Members rather than a function-local static so the cooldown is
+    // reachable from a test and the band can gate escalation.
+    uint32_t lastAlertMs = 0;
+    uint8_t lastAlertBand = 0;
+    static constexpr uint32_t IAQ_ALERT_COOLDOWN_MS = 60 * 1000;
     bool immediateSendRequested = false;
     uint32_t immediateSendRequestedAtMs = 0;
     meshtastic_MeshPacket *lastMeasurementPacket;
