@@ -33,6 +33,9 @@ class Sgp40VocEstimator
     /// SENXXSensor encodes as SENXX_VOC_VALID_TIME. Past this the baseline is discarded.
     static constexpr uint32_t MAX_GAP_MS = 600 * 1000;
 
+    /// Sensirion: get_states() is only valid after 3 hours of continuous operation.
+    static constexpr uint32_t STATE_EXPORT_MS = 3 * 60 * 60 * 1000;
+
     Sgp40VocEstimator() : algorithm(static_cast<float>(SAMPLE_INTERVAL_MS) / 1000.0f) {}
 
     /**
@@ -47,7 +50,7 @@ class Sgp40VocEstimator
 
     bool conditioned() const { return conditionedMs >= CONDITIONING_MS; }
 
-    /// The learned baseline, for Sensirion's resume after a short interruption. False until conditioned.
+    /// The learned baseline, for Sensirion's resume after a short interruption. False until 3 hours in.
     bool getState(float *mean, float *stdDev);
     /// Resume a baseline saved moments ago (a controlled reboot); skips conditioning.
     bool resume(float mean, float stdDev);
@@ -61,7 +64,8 @@ class Sgp40VocEstimator
   private:
     VOCGasIndexAlgorithm algorithm;
     uint32_t conditionedMs = 0;
-    uint32_t sinceFedMs = 0; // time since the algorithm was last fed, across dropped reads
+    uint32_t continuousMs = 0; // operation since the last reset, capped at STATE_EXPORT_MS
+    uint32_t sinceFedMs = 0;   // time since the algorithm was last fed, across dropped reads
 };
 
 #endif

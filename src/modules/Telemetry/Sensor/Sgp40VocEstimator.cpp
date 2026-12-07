@@ -6,7 +6,7 @@
 
 bool Sgp40VocEstimator::getState(float *mean, float *stdDev)
 {
-    if (!conditioned())
+    if (continuousMs < STATE_EXPORT_MS)
         return false;
     algorithm.get_states(*mean, *stdDev);
     return isfinite(*mean) && isfinite(*stdDev);
@@ -18,6 +18,7 @@ bool Sgp40VocEstimator::resume(float mean, float stdDev)
         return false;
     algorithm.set_states(mean, stdDev);
     conditionedMs = CONDITIONING_MS;
+    continuousMs = STATE_EXPORT_MS; // the saved baseline already had its 3 hours
     sinceFedMs = 0;
     return true;
 }
@@ -26,6 +27,7 @@ void Sgp40VocEstimator::reset()
 {
     algorithm.reset();
     conditionedMs = 0;
+    continuousMs = 0;
     sinceFedMs = 0;
 }
 
@@ -48,6 +50,8 @@ bool Sgp40VocEstimator::update(uint16_t sraw, uint32_t elapsedMs, uint16_t *vocI
     // uptime; counting real elapsed time here would drift out of step with its blackout.
     if (conditionedMs < CONDITIONING_MS)
         conditionedMs += SAMPLE_INTERVAL_MS;
+    if (continuousMs < STATE_EXPORT_MS)
+        continuousMs += SAMPLE_INTERVAL_MS;
 
     // process() returns 0 through its 45s initial blackout; never publish that as an index.
     if (!conditioned() || index <= 0)

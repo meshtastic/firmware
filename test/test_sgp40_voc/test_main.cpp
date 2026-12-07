@@ -161,13 +161,17 @@ void test_saved_baseline_resumes_without_conditioning()
     float mean = 0, stdDev = 0;
     TEST_ASSERT_FALSE(est.getState(&mean, &stdDev)); // nothing to save before conditioning
     makeConditioned(est);
+    // Sensirion only allows exporting the state after 3 hours of continuous operation.
+    TEST_ASSERT_FALSE(est.getState(&mean, &stdDev));
+    uint16_t idx = 0;
+    for (uint32_t i = 0; i < Sgp40VocEstimator::STATE_EXPORT_MS / NOMINAL; i++)
+        est.update(STEADY_SRAW, NOMINAL, &idx);
     TEST_ASSERT_TRUE(est.getState(&mean, &stdDev));
 
     // A fresh estimator, as after a reboot, publishes once past the algorithm's 45 s blackout.
     Sgp40VocEstimator resumed;
     TEST_ASSERT_TRUE(resumed.resume(mean, stdDev));
     TEST_ASSERT_TRUE(resumed.conditioned());
-    uint16_t idx = 0;
     bool published = resumed.update(STEADY_SRAW, 0, &idx);
     for (int i = 0; i < 10 && !published; i++)
         published = resumed.update(STEADY_SRAW, NOMINAL, &idx);

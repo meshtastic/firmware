@@ -9,6 +9,9 @@
 #include "UptimeClock.h"
 #include "mesh/Throttle.h"
 #include "sleep.h"
+#ifdef ARCH_ESP32
+#include <esp_system.h>
+#endif
 
 // Drop the published index if sampling stalls, rather than freezing a stale baseline on the wire.
 #define SGP40_SAMPLE_FRESH_MS (6 * Sgp40VocEstimator::SAMPLE_INTERVAL_MS)
@@ -89,6 +92,19 @@ bool SGP40Sensor::getMetrics(meshtastic_Telemetry *measurement)
 
 namespace
 {
+// Only a software reset (our own controlled reboot) is short enough to resume across; after a
+// power-on or anything we can't identify, the time off is unknown, so start fresh.
+bool bootWasSoftwareReset()
+{
+#if defined(ARCH_NRF52)
+    return readResetReason() & POWER_RESETREAS_SREQ_Msk;
+#elif defined(ARCH_ESP32)
+    return esp_reset_reason() == ESP_RST_SW;
+#else
+    return false;
+#endif
+}
+
 struct Sgp40State {
     uint32_t magic;
     float mean;
@@ -111,7 +127,7 @@ void SGP40Sensor::loadState()
     }
     spiLock->unlock();
 
-    if (haveBlob && state.magic == SGP40_STATE_MAGIC && estimator.resume(state.mean, state.stdDev))
+    if (haveBlob && state.magic == SGP40_STATE_MAGIC && bootWasSoftwareReset() && estimator.resume(state.mean, state.stdDev))
         LOG_INFO("%s VOC baseline resumed from before the reboot", sensorName);
 #endif
 }
@@ -120,6 +136,9 @@ int SGP40Sensor::beforeReboot(void *)
 {
 #ifdef FSCom
     Sgp40State state = {SGP40_STATE_MAGIC, 0, 0};
+    // A baseline last fed outside Sensirion's resume window is already stale.
+    if (!lastSampleMs || !Throttle::isWithinTimespanMs(lastSampleMs, Sgp40VocEstimator::MAX_GAP_MS))
+        return 0;
     if (!estimator.getState(&state.mean, &state.stdDev))
         return 0;
     auto file = SafeFile(stateFileName, true);
