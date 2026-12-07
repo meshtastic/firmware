@@ -50,6 +50,9 @@ int32_t SGP40Sensor::runOnce()
 
     const uint32_t now = Time::skipZero(Time::getMillis());
     const uint32_t elapsed = lastSampleMs ? now - lastSampleMs : 0;
+    // The module also wakes for other sensors; only sample on our own cadence.
+    if (lastSampleMs && Throttle::isWithinTimespanMs(lastSampleMs, Sgp40VocEstimator::SAMPLE_INTERVAL_MS))
+        return Sgp40VocEstimator::SAMPLE_INTERVAL_MS - elapsed;
 
     uint16_t sraw = 0;
     if (sgp40.measureRawSignal(compensationRh, compensationT, sraw) != SGP40_NO_ERROR) {

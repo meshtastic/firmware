@@ -389,8 +389,11 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
         String vocStr = "VOC: " + String(voc);
         // Band word only where there is room; 100 is the device's own baseline and is left bare.
         if (graphics::currentResolution == graphics::ScreenResolution::High) {
-            if (const char *band = airquality::vocBandLabel(airquality::vocBand(voc)))
-                vocStr += " (" + String(band) + ")";
+            if (const char *band = airquality::vocBandLabel(airquality::vocBand(voc))) {
+                String withBand = vocStr + " (" + String(band) + ")";
+                if (display->getStringWidth(withBand) < SCREEN_WIDTH / 2) // must fit one column
+                    vocStr = withBand;
+            }
         }
         entries.push_back(vocStr);
     }
