@@ -227,7 +227,8 @@ class CryptoEngine
     /**
      * Init our 128 bit nonce for a new packet
      *
-     * Little endian throughout: packetId | extraNonce | fromNode | AES-CTR block counter.
+     * packetId | extraNonce | fromNode | AES-CTR block counter. The first three are little endian; the
+     * counter is big endian (CTR increments its last byte first).
      * See initNonce() in CryptoEngine.cpp for the byte offsets.
      */
     void initNonce(uint32_t fromNode, uint32_t packetId, uint32_t extraNonce = 0);
