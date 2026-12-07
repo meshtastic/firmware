@@ -345,10 +345,22 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
 
     const auto &m = telemetry.variant.air_quality_metrics;
 
-    // Check if any telemetry field has valid data
-    bool hasAny = m.has_pm10_standard || m.has_pm25_standard || m.has_pm100_standard || m.has_co2;
+    // === Collect sensor readings as label strings (no icons) ===
+    std::vector<String> entries;
 
-    if (!hasAny) {
+    if (m.has_pm10_standard)
+        entries.push_back("PM1: " + String(m.pm10_standard) + "ug/m3");
+    if (m.has_pm25_standard)
+        entries.push_back("PM2.5: " + String(m.pm25_standard) + "ug/m3");
+    if (m.has_pm100_standard)
+        entries.push_back("PM10: " + String(m.pm100_standard) + "ug/m3");
+    if (m.has_co2)
+        entries.push_back("CO2: " + String(m.co2) + "ppm");
+    if (m.has_form_formaldehyde)
+        entries.push_back("HCHO: " + String(m.form_formaldehyde) + "ppb");
+
+    // The render list is the gate: a field that draws can never report "No Telemetry".
+    if (entries.empty()) {
         display->drawString(x, currentY, "No Telemetry");
         return;
     }
@@ -363,20 +375,6 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
 
     String leftStr = String(sender) + " (" + agoStr + ")";
     display->drawString(x, currentY, leftStr); // Left side: who and when
-
-    // === Collect sensor readings as label strings (no icons) ===
-    std::vector<String> entries;
-
-    if (m.has_pm10_standard)
-        entries.push_back("PM1: " + String(m.pm10_standard) + "ug/m3");
-    if (m.has_pm25_standard)
-        entries.push_back("PM2.5: " + String(m.pm25_standard) + "ug/m3");
-    if (m.has_pm100_standard)
-        entries.push_back("PM10: " + String(m.pm100_standard) + "ug/m3");
-    if (m.has_co2)
-        entries.push_back("CO2: " + String(m.co2) + "ppm");
-    if (m.has_form_formaldehyde)
-        entries.push_back("HCHO: " + String(m.form_formaldehyde) + "ppb");
 
     // === Show first available metric on top-right of first line ===
     if (!entries.empty()) {
