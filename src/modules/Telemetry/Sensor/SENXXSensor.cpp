@@ -304,11 +304,14 @@ bool SENXXSensor::idle(bool checkState)
     // starting the measure mode
 
     if (checkState) {
-        if (hasVOC) {
+        // SEN6X has no RHT/Gas-only mode: in one-shot it stops after each read and its VOC algorithm restarts every
+        // time, so the state never converges and is not worth keeping (the accepted cost of one-shot on a SEN6X)
+        if (hasVOC && !(isSen6xFamily() && oneShotMode)) {
             // Get VOC state before going to idle mode
             vocValid = false;
             if (vocStateFromSensor()) {
                 vocValid = vocStateValid();
+                LOG_DEBUG("%s: VOC state read to save (valid %d)", sensorName, vocValid);
                 // Check if we have time, and store it
                 uint32_t now; // If time is RTCQualityNone, it will return zero
                 now = getValidTime(RTCQuality::RTCQualityDevice);
