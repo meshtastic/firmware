@@ -72,6 +72,8 @@ class QuiescingBLEDfu : public BLEDfu
         reply.params.write.gatt_status = BLE_GATT_STATUS_SUCCESS;
         sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply);
 
+#ifndef ARCH_NRF54L
+        // On nRF54L this address is live application RAM, and its bootloader never accepts the data.
         PeerData *peer = reinterpret_cast<PeerData *>(0x20007F80UL);
         memset(peer, 0, sizeof(*peer));
         uint16_t sysAttrLen = sizeof(peer->sys_attr);
@@ -86,6 +88,7 @@ class QuiescingBLEDfu : public BLEDfu
             }
         }
         peer->crc16 = crc16(reinterpret_cast<const uint8_t *>(peer), offsetof(PeerData, crc16));
+#endif
 
         Bluefruit.Advertising.restartOnDisconnect(false);
         conn->disconnect();
