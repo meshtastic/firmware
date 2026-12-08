@@ -938,8 +938,6 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
             return RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY;
         // A key we hold that does not decrypt is stale on one side. No retransmission decodes either, so the sender is
         // told instead of retrying until it gives up.
-        if (wantsStaleKeyAnswer(p))
-            return RoutingAuthVerdict::NAK_NO_CHANNEL;
         LOG_WARN("Decryptable packet failed decoding, drop");
         return RoutingAuthVerdict::REJECT;
     }
