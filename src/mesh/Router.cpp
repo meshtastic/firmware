@@ -474,7 +474,7 @@ void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFro
 void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err)
 {
     for (const auto &answered : undecodableAnswered) {
-        if (answered.from == p->from && answered.id == p->id)
+        if (err != meshtastic_Routing_Error_NO_CHANNEL && answered.from == p->from && answered.id == p->id)
             return; // a later copy of a frame already answered
     }
     undecodableAnswered[undecodableAnswerNext] = {p->from, p->id};
