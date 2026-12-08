@@ -194,6 +194,12 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
         return false;
 
     const StoredWaypoint *existing = findWaypoint(entry.waypoint.id);
+    // A local-only waypoint is ours alone (remote packets can never set the flag, see below). A packet off the mesh with
+    // its id, an edit or a deletion, must not touch it: that would let anyone who knows the id lift a privacy zone.
+    if (!locallyAuthored && existing && existing->waypoint.local_only) {
+        LOG_WARN("Ignore waypoint 0x%08x from 0x%08x: it matches a local-only waypoint", entry.waypoint.id, getFrom(&packet));
+        return true;
+    }
     entry.notificationPreferences = mergeNotificationPreferences(
         locallyAuthored, existing != nullptr, existing ? existing->notificationPreferences : 0, entry.waypoint);
     clearWireNotificationPreferences(entry.waypoint);

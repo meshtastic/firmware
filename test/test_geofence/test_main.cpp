@@ -5,7 +5,9 @@
 // Regression guarded: a remote waypoint overwriting local fence preferences.
 
 #include "TestUtil.h"
+#include "meshUtils.h"
 #include "modules/GeofenceModule.h"
+#include <pb_encode.h>
 #include <unity.h>
 
 // These cover pure geofence helpers without device globals or a fake clock.
@@ -356,6 +358,94 @@ static void test_resolvePrivacy_marginNeverRevivesAShapelessZone()
     TEST_ASSERT_EQUAL_UINT32(POSITION_PRIVACY_CLAMP_NONE, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 0, 0, true, 100));
 }
 
+// --- Exit hysteresis: tighter at once, looser only after the dwell ---
+
+static constexpr uint32_t kDwellMs = 60 * 1000;
+
+static void test_privacyClamp_tighterAppliesAtOnce()
+{
+    bool loosening = false;
+    uint32_t since = 0;
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::nextPrivacyClamp(POSITION_PRIVACY_CLAMP_NONE, 13, 5000, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(0, GeofenceModule::nextPrivacyClamp(13, 0, 6000, loosening, since));
+    TEST_ASSERT_FALSE(loosening);
+}
+
+static void test_privacyClamp_dwellCountsFromTheFirstFixOutside()
+{
+    // Fixes a minute or more apart: the first one outside must not end the dwell just because the last one inside
+    // was long ago.
+    bool loosening = false;
+    uint32_t since = 0;
+    const uint32_t firstOutside = 61000;
+    TEST_ASSERT_EQUAL_UINT32(13,
+                             GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, firstOutside, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(
+        13, GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, firstOutside + kDwellMs - 1, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(
+        POSITION_PRIVACY_CLAMP_NONE,
+        GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, firstOutside + kDwellMs, loosening, since));
+}
+
+static void test_privacyClamp_leavingTheStricterOfOverlappingZonesWaits()
+{
+    // Inside a precision 0 zone and a precision 13 zone, then out of the first: 13 is looser, so it waits too.
+    bool loosening = false;
+    uint32_t since = 0;
+    TEST_ASSERT_EQUAL_UINT32(0, GeofenceModule::nextPrivacyClamp(0, 13, 1000, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(0, GeofenceModule::nextPrivacyClamp(0, 13, 1000 + kDwellMs - 1, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::nextPrivacyClamp(0, 13, 1000 + kDwellMs, loosening, since));
+}
+
+static void test_privacyClamp_comingBackInsideRestartsTheDwell()
+{
+    bool loosening = false;
+    uint32_t since = 0;
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, 0, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::nextPrivacyClamp(13, 13, 30000, loosening, since));
+    TEST_ASSERT_FALSE(loosening);
+    // A full dwell after the first exit, but only 40 s after the second: still held.
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, 40000, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(13, GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, 80000, loosening, since));
+    TEST_ASSERT_EQUAL_UINT32(POSITION_PRIVACY_CLAMP_NONE,
+                             GeofenceModule::nextPrivacyClamp(13, POSITION_PRIVACY_CLAMP_NONE, 100000, loosening, since));
+}
+
+// --- The store keeps a local-only zone away from the mesh ---
+
+static meshtastic_MeshPacket waypointPacket(const meshtastic_Waypoint &wp, NodeNum from)
+{
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = from;
+    packet.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    packet.decoded.portnum = meshtastic_PortNum_WAYPOINT_APP;
+    packet.decoded.payload.size = (uint16_t)pb_encode_to_bytes(packet.decoded.payload.bytes, sizeof(packet.decoded.payload.bytes),
+                                                               &meshtastic_Waypoint_msg, &wp);
+    return packet;
+}
+
+static void test_store_meshPacketCannotReplaceOrDeleteALocalOnlyZone()
+{
+    waypointStore.clearAllWaypoints();
+    meshtastic_Waypoint zone = makeZone(77, 0, 200, kUs, true).waypoint;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(zone, kUs), true));
+
+    // Someone who knows the id sends an ordinary waypoint over it...
+    meshtastic_Waypoint replacement = meshtastic_Waypoint_init_zero;
+    replacement.id = 77;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(replacement, kThem), false));
+    // ...and then tries to delete it.
+    replacement.expire = 1;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(replacement, kThem), false));
+
+    const StoredWaypoint *stored = waypointStore.findWaypoint(77);
+    TEST_ASSERT_NOT_NULL(stored);
+    TEST_ASSERT_TRUE(stored->waypoint.local_only);
+    TEST_ASSERT_TRUE(stored->waypoint.has_inside_position_precision);
+    TEST_ASSERT_EQUAL_UINT32(0, stored->waypoint.inside_position_precision);
+    waypointStore.clearAllWaypoints();
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -405,6 +495,11 @@ void setup()
     RUN_TEST(test_resolvePrivacy_exitMarginHoldsUsInside);
     RUN_TEST(test_resolvePrivacy_zoneAtNullIslandStillResolves);
     RUN_TEST(test_resolvePrivacy_marginNeverRevivesAShapelessZone);
+    RUN_TEST(test_privacyClamp_tighterAppliesAtOnce);
+    RUN_TEST(test_privacyClamp_dwellCountsFromTheFirstFixOutside);
+    RUN_TEST(test_privacyClamp_leavingTheStricterOfOverlappingZonesWaits);
+    RUN_TEST(test_privacyClamp_comingBackInsideRestartsTheDwell);
+    RUN_TEST(test_store_meshPacketCannotReplaceOrDeleteALocalOnlyZone);
     exit(UNITY_END());
 }
 

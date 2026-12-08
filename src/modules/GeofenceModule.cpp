@@ -23,8 +23,9 @@ GeofenceModule *geofenceModule;
 
 static constexpr size_t GEOFENCE_MAX_CROSSING = 256;
 
-// Hysteresis is asymmetric on purpose. Clamp on the first fix inside a zone, but release only once we have been clear of
-// every zone for the dwell: a precision that flaps at the boundary draws the boundary for anyone watching.
+// Hysteresis is asymmetric on purpose. A tighter precision applies on the first fix that calls for it; a looser one, whether
+// clear of every zone or only out of the strictest of overlapping zones, applies only once it has held for the dwell: a
+// precision that flaps at the boundary draws the boundary for anyone watching.
 static constexpr uint32_t PRIVACY_ZONE_EXIT_DWELL_MS = 60 * 1000;
 // Metres a circular zone must be cleared by before the dwell starts. Box zones rely on the dwell alone.
 static constexpr uint32_t PRIVACY_ZONE_EXIT_MARGIN_M = 50;
@@ -163,20 +164,31 @@ void GeofenceModule::evaluateOurPosition(int32_t ptLat_i, int32_t ptLon_i, bool 
     if (ptLat_i == 0 && ptLon_i == 0)
         haveFix = false;
 
-    const bool clamped = getPositionPrivacyClamp() != POSITION_PRIVACY_CLAMP_NONE;
-    const uint32_t margin = clamped ? PRIVACY_ZONE_EXIT_MARGIN_M : 0;
+    const uint32_t current = getPositionPrivacyClamp();
+    const uint32_t margin = current != POSITION_PRIVACY_CLAMP_NONE ? PRIVACY_ZONE_EXIT_MARGIN_M : 0;
     const uint32_t matched =
         resolvePrivacyPrecision(waypointStore.getWaypoints(), nodeDB->getNodeNum(), ptLat_i, ptLon_i, haveFix, margin);
+    applyPrivacyClamp(nextPrivacyClamp(current, matched, nowMs, privacyLoosening, privacyLooseningSinceMs));
+}
 
-    if (matched != POSITION_PRIVACY_CLAMP_NONE) {
-        privacyInsideMs = nowMs;
-        applyPrivacyClamp(matched);
-        return;
+uint32_t GeofenceModule::nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, bool &loosening,
+                                          uint32_t &looseningSinceMs)
+{
+    // Same or tighter: apply at once, and any exit under way is over.
+    if (matched <= current) {
+        loosening = false;
+        return matched;
     }
-    // Outside every zone, but hold the clamp until we have stayed outside for the dwell.
-    if (clamped && Throttle::isWithinTimespanMs(privacyInsideMs, PRIVACY_ZONE_EXIT_DWELL_MS))
-        return;
-    applyPrivacyClamp(POSITION_PRIVACY_CLAMP_NONE);
+    // Looser: the dwell counts from the first fix that called for it, not from the last one inside, so a fix after a
+    // long gap can't end it the moment we are seen outside.
+    if (!loosening) {
+        loosening = true;
+        looseningSinceMs = nowMs;
+    }
+    if (nowMs - looseningSinceMs < PRIVACY_ZONE_EXIT_DWELL_MS)
+        return current;
+    loosening = false;
+    return matched;
 }
 
 int GeofenceModule::onWaypointStoreChanged(const WaypointStore *)

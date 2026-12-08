@@ -279,9 +279,19 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket(uint32_t atPrecision)
     LOG_INFO("Position packet: time=%i lat=%i lon=%i", p.time, p.latitude_i, p.longitude_i);
 
 #ifndef MESHTASTIC_EXCLUDE_ATAK
-    // TAK Tracker devices should send their position in a TAK packet over the ATAK port
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER)
-        return allocAtakPli();
+    // TAK Tracker devices should send their position in a TAK packet over the ATAK port. That packet is built from
+    // localPosition, not from p above, so a privacy zone is applied here to a copy. Channel precision has never applied
+    // to TAK and still doesn't.
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
+        const uint32_t clamp = getPositionPrivacyClamp();
+        if (clamp == 0)
+            return nullptr;
+        meshtastic_Position takPosition = meshtastic_Position_init_default;
+        takPosition.latitude_i = localPosition.latitude_i;
+        takPosition.longitude_i = localPosition.longitude_i;
+        applyPositionPrecision(takPosition, std::min<uint32_t>(32, clamp));
+        return allocAtakPli(takPosition.latitude_i, takPosition.longitude_i);
+    }
 #endif
 
     return allocDataProtobuf(p);
@@ -324,7 +334,7 @@ void PositionModule::replyOnPositionChannel(const meshtastic_MeshPacket &req)
     service->sendToMesh(reply);
 }
 
-meshtastic_MeshPacket *PositionModule::allocAtakPli()
+meshtastic_MeshPacket *PositionModule::allocAtakPli(int32_t latitude_i, int32_t longitude_i)
 {
     LOG_INFO("Send TAK V2 PLI packet");
     meshtastic_MeshPacket *mp = allocDataPacket();
@@ -334,8 +344,8 @@ meshtastic_MeshPacket *PositionModule::allocAtakPli()
     meshtastic_TAKPacketV2 takPacket = meshtastic_TAKPacketV2_init_zero;
     takPacket.cot_type_id = meshtastic_CotType_CotType_a_f_G_U_C;
     AtakPluginModule::fillSender(takPacket);
-    takPacket.latitude_i = localPosition.latitude_i;
-    takPacket.longitude_i = localPosition.longitude_i;
+    takPacket.latitude_i = latitude_i;
+    takPacket.longitude_i = longitude_i;
     takPacket.altitude = localPosition.altitude_hae;
     takPacket.speed = groundSpeedKmhToCmPerSec(localPosition.ground_speed);
     // ground_track is stored as degrees * 1e5, course field expects degrees * 100
