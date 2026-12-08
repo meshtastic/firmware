@@ -1302,7 +1302,7 @@ bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
 {
 #if !(MESHTASTIC_EXCLUDE_PKI)
     // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale.
-    return p->want_ack && !owner.is_licensed && isPkiToUs(p) && holdKeyForDecrypt(p->from);
+    return p->want_ack && isPkiToUs(p) && holdKeyForDecrypt(p->from);
 #else
     return false;
 #endif
