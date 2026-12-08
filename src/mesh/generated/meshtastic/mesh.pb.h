@@ -1269,6 +1269,18 @@ typedef struct _meshtastic_Waypoint {
  and notify_on_exit. Favorite status is resolved locally per receiver, so the
  same waypoint alerts each node only for its own favorites. */
     bool notify_favorites_only;
+    /* If true, this waypoint is never transmitted to the mesh. It is held only by the
+ device that authored it, so it can mark a place without telling anyone where that
+ place is. Receivers clear this flag on ingest, so a waypoint arriving over the mesh
+ can never present itself as local. */
+    bool local_only;
+    /* Bits of precision to apply to this device's OWN position while it is inside this
+ waypoint's geofence, overriding the configured precision whenever it is coarser.
+ Zero withholds our position entirely. Unset leaves precision alone.
+ Honoured only on a local_only waypoint authored on this device: a waypoint from the
+ mesh must never be able to change what another node shares about itself. */
+    bool has_inside_position_precision;
+    uint32_t inside_position_precision;
 } meshtastic_Waypoint;
 
 /* Message for node status */
@@ -2207,7 +2219,7 @@ extern "C" {
 #define meshtastic_StoreForwardPlusPlus_init_default {_meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, 0, 0, 0, 0, 0}
 #define meshtastic_RemoteShell_init_default      {_meshtastic_RemoteShell_OpCode_MIN, 0, 0, 0, {0, {0}}, 0, 0, 0, 0, 0}
 #define meshtastic_BoundingBox_init_default      {0, 0, 0, 0}
-#define meshtastic_Waypoint_init_default         {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_default, 0, 0, 0}
+#define meshtastic_Waypoint_init_default         {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_default, 0, 0, 0, 0, false, 0}
 #define meshtastic_StatusMessage_init_default    {""}
 #define meshtastic_MqttClientProxyMessage_init_default {"", 0, {{0, {0}}}, 0}
 #define meshtastic_MeshPacket_init_default       {0, 0, 0, 0, {meshtastic_Data_init_default}, 0, false, 0, 0, 0, 0, _meshtastic_MeshPacket_Priority_MIN, false, 0, _meshtastic_MeshPacket_Delayed_MIN, 0, 0, {0, {0}}, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, _meshtastic_MeshPacket_AckProofStatus_MIN, _meshtastic_MeshPacket_SlotParity_MIN}
@@ -2250,7 +2262,7 @@ extern "C" {
 #define meshtastic_StoreForwardPlusPlus_init_zero {_meshtastic_StoreForwardPlusPlus_SFPP_message_type_MIN, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, 0, 0, 0, 0, 0}
 #define meshtastic_RemoteShell_init_zero         {_meshtastic_RemoteShell_OpCode_MIN, 0, 0, 0, {0, {0}}, 0, 0, 0, 0, 0}
 #define meshtastic_BoundingBox_init_zero         {0, 0, 0, 0}
-#define meshtastic_Waypoint_init_zero            {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_zero, 0, 0, 0}
+#define meshtastic_Waypoint_init_zero            {0, false, 0, false, 0, 0, 0, "", "", 0, 0, false, meshtastic_BoundingBox_init_zero, 0, 0, 0, 0, false, 0}
 #define meshtastic_StatusMessage_init_zero       {""}
 #define meshtastic_MqttClientProxyMessage_init_zero {"", 0, {{0, {0}}}, 0}
 #define meshtastic_MeshPacket_init_zero          {0, 0, 0, 0, {meshtastic_Data_init_zero}, 0, false, 0, 0, 0, 0, _meshtastic_MeshPacket_Priority_MIN, false, 0, _meshtastic_MeshPacket_Delayed_MIN, 0, 0, {0, {0}}, 0, 0, 0, 0, _meshtastic_MeshPacket_TransportMechanism_MIN, 0, _meshtastic_MeshPacket_AckProofStatus_MIN, _meshtastic_MeshPacket_SlotParity_MIN}
@@ -2376,6 +2388,8 @@ extern "C" {
 #define meshtastic_Waypoint_notify_on_enter_tag  11
 #define meshtastic_Waypoint_notify_on_exit_tag   12
 #define meshtastic_Waypoint_notify_favorites_only_tag 13
+#define meshtastic_Waypoint_local_only_tag       14
+#define meshtastic_Waypoint_inside_position_precision_tag 15
 #define meshtastic_StatusMessage_status_tag      1
 #define meshtastic_MqttClientProxyMessage_topic_tag 1
 #define meshtastic_MqttClientProxyMessage_data_tag 2
@@ -2692,7 +2706,9 @@ X(a, STATIC,   SINGULAR, UINT32,   geofence_radius,   9) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  bounding_box,     10) \
 X(a, STATIC,   SINGULAR, BOOL,     notify_on_enter,  11) \
 X(a, STATIC,   SINGULAR, BOOL,     notify_on_exit,   12) \
-X(a, STATIC,   SINGULAR, BOOL,     notify_favorites_only,  13)
+X(a, STATIC,   SINGULAR, BOOL,     notify_favorites_only,  13) \
+X(a, STATIC,   SINGULAR, BOOL,     local_only,       14) \
+X(a, STATIC,   OPTIONAL, UINT32,   inside_position_precision,  15)
 #define meshtastic_Waypoint_CALLBACK NULL
 #define meshtastic_Waypoint_DEFAULT NULL
 #define meshtastic_Waypoint_bounding_box_MSGTYPE meshtastic_BoundingBox
@@ -3188,7 +3204,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_StoreForwardPlusPlus_size     377
 #define meshtastic_ToRadio_size                  504
 #define meshtastic_User_size                     115
-#define meshtastic_Waypoint_size                 199
+#define meshtastic_Waypoint_size                 207
 
 #ifdef __cplusplus
 } /* extern "C" */
