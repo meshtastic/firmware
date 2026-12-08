@@ -2,14 +2,13 @@
 
 ### ❌ (Please delete all these tips and replace them with your text) ❌
 
-- Before starting on some new big chunk of code, it it is optional but highly recommended to open an issue first
-  to say "Hey, I think this idea X should be implemented and I'm starting work on it. My general plan is Y, any feedback
-  is appreciated." This will allow other devs to potentially save you time by not accidentally duplicating work etc...
+- Every pull request starts from an issue. Open one describing the change before writing code, and wait for a
+  maintainer to add the `approved` label (bug reports, labeled `bug`, don't need it). Link it with "Fixes #123"
+  in this description; the "Linked issue" check fails without one.
 - Please do not check in files that don't have real changes
 - Please do not reformat lines that you didn't have to change the code on
 - We recommend using the [Visual Studio Code](https://platformio.org/install/ide?install=vscode) editor along with the ['Trunk Check' extension](https://marketplace.visualstudio.com/items?itemName=trunk.io) (In beta for windows, WSL2 for the Linux version),
   because it automatically follows our indentation rules and its auto reformatting will not cause spurious changes to lines.
-- If your PR fixes a bug, mention "fixes #bugnum" somewhere in your pull request description.
 - If your other co-developers have comments on your PR please tweak as needed.
 - Please also enable "Allow edits by maintainers".
 - Please do not submit untested code.

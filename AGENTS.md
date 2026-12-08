@@ -73,6 +73,7 @@ Key rotation to never trigger casually: only the **full** factory reset (`factor
 
 ## House rules
 
+- **Every pull request starts from an issue.** Find or open one and wait for a maintainer to add `approved` before writing code; only bug reports (`bug`) skip approval. Link it with `Fixes #123` - the "Linked issue" check (`.github/workflows/linked-issue.yml`) fails a PR without one. Maintainers and bots are exempt, and a maintainer can add `skip-issue-check`.
 - **No destructive device operations without operator approval.** `factory_reset`, `erase_and_flash`, `reboot`, `shutdown`, history-rewriting git ops - describe the action and stop. Operator authorizes.
 - **One MCP call per serial port at a time.** The port lock is exclusive; concurrent calls deadlock. Sequence: open → read/mutate → close, then next device.
 - **`userPrefs.jsonc` is session state during tests.** The `_session_userprefs` fixture snapshots + restores it; never edit it from inside a test.
