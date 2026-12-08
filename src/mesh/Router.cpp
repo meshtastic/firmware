@@ -1948,7 +1948,7 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
     if (authVerdict == RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY || authVerdict == RoutingAuthVerdict::NAK_NO_CHANNEL) {
         // Answered here because sniffReceived() never sees a frame the gate rejects.
         nakUndecodable(p, authVerdict == RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY ? meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY
-                                                                                 : meshtastic_Routing_Error_NO_CHANNEL);
+                                                                                 : meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY);
         packetPool.release(p);
         return;
     }
