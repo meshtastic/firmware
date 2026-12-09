@@ -337,7 +337,7 @@ bool CryptoEngine::decryptCurve25519(uint32_t fromNode, meshtastic_NodeInfoLite_
     const uint8_t *auth = bytes + numBytes - 12; // set to last 8 bytes of text?
     uint32_t extraNonce;                         // pointer was not really used
     memcpy(&extraNonce, auth + 8,
-           sizeof(uint32_t)); // do not use dereference on potential non aligned pointers : (uint32_t *)(auth + 8);
+           sizeof(uint32_t));             // do not use dereference on potential non aligned pointers : (uint32_t *)(auth + 8);
     extraNonce = meshLe32toH(extraNonce); // Wire format is LE; convert to host endian for initNonce
     if (remotePublic.size == 0) {
         LOG_DEBUG("Node or its public key not found in database");

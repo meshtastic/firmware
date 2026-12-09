@@ -1,6 +1,5 @@
 #include "RadioInterface.h"
 #include "Channels.h"
-#include "endian.h"
 #include "DisplayFormatters.h"
 #include "LLCC68Interface.h"
 #include "LR1110Interface.h"
@@ -18,6 +17,7 @@
 #include "UptimeClock.h"
 #include "configuration.h"
 #include "detect/LoRaRadioType.h"
+#include "endian.h"
 #include "main.h"
 #include "meshUtils.h" // for pow_of_2
 #include "sleep.h"

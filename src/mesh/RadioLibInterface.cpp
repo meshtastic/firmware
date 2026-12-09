@@ -980,8 +980,8 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
                   "nextHop=0x%x relay=0x%x)",
                   state, meshLe32toH(radioBuffer.header.id), meshLe32toH(radioBuffer.header.from),
                   meshLe32toH(radioBuffer.header.to), radioBuffer.header.flags, captured ? captured->snr : iface->getSNR(),
-                  captured ? (long)captured->rssi : lround(iface->getRSSI()),
-                  radioBuffer.header.next_hop, radioBuffer.header.relay_node);
+                  captured ? (long)captured->rssi : lround(iface->getRSSI()), radioBuffer.header.next_hop,
+                  radioBuffer.header.relay_node);
         rxBad++;
 
         airTime->logAirtime(RX_ALL_LOG, rxMsec);
