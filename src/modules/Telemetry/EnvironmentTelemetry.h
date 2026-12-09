@@ -53,7 +53,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     /// The source the screen follows: Auto resolves to LocalSensor or Mesh, the others are kept.
     static constexpr DisplaySource resolveDisplaySource(DisplaySource chosen, bool hasLocalSensor)
     {
-        if (chosen != DisplaySource::Auto)
+        if (chosen != DisplaySource::Auto && !hasLocalSensor)
             return chosen;
         return hasLocalSensor ? DisplaySource::LocalSensor : DisplaySource::Mesh;
     }
