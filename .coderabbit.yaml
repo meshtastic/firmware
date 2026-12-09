@@ -1,5 +1,6 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # CodeRabbit config - see https://docs.coderabbit.ai/getting-started/yaml-configuration
+inheritance: true
 language: en-US
 
 reviews:
