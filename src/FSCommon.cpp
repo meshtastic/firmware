@@ -333,51 +333,39 @@ void listDir(const char *dirname, uint8_t levels, bool del)
 
     File file = root.openNextFile();
     while (file && file.name()[0]) { // file.name()[0] check: workaround for Adafruit LittleFS nRF52 bug #4395
-#ifdef ARCH_ESP32
-        const char *filepath = file.path();
+#if defined(ARCH_ESP32)
+        strlcpy(buffer, file.path(), sizeof(buffer));
+#elif defined(ARCH_PORTDUINO)
+        strlcpy(buffer, file.name(), sizeof(buffer)); // Portduino's name() is the full path
 #else
-        const char *filepath = file.name();
+        // Adafruit (nRF52, nRF54), STM32 and arduino-pico return the name without its directory
+        snprintf(buffer, sizeof(buffer), "%s/%s", strcmp(dirname, "/") ? dirname : "", file.name());
 #endif
         if (file.isDirectory() && !String(file.name()).endsWith(".")) {
             if (levels) {
-                listDir(filepath, levels - 1, del);
+                listDir(buffer, levels - 1, del);
+                file.close();
                 if (del) {
-                    LOG_DEBUG("Remove %s", filepath);
-                    strncpy(buffer, filepath, sizeof(buffer) - 1);
-                    buffer[sizeof(buffer) - 1] = '\0';
-                    file.close();
+                    LOG_DEBUG("Remove %s", buffer);
                     FSCom.rmdir(buffer);
-                } else {
-                    file.close();
                 }
             }
         } else {
             if (del) {
-                LOG_DEBUG("Delete %s", filepath);
-                strncpy(buffer, filepath, sizeof(buffer) - 1);
-                buffer[sizeof(buffer) - 1] = '\0';
+                LOG_DEBUG("Delete %s", buffer);
                 file.close();
                 FSCom.remove(buffer);
             } else {
-                LOG_TRACE(" %s (%i Bytes)", filepath, file.size());
+                LOG_TRACE(" %s (%i Bytes)", buffer, file.size());
                 file.close();
             }
         }
         file = root.openNextFile();
     }
-#ifdef ARCH_ESP32
-    const char *rootpath = root.path();
-#else
-    const char *rootpath = root.name();
-#endif
+    root.close();
     if (del) {
-        LOG_DEBUG("Remove %s", rootpath);
-        strncpy(buffer, rootpath, sizeof(buffer) - 1);
-        buffer[sizeof(buffer) - 1] = '\0';
-        root.close();
-        FSCom.rmdir(buffer);
-    } else {
-        root.close();
+        LOG_DEBUG("Remove %s", dirname);
+        FSCom.rmdir(dirname);
     }
 #endif
 }
