@@ -382,6 +382,11 @@ void setUp(void)
     mockNodeDB->warmStore.clear();
 #endif
     nodeDB = mockNodeDB;
+    // The NodeDB ctor's createNewIdentity() creates TransmitHistory. These tests assume there is none,
+    // so the 30-minute NodeInfo send floor stays out of the way: N8-N11 test the 12h reply window
+    // alone, and a millis floor would carry a reply stamp from one test into the next.
+    delete transmitHistory;
+    transmitHistory = nullptr;
 
     // Clean global config/owner AFTER the ctor; zeroed config => rebroadcast ALL (no KNOWN_ONLY
     // drop) and security.private_key.size == 0 (PKI encrypt path skipped => simple channel crypto).
