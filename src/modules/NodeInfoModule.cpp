@@ -39,6 +39,7 @@ bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
         if (it != lastNodeInfoSeen.end() && (uint32_t)(Time::getUptimeSecs() - it->second) < NodeInfoReplySuppressSeconds) {
             suppressReplyForCurrentRequest = true;
         }
+        lastNodeInfoSeen[getFrom(&mp)] = Time::getUptimeSecs();
     }
 
     if (p.is_licensed != owner.is_licensed) {
