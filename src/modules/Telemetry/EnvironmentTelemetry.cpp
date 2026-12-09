@@ -173,7 +173,7 @@ static TelemetrySensor *commandSensor = nullptr;
 namespace
 {
 // Not persisted, so every boot starts here: Auto keeps a node with its own sensor on that sensor (#12425).
-EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Auto;
+EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Mesh;
 } // namespace
 
 static constexpr uint16_t TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY = 0x8002;
