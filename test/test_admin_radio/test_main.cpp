@@ -1756,6 +1756,7 @@ static void test_generateCryptoKeyPair_derivedFromStoredPrivateIsChecked()
     TEST_ASSERT_TRUE(nodeDB->keyIsLowEntropy);
     TEST_ASSERT_TRUE(memcmp(COMPROMISED_PUBLIC_KEY, config.security.public_key.bytes, 32) != 0);
     TEST_ASSERT_FALSE(nodeDB->checkLowEntropyPublicKey(config.security.public_key));
+    TEST_ASSERT_FALSE(nodeDB->identityMigrationPending);
 }
 
 // Same clear-and-fail on the boot path: a stored private key that derives nothing must not leave both
@@ -1874,6 +1875,7 @@ static void test_generateCryptoKeyPair_storedKeyForNodeZeroIsReplacedAtBoot()
     memset(storedPriv, 0x11, 32);
     TEST_ASSERT_TRUE(memcmp(storedPriv, config.security.private_key.bytes, 32) != 0);
     assertUsableIdentity();
+    TEST_ASSERT_FALSE(nodeDB->identityMigrationPending);
 }
 
 // Every reserved number is refused, not just 0: 1 is NODENUM_BROADCAST_NO_LORA, 9 the top of the

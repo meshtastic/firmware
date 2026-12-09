@@ -89,6 +89,9 @@ static const char LOW_ENTROPY_RESTORE_WARNING[] =
 #endif
 static const char LICENSED_IDENTITY_MIGRATION_WARNING[] =
     "Licensed signing generated a new identity key; this node identity changed.";
+static const char IDENTITY_MIGRATION_WARNING_FMT[] =
+    "Node number changed from !%08x to !%08x. Since 2.8 it is derived from the public key. "
+    "Update MQTT topics and integrations that use the old number.";
 /*
 DeviceState versions used to be defined in the .proto file but really only this function cares.  So changed to a
 #define here.
@@ -343,6 +346,8 @@ class NodeDB
     bool keyIsLowEntropy = false;
     bool hasWarned = false;
     bool licensedIdentityMigrationPending = false;
+    bool identityMigrationPending = false;
+    NodeNum identityMovedFrom = 0;
 
     /// don't do mesh based algorithm for node id assignment (initially)
     /// instead just store in flash - possibly even in the initial alpha release do this hack
@@ -667,6 +672,8 @@ class NodeDB
     bool generateCryptoKeyPair(const uint8_t *privateKey = nullptr);
 
     bool notifyPendingLicensedIdentityMigration();
+
+    bool notifyPendingIdentityMigration();
 
     bool createNewIdentity();
 
