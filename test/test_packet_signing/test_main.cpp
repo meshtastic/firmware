@@ -2199,9 +2199,9 @@ void test_C22_skipped_neighborinfo_still_marks_sender_heard(void)
 // C23: the authenticity gate answers before ReliableRouter::sniffReceived(), and it drops every undecodable frame
 // it addresses to us. That took the PKI_UNKNOWN_PUBKEY answer off the air: sniffReceived() still gives it, but a
 // radio-received frame never reached it. A sender whose key we do not hold then retransmitted blind until it gave
-// up, and the two nodes never exchanged keys. A missing key is a handshake step, not tampering: that frame, and only
-// that one, is answered. A sender whose key we hold but cannot decrypt with stays silent (C11), and so does a frame
-// that asked for no ack.
+// up, and the two nodes never exchanged keys. A missing key is a handshake step, not tampering, so that frame is
+// answered with PKI_UNKNOWN_PUBKEY. A sender whose key we hold but cannot decrypt with gets NO_CHANNEL instead (C27).
+// A frame that asked for no ack stays silent (C11).
 void test_C23_pki_dm_from_unknown_key_is_answered_with_pki_unknown_pubkey(void)
 {
     uint8_t localPub[32], localPriv[32];
@@ -2359,7 +2359,7 @@ void test_C25_a_second_copy_of_an_answered_frame_is_not_answered_again(void)
     TEST_ASSERT_EQUAL_UINT32(3, pipelineRouting->ackCalls);
     TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE + 1, pipelineRouting->lastAckNak.to);
 
-    // The record holds the last eight answers (Router::unknownKeyAnswerCapacity); past that the first id is answered again.
+    // The record holds the last eight answers (Router::undecodableAnswerCapacity); past that the first id is answered again.
     for (uint32_t i = 0; i < 8; i++) {
         next.id++;
         runPipelineIngress(next);
@@ -2370,10 +2370,11 @@ void test_C25_a_second_copy_of_an_answered_frame_is_not_answered_again(void)
 }
 
 #if WARM_NODE_COUNT > 0
-// C26: the answer says that we hold no key for the sender, and the decryptor reads the warm tier as well as the hot
-// one. A sender whose key sits in the warm tier is not told "unknown key": we hold one, and its not decrypting is not
-// what the answer says. A sender with no key in either tier is.
-void test_C26_a_sender_whose_key_is_in_the_warm_store_is_not_answered(void)
+// C26: the decryptor reads the warm tier as well as the hot one, and so does the answer. A sender whose key sits
+// only in the warm tier is not told "unknown key": we hold one, and it did not decrypt, so the answer is the stale-key
+// NO_CHANNEL of C27. Once no tier holds a key, the same sender is told PKI_UNKNOWN_PUBKEY. If the warm tier were
+// missed, a sender whose key we hold would be asked for a NodeInfo that cannot help.
+void test_C26_a_sender_whose_key_is_in_the_warm_store_is_answered_no_channel(void)
 {
     uint8_t localPub[32], localPriv[32], remotePub[32], remotePriv[32];
     crypto->generateKeyPair(localPub, localPriv);
@@ -2397,21 +2398,101 @@ void test_C26_a_sender_whose_key_is_in_the_warm_store_is_not_answered(void)
     memset(dm.encrypted.bytes, 0x5A, dm.encrypted.size);
 
     meshtastic_MeshPacket verdictCopy = dm;
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL),
+                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
     runPipelineIngress(dm);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRouting->ackCalls,
-                                     "a key we hold, even one that does not decrypt, is not a "
-                                     "missing key");
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error,
+                              "a key we hold, even one that does not decrypt, is not a missing key");
 
     mockNodeDB->warmStore.clear();
+    dm.id++; // the answer above is remembered for this sender and id (C25)
     verdictCopy = dm;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY),
                       static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
     runPipelineIngress(dm);
-    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL_UINT32(2, pipelineRouting->ackCalls);
     TEST_ASSERT_EQUAL(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, pipelineRouting->lastAckNak.error);
 }
 #endif
+
+// C27: Router::passesRoutingAuthGate() and wantsStaleKeyAnswer() in src/mesh/Router.cpp. A node that is factory reset
+// or reflashed gets a new key pair, and a peer that still holds its old public key cannot decrypt its PKI DMs. 2.7
+// answered such a want_ack DM with NO_CHANNEL, which stopped the sender's retransmissions and told its user the
+// message could not be read. Since the gate began dropping undecodable frames ahead of ReliableRouter::sniffReceived()
+// (#10967) the sender heard nothing and retransmitted until it gave up (#12633). Without these assertions that
+// silence returns. The frame itself must still be rejected, the answer sent once per sender and id, and nothing sent
+// for a frame that asked for no ack or to a licensed node, which tries no PKI and so cannot call a key stale.
+void test_C27_pki_dm_from_a_stale_key_is_answered_with_no_channel(void)
+{
+    uint8_t localPub[32], localPriv[32], oldRemotePub[32], oldRemotePriv[32], newRemotePub[32], newRemotePriv[32];
+    crypto->generateKeyPair(localPub, localPriv);
+    crypto->generateKeyPair(oldRemotePub, oldRemotePriv);
+    crypto->generateKeyPair(newRemotePub, newRemotePriv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, localPub);
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->setPublicKey(REMOTE_NODE, oldRemotePub); // what we heard before the remote regenerated its keys
+
+    // A well-formed text message the remote encrypts for us with its new key.
+    meshtastic_Data text = meshtastic_Data_init_zero;
+    text.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    text.payload.size = SMALL_PAYLOAD;
+    memset(text.payload.bytes, 0x5A, text.payload.size);
+    uint8_t plaintext[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t plaintextSize = pb_encode_to_bytes(plaintext, sizeof(plaintext), &meshtastic_Data_msg, &text);
+    TEST_ASSERT_GREATER_THAN(0, plaintextSize);
+
+    meshtastic_NodeInfoLite_public_key_t localKey = {32, {0}};
+    memcpy(localKey.bytes, localPub, sizeof(localPub));
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE;
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC2700027;
+    dm.channel = 0; // PKI packets carry no channel hash
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    crypto->setDHPrivateKey(newRemotePriv);
+    TEST_ASSERT_TRUE(crypto->encryptCurve25519(dm.to, dm.from, localKey, dm.id, plaintextSize, plaintext, dm.encrypted.bytes));
+    dm.encrypted.size = plaintextSize + MESHTASTIC_PKC_OVERHEAD;
+    crypto->setDHPrivateKey(localPriv);
+
+    meshtastic_MeshPacket verdictCopy = dm;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL),
+                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRouting->lastAckNak.to);
+    TEST_ASSERT_EQUAL_HEX32(dm.id, pipelineRouting->lastAckNak.idFrom);
+    // The frame itself is still rejected: not relayed, delivered or remembered.
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_NULL(pipelineService->getForPhone());
+    TEST_ASSERT_FALSE(pipelineRouter->historyContains(&dm));
+
+    runPipelineIngress(dm); // the sender's retransmission, or a copy from another relay
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "one answer per sender and id");
+
+    meshtastic_MeshPacket unacked = dm;
+    unacked.id += 2;
+    unacked.want_ack = false;
+    verdictCopy = unacked;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    runPipelineIngress(unacked);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "nobody is waiting for an answer");
+
+    owner.is_licensed = true;
+    meshtastic_MeshPacket licensed = dm;
+    licensed.id += 4;
+    verdictCopy = licensed;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    runPipelineIngress(licensed);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "a licensed node tried no key, so none is stale");
+}
 
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
 // can't tell a signer from an impersonator replaying its (public) key. Only the write is refused.
@@ -2996,8 +3077,9 @@ void setup()
     RUN_TEST(test_C24_pki_dm_decrypts_once_the_senders_key_is_known);
     RUN_TEST(test_C25_a_second_copy_of_an_answered_frame_is_not_answered_again);
 #if WARM_NODE_COUNT > 0
-    RUN_TEST(test_C26_a_sender_whose_key_is_in_the_warm_store_is_not_answered);
+    RUN_TEST(test_C26_a_sender_whose_key_is_in_the_warm_store_is_answered_no_channel);
 #endif
+    RUN_TEST(test_C27_pki_dm_from_a_stale_key_is_answered_with_no_channel);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);
