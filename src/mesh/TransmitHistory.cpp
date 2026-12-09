@@ -102,10 +102,7 @@ void TransmitHistory::forget(uint16_t key)
         forgottenBeforeLoad.insert(key);
         return;
     }
-    if (hadEntry) {
-        dirty = true;
-        saveToDisk();
-    }
+    (void)hadEntry;
 }
 
 void TransmitHistory::setLastSentToMesh(uint16_t key)
