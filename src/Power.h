@@ -132,6 +132,11 @@ class Power : public concurrency::OSThread
     bool lipoChargerInit();
     /// Retry a fuel gauge that did not come up during setup
     void lipoChargerRetry();
+#if defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM
+    /// One validated LipoCharger pack-voltage sample. OptUnknown when the LipoCharger is not the
+    /// active source (use the generic path); OptFalse when its read failed.
+    meshtastic::OptionalBool sampleLipoBattVoltage(uint16_t &mv);
+#endif
     /// Setup a meshSolar battery sensor
     bool meshSolarInit();
     /// Setup a serial battery sensor

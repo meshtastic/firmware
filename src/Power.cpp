@@ -1171,6 +1171,24 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
     return counter > LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN;
 }
 
+/// Turns one battery-voltage sample into the decisions readPowerStatus() needs. Returns false when
+/// the sample is unusable: nothing may be published or counted, and presence stays unknown.
+bool classifyBatterySample(bool sampleValid, uint16_t sampleMv, OptionalBool &hasBattery, int32_t &voltageMv)
+{
+    hasBattery = OptUnknown;
+    voltageMv = -1;
+    if (!sampleValid)
+        return false;
+    // The zero code is a successful read that means "no battery", not a failed one.
+    if (sampleMv == 0) {
+        hasBattery = OptFalse;
+        return true;
+    }
+    hasBattery = OptTrue;
+    voltageMv = sampleMv;
+    return true;
+}
+
 /// Reads power status to powerStatus singleton.
 //
 // TODO(girts): move this and other axp stuff to power.h/power.cpp.
@@ -1183,14 +1201,31 @@ void Power::readPowerStatus()
                                           // code doesn't run every time
     OptionalBool isChargingNow = OptUnknown;
 
+    // One validated voltage sample per poll on T-Deck Max: presence, reporting and the low-voltage
+    // counter all read the same number, so a failed read cannot be mixed with a good one.
+    bool sampleApplies = false;
+    bool sampleValid = true;
+    uint16_t sampleMv = 0;
+#if defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM
+    const OptionalBool lipoSample = sampleLipoBattVoltage(sampleMv);
+    sampleApplies = lipoSample != OptUnknown;
+    sampleValid = lipoSample == OptTrue;
+#endif
+
     if (batteryLevel) {
-        hasBattery = batteryLevel->isBatteryConnect() ? OptTrue : OptFalse;
+        if (!sampleApplies)
+            hasBattery = batteryLevel->isBatteryConnect() ? OptTrue : OptFalse;
 #ifndef NRF_APM
         usbPowered = batteryLevel->isVbusIn() ? OptTrue : OptFalse;
         isChargingNow = batteryLevel->isCharging() ? OptTrue : OptFalse;
 #endif
-        if (hasBattery) {
+        if (sampleApplies) {
+            // A failed sample leaves presence unknown: nothing below publishes it as a measurement.
+            sampleValid = classifyBatterySample(sampleValid, sampleMv, hasBattery, batteryVoltageMv);
+        } else if (hasBattery == OptTrue) {
             batteryVoltageMv = batteryLevel->getBattVoltage();
+        }
+        if (hasBattery == OptTrue) {
             // If the AXP192 returns a valid battery percentage, use it
             if (batteryLevel->getBatteryPercent() >= 0) {
                 batteryChargePercent = batteryLevel->getBatteryPercent();
@@ -1304,15 +1339,20 @@ void Power::readPowerStatus()
     //
 
     if (batteryLevel) {
-        // getBattVoltage() reports pack voltage; the OCV table is per cell.
-        const bool shutdownNow =
-            updateLowVoltageCounter(low_voltage_counter, powerStatus2.getHasBattery(), powerStatus2.getHasUSB(),
-                                    batteryLevel->getBattVoltage(), OCV[NUM_OCV_POINTS - 1] * NUM_CELLS);
-        if (low_voltage_counter)
-            LOG_DEBUG("Low voltage counter: %d/%d", low_voltage_counter, LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN);
-        if (shutdownNow) {
-            LOG_INFO("Low voltage detected, trigger deep sleep");
-            powerFSM.trigger(EVENT_LOW_BATTERY);
+        // A failed sample neither increments nor resets the counter: skip the poll entirely.
+        if (!sampleApplies || sampleValid) {
+            // The sample is reused here so the counter cannot disagree with the published voltage.
+            const uint16_t packMv = sampleApplies ? sampleMv : batteryLevel->getBattVoltage();
+            // The OCV table is per cell; both of these report pack voltage.
+            const bool shutdownNow =
+                updateLowVoltageCounter(low_voltage_counter, powerStatus2.getHasBattery(), powerStatus2.getHasUSB(), packMv,
+                                        OCV[NUM_OCV_POINTS - 1] * NUM_CELLS);
+            if (low_voltage_counter)
+                LOG_DEBUG("Low voltage counter: %d/%d", low_voltage_counter, LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN);
+            if (shutdownNow) {
+                LOG_INFO("Low voltage detected, trigger deep sleep");
+                powerFSM.trigger(EVENT_LOW_BATTERY);
+            }
         }
     }
 }
@@ -2165,15 +2205,31 @@ class LipoCharger : public HasBatteryLevel
      */
     virtual uint16_t getBattVoltage() override
     {
-        if (bq)
-            return bq->getVoltage();
+        uint16_t mv = 0;
+        return readValidatedBatteryVoltage(mv) ? mv : 0;
+    }
+
+    /**
+     * One checked pack-voltage sample: bq first, then the charger. False means the read failed,
+     * which the poll must not confuse with the SY6970's valid zero code ("no battery").
+     */
+    bool readValidatedBatteryVoltage(uint16_t &mv)
+    {
+        if (bq) {
+            mv = bq->getVoltage();
+            return true;
+        }
         if (!PPM)
-            return 0;
+            return false;
 #ifdef T_DECK_MAX
-        // The vendor conversion masks before it validates, so a failed read (-1) becomes 4844 mV.
-        return sy6970BatteryVoltageMv(PPM->readRegister(POWERS_PPM_REG_0EH));
+        const int raw = PPM->readRegister(POWERS_PPM_REG_0EH);
+        if (raw < 0)
+            return false;
+        mv = sy6970BatteryVoltageMv(raw);
+        return true;
 #else
-        return PPM->getBattVoltage();
+        mv = PPM->getBattVoltage(); // the vendor API has no failure signal to preserve
+        return true;
 #endif
     }
 
@@ -2217,6 +2273,17 @@ class LipoCharger : public HasBatteryLevel
 };
 
 LipoCharger lipoCharger;
+
+/// T-Deck Max: the LipoCharger is the only source that can report a failed voltage read, so it is
+/// the only one that needs the single-sample path.
+#ifdef T_DECK_MAX
+meshtastic::OptionalBool Power::sampleLipoBattVoltage(uint16_t &mv)
+{
+    if (batteryLevel != &lipoCharger)
+        return OptUnknown;
+    return lipoCharger.readValidatedBatteryVoltage(mv) ? OptTrue : OptFalse;
+}
+#endif
 
 /**
  * Init the Lipo battery charger
