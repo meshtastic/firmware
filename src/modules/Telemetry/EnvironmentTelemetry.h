@@ -55,7 +55,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     {
         if (chosen != DisplaySource::Auto)
             return chosen;
-        return hasLocalSensor ? DisplaySource::LocalSensor : DisplaySource::Mesh;
+        return DisplaySource::Mesh;
     }
     bool ownsFrame(const MeshModule *module) const { return module == this; }
 #if !HAS_SCREEN
