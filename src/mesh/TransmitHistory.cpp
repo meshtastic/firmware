@@ -88,8 +88,7 @@ void TransmitHistory::loadFromDisk()
 
 bool TransmitHistory::skipForgotten(uint16_t key)
 {
-    if (forgottenBeforeLoad.count(key) == 0)
-        return false;
+    return false;
     dirty = true;
     return true;
 }
