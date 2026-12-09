@@ -2063,12 +2063,16 @@ class LipoCharger : public HasBatteryLevel
      */
     bool runOnce()
     {
-#ifndef T_DECK_MAX
         if (PPM == nullptr) {
             PPM = new XPowersPPM;
-            bool result = PPM->init(Wire, I2C_SDA, I2C_SCL, BQ25896_ADDR);
+#ifdef T_DECK_MAX
+            constexpr uint8_t chargerAddress = SY6970_SLAVE_ADDRESS;
+#else
+            constexpr uint8_t chargerAddress = BQ25896_ADDR;
+#endif
+            bool result = PPM->init(Wire, I2C_SDA, I2C_SCL, chargerAddress);
             if (result) {
-                LOG_INFO("PPM BQ25896 init succeeded");
+                LOG_INFO("PPM charger init succeeded");
                 // Set the minimum operating voltage. Below this voltage, the PPM will
                 // protect PPM->setSysPowerDownVoltage(3100);
 
@@ -2097,13 +2101,12 @@ class LipoCharger : public HasBatteryLevel
                 // function
                 PPM->enableCharge();
             } else {
-                LOG_WARN("PPM BQ25896 init failed");
+                LOG_WARN("PPM charger init failed");
                 delete PPM;
                 PPM = nullptr;
                 return false;
             }
         }
-#endif
         gaugeRunOnce();
         // Ready on the charger alone, so Power stays enabled and can retry the gauge later.
         return true;
@@ -2143,7 +2146,7 @@ class LipoCharger : public HasBatteryLevel
         bq = nullptr;
         // init() bails out mid-sequence, so hand the next bus user a sane driver state.
         recoverI2CBus();
-        LOG_WARN("BQ27220 init failed (%d retries left), use BQ25896 for battery state", (int)gaugeAttemptsLeft);
+        LOG_WARN("BQ27220 init failed (%d retries left), use charger for battery state", (int)gaugeAttemptsLeft);
     }
 
     /**

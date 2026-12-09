@@ -6,9 +6,9 @@
 
 #define BUTTON_PIN 0
 
-// BQ27220 fuel gauge; LipoCharger skips the incompatible charger init on this board.
+// SY6970 charger and BQ27220 fuel gauge.
 #define HAS_PPM 1
-#define XPOWERS_CHIP_BQ25896
+#define XPOWERS_CHIP_SY6970
 #define HAS_BQ27220 1
 #define BQ27220_I2C_SDA SDA
 #define BQ27220_I2C_SCL SCL
