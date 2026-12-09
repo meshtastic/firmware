@@ -82,8 +82,7 @@ void TransmitHistory::loadFromDisk()
     spiLock->unlock();
     loaded = true;
     forgottenBeforeLoad.clear();
-    if (dirty) // an entry was forgotten before the load: rewrite the file without it
-        saveToDisk();
+
 }
 
 bool TransmitHistory::skipForgotten(uint16_t key)
