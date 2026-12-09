@@ -29,6 +29,7 @@
 #include "power/PowerBank.h"
 #include "power/PowerHAL.h"
 #include "power/SGM41562.h"
+#include "power/SY6970.h"
 #include "sleep.h"
 #ifdef ARCH_ESP32
 // #include <driver/adc.h>
@@ -2162,7 +2163,19 @@ class LipoCharger : public HasBatteryLevel
     /**
      * The raw voltage of the battery in millivolts, or NAN if unknown
      */
-    virtual uint16_t getBattVoltage() override { return bq ? bq->getVoltage() : (PPM ? PPM->getBattVoltage() : 0); }
+    virtual uint16_t getBattVoltage() override
+    {
+        if (bq)
+            return bq->getVoltage();
+        if (!PPM)
+            return 0;
+#ifdef T_DECK_MAX
+        // The vendor conversion masks before it validates, so a failed read (-1) becomes 4844 mV.
+        return sy6970BatteryVoltageMv(PPM->readRegister(POWERS_PPM_REG_0EH));
+#else
+        return PPM->getBattVoltage();
+#endif
+    }
 
     /**
      * return true if there is a battery installed in this unit
@@ -2179,7 +2192,17 @@ class LipoCharger : public HasBatteryLevel
      */
     virtual bool isCharging() override
     {
+#ifdef T_DECK_MAX
+        // SY6970's own isCharging() reports DONE (charge terminated) as charging; only an active
+        // phase means current is flowing. A failed read is not evidence of charging.
+        bool isCharging = false;
+        if (PPM) {
+            const uint8_t state = sy6970ChargeStateFromRegister(PPM->readRegister(POWERS_PPM_REG_0BH));
+            isCharging = sy6970ChargeStateIsActive(state);
+        }
+#else
         bool isCharging = PPM ? PPM->isCharging() : false;
+#endif
         if (bq) {
             if (isCharging) {
                 LOG_TRACE("BQ27220 time to full charge: %d min", bq->getTimeToFull());
