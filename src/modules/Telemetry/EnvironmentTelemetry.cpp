@@ -172,7 +172,8 @@ static TelemetrySensor *commandSensor = nullptr;
 
 namespace
 {
-EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Mesh;
+// Not persisted, so every boot starts here: Auto keeps a node with its own sensor on that sensor (#12425).
+EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Auto;
 } // namespace
 
 static constexpr uint16_t TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY = 0x8002;
@@ -201,19 +202,39 @@ void EnvironmentTelemetryModule::clearMeasurementPacket()
     }
 }
 
+// An environment sensor of our own (commandSensor is in `sensors` too). The INA/MAX17048/RAK9154 power monitors
+// are left out: they only add voltage and current, and a battery gauge alone should not hide the mesh's readings.
+bool EnvironmentTelemetryModule::hasLocalSensor() const
+{
+    if (!sensors.empty())
+        return true;
+#ifdef HAS_RAKHUB
+    if (rakSensorHub.hasSensor())
+        return true;
+#endif
+    return false;
+}
+
+EnvironmentTelemetryModule::DisplaySource EnvironmentTelemetryModule::effectiveDisplaySource() const
+{
+    return resolveDisplaySource(getDisplaySource(), hasLocalSensor());
+}
+
 bool EnvironmentTelemetryModule::shouldDisplayRemoteNode(NodeNum nodeNum) const
 {
     if (nodeNum == 0 || nodeNum == nodeDB->getNodeNum()) {
         return false;
     }
 
-    switch (getDisplaySource()) {
+    switch (effectiveDisplaySource()) {
     case DisplaySource::LocalSensor:
         return false;
     case DisplaySource::Mesh:
         return true;
     case DisplaySource::FavoriteNodesOnly:
         return nodeDB->isFavorite(nodeNum);
+    case DisplaySource::Auto: // effectiveDisplaySource() never returns Auto
+        break;
     }
 
     return false;
@@ -230,13 +251,15 @@ bool EnvironmentTelemetryModule::shouldKeepCurrentRemoteDisplay() const
 
 bool EnvironmentTelemetryModule::shouldDisplayLocalMeasurement() const
 {
-    switch (getDisplaySource()) {
+    switch (effectiveDisplaySource()) {
     case DisplaySource::LocalSensor:
         return true;
     case DisplaySource::Mesh:
         return !shouldKeepCurrentRemoteDisplay();
     case DisplaySource::FavoriteNodesOnly:
         return false;
+    case DisplaySource::Auto: // effectiveDisplaySource() never returns Auto
+        break;
     }
 
     return false;

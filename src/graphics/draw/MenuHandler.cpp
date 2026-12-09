@@ -1764,9 +1764,9 @@ void menuHandler::environmentTelemetryMenu()
 void menuHandler::environmentTelemetrySourceMenu()
 {
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
-    enum optionsNumbers { Back, LocalSensor, Mesh, FavoritesOnly, enumEnd };
-    static const char *optionsArray[enumEnd] = {"Back", "Local Sensor", "Mesh", "Favorite Nodes Only"};
-    static int optionsEnumArray[enumEnd] = {Back, LocalSensor, Mesh, FavoritesOnly};
+    enum optionsNumbers { Back, Auto, LocalSensor, Mesh, FavoritesOnly, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back", "Auto", "Local Sensor", "Mesh", "Favorite Nodes Only"};
+    static int optionsEnumArray[enumEnd] = {Back, Auto, LocalSensor, Mesh, FavoritesOnly};
 
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Source";
@@ -1782,8 +1782,11 @@ void menuHandler::environmentTelemetrySourceMenu()
         bannerOptions.InitialSelected = FavoritesOnly;
         break;
     case EnvironmentTelemetryModule::DisplaySource::Mesh:
-    default:
         bannerOptions.InitialSelected = Mesh;
+        break;
+    case EnvironmentTelemetryModule::DisplaySource::Auto:
+    default:
+        bannerOptions.InitialSelected = Auto;
         break;
     }
 
@@ -1794,7 +1797,9 @@ void menuHandler::environmentTelemetrySourceMenu()
             return;
         }
 
-        if (selected == LocalSensor) {
+        if (selected == Auto) {
+            EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::Auto);
+        } else if (selected == LocalSensor) {
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::LocalSensor);
         } else if (selected == Mesh) {
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::Mesh);

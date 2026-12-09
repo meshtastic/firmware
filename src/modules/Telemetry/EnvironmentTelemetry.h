@@ -34,6 +34,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
         LocalSensor = 0,
         Mesh = 1,
         FavoriteNodesOnly = 2,
+        Auto = 3, // LocalSensor when this node has an environment sensor, Mesh otherwise
     };
 
     EnvironmentTelemetryModule()
@@ -49,6 +50,13 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     virtual bool wantUIFrame() override;
     static DisplaySource getDisplaySource();
     static void setDisplaySource(DisplaySource source);
+    /// The source the screen follows: Auto resolves to LocalSensor or Mesh, the others are kept.
+    static constexpr DisplaySource resolveDisplaySource(DisplaySource chosen, bool hasLocalSensor)
+    {
+        if (chosen != DisplaySource::Auto)
+            return chosen;
+        return hasLocalSensor ? DisplaySource::LocalSensor : DisplaySource::Mesh;
+    }
     bool ownsFrame(const MeshModule *module) const { return module == this; }
 #if !HAS_SCREEN
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
@@ -93,6 +101,8 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     bool shouldDisplayLocalMeasurement() const;
     bool shouldKeepCurrentRemoteDisplay() const;
     bool shouldDisplayRemoteNode(NodeNum nodeNum) const;
+    bool hasLocalSensor() const;
+    DisplaySource effectiveDisplaySource() const;
 
     bool firstTime = 1;
     // IAQ banner state. Members rather than a function-local static so the cooldown is
