@@ -381,6 +381,30 @@ static void test_tm_unknownPackets_dropOnNPlusOne(void)
 }
 
 /**
+ * Verify shouldDropOpaque() enforces unknown_packet_threshold for undecodable packets
+ * relayed without entering MeshModule::callModules().
+ */
+static void test_tm_opaque_dropOnNPlusOne(void)
+{
+    moduleConfig.traffic_management.unknown_packet_threshold = 2;
+    TrafficManagementModuleTestShim module;
+    meshtastic_MeshPacket packet = makeUnknownPacket(kRemoteNode);
+
+    TEST_ASSERT_FALSE(module.shouldDropOpaque(packet));
+    TEST_ASSERT_FALSE(module.shouldDropOpaque(packet));
+    TEST_ASSERT_TRUE(module.shouldDropOpaque(packet));
+
+    meshtastic_TrafficManagementStats stats = module.getStats();
+    TEST_ASSERT_EQUAL_UINT32(1, stats.unknown_packet_drops);
+    TEST_ASSERT_EQUAL_UINT32(3, stats.packets_inspected);
+
+    moduleConfig.has_traffic_management = false;
+    TEST_ASSERT_FALSE(module.shouldDropOpaque(packet));
+    stats = module.getStats();
+    TEST_ASSERT_EQUAL_UINT32(3, stats.packets_inspected);
+}
+
+/**
  * Verify duplicate position broadcasts inside the dedup window are dropped.
  * Important because this is the primary airtime-saving behavior.
  */
@@ -3395,6 +3419,7 @@ TM_TEST_ENTRY void setup()
     UNITY_BEGIN();
     RUN_TEST(test_tm_moduleDisabled_doesNothing);
     RUN_TEST(test_tm_unknownPackets_dropOnNPlusOne);
+    RUN_TEST(test_tm_opaque_dropOnNPlusOne);
     RUN_TEST(test_tm_positionDedup_dropsDuplicateWithinWindow);
     RUN_TEST(test_tm_positionDedup_allowsMovedPosition);
     RUN_TEST(test_tm_rateLimit_dropsOnlyAfterThreshold);

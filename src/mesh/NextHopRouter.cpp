@@ -57,10 +57,22 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     // routing-isolated seen-set. Genuine originator (re)transmissions (hop_start == hop_limit) are
     // always relayed so reliable opaque unicast still propagates (mirrors FloodingRouter's isRepeated).
     const bool isOriginatorTx = p->hop_start > 0 && p->hop_start == p->hop_limit;
-    if (opaqueWasSeenRecently(getFrom(p), p->id) && !isOriginatorTx) {
+    const bool wasSeen = opaqueWasSeenRecently(getFrom(p), p->id);
+    if (wasSeen && !isOriginatorTx) {
         LOG_TRACE("Drop duplicate opaque relay from 0x%08x id 0x%08x", getFrom(p), p->id);
         return false;
     }
+
+#if HAS_TRAFFIC_MANAGEMENT
+    // Opaque frames never reach modules, so the unknown-packet threshold has to be applied here.
+    // Originator retransmissions (wasSeen && isOriginatorTx) are not counted again, and rejected
+    // packets are not recorded in opaqueSeen so their retransmissions remain rejected too.
+    if (!wasSeen && trafficManagementModule && trafficManagementModule->shouldDropOpaque(*p))
+        return false;
+#endif
+
+    if (!wasSeen)
+        recordOpaqueSeen(getFrom(p), p->id);
 
     meshtastic_MeshPacket *relay = packetPool.allocCopy(*p);
     if (!relay)
@@ -81,22 +93,25 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     return res == ERRNO_OK;
 }
 
-// Isolated dedup for opaque relays (see relayOpaquePacket). Returns true if (from,id) is already in the
-// ring; otherwise records it (round-robin eviction) and returns false. A separate table from
-// PacketHistory on purpose: opaque frames must never influence routing/ACK/next-hop. No timestamps -
-// a stale (from,id) can't false-match a later packet because ids are effectively random.
-bool NextHopRouter::opaqueWasSeenRecently(NodeNum from, PacketId id)
+// Isolated dedup for opaque relays (see relayOpaquePacket). A separate table from PacketHistory
+// on purpose: opaque frames must never influence routing/ACK/next-hop. No timestamps - a stale
+// (from,id) can't false-match a later packet because ids are effectively random.
+bool NextHopRouter::opaqueWasSeenRecently(NodeNum from, PacketId id) const
 {
     for (uint8_t i = 0; i < OPAQUE_SEEN_MAX; i++) {
         if (opaqueSeen[i].sender == from && opaqueSeen[i].id == id)
             return true;
     }
-    // Not seen: record it, overwriting the oldest-written slot (FIFO). Empty slots hold id 0, which a
-    // real entry never has (relayOpaquePacket drops id 0), so they simply never match above.
+    return false;
+}
+
+void NextHopRouter::recordOpaqueSeen(NodeNum from, PacketId id)
+{
+    // Overwrite the oldest-written slot (FIFO). Empty slots hold id 0, which a real entry never
+    // has (relayOpaquePacket drops id 0), so they simply never match in opaqueWasSeenRecently().
     opaqueSeen[opaqueSeenNext].sender = from;
     opaqueSeen[opaqueSeenNext].id = id;
     opaqueSeenNext = (uint8_t)((opaqueSeenNext + 1) % OPAQUE_SEEN_MAX);
-    return false;
 }
 
 PendingPacket::PendingPacket(meshtastic_MeshPacket *p, uint8_t numRetransmissions)

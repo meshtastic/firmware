@@ -1734,6 +1734,18 @@ bool TrafficManagementModule::shouldDropUnknown(const meshtastic_MeshPacket *p, 
 #endif
 }
 
+bool TrafficManagementModule::shouldDropOpaque(const meshtastic_MeshPacket &mp)
+{
+    if (!moduleConfig.has_traffic_management)
+        return false;
+    incrementStat(&stats.packets_inspected);
+    if (!shouldDropUnknown(&mp, clockMs()))
+        return false;
+    logAction("drop", &mp, "unknown");
+    incrementStat(&stats.unknown_packet_drops);
+    return true;
+}
+
 void TrafficManagementModule::logAction(const char *action, const meshtastic_MeshPacket *p, const char *reason) const
 {
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
