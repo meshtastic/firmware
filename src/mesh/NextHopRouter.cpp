@@ -340,6 +340,12 @@ std::optional<uint8_t> NextHopRouter::getNextHop(NodeNum to, uint8_t relay_node)
             LOG_INFO("Next hop 0x%x for 0x%08x stale (age/fails); flood and clear", node->next_hop, to);
             node->next_hop = NO_NEXT_HOP_PREFERENCE; // clear persisted route
             clearRouteHealth(to);                    // clear RAM health
+#if HAS_TRAFFIC_MANAGEMENT
+            // The TMM cache mirrors this hop. Left there, the fallback below would hand it straight
+            // back on the next lookup, with no health record left to age it.
+            if (trafficManagementModule)
+                trafficManagementModule->clearNextHop(to);
+#endif
             return std::nullopt;
         }
 
