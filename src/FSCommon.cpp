@@ -17,13 +17,14 @@
 #endif
 
 #if defined(ARCH_NRF52) || defined(ARCH_STM32)
-// Adafruit_LittleFS (nRF52) and STM32_LittleFS both wrap littlefs v1, which predates lfs_fs_size().
-// Count the blocks currently in use with lfs_traverse() instead.
+#if LFS_VERSION_MAJOR < 2
+// nRF52 and STM32 bundle littlefs v1, which predates lfs_fs_size(); count the used blocks with lfs_traverse().
 static int fsCountBlockCb(void *ctx, lfs_block_t)
 {
     *static_cast<size_t *>(ctx) += 1;
     return 0;
 }
+#endif
 
 size_t fsTotalBytes()
 {
@@ -41,7 +42,11 @@ size_t fsUsedBytes()
     size_t blocks = 0;
     FSCom._lockFS();
 #if LFS_VERSION_MAJOR >= 2
-    int err = lfs_fs_traverse(fs, fsCountBlockCb, &blocks);
+    // nRF54 bundles littlefs v2, where lfs_fs_traverse() reports a subdirectory's pair twice
+    const lfs_ssize_t used = lfs_fs_size(fs);
+    const int err = used < 0 ? (int)used : 0;
+    if (used > 0)
+        blocks = (size_t)used;
 #else
     int err = lfs_traverse(fs, fsCountBlockCb, &blocks);
 #endif
@@ -83,7 +88,7 @@ size_t fsUsedBytes()
     return (size_t)(info.capacity - info.available);
 }
 #else
-// ESP32 LittleFS and the nRF54L15 wrapper expose these directly.
+// ESP32 LittleFS exposes these directly.
 size_t fsTotalBytes()
 {
     return FSCom.totalBytes();
