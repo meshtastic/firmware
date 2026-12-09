@@ -33,6 +33,7 @@ class QuiescingBLEDfu : public BLEDfu
     };
     static BLECharacteristic::write_authorize_cb_t libraryCb;
 
+#ifndef ARCH_NRF54L // there the address is live application RAM, and the bootloader never accepts the data
     // The bootloader reads this from .noinit to reconnect to the same peer; layout and CRC match the library's.
     struct PeerData {
         ble_gap_addr_t addr;
@@ -53,6 +54,7 @@ class QuiescingBLEDfu : public BLEDfu
         }
         return crc;
     }
+#endif
 
     // Leaves through a reset, never the library's switch to the main stack and jump: the compiler may still pop the
     // task's frame after the switch, from the wrong stack.
@@ -73,7 +75,6 @@ class QuiescingBLEDfu : public BLEDfu
         sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply);
 
 #ifndef ARCH_NRF54L
-        // On nRF54L this address is live application RAM, and its bootloader never accepts the data.
         PeerData *peer = reinterpret_cast<PeerData *>(0x20007F80UL);
         memset(peer, 0, sizeof(*peer));
         uint16_t sysAttrLen = sizeof(peer->sys_attr);
