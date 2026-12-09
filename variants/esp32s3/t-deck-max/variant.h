@@ -6,6 +6,14 @@
 
 #define BUTTON_PIN 0
 
+// BQ27220 fuel gauge; LipoCharger skips the incompatible charger init on this board.
+#define HAS_PPM 1
+#define XPOWERS_CHIP_BQ25896
+#define HAS_BQ27220 1
+#define BQ27220_I2C_SDA SDA
+#define BQ27220_I2C_SCL SCL
+#define BQ27220_DESIGN_CAPACITY 1400
+
 // Display (E-Ink). Shared SPI with SX1262; same global SPIClass as RadioLib.
 #define PIN_EINK_CS 34
 #define PIN_EINK_DC 35

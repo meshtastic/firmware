@@ -2063,6 +2063,7 @@ class LipoCharger : public HasBatteryLevel
      */
     bool runOnce()
     {
+#ifndef T_DECK_MAX
         if (PPM == nullptr) {
             PPM = new XPowersPPM;
             bool result = PPM->init(Wire, I2C_SDA, I2C_SCL, BQ25896_ADDR);
@@ -2102,6 +2103,7 @@ class LipoCharger : public HasBatteryLevel
                 return false;
             }
         }
+#endif
         gaugeRunOnce();
         // Ready on the charger alone, so Power stays enabled and can retry the gauge later.
         return true;
@@ -2157,7 +2159,7 @@ class LipoCharger : public HasBatteryLevel
     /**
      * The raw voltage of the battery in millivolts, or NAN if unknown
      */
-    virtual uint16_t getBattVoltage() override { return bq ? bq->getVoltage() : PPM->getBattVoltage(); }
+    virtual uint16_t getBattVoltage() override { return bq ? bq->getVoltage() : (PPM ? PPM->getBattVoltage() : 0); }
 
     /**
      * return true if there is a battery installed in this unit
@@ -2167,19 +2169,19 @@ class LipoCharger : public HasBatteryLevel
     /**
      * return true if there is an external power source detected
      */
-    virtual bool isVbusIn() override { return PPM->isVbusIn(); }
+    virtual bool isVbusIn() override { return PPM ? PPM->isVbusIn() : false; }
 
     /**
      * return true if the battery is currently charging
      */
     virtual bool isCharging() override
     {
-        bool isCharging = PPM->isCharging();
+        bool isCharging = PPM ? PPM->isCharging() : false;
         if (bq) {
             if (isCharging) {
                 LOG_TRACE("BQ27220 time to full charge: %d min", bq->getTimeToFull());
             } else {
-                if (!PPM->isVbusIn()) {
+                if (!isVbusIn()) {
                     LOG_TRACE("BQ27220 time to empty: %d min (%d mAh)", bq->getTimeToEmpty(), bq->getRemainingCapacity());
                 }
             }
