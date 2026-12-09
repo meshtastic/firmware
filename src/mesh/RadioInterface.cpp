@@ -939,7 +939,7 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
         delay = (2 * CWmax * slotTimeMsec) + random(pow_of_2(CWmax) - pow_of_2(CWsize), pow_of_2(CWmax)) * slotTimeMsec;
-        //Same rebroadcast probabilties but gives far away nodes more slots instead of close nodes more slots.  This reduces collision.
+        //Either same or similiar rebroadcast probabilties but gives far away nodes more slots instead of close nodes more slots.  This reduces collision.
         LOG_DEBUG("rx_snr found in packet. Setting tx delay:%d", delay);
     }
 
