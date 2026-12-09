@@ -381,11 +381,11 @@ static void test_absentSubmessages_noSatelliteGhostRows(void)
 // --- sanitizeUtf8 firewall (hostile v24 names) ---
 
 // The truncation firewall: a wide-but-VALID v24 long_name (UserLite allows 40
-// bytes) whose 25-byte slim copy cuts a multi-byte sequence in half. Without
-// migration's sanitizeUtf8, the orphaned lead byte makes the next
-// saveNodeDatabaseToDisk() fail its PB_VALIDATE_UTF8 encode - and a failed
-// save is what triggers saveToDisk()'s fsFormat() wipe on device.
-static void test_truncatedWideName_sanitizedAndReencodable(void)
+// bytes) whose 25-byte slim copy would cut a multi-byte sequence in half. The
+// conversion must drop that partial character before sanitizeUtf8 runs so the
+// migrated store stays valid and saveNodeDatabaseToDisk() cannot fail its
+// PB_VALIDATE_UTF8 encode - a failed save triggers saveToDisk()'s fsFormat() wipe.
+static void test_truncatedWideName_boundaryDroppedAndReencodable(void)
 {
     // 23 ASCII bytes then Euro signs straddling the 24-byte truncation boundary.
     std::string straddle(23, 'a');
@@ -399,7 +399,6 @@ static void test_truncatedWideName_sanitizedAndReencodable(void)
     const meshtastic_NodeInfoLite *ns = db->getMeshNode(0xB2000002);
     TEST_ASSERT_NOT_NULL(ns);
     std::string expected(23, 'a');
-    expected += '?'; // orphaned 0xE2 lead byte after the cut, replaced by sanitizeUtf8
     TEST_ASSERT_EQUAL_STRING(expected.c_str(), ns->long_name);
     assertValidUtf8(ns->long_name, sizeof(ns->long_name));
 
@@ -563,7 +562,7 @@ NDBM_TEST_ENTRY void setup()
     RUN_TEST(test_absentSubmessages_noSatelliteGhostRows);
 
     printf("\n=== sanitizeUtf8 firewall ===\n");
-    RUN_TEST(test_truncatedWideName_sanitizedAndReencodable);
+    RUN_TEST(test_truncatedWideName_boundaryDroppedAndReencodable);
     RUN_TEST(test_rawInvalidUtf8Node_droppedWithoutBreakingMigration);
 
     printf("\n=== Capacity and persistence ===\n");
