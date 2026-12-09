@@ -210,6 +210,9 @@ class MeshService
         }
     }
 
+    /// Broadcast our NodeInfo on the interactive 60 s throttle - an admin just changed the owner
+    virtual void announceOwnerChange();
+
     /// User-initiated ping: sends our latest location to the mesh (if we have it), otherwise our nodeinfo.
     /// NodeInfo is held off only by the 60s interactive floor, not the 30 min periodic one.
     PingResult trySendPosition(NodeNum dest, bool wantReplies = false);
