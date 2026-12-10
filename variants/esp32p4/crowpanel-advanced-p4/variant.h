@@ -58,10 +58,12 @@ extern void stc8_gpio_set_level(int gpio, unsigned char level);
 
 #elif defined(CROWPANEL_ADV_P4_70_90_101_V2_0)
 // TODO
-#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_3)
-// TODO
-#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_1)
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_2)
+// CrowPanel Advanced P4 70/90/101 wireless module socket signal pins changed
+// since v1.2 the original IO53 and IO54 were adjusted to IO27 and IO28,
+// and IO27 and IO28 were adjusted to IO53 and IO54, respectively.
 extern void stc8_gpio_set_level(int gpio, unsigned char level);
+
 #define GPS_DEFAULT_NOT_PRESENT 1
 #define GPS_RX_PIN 54
 #define GPS_TX_PIN 53

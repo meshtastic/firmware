@@ -105,8 +105,6 @@ static const uint8_t T13 = 15;
 
 #elif defined(CROWPANEL_ADV_P4_70_90_101_V2_0)
 // TODO
-#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_3)
-// TODO
 #elif defined(CROWPANEL_ADV_P4_70_90_101_V1_1)
 // CrowPanel Advanced P4 70/90/101" >= V1.1
 #define BOARD_SDIO_ESP_HOSTED_CLK 18
