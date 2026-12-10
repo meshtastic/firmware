@@ -178,6 +178,8 @@ bool fill(uint8_t *buffer, size_t length, bool useRadioEntropy)
     filled = true;
     for (size_t offset = 0; filled && offset < length; offset += 256)
         filled = getentropy(buffer + offset, std::min<size_t>(length - offset, 256)) == 0;
+    if (!filled)
+        LOG_WARN("Ambiq ADC entropy failed, falling back to software entropy");
 #elif defined(ARCH_PORTDUINO)
     // Prefer the host OS RNG first when running under Portduino.
 #ifdef __linux__

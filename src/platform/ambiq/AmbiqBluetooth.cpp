@@ -22,9 +22,8 @@ static size_t lastToRadioLen;
 static std::atomic<bool> closePending{false};
 static bool advertiseWanted = true; // false while BLE is shut down
 
-// NimBLE host internal. This host reports a peripheral connection only after the remote version and features arrive,
-// and the bench saw one that never got reported, so the link state comes from the host's list of connections and not
-// from the connect and disconnect events.
+// NimBLE host internal. This host reports a peripheral connection late, once never, so the link state comes from its
+// connection list and not from the connect and disconnect events.
 extern "C" uint16_t ble_hs_atomic_first_conn_handle(void);
 static bool bleStarted = false;
 static uint16_t link()
@@ -76,14 +75,8 @@ struct PacketQueue {
     }
 };
 
-/*
-  Same design as src/nimble/NimbleBluetooth.cpp: the NimBLE host task runs onWrite and onRead, the main task
-  runs runOnce, and only the main task calls into PhoneAPI.
-  - onWrite pushes into fromPhone; runOnce pops and calls handleToRadio.
-  - onRead sets waitingForRead and polls; runOnce calls getFromRadio, pushes into toPhone, clears the flag;
-    onRead pops. Outside STATE_SEND_PACKETS runOnce preloads toPhone, which speeds up the config download.
-  - onDisconnect only sets closePending; runOnce calls close().
-*/
+// As in NimbleBluetooth.cpp: the host task callbacks only queue, and runOnce in the main task is the only caller of
+// PhoneAPI. Outside STATE_SEND_PACKETS it preloads toPhone, which speeds up the config download.
 class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
 {
   public:
@@ -101,9 +94,8 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
   protected:
     int32_t runOnce() override
     {
-        // The next run is set first and runOnce returns -1, so a wake() from the host task after this line wins and work
-        // queued before it is seen below. A returned delay would overwrite such a wake (OSThread::run). The 5 s poll
-        // keeps the advertising in step with the state.
+        // Next run first, then return -1: a wake() from the host task after this line wins (see OSThread::run). The 5 s
+        // poll keeps the advertising in step.
         setIntervalFromNow(5000);
         if (closePending.exchange(false)) {
             close();
@@ -128,11 +120,8 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
         return -1;
     }
 
-    // As on ESP32, advertising is handled here and not in the host task. It follows the state, so no event can get lost:
-    // on while BLE is wanted and there is no link, else off. This also stops the advertising that NimBLE restarts by
-    // itself after a host reset (NimBLEAdvertising::onHostSync) while BLE is off, and drops a link made then.
-    // ponytail: that advertising runs until the next poll (up to 5 s); wake this thread from the host's reset callback
-    // if that ever matters. False while the host is not synced.
+    // Advertising follows the state from the main task, as on ESP32: on while wanted and without a link, else off, also
+    // after NimBLE restarts it on a host reset (up to 5 s late). False while the host is not synced.
     bool serviceAdvertising()
     {
         if (!ble_hs_synced())

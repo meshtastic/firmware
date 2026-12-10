@@ -39,7 +39,7 @@
 // 1 = send each radio command as one buffered SPI transfer, instead of RadioLib's one
 // SPI.transfer() call per byte. On nRF52 and ESP32 that per-byte call is its own DMA transfer, which
 // put a 200-byte payload write about 1.9 ms past the end of a SHORT_TURBO channel scan; buffered, it
-// finishes inside the scan. On every other architecture there is no buffered call to use.
+// finishes inside the scan. Ambiq also has the buffered call; the other architectures do not.
 // This guards a virtual override, so it must hold the same value in every translation unit: set it
 // here rather than per-env, or the vtable disagrees across the build.
 #ifndef RADIO_SPI_BULK
