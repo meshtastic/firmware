@@ -70,6 +70,26 @@ class MeshMapModule : private concurrency::OSThread
     size_t queued();
     uint32_t droppedCount() const { return dropped; }
 
+    /// Who we are and how the radio is set; recorded once per start and again whenever it changes.
+    struct SessionParams {
+        uint32_t ourNodenum = 0;
+        std::string firmware;
+        int region = 0;
+        int modemPreset = -1; // -1 for custom modem settings
+        float frequencyMhz = 0;
+        float bandwidthKhz = 0;
+        uint8_t spreadFactor = 0, codingRate = 0;
+        uint16_t preambleSymbols = 0;
+        bool operator==(const SessionParams &o) const
+        {
+            return ourNodenum == o.ourNodenum && firmware == o.firmware && region == o.region && modemPreset == o.modemPreset &&
+                   frequencyMhz == o.frequencyMhz && bandwidthKhz == o.bandwidthKhz && spreadFactor == o.spreadFactor &&
+                   codingRate == o.codingRate && preambleSymbols == o.preambleSymbols;
+        }
+    };
+    /// Insert a session row unless p matches the last one recorded by this process. True when a row was written.
+    bool recordSession(const SessionParams &p, int64_t nowMs);
+
     struct PruneResult {
         size_t removed; // rows deleted this pass
         bool more;      // a batch limit was hit; older rows remain
@@ -110,6 +130,7 @@ class MeshMapModule : private concurrency::OSThread
         PRUNE_POSITION,
         PRUNE_LINK,
         PRUNE_NODE,
+        INSERT_SESSION,
         STMT_COUNT
     };
 
@@ -129,6 +150,8 @@ class MeshMapModule : private concurrency::OSThread
     uint32_t retentionDays;
     int32_t msUntilPrune = 0; // counts down in flush ticks, so the first prune runs shortly after start
     CallbackObserver<MeshMapModule, void *> rebootObserver{this, &MeshMapModule::onReboot};
+    SessionParams lastSession;
+    bool hasSession = false;
 };
 
 extern MeshMapModule *meshMapModule;

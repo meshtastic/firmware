@@ -159,6 +159,12 @@ class RadioInterface
     /// The radio constructed last and not yet destroyed: the one initLoRa() kept, or null.
     static RadioInterface *active;
 
+    /// Modem parameters in use, for observers that record them.
+    float getBandwidthKhz() const { return bw; }
+    uint8_t getSpreadFactor() const { return sf; }
+    uint8_t getCodingRate() const { return cr; }
+    uint16_t getPreambleLength() const { return preambleLength; }
+
     /// True if this radio's driver drives pin (CS, IRQ, reset, busy, RF switch).
     virtual bool usesPin(uint32_t pin) const { return false; }
 

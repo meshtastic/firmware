@@ -3,6 +3,8 @@
 #if ARCH_PORTDUINO && HAS_SQLITE3
 
 #include "MeshTypes.h"
+#include "NodeDB.h"
+#include "RadioInterface.h"
 #include "mesh/CryptoEngine.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
@@ -100,6 +102,21 @@ static const char *const MIGRATIONS[] = {
     "  precision_bits INTEGER"
     ");"
     "CREATE INDEX position_node ON position(nodenum, rx_time);",
+
+    // v2: who we were and how the radio was set, so readers can drop our own echoes and compute airtime.
+    "CREATE TABLE session("
+    "  started_at INTEGER NOT NULL," // one row per daemon start or radio reconfiguration
+    "  our_nodenum INTEGER NOT NULL,"
+    "  firmware TEXT NOT NULL,"
+    "  region INTEGER NOT NULL,"
+    "  modem_preset INTEGER," // NULL with custom modem settings
+    "  frequency_mhz REAL,"
+    "  bandwidth_khz REAL NOT NULL,"
+    "  spread_factor INTEGER NOT NULL,"
+    "  coding_rate INTEGER NOT NULL," // the x in 4/x
+    "  preamble_symbols INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX session_time ON session(started_at);",
 };
 
 int MeshMapModule::schemaVersion()
@@ -125,6 +142,11 @@ static bool keepsPayload(meshtastic_PortNum port)
 static bool storesReport(meshtastic_PortNum port)
 {
     return keepsPayload(port) && port != meshtastic_PortNum_NODEINFO_APP;
+}
+
+static void bindU32(sqlite3_stmt *s, int i, uint32_t v)
+{
+    sqlite3_bind_int64(s, i, (sqlite3_int64)v);
 }
 
 static int64_t wallClockMs()
@@ -210,6 +232,8 @@ bool MeshMapModule::prepareStatements()
         "DELETE FROM position WHERE rx_time < ?1;",
         "DELETE FROM link WHERE last_seen < ?1;",
         "DELETE FROM node WHERE last_heard < ?1;",
+        "INSERT INTO session(started_at, our_nodenum, firmware, region, modem_preset, frequency_mhz, bandwidth_khz,"
+        " spread_factor, coding_rate, preamble_symbols) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
     };
     for (int i = 0; i < STMT_COUNT; i++) {
         if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
@@ -286,8 +310,52 @@ size_t MeshMapModule::queued()
     return pending.size();
 }
 
+bool MeshMapModule::recordSession(const SessionParams &p, int64_t nowMs)
+{
+    if (!isReady() || (hasSession && p == lastSession))
+        return false;
+    sqlite3_stmt *s = stmts[INSERT_SESSION];
+    sqlite3_bind_int64(s, 1, nowMs / 1000);
+    bindU32(s, 2, p.ourNodenum);
+    sqlite3_bind_text(s, 3, p.firmware.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(s, 4, p.region);
+    if (p.modemPreset >= 0)
+        sqlite3_bind_int(s, 5, p.modemPreset);
+    if (p.frequencyMhz > 0)
+        sqlite3_bind_double(s, 6, p.frequencyMhz);
+    sqlite3_bind_double(s, 7, p.bandwidthKhz);
+    sqlite3_bind_int(s, 8, p.spreadFactor);
+    sqlite3_bind_int(s, 9, p.codingRate);
+    sqlite3_bind_int(s, 10, p.preambleSymbols);
+    const int rc = sqlite3_step(s);
+    sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
+    if (rc != SQLITE_DONE) {
+        LOG_WARN("MeshMap: session write failed: %s", sqlite3_errstr(rc));
+        return false;
+    }
+    lastSession = p;
+    hasSession = true;
+    return true;
+}
+
 int32_t MeshMapModule::runOnce()
 {
+    // Modules start before the radio, so the session is recorded from the first tick that has one.
+    if (RadioInterface::active && nodeDB) {
+        RadioInterface *radio = RadioInterface::active;
+        SessionParams p;
+        p.ourNodenum = nodeDB->getNodeNum();
+        p.firmware = optstr(APP_VERSION);
+        p.region = config.lora.region;
+        p.modemPreset = config.lora.use_preset ? (int)config.lora.modem_preset : -1;
+        p.frequencyMhz = radio->getFreq();
+        p.bandwidthKhz = radio->getBandwidthKhz();
+        p.spreadFactor = radio->getSpreadFactor();
+        p.codingRate = radio->getCodingRate();
+        p.preambleSymbols = radio->getPreambleLength();
+        recordSession(p, wallClockMs());
+    }
     flush();
     if (dropped != droppedReported) {
         LOG_WARN("MeshMap: %u observations dropped, queue full", dropped - droppedReported);
@@ -368,11 +436,6 @@ size_t MeshMapModule::flush()
         return 0;
     }
     return batch.size();
-}
-
-static void bindU32(sqlite3_stmt *s, int i, uint32_t v)
-{
-    sqlite3_bind_int64(s, i, (sqlite3_int64)v);
 }
 
 static void step(sqlite3_stmt *s)

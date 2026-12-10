@@ -10,7 +10,8 @@
 // Regressions guarded: v1's CREATE TABLEs re-run on every boot, which fails with "table already
 // exists" and disables the map from the first restart on; a half-applied migration that bumps or
 // keeps tables without its version; an older build quietly opening a newer schema; WAL not engaged,
-// which puts a rollback journal and an fsync per transaction on a Pi's SD card.
+// which puts a rollback journal and an fsync per transaction on a Pi's SD card; and the v1 -> v2 step
+// (the session table) losing or rewriting the frames a field node collected under v1.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -57,7 +58,7 @@ void test_fresh_database_reaches_current_schema(void)
 
     TEST_ASSERT_TRUE(map.isReady());
     TEST_ASSERT_EQUAL_INT(MeshMapModule::schemaVersion(), map.database().userVersion());
-    for (const char *table : {"rx_frame", "node", "link", "remote_report", "position", "route_hop"})
+    for (const char *table : {"rx_frame", "node", "link", "remote_report", "position", "route_hop", "session"})
         TEST_ASSERT_TRUE_MESSAGE(tableExists(map.database().handle(), table), table);
 }
 
@@ -118,6 +119,28 @@ void test_failed_migration_rolls_back_to_previous_version(void)
     TEST_ASSERT_FALSE(tableExists(db.handle(), "b"));
 }
 
+// A database collected by a v1 build (session table absent, user_version 1), as on the first field node.
+void test_v1_database_upgrades_to_v2_and_keeps_its_rows(void)
+{
+    {
+        MeshMapModule map(dbPath);
+        TEST_ASSERT_TRUE(map.database().exec("INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, size)"
+                                             " VALUES(1796938349522, 3449695706, 4294967295, 165867599, 26);"
+                                             "DROP TABLE session; PRAGMA user_version = 1;"));
+    }
+    MeshMapModule map(dbPath);
+
+    TEST_ASSERT_TRUE(map.isReady());
+    TEST_ASSERT_EQUAL_INT(2, map.database().userVersion());
+    TEST_ASSERT_TRUE(tableExists(map.database().handle(), "session"));
+    sqlite3_stmt *stmt = nullptr;
+    sqlite3_prepare_v2(map.database().handle(), "SELECT count(*), max(sender) FROM rx_frame;", -1, &stmt, nullptr);
+    TEST_ASSERT_EQUAL_INT(SQLITE_ROW, sqlite3_step(stmt));
+    TEST_ASSERT_EQUAL_INT64(1, sqlite3_column_int64(stmt, 0));
+    TEST_ASSERT_EQUAL_INT64(3449695706LL, sqlite3_column_int64(stmt, 1));
+    sqlite3_finalize(stmt);
+}
+
 void test_unopenable_path_leaves_module_inert(void)
 {
     MeshMapModule map(SqliteDb::pathIn(dbPath + ".missing-dir", "meshmap.db"));
@@ -163,6 +186,7 @@ void setup()
     RUN_TEST(test_reopen_keeps_schema_and_rows);
     RUN_TEST(test_newer_schema_is_refused_and_left_untouched);
     RUN_TEST(test_failed_migration_rolls_back_to_previous_version);
+    RUN_TEST(test_v1_database_upgrades_to_v2_and_keeps_its_rows);
     RUN_TEST(test_unopenable_path_leaves_module_inert);
     RUN_TEST(test_database_is_in_wal_mode);
     RUN_TEST(test_pathIn_joins_with_or_without_trailing_slash);

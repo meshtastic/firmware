@@ -24,6 +24,11 @@
 // a unit mismatch that prunes fresh rows or keeps stale ones; pruning with an unset clock or with
 // retention 0; a backlog deleted in one pass, or reported finished while rows remain.
 //
+// The session table is how a reader tells our own echoes from other traffic and turns frame sizes
+// into airtime. Guarded: a row per flush tick instead of per change (the table would grow every 5 s);
+// a radio reconfiguration not recorded, leaving later frames timed with the old modem settings; our
+// node number stored signed; custom modem settings stored as preset 0 (LONG_FAST) instead of NULL.
+//
 // meshtasticd leaves by execv() on an admin reboot and by exit() on an admin shutdown, so the module's
 // destructor never runs. Guarded: frames still in the queue lost on the way out, and the WAL left
 // unmerged so that a copy of meshmap.db alone holds no data.
@@ -447,6 +452,49 @@ void test_prune_does_nothing_with_retention_zero_or_an_unset_clock(void)
     TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM rx_frame;"));
 }
 
+static MeshMapModule::SessionParams longFast()
+{
+    MeshMapModule::SessionParams p;
+    p.ourNodenum = 0xcd9e2dda;
+    p.firmware = "2.8.3.test";
+    p.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    p.modemPreset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    p.frequencyMhz = 906.875f;
+    p.bandwidthKhz = 250;
+    p.spreadFactor = 11;
+    p.codingRate = 5;
+    p.preambleSymbols = 16;
+    return p;
+}
+
+void test_session_is_recorded_once_and_again_on_change(void)
+{
+    MeshMapModule map(dbPath);
+    MeshMapModule::SessionParams p = longFast();
+
+    TEST_ASSERT_TRUE(map.recordSession(p, PRUNE_NOW_MS));
+    TEST_ASSERT_FALSE(map.recordSession(p, PRUNE_NOW_MS + 5000));
+    p.spreadFactor = 12;
+    TEST_ASSERT_TRUE(map.recordSession(p, PRUNE_NOW_MS + 10000));
+
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM session;"));
+    TEST_ASSERT_EQUAL_INT64(0xcd9e2dda, scalar(map, "SELECT our_nodenum FROM session LIMIT 1;"));
+    TEST_ASSERT_EQUAL_INT64(PRUNE_NOW_MS / 1000, scalar(map, "SELECT min(started_at) FROM session;"));
+    TEST_ASSERT_EQUAL_INT64(12, scalar(map, "SELECT spread_factor FROM session ORDER BY started_at DESC LIMIT 1;"));
+}
+
+void test_custom_modem_settings_store_no_preset(void)
+{
+    MeshMapModule map(dbPath);
+    MeshMapModule::SessionParams p = longFast();
+    p.modemPreset = -1;
+
+    TEST_ASSERT_TRUE(map.recordSession(p, PRUNE_NOW_MS));
+
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT modem_preset FROM session;")); // scalar() reads NULL as -1
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM session WHERE modem_preset IS NOT NULL;"));
+}
+
 static bool fileExists(const std::string &path)
 {
     struct stat st;
@@ -522,6 +570,8 @@ void setup()
     RUN_TEST(test_prune_follows_the_times_observeRx_writes);
     RUN_TEST(test_prune_drains_a_backlog_in_batches);
     RUN_TEST(test_prune_does_nothing_with_retention_zero_or_an_unset_clock);
+    RUN_TEST(test_session_is_recorded_once_and_again_on_change);
+    RUN_TEST(test_custom_modem_settings_store_no_preset);
     RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
     RUN_TEST(test_reboot_notification_closes_the_database);
 #endif
