@@ -331,7 +331,6 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
 void listDir(const char *dirname, uint8_t levels, bool del)
 {
 #ifdef FSCom
-    char buffer[255];
     File root = FSCom.open(dirname, FILE_O_READ);
     if (!root || !root.isDirectory())
         return;
@@ -339,29 +338,29 @@ void listDir(const char *dirname, uint8_t levels, bool del)
     File file = root.openNextFile();
     while (file && file.name()[0]) { // file.name()[0] check: workaround for Adafruit LittleFS nRF52 bug #4395
 #if defined(ARCH_ESP32)
-        strlcpy(buffer, file.path(), sizeof(buffer));
+        const String path = file.path();
 #elif defined(ARCH_PORTDUINO)
-        strlcpy(buffer, file.name(), sizeof(buffer)); // Portduino's name() is the full path
+        const String path = file.name(); // Portduino's name() is the full path
 #else
         // Adafruit (nRF52, nRF54), STM32 and arduino-pico return the name without its directory
-        snprintf(buffer, sizeof(buffer), "%s/%s", strcmp(dirname, "/") ? dirname : "", file.name());
+        const String path = String(strcmp(dirname, "/") ? dirname : "") + "/" + file.name();
 #endif
         if (file.isDirectory() && !String(file.name()).endsWith(".")) {
             if (levels) {
-                listDir(buffer, levels - 1, del);
+                listDir(path.c_str(), levels - 1, del);
                 file.close();
                 if (del) {
-                    LOG_DEBUG("Remove %s", buffer);
-                    FSCom.rmdir(buffer);
+                    LOG_DEBUG("Remove %s", path.c_str());
+                    FSCom.rmdir(path.c_str());
                 }
             }
         } else {
             if (del) {
-                LOG_DEBUG("Delete %s", buffer);
+                LOG_DEBUG("Delete %s", path.c_str());
                 file.close();
-                FSCom.remove(buffer);
+                FSCom.remove(path.c_str());
             } else {
-                LOG_TRACE(" %s (%i Bytes)", buffer, file.size());
+                LOG_TRACE(" %s (%i Bytes)", path.c_str(), file.size());
                 file.close();
             }
         }
