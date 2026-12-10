@@ -1,0 +1,370 @@
+// Covers decodeWithChannelKeys() in src/mesh/Router.cpp and MeshMapModule::observeRx()/flush() in
+// src/modules/Native/MeshMapModule.cpp - the passive receive tap that records every copy of every frame.
+//
+// Why: the mesh map's value is in the duplicates. Each copy of a flood carries a different relay byte,
+// hop count and SNR, and each copy of a traceroute a different partial route, but the router drops
+// every copy after the first before any module sees it. The tap therefore sits ahead of duplicate
+// filtering and decodes its own copy with the channel keys. That copy must stay its own:
+// decodeWithChannelKeys() is shared with perhapsDecode(), and neither it nor observeRx() may write to
+// the packet the router goes on to route. A traceroute relay that forwarded without decoding (old
+// firmware, no channel key, or a skip-decoding rebroadcast mode) shows as an unknown hop; when that
+// relay is the one we heard, our copy predates TraceRouteModule::insertUnknownHops, so the map must
+// add the hop itself or lose the one case where the relay byte identifies it.
+//
+// Regressions guarded: only the first copy of a flood recorded; the tap decrypting in place and
+// handing the router a decoded packet; a decrypt failure on a channel we hold reported as "no
+// channel" (or the reverse); hop and relay fields stored for pre-2.3 senders, where they mean
+// nothing; unknown hops dropped instead of stored as NULL; the reply's endpoint SNR attributed to
+// the wrong node; the queue growing without bound when the database falls behind.
+#include "TestUtil.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unity.h>
+
+#include "modules/Native/MeshMapModule.h"
+
+#if ARCH_PORTDUINO && HAS_SQLITE3
+
+#include "MeshTypes.h"
+#include "mesh/Channels.h"
+#include "mesh/CryptoEngine.h"
+#include "mesh/Router.h"
+#include "mesh/mesh-pb-constants.h"
+
+static constexpr NodeNum SENDER = 0x11223344;
+static constexpr NodeNum DEST = 0x55667788;
+static constexpr NodeNum RELAY_A = 0x0000aa01;
+static constexpr NodeNum RELAY_B = 0x0000bb02;
+
+static std::string dbPath;
+
+static void removeDbFiles()
+{
+    for (const char *suffix : {"", "-wal", "-shm", "-journal"})
+        std::remove((dbPath + suffix).c_str());
+}
+
+static meshtastic_Data makeData(meshtastic_PortNum port, const uint8_t *payload, size_t len, uint32_t requestId = 0)
+{
+    meshtastic_Data d = meshtastic_Data_init_zero;
+    d.portnum = port;
+    d.request_id = requestId;
+    d.payload.size = len;
+    memcpy(d.payload.bytes, payload, len);
+    return d;
+}
+
+// Encrypts raw bytes on the primary channel the way a remote node would put them on the air.
+static meshtastic_MeshPacket encryptBytes(NodeNum from, NodeNum to, PacketId id, const uint8_t *plain, size_t len)
+{
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = from;
+    p.to = to;
+    p.id = id;
+    uint8_t buf[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    memcpy(buf, plain, len);
+    const int16_t hash = channels.setActiveByIndex(0);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, hash);
+    crypto->encryptPacket(from, id, len, buf);
+    memcpy(p.encrypted.bytes, buf, len);
+    p.encrypted.size = len;
+    p.channel = hash;
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    p.hop_start = 3;
+    p.hop_limit = 3;
+    p.relay_node = from & 0xff;
+    p.next_hop = NO_NEXT_HOP_PREFERENCE;
+    p.rx_snr = 5.25f;
+    p.rx_rssi = -97;
+    p.has_rx_rssi = true;
+    return p;
+}
+
+static meshtastic_MeshPacket encryptData(NodeNum from, NodeNum to, PacketId id, const meshtastic_Data &d)
+{
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t len = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &d);
+    TEST_ASSERT_GREATER_THAN(0, len);
+    return encryptBytes(from, to, id, plain, len);
+}
+
+static meshtastic_MeshPacket encryptRoute(NodeNum from, NodeNum to, PacketId id, const meshtastic_RouteDiscovery &r,
+                                          uint32_t requestId)
+{
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN] = {};
+    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_RouteDiscovery_msg, &r);
+    TEST_ASSERT_GREATER_THAN(0, len);
+    return encryptData(from, to, id, makeData(meshtastic_PortNum_TRACEROUTE_APP, buf, len, requestId));
+}
+
+static int64_t scalar(MeshMapModule &map, const char *sql)
+{
+    sqlite3_stmt *stmt = nullptr;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SQLITE_OK, sqlite3_prepare_v2(map.database().handle(), sql, -1, &stmt, nullptr), sql);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SQLITE_ROW, sqlite3_step(stmt), sql);
+    const int64_t v = sqlite3_column_type(stmt, 0) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return v;
+}
+
+void setUp(void)
+{
+    const char *home = getenv("HOME");
+    dbPath = SqliteDb::pathIn(home ? home : ".", "test_meshmap_tap.db");
+    removeDbFiles();
+    // The Router's constructor creates this in the daemon; no Router is built here.
+    if (!cryptLock)
+        cryptLock = new concurrency::Lock();
+    channels.initDefaults();
+    channels.onConfigChanged();
+}
+
+void tearDown(void)
+{
+    removeDbFiles();
+}
+
+void test_decodeWithChannelKeys_decodes_and_leaves_packet_untouched(void)
+{
+    const uint8_t body[] = {1, 2, 3};
+    const meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x1001, makeData(meshtastic_PortNum_POSITION_APP, body, 3));
+    const meshtastic_MeshPacket before = p;
+
+    meshtastic_Data out;
+    ChannelIndex ch = 99;
+    ChannelDecodeResult r;
+    {
+        concurrency::LockGuard g(cryptLock);
+        r = decodeWithChannelKeys(p, out, ch, true);
+    }
+
+    TEST_ASSERT_TRUE(r == ChannelDecodeResult::DECODED);
+    TEST_ASSERT_EQUAL_INT(0, ch);
+    TEST_ASSERT_EQUAL_INT(meshtastic_PortNum_POSITION_APP, out.portnum);
+    TEST_ASSERT_EQUAL_INT(3, out.payload.size);
+    TEST_ASSERT_EQUAL_MEMORY(body, out.payload.bytes, 3);
+    TEST_ASSERT_EQUAL_MEMORY(&before, &p, sizeof(p));
+}
+
+void test_decodeWithChannelKeys_unknown_hash_is_no_matching_channel(void)
+{
+    const uint8_t body[] = {1};
+    meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x1002, makeData(meshtastic_PortNum_POSITION_APP, body, 1));
+    p.channel ^= 0x55;
+
+    meshtastic_Data out;
+    ChannelIndex ch;
+    concurrency::LockGuard g(cryptLock);
+    TEST_ASSERT_TRUE(decodeWithChannelKeys(p, out, ch, true) == ChannelDecodeResult::NO_MATCHING_CHANNEL);
+}
+
+// Our hash, our key, but the plaintext is not a Data message - a sender with the wrong PSK on a
+// colliding hash looks exactly like this, and must not be reported as traffic we have no key for.
+void test_decodeWithChannelKeys_matched_hash_bad_payload_is_not_decoded(void)
+{
+    const uint8_t junk[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const meshtastic_MeshPacket p = encryptBytes(SENDER, DEST, 0x1003, junk, sizeof(junk));
+
+    meshtastic_Data out;
+    ChannelIndex ch;
+    concurrency::LockGuard g(cryptLock);
+    TEST_ASSERT_TRUE(decodeWithChannelKeys(p, out, ch, true) == ChannelDecodeResult::NOT_DECODED);
+}
+
+void test_every_duplicate_copy_is_recorded(void)
+{
+    MeshMapModule map(dbPath);
+    TEST_ASSERT_TRUE(map.isReady());
+
+    const uint8_t body[] = {9, 9};
+    meshtastic_MeshPacket p = encryptData(SENDER, NODENUM_BROADCAST, 0x2001, makeData(meshtastic_PortNum_POSITION_APP, body, 2));
+    const uint8_t relays[] = {0x11, 0x22, 0x33};
+    const uint8_t hopLimits[] = {2, 2, 1};
+    for (int i = 0; i < 3; i++) {
+        p.relay_node = relays[i];
+        p.hop_limit = hopLimits[i];
+        map.observeRx(p);
+    }
+    TEST_ASSERT_EQUAL_INT(3, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(*) FROM rx_frame WHERE packet_id = 8193 AND decoded = 1;"));
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(DISTINCT relay_byte) FROM rx_frame;"));
+    TEST_ASSERT_EQUAL_INT64(meshtastic_PortNum_POSITION_APP, scalar(map, "SELECT min(portnum) FROM rx_frame;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM node WHERE nodenum = 287454020;"));
+    // Unsigned node numbers survive as int64, and the broadcast address is not truncated to -1.
+    TEST_ASSERT_EQUAL_INT64(4294967295LL, scalar(map, "SELECT min(destination) FROM rx_frame;"));
+}
+
+void test_observeRx_does_not_modify_packet(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {4, 5, 6};
+    const meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x2002, makeData(meshtastic_PortNum_TELEMETRY_APP, body, 3));
+    const meshtastic_MeshPacket before = p;
+
+    map.observeRx(p);
+
+    TEST_ASSERT_EQUAL_MEMORY(&before, &p, sizeof(p));
+    TEST_ASSERT_EQUAL_INT(meshtastic_MeshPacket_encrypted_tag, p.which_payload_variant);
+}
+
+void test_frames_we_cannot_decode_keep_their_header(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {1};
+    meshtastic_MeshPacket foreign = encryptData(SENDER, DEST, 0x2003, makeData(meshtastic_PortNum_POSITION_APP, body, 1));
+    foreign.channel ^= 0x55;
+    const uint8_t junk[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const meshtastic_MeshPacket garbled = encryptBytes(SENDER, DEST, 0x2004, junk, sizeof(junk));
+
+    map.observeRx(foreign);
+    map.observeRx(garbled);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64((int)MeshMapDecode::NO_CHANNEL, scalar(map, "SELECT decoded FROM rx_frame WHERE packet_id = 8195;"));
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT portnum FROM rx_frame WHERE packet_id = 8195;"));
+    TEST_ASSERT_EQUAL_INT64(foreign.channel, scalar(map, "SELECT channel_hash FROM rx_frame WHERE packet_id = 8195;"));
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT hop_start FROM rx_frame WHERE packet_id = 8195;"));
+    TEST_ASSERT_EQUAL_INT64((int)MeshMapDecode::FAILED, scalar(map, "SELECT decoded FROM rx_frame WHERE packet_id = 8196;"));
+}
+
+void test_pre_2_3_sender_has_no_hop_or_relay_fields(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {1};
+    meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x2005, makeData(meshtastic_PortNum_POSITION_APP, body, 1));
+    p.hop_start = 0;
+    p.hop_limit = 2;
+
+    map.observeRx(p);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM rx_frame WHERE hop_start IS NULL AND hop_limit IS NULL"
+                                           " AND relay_byte IS NULL AND next_hop_byte IS NULL;"));
+}
+
+// Request S -> D overheard after three hops. A added itself, a second relay left an unknown hop, and
+// the relay we heard it from did not decode, so our copy is one hop short of hop_start - hop_limit.
+void test_traceroute_request_records_unknown_hops_including_the_one_we_heard(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_RouteDiscovery r = meshtastic_RouteDiscovery_init_zero;
+    r.route_count = 2;
+    r.route[0] = RELAY_A;
+    r.route[1] = NODENUM_BROADCAST;
+    r.snr_towards_count = 2;
+    r.snr_towards[0] = 8;
+    r.snr_towards[1] = INT8_MIN;
+    meshtastic_MeshPacket p = encryptRoute(SENDER, DEST, 0x3001, r, 0);
+    p.hop_start = 5;
+    p.hop_limit = 2;
+    p.relay_node = 0xcc;
+
+    map.observeRx(p);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(*) FROM route_hop WHERE direction = 0;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM route_hop WHERE direction = 1;"));
+    TEST_ASSERT_EQUAL_INT64(RELAY_A, scalar(map, "SELECT nodenum FROM route_hop WHERE idx = 0;"));
+    TEST_ASSERT_EQUAL_INT64(8, scalar(map, "SELECT snr_q4 FROM route_hop WHERE idx = 0;"));
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM route_hop WHERE nodenum IS NULL AND snr_q4 IS NULL;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM remote_report WHERE portnum = 70 AND request_id = 0;"));
+    TEST_ASSERT_EQUAL_INT64(0xcc, scalar(map, "SELECT relay_byte FROM rx_frame;"));
+}
+
+// Reply D -> S: the forward route is complete, with D's own receive SNR as the extra entry; the return
+// route is in flight and one hop short.
+void test_traceroute_reply_records_both_directions_and_endpoint(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_RouteDiscovery r = meshtastic_RouteDiscovery_init_zero;
+    r.route_count = 2;
+    r.route[0] = RELAY_A;
+    r.route[1] = RELAY_B;
+    r.snr_towards_count = 3;
+    r.snr_towards[0] = 10;
+    r.snr_towards[1] = 12;
+    r.snr_towards[2] = 14;
+    r.route_back_count = 1;
+    r.route_back[0] = RELAY_B;
+    r.snr_back_count = 1;
+    r.snr_back[0] = 6;
+    meshtastic_MeshPacket p = encryptRoute(DEST, SENDER, 0x3002, r, 0x3001);
+    p.hop_start = 3;
+    p.hop_limit = 1;
+
+    map.observeRx(p);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(*) FROM route_hop WHERE direction = 0;"));
+    TEST_ASSERT_EQUAL_INT64(DEST, scalar(map, "SELECT nodenum FROM route_hop WHERE direction = 0 AND idx = 2;"));
+    TEST_ASSERT_EQUAL_INT64(14, scalar(map, "SELECT snr_q4 FROM route_hop WHERE direction = 0 AND idx = 2;"));
+    TEST_ASSERT_EQUAL_INT64(RELAY_B, scalar(map, "SELECT nodenum FROM route_hop WHERE direction = 1 AND idx = 0;"));
+    TEST_ASSERT_EQUAL_INT64(6, scalar(map, "SELECT snr_q4 FROM route_hop WHERE direction = 1 AND idx = 0;"));
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT nodenum FROM route_hop WHERE direction = 1 AND idx = 1;"));
+    TEST_ASSERT_EQUAL_INT64(0x3001, scalar(map, "SELECT request_id FROM remote_report;"));
+}
+
+void test_nodeinfo_fills_role_and_hw_model(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_User user = meshtastic_User_init_zero;
+    user.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    user.hw_model = meshtastic_HardwareModel_RAK4631;
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN] = {};
+    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_User_msg, &user);
+
+    map.observeRx(encryptData(SENDER, NODENUM_BROADCAST, 0x4001, makeData(meshtastic_PortNum_NODEINFO_APP, buf, len)));
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(meshtastic_Config_DeviceConfig_Role_ROUTER, scalar(map, "SELECT role FROM node;"));
+    TEST_ASSERT_EQUAL_INT64(meshtastic_HardwareModel_RAK4631, scalar(map, "SELECT hw_model FROM node;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM remote_report;"));
+}
+
+void test_queue_is_bounded_and_counts_drops(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {1};
+    const meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x5001, makeData(meshtastic_PortNum_POSITION_APP, body, 1));
+
+    for (size_t i = 0; i < MeshMapModule::MAX_QUEUED + 5; i++)
+        map.observeRx(p);
+
+    TEST_ASSERT_EQUAL_INT(MeshMapModule::MAX_QUEUED, map.queued());
+    TEST_ASSERT_EQUAL_INT(5, map.droppedCount());
+    TEST_ASSERT_EQUAL_INT(MeshMapModule::MAX_QUEUED, map.flush());
+    TEST_ASSERT_EQUAL_INT(0, map.queued());
+}
+
+#else
+
+void setUp(void) {}
+void tearDown(void) {}
+
+#endif
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    RUN_TEST(test_decodeWithChannelKeys_decodes_and_leaves_packet_untouched);
+    RUN_TEST(test_decodeWithChannelKeys_unknown_hash_is_no_matching_channel);
+    RUN_TEST(test_decodeWithChannelKeys_matched_hash_bad_payload_is_not_decoded);
+    RUN_TEST(test_every_duplicate_copy_is_recorded);
+    RUN_TEST(test_observeRx_does_not_modify_packet);
+    RUN_TEST(test_frames_we_cannot_decode_keep_their_header);
+    RUN_TEST(test_pre_2_3_sender_has_no_hop_or_relay_fields);
+    RUN_TEST(test_traceroute_request_records_unknown_hops_including_the_one_we_heard);
+    RUN_TEST(test_traceroute_reply_records_both_directions_and_endpoint);
+    RUN_TEST(test_nodeinfo_fills_role_and_hw_model);
+    RUN_TEST(test_queue_is_bounded_and_counts_drops);
+#endif
+    exit(UNITY_END());
+}
+
+void loop() {}

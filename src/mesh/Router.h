@@ -296,6 +296,14 @@ enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT };
  */
 DecodeState perhapsDecode(meshtastic_MeshPacket *p);
 
+enum class ChannelDecodeResult { DECODED, NO_MATCHING_CHANNEL, NOT_DECODED };
+
+/** Decrypt an encrypted packet with whichever configured channels match its hash and decode the Data into out, touching
+ * nothing else: no PKI, no NodeDB, no receive policy. The caller must hold cryptLock. quiet drops per-attempt logging.
+ * chIndex is the channel that decoded it, when the result is DECODED. */
+ChannelDecodeResult decodeWithChannelKeys(const meshtastic_MeshPacket &p, meshtastic_Data &out, ChannelIndex &chIndex,
+                                          bool quiet = false);
+
 /** Apply receive authentication before routing state mutation; unknown-channel packets may remain opaque relay-only. */
 RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p);
 #ifdef PIO_UNIT_TESTING

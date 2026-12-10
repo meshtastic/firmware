@@ -558,14 +558,15 @@ bool Channels::hasDefaultChannel()
  *
  * @return false if the channel hash or channel is invalid
  */
-bool Channels::decryptForHash(ChannelIndex chIndex, ChannelHash channelHash)
+bool Channels::decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, bool quiet)
 {
     if (chIndex >= getNumChannels() || getHash(chIndex) != channelHash) {
         // LOG_DEBUG("Skip channel %d (hash %x) due to invalid hash/index, want=%x", chIndex, getHash(chIndex),
         // channelHash);
         return false;
     } else {
-        LOG_DEBUG("Use channel %d (hash 0x%x)", chIndex, channelHash);
+        if (!quiet)
+            LOG_DEBUG("Use channel %d (hash 0x%x)", chIndex, channelHash);
         setCrypto(chIndex);
         return true;
     }

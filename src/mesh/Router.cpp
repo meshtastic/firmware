@@ -31,6 +31,7 @@
 #include "Default.h"
 #if ARCH_PORTDUINO
 #include "Throttle.h"
+#include "modules/Native/MeshMapModule.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include "serialization/MeshPacketSerializer.h"
 #endif
@@ -905,6 +906,55 @@ static void adminKeyFallbackRefund()
 }
 #endif
 
+ChannelDecodeResult decodeWithChannelKeys(const meshtastic_MeshPacket &p, meshtastic_Data &out, ChannelIndex &chIndex, bool quiet)
+{
+    memset(&out, 0, sizeof(out));
+    const size_t rawSize = p.encrypted.size;
+    if (p.which_payload_variant != meshtastic_MeshPacket_encrypted_tag || rawSize > sizeof(bytes))
+        return ChannelDecodeResult::NO_MATCHING_CHANNEL;
+
+    bool matchedChannel = false;
+    for (chIndex = 0; chIndex < channels.getNumChannels(); chIndex++) {
+        if (!channels.decryptForHash(chIndex, p.channel, quiet))
+            continue;
+        matchedChannel = true;
+        // Decrypt into the scratch buffer: the encrypted bytes share a union with the decoded protobuf.
+        memcpy(bytes, p.encrypted.bytes, rawSize);
+        size_t decryptedSize = rawSize;
+
+        if (channels.isAEADEnabled(chIndex)) {
+            // AEAD decryption - no CTR fallback
+            if (rawSize <= MESHTASTIC_AEAD_OVERHEAD) {
+                if (!quiet)
+                    LOG_ERROR("Packet too small for AEAD (size=%d)", rawSize);
+                continue;
+            }
+            CryptoKey k = channels.getKey(chIndex);
+            if (!crypto->decryptPacketCCM(k, p.from, p.to, p.id, rawSize, p.encrypted.bytes, bytes)) {
+                if (!quiet)
+                    LOG_WARN("AEAD authentication failed for ch %d", chIndex);
+                continue; // reject - no fallback to CTR
+            }
+            decryptedSize = rawSize - MESHTASTIC_AEAD_OVERHEAD;
+        } else {
+            crypto->decrypt(p.from, p.id, rawSize, bytes);
+        }
+
+        memset(&out, 0, sizeof(out));
+        if (!pb_decode_from_bytes(bytes, decryptedSize, &meshtastic_Data_msg, &out)) {
+            if (!quiet)
+                LOG_DEBUG("Invalid protobufs in received mesh packet id=0x%08x (bad psk?)", p.id);
+        } else if (out.portnum == meshtastic_PortNum_UNKNOWN_APP) {
+            if (!quiet)
+                LOG_DEBUG("Invalid portnum (bad psk?)");
+        } else {
+            return ChannelDecodeResult::DECODED;
+        }
+    }
+    memset(&out, 0, sizeof(out));
+    return matchedChannel ? ChannelDecodeResult::NOT_DECODED : ChannelDecodeResult::NO_MATCHING_CHANNEL;
+}
+
 DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 {
     concurrency::LockGuard g(cryptLock);
@@ -1022,55 +1072,19 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 
     // assert(p->which_payloadVariant == MeshPacket_encrypted_tag);
     if (!decrypted) {
-        // Try to find a channel that works with this hash
-        for (chIndex = 0; chIndex < channels.getNumChannels(); chIndex++) {
-            // Try to use this hash/channel pair
-            if (channels.decryptForHash(chIndex, p->channel)) {
-                matchedChannel = true;
-                // we have to copy into a scratch buffer, because these bytes are a union with the decoded protobuf. Create a
-                // fresh copy for each decrypt attempt.
-                memcpy(bytes, p->encrypted.bytes, rawSize);
-
-                size_t decryptedSize = rawSize;
-
-                if (channels.isAEADEnabled(chIndex)) {
-                    // AEAD decryption - no CTR fallback
-                    if (rawSize <= MESHTASTIC_AEAD_OVERHEAD) {
-                        LOG_ERROR("Packet too small for AEAD (size=%d)", rawSize);
-                        continue;
-                    }
-                    CryptoKey k = channels.getKey(chIndex);
-                    if (!crypto->decryptPacketCCM(k, p->from, p->to, p->id, rawSize, p->encrypted.bytes, bytes)) {
-                        LOG_WARN("AEAD authentication failed for ch %d", chIndex);
-                        continue; // reject - no fallback to CTR
-                    }
-                    decryptedSize = rawSize - MESHTASTIC_AEAD_OVERHEAD;
-                } else {
-                    // Standard AES-CTR decryption
-                    crypto->decrypt(p->from, p->id, rawSize, bytes);
-                }
-
-                // printBytes("plaintext", bytes, p->encrypted.size);
-
-                // Take those raw bytes and convert them back into a well structured protobuf we can understand
-                meshtastic_Data decodedtmp;
-                memset(&decodedtmp, 0, sizeof(decodedtmp));
-                if (!pb_decode_from_bytes(bytes, decryptedSize, &meshtastic_Data_msg, &decodedtmp)) {
-                    LOG_DEBUG("Invalid protobufs in received mesh packet id=0x%08x (bad psk?)", p->id);
-                } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
-                    LOG_DEBUG("Invalid portnum (bad psk?)");
+        meshtastic_Data decodedtmp;
+        const ChannelDecodeResult result = decodeWithChannelKeys(*p, decodedtmp, chIndex);
+        matchedChannel = result != ChannelDecodeResult::NO_MATCHING_CHANNEL;
+        if (result == ChannelDecodeResult::DECODED) {
 #if !(MESHTASTIC_EXCLUDE_PKI)
-                } else if (!owner.is_licensed && isToUs(p) && decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
-                    LOG_WARN("Rejecting legacy DM");
-                    return DecodeState::DECODE_FAILURE;
-#endif
-                } else {
-                    p->decoded = decodedtmp;
-                    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag; // change type to decoded
-                    decrypted = true;
-                    break;
-                }
+            if (!owner.is_licensed && isToUs(p) && decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
+                LOG_WARN("Rejecting legacy DM");
+                return DecodeState::DECODE_FAILURE;
             }
+#endif
+            p->decoded = decodedtmp;
+            p->which_payload_variant = meshtastic_MeshPacket_decoded_tag; // change type to decoded
+            decrypted = true;
         }
     }
 
@@ -1707,6 +1721,11 @@ void Router::perhapsUplinkOpaquePki(meshtastic_MeshPacket *p)
 
 void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
 {
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    // Every frame, ahead of any filtering: the map records each duplicate copy, from its own decoded copy.
+    if (meshMapModule)
+        meshMapModule->observeRx(*p);
+#endif
 #if ARCH_PORTDUINO
     // Even ignored packets get logged in the trace
     if (portduino_config.traceFilename != "" || portduino_config.logoutputlevel == level_trace) {

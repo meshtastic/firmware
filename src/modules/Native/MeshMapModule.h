@@ -4,6 +4,10 @@
 
 #if ARCH_PORTDUINO && HAS_SQLITE3
 
+#include "concurrency/LockGuard.h"
+#include "concurrency/OSThread.h"
+#include "mesh/generated/meshtastic/mesh.pb.h"
+#include <deque>
 #include <stdint.h>
 #include <string>
 
@@ -18,26 +22,79 @@ enum class MeshMapEvidence : uint8_t { DIRECT_RX = 0, NEIGHBOR_INFO = 1, TRACERO
 /// node.mobility
 enum class MeshMapMobility : uint8_t { UNKNOWN = 0, STATIONARY = 1, MOBILE = 2 };
 
+/// rx_frame.decoded
+enum class MeshMapDecode : uint8_t { NO_CHANNEL = 0, DECODED = 1, FAILED = 2 };
+
+/// route_hop.direction
+enum class MeshMapRouteDirection : uint8_t { TOWARDS = 0, BACK = 1 };
+
 /**
  * Native-only passive map of the mesh: who hears whom, how well, and which nodes move, kept in its
  * own SQLite database rather than NodeDB. Node numbers are stored as unsigned 32-bit values in
  * INTEGER columns - bind them with sqlite3_bind_int64, never sqlite3_bind_int.
+ *
+ * observeRx() sees every received frame before duplicate filtering and decodes its own copy with the
+ * channel keys, so each copy of a flood is recorded. It never writes back to the packet or to any
+ * routing state. Rows are queued and written in one transaction per flush.
  */
-class MeshMapModule
+class MeshMapModule : private concurrency::OSThread
 {
   public:
     static constexpr const char *DB_FILE_NAME = "meshmap.db";
+    static constexpr size_t MAX_QUEUED = 4096;
+    static constexpr int32_t FLUSH_INTERVAL_MS = 5000;
 
     /// Opens dbPath and migrates it; on failure the module stays inert and isReady() is false.
     explicit MeshMapModule(const std::string &dbPath);
+    ~MeshMapModule();
 
     bool isReady() const { return db.isOpen(); }
     SqliteDb &database() { return db; }
 
     static int schemaVersion();
 
+    /// Record one received frame. Called for every frame, duplicates included; p is not modified.
+    void observeRx(const meshtastic_MeshPacket &p);
+
+    /// Write everything queued so far. Returns the number of observations written.
+    size_t flush();
+
+    size_t queued();
+    uint32_t droppedCount() const { return dropped; }
+
+  protected:
+    int32_t runOnce() override;
+
+  public:
+    /// One received frame as the map keeps it until the next flush.
+    struct Observation {
+        int64_t rxTimeMs;
+        uint32_t sender, destination, packetId, requestId;
+        int16_t channelHash; // -1 when the frame arrived already decoded
+        uint8_t hopStart, hopLimit, relayByte, nextHopByte, transport;
+        bool wantAck, viaMqtt, hasRssi;
+        float snr;
+        int32_t rssi;
+        uint16_t size;
+        MeshMapDecode decoded;
+        meshtastic_PortNum portnum;
+        uint16_t payloadSize; // 0 unless the port is one the map parses or keeps
+        uint8_t payload[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    };
+
   private:
+    enum Stmt { INSERT_FRAME, UPSERT_NODE, UPDATE_NODE_USER, INSERT_REPORT, INSERT_HOP, STMT_COUNT };
+
+    void write(const Observation &o);
+    void writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir);
+    bool prepareStatements();
+
     SqliteDb db;
+    sqlite3_stmt *stmts[STMT_COUNT] = {};
+    concurrency::Lock queueLock;
+    std::deque<Observation> pending;
+    uint32_t dropped = 0;
+    uint32_t droppedReported = 0;
 };
 
 extern MeshMapModule *meshMapModule;

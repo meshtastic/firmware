@@ -2,10 +2,16 @@
 
 #if ARCH_PORTDUINO && HAS_SQLITE3
 
+#include "MeshTypes.h"
+#include "mesh/CryptoEngine.h"
+#include "mesh/Router.h"
+#include "mesh/mesh-pb-constants.h"
+#include <sys/time.h>
+
 MeshMapModule *meshMapModule;
 
 // Each entry upgrades the schema by one version; never edit one that has shipped, append a new one.
-// Times are epoch seconds, except rx_frame.rx_time_ms (milliseconds, to order copies of one flood).
+// Times are epoch seconds, except the *_ms columns (milliseconds, to order copies of one flood).
 static const char *const MIGRATIONS[] = {
     // v1
     "CREATE TABLE rx_frame("
@@ -26,7 +32,8 @@ static const char *const MIGRATIONS[] = {
     "  size INTEGER NOT NULL,"
     "  airtime_ms INTEGER,"
     "  portnum INTEGER,"
-    "  our_action INTEGER NOT NULL DEFAULT 0"
+    "  our_action INTEGER NOT NULL DEFAULT 0," // MeshMapAction
+    "  decoded INTEGER NOT NULL DEFAULT 0"     // MeshMapDecode
     ");"
     "CREATE INDEX rx_frame_packet ON rx_frame(sender, packet_id);"
     "CREATE INDEX rx_frame_time ON rx_frame(rx_time_ms);"
@@ -56,13 +63,30 @@ static const char *const MIGRATIONS[] = {
     ") WITHOUT ROWID;"
     "CREATE INDEX link_dst ON link(dst);"
 
+    // One row per copy heard, so a traceroute's partial routes are all kept and replies pair with requests.
     "CREATE TABLE remote_report("
-    "  nodenum INTEGER NOT NULL,"
-    "  rx_time INTEGER NOT NULL,"
+    "  rx_time_ms INTEGER NOT NULL,"
+    "  sender INTEGER NOT NULL,"
+    "  destination INTEGER NOT NULL,"
+    "  packet_id INTEGER NOT NULL,"
+    "  request_id INTEGER NOT NULL DEFAULT 0,"
     "  portnum INTEGER NOT NULL,"
     "  payload BLOB NOT NULL"
     ");"
-    "CREATE INDEX remote_report_node ON remote_report(nodenum, rx_time);"
+    "CREATE INDEX remote_report_packet ON remote_report(sender, packet_id);"
+    "CREATE INDEX remote_report_time ON remote_report(rx_time_ms);"
+
+    "CREATE TABLE route_hop("
+    "  sender INTEGER NOT NULL,"
+    "  packet_id INTEGER NOT NULL,"
+    "  rx_time_ms INTEGER NOT NULL,"
+    "  direction INTEGER NOT NULL," // MeshMapRouteDirection
+    "  idx INTEGER NOT NULL,"
+    "  nodenum INTEGER," // the receiving node; NULL = a relay that forwarded without decoding (NODENUM_BROADCAST)
+    "  snr_q4 INTEGER,"  // SNR x4 as carried; NULL = unknown (INT8_MIN on the wire)
+    "  PRIMARY KEY (sender, packet_id, rx_time_ms, direction, idx)"
+    ") WITHOUT ROWID;"
+    "CREATE INDEX route_hop_node ON route_hop(nodenum);"
 
     "CREATE TABLE position("
     "  nodenum INTEGER NOT NULL,"
@@ -80,14 +104,316 @@ int MeshMapModule::schemaVersion()
     return sizeof(MIGRATIONS) / sizeof(MIGRATIONS[0]);
 }
 
-MeshMapModule::MeshMapModule(const std::string &dbPath)
+// Ports whose decoded payload the map keeps (remote_report) or parses (node, route_hop).
+static bool keepsPayload(meshtastic_PortNum port)
 {
-    if (!db.open(dbPath) || !db.migrate(MIGRATIONS, schemaVersion())) {
+    switch (port) {
+    case meshtastic_PortNum_TRACEROUTE_APP:
+    case meshtastic_PortNum_NEIGHBORINFO_APP:
+    case meshtastic_PortNum_TELEMETRY_APP:
+    case meshtastic_PortNum_ROUTING_APP:
+    case meshtastic_PortNum_NODEINFO_APP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool storesReport(meshtastic_PortNum port)
+{
+    return keepsPayload(port) && port != meshtastic_PortNum_NODEINFO_APP;
+}
+
+static int64_t wallClockMs()
+{
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+MeshMapModule::MeshMapModule(const std::string &dbPath) : concurrency::OSThread("MeshMap", FLUSH_INTERVAL_MS)
+{
+    if (!db.open(dbPath) || !db.migrate(MIGRATIONS, schemaVersion()) || !prepareStatements()) {
+        for (auto &stmt : stmts) {
+            sqlite3_finalize(stmt);
+            stmt = nullptr;
+        }
         db.close();
         LOG_ERROR("MeshMap: disabled, database unavailable");
+        disable();
         return;
     }
     LOG_INFO("MeshMap: ready, schema v%d", schemaVersion());
+}
+
+MeshMapModule::~MeshMapModule()
+{
+    flush();
+    for (auto &stmt : stmts) {
+        sqlite3_finalize(stmt);
+        stmt = nullptr;
+    }
+}
+
+bool MeshMapModule::prepareStatements()
+{
+    static const char *const SQL[STMT_COUNT] = {
+        "INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, channel_hash, hop_start, hop_limit, relay_byte,"
+        " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, portnum, our_action, decoded)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17);",
+        "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(?1, ?2, ?2) ON CONFLICT(nodenum) DO UPDATE SET"
+        " first_heard = min(first_heard, excluded.first_heard), last_heard = max(last_heard, excluded.last_heard);",
+        "UPDATE node SET role = ?2, hw_model = ?3 WHERE nodenum = ?1;",
+        "INSERT INTO remote_report(rx_time_ms, sender, destination, packet_id, request_id, portnum, payload)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        // Two copies can share a millisecond (LoRa and MQTT at once); keeping the first is enough.
+        "INSERT OR IGNORE INTO route_hop(sender, packet_id, rx_time_ms, direction, idx, nodenum, snr_q4)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+    };
+    for (int i = 0; i < STMT_COUNT; i++) {
+        if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
+            LOG_ERROR("MeshMap: prepare failed: %s", sqlite3_errmsg(db.handle()));
+            return false;
+        }
+    }
+    return true;
+}
+
+void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
+{
+    if (!isReady())
+        return;
+    {
+        concurrency::LockGuard g(&queueLock);
+        if (pending.size() >= MAX_QUEUED) {
+            dropped++;
+            return;
+        }
+    }
+
+    Observation o = {};
+    o.rxTimeMs = wallClockMs();
+    o.sender = p.from;
+    o.destination = p.to;
+    o.packetId = p.id;
+    o.hopStart = p.hop_start;
+    o.hopLimit = p.hop_limit;
+    o.relayByte = p.relay_node;
+    o.nextHopByte = p.next_hop;
+    o.wantAck = p.want_ack;
+    o.viaMqtt = p.via_mqtt;
+    o.transport = p.transport_mechanism;
+    o.snr = p.rx_snr;
+    o.hasRssi = p.has_rx_rssi;
+    o.rssi = p.rx_rssi;
+
+    meshtastic_Data data;
+    if (p.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
+        o.channelHash = p.channel; // the hash until something decodes it
+        o.size = p.encrypted.size;
+        ChannelIndex chIndex;
+        ChannelDecodeResult result;
+        {
+            concurrency::LockGuard g(cryptLock);
+            result = decodeWithChannelKeys(p, data, chIndex, true);
+        }
+        o.decoded = result == ChannelDecodeResult::DECODED       ? MeshMapDecode::DECODED
+                    : result == ChannelDecodeResult::NOT_DECODED ? MeshMapDecode::FAILED
+                                                                 : MeshMapDecode::NO_CHANNEL;
+    } else {
+        o.channelHash = -1;
+        data = p.decoded;
+        o.decoded = MeshMapDecode::DECODED;
+    }
+
+    if (o.decoded == MeshMapDecode::DECODED) {
+        o.portnum = data.portnum;
+        o.requestId = data.request_id;
+        if (keepsPayload(data.portnum)) {
+            o.payloadSize = data.payload.size;
+            memcpy(o.payload, data.payload.bytes, data.payload.size);
+        }
+    }
+
+    concurrency::LockGuard g(&queueLock);
+    pending.push_back(o);
+}
+
+size_t MeshMapModule::queued()
+{
+    concurrency::LockGuard g(&queueLock);
+    return pending.size();
+}
+
+int32_t MeshMapModule::runOnce()
+{
+    flush();
+    if (dropped != droppedReported) {
+        LOG_WARN("MeshMap: %u observations dropped, queue full", dropped - droppedReported);
+        droppedReported = dropped;
+    }
+    return FLUSH_INTERVAL_MS;
+}
+
+size_t MeshMapModule::flush()
+{
+    std::deque<Observation> batch;
+    {
+        concurrency::LockGuard g(&queueLock);
+        batch.swap(pending);
+    }
+    if (batch.empty() || !isReady())
+        return 0;
+
+    if (!db.exec("BEGIN;"))
+        return 0;
+    for (const auto &o : batch)
+        write(o);
+    if (!db.exec("COMMIT;")) {
+        db.exec("ROLLBACK;");
+        return 0;
+    }
+    return batch.size();
+}
+
+static void bindU32(sqlite3_stmt *s, int i, uint32_t v)
+{
+    sqlite3_bind_int64(s, i, (sqlite3_int64)v);
+}
+
+static void step(sqlite3_stmt *s)
+{
+    int rc = sqlite3_step(s);
+    if (rc != SQLITE_DONE)
+        LOG_WARN("MeshMap: write failed: %s", sqlite3_errstr(rc));
+    sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
+}
+
+// Our copy is taken before TraceRouteModule::insertUnknownHops runs on it, so a relay that forwarded it to us without
+// decoding is not in it yet. Add it the same way - it is the one hop whose relay byte we hold.
+static void padUnknownHops(const MeshMapModule::Observation &o, meshtastic_RouteDiscovery &r)
+{
+    if (o.hopStart == 0 || o.hopStart < o.hopLimit)
+        return;
+    const bool towards = o.requestId == 0; // the direction this copy is travelling
+    pb_size_t *routeCount = towards ? &r.route_count : &r.route_back_count;
+    uint32_t *route = towards ? r.route : r.route_back;
+    pb_size_t *snrCount = towards ? &r.snr_towards_count : &r.snr_back_count;
+    int8_t *snr = towards ? r.snr_towards : r.snr_back;
+    const pb_size_t cap = sizeof(r.route) / sizeof(r.route[0]);
+
+    const int hopsTaken = o.hopStart - o.hopLimit;
+    while ((int)*routeCount < hopsTaken && *routeCount < cap)
+        route[(*routeCount)++] = NODENUM_BROADCAST;
+    while (*snrCount < *routeCount && *snrCount < cap)
+        snr[(*snrCount)++] = INT8_MIN;
+}
+
+void MeshMapModule::write(const Observation &o)
+{
+    const bool decoded = o.decoded == MeshMapDecode::DECODED;
+
+    sqlite3_stmt *s = stmts[INSERT_FRAME];
+    sqlite3_bind_int64(s, 1, o.rxTimeMs);
+    bindU32(s, 2, o.sender);
+    bindU32(s, 3, o.destination);
+    bindU32(s, 4, o.packetId);
+    if (o.channelHash >= 0)
+        sqlite3_bind_int(s, 5, o.channelHash);
+    // hop_start 0 marks a pre-2.3 sender, whose hop and relay fields carry nothing
+    if (o.hopStart != 0) {
+        sqlite3_bind_int(s, 6, o.hopStart);
+        sqlite3_bind_int(s, 7, o.hopLimit);
+        sqlite3_bind_int(s, 8, o.relayByte);
+        sqlite3_bind_int(s, 9, o.nextHopByte);
+    }
+    sqlite3_bind_int(s, 10, o.wantAck);
+    sqlite3_bind_int(s, 11, o.viaMqtt);
+    sqlite3_bind_int(s, 12, o.transport);
+    // SNR and RSSI only mean something for a frame our own radio heard
+    if (o.transport >= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA &&
+        o.transport <= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT3) {
+        sqlite3_bind_double(s, 13, o.snr);
+        if (o.hasRssi)
+            sqlite3_bind_int(s, 14, o.rssi);
+    }
+    sqlite3_bind_int(s, 15, o.size);
+    if (decoded)
+        sqlite3_bind_int(s, 16, o.portnum);
+    sqlite3_bind_int(s, 17, (int)o.decoded);
+    step(s);
+
+    s = stmts[UPSERT_NODE];
+    bindU32(s, 1, o.sender);
+    sqlite3_bind_int64(s, 2, o.rxTimeMs / 1000);
+    step(s);
+
+    if (!decoded || o.payloadSize == 0)
+        return;
+
+    if (storesReport(o.portnum)) {
+        s = stmts[INSERT_REPORT];
+        sqlite3_bind_int64(s, 1, o.rxTimeMs);
+        bindU32(s, 2, o.sender);
+        bindU32(s, 3, o.destination);
+        bindU32(s, 4, o.packetId);
+        bindU32(s, 5, o.requestId);
+        sqlite3_bind_int(s, 6, o.portnum);
+        sqlite3_bind_blob(s, 7, o.payload, o.payloadSize, SQLITE_STATIC);
+        step(s);
+    }
+
+    if (o.portnum == meshtastic_PortNum_NODEINFO_APP) {
+        meshtastic_User user = meshtastic_User_init_zero;
+        if (pb_decode_from_bytes(o.payload, o.payloadSize, &meshtastic_User_msg, &user)) {
+            s = stmts[UPDATE_NODE_USER];
+            bindU32(s, 1, o.sender);
+            sqlite3_bind_int(s, 2, user.role);
+            sqlite3_bind_int(s, 3, user.hw_model);
+            step(s);
+        }
+    } else if (o.portnum == meshtastic_PortNum_TRACEROUTE_APP) {
+        meshtastic_RouteDiscovery route = meshtastic_RouteDiscovery_init_zero;
+        if (pb_decode_from_bytes(o.payload, o.payloadSize, &meshtastic_RouteDiscovery_msg, &route)) {
+            padUnknownHops(o, route);
+            writeRoute(o, route, MeshMapRouteDirection::TOWARDS);
+            if (o.requestId != 0)
+                writeRoute(o, route, MeshMapRouteDirection::BACK);
+        }
+    }
+}
+
+// Row idx < route length is the relay route[idx]; the row after it, when the SNR list is one longer, is the endpoint's
+// own receive SNR. Each SNR was measured by the node on its row, receiving from the row before.
+void MeshMapModule::writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir)
+{
+    const bool towards = dir == MeshMapRouteDirection::TOWARDS;
+    const pb_size_t routeCount = towards ? r.route_count : r.route_back_count;
+    const uint32_t *route = towards ? r.route : r.route_back;
+    const pb_size_t snrCount = towards ? r.snr_towards_count : r.snr_back_count;
+    const int8_t *snr = towards ? r.snr_towards : r.snr_back;
+
+    // A request travels sender -> destination. A reply comes from the original destination, so its forward route ends at
+    // the reply's sender and its return route at the reply's destination.
+    const bool isReply = o.requestId != 0;
+    const uint32_t endpoint = towards ? (isReply ? o.sender : o.destination) : o.destination;
+
+    const pb_size_t rows = snrCount > routeCount ? routeCount + 1 : routeCount;
+    for (pb_size_t i = 0; i < rows; i++) {
+        const uint32_t node = i < routeCount ? route[i] : endpoint;
+        sqlite3_stmt *s = stmts[INSERT_HOP];
+        bindU32(s, 1, o.sender);
+        bindU32(s, 2, o.packetId);
+        sqlite3_bind_int64(s, 3, o.rxTimeMs);
+        sqlite3_bind_int(s, 4, (int)dir);
+        sqlite3_bind_int(s, 5, i);
+        if (node != NODENUM_BROADCAST)
+            bindU32(s, 6, node);
+        if (i < snrCount && snr[i] != INT8_MIN)
+            sqlite3_bind_int(s, 7, snr[i]);
+        step(s);
+    }
 }
 
 #endif

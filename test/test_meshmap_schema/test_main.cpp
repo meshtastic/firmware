@@ -57,7 +57,7 @@ void test_fresh_database_reaches_current_schema(void)
 
     TEST_ASSERT_TRUE(map.isReady());
     TEST_ASSERT_EQUAL_INT(MeshMapModule::schemaVersion(), map.database().userVersion());
-    for (const char *table : {"rx_frame", "node", "link", "remote_report", "position"})
+    for (const char *table : {"rx_frame", "node", "link", "remote_report", "position", "route_hop"})
         TEST_ASSERT_TRUE_MESSAGE(tableExists(map.database().handle(), table), table);
 }
 
