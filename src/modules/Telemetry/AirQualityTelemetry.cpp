@@ -32,8 +32,6 @@
 #include "sleep.h"
 #include <Throttle.h>
 
-static constexpr uint16_t TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY = 0x8004;
-
 // Sensors
 #include "AirQualityBands.h"
 #include "Sensor/AddI2CSensorTemplate.h"
@@ -163,6 +161,27 @@ void AirQualityTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #endif
 }
 
+std::forward_list<TelemetrySensor *> &AirQualityTelemetryModule::sensorList()
+{
+    return sensors;
+}
+
+TelemetryStore<meshtastic_AirQualityMetrics> *AirQualityTelemetryModule::makePersistentStore()
+{
+#ifdef AIR_QUALITY_TELEMETRY_HISTORY_PATH
+    auto *persistent = makeFileTelemetryStore<meshtastic_AirQualityMetrics>(
+        AIR_QUALITY_TELEMETRY_HISTORY_PATH, AIR_QUALITY_TELEMETRY_HISTORY_SIZE, AIR_QUALITY_TELEMETRY_HISTORY_FS);
+    if (persistent && persistent->isUsable())
+        return persistent;
+    // No card, full filesystem, whatever: measuring into RAM beats not measuring
+    delete persistent;
+    LOG_WARN("%s history: %s unusable, keeping readings in RAM", TAG, AIR_QUALITY_TELEMETRY_HISTORY_PATH);
+    return nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 int32_t AirQualityTelemetryModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
@@ -203,18 +222,7 @@ int32_t AirQualityTelemetryModule::runOnce()
             }
         }
 
-        if (restoreScheduleAfterSleep(TELEMETRY_SLEEP_SLOT_AIR_QUALITY, schedule)) {
-            LOG_DEBUG("AQ: schedule restored after deep sleep");
-        } else if (history) {
-            schedule.adoptLastMeshMs(lastMeshMs());
-            const uint16_t dropped = dropTimelessTelemetryReadings(*history);
-            if (dropped)
-                LOG_INFO("AQ: dropped %u readings without time after a reboot", (unsigned)dropped);
-            if (hasLatest && latest.time == 0)
-                hasLatest = false; // seeded from one of them
-        }
-        if (history)
-            updateAutofit();
+        restoreSchedule();
 
         // it's possible to have this module enabled, only for displaying values on the screen.
         // therefore, we should only enable the sensor loop if measurement is also enabled.
@@ -240,213 +248,7 @@ int32_t AirQualityTelemetryModule::runOnce()
             pollMs = delay;
     }
 
-    const TelemetryCadence c = cadence();
-    const bool phoneConnected = service->api_state != MeshService::STATE_DISCONNECTED && !isPowerSavingSensor();
-    uint32_t nowMs = Time::getMillis();
-
-    const uint32_t msUntilRead = schedule.msUntilRead(nowMs, c, phoneConnected);
-    const uint32_t waitMs = prepareSensorsForRead(sensors, msUntilRead);
-    warmingUp = msUntilRead == 0 && waitMs > 0;
-    if (warmingUp) {
-        LOG_DEBUG("AQ: sensors warming up, %ums", (unsigned)waitMs);
-        return min(waitMs, pollMs);
-    }
-
-    if (msUntilRead == 0) {
-        captureReading(nowMs, c, phoneConnected);
-        nowMs = Time::getMillis();
-        sleepSensorsUntilNextRead(sensors, schedule.msUntilRead(nowMs, c, phoneConnected));
-    }
-
-    const uint32_t lastMesh = lastMeshMs();
-    const bool meshAllowed = airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
-                             airTime->isTxAllowedAirUtil();
-    const bool meshDue = schedule.meshDue(nowMs, lastMesh, c) && !schedule.storedReadSoon(nowMs, c);
-
-    if (meshDue) {
-        bool sent = false;
-        if (shouldSendToMesh(history->hasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue, meshAllowed))
-            sent = c.batchReadings ? sendBufferedTelemetry() : sendTelemetry(NODENUM_BROADCAST, false);
-        if (sent) {
-            schedule.onMeshSent(nowMs);
-            noteSentToMesh();
-            if (transmitHistory)
-                transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY);
-        } else {
-            LOG_DEBUG("AQ: mesh due, %s, retry later", meshAllowed ? "nothing new to send" : "airtime limit");
-            schedule.onMeshSkipped(nowMs,
-                                   meshAllowed ? schedule.meshRetryWhenEmpty(nowMs, c) : TelemetryScheduler::MESH_RETRY_MS);
-        }
-    }
-
-    // SENSOR role: readings the broker has not had, straight to it without going on air.
-    // Unreachable broker: the readings stay pending for MQTT. Awake, that counts as an attempt so the due
-    // uplink does not spin; on reads, the next read's wake-up tries again.
-    if (schedule.mqttDue(nowMs, c)) {
-        if (telemetryMqttUplinkAvailable()) {
-            if (c.batchReadings)
-                sendTelemetryBatch(*history, allocDataPacket(), TELEMETRY_PUBLISHED_MQTT);
-            else
-                publishTelemetryReadings(*history, [this](const meshtastic_Telemetry &t) { return allocDataProtobuf(t); });
-            schedule.onMqttPublished(nowMs);
-        } else if (!c.publishOnReads) {
-            schedule.onMqttPublished(nowMs);
-        }
-    }
-
-    if (isPowerSavingSensor() && sharedSleepBudgetMs() >= TELEMETRY_MIN_DEEP_SLEEP_MS) {
-        // Grace period so the queued packet leaves before the radio is powered down
-        sleepOnNextExecution = true;
-        preflightSleepDeferrals = 0;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        return FIVE_SECONDS_MS;
-    }
-
-    nowMs = Time::getMillis();
-    const uint32_t nextMs = schedule.msUntilNextAction(nowMs, c, phoneConnected, lastMeshMs(), sensorWakeLeadMs(sensors));
-    const uint32_t nextWakeMs = prepareSensorsForRead(sensors, schedule.msUntilRead(nowMs, c, phoneConnected));
-    return max((uint32_t)DEFAULT_SENSOR_MINIMUM_WAIT_TIME_BETWEEN_READS, min(min(nextMs, nextWakeMs), pollMs));
-}
-
-TelemetryCadence AirQualityTelemetryModule::cadence() const
-{
-    TelemetryCadence c = configuredCadence();
-    applyTelemetryAutofit(c, fitReadMs);
-    return c;
-}
-
-void AirQualityTelemetryModule::updateAutofit()
-{
-    const TelemetryCadence c = configuredCadence();
-    const uint32_t fitted = autofitTelemetryReadMs(*history, c);
-    if (fitted == fitReadMs)
-        return;
-    if (fitted)
-        LOG_WARN("AQ: a %us mesh packet can't carry readings every %us, read every %us", (unsigned)(c.meshMs / 1000),
-                 (unsigned)(c.readMs / 1000), (unsigned)(fitted / 1000));
-    else
-        LOG_INFO("AQ: readings fit the mesh packet again, read every %us", (unsigned)(c.readMs / 1000));
-    fitReadMs = fitted;
-}
-
-TelemetryCadence AirQualityTelemetryModule::configuredCadence() const
-{
-    const uint32_t meshSecs = moduleConfig.telemetry.air_quality_interval;
-    TelemetryCadence c;
-    c.meshMs = Default::getConfiguredOrDefaultMsScaled(meshSecs, default_telemetry_broadcast_interval_secs, numOnlineNodes,
-                                                       TrafficType::TELEMETRY);
-    // Unset: read as often as the mesh publishes, as before the read interval existed
-    const uint32_t readSecs = moduleConfig.telemetry.air_quality_telemetry_read_interval;
-    c.readMs =
-        readSecs
-            ? Default::getConfiguredOrDefaultMs(Default::getConfiguredOrMinimumValue(readSecs, min_telemetry_read_interval_secs))
-            : Default::getConfiguredOrDefaultMs(meshSecs, default_telemetry_broadcast_interval_secs);
-    c.phoneMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.air_quality_phone_interval,
-                                                  default_telemetry_phone_interval_secs);
-    // Deep sleeping, each uplink costs a Wi-Fi join: batch it like the mesh, on the read wake-ups
-    c.publishOnReads = isPowerSavingSensor();
-    c.mqttMs = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && moduleConfig.mqtt.telemetry_uplink_enabled
-                   ? (c.publishOnReads ? c.meshMs : c.readMs)
-                   : 0;
-    // A SENSOR batches only when it reads more often than it publishes; otherwise each reading goes out
-    // on its own as Telemetry, which every client and node already understands
-    c.batchReadings = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;
-    return c;
-}
-
-uint32_t AirQualityTelemetryModule::lastMeshMs() const
-{
-    return schedule.lastMeshMs(transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY)
-                                               : 0);
-}
-
-bool AirQualityTelemetryModule::shouldSendToMesh(bool haveUnsentReading, bool meshDue, bool meshAllowed)
-{
-    return meshDue && meshAllowed && haveUnsentReading;
-}
-
-uint32_t AirQualityTelemetryModule::msUntilNeededAwake()
-{
-    if (!measuring)
-        return UINT32_MAX;
-    return schedule.msUntilNextAction(Time::getMillis(), cadence(), false, lastMeshMs(), sensorWakeLeadMs(sensors));
-}
-
-bool AirQualityTelemetryModule::isTelemetryBusy()
-{
-    // Not yet initialised: it may still want a read before the node sleeps
-    return warmingUp || (firstTime && (moduleConfig.telemetry.air_quality_enabled || AIR_QUALITY_TELEMETRY_MODULE_ENABLE));
-}
-
-void AirQualityTelemetryModule::onTelemetryDeepSleep(uint32_t sleepMs)
-{
-    sleepSensorsUntilNextRead(sensors, sleepMs);
-    saveScheduleForSleep(TELEMETRY_SLEEP_SLOT_AIR_QUALITY, schedule);
-}
-
-void AirQualityTelemetryModule::openHistory()
-{
-#ifdef AIR_QUALITY_TELEMETRY_HISTORY_PATH
-    // A SENSOR batches between publishes, so its readings have to outlive a reboot or deep sleep
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR) {
-        auto *persistent = makeFileTelemetryStore<meshtastic_AirQualityMetrics>(
-            AIR_QUALITY_TELEMETRY_HISTORY_PATH, AIR_QUALITY_TELEMETRY_HISTORY_SIZE, AIR_QUALITY_TELEMETRY_HISTORY_FS);
-        if (persistent && persistent->isUsable()) {
-            history.reset(persistent);
-            return;
-        }
-
-        // No card, full filesystem, whatever: measuring into RAM beats not measuring
-        delete persistent;
-        LOG_WARN("AQ history: %s unusable, keeping readings in RAM", AIR_QUALITY_TELEMETRY_HISTORY_PATH);
-    }
-#endif
-
-    history.reset(new (std::nothrow) RamTelemetryStore<meshtastic_AirQualityMetrics>(AIR_QUALITY_TELEMETRY_HISTORY_SIZE));
-    if (!history)
-        LOG_ERROR("AQ history: no memory for a store, telemetry disabled");
-}
-
-bool AirQualityTelemetryModule::storeReading(const meshtastic_AirQualityMetrics &metrics, uint32_t time, uint32_t deltaSecs)
-{
-    return storeWithRamFallback(history, AIR_QUALITY_TELEMETRY_HISTORY_SIZE, metrics, time, deltaSecs, "AQ");
-}
-
-void AirQualityTelemetryModule::seedLatestFromHistory()
-{
-    // So a request right after boot or a wake-up is answered before the first read
-    TelemetryReading<meshtastic_AirQualityMetrics> reading;
-    if (hasLatest || !history->newest(reading))
-        return;
-    latest = toTelemetry(reading);
-    hasLatest = true;
-    rememberForScreen(latest);
-}
-
-void AirQualityTelemetryModule::captureReading(uint32_t nowMs, const TelemetryCadence &cadence, bool phoneConnected)
-{
-    const bool onCadence = schedule.readIsStored(nowMs, cadence);
-    bool stored = onCadence;
-    meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-    const bool valid = getAirQualityTelemetry(&m);
-
-    if (valid) {
-        latest = m;
-        hasLatest = true;
-        rememberForScreen(m);
-        if (stored)
-            stored = storeReading(m.variant.air_quality_metrics, m.time, schedule.deltaSecs(nowMs));
-        if (stored)
-            updateAutofit();
-        LOG_INFO("AQ: read %s, %u stored", stored ? "stored" : "for phone", (unsigned)history->size());
-    } else {
-        LOG_WARN("AQ read failed, keep the previous reading");
-    }
-    // A reading the store refused does not count as the previous one for deltaSecs
-    schedule.onRead(nowMs, onCadence, valid && stored, cadence.readMs, sharedReadAnchorMs(this));
-
-    if (valid && phoneConnected && service->hasToPhoneRoomForTelemetry() && sendTelemetry(NODENUM_BROADCAST, true) && stored)
-        history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
+    return runSchedule(pollMs);
 }
 
 bool AirQualityTelemetryModule::wantUIFrame()
@@ -689,64 +491,6 @@ void AirQualityTelemetryModule::logTelemetry(const meshtastic_Telemetry &m)
         LOG_INFO("Send: voc_idx=%.0f, nox_idx=%.0f", a.pm_voc_idx, a.pm_nox_idx);
 }
 
-bool AirQualityTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
-{
-    meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-    if (phoneOnly) {
-        // The phone gets every read, stored or not
-        if (!hasLatest)
-            return false;
-        m = latest;
-    } else {
-        // One fetch then check the mask: on a file-backed store each read costs an open
-        TelemetryReading<meshtastic_AirQualityMetrics> reading;
-        if (!history->newest(reading) || (reading.publishedMask & TELEMETRY_PUBLISHED_MESH))
-            return false;
-        m.which_variant = meshtastic_Telemetry_air_quality_metrics_tag;
-        m.time = reading.time;
-        m.variant.air_quality_metrics = reading.metrics;
-    }
-
-    logTelemetry(m);
-
-    meshtastic_MeshPacket *p = allocDataProtobuf(m);
-    if (!p)
-        return false;
-    p->to = dest;
-    p->decoded.want_response = false;
-    p->priority = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR ? meshtastic_MeshPacket_Priority_RELIABLE
-                                                                                   : meshtastic_MeshPacket_Priority_BACKGROUND;
-
-    if (phoneOnly) {
-        LOG_INFO("Sending packet to phone");
-        service->sendToPhone(p);
-        return true;
-    }
-
-    LOG_INFO("Sending packet to mesh");
-    const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, true);
-    if (res != ERRNO_OK) {
-        LOG_WARN("AQ: mesh refused the reading (%d), keep it for later", res);
-        return false;
-    }
-    history->markNewestPublished(TELEMETRY_PUBLISHED_MESH);
-    // ccToPhone above hands the phone this very reading, no separate phone send needed
-    history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
-    notifySleepAfterSend();
-    return true;
-}
-
-bool AirQualityTelemetryModule::sendBufferedTelemetry()
-{
-    if (sendTelemetryBatch(*history, allocDataPacket(), TELEMETRY_PUBLISHED_MESH) == 0)
-        return false;
-    // The batch is not copied to the client, so it gets the newest reading on its own
-    if (service->api_state != MeshService::STATE_DISCONNECTED && hasLatest && sendTelemetry(NODENUM_BROADCAST, true))
-        history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
-    notifySleepAfterSend();
-    return true;
-}
-
 void AirQualityTelemetryModule::rememberForScreen(const meshtastic_Telemetry &m)
 {
     meshtastic_MeshPacket *p = allocDataProtobuf(m);
@@ -755,20 +499,6 @@ void AirQualityTelemetryModule::rememberForScreen(const meshtastic_Telemetry &m)
     if (lastMeasurementPacket != nullptr)
         packetPool.release(lastMeasurementPacket);
     lastMeasurementPacket = p;
-}
-
-void AirQualityTelemetryModule::notifySleepAfterSend()
-{
-    if (!isPowerSavingSensor())
-        return;
-    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-    if (!notification)
-        return;
-    notification->level = meshtastic_LogRecord_Level_INFO;
-    notification->type = meshtastic_ClientNotification_NotificationType_TELEMETRY_SENT_SLEEPING;
-    notification->time = getValidTime(RTCQualityFromNet);
-    snprintf(notification->message, sizeof(notification->message), "Sending telemetry and sleeping until the next read");
-    service->sendClientNotification(notification);
 }
 
 AdminMessageHandleResult AirQualityTelemetryModule::handleAdminMessageForModule(const meshtastic_MeshPacket &mp,

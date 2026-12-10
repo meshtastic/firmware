@@ -3,7 +3,7 @@
 #if !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
 
 #pragma once
-#include "BaseTelemetryModule.h"
+#include "ScheduledTelemetryModule.h"
 #include <map>
 #include <memory>
 
@@ -41,7 +41,7 @@
 
 class AirQualityTelemetryModule : private concurrency::OSThread,
                                   public ScanI2CConsumer,
-                                  public BaseTelemetryModule,
+                                  public ScheduledTelemetryModule<AirQualityTelemetryModule, meshtastic_AirQualityMetrics>,
                                   public ProtobufModule<meshtastic_Telemetry>
 {
     CallbackObserver<AirQualityTelemetryModule, const meshtastic::Status *> nodeStatusObserver =
@@ -70,7 +70,6 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
 #endif
 
     /// The mesh publishes what the read cadence stored, on its own interval
-    static bool shouldSendToMesh(bool haveUnsentReading, bool meshDue, bool meshAllowed);
 
   protected:
     /** Called to handle a particular incoming message
@@ -84,12 +83,6 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     bool getAirQualityTelemetry(meshtastic_Telemetry *m);
     virtual meshtastic_MeshPacket *allocReply() override;
     /// Phone: the newest read. Mesh: the newest stored reading, unless the mesh already had it.
-    bool sendTelemetry(NodeNum dest = NODENUM_BROADCAST, bool phoneOnly = false);
-
-    uint32_t msUntilNeededAwake() override;
-    bool isTelemetryBusy() override;
-    void onTelemetryDeepSleep(uint32_t sleepMs) override;
-    uint32_t readGridStampMs() const override { return measuring ? schedule.lastStoredMs : 0; }
 
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
                                                                  meshtastic_AdminMessage *request,
@@ -97,9 +90,6 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     void i2cScanFinished(ScanI2C *i2cScanner);
 
   private:
-    void openHistory();
-    bool storeReading(const meshtastic_AirQualityMetrics &metrics, uint32_t time, uint32_t deltaSecs);
-    void seedLatestFromHistory();
     /// Stop for good, and stop counting in the shared deep sleep
     int32_t disableTelemetry()
     {
@@ -108,33 +98,30 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
         return disable();
     }
     /// Read every sensor once; store it when on the read cadence, hand it to a connected phone
-    void captureReading(uint32_t nowMs, const TelemetryCadence &cadence, bool phoneConnected);
     /// SENSOR role: the readings the mesh has not had yet, as one TelemetryRecordHistory
-    bool sendBufferedTelemetry();
+    friend class ScheduledTelemetryModule<AirQualityTelemetryModule, meshtastic_AirQualityMetrics>;
+    static constexpr const char *TAG = "AQ";
+    static constexpr uint16_t TX_HISTORY_KEY = 0x8004;
+    static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_AIR_QUALITY;
+    uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.air_quality_interval; }
+    uint32_t readIntervalSecs() const { return moduleConfig.telemetry.air_quality_telemetry_read_interval; }
+    uint32_t phoneIntervalSecs() const { return moduleConfig.telemetry.air_quality_phone_interval; }
+    bool measurementEnabled() const { return moduleConfig.telemetry.air_quality_enabled || AIR_QUALITY_TELEMETRY_MODULE_ENABLE; }
+    uint16_t historySlots() const { return AIR_QUALITY_TELEMETRY_HISTORY_SIZE; }
+    TelemetryStore<meshtastic_AirQualityMetrics> *makePersistentStore();
+    std::forward_list<TelemetrySensor *> &sensorList();
+    static meshtastic_AirQualityMetrics metricsOf(const meshtastic_Telemetry &m) { return m.variant.air_quality_metrics; }
+    bool readSensors(meshtastic_Telemetry *m) { return getAirQualityTelemetry(m); }
+    void onNewLatest(const meshtastic_Telemetry &m, bool) { rememberForScreen(m); }
     void logTelemetry(const meshtastic_Telemetry &m);
     void rememberForScreen(const meshtastic_Telemetry &m);
     /// Power-saving SENSOR: tell a connected client the node is about to sleep
-    void notifySleepAfterSend();
     /// The configured cadence, then with the read interval autofit to the mesh packet
-    TelemetryCadence configuredCadence() const;
-    TelemetryCadence cadence() const;
     /// Recompute fitReadMs from the newest stored readings
-    void updateAutofit();
-    uint32_t lastMeshMs() const;
-
-    bool firstTime = true;
     meshtastic_MeshPacket *lastMeasurementPacket;
 
     // Readings on the read cadence; the mesh publishes these rather than reading again. Never null
     // once openHistory() has run.
-    std::unique_ptr<TelemetryStore<meshtastic_AirQualityMetrics>> history;
-
-    TelemetryScheduler schedule;
-    uint32_t fitReadMs = 0;                                       // autofit read interval, 0 = the configured one fits
-    meshtastic_Telemetry latest = meshtastic_Telemetry_init_zero; // newest valid read, stored or not
-    bool hasLatest = false;
-    bool warmingUp = false;
-    bool measuring = false; // initialised with sensors to read, so it takes part in the shared sleep
 
     // Map for supported sensors to re-scan
     std::map<uint8_t, ScanI2C::DeviceType> supportedSensors;

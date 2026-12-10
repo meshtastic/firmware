@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "BaseTelemetryModule.h"
+#include "ScheduledTelemetryModule.h"
 #include <memory>
 
 #ifndef ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE
@@ -41,7 +41,7 @@ extern EnvironmentTelemetryModule *environmentTelemetryModule;
 
 class EnvironmentTelemetryModule : private concurrency::OSThread,
                                    public ScanI2CConsumer,
-                                   public BaseTelemetryModule,
+                                   public ScheduledTelemetryModule<EnvironmentTelemetryModule, meshtastic_EnvironmentMetrics>,
                                    public ProtobufModule<meshtastic_Telemetry>
 {
     CallbackObserver<EnvironmentTelemetryModule, const meshtastic::Status *> nodeStatusObserver =
@@ -100,12 +100,6 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     bool getEnvironmentTelemetry(meshtastic_Telemetry *m);
     virtual meshtastic_MeshPacket *allocReply() override;
     /// Phone: the newest read. Mesh: the newest stored reading, unless the mesh already had it.
-    bool sendTelemetry(NodeNum dest = NODENUM_BROADCAST, bool phoneOnly = false);
-
-    uint32_t msUntilNeededAwake() override;
-    bool isTelemetryBusy() override;
-    void onTelemetryDeepSleep(uint32_t sleepMs) override;
-    uint32_t readGridStampMs() const override { return measuring ? schedule.lastStoredMs : 0; }
 
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
                                                                  meshtastic_AdminMessage *request,
@@ -114,9 +108,6 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     void i2cScanFinished(ScanI2C *i2cScanner);
 
   private:
-    void openHistory();
-    bool storeReading(const meshtastic_EnvironmentMetrics &metrics, uint32_t time, uint32_t deltaSecs);
-    void seedLatestFromHistory();
     /// Stop for good, and stop counting in the shared deep sleep
     int32_t disableTelemetry()
     {
@@ -125,31 +116,37 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
         return disable();
     }
     /// Read every sensor once; store it when on the read cadence, hand it to a connected phone
-    void captureReading(uint32_t nowMs, const TelemetryCadence &cadence, bool phoneConnected);
     /// SENSOR role: the readings the mesh has not had yet, as one TelemetryRecordHistory
-    bool sendBufferedTelemetry();
+    friend class ScheduledTelemetryModule<EnvironmentTelemetryModule, meshtastic_EnvironmentMetrics>;
+    static constexpr const char *TAG = "Env";
+    static constexpr uint16_t TX_HISTORY_KEY = 0x8002;
+    static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_ENVIRONMENT;
+    uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.environment_update_interval; }
+    uint32_t readIntervalSecs() const { return moduleConfig.telemetry.environment_telemetry_read_interval; }
+    uint32_t phoneIntervalSecs() const { return moduleConfig.telemetry.environment_phone_interval; }
+    bool measurementEnabled() const
+    {
+        return moduleConfig.telemetry.environment_measurement_enabled || ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE;
+    }
+    uint16_t historySlots() const { return ENVIRONMENT_TELEMETRY_HISTORY_SIZE; }
+    TelemetryStore<meshtastic_EnvironmentMetrics> *makePersistentStore();
+    std::forward_list<TelemetrySensor *> &sensorList();
+    static meshtastic_EnvironmentMetrics metricsOf(const meshtastic_Telemetry &m) { return m.variant.environment_metrics; }
+    bool readSensors(meshtastic_Telemetry *m) { return getEnvironmentTelemetry(m); }
+    void onNewLatest(const meshtastic_Telemetry &, bool seeded);
     void logTelemetry(const meshtastic_Telemetry &m);
-    void notifySleepAfterSend();
     /// The configured cadence, then with the read interval autofit to the mesh packet
-    TelemetryCadence configuredCadence() const;
-    TelemetryCadence cadence() const;
-    /// Recompute fitReadMs from the newest stored readings
-    void updateAutofit();
-    uint32_t lastMeshMs() const;
     void clearMeasurementPacket();
     bool refreshLocalMeasurementPacket();
     void refreshDisplayedMeasurement();
     bool shouldDisplayLocalMeasurement() const;
     bool shouldKeepCurrentRemoteDisplay() const;
     bool shouldDisplayRemoteNode(NodeNum nodeNum) const;
-
-    bool firstTime = 1;
     // IAQ banner state. Members rather than a function-local static so the cooldown is
     // reachable from a test and the band can gate escalation.
     uint32_t lastAlertMs = 0;
     uint8_t lastAlertBand = 0;
     static constexpr uint32_t IAQ_ALERT_COOLDOWN_MS = 60 * 1000;
-    bool immediateSendRequested = false;
     bool immediateReadPending = false; // the request takes one fresh stored reading, not one per poll
     uint32_t immediateSendRequestedAtMs = 0;
     meshtastic_MeshPacket *lastMeasurementPacket;
@@ -157,13 +154,6 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
 
     // Readings on the read cadence; the mesh publishes these rather than reading again. Never null
     // once openHistory() has run.
-    std::unique_ptr<TelemetryStore<meshtastic_EnvironmentMetrics>> history;
-    TelemetryScheduler schedule;
-    uint32_t fitReadMs = 0;                                       // autofit read interval, 0 = the configured one fits
-    meshtastic_Telemetry latest = meshtastic_Telemetry_init_zero; // newest valid read, stored or not
-    bool hasLatest = false;
-    bool warmingUp = false;
-    bool measuring = false; // initialised with sensors to read, so it takes part in the shared sleep
 };
 
 #endif
