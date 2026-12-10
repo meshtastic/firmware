@@ -18,6 +18,7 @@
 > | Elapsed time / deadlines (never bare `millis()` compares) | `src/mesh/Throttle.h`                                                                  |
 > | New module skeleton                                       | inherit `ProtobufModule<T>` in `src/mesh/ProtobufModule.h`                             |
 > | Observer / event wiring                                   | `src/Observer.h`                                                                       |
+> | Is a finding a security problem?                          | `THREATMODEL.md`                                                                       |
 > | Test naming (the `src/` rule does **not** apply)          | [copilot-instructions.md#test-naming](.github/copilot-instructions.md#test-naming)     |
 > | Test comments (the 1-2 line limit does **not** apply)     | [copilot-instructions.md#test-comments](.github/copilot-instructions.md#test-comments) |
 

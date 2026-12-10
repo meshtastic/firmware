@@ -17,6 +17,7 @@
 > | Logging macros (LOG_DEBUG / INFO / WARN…)   | `src/DebugConfiguration.h`                                 |
 > | New module skeleton                         | inherit `ProtobufModule<T>` in `src/mesh/ProtobufModule.h` |
 > | Observer / event wiring                     | `src/Observer.h`                                           |
+> | Is a finding a security problem?            | `THREATMODEL.md`                                           |
 
 This document provides context and guidelines for AI assistants working with the Meshtastic firmware codebase.
 

@@ -21,6 +21,9 @@ Meshtastic is an off-grid mesh protocol that runs on constrained microcontroller
 - Technical reference: https://meshtastic.org/docs/development/reference/encryption-technical/
 - Known limitations and future work: https://meshtastic.org/docs/about/overview/encryption/limitations/
 
+Contributors and reviewers deciding whether a specific finding is a vulnerability should read
+[`THREATMODEL.md`](THREATMODEL.md), which states the trust boundaries and the in-scope / out-of-scope rubric.
+
 ### Cryptographic mechanisms
 
 - Channels are encrypted with a pre-shared key (PSK) using AES256-CTR. Channel traffic is encrypted but not authenticated, so anyone holding the PSK can read channel messages and can send messages as any node on that channel.
