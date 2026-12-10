@@ -41,6 +41,7 @@
 #endif
 #if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
 // execCommand(): spawn a shell with a deadline and kill its process group on timeout.
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -488,18 +489,18 @@ static void refusePeripheralConflicts()
 #endif
 
 #if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
-static volatile sig_atomic_t terminationRequested = 0;
-static bool terminationTaken = false;
+// Atomic, not volatile: the kernel may run the handler on any thread while the main loop reads the flag.
+static std::atomic<bool> terminationRequested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "a signal handler may only touch lock-free atomics");
+static bool terminationTaken = false; // main loop only
 
-// Signal context: only set the flag. A second SIGTERM while the first is pending restores the default and dies.
+// Signal context: only set the flag. A second SIGTERM restores the default action and dies.
 static void onTerminationSignal(int sig)
 {
-    if (terminationRequested) {
+    if (terminationRequested.exchange(true)) {
         signal(sig, SIG_DFL);
         raise(sig);
-        return;
     }
-    terminationRequested = 1;
 }
 
 void installTerminationHandler()
@@ -513,7 +514,7 @@ void installTerminationHandler()
 
 bool takeTerminationRequest()
 {
-    if (!terminationRequested || terminationTaken)
+    if (!terminationRequested.load() || terminationTaken)
         return false;
     terminationTaken = true;
     return true;

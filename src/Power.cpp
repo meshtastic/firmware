@@ -1037,6 +1037,7 @@ void Power::powerCommandsCheck()
     // SIGTERM leaves like an admin shutdown, so NodeDB is saved and atexit hooks run on the way out.
     if (takeTerminationRequest()) {
         LOG_INFO("SIGTERM received, shutting down");
+        rebootAtMsec = 0; // reboot() execs in place, so a reboot due in this pass would swallow the stop
         shutdownAtMsec = Time::skipZero(Time::getMillis());
     }
 #endif
