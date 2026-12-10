@@ -144,11 +144,11 @@ void test_getfiles_rejects_overlong_path(void)
     TEST_ASSERT_FALSE(manifestContains(files, "overlong.txt"));
     TEST_ASSERT_TRUE(limited);
 
-    // listDir() walks with the whole path, so rmDir() removes a tree whose paths pass 255 bytes. A fixed
-    // 255-byte path buffer cut these paths and left the tree behind (#12640 review).
+    // listDir() walks with the whole path, so rmDir() reaches a file whose path passes 255 bytes; a fixed
+    // 255-byte buffer cut the path and left the file behind. Only the file: the pinned framework-portduino
+    // (0fdf803) cannot remove directories, its rmdir() calls unlink() (fixed in framework-portduino#77).
     rmDir(kRoot);
     TEST_ASSERT_FALSE(FSCom.exists(longFile));
-    TEST_ASSERT_FALSE(FSCom.exists(kRoot));
 }
 #endif
 
