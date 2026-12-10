@@ -1,5 +1,6 @@
-// Covers decodeWithChannelKeys() in src/mesh/Router.cpp and MeshMapModule::observeRx()/flush() in
-// src/modules/Native/MeshMapModule.cpp - the passive receive tap that records every copy of every frame.
+// Covers decodeWithChannelKeys() in src/mesh/Router.cpp and MeshMapModule::observeRx()/flush()/prune() in
+// src/modules/Native/MeshMapModule.cpp - the passive receive tap that records every copy of every frame,
+// and the retention pruning that keeps its database from growing without bound.
 //
 // Why: the mesh map's value is in the duplicates. Each copy of a flood carries a different relay byte,
 // hop count and SNR, and each copy of a traceroute a different partial route, but the router drops
@@ -16,6 +17,12 @@
 // channel" (or the reverse); hop and relay fields stored for pre-2.3 senders, where they mean
 // nothing; unknown hops dropped instead of stored as NULL; the reply's endpoint SNR attributed to
 // the wrong node; the queue growing without bound when the database falls behind.
+//
+// Pruning runs on the cooperative main loop, so a large backlog (a lowered RetentionDays, or a node
+// back after weeks offline) must drain in bounded batches rather than one long DELETE. Tables mix
+// millisecond and second columns, and a Pi without an RTC can boot with its clock at 1970. Guarded:
+// a unit mismatch that prunes fresh rows or keeps stale ones; pruning with an unset clock or with
+// retention 0; a backlog deleted in one pass, or reported finished while rows remain.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +39,7 @@
 #include "mesh/CryptoEngine.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
+#include <ctime>
 
 static constexpr NodeNum SENDER = 0x11223344;
 static constexpr NodeNum DEST = 0x55667788;
@@ -340,6 +348,99 @@ void test_queue_is_bounded_and_counts_drops(void)
     TEST_ASSERT_EQUAL_INT(0, map.queued());
 }
 
+static constexpr int64_t DAY_MS = 24LL * 60 * 60 * 1000;
+static constexpr int64_t PRUNE_NOW_MS = 1780272000000LL; // 2026-06-01T00:00:00Z
+
+static void exec(MeshMapModule &map, const std::string &sql)
+{
+    TEST_ASSERT_TRUE_MESSAGE(map.database().exec(sql.c_str()), sql.c_str());
+}
+
+// One row in every table at the given epoch milliseconds, using each table's own time unit.
+static void insertRowsAt(MeshMapModule &map, int64_t ms, uint32_t tag)
+{
+    const std::string t = std::to_string(ms), s = std::to_string(ms / 1000), n = std::to_string(tag);
+    exec(map,
+         "INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, size) VALUES(" + t + "," + n + ",1," + n + ",10);");
+    exec(map, "INSERT INTO remote_report(rx_time_ms, sender, destination, packet_id, portnum, payload) VALUES(" + t + "," + n +
+                  ",1," + n + ",70,x'00');");
+    exec(map, "INSERT INTO route_hop(sender, packet_id, rx_time_ms, direction, idx) VALUES(" + n + "," + n + "," + t + ",0,0);");
+    exec(map, "INSERT INTO position(nodenum, rx_time, latitude_i, longitude_i) VALUES(" + n + "," + s + ",0,0);");
+    exec(map, "INSERT INTO link(src, dst, evidence, first_seen, last_seen) VALUES(" + n + ",1,0," + s + "," + s + ");");
+    exec(map, "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(" + n + "," + s + "," + s + ");");
+}
+
+static const char *const PRUNED_TABLES[] = {"rx_frame", "remote_report", "route_hop", "position", "link", "node"};
+
+void test_prune_removes_only_rows_older_than_retention(void)
+{
+    MeshMapModule map(dbPath, 30);
+    insertRowsAt(map, PRUNE_NOW_MS - 31 * DAY_MS, 1);
+    insertRowsAt(map, PRUNE_NOW_MS - 29 * DAY_MS, 2);
+
+    const MeshMapModule::PruneResult r = map.prune(PRUNE_NOW_MS);
+
+    TEST_ASSERT_EQUAL_INT(6, r.removed);
+    TEST_ASSERT_FALSE(r.more);
+    for (const char *table : PRUNED_TABLES) {
+        TEST_ASSERT_EQUAL_INT64_MESSAGE(1, scalar(map, ("SELECT count(*) FROM " + std::string(table) + ";").c_str()), table);
+    }
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT sender FROM rx_frame;"));
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT nodenum FROM node;"));
+}
+
+void test_prune_follows_the_times_observeRx_writes(void)
+{
+    MeshMapModule map(dbPath, 30);
+    meshtastic_RouteDiscovery route = meshtastic_RouteDiscovery_init_zero;
+    route.route_count = 1;
+    route.route[0] = RELAY_A;
+    map.observeRx(encryptRoute(SENDER, DEST, 0x6001, route, 0));
+    map.flush();
+    const int64_t nowMs = (int64_t)time(nullptr) * 1000;
+
+    TEST_ASSERT_EQUAL_INT(0, map.prune(nowMs).removed);
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM node;"));
+
+    map.prune(nowMs + 31 * DAY_MS);
+    for (const char *table : PRUNED_TABLES) {
+        TEST_ASSERT_EQUAL_INT64_MESSAGE(0, scalar(map, ("SELECT count(*) FROM " + std::string(table) + ";").c_str()), table);
+    }
+}
+
+void test_prune_drains_a_backlog_in_batches(void)
+{
+    MeshMapModule map(dbPath, 30);
+    const int extra = 10;
+    exec(map, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < " +
+                  std::to_string(MeshMapModule::PRUNE_BATCH + extra) +
+                  ") INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, size) SELECT " +
+                  std::to_string(PRUNE_NOW_MS - 40 * DAY_MS) + ", 1, 2, x, 10 FROM c;");
+
+    MeshMapModule::PruneResult r = map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT(MeshMapModule::PRUNE_BATCH, r.removed);
+    TEST_ASSERT_TRUE(r.more);
+
+    r = map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT(extra, r.removed);
+    TEST_ASSERT_FALSE(r.more);
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_frame;"));
+}
+
+void test_prune_does_nothing_with_retention_zero_or_an_unset_clock(void)
+{
+    {
+        MeshMapModule keepAll(dbPath, 0);
+        insertRowsAt(keepAll, PRUNE_NOW_MS - 400 * DAY_MS, 1);
+        TEST_ASSERT_EQUAL_INT(0, keepAll.prune(PRUNE_NOW_MS).removed);
+    }
+    MeshMapModule map(dbPath, 30);
+    // A Pi with no RTC before NTP: every real row would look decades old against this cutoff.
+    insertRowsAt(map, 0, 2);
+    TEST_ASSERT_EQUAL_INT(0, map.prune(60 * 1000).removed);
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM rx_frame;"));
+}
+
 #else
 
 void setUp(void) {}
@@ -363,6 +464,10 @@ void setup()
     RUN_TEST(test_traceroute_reply_records_both_directions_and_endpoint);
     RUN_TEST(test_nodeinfo_fills_role_and_hw_model);
     RUN_TEST(test_queue_is_bounded_and_counts_drops);
+    RUN_TEST(test_prune_removes_only_rows_older_than_retention);
+    RUN_TEST(test_prune_follows_the_times_observeRx_writes);
+    RUN_TEST(test_prune_drains_a_backlog_in_batches);
+    RUN_TEST(test_prune_does_nothing_with_retention_zero_or_an_unset_clock);
 #endif
     exit(UNITY_END());
 }

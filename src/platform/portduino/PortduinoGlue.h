@@ -312,6 +312,7 @@ extern struct portduino_config_struct {
     // MeshMap
     bool meshmap_enabled = false;
     std::string meshmap_db_path = "/var/lib/meshtasticd/";
+    int meshmap_retention_days = 30;
 
     // Security
     std::vector<std::array<uint8_t, 32>> admin_keys;
@@ -734,6 +735,7 @@ extern struct portduino_config_struct {
             out << YAML::Key << "MeshMap" << YAML::Value << YAML::BeginMap;
             out << YAML::Key << "Enabled" << YAML::Value << meshmap_enabled;
             out << YAML::Key << "DBPath" << YAML::Value << meshmap_db_path;
+            out << YAML::Key << "RetentionDays" << YAML::Value << meshmap_retention_days;
             out << YAML::EndMap; // MeshMap
         }
 

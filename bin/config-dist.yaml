@@ -274,6 +274,7 @@ HostMetrics:
 MeshMap:
 #  Enabled: false # Passively record what this node hears into a local SQLite database (needs a build with libsqlite3)
 #  DBPath: /var/lib/meshtasticd/ # Directory holding meshmap.db
+#  RetentionDays: 30 # Delete records older than this, checked hourly; 0 keeps everything
 
 Security:
 # Public keys authorized to send admin messages to this node, as base64, the same text the apps and

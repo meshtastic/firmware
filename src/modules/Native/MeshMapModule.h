@@ -43,9 +43,13 @@ class MeshMapModule : private concurrency::OSThread
     static constexpr const char *DB_FILE_NAME = "meshmap.db";
     static constexpr size_t MAX_QUEUED = 4096;
     static constexpr int32_t FLUSH_INTERVAL_MS = 5000;
+    static constexpr uint32_t DEFAULT_RETENTION_DAYS = 30;
+    static constexpr int32_t PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+    static constexpr int PRUNE_BATCH = 2000; // rows per table per pass, so a large backlog never stalls the main loop
 
     /// Opens dbPath and migrates it; on failure the module stays inert and isReady() is false.
-    explicit MeshMapModule(const std::string &dbPath);
+    /// Rows older than retentionDays are pruned hourly; 0 keeps everything.
+    explicit MeshMapModule(const std::string &dbPath, uint32_t retentionDays = DEFAULT_RETENTION_DAYS);
     ~MeshMapModule();
 
     bool isReady() const { return db.isOpen(); }
@@ -61,6 +65,13 @@ class MeshMapModule : private concurrency::OSThread
 
     size_t queued();
     uint32_t droppedCount() const { return dropped; }
+
+    struct PruneResult {
+        size_t removed; // rows deleted this pass
+        bool more;      // a batch limit was hit; older rows remain
+    };
+    /// Delete one pass of rows older than the retention window, measured back from nowMs (epoch ms).
+    PruneResult prune(int64_t nowMs);
 
   protected:
     int32_t runOnce() override;
@@ -83,11 +94,25 @@ class MeshMapModule : private concurrency::OSThread
     };
 
   private:
-    enum Stmt { INSERT_FRAME, UPSERT_NODE, UPDATE_NODE_USER, INSERT_REPORT, INSERT_HOP, STMT_COUNT };
+    enum Stmt {
+        INSERT_FRAME,
+        UPSERT_NODE,
+        UPDATE_NODE_USER,
+        INSERT_REPORT,
+        INSERT_HOP,
+        PRUNE_FRAME,
+        PRUNE_REPORT,
+        PRUNE_HOP,
+        PRUNE_POSITION,
+        PRUNE_LINK,
+        PRUNE_NODE,
+        STMT_COUNT
+    };
 
     void write(const Observation &o);
     void writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir);
     bool prepareStatements();
+    bool pruneTable(sqlite3_stmt *s, int64_t cutoff, size_t &removed);
 
     SqliteDb db;
     sqlite3_stmt *stmts[STMT_COUNT] = {};
@@ -95,6 +120,8 @@ class MeshMapModule : private concurrency::OSThread
     std::deque<Observation> pending;
     uint32_t dropped = 0;
     uint32_t droppedReported = 0;
+    uint32_t retentionDays;
+    int32_t msUntilPrune = 0; // counts down in flush ticks, so the first prune runs shortly after start
 };
 
 extern MeshMapModule *meshMapModule;

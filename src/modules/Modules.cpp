@@ -232,7 +232,8 @@ void setupModules()
     new HostMetricsModule();
 #if HAS_SQLITE3
     if (portduino_config.meshmap_enabled)
-        meshMapModule = new MeshMapModule(SqliteDb::pathIn(portduino_config.meshmap_db_path, MeshMapModule::DB_FILE_NAME));
+        meshMapModule = new MeshMapModule(SqliteDb::pathIn(portduino_config.meshmap_db_path, MeshMapModule::DB_FILE_NAME),
+                                          portduino_config.meshmap_retention_days);
 #else
     if (portduino_config.meshmap_enabled)
         LOG_WARN("MeshMap: enabled in config, but this build has no SQLite support");

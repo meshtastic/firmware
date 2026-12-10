@@ -87,6 +87,7 @@ static const char *const MIGRATIONS[] = {
     "  PRIMARY KEY (sender, packet_id, rx_time_ms, direction, idx)"
     ") WITHOUT ROWID;"
     "CREATE INDEX route_hop_node ON route_hop(nodenum);"
+    "CREATE INDEX route_hop_time ON route_hop(rx_time_ms);"
 
     "CREATE TABLE position("
     "  nodenum INTEGER NOT NULL,"
@@ -131,7 +132,8 @@ static int64_t wallClockMs()
     return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
-MeshMapModule::MeshMapModule(const std::string &dbPath) : concurrency::OSThread("MeshMap", FLUSH_INTERVAL_MS)
+MeshMapModule::MeshMapModule(const std::string &dbPath, uint32_t retentionDays)
+    : concurrency::OSThread("MeshMap", FLUSH_INTERVAL_MS), retentionDays(retentionDays)
 {
     if (!db.open(dbPath) || !db.migrate(MIGRATIONS, schemaVersion()) || !prepareStatements()) {
         for (auto &stmt : stmts) {
@@ -143,7 +145,7 @@ MeshMapModule::MeshMapModule(const std::string &dbPath) : concurrency::OSThread(
         disable();
         return;
     }
-    LOG_INFO("MeshMap: ready, schema v%d", schemaVersion());
+    LOG_INFO("MeshMap: ready, schema v%d, keeping %u days", schemaVersion(), retentionDays);
 }
 
 MeshMapModule::~MeshMapModule()
@@ -169,6 +171,14 @@ bool MeshMapModule::prepareStatements()
         // Two copies can share a millisecond (LoRa and MQTT at once); keeping the first is enough.
         "INSERT OR IGNORE INTO route_hop(sender, packet_id, rx_time_ms, direction, idx, nodenum, snr_q4)"
         " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        // Prune: ?1 is the cutoff (ms for *_ms columns, else seconds); ?2 the batch size where the table can be large.
+        "DELETE FROM rx_frame WHERE rowid IN (SELECT rowid FROM rx_frame WHERE rx_time_ms < ?1 LIMIT ?2);",
+        "DELETE FROM remote_report WHERE rowid IN (SELECT rowid FROM remote_report WHERE rx_time_ms < ?1 LIMIT ?2);",
+        // Traceroutes are rate limited, so route_hop's backlog is small enough to delete in one pass.
+        "DELETE FROM route_hop WHERE rx_time_ms < ?1;",
+        "DELETE FROM position WHERE rx_time < ?1;",
+        "DELETE FROM link WHERE last_seen < ?1;",
+        "DELETE FROM node WHERE last_heard < ?1;",
     };
     for (int i = 0; i < STMT_COUNT; i++) {
         if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
@@ -252,7 +262,59 @@ int32_t MeshMapModule::runOnce()
         LOG_WARN("MeshMap: %u observations dropped, queue full", dropped - droppedReported);
         droppedReported = dropped;
     }
+    if (retentionDays != 0) {
+        msUntilPrune -= FLUSH_INTERVAL_MS;
+        if (msUntilPrune <= 0) {
+            PruneResult r = prune(wallClockMs());
+            if (r.removed)
+                LOG_INFO("MeshMap: pruned %u rows older than %u days", (unsigned)r.removed, retentionDays);
+            // A backlog drains one batch per flush tick instead of all at once.
+            msUntilPrune = r.more ? 0 : PRUNE_INTERVAL_MS;
+        }
+    }
     return FLUSH_INTERVAL_MS;
+}
+
+// Earliest wall-clock time treated as set; before it, a cutoff would be meaningless.
+static constexpr int64_t CLOCK_SET_AFTER_MS = 1704067200000LL; // 2024-01-01
+
+// Returns true when the statement deleted a full batch, so older rows may remain.
+bool MeshMapModule::pruneTable(sqlite3_stmt *s, int64_t cutoff, size_t &removed)
+{
+    sqlite3_bind_int64(s, 1, cutoff);
+    if (sqlite3_bind_parameter_count(s) >= 2)
+        sqlite3_bind_int(s, 2, PRUNE_BATCH);
+    int rc = sqlite3_step(s);
+    int changes = rc == SQLITE_DONE ? sqlite3_changes(db.handle()) : 0;
+    if (rc != SQLITE_DONE)
+        LOG_WARN("MeshMap: prune failed: %s", sqlite3_errstr(rc));
+    sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
+    removed += changes;
+    return sqlite3_bind_parameter_count(s) >= 2 && changes >= PRUNE_BATCH;
+}
+
+MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
+{
+    PruneResult r = {0, false};
+    if (!isReady() || retentionDays == 0 || nowMs < CLOCK_SET_AFTER_MS)
+        return r;
+    const int64_t cutoffMs = nowMs - (int64_t)retentionDays * 24 * 60 * 60 * 1000;
+    const int64_t cutoffS = cutoffMs / 1000;
+
+    if (!db.exec("BEGIN;"))
+        return r;
+    r.more |= pruneTable(stmts[PRUNE_FRAME], cutoffMs, r.removed);
+    r.more |= pruneTable(stmts[PRUNE_REPORT], cutoffMs, r.removed);
+    pruneTable(stmts[PRUNE_HOP], cutoffMs, r.removed);
+    pruneTable(stmts[PRUNE_POSITION], cutoffS, r.removed);
+    pruneTable(stmts[PRUNE_LINK], cutoffS, r.removed);
+    pruneTable(stmts[PRUNE_NODE], cutoffS, r.removed);
+    if (!db.exec("COMMIT;")) {
+        db.exec("ROLLBACK;");
+        return {0, false};
+    }
+    return r;
 }
 
 size_t MeshMapModule::flush()
