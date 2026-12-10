@@ -80,7 +80,7 @@ struct PacketQueue {
 class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
 {
   public:
-    PacketQueue fromPhone, toPhone;
+    PacketQueue fromPhone{}, toPhone{};
     std::atomic<bool> waitingForRead{false};
 
     BluetoothPhoneAPI() : concurrency::OSThread("AmbiqBluetooth") { api_type = TYPE_BLE; }
@@ -169,7 +169,7 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
     bool checkIsConnected() override { return link() != BLE_HS_CONN_HANDLE_NONE; }
 
   private:
-    uint8_t scratch[MAX_TO_FROM_RADIO_SIZE];
+    uint8_t scratch[MAX_TO_FROM_RADIO_SIZE]{};
 };
 
 static BluetoothPhoneAPI *bluetoothPhoneAPI;
