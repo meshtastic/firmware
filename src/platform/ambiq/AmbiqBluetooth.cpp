@@ -19,8 +19,19 @@ static NimBLECharacteristic *fromNum, *fromRadio, *logRadio, *batteryLevel;
 static uint8_t fromRadioBytes[meshtastic_FromRadio_size]; // used by onRead only
 static uint8_t lastToRadio[MAX_TO_FROM_RADIO_SIZE];
 static size_t lastToRadioLen;
-static std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
 static std::atomic<bool> closePending{false};
+static bool advertiseWanted = true; // false while BLE is shut down
+
+// NimBLE host internal. This host reports a peripheral connection only after the remote version and features arrive,
+// and the bench saw one that never got reported, so the link state comes from the host's list of connections and not
+// from the connect and disconnect events.
+extern "C" uint16_t ble_hs_atomic_first_conn_handle(void);
+static bool bleStarted = false;
+static uint16_t link()
+{
+    // The host mutex exists only after NimBLEDevice::init(); a log line before that gets here through sendLog()
+    return bleStarted ? ble_hs_atomic_first_conn_handle() : BLE_HS_CONN_HANDLE_NONE;
+}
 static int lastBatteryLevel = -1;
 
 struct Packet {
@@ -90,8 +101,18 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
   protected:
     int32_t runOnce() override
     {
-        if (closePending.exchange(false))
+        // The next run is set first and runOnce returns -1, so a wake() from the host task after this line wins and work
+        // queued before it is seen below. A returned delay would overwrite such a wake (OSThread::run). The 5 s poll
+        // keeps the advertising in step with the state.
+        setIntervalFromNow(5000);
+        if (closePending.exchange(false)) {
             close();
+            toPhone.clear(); // anything fetched for the old session after onDisconnect cleared it
+        }
+        if (!serviceAdvertising()) {
+            setIntervalFromNow(200); // the host is still re-syncing after a reset
+            return -1;
+        }
         // Writes before reads: a client sends wantConfig and reads the answer right away
         while (fromPhone.count || waitingForRead || canPreload()) {
             size_t len = fromPhone.pop(scratch);
@@ -104,22 +125,47 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
                 waitingForRead = false; // only after the push
             }
         }
-        return INT32_MAX; // woken by the callbacks
+        return -1;
+    }
+
+    // As on ESP32, advertising is handled here and not in the host task. It follows the state, so no event can get lost:
+    // on while BLE is wanted and there is no link, else off. This also stops the advertising that NimBLE restarts by
+    // itself after a host reset (NimBLEAdvertising::onHostSync) while BLE is off, and drops a link made then.
+    // ponytail: that advertising runs until the next poll (up to 5 s); wake this thread from the host's reset callback
+    // if that ever matters. False while the host is not synced.
+    bool serviceAdvertising()
+    {
+        if (!ble_hs_synced())
+            return false;
+        uint16_t handle = link();
+        bool advertising = NimBLEDevice::getAdvertising()->isAdvertising();
+        if (!advertiseWanted) {
+            if (advertising)
+                NimBLEDevice::stopAdvertising();
+            if (handle != BLE_HS_CONN_HANDLE_NONE)
+                ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        } else if (handle == BLE_HS_CONN_HANDLE_NONE && !advertising && !NimBLEDevice::startAdvertising()) {
+            LOG_WARN("BLE advertising start failed, retry at the next poll"); // also right after a host re-sync
+        }
+        return true;
     }
 
     // Not in STATE_SEND_PACKETS: a mesh packet fetched early is lost if the link drops before the read
-    bool canPreload() { return isConnected() && !isSendingPackets() && toPhone.count < QUEUE_SIZE; }
+    bool canPreload()
+    {
+        return link() != BLE_HS_CONN_HANDLE_NONE && isConnected() && !isSendingPackets() && toPhone.count < QUEUE_SIZE;
+    }
 
     void onConfigStart() override
     {
-        uint16_t handle = connHandle;
+        uint16_t handle = link();
         if (handle != BLE_HS_CONN_HANDLE_NONE)
             server->updateConnParams(handle, 6, 12, 0, 600); // 7.5-15 ms interval for the config download
     }
 
     void onConfigComplete() override
     {
-        uint16_t handle = connHandle;
+        uint16_t handle = link();
         if (handle != BLE_HS_CONN_HANDLE_NONE)
             server->updateConnParams(handle, 24, 40, 2, 600); // 30-50 ms, latency 2 to save power
     }
@@ -131,7 +177,7 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
         fromNum->notify();
     }
 
-    bool checkIsConnected() override { return connHandle != BLE_HS_CONN_HANDLE_NONE; }
+    bool checkIsConnected() override { return link() != BLE_HS_CONN_HANDLE_NONE; }
 
   private:
     uint8_t scratch[MAX_TO_FROM_RADIO_SIZE];
@@ -149,21 +195,19 @@ class ServerEvents : public NimBLEServerCallbacks
 {
     void onConnect(NimBLEServer *, NimBLEConnInfo &info) override
     {
-        connHandle = info.getConnHandle();
-        LOG_INFO("BLE connected to %s", info.getAddress().toString().c_str());
+        LOG_INFO("BLE connected to %s, handle %u", info.getAddress().toString().c_str(), info.getConnHandle());
         updateStatus(meshtastic::BluetoothStatus::ConnectionState::CONNECTED);
     }
 
     void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int reason) override
     {
         LOG_INFO("BLE disconnected, reason 0x%x", reason);
-        connHandle = BLE_HS_CONN_HANDLE_NONE;
         lastToRadioLen = 0; // or the first packet of the next connection may look like a duplicate
         if (bluetoothPhoneAPI) {
             bluetoothPhoneAPI->fromPhone.clear();
             bluetoothPhoneAPI->toPhone.clear();
             bluetoothPhoneAPI->waitingForRead = false;
-            closePending = true;
+            closePending = true; // runOnce then also restarts advertising
             bluetoothPhoneAPI->wake();
         }
         updateStatus(meshtastic::BluetoothStatus::ConnectionState::DISCONNECTED);
@@ -186,7 +230,7 @@ class ServerEvents : public NimBLEServerCallbacks
     void onAuthenticationComplete(NimBLEConnInfo &info) override
     {
         if (info.isEncrypted()) {
-            LOG_INFO("BLE pair success");
+            LOG_INFO("BLE pair success, handle %u", info.getConnHandle());
             updateStatus(meshtastic::BluetoothStatus::ConnectionState::CONNECTED);
         } else {
             LOG_INFO("BLE pair failed");
@@ -239,7 +283,6 @@ class FromRadioEvents : public NimBLECharacteristicCallbacks
 static ServerEvents serverEvents;
 static ToRadioEvents toRadioEvents;
 static FromRadioEvents fromRadioEvents;
-static bool bleStarted = false;
 
 void AmbiqBluetooth::setup()
 {
@@ -261,7 +304,6 @@ void AmbiqBluetooth::setup()
 
     server = NimBLEDevice::createServer();
     server->setCallbacks(&serverEvents, false);
-    server->advertiseOnDisconnect(true);
 
     bluetoothPhoneAPI = new BluetoothPhoneAPI();
     NimBLEService *mesh = server->createService(MESH_SERVICE_UUID);
@@ -290,8 +332,10 @@ void AmbiqBluetooth::setup()
     advertising->enableScanResponse(true);
     advertising->setMinInterval(32);  // 20 ms, in units of 0.625 ms
     advertising->setMaxInterval(668); // 417.5 ms
-    advertising->start();
-    LOG_INFO("Advertise");
+    if (advertiseWanted) {
+        advertising->start();
+        LOG_INFO("Advertise");
+    }
 }
 
 void AmbiqBluetooth::shutdown()
@@ -299,19 +343,19 @@ void AmbiqBluetooth::shutdown()
     if (!bleStarted)
         return;
     LOG_INFO("Disable NimBLE bluetooth");
-    server->advertiseOnDisconnect(false);
+    advertiseWanted = false;
     NimBLEDevice::stopAdvertising();
-    uint16_t handle = connHandle;
+    uint16_t handle = link();
     if (handle != BLE_HS_CONN_HANDLE_NONE)
         server->disconnect(handle);
 }
 
 void AmbiqBluetooth::startDisabled()
 {
+    advertiseWanted = false; // before setup(), which then does not advertise
     setup();
     if (!bleStarted)
         return;
-    NimBLEDevice::stopAdvertising();
     NimBLEDevice::setPower(-10); // the lowest level of the controller
     LOG_INFO("Disable NimBLE BT (tx power min, advertise stopped)");
 }
@@ -320,7 +364,7 @@ void AmbiqBluetooth::resumeAdvertising()
 {
     if (!bleStarted)
         return;
-    server->advertiseOnDisconnect(true);
+    advertiseWanted = true;
     NimBLEDevice::startAdvertising();
 }
 
@@ -332,13 +376,13 @@ void AmbiqBluetooth::clearBonds()
 
 bool AmbiqBluetooth::isConnected()
 {
-    return connHandle != BLE_HS_CONN_HANDLE_NONE;
+    return link() != BLE_HS_CONN_HANDLE_NONE;
 }
 
 int AmbiqBluetooth::getRssi()
 {
     int8_t rssi;
-    uint16_t handle = connHandle;
+    uint16_t handle = link();
     return handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_rssi(handle, &rssi) == 0 ? rssi : 0;
 }
 
@@ -373,11 +417,9 @@ void setBluetoothEnable(bool enable)
 {
     // A disabled BLE is still set up once, as on nRF52, then stays silent
     if (!config.bluetooth.enabled) {
-        static bool initialized = false;
-        if (!initialized) {
+        if (!ambiqBluetooth) { // switched off at runtime, it stays set up and its owner shut it down
             ambiqBluetooth = new AmbiqBluetooth();
             ambiqBluetooth->startDisabled();
-            initialized = true;
         }
         return;
     }
