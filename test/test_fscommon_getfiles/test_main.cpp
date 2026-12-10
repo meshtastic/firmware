@@ -148,6 +148,7 @@ void test_getfiles_rejects_overlong_path(void)
     // 255-byte path buffer cut these paths and left the tree behind (#12640 review).
     rmDir(kRoot);
     TEST_ASSERT_FALSE(FSCom.exists(longFile));
+    TEST_ASSERT_FALSE(FSCom.exists(kRoot));
 }
 #endif
 
