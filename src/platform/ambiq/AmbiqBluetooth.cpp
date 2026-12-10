@@ -271,9 +271,8 @@ void AmbiqBluetooth::setup()
     fromRadio->setCallbacks(&fromRadioEvents);
     fromNum = mesh->createCharacteristic(FROMNUM_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY | secure, 4);
     fromNum->setValue((uint32_t)0);
-    logRadio = mesh->createCharacteristic(LOGRADIO_UUID,
-                                          NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::INDICATE | secure,
-                                          512);
+    logRadio = mesh->createCharacteristic(
+        LOGRADIO_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::INDICATE | secure, 512);
 
     NimBLEService *dis = server->createService("180A");
     dis->createCharacteristic("2A24", NIMBLE_PROPERTY::READ)->setValue(optstr(HW_VERSION));

@@ -49,7 +49,8 @@
 #define RADIO_SPI_BULK 0
 #endif
 #endif
-#if RADIO_SPI_BULK && !(ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_AMBIQ))
+#if RADIO_SPI_BULK &&                                                                                                            \
+    !(ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_AMBIQ))
 #error "RADIO_SPI_BULK: no buffered SPI call on this architecture"
 #endif
 

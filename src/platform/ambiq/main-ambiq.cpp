@@ -1,6 +1,7 @@
 #include "configuration.h"
-#include "main.h"
+
 #include "am_mcu_apollo.h"
+#include "main.h"
 #include "soc/soc.h"
 #include <Arduino.h>
 #include <unistd.h> // getentropy()
