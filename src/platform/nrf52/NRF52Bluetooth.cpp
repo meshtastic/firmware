@@ -36,26 +36,23 @@ class QuiescingBLEDfu : public BLEDfu
     };
     static BLECharacteristic::write_authorize_cb_t libraryCb;
 
-    // The bootloader's .noinit as its dfu_ble_svc.c is linked: the CRC first, then the peer data. With valid data it
-    // keeps this address, whitelists a bonded peer and reuses its keys.
+    // Adafruit BLEDfu's layout, CRC at +60. With valid data the bootloader keeps this address, whitelists a bonded
+    // peer and reuses its keys; it reads the block from the start of its .noinit.
     struct PeerData {
         ble_gap_addr_t addr;
         ble_gap_irk_t irk;
         ble_gap_enc_key_t enc_key;
         uint8_t sys_attr[8];
-    };
-    struct Handoff {
         uint16_t crc16;
-        PeerData peer;
     };
-    static_assert(sizeof(PeerData) == 60 && offsetof(Handoff, peer) == 2, "bootloader peer data layout");
+    static_assert(offsetof(PeerData, crc16) == 60, "bootloader peer data layout");
 
-    static Handoff *handoffArea()
+    static PeerData *handoffArea()
     {
 #ifdef ARCH_NRF54L
-        return reinterpret_cast<Handoff *>(__start_svc_data);
+        return reinterpret_cast<PeerData *>(__start_svc_data);
 #else
-        return reinterpret_cast<Handoff *>(0x20007F80UL); // NOINIT of the Meshtastic nRF52 bootloader
+        return reinterpret_cast<PeerData *>(0x20007F80UL); // NOINIT of the nRF52 bootloaders
 #endif
     }
 
@@ -88,21 +85,20 @@ class QuiescingBLEDfu : public BLEDfu
         reply.params.write.gatt_status = BLE_GATT_STATUS_SUCCESS;
         sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply);
 
-        Handoff handoff;
-        memset(&handoff, 0, sizeof(handoff));
-        PeerData *peer = &handoff.peer;
-        uint16_t sysAttrLen = sizeof(peer->sys_attr);
-        sd_ble_gatts_sys_attr_get(conn_hdl, peer->sys_attr, &sysAttrLen, BLE_GATTS_SYS_ATTR_FLAG_SYS_SRVCS);
-        peer->addr = conn->getPeerAddr();
+        PeerData peer;
+        memset(&peer, 0, sizeof(peer));
+        uint16_t sysAttrLen = sizeof(peer.sys_attr);
+        sd_ble_gatts_sys_attr_get(conn_hdl, peer.sys_attr, &sysAttrLen, BLE_GATTS_SYS_ATTR_FLAG_SYS_SRVCS);
+        peer.addr = conn->getPeerAddr();
         if (conn->secured()) {
             bond_keys_t keys;
             if (conn->loadBondKey(&keys)) {
-                peer->addr = keys.peer_id.id_addr_info;
-                peer->irk = keys.peer_id.id_info;
-                peer->enc_key = keys.own_enc;
+                peer.addr = keys.peer_id.id_addr_info;
+                peer.irk = keys.peer_id.id_info;
+                peer.enc_key = keys.own_enc;
             }
         }
-        handoff.crc16 = crc16(reinterpret_cast<const uint8_t *>(peer), sizeof(*peer));
+        peer.crc16 = crc16(reinterpret_cast<const uint8_t *>(&peer), offsetof(PeerData, crc16));
 
         Bluefruit.Advertising.restartOnDisconnect(false);
         conn->disconnect();
@@ -111,7 +107,7 @@ class QuiescingBLEDfu : public BLEDfu
         sd_power_gpregret_set(0, DFU_MAGIC_OTA_RESET);
         // On the nRF52 the area is live application RAM, so nothing may run between the copy and the reset.
         __disable_irq();
-        memcpy(handoffArea(), &handoff, sizeof(handoff));
+        memcpy(handoffArea(), &peer, sizeof(peer));
         NVIC_SystemReset();
     }
 
