@@ -89,8 +89,7 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
         LOG_INFO("Telemetry: publish %u buffered readings to MQTT, %u bytes", (unsigned)taken, (unsigned)size);
     }
 
-    for (uint16_t i = 0; i < taken; i++)
-        store.markPublished(indices[i], target);
+    store.markPublished(indices, taken, target);
     return taken;
 }
 

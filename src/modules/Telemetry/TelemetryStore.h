@@ -37,6 +37,12 @@ template <typename T> class TelemetryStore
     /// Oldest-first; false if i is out of range or the read failed.
     virtual bool at(uint16_t i, TelemetryReading<T> &out) = 0;
     virtual void markPublished(uint16_t i, TelemetryPublishChannel ch) = 0;
+    /// Marks several readings at once; a file-backed store does it in one open and one flush
+    virtual void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch)
+    {
+        for (uint16_t k = 0; k < n; k++)
+            markPublished(indices[k], ch);
+    }
 
     bool isEmpty() const { return size() == 0; }
 
@@ -109,6 +115,7 @@ template <typename T> class RamTelemetryStore : public TelemetryStore<T>
         return true;
     }
 
+    using TelemetryStore<T>::markPublished;
     void markPublished(uint16_t i, TelemetryPublishChannel ch) override
     {
         if (i < count)

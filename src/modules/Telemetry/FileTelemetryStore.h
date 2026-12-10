@@ -276,6 +276,32 @@ class FileTelemetryStore : public TelemetryStore<T>
             LOG_WARN("Telemetry store: %s mask write failed, reading %u may resend", path, (unsigned)i);
     }
 
+    void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch) override
+    {
+        concurrency::LockGuard g(spiLock);
+        auto f = fs.open(path, TELEMETRY_STORE_O_RW);
+        if (!f)
+            return;
+        bool ok = true;
+        for (uint16_t k = 0; k < n; k++) {
+            if (indices[k] >= size())
+                continue;
+            // Just the mask byte; the metrics beside it are unchanged
+            const uint32_t at = offsetOf((head + indices[k]) % hdr.slots) + offsetof(Record, publishedMask);
+            uint8_t mask = 0;
+            f.seek(at);
+            if (f.read(&mask, 1) != 1 || (mask & ch))
+                continue; // already marked: skip the write rather than rewrite the same byte
+            mask |= ch;
+            f.seek(at);
+            ok = f.write(&mask, 1) == 1 && ok;
+        }
+        f.flush();
+        f.close();
+        if (!ok)
+            LOG_WARN("Telemetry store: %s mask write failed, some readings may resend", path);
+    }
+
     /// False if the file could not be created or reopened; caller should fall back to RAM
     bool isUsable() const { return usable; }
 
