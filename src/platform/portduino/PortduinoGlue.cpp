@@ -487,6 +487,39 @@ static void refusePeripheralConflicts()
 }
 #endif
 
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+static volatile sig_atomic_t terminationRequested = 0;
+static bool terminationTaken = false;
+
+// Signal context: only set the flag. A second SIGTERM while the first is pending restores the default and dies.
+static void onTerminationSignal(int sig)
+{
+    if (terminationRequested) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+    terminationRequested = 1;
+}
+
+void installTerminationHandler()
+{
+    struct sigaction sa = {};
+    sa.sa_handler = onTerminationSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART; // blocking reads in other threads resume rather than fail with EINTR
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
+bool takeTerminationRequest()
+{
+    if (!terminationRequested || terminationTaken)
+        return false;
+    terminationTaken = true;
+    return true;
+}
+#endif
+
 void portduinoSetup()
 {
     int max_GPIO = 0;
@@ -498,6 +531,10 @@ void portduinoSetup()
 
     // We do this super early so that we can log from the rest of the init code
     concurrency::hasBeenSetup = true;
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+    installTerminationHandler();
+#endif
     consoleInit();
 
 #ifdef ARCH_PORTDUINO_WASM
