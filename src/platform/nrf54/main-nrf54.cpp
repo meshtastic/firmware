@@ -21,6 +21,7 @@
 #include "PowerMon.h"
 #include "SPILock.h"
 #include "concurrency/LockGuard.h"
+#include "concurrency/OSThread.h"
 #include "error.h"
 #include "flash/flash_nrf5x.h"
 #include "main.h"
@@ -315,8 +316,8 @@ static uint32_t seedSoftDevice()
 
 // Taking an event only notes it: the flash wait below takes them too, deep inside a filesystem write with
 // its lock held, so seeding, recording and logging are left to checkSDEvents() in the main loop.
-static volatile bool seedRequested = false;
-static volatile bool powerFailureWarned = false;
+static std::atomic<bool> seedRequested{false};
+static std::atomic<bool> powerFailureWarned{false};
 static std::atomic<uint32_t> unexpectedSDEvents{0};
 static volatile uint32_t lastUnexpectedSDEvent = 0;
 
@@ -333,6 +334,7 @@ static void noteSDEvent(uint32_t evt)
         break;
     case NRF_EVT_RAND_SEED_REQUEST:
         seedRequested = true;
+        concurrency::mainDelay.interrupt();
         break;
 
     default:
@@ -351,17 +353,14 @@ extern "C" void flash_nrf5x_soc_event_hook(uint32_t evt)
 
 static void handleNotedSDEvents()
 {
-    if (powerFailureWarned) {
-        powerFailureWarned = false;
+    if (powerFailureWarned.exchange(false))
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_BROWNOUT);
-    }
     // Cleared first, so a request noted while seeding is answered on the next pass, as is a refused seed
-    if (seedRequested) {
-        seedRequested = false;
+    if (seedRequested.exchange(false)) {
         uint32_t err = seedSoftDevice();
         if (err != NRF_SUCCESS) {
             seedRequested = true;
-            LOG_WARN("sd_rand_seed_set failed: %u, retrying", err);
+            LOG_WARN("sd_rand_seed_set failed: 0x%x, retrying", err);
         }
     }
     uint32_t unexpected = unexpectedSDEvents.exchange(0);
