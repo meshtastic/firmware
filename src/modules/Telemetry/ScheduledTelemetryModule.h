@@ -14,6 +14,9 @@
 #include "TransmitHistory.h"
 #include "UptimeClock.h"
 #include "airtime.h"
+#if HAS_SCREEN
+#include "graphics/Screen.h"
+#endif
 #include "main.h"
 #include <forward_list>
 #include <memory>
@@ -30,7 +33,7 @@
  *   static constexpr bool BATCHES;                           false when TelemetryRecord has no variant for it
  *   uint32_t meshIntervalSecs() const;                       configured mesh interval, 0 = default
  *   uint32_t readIntervalSecs() const;                       configured read interval, 0 = unset
- *   uint32_t phoneIntervalSecs() const;                      0 = default
+ *   uint32_t phoneIntervalSecs() const;                      compile-time override (userPrefs), 0 = default
  *   bool measurementEnabled() const;
  *   TelemetryStore<TMetrics> *makePersistentStore();         a usable file store, else nullptr (RAM)
  *   uint16_t historySlots() const;
@@ -63,6 +66,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     bool measuring = false; // initialised with sensors to read, so it takes part in the shared sleep
     bool firstTime = true;
     bool immediateSendRequested = false;
+    bool latestOnPhone = false; // the newest reading already reached the phone queue, as its own packet or a mesh copy
 
     TelemetryCadence configuredCadence() const
     {
@@ -70,21 +74,27 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         TelemetryCadence c;
         c.meshMs = Default::getConfiguredOrDefaultMsScaled(meshSecs, default_telemetry_broadcast_interval_secs,
                                                            self().numOnlineNodes, TrafficType::TELEMETRY);
-        // Unset: read as often as the mesh publishes, as before the read interval existed
+        // Unset: read as often as the mesh publishes, as before the read interval existed. That is the scaled mesh
+        // interval, so a regional throttle or a busy mesh slows the reads too.
         const uint32_t readSecs = self().readIntervalSecs();
         c.readMs = readSecs ? Default::getConfiguredOrDefaultMs(
                                   Default::getConfiguredOrMinimumValue(readSecs, min_telemetry_read_interval_secs))
-                            : Default::getConfiguredOrDefaultMs(meshSecs, default_telemetry_broadcast_interval_secs);
-        c.phoneMs = Default::getConfiguredOrDefaultMs(self().phoneIntervalSecs(), default_telemetry_phone_interval_secs);
+                            : c.meshMs;
+        // Not a user setting: a constant, overridable at build time, never below the floor
+        const uint32_t phoneSecs = self().phoneIntervalSecs();
+        c.phoneMs = Default::getConfiguredOrDefaultMs(
+            phoneSecs ? Default::getConfiguredOrMinimumValue(phoneSecs, min_telemetry_phone_interval_secs) : 0,
+            default_telemetry_phone_interval_secs);
         // Deep sleeping, each uplink costs a Wi-Fi join: batch it like the mesh, on the read wake-ups
         c.publishOnReads = isPowerSavingSensor();
         c.mqttMs = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && moduleConfig.mqtt.telemetry_uplink_enabled
                        ? (c.publishOnReads ? c.meshMs : c.readMs)
                        : 0;
         // A SENSOR batches only when it reads more often than it publishes; otherwise each reading goes out
-        // on its own as Telemetry, which every client and node already understands
-        c.batchReadings =
-            Derived::BATCHES && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;
+        // on its own as Telemetry, which every client and node already understands. Only with a read interval set:
+        // a scaled mesh interval alone never switches a node to batches.
+        c.batchReadings = Derived::BATCHES && readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR &&
+                          c.readMs < c.meshMs;
         return c;
     }
 
@@ -197,6 +207,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         if (valid) {
             latest = m;
             hasLatest = true;
+            latestOnPhone = false;
             self().onNewLatest(m, false);
             if (stored)
                 stored = storeReading(Derived::metricsOf(m), m.time, schedule.deltaSecs(nowMs));
@@ -209,13 +220,17 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         // A reading the store refused does not count as the previous one for deltaSecs
         schedule.onRead(nowMs, onCadence, valid && stored, cadence.readMs, sharedReadAnchorMs(this));
 
-        if (valid && phoneConnected && service->hasToPhoneRoomForTelemetry() && sendTelemetry(NODENUM_BROADCAST, true) && stored)
+        // A mesh send due in this step copies the phone, so it would get the same reading twice
+        const bool meshCopySoon = stored && schedule.meshDue(nowMs, lastMeshMs(), cadence) && !cadence.batchReadings;
+        if (valid && phoneConnected && !meshCopySoon && service->hasToPhoneRoomForTelemetry() &&
+            sendTelemetry(NODENUM_BROADCAST, true) && stored)
             history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
     }
 
     bool sendTelemetry(NodeNum dest = NODENUM_BROADCAST, bool phoneOnly = false)
     {
         meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
+        bool phoneHasIt = false;
         if (phoneOnly) {
             // The phone gets every read, stored or not
             if (!hasLatest)
@@ -227,6 +242,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             if (!history->newest(reading) || (reading.publishedMask & TELEMETRY_PUBLISHED_MESH))
                 return false;
             m = toTelemetry(reading);
+            phoneHasIt = reading.publishedMask & TELEMETRY_PUBLISHED_PHONE;
         }
 
         self().logTelemetry(m);
@@ -243,18 +259,20 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         if (phoneOnly) {
             LOG_INFO("%s: send packet to phone", Derived::TAG);
             service->sendToPhone(p);
+            latestOnPhone = true;
             return true;
         }
 
         LOG_INFO("%s: send packet to mesh", Derived::TAG);
-        const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, true);
+        // The copy to the phone only when it has not had this reading yet
+        const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, !phoneHasIt);
         if (res != ERRNO_OK) {
             LOG_WARN("%s: mesh refused the reading (%d), keep it for later", Derived::TAG, res);
             return false;
         }
         history->markNewestPublished(TELEMETRY_PUBLISHED_MESH);
-        // ccToPhone above hands the phone this very reading, no separate phone send needed
         history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
+        latestOnPhone = true; // the newest stored reading is the latest one
         notifySleepAfterSend();
         return true;
     }
@@ -265,8 +283,9 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             return false;
         if (sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MESH) == 0)
             return false;
-        // The batch is not copied to the client, so it gets the newest reading on its own
-        if (service->api_state != MeshService::STATE_DISCONNECTED && hasLatest && sendTelemetry(NODENUM_BROADCAST, true))
+        // The batch is not copied to the client. Its newest reading goes to the phone queue as plain Telemetry, for the
+        // app (now or when it connects) and never on air, unless the phone already has it
+        if (hasLatest && !latestOnPhone && service->hasToPhoneRoomForTelemetry() && sendTelemetry(NODENUM_BROADCAST, true))
             history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
         notifySleepAfterSend();
         return true;
@@ -276,6 +295,15 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     {
         if constexpr (Derived::BATCHES)
             sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT);
+    }
+
+    bool screenShowsModule()
+    {
+#if HAS_SCREEN
+        return screen && screen->isScreenOn() && self().wantUIFrame();
+#else
+        return false;
+#endif
     }
 
     void notifySleepAfterSend()
@@ -301,9 +329,12 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     {
         const TelemetryCadence c = cadence();
         const bool phoneConnected = service->api_state != MeshService::STATE_DISCONNECTED && !isPowerSavingSensor();
+        // Someone is looking at the values: a client, or this module's frame on a lit screen. Reads then come at the
+        // phone cadence, as develop refreshed its screen values
+        const bool live = phoneConnected || (!isPowerSavingSensor() && screenShowsModule());
         uint32_t nowMs = Time::getMillis();
 
-        const uint32_t msUntilRead = schedule.msUntilRead(nowMs, c, phoneConnected);
+        const uint32_t msUntilRead = schedule.msUntilRead(nowMs, c, live);
         const uint32_t waitMs = prepareSensorsForRead(self().sensorList(), msUntilRead);
         warmingUp = msUntilRead == 0 && waitMs > 0;
         if (warmingUp) {
@@ -314,7 +345,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         if (msUntilRead == 0) {
             captureReading(nowMs, c, phoneConnected);
             nowMs = Time::getMillis();
-            sleepSensorsUntilNextRead(self().sensorList(), schedule.msUntilRead(nowMs, c, phoneConnected));
+            sleepSensorsUntilNextRead(self().sensorList(), schedule.msUntilRead(nowMs, c, live));
         }
 
         const uint32_t lastMesh = lastMeshMs();
@@ -366,9 +397,8 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         }
 
         nowMs = Time::getMillis();
-        const uint32_t nextMs =
-            schedule.msUntilNextAction(nowMs, c, phoneConnected, lastMeshMs(), sensorWakeLeadMs(self().sensorList()));
-        const uint32_t nextWakeMs = prepareSensorsForRead(self().sensorList(), schedule.msUntilRead(nowMs, c, phoneConnected));
+        const uint32_t nextMs = schedule.msUntilNextAction(nowMs, c, live, lastMeshMs(), sensorWakeLeadMs(self().sensorList()));
+        const uint32_t nextWakeMs = prepareSensorsForRead(self().sensorList(), schedule.msUntilRead(nowMs, c, live));
         uint32_t next = min(nextMs, nextWakeMs);
         if (immediateSendRequested)
             next = min(next, TelemetryScheduler::MESH_RETRY_MS);

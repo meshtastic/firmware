@@ -106,7 +106,11 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     static constexpr bool BATCHES = true;
     uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.air_quality_interval; }
     uint32_t readIntervalSecs() const { return moduleConfig.telemetry.air_quality_telemetry_read_interval; }
-    uint32_t phoneIntervalSecs() const { return moduleConfig.telemetry.air_quality_phone_interval; }
+#ifdef USERPREFS_CONFIG_AQ_TELEM_PHONE_INTERVAL
+    uint32_t phoneIntervalSecs() const { return USERPREFS_CONFIG_AQ_TELEM_PHONE_INTERVAL; }
+#else
+    uint32_t phoneIntervalSecs() const { return 0; }
+#endif
     bool measurementEnabled() const { return moduleConfig.telemetry.air_quality_enabled || AIR_QUALITY_TELEMETRY_MODULE_ENABLE; }
     uint16_t historySlots() const { return AIR_QUALITY_TELEMETRY_HISTORY_SIZE; }
     TelemetryStore<meshtastic_AirQualityMetrics> *makePersistentStore();

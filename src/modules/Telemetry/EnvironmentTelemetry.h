@@ -124,7 +124,11 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     static constexpr bool BATCHES = true;
     uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.environment_update_interval; }
     uint32_t readIntervalSecs() const { return moduleConfig.telemetry.environment_telemetry_read_interval; }
-    uint32_t phoneIntervalSecs() const { return moduleConfig.telemetry.environment_phone_interval; }
+#ifdef USERPREFS_CONFIG_ENV_TELEM_PHONE_INTERVAL
+    uint32_t phoneIntervalSecs() const { return USERPREFS_CONFIG_ENV_TELEM_PHONE_INTERVAL; }
+#else
+    uint32_t phoneIntervalSecs() const { return 0; }
+#endif
     bool measurementEnabled() const
     {
         return moduleConfig.telemetry.environment_measurement_enabled || ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE;

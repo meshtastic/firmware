@@ -39,6 +39,7 @@
 #define default_map_publish_interval_secs 60 * 60
 #define min_telemetry_read_interval_secs (6 * 60) // stored readings, so a batch never outgrows what the mesh drains
 #define default_telemetry_phone_interval_secs 60  // reads while a client is connected
+#define min_telemetry_phone_interval_secs 30      // floor for a userPrefs override of the above
 
 enum class TrafficType { POSITION, TELEMETRY };
 
