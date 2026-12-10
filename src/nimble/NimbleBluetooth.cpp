@@ -895,6 +895,11 @@ bool NimbleBluetooth::isActive()
     return bleServer != nullptr;
 }
 
+NimbleBluetooth::NimbleBluetooth()
+{
+    preflightSleepObserver.observe(&preflightSleep);
+}
+
 bool NimbleBluetooth::isConnected()
 {
     return nimbleBluetoothConnHandle.load() != BLE_HS_CONN_HANDLE_NONE;
