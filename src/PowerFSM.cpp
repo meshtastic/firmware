@@ -196,7 +196,11 @@ static void lsIdle()
 #if HAS_BUTTON || defined(BUTTON_PIN)
                 uint32_t espBtnPin = getResolvedButtonPin();
                 if (espBtnPin != 0xFF)
+#ifdef BUTTON_WAKE_ACTIVE_HIGH
+                    pressed = digitalRead(espBtnPin) == HIGH; // idle-low button: LOW is not a press
+#else
                     pressed = !digitalRead(espBtnPin);
+#endif
 #ifdef KB_INT
                 else
                     pressed = true; // keyboard press (probably) triggered GPIO interrupt
