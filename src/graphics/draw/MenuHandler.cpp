@@ -3268,6 +3268,7 @@ static bool toggleTelemetryScreen(bool &screenEnabled, const char *moduleName, b
 
     if (screenEnabled && moduleBuilt && !MeshModule::isLoaded(moduleName)) {
         LOG_INFO("%s not loaded, rebooting to show its frame", moduleName);
+        messageStore.saveToFlash(); // Power::reboot() doesn't save messages, same as rebootMenu()
         rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
         return true;
     }
