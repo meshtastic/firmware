@@ -24,6 +24,8 @@
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
 
+#include "FSCommon.h"
+
 // SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
 #if !defined(POWER_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
 #define POWER_TELEMETRY_HISTORY_PATH "/prefs/power_history.bin"

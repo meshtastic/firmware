@@ -35,6 +35,8 @@ MLX90614Sensor mlx90614Sensor;
 #endif
 #include <Throttle.h>
 
+#include "FSCommon.h"
+
 // SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
 #if !defined(HEALTH_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
 #define HEALTH_TELEMETRY_HISTORY_PATH "/prefs/health_history.bin"
