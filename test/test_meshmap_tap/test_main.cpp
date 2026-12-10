@@ -23,6 +23,10 @@
 // millisecond and second columns, and a Pi without an RTC can boot with its clock at 1970. Guarded:
 // a unit mismatch that prunes fresh rows or keeps stale ones; pruning with an unset clock or with
 // retention 0; a backlog deleted in one pass, or reported finished while rows remain.
+//
+// meshtasticd leaves by execv() on an admin reboot and by exit() on an admin shutdown, so the module's
+// destructor never runs. Guarded: frames still in the queue lost on the way out, and the WAL left
+// unmerged so that a copy of meshmap.db alone holds no data.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -39,7 +43,9 @@
 #include "mesh/CryptoEngine.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
+#include "sleep.h"
 #include <ctime>
+#include <sys/stat.h>
 
 static constexpr NodeNum SENDER = 0x11223344;
 static constexpr NodeNum DEST = 0x55667788;
@@ -441,6 +447,54 @@ void test_prune_does_nothing_with_retention_zero_or_an_unset_clock(void)
     TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM rx_frame;"));
 }
 
+static bool fileExists(const std::string &path)
+{
+    struct stat st;
+    return stat(path.c_str(), &st) == 0;
+}
+
+static int64_t countRowsInFile(const char *sql)
+{
+    MeshMapModule reopened(dbPath);
+    return scalar(reopened, sql);
+}
+
+void test_shutdown_writes_the_queue_and_merges_the_wal(void)
+{
+    {
+        MeshMapModule map(dbPath);
+        const uint8_t body[] = {1};
+        for (PacketId id = 0x7001; id < 0x7004; id++)
+            map.observeRx(encryptData(SENDER, DEST, id, makeData(meshtastic_PortNum_POSITION_APP, body, 1)));
+        TEST_ASSERT_EQUAL_INT(3, map.queued());
+        TEST_ASSERT_TRUE(fileExists(dbPath + "-wal"));
+
+        map.shutdown();
+
+        TEST_ASSERT_FALSE(map.isReady());
+        TEST_ASSERT_FALSE_MESSAGE(fileExists(dbPath + "-wal"), "WAL left behind; meshmap.db alone would be stale");
+        map.observeRx(encryptData(SENDER, DEST, 0x7009, makeData(meshtastic_PortNum_POSITION_APP, body, 1)));
+        TEST_ASSERT_EQUAL_INT(0, map.queued());
+        map.shutdown(); // a second call, then the destructor's, must be harmless
+    }
+    TEST_ASSERT_EQUAL_INT64(3, countRowsInFile("SELECT count(*) FROM rx_frame;"));
+}
+
+void test_reboot_notification_closes_the_database(void)
+{
+    {
+        MeshMapModule map(dbPath);
+        const uint8_t body[] = {1};
+        map.observeRx(encryptData(SENDER, DEST, 0x7101, makeData(meshtastic_PortNum_POSITION_APP, body, 1)));
+
+        notifyReboot.notifyObservers(NULL);
+
+        TEST_ASSERT_FALSE(map.isReady());
+        TEST_ASSERT_FALSE(fileExists(dbPath + "-wal"));
+    }
+    TEST_ASSERT_EQUAL_INT64(1, countRowsInFile("SELECT count(*) FROM rx_frame;"));
+}
+
 #else
 
 void setUp(void) {}
@@ -468,6 +522,8 @@ void setup()
     RUN_TEST(test_prune_follows_the_times_observeRx_writes);
     RUN_TEST(test_prune_drains_a_backlog_in_batches);
     RUN_TEST(test_prune_does_nothing_with_retention_zero_or_an_unset_clock);
+    RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
+    RUN_TEST(test_reboot_notification_closes_the_database);
 #endif
     exit(UNITY_END());
 }

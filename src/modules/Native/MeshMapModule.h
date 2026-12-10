@@ -4,6 +4,7 @@
 
 #if ARCH_PORTDUINO && HAS_SQLITE3
 
+#include "Observer.h"
 #include "concurrency/LockGuard.h"
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
@@ -63,6 +64,9 @@ class MeshMapModule : private concurrency::OSThread
     /// Write everything queued so far. Returns the number of observations written.
     size_t flush();
 
+    /// Flush, checkpoint the WAL into the main file and close. Idempotent; the module is inert afterwards.
+    void shutdown();
+
     size_t queued();
     uint32_t droppedCount() const { return dropped; }
 
@@ -113,6 +117,8 @@ class MeshMapModule : private concurrency::OSThread
     void writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir);
     bool prepareStatements();
     bool pruneTable(sqlite3_stmt *s, int64_t cutoff, size_t &removed);
+    void finalizeStatements();
+    int onReboot(void *);
 
     SqliteDb db;
     sqlite3_stmt *stmts[STMT_COUNT] = {};
@@ -122,6 +128,7 @@ class MeshMapModule : private concurrency::OSThread
     uint32_t droppedReported = 0;
     uint32_t retentionDays;
     int32_t msUntilPrune = 0; // counts down in flush ticks, so the first prune runs shortly after start
+    CallbackObserver<MeshMapModule, void *> rebootObserver{this, &MeshMapModule::onReboot};
 };
 
 extern MeshMapModule *meshMapModule;

@@ -6,6 +6,8 @@
 #include "mesh/CryptoEngine.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
+#include "sleep.h"
+#include <cstdlib>
 #include <sys/time.h>
 
 MeshMapModule *meshMapModule;
@@ -136,25 +138,54 @@ MeshMapModule::MeshMapModule(const std::string &dbPath, uint32_t retentionDays)
     : concurrency::OSThread("MeshMap", FLUSH_INTERVAL_MS), retentionDays(retentionDays)
 {
     if (!db.open(dbPath) || !db.migrate(MIGRATIONS, schemaVersion()) || !prepareStatements()) {
-        for (auto &stmt : stmts) {
-            sqlite3_finalize(stmt);
-            stmt = nullptr;
-        }
+        finalizeStatements();
         db.close();
         LOG_ERROR("MeshMap: disabled, database unavailable");
         disable();
         return;
+    }
+    // Admin reboot execv()s and admin shutdown exit()s; neither runs this object's destructor.
+    rebootObserver.observe(&notifyReboot);
+    static bool atExitRegistered = false;
+    if (!atExitRegistered) {
+        atExitRegistered = true;
+        std::atexit([] {
+            if (meshMapModule)
+                meshMapModule->shutdown();
+        });
     }
     LOG_INFO("MeshMap: ready, schema v%d, keeping %u days", schemaVersion(), retentionDays);
 }
 
 MeshMapModule::~MeshMapModule()
 {
-    flush();
+    shutdown();
+}
+
+void MeshMapModule::finalizeStatements()
+{
     for (auto &stmt : stmts) {
         sqlite3_finalize(stmt);
         stmt = nullptr;
     }
+}
+
+void MeshMapModule::shutdown()
+{
+    if (!isReady())
+        return;
+    const size_t written = flush();
+    finalizeStatements();
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    db.close();
+    disable();
+    LOG_INFO("MeshMap: closed, %u queued observations written", (unsigned)written);
+}
+
+int MeshMapModule::onReboot(void *)
+{
+    shutdown();
+    return 0;
 }
 
 bool MeshMapModule::prepareStatements()
@@ -262,15 +293,16 @@ int32_t MeshMapModule::runOnce()
         LOG_WARN("MeshMap: %u observations dropped, queue full", dropped - droppedReported);
         droppedReported = dropped;
     }
-    if (retentionDays != 0) {
-        msUntilPrune -= FLUSH_INTERVAL_MS;
-        if (msUntilPrune <= 0) {
-            PruneResult r = prune(wallClockMs());
-            if (r.removed)
-                LOG_INFO("MeshMap: pruned %u rows older than %u days", (unsigned)r.removed, retentionDays);
-            // A backlog drains one batch per flush tick instead of all at once.
-            msUntilPrune = r.more ? 0 : PRUNE_INTERVAL_MS;
-        }
+    msUntilPrune -= FLUSH_INTERVAL_MS;
+    if (msUntilPrune <= 0) {
+        PruneResult r = prune(wallClockMs());
+        if (r.removed)
+            LOG_INFO("MeshMap: pruned %u rows older than %u days", (unsigned)r.removed, retentionDays);
+        // A backlog drains one batch per flush tick instead of all at once.
+        msUntilPrune = r.more ? 0 : PRUNE_INTERVAL_MS;
+        // Keep the main file current and the WAL small; a copy of meshmap.db alone is then at most an hour stale.
+        if (!r.more)
+            db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     return FLUSH_INTERVAL_MS;
 }
