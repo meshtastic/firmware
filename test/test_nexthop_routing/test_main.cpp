@@ -5,6 +5,8 @@
 //   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in for favorited direct neighbors
 // Also: perhapsRebroadcast() caches a relay's portnum in RepeatScalingModule only once the radio queue
 // takes the copy, so a declined relay cannot evict the cache entry of a packet still queued.
+// Also: a route getNextHop() decays is dropped from TrafficManagementModule's next-hop cache as well, so
+// the fallback to that cache cannot hand the same hop straight back.
 //
 // Time handling: the route-health helpers take `now` as a parameter so the 30-minute TTL logic is
 // pure and testable without a clock mock. getNextHop()/sinceLastSeen() use the real native clock;
@@ -26,6 +28,7 @@
 #include "mesh/ReliableRouter.h"
 #include "modules/RepeatScalingModule.h"
 #include "modules/RoutingModule.h"
+#include "modules/TrafficManagementModule.h"
 #include <cstdio>
 #include <cstring>
 #include <list>
@@ -643,6 +646,77 @@ void test_getnexthop_decays_stale_route(void)
     TEST_ASSERT_EQUAL_HEX8(NO_NEXT_HOP_PREFERENCE, mockNodeDB->getMeshNode(DEST)->next_hop);
     TEST_ASSERT_NULL(shim->findRouteHealth(DEST));
 }
+
+#if HAS_TRAFFIC_MANAGEMENT
+// Under test: the stale-route branch of NextHopRouter::getNextHop() in src/mesh/NextHopRouter.cpp, with a
+// TrafficManagementModule installed as it is on every default build. A learned hop then lives in two
+// places: NodeInfoLite.next_hop and that module's cache, which sniffReceived() writes on every learn and
+// getNextHop() falls back to when the NodeDB entry yields no hop. A route that goes stale must leave both.
+// The health record that aged it is cleared with it, so a hop left in the cache is returned by the very
+// next lookup and nothing can age it again: the 30 minute TTL and the failure threshold would cost one
+// flooded packet and then stop working, until a last-retry reset happened to clear the hop. These cases
+// install a module, which no other case here does, because without one the stale hop has nowhere to come
+// back from and the regression cannot show.
+struct StaleRouteDecay {
+    uint8_t hintWhenLearned;               // cache byte before any lookup
+    std::optional<uint8_t> decaying;       // the lookup that finds the route stale
+    uint8_t hintAfterDecay;                // cache byte once that lookup has returned
+    std::optional<uint8_t> next;           // the lookup after it, for the same destination
+    std::optional<uint8_t> fromCacheAlone; // one more, after the hop is put back in the cache and nowhere else
+};
+
+// Returns what was seen instead of asserting it: the module has to be uninstalled and destroyed first,
+// because a failed assertion longjmps out and would leave the global and the module list pointing at it.
+static StaleRouteDecay decayStaleRouteWithHintCache()
+{
+    mockNodeDB->addNode(DEST, 2, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, false, false, /*nextHop=*/0xAB);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60); // the one fresh neighbor with byte 0xAB, so a cached 0xAB is usable
+    shim->noteRouteLearned(DEST, 0xAB, millis() - (TTL + 5000));
+
+    auto *cache = new TrafficManagementModule();
+    trafficManagementModule = cache;
+    cache->setNextHop(DEST, 0xAB); // as sniffReceived() does when it learns the hop
+
+    StaleRouteDecay seen;
+    seen.hintWhenLearned = cache->getNextHopHint(DEST);
+    seen.decaying = shim->getNextHop(DEST, 0x11);
+    seen.hintAfterDecay = cache->getNextHopHint(DEST);
+    seen.next = shim->getNextHop(DEST, 0x11);
+    cache->setNextHop(DEST, 0xAB); // back in the cache alone, for the control case
+    seen.fromCacheAlone = shim->getNextHop(DEST, 0x11);
+
+    trafficManagementModule = nullptr;
+    delete cache;
+    return seen;
+}
+
+void test_getnexthop_decay_clears_tmm_hint(void)
+{
+    const StaleRouteDecay seen = decayStaleRouteWithHintCache();
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xAB, seen.hintWhenLearned, "fixture: the cache must hold the hop before the decay");
+    TEST_ASSERT_FALSE_MESSAGE(seen.decaying.has_value(), "fixture: the stale route must decay on the first lookup");
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(NO_NEXT_HOP_PREFERENCE, seen.hintAfterDecay,
+                                   "the decayed hop is still in the traffic-management cache");
+}
+
+void test_getnexthop_decayed_route_stays_dropped_with_tmm_cache(void)
+{
+    const StaleRouteDecay seen = decayStaleRouteWithHintCache();
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xAB, seen.hintWhenLearned, "fixture: the cache must hold the hop before the decay");
+    TEST_ASSERT_FALSE_MESSAGE(seen.decaying.has_value(), "fixture: the stale route must decay on the first lookup");
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(NO_NEXT_HOP_PREFERENCE, seen.next.value_or(NO_NEXT_HOP_PREFERENCE),
+                                   "the decayed hop came back on the next lookup");
+}
+
+// Control: a hop that the cache alone holds is served by the same lookup. So the empty lookup above means
+// the decayed hop was gone, not that this fixture could never serve one, and a change that kept the route
+// dropped by no longer consulting the cache would fail here.
+void test_getnexthop_serves_hop_held_only_in_tmm_cache(void)
+{
+    const StaleRouteDecay seen = decayStaleRouteWithHintCache();
+    TEST_ASSERT_EQUAL_HEX8(0xAB, seen.fromCacheAlone.value_or(NO_NEXT_HOP_PREFERENCE));
+}
+#endif // HAS_TRAFFIC_MANAGEMENT
 
 // ===========================================================================
 // Group 3 - route-health helpers (M3)
@@ -1525,6 +1599,11 @@ void setup()
     RUN_TEST(test_getnexthop_split_horizon_floods);
     RUN_TEST(test_getnexthop_broadcast_is_nullopt);
     RUN_TEST(test_getnexthop_decays_stale_route);
+#if HAS_TRAFFIC_MANAGEMENT
+    RUN_TEST(test_getnexthop_decay_clears_tmm_hint);
+    RUN_TEST(test_getnexthop_decayed_route_stays_dropped_with_tmm_cache);
+    RUN_TEST(test_getnexthop_serves_hop_held_only_in_tmm_cache);
+#endif
 
     printf("\n=== route-health helpers (M3) ===\n");
     RUN_TEST(test_health_fresh_not_stale);

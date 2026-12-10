@@ -7,6 +7,7 @@
 #include "Throttle.h"
 #include "concurrency/LockGuard.h"
 #include "gps/RTC.h"
+#include "meshUtils.h"
 
 #define START1 0x94
 #define START2 0xc3
@@ -273,6 +274,8 @@ void StreamAPI::emitLogRecord(meshtastic_LogRecord_Level level, const char *src,
     if (num_printed > 0 && fromRadioScratchLog.log_record.message[num_printed - 1] ==
                                '\n') // Strip any ending newline, because we have records for framing instead.
         fromRadioScratchLog.log_record.message[num_printed - 1] = '\0';
+    // nanopb refuses to encode invalid UTF-8
+    sanitizeUtf8(fromRadioScratchLog.log_record.message, sizeof(fromRadioScratchLog.log_record.message));
 
     size_t len =
         pb_encode_to_bytes(txBufLog + HEADER_LEN, meshtastic_FromRadio_size, &meshtastic_FromRadio_msg, &fromRadioScratchLog);
