@@ -11,6 +11,7 @@
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include "airtime.h"
+#include "mesh/Router.h"
 #include <cstdint>
 #include <cstdio>
 #include <unity.h>
@@ -587,16 +588,9 @@ void test_rotation_is_once_per_second_regardless_of_entry_point()
                                      "rotation must be driven by the clock, not by the call count");
 }
 
-void test_period_constants_are_stable()
-{
-    Time::setTestMillis(0);
-    AirTime a;
-
-    // Public API: ContentHandler sizes its buffer from getPeriodsToLog().
-    TEST_ASSERT_EQUAL_UINT8(8, a.getPeriodsToLog());
-    TEST_ASSERT_EQUAL_UINT32(3600, a.getSecondsPerPeriod());
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(PERIODS_TO_LOG, a.getPeriodsToLog(), "the accessor and the macro must agree");
-}
+// Public API: ContentHandler sizes its buffer from getPeriodsToLog().
+static_assert(AirTime::getPeriodsToLog() == 8, "airtime log depth changed");
+static_assert(AirTime::getSecondsPerPeriod() == 3600, "airtime period length changed");
 
 // ============================================================================
 // Window decay, gates, and sleep behaviour. Three kinds of test:
@@ -1095,10 +1089,9 @@ void test_isTxAllowedAirUtil_blocks_at_half_the_duty_cycle()
     TEST_ASSERT_FALSE_MESSAGE(a.isTxAllowedAirUtil(), "70% of the allowance is over the polite half");
 }
 
-// Two thresholds ride on one figure: isTxAllowedAirUtil() is polite at half the
-// duty cycle, while Router::send() aborts only at the whole of it. There is a
-// band where the polite gate blocks and the hard gate would not - pinning it
-// here means an accuracy change has to be evaluated against both.
+// The polite gate stops at half the duty cycle; Router::send()'s hard gate stops at the whole of
+// it. At 70% of the allowance the polite gate blocks while the router still admits, which is the
+// band a change to either threshold would collapse.
 void test_router_send_gate_uses_the_whole_duty_cycle()
 {
     Time::setTestMillis(0);
@@ -1107,13 +1100,16 @@ void test_router_send_gate_uses_the_whole_duty_cycle()
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
     initRegion();
     const float duty = getEffectiveDutyCycle();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.5f, duty);
 
     AirTime a;
-    a.logAirtime(TX_LOG, (uint32_t)(MS_IN_HOUR * duty / 100.0f * 0.70f)); // 70% of the allowance
+    a.logAirtime(TX_LOG, (uint32_t)(MS_IN_HOUR * duty / 100.0f * 0.70f));
 
     TEST_ASSERT_FALSE_MESSAGE(a.isTxAllowedAirUtil(), "the polite gate blocks at 70% of the allowance");
-    TEST_ASSERT_TRUE_MESSAGE(a.utilizationTXPercent() < duty,
-                             "...while the figure is still under the whole duty cycle Router::send() uses");
+    TEST_ASSERT_TRUE_MESSAGE(Router::airUtilAllowsTx(a.utilizationTXPercent(), duty),
+                             "the hard gate still admits at 70% of the allowance");
+    TEST_ASSERT_TRUE_MESSAGE(Router::airUtilAllowsTx(duty, duty), "exactly the duty cycle is admitted");
+    TEST_ASSERT_FALSE_MESSAGE(Router::airUtilAllowsTx(duty + 0.01f, duty), "over the duty cycle is refused");
 }
 
 // getEffectiveDutyCycle() special-cases EU_866 by role. Every other region -
@@ -1276,6 +1272,82 @@ void test_backwards_uptime_degrades_safely()
 // for isTxAllowedChannelUtil() regaining its pre-split shape. Two of the methods called take no
 // lock at all. Portduino compiles Lock::lock() to an empty body, so the assert is the only check
 // that works natively; on hardware the same bug is a deadlock.
+// A transparent-mode host gates on its radio's own figures, which count the failed receptions and refused
+// frames its own log never sees. They stand for RADIO_REPORT_MAX_AGE_SECS after each report, then this
+// node's log applies again; clearing them (the radio went away) restores the log at once.
+void test_radio_report_replaces_both_readings_until_stale_or_cleared()
+{
+    Time::setTestMillis(0);
+    AirTime a;
+    a.logAirtime(RX_LOG, 6000); // our own log: 10% channel utilisation
+    a.reportRadioUtilization(42.0f, 3.5f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 42.0f, a.channelUtilizationPercent());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.5f, a.utilizationTXPercent());
+
+    Time::advanceTestMillis(AirTime::RADIO_REPORT_MAX_AGE_SECS * 1000u);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 42.0f, a.channelUtilizationPercent());
+    Time::advanceTestMillis(1000u);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, a.channelUtilizationPercent()); // our 6 s aged out of the window too
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, a.utilizationTXPercent());
+
+    a.reportRadioUtilization(42.0f, 3.5f);
+    a.clearRadioUtilization();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, a.channelUtilizationPercent());
+}
+
+// The smoothed trend folds the reported figure too, so a consumer of the trend (hop scaling) sees the radio's
+// channel rather than the host's partial view.
+void test_smoothed_channel_utilization_follows_a_radio_report()
+{
+    Time::setTestMillis(0);
+    AirTime a;
+    (void)a.smoothedChannelUtilizationPercent();
+    for (int i = 0; i < 15; i++) { // 150 s: inside the report's lifetime, so refresh it as the poll would
+        a.reportRadioUtilization(50.0f, 0.0f);
+        Time::advanceTestMillis(10u * 1000u);
+    }
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.0f, a.smoothedChannelUtilizationPercent());
+}
+
+/// The smoothed figure after a radio report at t=0, synced at each of `syncAt` (seconds, ascending).
+static float smoothedAfterReport(const uint32_t *syncAt, size_t n)
+{
+    Time::setTestMillis(0);
+    AirTime a;
+    a.reportRadioUtilization(50.0f, 0.0f);
+    for (size_t i = 0; i < n; i++) {
+        Time::setTestMillis(syncAt[i] * 1000u);
+        (void)a.smoothedChannelUtilizationPercent();
+    }
+    return a.smoothedChannelUtilizationPercent();
+}
+
+// A radio report folds into the trend by each bucket boundary's own time, not by when the next sync happens:
+// one sync at 120 s (twelve crossings, six of them past the emptied window) must land where twelve 10 s syncs do.
+void test_radio_report_trend_survives_a_long_gap_between_syncs()
+{
+    uint32_t every10[12];
+    for (uint32_t i = 0; i < 12; i++)
+        every10[i] = (i + 1) * 10;
+    const uint32_t once[] = {120};
+    const float steady = smoothedAfterReport(every10, 12);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, steady, smoothedAfterReport(once, 1));
+}
+
+// The report's age limit is judged at each boundary: a sync at 190 s that crosses 180 s and 190 s folds the
+// report for 180 s (still fresh then) and not for 190 s, exactly as separate syncs at 180 s and 190 s do.
+void test_radio_report_expiry_is_judged_at_each_bucket_boundary()
+{
+    uint32_t every10[19];
+    for (uint32_t i = 0; i < 19; i++)
+        every10[i] = (i + 1) * 10;
+    uint32_t skip180[18];
+    for (uint32_t i = 0; i < 17; i++)
+        skip180[i] = (i + 1) * 10;
+    skip180[17] = 190;
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, smoothedAfterReport(every10, 19), smoothedAfterReport(skip180, 18));
+}
+
 void test_no_public_method_takes_the_lock_twice()
 {
     Time::setTestMillis(0);
@@ -1303,6 +1375,8 @@ void test_no_public_method_takes_the_lock_twice()
     (void)a.isTxAllowedChannelUtil(false);
     (void)a.isTxAllowedChannelUtil(true);
     (void)a.isTxAllowedAirUtil();
+    a.reportRadioUtilization(5.0f, 1.0f);
+    a.clearRadioUtilization();
 
     // Reaching here without the assert firing IS the assertion; check the object still works.
     TEST_ASSERT_TRUE(a.airtimeReport(TX_LOG, report, PERIODS_TO_LOG));
@@ -1352,7 +1426,6 @@ void setup()
     // sync idempotency
     RUN_TEST(test_repeated_sync_within_one_second_does_not_rotate);
     RUN_TEST(test_rotation_is_once_per_second_regardless_of_entry_point);
-    RUN_TEST(test_period_constants_are_stable);
 
     // --- phase 3: windows, gates, sleep ---
     RUN_TEST(test_oldest_period_falls_off_the_end);
@@ -1389,6 +1462,10 @@ void setup()
     RUN_TEST(test_multi_day_sleep_clears_every_window);
     RUN_TEST(test_backwards_uptime_degrades_safely);
     RUN_TEST(test_no_public_method_takes_the_lock_twice);
+    RUN_TEST(test_radio_report_replaces_both_readings_until_stale_or_cleared);
+    RUN_TEST(test_smoothed_channel_utilization_follows_a_radio_report);
+    RUN_TEST(test_radio_report_trend_survives_a_long_gap_between_syncs);
+    RUN_TEST(test_radio_report_expiry_is_judged_at_each_bucket_boundary);
     exit(UNITY_END());
 }
 

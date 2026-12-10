@@ -12,8 +12,19 @@
 //                      identity/PKI-shape qualifier fails the stranger and foreign-mesh cases.
 //   licensed node      never carries ciphertext; carries plaintext unless a party is known unlicensed
 //   header gates       hop_limit 0, id 0, someone else's next_hop, CLIENT_MUTE each stop a relay
+//   next_hop on relay  an opaque unicast that names us as next_hop goes on naming no next hop, set in
+//                      NextHopRouter::relayOpaquePacket(). A frame we cannot read gets no per-hop retry
+//                      from us, so from here it floods rather than follow a route. Sent on still naming
+//                      us, the relay after us refuses it (the gate above) while the sender, having
+//                      overheard our copy, has stopped retrying: once a sender has learned a first hop,
+//                      its direct messages die one hop past it on any path of three hops or more.
+//   relayed payload    a frame we can read is relayed with the ciphertext it arrived with, through
+//                      Router::useReceivedPayload() and Router::ReceivedFrameScope, on first receipt
+//                      and on an upgraded copy. Re-encoding the decoded copy instead drops any field
+//                      this build does not know and changes the frame on the air, so the frames here
+//                      carry one: a relay that re-encodes fails on size and bytes.
 //
-// Every case builds a real PKI frame, so the suite runs only where PKI is compiled in.
+// The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -269,6 +280,55 @@ void test_opaque_relay_header_gates_hold(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "CLIENT_MUTE relays nothing, opaque included");
 }
 
+// The sender has learned us as its first hop, so its direct message arrives naming us. The copy we
+// put on the air must not go on naming us: that is a next_hop no relay after us answers to.
+void test_opaque_unicast_naming_us_as_next_hop_is_sent_on_without_one(void)
+{
+    const RelayIdentity admin = makeIdentity(ADMIN_NODE);
+    const RelayIdentity target = makeIdentity(TARGET_NODE);
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    meshtastic_MeshPacket p =
+        makePkiUnicastBetween(admin, target, meshtastic_PortNum_TEXT_MESSAGE_APP, 0xADB10001, /*wantAck=*/true);
+    p.next_hop = nodeDB->getLastByteOfNodeNum(LOCAL_NODE);
+
+    runPipelineIngress(p);
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "an opaque unicast naming us as next_hop is carried");
+    const meshtastic_MeshPacket *sent = pipelineRadio->lastSent();
+    TEST_ASSERT_NOT_NULL(sent);
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(NO_NEXT_HOP_PREFERENCE, sent->next_hop,
+                                   "the copy we send names no next hop; still naming us, no relay after us carries it");
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(nodeDB->getLastByteOfNodeNum(LOCAL_NODE), sent->relay_node, "and it names us as relayer");
+}
+
+// The same contract end to end, over three hops: sender, us, the relay after us, destination. That
+// second relay is this router under another node number with nothing remembered, so all that
+// reaches it from the first is the frame that went on the air.
+void test_opaque_unicast_is_carried_by_the_relay_after_its_next_hop(void)
+{
+    constexpr NodeNum RELAY_AFTER_US = 0x1A1A1A1A;
+    const RelayIdentity admin = makeIdentity(ADMIN_NODE);
+    const RelayIdentity target = makeIdentity(TARGET_NODE);
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    meshtastic_MeshPacket p =
+        makePkiUnicastBetween(admin, target, meshtastic_PortNum_TEXT_MESSAGE_APP, 0xADB20002, /*wantAck=*/true);
+    p.hop_limit = 3;
+    p.hop_start = 3;
+    p.next_hop = nodeDB->getLastByteOfNodeNum(LOCAL_NODE);
+
+    runPipelineIngress(p);
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the named next hop carries the frame");
+    const meshtastic_MeshPacket onAir = *pipelineRadio->lastSent();
+    TEST_ASSERT_EQUAL_MESSAGE(2, onAir.hop_limit, "one hop spent, two left for the relays after us");
+
+    myNodeInfo.my_node_num = RELAY_AFTER_US;
+    pipelineRouter->clearOpaqueSeen();
+    pipelineRadio->reset();
+    runPipelineIngress(onAir);
+    const uint32_t carriedOn = pipelineRadio->sendCalls;
+    myNodeInfo.my_node_num = LOCAL_NODE; // before asserting, so a failure does not leave the next case another identity
+    TEST_ASSERT_EQUAL_MESSAGE(1, carriedOn, "the relay after us carries our copy on toward the destination");
+}
+
 // Hearing the same frame again is not a reason to carry it again - except from the originator, which
 // only retransmits because it heard no rebroadcast of ours, and not even then while ours is queued.
 void test_opaque_relay_carries_a_frame_once_unless_the_originator_repeats_it(void)
@@ -315,6 +375,79 @@ void test_relay_decision_ignores_signature_policy(void)
     }
 }
 
+// A readable channel frame whose plaintext ends in field 15, which meshtastic_Data does not define:
+// what a newer sender's frame looks like to this build. Decoding skips the field; re-encoding the
+// decoded Data would leave it out.
+static meshtastic_MeshPacket makeChannelFrameWithUnknownField(NodeNum from, NodeNum to, PacketId id)
+{
+    meshtastic_MeshPacket p = makeDecoded(from, to, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    p.id = id;
+    p.hop_limit = 2;
+    p.hop_start = 3;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    size_t plainSize = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &p.decoded);
+    TEST_ASSERT_GREATER_THAN(0, plainSize);
+    plain[plainSize++] = (15 << 3) | 0; // field 15, varint
+    plain[plainSize++] = 0x01;
+
+    const int16_t hash = channels.setActiveByIndex(p.channel);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, hash);
+    crypto->encryptPacket(p.from, p.id, plainSize, plain);
+    memcpy(p.encrypted.bytes, plain, plainSize);
+    p.encrypted.size = plainSize;
+    p.channel = hash;
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    return p;
+}
+
+/// Assert `sent` is a relay of `received`: the same ciphertext and channel hash, one hop spent, sent by us.
+static void assertRelayedAsReceived(const meshtastic_MeshPacket &received, const meshtastic_MeshPacket *sent)
+{
+    TEST_ASSERT_NOT_NULL_MESSAGE(sent, "the frame was relayed");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_encrypted_tag, sent->which_payload_variant, "the relay went out encrypted");
+    TEST_ASSERT_EQUAL_MESSAGE(received.encrypted.size, sent->encrypted.size,
+                              "the relay carries the received ciphertext; a re-encoded one drops the unknown field");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(received.encrypted.bytes, sent->encrypted.bytes, received.encrypted.size,
+                                     "the relay carries the received ciphertext byte for byte");
+    TEST_ASSERT_EQUAL_MESSAGE(received.channel, sent->channel, "the relay carries the channel hash it arrived with");
+    TEST_ASSERT_EQUAL_MESSAGE(received.hop_limit - 1, sent->hop_limit, "the relay spends one hop");
+    TEST_ASSERT_EQUAL_MESSAGE(nodeDB->getLastByteOfNodeNum(LOCAL_NODE), sent->relay_node, "the relay names us as relayer");
+}
+
+// First receipt: the relay queued from RoutingModule during dispatch forwards the frame as received.
+void test_readable_frame_is_relayed_with_its_received_ciphertext(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    const meshtastic_MeshPacket received = makeChannelFrameWithUnknownField(REMOTE_NODE, NODENUM_BROADCAST, 0xADAF0001);
+
+    runPipelineIngress(received);
+    drainPhoneQueue();
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "a readable broadcast is relayed once");
+    assertRelayedAsReceived(received, pipelineRadio->lastSent());
+}
+
+// An upgraded copy (more hops left than the one queued) replaces the queued relay. That path decodes
+// the copy in place before relaying it, so it has to keep its own copy of the received frame.
+void test_upgraded_copy_is_relayed_with_its_received_ciphertext(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    const meshtastic_MeshPacket upgraded = makeChannelFrameWithUnknownField(REMOTE_NODE, NODENUM_BROADCAST, 0xADAF0002);
+
+    // The lower-hop copy we heard first, its relay still waiting in the TX queue
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = upgraded.hop_limit - 1;
+    pipelineRouter->remember(&lower);
+    pipelineRadio->holdInTxQueue(REMOTE_NODE, upgraded.id);
+
+    runPipelineIngress(upgraded);
+    drainPhoneQueue();
+    TEST_ASSERT_FALSE_MESSAGE(pipelineRadio->txQueueHolds(REMOTE_NODE, upgraded.id), "the queued lower-hop relay is replaced");
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the upgraded copy is relayed");
+    assertRelayedAsReceived(upgraded, pipelineRadio->lastSent());
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -328,8 +461,12 @@ void setup()
     RUN_TEST(test_licensed_node_never_relays_opaque_traffic);
     RUN_TEST(test_licensed_node_relays_decoded_unless_a_party_is_known_unlicensed);
     RUN_TEST(test_opaque_relay_header_gates_hold);
+    RUN_TEST(test_opaque_unicast_naming_us_as_next_hop_is_sent_on_without_one);
+    RUN_TEST(test_opaque_unicast_is_carried_by_the_relay_after_its_next_hop);
     RUN_TEST(test_opaque_relay_carries_a_frame_once_unless_the_originator_repeats_it);
     RUN_TEST(test_relay_decision_ignores_signature_policy);
+    RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
+    RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);

@@ -124,6 +124,13 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
 #include "Sensor/T1000xSensor.h"
 #endif
 
+#include "Sensor/MAX31865Sensor.h"
+
+#if ARCH_PORTDUINO
+#include "PeripheralConfig.h"
+#include "Sensor/CommandSensor.h"
+#endif
+
 #if __has_include(<Adafruit_SPA06_003.h>)
 #include "Sensor/SPA06Sensor.h"
 #endif
@@ -151,11 +158,17 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
 #define FAILED_STATE_SENSOR_READ_MULTIPLIER 10
 #define DISPLAY_RECEIVEID_MEASUREMENTS_ON_SCREEN true
 
+#include "AirQualityBands.h"
 #include "Sensor/AddI2CSensorTemplate.h"
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
 
 EnvironmentTelemetryModule *environmentTelemetryModule = nullptr;
+
+#if ARCH_PORTDUINO
+// Also in `sensors`, but read last in getEnvironmentTelemetry() so a configured command wins a shared field.
+static TelemetrySensor *commandSensor = nullptr;
+#endif
 
 namespace
 {
@@ -285,6 +298,16 @@ void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
     // order by priority of metrics/values (low top, high bottom)
 
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+#if ARCH_PORTDUINO
+    // Not an I2C device.
+    commandSensor = new CommandSensor(CommandSensorFields::Message::Environment);
+    if (commandSensor->initDevice(nullptr, nullptr)) {
+        sensors.push_front(commandSensor);
+    } else {
+        delete commandSensor;
+        commandSensor = nullptr;
+    }
+#endif
 #ifdef T1000X_SENSOR_EN
     // Not a real I2C device
     addSensor<T1000xSensor>(i2cScanner, ScanI2C::DeviceType::NONE);
@@ -296,6 +319,13 @@ void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #endif
 
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR_EXTERNAL
+#if HAS_MAX31865
+#ifdef PORTDUINO_LINUX_HARDWARE
+    if (peripheralConfigured("MAX31865"))
+#endif
+        // SPI device, probed in initDevice()
+        addSensor<MAX31865Sensor>(i2cScanner, ScanI2C::DeviceType::NONE);
+#endif
     addSensor<RCWL9620Sensor>(i2cScanner, ScanI2C::DeviceType::RCWL9620);
     addSensor<CGRadSensSensor>(i2cScanner, ScanI2C::DeviceType::CGRADSENS);
 #if __has_include(<DFRobot_LarkWeatherStation.h>)
@@ -472,9 +502,9 @@ int32_t EnvironmentTelemetryModule::runOnce()
             if (transmitHistory)
                 transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY);
         } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
-                   (service->isToPhoneQueueEmpty())) {
+                   (service->hasToPhoneRoomForTelemetry())) {
             // Just send to phone when it's not our time to send to mesh yet
-            // Only send while queue is empty (phone assumed connected)
+            // Only while the to-phone queue has room (a client is draining it)
             sendTelemetry(NODENUM_BROADCAST, true);
             lastSentToPhone = Time::skipZero(Time::getMillis());
         }
@@ -582,47 +612,48 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
     if (m.barometric_pressure != 0)
         entries.push_back("Prss: " + String(m.barometric_pressure, 0) + " hPa");
     if (m.has_iaq) {
-        String aqi = "IAQ: " + String(m.iaq);
-        const char *bannerMsg = nullptr; // Default: no banner
+        // UBA/BSEC wording, matching Meshtastic-Apple's Iaq enum: this is a VOC proxy, not a
+        // particulate AQI, so EPA's health words belong to the index that actually is one.
+        const airquality::IaqBand band = airquality::iaqBand(m.iaq);
+        const bool wide = graphics::currentResolution == graphics::ScreenResolution::High;
+        String aqi = "IAQ: " + String(m.iaq) + " (" +
+                     String(wide ? airquality::iaqBandLabel(band) : airquality::iaqBandLabelShort(band)) + ")";
 
-        if (m.iaq <= 25)
-            aqi += " (Excellent)";
-        else if (m.iaq <= 50)
-            aqi += " (Good)";
-        else if (m.iaq <= 100)
-            aqi += " (Moderate)";
-        else if (m.iaq <= 150)
-            aqi += " (Poor)";
-        else if (m.iaq <= 200) {
-            aqi += " (Unhealthy)";
-            bannerMsg = "Unhealthy IAQ";
-        } else if (m.iaq <= 300) {
-            aqi += " (Very Unhealthy)";
-            bannerMsg = "Very Unhealthy IAQ";
-        } else {
-            aqi += " (Hazardous)";
-            bannerMsg = "Hazardous IAQ";
+        // Thresholds are unchanged: banner above 150, buzzer above 200. Both land exactly on a
+        // band start under the new cuts, so the relabel moves no behaviour.
+        String bannerMsg;
+        uint8_t alertBand = 0; // 0 = below the banner threshold
+        if (m.iaq > 150) {
+            bannerMsg = String(airquality::iaqBandLabel(band)) + " IAQ";
+            alertBand = (uint8_t)band - (uint8_t)airquality::IaqBand::LightlyPolluted;
         }
 
         entries.push_back(aqi);
 
         // === IAQ alert logic ===
-        static uint32_t lastAlertTime = 0;
-        uint32_t now = millis();
+        // Only our own reading may touch the alert state. In Mesh display mode this frame also
+        // draws remote nodes, and letting a remote one re-arm the ladder would replay the banner
+        // and buzzer for local air that has not recovered.
+        if (isLocalTelemetry) {
+            if (!alertBand) {
+                lastAlertBand = 0; // back under the threshold: re-arm escalation
+            } else {
+                // A step up in band bypasses the cooldown: a fast climb through two bands would
+                // otherwise show only the first banner and never reach the buzzer.
+                const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
+                if (alertBand > lastAlertBand || cooledDown) {
+                    LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg.c_str());
+                    screen->showSimpleBanner(bannerMsg.c_str(), 3000);
 
-        bool isOwnTelemetry = isLocalTelemetry;
-        bool isCooldownOver = (now - lastAlertTime > 60000);
+                    // Only buzz if IAQ is over 200
+                    if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute()) {
+                        playLongBeep();
+                    }
 
-        if (isOwnTelemetry && bannerMsg && isCooldownOver) {
-            LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg);
-            screen->showSimpleBanner(bannerMsg, 3000);
-
-            // Only buzz if IAQ is over 200
-            if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute()) {
-                playLongBeep();
+                    lastAlertMs = Time::skipZero(Time::getMillis());
+                    lastAlertBand = alertBand;
+                }
             }
-
-            lastAlertTime = now;
         }
     }
     if (m.voltage != 0 || m.current != 0)
@@ -717,6 +748,10 @@ bool EnvironmentTelemetryModule::getEnvironmentTelemetry(meshtastic_Telemetry *m
     m->variant.environment_metrics = meshtastic_EnvironmentMetrics_init_zero;
 
     for (TelemetrySensor *sensor : sensors) {
+#if ARCH_PORTDUINO
+        if (sensor == commandSensor)
+            continue;
+#endif
         get_metrics = sensor->getMetrics(m); // avoid short-circuit evaluation rules
         valid = valid || get_metrics;
         hasSensor = true;
@@ -755,6 +790,13 @@ bool EnvironmentTelemetryModule::getEnvironmentTelemetry(meshtastic_Telemetry *m
     // IPSO cache -> EnvironmentMetrics; chemistry off unless RAK_SENSORHUB_EXTENDED_ENV_METRICS.
     if (rakSensorHub.hasSensor()) {
         get_metrics = rakSensorHub.getMetrics(m);
+        valid = valid || get_metrics;
+        hasSensor = true;
+    }
+#endif
+#if ARCH_PORTDUINO
+    if (commandSensor) {
+        get_metrics = commandSensor->getMetrics(m);
         valid = valid || get_metrics;
         hasSensor = true;
     }
