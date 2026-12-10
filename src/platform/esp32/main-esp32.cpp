@@ -37,6 +37,10 @@
 #include <nvs.h>
 #include <nvs_flash.h>
 
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
+#include "c6-flasher.h"
+#endif
+
 // The console is the hardware USB-serial/JTAG peripheral only when Arduino's CDC-on-boot is on and the
 // PHY is not routed to TinyUSB - the same pair of macros SerialConsole.cpp gates IS_USB_HWCDC on.
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE &&              \
@@ -318,6 +322,11 @@ void esp32Setup()
         preferences.putUInt("hwVendor", HW_VENDOR);
     preferences.end();
     LOG_DEBUG("Number of Device Reboots: %d", rebootCounter);
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
+    c6_upgrade_if_needed();
+#endif
+
 #if !MESHTASTIC_EXCLUDE_WIFI
     String version = MeshtasticOTA::getVersion();
     if (version.isEmpty()) {
