@@ -205,7 +205,8 @@ bool HealthTelemetryModule::getHealthTelemetry(meshtastic_Telemetry *m)
     bool valid = false;
     bool hasSensor = false;
     bool get_metrics;
-    m->time = getTime();
+    // getTime() falls back to uptime-as-epoch when unset; 0 lets the receiver use its rx time
+    m->time = getValidTime(RTCQualityDevice);
     m->which_variant = meshtastic_Telemetry_health_metrics_tag;
     m->variant.health_metrics = meshtastic_HealthMetrics_init_zero;
 
