@@ -2518,7 +2518,7 @@ void disableBluetooth()
 #elif defined(ARCH_NRF52)
     if (nrf52Bluetooth)
         nrf52Bluetooth->shutdown();
-#elif defined(ARCH_AMBIQ)
+#elif defined(ARCH_AMBIQ) && !MESHTASTIC_EXCLUDE_BLUETOOTH
     if (ambiqBluetooth)
         ambiqBluetooth->shutdown();
 #elif defined(MESHTASTIC_LINUX_BLE)
