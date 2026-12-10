@@ -76,7 +76,7 @@ static inline bool isAiroha(GnssModel_t model)
 // Reopen the GPS UART at a new speed, keeping the pins it was given.
 template <typename T> static void restartSerial(T *serialGps, int serialSpeed)
 {
-#if defined(ARCH_NRF52) || defined(ARCH_PORTDUINO) || defined(ARCH_STM32)
+#if defined(ARCH_NRF52) || defined(ARCH_PORTDUINO) || defined(ARCH_STM32) || defined(ARCH_AMBIQ)
     serialGps->end();
     serialGps->begin(serialSpeed);
 #elif defined(ARCH_RP2040)
@@ -99,7 +99,7 @@ template <typename T> static void restartSerial(T *serialGps, int serialSpeed)
 UARTProxy *GPS::_serial_gps = nullptr; // assigned in createGps(), see there
 #elif defined(ARCH_NRF52)
 Uart *GPS::_serial_gps = &GPS_SERIAL_PORT;
-#elif defined(ARCH_ESP32) || defined(ARCH_PORTDUINO) || defined(ARCH_STM32)
+#elif defined(ARCH_ESP32) || defined(ARCH_PORTDUINO) || defined(ARCH_STM32) || defined(ARCH_AMBIQ)
 HardwareSerial *GPS::_serial_gps = &GPS_SERIAL_PORT;
 #elif defined(ARCH_RP2040)
 SerialUART *GPS::_serial_gps = &GPS_SERIAL_PORT;
@@ -2359,7 +2359,7 @@ std::unique_ptr<GPS> GPS::createGps()
         _serial_gps->setPinout(new_gps->tx_gpio, new_gps->rx_gpio);
         _serial_gps->setFIFOSize(256);
         _serial_gps->begin(GPS_BAUDRATE);
-#elif defined(ARCH_NRF52)
+#elif defined(ARCH_NRF52) || defined(ARCH_AMBIQ)
         _serial_gps->setPins(new_gps->rx_gpio, new_gps->tx_gpio);
         _serial_gps->begin(GPS_BAUDRATE);
 #elif defined(ARCH_STM32)

@@ -21,6 +21,8 @@ extern Adafruit_nRFCrypto nRFCrypto;
 #include <Arduino.h>
 #elif defined(ARCH_STM32WL)
 #include <stm32wlxx_hal.h>
+#elif defined(ARCH_AMBIQ)
+#include <unistd.h> // getentropy(), from the noise of the ADC
 #elif defined(ARCH_PORTDUINO)
 #include <random>
 #include <unistd.h>
@@ -172,6 +174,10 @@ bool fill(uint8_t *buffer, size_t length, bool useRadioEntropy)
     filled = true;
 #elif defined(ARCH_STM32WL) && defined(HAL_RNG_MODULE_ENABLED)
     filled = fillFromStm32Rng(buffer, length);
+#elif defined(ARCH_AMBIQ)
+    filled = true;
+    for (size_t offset = 0; filled && offset < length; offset += 256)
+        filled = getentropy(buffer + offset, std::min<size_t>(length - offset, 256)) == 0;
 #elif defined(ARCH_PORTDUINO)
     // Prefer the host OS RNG first when running under Portduino.
 #ifdef __linux__

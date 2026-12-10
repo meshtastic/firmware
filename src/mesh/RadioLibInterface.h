@@ -43,13 +43,13 @@
 // This guards a virtual override, so it must hold the same value in every translation unit: set it
 // here rather than per-env, or the vtable disagrees across the build.
 #ifndef RADIO_SPI_BULK
-#if ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32)
+#if ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_AMBIQ)
 #define RADIO_SPI_BULK 1
 #else
 #define RADIO_SPI_BULK 0
 #endif
 #endif
-#if RADIO_SPI_BULK && !(ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32))
+#if RADIO_SPI_BULK && !(ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_AMBIQ))
 #error "RADIO_SPI_BULK: no buffered SPI call on this architecture"
 #endif
 

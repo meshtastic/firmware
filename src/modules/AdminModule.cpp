@@ -643,7 +643,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         LOG_INFO("Entering DFU in %us - disconnect now", (STM32_DFU_DETACH_DELAY_MS + 999) / 1000);
         // timerEndsAtMillis() dodges 0, the sentinel powerCommandsCheck() reads as unarmed.
         enterDfuAtMsec = Time::timerEndsAtMillis(STM32_DFU_DETACH_DELAY_MS);
-#elif defined(ARCH_NRF52) || defined(ARCH_RP2040)
+#elif defined(ARCH_NRF52) || defined(ARCH_RP2040) || defined(ARCH_AMBIQ)
         enterDfuMode();
 #endif
         break;
@@ -1794,6 +1794,11 @@ void AdminModule::handleGetDeviceConnectionStatus(const meshtastic_MeshPacket &r
     if (config.bluetooth.enabled && nrf52Bluetooth) {
         conn.bluetooth.is_connected = nrf52Bluetooth->isConnected();
     }
+#elif defined(ARCH_AMBIQ) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    if (config.bluetooth.enabled && ambiqBluetooth) {
+        conn.bluetooth.is_connected = ambiqBluetooth->isConnected();
+        conn.bluetooth.rssi = ambiqBluetooth->getRssi();
+    }
 #elif defined(MESHTASTIC_LINUX_BLE)
     if (config.bluetooth.enabled && linuxBluetooth) {
         conn.bluetooth.is_connected = linuxBluetooth->isConnected();
@@ -2513,6 +2518,9 @@ void disableBluetooth()
 #elif defined(ARCH_NRF52)
     if (nrf52Bluetooth)
         nrf52Bluetooth->shutdown();
+#elif defined(ARCH_AMBIQ)
+    if (ambiqBluetooth)
+        ambiqBluetooth->shutdown();
 #elif defined(MESHTASTIC_LINUX_BLE)
     if (linuxBluetooth)
         linuxBluetooth->deinit();

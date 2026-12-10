@@ -1139,6 +1139,9 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
         Bluefruit.Periph.clearBonds();
         Bluefruit.Central.clearBonds();
 #endif
+#ifdef ARCH_AMBIQ
+        clearBonds();
+#endif
 #ifdef MESHTASTIC_LINUX_BLE
         // isEnabled(), not just the pointer: a setup() that threw leaves the object
         // allocated with its bus torn down, and clearBonds() needs a live connection.
