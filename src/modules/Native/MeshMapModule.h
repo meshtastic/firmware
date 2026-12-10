@@ -7,10 +7,12 @@
 #include "Observer.h"
 #include "concurrency/LockGuard.h"
 #include "concurrency/OSThread.h"
+#include "mesh/generated/meshtastic/deviceonly.pb.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
 #include <deque>
 #include <stdint.h>
 #include <string>
+#include <vector>
 
 // Codes stored in meshmap.db columns. Append only: rows written by older builds keep their meaning.
 
@@ -47,6 +49,7 @@ class MeshMapModule : private concurrency::OSThread
     static constexpr uint32_t DEFAULT_RETENTION_DAYS = 30;
     static constexpr int32_t PRUNE_INTERVAL_MS = 60 * 60 * 1000;
     static constexpr int PRUNE_BATCH = 2000; // rows per table per pass, so a large backlog never stalls the main loop
+    static constexpr int32_t NODEDB_SNAPSHOT_INTERVAL_MS = 5 * 60 * 1000;
 
     /// Opens dbPath and migrates it; on failure the module stays inert and isReady() is false.
     /// Rows older than retentionDays are pruned hourly; 0 keeps everything.
@@ -97,6 +100,10 @@ class MeshMapModule : private concurrency::OSThread
     /// Delete one pass of rows older than the retention window, measured back from nowMs (epoch ms).
     PruneResult prune(int64_t nowMs);
 
+    /// Upsert these NodeDB entries into the nodedb table, skipping any not heard within the retention window.
+    /// Returns the number of rows inserted or changed; unchanged entries are not rewritten.
+    size_t snapshotNodes(const std::vector<const meshtastic_NodeInfoLite *> &nodes, int64_t nowMs);
+
   protected:
     int32_t runOnce() override;
 
@@ -131,6 +138,8 @@ class MeshMapModule : private concurrency::OSThread
         PRUNE_LINK,
         PRUNE_NODE,
         INSERT_SESSION,
+        UPSERT_NODEDB,
+        PRUNE_NODEDB,
         STMT_COUNT
     };
 
@@ -149,6 +158,7 @@ class MeshMapModule : private concurrency::OSThread
     uint32_t droppedReported = 0;
     uint32_t retentionDays;
     int32_t msUntilPrune = 0; // counts down in flush ticks, so the first prune runs shortly after start
+    int32_t msUntilNodeSnapshot = 0;
     CallbackObserver<MeshMapModule, void *> rebootObserver{this, &MeshMapModule::onReboot};
     SessionParams lastSession;
     bool hasSession = false;

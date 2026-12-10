@@ -117,6 +117,23 @@ static const char *const MIGRATIONS[] = {
     "  preamble_symbols INTEGER NOT NULL"
     ");"
     "CREATE INDEX session_time ON session(started_at);",
+
+    // v3: our NodeDB as last copied, so relays that never send in a window can still be named and placed.
+    "CREATE TABLE nodedb("
+    "  nodenum INTEGER PRIMARY KEY,"
+    "  updated_at INTEGER NOT NULL," // ms, when this row last changed
+    "  last_heard INTEGER NOT NULL," // NodeDB's, seconds
+    "  long_name TEXT,"              // NULL when NodeDB has no user for the node
+    "  short_name TEXT,"
+    "  hw_model INTEGER,"
+    "  role INTEGER,"
+    "  hops_away INTEGER," // NULL unknown
+    "  next_hop INTEGER,"  // low byte; NULL when none chosen
+    "  snr REAL,"          // dB of the last frame heard from it; NULL when never measured
+    "  via_mqtt INTEGER NOT NULL,"
+    "  heard_rf INTEGER NOT NULL" // ever heard over our own radio
+    ");"
+    "CREATE INDEX nodedb_heard ON nodedb(last_heard);",
 };
 
 int MeshMapModule::schemaVersion()
@@ -234,6 +251,16 @@ bool MeshMapModule::prepareStatements()
         "DELETE FROM node WHERE last_heard < ?1;",
         "INSERT INTO session(started_at, our_nodenum, firmware, region, modem_preset, frequency_mhz, bandwidth_khz,"
         " spread_factor, coding_rate, preamble_symbols) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+        // Rewrites a row only when something besides updated_at differs.
+        "INSERT INTO nodedb(nodenum, updated_at, last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr,"
+        " via_mqtt, heard_rf) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(nodenum) DO UPDATE SET"
+        " updated_at = excluded.updated_at, last_heard = excluded.last_heard, long_name = excluded.long_name,"
+        " short_name = excluded.short_name, hw_model = excluded.hw_model, role = excluded.role,"
+        " hops_away = excluded.hops_away, next_hop = excluded.next_hop, snr = excluded.snr, via_mqtt = excluded.via_mqtt,"
+        " heard_rf = excluded.heard_rf WHERE (last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr,"
+        " via_mqtt, heard_rf) IS NOT (excluded.last_heard, excluded.long_name, excluded.short_name, excluded.hw_model,"
+        " excluded.role, excluded.hops_away, excluded.next_hop, excluded.snr, excluded.via_mqtt, excluded.heard_rf);",
+        "DELETE FROM nodedb WHERE last_heard < ?1;",
     };
     for (int i = 0; i < STMT_COUNT; i++) {
         if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
@@ -357,6 +384,17 @@ int32_t MeshMapModule::runOnce()
         recordSession(p, wallClockMs());
     }
     flush();
+    msUntilNodeSnapshot -= FLUSH_INTERVAL_MS;
+    if (msUntilNodeSnapshot <= 0 && nodeDB) {
+        std::vector<const meshtastic_NodeInfoLite *> nodes;
+        for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
+            const meshtastic_NodeInfoLite *n = nodeDB->getMeshNodeByIndex(i);
+            if (n && n->num != nodeDB->getNodeNum())
+                nodes.push_back(n);
+        }
+        snapshotNodes(nodes, wallClockMs());
+        msUntilNodeSnapshot = NODEDB_SNAPSHOT_INTERVAL_MS;
+    }
     if (dropped != droppedReported) {
         LOG_WARN("MeshMap: %u observations dropped, queue full", dropped - droppedReported);
         droppedReported = dropped;
@@ -410,11 +448,57 @@ MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
     pruneTable(stmts[PRUNE_POSITION], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_LINK], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_NODE], cutoffS, r.removed);
+    pruneTable(stmts[PRUNE_NODEDB], cutoffS, r.removed);
     if (!db.exec("COMMIT;")) {
         db.exec("ROLLBACK;");
         return {0, false};
     }
     return r;
+}
+
+size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoLite *> &nodes, int64_t nowMs)
+{
+    if (!isReady() || nodes.empty() || !db.exec("BEGIN;"))
+        return 0;
+    // Same window as prune(), so a pruned row is not written straight back.
+    const bool clockSet = retentionDays != 0 && nowMs >= CLOCK_SET_AFTER_MS;
+    const int64_t cutoffS = (nowMs - (int64_t)retentionDays * 24 * 60 * 60 * 1000) / 1000;
+    size_t changed = 0;
+    sqlite3_stmt *s = stmts[UPSERT_NODEDB];
+    for (const meshtastic_NodeInfoLite *n : nodes) {
+        if (clockSet && (int64_t)n->last_heard < cutoffS)
+            continue;
+        bindU32(s, 1, n->num);
+        sqlite3_bind_int64(s, 2, nowMs);
+        bindU32(s, 3, n->last_heard);
+        if (nodeInfoLiteHasUser(n)) {
+            sqlite3_bind_text(s, 4, n->long_name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(s, 5, n->short_name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(s, 6, n->hw_model);
+            sqlite3_bind_int(s, 7, n->role);
+        }
+        if (n->has_hops_away)
+            sqlite3_bind_int(s, 8, n->hops_away);
+        if (n->next_hop)
+            sqlite3_bind_int(s, 9, n->next_hop);
+        // Records loaded from before the presence bit carry a nonzero SNR without it.
+        if ((n->bitfield & NODEINFO_BITFIELD_HAS_SNR_MASK) || n->snr != 0)
+            sqlite3_bind_double(s, 10, n->snr);
+        sqlite3_bind_int(s, 11, nodeInfoLiteViaMqtt(n) ? 1 : 0);
+        sqlite3_bind_int(s, 12, (n->bitfield & NODEINFO_BITFIELD_HAS_RF_HEAR_MASK) ? 1 : 0);
+        const int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE)
+            changed += sqlite3_changes(db.handle());
+        else
+            LOG_WARN("MeshMap: nodedb write failed: %s", sqlite3_errstr(rc));
+        sqlite3_reset(s);
+        sqlite3_clear_bindings(s);
+    }
+    if (!db.exec("COMMIT;")) {
+        db.exec("ROLLBACK;");
+        return 0;
+    }
+    return changed;
 }
 
 size_t MeshMapModule::flush()

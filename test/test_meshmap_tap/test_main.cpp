@@ -32,6 +32,11 @@
 // meshtasticd leaves by execv() on an admin reboot and by exit() on an admin shutdown, so the module's
 // destructor never runs. Guarded: frames still in the queue lost on the way out, and the WAL left
 // unmerged so that a copy of meshmap.db alone holds no data.
+//
+// The nodedb table copies our NodeDB, because a relay usually never sends a frame of its own in a window and its
+// relay byte can then only be matched against what NodeDB knows. Guarded: a node without a user, hop count or
+// SNR stored as empty name, hops 0 (a direct neighbour) or 0 dB instead of NULL; every row rewritten each snapshot;
+// a changed hop count not written; nodes outside the retention window written back straight after a prune.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +51,7 @@
 #include "MeshTypes.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
+#include "mesh/NodeDB.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
 #include "sleep.h"
@@ -495,6 +501,78 @@ void test_custom_modem_settings_store_no_preset(void)
     TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM session WHERE modem_preset IS NOT NULL;"));
 }
 
+static meshtastic_NodeInfoLite nodeInfo(NodeNum num, uint32_t lastHeard)
+{
+    meshtastic_NodeInfoLite n = meshtastic_NodeInfoLite_init_zero;
+    n.num = num;
+    n.last_heard = lastHeard;
+    return n;
+}
+
+void test_nodedb_snapshot_stores_what_nodedb_knows_and_null_for_what_it_does_not(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_NodeInfoLite known = nodeInfo(0x0e807cf0, PRUNE_NOW_MS / 1000 - 60);
+    known.bitfield = NODEINFO_BITFIELD_HAS_USER_MASK | NODEINFO_BITFIELD_HAS_SNR_MASK | NODEINFO_BITFIELD_HAS_RF_HEAR_MASK;
+    strcpy(known.long_name, "Office");
+    strcpy(known.short_name, "OFC");
+    known.hw_model = meshtastic_HardwareModel_RAK4631;
+    known.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    known.has_hops_away = true;
+    known.hops_away = 0;
+    known.next_hop = 0xf0;
+    known.snr = -20.25f;
+    // Heard only via MQTT: no user, hop count or SNR yet.
+    meshtastic_NodeInfoLite bare = nodeInfo(0xe66788f0, PRUNE_NOW_MS / 1000 - 120);
+    bare.bitfield = NODEINFO_BITFIELD_VIA_MQTT_MASK;
+
+    TEST_ASSERT_EQUAL_INT(2, map.snapshotNodes({&known, &bare}, PRUNE_NOW_MS));
+
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT hops_away FROM nodedb WHERE nodenum = 0x0e807cf0;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb WHERE nodenum = 0x0e807cf0 AND long_name = 'Office'"
+                                           " AND short_name = 'OFC' AND role = 2 AND next_hop = 240 AND snr = -20.25"
+                                           " AND heard_rf = 1 AND via_mqtt = 0;"));
+    TEST_ASSERT_EQUAL_INT64(PRUNE_NOW_MS, scalar(map, "SELECT updated_at FROM nodedb WHERE nodenum = 0x0e807cf0;"));
+    // 0xe66788f0 reads back unsigned, and every unknown is NULL rather than a value that means something.
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb WHERE nodenum = 3865544944 AND long_name IS NULL"
+                                           " AND short_name IS NULL AND hw_model IS NULL AND role IS NULL AND hops_away IS NULL"
+                                           " AND next_hop IS NULL AND snr IS NULL AND via_mqtt = 1 AND heard_rf = 0;"));
+}
+
+void test_nodedb_snapshot_rewrites_only_rows_that_changed(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_NodeInfoLite a = nodeInfo(0x0e807cf0, PRUNE_NOW_MS / 1000 - 60);
+    meshtastic_NodeInfoLite b = nodeInfo(0x692c1c7a, PRUNE_NOW_MS / 1000 - 60);
+    a.has_hops_away = b.has_hops_away = true;
+    a.hops_away = 1;
+    TEST_ASSERT_EQUAL_INT(2, map.snapshotNodes({&a, &b}, PRUNE_NOW_MS));
+
+    TEST_ASSERT_EQUAL_INT(0, map.snapshotNodes({&a, &b}, PRUNE_NOW_MS + 300000));
+    TEST_ASSERT_EQUAL_INT64(PRUNE_NOW_MS, scalar(map, "SELECT max(updated_at) FROM nodedb;"));
+
+    a.hops_away = 0;
+    TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({&a, &b}, PRUNE_NOW_MS + 600000));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT hops_away FROM nodedb WHERE nodenum = 0x0e807cf0;"));
+    TEST_ASSERT_EQUAL_INT64(PRUNE_NOW_MS + 600000, scalar(map, "SELECT updated_at FROM nodedb WHERE nodenum = 0x0e807cf0;"));
+    TEST_ASSERT_EQUAL_INT64(PRUNE_NOW_MS, scalar(map, "SELECT updated_at FROM nodedb WHERE nodenum = 0x692c1c7a;"));
+}
+
+void test_nodedb_rows_outside_retention_are_skipped_and_pruned(void)
+{
+    MeshMapModule map(dbPath, 30);
+    meshtastic_NodeInfoLite fresh = nodeInfo(0x0e807cf0, PRUNE_NOW_MS / 1000 - 29 * DAY_MS / 1000);
+    meshtastic_NodeInfoLite stale = nodeInfo(0x692c1c7a, PRUNE_NOW_MS / 1000 - 31 * DAY_MS / 1000);
+
+    // With the clock unset there is no window, so both are kept until a prune can judge them.
+    TEST_ASSERT_EQUAL_INT(2, map.snapshotNodes({&fresh, &stale}, 60 * 1000));
+    map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT64(0x0e807cf0, scalar(map, "SELECT group_concat(nodenum) FROM nodedb;"));
+
+    TEST_ASSERT_EQUAL_INT(0, map.snapshotNodes({&fresh, &stale}, PRUNE_NOW_MS));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb;"));
+}
+
 static bool fileExists(const std::string &path)
 {
     struct stat st;
@@ -572,6 +650,9 @@ void setup()
     RUN_TEST(test_prune_does_nothing_with_retention_zero_or_an_unset_clock);
     RUN_TEST(test_session_is_recorded_once_and_again_on_change);
     RUN_TEST(test_custom_modem_settings_store_no_preset);
+    RUN_TEST(test_nodedb_snapshot_stores_what_nodedb_knows_and_null_for_what_it_does_not);
+    RUN_TEST(test_nodedb_snapshot_rewrites_only_rows_that_changed);
+    RUN_TEST(test_nodedb_rows_outside_retention_are_skipped_and_pruned);
     RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
     RUN_TEST(test_reboot_notification_closes_the_database);
 #endif
