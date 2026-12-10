@@ -44,7 +44,7 @@ void updateBatteryLevel(uint8_t level) {}
 void clearBonds() {}
 #endif
 
-// ponytail: no sound yet, a buzzer GPIO in the config stays silent; a real tone() on a CTIMER output belongs in the core
+// No sound yet: a buzzer GPIO in the config stays silent until the core has tone()
 void tone(uint8_t pin, unsigned int frequency, unsigned long duration) {}
 void noTone(uint8_t pin) {}
 
@@ -62,15 +62,10 @@ void enterDfuMode()
     soc_enter_bootloader();
 }
 
-// ponytail: sleeps with the scheduler and restarts, as the wake from System OFF does on nRF52; a real deep sleep
-// with the radio and peripherals off comes with the power measurements
+// All peripherals off, then a restart after the time, like the wake from System OFF on nRF52. portMAX_DELAY sleeps
+// until a reset; there is no wake by button yet (the RAK19003 has none).
 void cpuDeepSleep(uint32_t msecToWake)
 {
     Serial.flush();
-    if (msecToWake != portMAX_DELAY)
-        delay(msecToWake);
-    else
-        for (;;)
-            delay(60000);
-    NVIC_SystemReset();
+    soc_power_off(msecToWake);
 }
