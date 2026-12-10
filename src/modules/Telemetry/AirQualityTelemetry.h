@@ -103,7 +103,6 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     static constexpr const char *TAG = "AQ";
     static constexpr uint16_t TX_HISTORY_KEY = 0x8004;
     static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_AIR_QUALITY;
-    static constexpr bool BATCHES = true;
     uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.air_quality_interval; }
     uint32_t readIntervalSecs() const { return moduleConfig.telemetry.air_quality_telemetry_read_interval; }
 #ifdef USERPREFS_CONFIG_AQ_TELEM_PHONE_INTERVAL

@@ -30,7 +30,6 @@
  *   static constexpr const char *TAG;                        log prefix
  *   static constexpr uint16_t TX_HISTORY_KEY;                TransmitHistory key
  *   static constexpr TelemetrySleepSlot SLEEP_SLOT;
- *   static constexpr bool BATCHES;                           false when TelemetryRecord has no variant for it
  *   uint32_t meshIntervalSecs() const;                       configured mesh interval, 0 = default
  *   uint32_t readIntervalSecs() const;                       configured read interval, 0 = unset
  *   uint32_t phoneIntervalSecs() const;                      compile-time override (userPrefs), 0 = default
@@ -93,8 +92,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         // A SENSOR batches only when it reads more often than it publishes; otherwise each reading goes out
         // on its own as Telemetry, which every client and node already understands. Only with a read interval set:
         // a scaled mesh interval alone never switches a node to batches.
-        c.batchReadings = Derived::BATCHES && readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR &&
-                          c.readMs < c.meshMs;
+        c.batchReadings = readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;
         return c;
     }
 
@@ -107,8 +105,6 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 
     void updateAutofit()
     {
-        if constexpr (!Derived::BATCHES)
-            return;
         const TelemetryCadence c = configuredCadence();
         const uint32_t fitted = autofitTelemetryReadMs(*history, c);
         if (fitted == fitReadMs)
@@ -279,8 +275,6 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 
     bool sendBufferedTelemetry()
     {
-        if constexpr (!Derived::BATCHES)
-            return false;
         if (sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MESH) == 0)
             return false;
         // The batch is not copied to the client. Its newest reading goes to the phone queue as plain Telemetry, for the
@@ -289,12 +283,6 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
         notifySleepAfterSend();
         return true;
-    }
-
-    void publishBatchToMqtt()
-    {
-        if constexpr (Derived::BATCHES)
-            sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT);
     }
 
     bool screenShowsModule()
@@ -378,7 +366,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         if (schedule.mqttDue(nowMs, c)) {
             if (telemetryMqttUplinkAvailable()) {
                 if (c.batchReadings)
-                    publishBatchToMqtt();
+                    sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT);
                 else
                     publishTelemetryReadings(*history,
                                              [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });

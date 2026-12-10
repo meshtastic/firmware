@@ -34,6 +34,12 @@ inline void setTelemetryRecordMetrics(meshtastic_TelemetryRecord &r, const mesht
     r.telemetry_variant.power_metrics = m;
 }
 
+inline void setTelemetryRecordMetrics(meshtastic_TelemetryRecord &r, const meshtastic_HealthMetrics &m)
+{
+    r.which_telemetry_variant = meshtastic_TelemetryRecord_health_metrics_tag;
+    r.telemetry_variant.health_metrics = m;
+}
+
 inline void setTelemetryMetrics(meshtastic_Telemetry &t, const meshtastic_EnvironmentMetrics &m)
 {
     t.which_variant = meshtastic_Telemetry_environment_metrics_tag;

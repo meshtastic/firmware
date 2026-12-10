@@ -7,7 +7,18 @@
 #include "ScheduledTelemetryModule.h"
 
 #ifndef HEALTH_TELEMETRY_HISTORY_SIZE
+#if MESHTASTIC_MEM_CLASS >= MEM_CLASS_LARGE
+#define HEALTH_TELEMETRY_HISTORY_SIZE 64
+#elif MESHTASTIC_MEM_CLASS >= MEM_CLASS_MEDIUM
+#define HEALTH_TELEMETRY_HISTORY_SIZE 16
+#else
 #define HEALTH_TELEMETRY_HISTORY_SIZE 8
+#endif
+#endif
+
+// SENSOR role persists readings to HEALTH_TELEMETRY_HISTORY_PATH (default /prefs/health_history.bin), else RAM
+#ifndef HEALTH_TELEMETRY_HISTORY_FS
+#define HEALTH_TELEMETRY_HISTORY_FS FSCom
 #endif
 #include "NodeDB.h"
 #include "ProtobufModule.h"
@@ -60,13 +71,12 @@ class HealthTelemetryModule : private concurrency::OSThread,
     static constexpr const char *TAG = "Health";
     static constexpr uint16_t TX_HISTORY_KEY = 0x8003;
     static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_HEALTH;
-    static constexpr bool BATCHES = false; // TelemetryRecord has no health variant: each reading goes out on its own
     uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.health_update_interval; }
-    uint32_t readIntervalSecs() const { return 0; }
+    uint32_t readIntervalSecs() const { return moduleConfig.telemetry.health_telemetry_read_interval; }
     uint32_t phoneIntervalSecs() const { return 0; }
     bool measurementEnabled() const { return moduleConfig.telemetry.health_measurement_enabled; }
     uint16_t historySlots() const { return HEALTH_TELEMETRY_HISTORY_SIZE; }
-    TelemetryStore<meshtastic_HealthMetrics> *makePersistentStore() { return nullptr; } // reads at the mesh interval: RAM
+    TelemetryStore<meshtastic_HealthMetrics> *makePersistentStore();
     std::forward_list<TelemetrySensor *> &sensorList();
     static meshtastic_HealthMetrics metricsOf(const meshtastic_Telemetry &m) { return m.variant.health_metrics; }
     bool readSensors(meshtastic_Telemetry *m) { return getHealthTelemetry(m); }

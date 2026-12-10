@@ -70,7 +70,6 @@ class PowerTelemetryModule : private concurrency::OSThread,
     static constexpr const char *TAG = "Power";
     static constexpr uint16_t TX_HISTORY_KEY = 0x8005;
     static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_POWER;
-    static constexpr bool BATCHES = true;
     uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.power_update_interval; }
     uint32_t readIntervalSecs() const { return moduleConfig.telemetry.power_telemetry_read_interval; }
     uint32_t phoneIntervalSecs() const { return 0; }

@@ -35,6 +35,28 @@ MLX90614Sensor mlx90614Sensor;
 #endif
 #include <Throttle.h>
 
+// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
+#if !defined(HEALTH_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
+#define HEALTH_TELEMETRY_HISTORY_PATH "/prefs/health_history.bin"
+#endif
+#ifdef HEALTH_TELEMETRY_HISTORY_PATH
+#include "FileTelemetryStore.h"
+#endif
+
+TelemetryStore<meshtastic_HealthMetrics> *HealthTelemetryModule::makePersistentStore()
+{
+#ifdef HEALTH_TELEMETRY_HISTORY_PATH
+    auto *persistent = makeFileTelemetryStore<meshtastic_HealthMetrics>(
+        HEALTH_TELEMETRY_HISTORY_PATH, HEALTH_TELEMETRY_HISTORY_SIZE, HEALTH_TELEMETRY_HISTORY_FS);
+    if (persistent && persistent->isUsable())
+        return persistent;
+    // No card, full filesystem, whatever: measuring into RAM beats not measuring
+    delete persistent;
+    LOG_WARN("%s history: %s unusable, keeping readings in RAM", TAG, HEALTH_TELEMETRY_HISTORY_PATH);
+#endif
+    return nullptr;
+}
+
 // Health reads fixed MAX30102/MLX90614 instances, none of which sleeps between reads
 static std::forward_list<TelemetrySensor *> noSleepingSensors;
 
