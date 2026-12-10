@@ -12,9 +12,15 @@ RTC_DATA_ATTR static TelemetryScheduler::Retained retainedSchedules[TELEMETRY_SL
 #include <cstring>
 #ifdef FSCom
 #define TELEMETRY_SLEEP_FILE
-// The nRF52 sleep ends in a soft reset that re-initialises RAM, and the core's linker script has no
-// .noinit, so the schedules go through a file: written once per sleep, consumed on the next boot
+// The nRF52 sleep ends in a soft reset that re-initialises .data and .bss. Our linker scripts add a .noinit
+// section the startup code leaves alone, so the schedules stay in RAM; a build without it (another linker
+// script) goes through a file instead, written once per sleep and consumed on the next boot
 static constexpr const char *SLEEP_STATE_PATH = "/prefs/telem_sleep.bin";
+extern "C" char __start_noinit __attribute__((weak));
+static bool haveNoinitRam()
+{
+    return &__start_noinit != nullptr;
+}
 struct SleepStateFile {
     static constexpr uint32_t MAGIC = 0x544c5331; // "TLS1"
     uint32_t magic;
@@ -24,6 +30,18 @@ struct SleepStateFile {
 };
 static SleepStateFile sleepState;
 static bool sleepStateLoaded = false;
+// The copy kept across the soft reset, with a checksum in case the bootloader reused that RAM
+__attribute__((section(".noinit"))) static SleepStateFile retainedSleepState;
+__attribute__((section(".noinit"))) static uint32_t retainedSleepSum;
+
+static uint32_t sleepStateSum(const SleepStateFile &st)
+{
+    uint32_t sum = 0x811c9dc5; // FNV-1a
+    const uint8_t *b = (const uint8_t *)&st;
+    for (size_t i = 0; i < sizeof(st); i++)
+        sum = (sum ^ b[i]) * 16777619u;
+    return sum;
+}
 
 // Every boot reads and drops the file, so a sleep cut short by a power loss cannot be replayed later
 static void loadSleepState()
@@ -32,7 +50,11 @@ static void loadSleepState()
         return;
     sleepStateLoaded = true;
     memset(&sleepState, 0, sizeof(sleepState));
-    {
+    if (haveNoinitRam()) {
+        if (retainedSleepSum == sleepStateSum(retainedSleepState))
+            sleepState = retainedSleepState;
+        retainedSleepSum = ~sleepStateSum(retainedSleepState); // consumed: a later boot cannot replay it
+    } else {
         concurrency::LockGuard g(spiLock);
         if (!FSCom.exists(SLEEP_STATE_PATH))
             return;
@@ -54,6 +76,11 @@ static void writeSleepState(uint32_t sleepMs)
     sleepState.magic = SleepStateFile::MAGIC;
     sleepState.sleepMs = sleepMs;
     sleepState.committedMs = Time::getMillis();
+    if (haveNoinitRam()) {
+        retainedSleepState = sleepState;
+        retainedSleepSum = sleepStateSum(retainedSleepState);
+        return;
+    }
     concurrency::LockGuard g(spiLock);
     FSCom.remove(SLEEP_STATE_PATH);
     auto f = FSCom.open(SLEEP_STATE_PATH, FILE_O_WRITE);
