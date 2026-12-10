@@ -79,7 +79,7 @@ static const uint8_t T13 = 15;
 #define SD_CS -1     // No CS pin in SDMMC mode
 
 #if defined(CROWPANEL_ADV_P4_50)
-#define BOARD_SDMMC_SLOT 1
+#define BOARD_SDMMC_SLOT 0
 // Workaround for Arduino-ESP32 P4 SPI LDO auto-config on SDMMC slot0 pins (47/48).
 // Use a valid GPIO (aligned to variant LoRa CS) and pre-tag it in initVariant()
 // so setLDOPower() short-circuits.
@@ -102,8 +102,23 @@ static const uint8_t T13 = 15;
 #define BOARD_SDIO_ESP_HOSTED_D2 50
 #define BOARD_SDIO_ESP_HOSTED_D3 49
 #define BOARD_SDIO_ESP_HOSTED_RESET 20
+
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V2_0)
+// TODO
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_3)
+// TODO
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_1)
+// CrowPanel Advanced P4 70/90/101" >= V1.1
+#define BOARD_SDIO_ESP_HOSTED_CLK 18
+#define BOARD_SDIO_ESP_HOSTED_CMD 19
+#define BOARD_SDIO_ESP_HOSTED_D0 17
+#define BOARD_SDIO_ESP_HOSTED_D1 16
+#define BOARD_SDIO_ESP_HOSTED_D2 15
+#define BOARD_SDIO_ESP_HOSTED_D3 14
+#define BOARD_SDIO_ESP_HOSTED_RESET 32
 #else
-// CrowPanel Advanced P4 70/90/101": 1-bit SDIO on Slot 1 with GPIO 18/19/14/15
+// CrowPanel Advanced P4 70/90/101" V1.0
+// 1-bit SDIO on Slot 1 with GPIO 18/19/14/15
 #define BOARD_SDIO_ESP_HOSTED_CLK 18
 #define BOARD_SDIO_ESP_HOSTED_CMD 19
 #define BOARD_SDIO_ESP_HOSTED_D0 14

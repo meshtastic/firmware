@@ -56,9 +56,38 @@ extern void stc8_gpio_set_level(int gpio, unsigned char level);
 #define SX126X_DIO2_AS_RF_SWITCH
 #define SX126X_DIO3_TCXO_VOLTAGE 3.3
 
-#elif defined(CROWPANEL_ADV_P4_70_90_101)
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V2_0)
+// TODO
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_3)
+// TODO
+#elif defined(CROWPANEL_ADV_P4_70_90_101_V1_1)
+extern void stc8_gpio_set_level(int gpio, unsigned char level);
+#define GPS_DEFAULT_NOT_PRESENT 1
+#define GPS_RX_PIN 54
+#define GPS_TX_PIN 53
 
-// use UART1 for GPS
+// NS4168 amp
+#define AUDIO_POWER_ENABLE LOW
+#define AUDIO_POWER_DISABLE HIGH
+#define AUDIO_AMP_CTRL 30
+#define AUDIO_AMP_ENABLE(on) digitalWrite(AUDIO_AMP_CTRL, (on) ? AUDIO_POWER_ENABLE : AUDIO_POWER_DISABLE)
+#define AUDIO_AMP_SETTLE_MS 0
+
+// LoRa
+#define USE_SX1262
+#define LORA_MISO 7
+#define LORA_MOSI 6
+#define LORA_CS 10
+#define LORA_RESET 28
+
+#define SX126X_CS LORA_CS
+#define SX126X_DIO1 27
+#define SX126X_BUSY 9
+#define SX126X_RESET LORA_RESET
+#define SX126X_DIO2_AS_RF_SWITCH
+#define SX126X_DIO3_TCXO_VOLTAGE 3.3
+
+#else // Crowpanel Advanced P4 70/90/101" V1.0
 #define GPS_DEFAULT_NOT_PRESENT 1
 #define GPS_RX_PIN 48
 #define GPS_TX_PIN 47
