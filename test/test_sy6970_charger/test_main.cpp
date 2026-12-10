@@ -24,6 +24,7 @@
 // reset the counter, while the SY6970's valid zero code ("no battery") must remain a usable sample
 // and a genuine below-cutoff sample must still reach shutdown.
 #include "Arduino.h"
+#include "Power.h"
 #include "PowerStatus.h"
 #include "TestUtil.h"
 #include "power/SY6970.h"
@@ -205,6 +206,79 @@ void test_a_valid_zero_sample_resets_the_counter(void)
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, counter, "a valid 'no battery' sample is a reading and clears the run");
 }
 
+// Drives the production Power::readPowerStatus() poll with a scripted sample. The override counts
+// calls so the test can pin the one-sample-per-poll invariant, not just the decision helpers.
+class TestPower : public Power
+{
+  public:
+    OptionalBool nextSample = OptUnknown;
+    uint16_t nextMv = 0;
+    int sampleCalls = 0;
+
+    void setCounter(uint8_t value) { testSetLowVoltageCounter(value); }
+    uint8_t counter() const { return testLowVoltageCounter(); }
+    OptionalBool hasBattery() const { return testHasBattery; }
+    int32_t voltageMv() const { return testVoltageMv; }
+
+  protected:
+    OptionalBool sampleLipoBattVoltage(uint16_t &mv) override
+    {
+        ++sampleCalls;
+        mv = nextMv;
+        return nextSample;
+    }
+};
+
+void test_production_poll_uses_one_validated_sample(void)
+{
+    TestPower power;
+    power.nextSample = OptTrue;
+    power.nextMv = 3904;
+    power.readPowerStatus();
+    TEST_ASSERT_EQUAL_INT(1, power.sampleCalls);
+    TEST_ASSERT_EQUAL(OptTrue, power.hasBattery());
+    TEST_ASSERT_EQUAL_INT32(3904, power.voltageMv());
+    TEST_ASSERT_EQUAL_UINT8(0, power.counter());
+}
+
+void test_production_poll_invalid_sample_keeps_counter(void)
+{
+    TestPower power;
+    power.setCounter(5);
+    power.nextSample = OptFalse;
+    power.nextMv = 0;
+    power.readPowerStatus();
+    TEST_ASSERT_EQUAL_INT(1, power.sampleCalls);
+    TEST_ASSERT_EQUAL(OptUnknown, power.hasBattery());
+    TEST_ASSERT_EQUAL_INT32(-1, power.voltageMv());
+    TEST_ASSERT_EQUAL_UINT8(5, power.counter());
+}
+
+void test_production_poll_valid_zero_resets_counter(void)
+{
+    TestPower power;
+    power.setCounter(5);
+    power.nextSample = OptTrue;
+    power.nextMv = 0;
+    power.readPowerStatus();
+    TEST_ASSERT_EQUAL(OptFalse, power.hasBattery());
+    TEST_ASSERT_EQUAL_UINT8(0, power.counter());
+}
+
+void test_production_poll_low_samples_reach_shutdown(void)
+{
+    TestPower power;
+    power.nextSample = OptTrue;
+    power.nextMv = 3000;
+    bool shutdown = false;
+    for (int i = 0; i < kReadingsBeforeShutdown; ++i) {
+        power.readPowerStatus();
+        shutdown = power.isLowBattery();
+    }
+    TEST_ASSERT_TRUE(shutdown);
+    TEST_ASSERT_EQUAL_INT(kReadingsBeforeShutdown, power.sampleCalls);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -226,6 +300,10 @@ void setup()
     RUN_TEST(test_a_valid_zero_sample_is_no_battery_not_a_failure);
     RUN_TEST(test_an_invalid_poll_neither_increments_nor_resets_the_counter);
     RUN_TEST(test_a_valid_zero_sample_resets_the_counter);
+    RUN_TEST(test_production_poll_uses_one_validated_sample);
+    RUN_TEST(test_production_poll_invalid_sample_keeps_counter);
+    RUN_TEST(test_production_poll_valid_zero_resets_counter);
+    RUN_TEST(test_production_poll_low_samples_reach_shutdown);
     exit(UNITY_END());
 }
 

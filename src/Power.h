@@ -108,6 +108,10 @@ class Power : public concurrency::OSThread
     void setStatusHandler(meshtastic::PowerStatus *handler) { statusHandler = handler; }
     const uint16_t OCV[11] = {OCV_ARRAY};
     bool isLowBattery() { return low_voltage_counter >= LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN; };
+#ifdef PIO_UNIT_TESTING
+    uint8_t testLowVoltageCounter() const { return low_voltage_counter; }
+    void testSetLowVoltageCounter(uint8_t value) { low_voltage_counter = value; }
+#endif
 
 #ifdef ARCH_ESP32
     int beforeLightSleep(void *unused);
@@ -119,6 +123,11 @@ class Power : public concurrency::OSThread
 
   protected:
     meshtastic::PowerStatus *statusHandler;
+#ifdef PIO_UNIT_TESTING
+    meshtastic::OptionalBool testHasBattery = meshtastic::OptUnknown;
+    int32_t testVoltageMv = -1;
+    int8_t testBatteryPercent = -1;
+#endif
 
     /// Setup a xpowers chip axp192/axp2101, return true if found
     bool axpChipInit();
@@ -132,10 +141,11 @@ class Power : public concurrency::OSThread
     bool lipoChargerInit();
     /// Retry a fuel gauge that did not come up during setup
     void lipoChargerRetry();
-#if defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM
+#if (defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM) || defined(PIO_UNIT_TESTING)
     /// One validated LipoCharger pack-voltage sample. OptUnknown when the LipoCharger is not the
-    /// active source (use the generic path); OptFalse when its read failed.
-    meshtastic::OptionalBool sampleLipoBattVoltage(uint16_t &mv);
+    /// active source (use the generic path); OptFalse when its read failed. Virtual so native tests
+    /// can drive the production readPowerStatus() poll with a scripted sample.
+    virtual meshtastic::OptionalBool sampleLipoBattVoltage(uint16_t &mv);
 #endif
     /// Setup a meshSolar battery sensor
     bool meshSolarInit();

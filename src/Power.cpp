@@ -1206,25 +1206,27 @@ void Power::readPowerStatus()
     bool sampleApplies = false;
     bool sampleValid = true;
     uint16_t sampleMv = 0;
-#if defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM
+#if (defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM) || defined(PIO_UNIT_TESTING)
     const OptionalBool lipoSample = sampleLipoBattVoltage(sampleMv);
     sampleApplies = lipoSample != OptUnknown;
     sampleValid = lipoSample == OptTrue;
 #endif
 
+    if (sampleApplies) {
+        // A failed sample leaves presence unknown: nothing below publishes it as a measurement.
+        sampleValid = classifyBatterySample(sampleValid, sampleMv, hasBattery, batteryVoltageMv);
+    }
+
     if (batteryLevel) {
-        if (!sampleApplies)
+        if (!sampleApplies) {
             hasBattery = batteryLevel->isBatteryConnect() ? OptTrue : OptFalse;
+            if (hasBattery == OptTrue)
+                batteryVoltageMv = batteryLevel->getBattVoltage();
+        }
 #ifndef NRF_APM
         usbPowered = batteryLevel->isVbusIn() ? OptTrue : OptFalse;
         isChargingNow = batteryLevel->isCharging() ? OptTrue : OptFalse;
 #endif
-        if (sampleApplies) {
-            // A failed sample leaves presence unknown: nothing below publishes it as a measurement.
-            sampleValid = classifyBatterySample(sampleValid, sampleMv, hasBattery, batteryVoltageMv);
-        } else if (hasBattery == OptTrue) {
-            batteryVoltageMv = batteryLevel->getBattVoltage();
-        }
         if (hasBattery == OptTrue) {
             // If the AXP192 returns a valid battery percentage, use it
             if (batteryLevel->getBatteryPercent() >= 0) {
@@ -1262,6 +1264,11 @@ void Power::readPowerStatus()
 
     // Notify any status instances that are observing us
     const PowerStatus powerStatus2 = PowerStatus(hasBattery, usbPowered, isChargingNow, batteryVoltageMv, batteryChargePercent);
+#ifdef PIO_UNIT_TESTING
+    testHasBattery = hasBattery;
+    testVoltageMv = batteryVoltageMv;
+    testBatteryPercent = batteryChargePercent;
+#endif
 
     // Log battery-presence transitions once; skip OptUnknown so we don't lie before the first probe.
     static OptionalBool prevHasBattery = OptUnknown;
@@ -1338,7 +1345,7 @@ void Power::readPowerStatus()
     // is 2.0 to 2.5V, current OCV min is set to 3100 that is large enough.
     //
 
-    if (batteryLevel) {
+    if (sampleApplies || batteryLevel) {
         // A failed sample neither increments nor resets the counter: skip the poll entirely.
         if (!sampleApplies || sampleValid) {
             // The sample is reused here so the counter cannot disagree with the published voltage.
@@ -2216,7 +2223,19 @@ class LipoCharger : public HasBatteryLevel
     bool readValidatedBatteryVoltage(uint16_t &mv)
     {
         if (bq) {
-            mv = bq->getVoltage();
+            // The vendor readRegU16() ignores transfer status; check it here so a failed gauge
+            // read cannot publish a stale or uninitialized voltage as a valid sample.
+            Wire.beginTransmission(BQ27220_I2C_ADDRESS);
+            Wire.write(CommandVoltage);
+            if (Wire.endTransmission(false) != 0)
+                return false;
+            if (Wire.requestFrom(BQ27220_I2C_ADDRESS, static_cast<uint8_t>(2)) != 2)
+                return false;
+            const int lo = Wire.read();
+            const int hi = Wire.read();
+            if (lo < 0 || hi < 0)
+                return false;
+            mv = static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
             return true;
         }
         if (!PPM)
@@ -2276,7 +2295,7 @@ LipoCharger lipoCharger;
 
 /// T-Deck Max: the LipoCharger is the only source that can report a failed voltage read, so it is
 /// the only one that needs the single-sample path.
-#ifdef T_DECK_MAX
+#if defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM
 meshtastic::OptionalBool Power::sampleLipoBattVoltage(uint16_t &mv)
 {
     if (batteryLevel != &lipoCharger)
@@ -2314,6 +2333,14 @@ bool Power::lipoChargerInit()
 }
 
 void Power::lipoChargerRetry() {}
+#endif
+
+#if defined(PIO_UNIT_TESTING) && !(defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM)
+meshtastic::OptionalBool Power::sampleLipoBattVoltage(uint16_t &mv)
+{
+    (void)mv;
+    return OptUnknown;
+}
 #endif
 
 #ifdef HELTEC_MESH_SOLAR
