@@ -4,14 +4,18 @@
 
 #pragma once
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
-#include "BaseTelemetryModule.h"
+#include "ScheduledTelemetryModule.h"
+
+#ifndef HEALTH_TELEMETRY_HISTORY_SIZE
+#define HEALTH_TELEMETRY_HISTORY_SIZE 8
+#endif
 #include "NodeDB.h"
 #include "ProtobufModule.h"
 #include <OLEDDisplay.h>
 #include <OLEDDisplayUi.h>
 
 class HealthTelemetryModule : private concurrency::OSThread,
-                              public BaseTelemetryModule,
+                              public ScheduledTelemetryModule<HealthTelemetryModule, meshtastic_HealthMetrics>,
                               public ProtobufModule<meshtastic_Telemetry>
 {
     CallbackObserver<HealthTelemetryModule, const meshtastic::Status *> nodeStatusObserver =
@@ -25,6 +29,10 @@ class HealthTelemetryModule : private concurrency::OSThread,
         lastMeasurementPacket = nullptr;
         nodeStatusObserver.observe(&nodeStatus->onNewStatus);
         setIntervalFromNow(10 * 1000);
+        openHistory();
+        if (history)
+            seedLatestFromHistory(); // a request can arrive before the first runOnce()
+        registerForSharedSleep();
     }
 
 #if !HAS_SCREEN
@@ -41,28 +49,37 @@ class HealthTelemetryModule : private concurrency::OSThread,
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *p) override;
     virtual int32_t runOnce() override;
-    uint32_t msUntilNeededAwake() override;
-    bool isTelemetryBusy() override;
-    uint32_t meshIntervalMs() const;
-    uint32_t untilMeshSendMs() const;
     /** Called to get current Health telemetry data
     @return true if it contains valid data
     */
     bool getHealthTelemetry(meshtastic_Telemetry *m);
     virtual meshtastic_MeshPacket *allocReply() override;
-    /**
-     * Send our Telemetry into the mesh
-     */
-    bool sendTelemetry(NodeNum dest = NODENUM_BROADCAST, bool wantReplies = false);
 
   private:
-    bool firstTime = 1;
+    friend class ScheduledTelemetryModule<HealthTelemetryModule, meshtastic_HealthMetrics>;
+    static constexpr const char *TAG = "Health";
+    static constexpr uint16_t TX_HISTORY_KEY = 0x8003;
+    static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_HEALTH;
+    static constexpr bool BATCHES = false; // TelemetryRecord has no health variant: each reading goes out on its own
+    uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.health_update_interval; }
+    uint32_t readIntervalSecs() const { return 0; }
+    uint32_t phoneIntervalSecs() const { return 0; }
+    bool measurementEnabled() const { return moduleConfig.telemetry.health_measurement_enabled; }
+    uint16_t historySlots() const { return HEALTH_TELEMETRY_HISTORY_SIZE; }
+    TelemetryStore<meshtastic_HealthMetrics> *makePersistentStore() { return nullptr; } // reads at the mesh interval: RAM
+    std::forward_list<TelemetrySensor *> &sensorList();
+    static meshtastic_HealthMetrics metricsOf(const meshtastic_Telemetry &m) { return m.variant.health_metrics; }
+    bool readSensors(meshtastic_Telemetry *m) { return getHealthTelemetry(m); }
+    void onNewLatest(const meshtastic_Telemetry &m, bool);
+    void logTelemetry(const meshtastic_Telemetry &m);
+    int32_t disableTelemetry()
+    {
+        measuring = false;
+        unregisterForSharedSleep();
+        return disable();
+    }
+
     meshtastic_MeshPacket *lastMeasurementPacket;
-    uint32_t sendToPhoneIntervalMs = SECONDS_IN_MINUTE * 1000; // Send to phone every minute
-    uint32_t lastSentToPhone = 0;
-    uint32_t lastSleepRequestMs = 0;    // when it last asked to deep sleep, sent or not
-    bool sendAttemptedThisWake = false; // every deep-sleep wake-up is a reboot, so this resets per wake
-    uint32_t sensor_read_error_count = 0;
 };
 
 #endif

@@ -52,6 +52,12 @@ inline void setTelemetryMetrics(meshtastic_Telemetry &t, const meshtastic_PowerM
     t.variant.power_metrics = m;
 }
 
+inline void setTelemetryMetrics(meshtastic_Telemetry &t, const meshtastic_HealthMetrics &m)
+{
+    t.which_variant = meshtastic_Telemetry_health_metrics_tag;
+    t.variant.health_metrics = m;
+}
+
 /// A stored reading as a single Telemetry, the way it goes out when readings are not batched
 template <typename T> meshtastic_Telemetry toTelemetry(const TelemetryReading<T> &reading)
 {

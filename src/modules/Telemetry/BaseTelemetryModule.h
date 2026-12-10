@@ -82,11 +82,6 @@ class BaseTelemetryModule
     /// Another module's grid stamp, for a module (re)starting its grid to read in the same wake-up; 0 = none
     static uint32_t sharedReadAnchorMs(const BaseTelemetryModule *self);
 
-    /// For a module that sends on its own interval (Power, Health) on a power-saving SENSOR: true when its next send is
-    /// due before the modules reading on the shared grid wake the node again, so it sends in this wake-up instead of
-    /// keeping the node awake or waking it on its own. Not once its interval is shorter than their gap.
-    bool sendsWithThisWake(uint32_t untilSendMs, uint32_t intervalMs) const;
-
     /// A module published to the mesh since boot (each deep sleep ends in a reboot): the NodeDB is saved before sleeping
     static void noteSentToMesh() { sentToMeshThisWake = true; }
 

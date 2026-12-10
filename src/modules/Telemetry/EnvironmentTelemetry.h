@@ -121,6 +121,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     static constexpr const char *TAG = "Env";
     static constexpr uint16_t TX_HISTORY_KEY = 0x8002;
     static constexpr TelemetrySleepSlot SLEEP_SLOT = TELEMETRY_SLEEP_SLOT_ENVIRONMENT;
+    static constexpr bool BATCHES = true;
     uint32_t meshIntervalSecs() const { return moduleConfig.telemetry.environment_update_interval; }
     uint32_t readIntervalSecs() const { return moduleConfig.telemetry.environment_telemetry_read_interval; }
     uint32_t phoneIntervalSecs() const { return moduleConfig.telemetry.environment_phone_interval; }
