@@ -43,6 +43,9 @@ class GpioVirtPin : public GpioPin
 {
     friend class GpioBinaryTransformer;
     friend class GpioUnaryTransformer;
+#ifdef PIO_UNIT_TESTING
+    friend class GpioTestShim;
+#endif
 
   public:
     enum PinState { On = true, Off = false, Unset = 2 };
@@ -63,6 +66,10 @@ class GpioVirtPin : public GpioPin
  */
 class GpioTransformer
 {
+#ifdef PIO_UNIT_TESTING
+    friend class GpioTestShim;
+#endif
+
   public:
     /**
      * Update the output pin based on the current state of the input pin.
