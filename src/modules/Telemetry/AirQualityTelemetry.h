@@ -12,6 +12,7 @@
 
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
 #include "NodeDB.h"
+#include "NowCast.h"
 #include "ProtobufModule.h"
 #include "detect/ScanI2C.h"
 #include "detect/ScanI2CConsumer.h"
@@ -72,6 +73,9 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     uint32_t sendToPhoneIntervalMs = SECONDS_IN_MINUTE * 1000; // Send to phone every minute
     // uint32_t sendToPhoneIntervalMs = 1000; // Send to phone every minute
     uint32_t lastSentToPhone = 0;
+
+    // Hourly PM2.5 history for our own sensor, so the screen can show a real AQI. 12 slots.
+    airquality::NowCast pm25NowCast;
 
     // Map for supported sensors to re-scan
     std::map<uint8_t, ScanI2C::DeviceType> supportedSensors;
