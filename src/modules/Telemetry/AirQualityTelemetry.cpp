@@ -25,6 +25,7 @@
 static constexpr uint16_t TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY = 0x8004;
 
 // Sensors
+#include "AirQualityBands.h"
 #include "Sensor/AddI2CSensorTemplate.h"
 #include "Sensor/PMSA003ISensor.h"
 #include "Sensor/SEN5XSensor.h"
@@ -40,6 +41,9 @@ static constexpr uint16_t TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY = 0x8004;
 #endif
 #if __has_include(<Seeed_HM330X.h>)
 #include "Sensor/HM330XSensor.h"
+#endif
+#if __has_include(<SensirionI2CSgp40.h>)
+#include "Sensor/SGP40Sensor.h"
 #endif
 #if ARCH_PORTDUINO
 #include "Sensor/CommandSensor.h"
@@ -84,6 +88,10 @@ void AirQualityTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #if __has_include(<SensirionI2cScd30.h>)
     if (!supportedSensors.count(SCD30_ADDR))
         supportedSensors[SCD30_ADDR] = ScanI2C::DeviceType::SCD30;
+#endif
+#if __has_include(<SensirionI2CSgp40.h>)
+    if (!supportedSensors.count(SGP40_ADDR))
+        supportedSensors[SGP40_ADDR] = ScanI2C::DeviceType::SGP40;
 #endif
 
     if (!firstTime) {
@@ -138,6 +146,11 @@ void AirQualityTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #if __has_include(<Seeed_HM330X.h>)
     addSensor<HM330XSensor>(i2cScanner, ScanI2C::DeviceType::HM330X);
 #endif
+    // Added last so it is read first and a co-present SEN5x, whose VOC engine has real on-chip
+    // RH/T compensation, overwrites pm_voc_idx.
+#if __has_include(<SensirionI2CSgp40.h>)
+    addSensor<SGP40Sensor>(i2cScanner, ScanI2C::DeviceType::SGP40);
+#endif
 }
 
 int32_t AirQualityTelemetryModule::runOnce()
@@ -189,6 +202,15 @@ int32_t AirQualityTelemetryModule::runOnce()
             return disable();
         }
 
+        // Tick sensors that run their own sampling cadence, as EnvironmentTelemetry does. A
+        // sensor that does not override runOnce() returns INT32_MAX, so this is a no-op for all
+        // the others.
+        for (TelemetrySensor *sensor : sensors) {
+            uint32_t sensorDelay = (uint32_t)sensor->runOnce();
+            if (sensorDelay < result)
+                result = sensorDelay;
+        }
+
         uint32_t telemetryIntervalMs = Default::getConfiguredOrDefaultMsScaled(
             moduleConfig.telemetry.air_quality_interval, default_telemetry_broadcast_interval_secs, numOnlineNodes);
 
@@ -199,7 +221,7 @@ int32_t AirQualityTelemetryModule::runOnce()
             airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
             airTime->isTxAllowedAirUtil();
 
-        bool phoneAllowed = service->isToPhoneQueueEmpty();
+        bool phoneAllowed = service->hasToPhoneRoomForTelemetry();
 
         // Wake up the sensor in either one of these conditions:
         // - We can publish the data on the mesh shortly
@@ -338,26 +360,50 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
         return;
     }
 
-    // Same String(float) stack-overflow guard as EnvironmentTelemetry: form_formaldehyde is the only
-    // float rendered here, and its raw bytes are unvalidated on decode.
+    // Same String(float) stack-overflow guard as EnvironmentTelemetry: these are the floats
+    // rendered here, and their raw bytes are unvalidated on decode.
     telemetry.variant.air_quality_metrics.form_formaldehyde =
         UnitConversions::displaySafeFloat(telemetry.variant.air_quality_metrics.form_formaldehyde);
+    telemetry.variant.air_quality_metrics.pm_voc_idx =
+        UnitConversions::displaySafeFloat(telemetry.variant.air_quality_metrics.pm_voc_idx);
+    telemetry.variant.air_quality_metrics.pm_nox_idx =
+        UnitConversions::displaySafeFloat(telemetry.variant.air_quality_metrics.pm_nox_idx);
 
     const auto &m = telemetry.variant.air_quality_metrics;
 
     // === Collect sensor readings as label strings (no icons) ===
     std::vector<String> entries;
 
+    // Units only where there is room: on a 128px screen "PM2.5: 27ug/m3" is wider than a column.
+    const bool roomy = graphics::currentResolution == graphics::ScreenResolution::High;
+    const String ug = roomy ? "ug/m3" : "";
+
     if (m.has_pm10_standard)
-        entries.push_back("PM1: " + String(m.pm10_standard) + "ug/m3");
+        entries.push_back("PM1: " + String(m.pm10_standard) + ug);
     if (m.has_pm25_standard)
-        entries.push_back("PM2.5: " + String(m.pm25_standard) + "ug/m3");
+        entries.push_back("PM2.5: " + String(m.pm25_standard) + ug);
     if (m.has_pm100_standard)
-        entries.push_back("PM10: " + String(m.pm100_standard) + "ug/m3");
+        entries.push_back("PM10: " + String(m.pm100_standard) + ug);
     if (m.has_co2)
-        entries.push_back("CO2: " + String(m.co2) + "ppm");
+        entries.push_back("CO2: " + String(m.co2) + (roomy ? "ppm" : ""));
     if (m.has_form_formaldehyde)
-        entries.push_back("HCHO: " + String(m.form_formaldehyde) + "ppb");
+        entries.push_back("HCHO: " + String(m.form_formaldehyde) + (roomy ? "ppb" : ""));
+    if (m.has_pm_voc_idx) {
+        const uint16_t voc = airquality::indexFromFloat(m.pm_voc_idx);
+        String vocStr = "VOC: " + String(voc);
+        // Band word only where there is room; 100 is the device's own baseline and is left bare.
+        if (graphics::currentResolution == graphics::ScreenResolution::High) {
+            if (const char *band = airquality::vocBandLabel(airquality::vocBand(voc))) {
+                String withBand = vocStr + " (" + String(band) + ")";
+                if (display->getStringWidth(withBand) < SCREEN_WIDTH / 2) // must fit one column
+                    vocStr = withBand;
+            }
+        }
+        entries.push_back(vocStr);
+    }
+    // No band for NOx: its baseline is 1, not 100, and Sensirion publishes nothing to band it with.
+    if (m.has_pm_nox_idx)
+        entries.push_back("NOx: " + String(airquality::indexFromFloat(m.pm_nox_idx)));
 
     // The render list is the gate: a field that draws can never report "No Telemetry".
     if (entries.empty()) {
@@ -376,8 +422,9 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     String leftStr = String(sender) + " (" + agoStr + ")";
     display->drawString(x, currentY, leftStr); // Left side: who and when
 
-    // === Show first available metric on top-right of first line ===
-    if (!entries.empty()) {
+    // === Show first available metric on top-right of first line, if it clears the sender ===
+    const int gap = 4;
+    if (!entries.empty() && display->getStringWidth(leftStr) + gap + display->getStringWidth(entries.front()) <= SCREEN_WIDTH) {
         String valueStr = entries.front();
         int rightX = SCREEN_WIDTH - display->getStringWidth(valueStr);
         display->drawString(rightX, currentY, valueStr);
@@ -387,17 +434,17 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     // === Advance to next line for remaining telemetry entries ===
     currentY += rowHeight;
 
-    // === Draw remaining entries in 2-column format (left and right) ===
-    for (size_t i = 0; i < entries.size(); i += 2) {
-        // Left column
+    // === Draw remaining entries two to a row, or one to a row when a pair would overlap ===
+    for (size_t i = 0; i < entries.size();) {
         display->drawString(x, currentY, entries[i]);
-
-        // Right column if it exists
-        if (i + 1 < entries.size()) {
-            int rightX = SCREEN_WIDTH / 2;
+        const int rightX = SCREEN_WIDTH / 2;
+        if (i + 1 < entries.size() && display->getStringWidth(entries[i]) + gap <= rightX &&
+            rightX + display->getStringWidth(entries[i + 1]) <= SCREEN_WIDTH) {
             display->drawString(rightX, currentY, entries[i + 1]);
+            i += 2;
+        } else {
+            i += 1;
         }
-
         currentY += rowHeight;
     }
     graphics::drawCommonFooter(display, x, y);
@@ -423,6 +470,9 @@ bool AirQualityTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPack
         if (t->variant.air_quality_metrics.has_form_formaldehyde)
             LOG_INFO("HCHO=%.2f, HCHO_T=%.2f, HCHO_H=%.2f", t->variant.air_quality_metrics.form_formaldehyde,
                      t->variant.air_quality_metrics.form_temperature, t->variant.air_quality_metrics.form_humidity);
+
+        if (t->variant.air_quality_metrics.has_pm_voc_idx || t->variant.air_quality_metrics.has_pm_nox_idx)
+            LOG_INFO("VOC=%.0f, NOx=%.0f", t->variant.air_quality_metrics.pm_voc_idx, t->variant.air_quality_metrics.pm_nox_idx);
 #endif
         // release previous packet before occupying a new spot
         if (lastMeasurementPacket != nullptr)
@@ -525,6 +575,13 @@ bool AirQualityTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
         if (hasAnyHCHO) {
             LOG_INFO("Send: hcho=%.2f, hcho_t=%.2f, hcho_rh=%.2f", m.variant.air_quality_metrics.form_formaldehyde,
                      m.variant.air_quality_metrics.form_temperature, m.variant.air_quality_metrics.form_humidity);
+        }
+
+        bool hasAnyGasIdx = m.variant.air_quality_metrics.has_pm_voc_idx || m.variant.air_quality_metrics.has_pm_nox_idx;
+
+        if (hasAnyGasIdx) {
+            LOG_INFO("Send: voc_idx=%.0f, nox_idx=%.0f", m.variant.air_quality_metrics.pm_voc_idx,
+                     m.variant.air_quality_metrics.pm_nox_idx);
         }
 
         meshtastic_MeshPacket *p = allocDataProtobuf(m);

@@ -471,6 +471,22 @@ void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFro
     routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
 }
 
+void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err)
+{
+    for (const auto &answered : undecodableAnswered) {
+        if (answered.from == p->from && answered.id == p->id)
+            return; // a later copy of a frame already answered
+    }
+    undecodableAnswered[undecodableAnswerNext] = {p->from, p->id};
+    undecodableAnswerNext = (undecodableAnswerNext + 1) % undecodableAnswerCapacity;
+
+    if (err == meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY)
+        LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
+    else
+        LOG_INFO("PKI packet from 0x%08x does not decrypt with the key we hold, send NO_CHANNEL", p->from);
+    sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p));
+}
+
 void Router::abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p)
 {
     LOG_ERROR("Error=%d, return NAK and drop packet", err);
@@ -916,6 +932,14 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
             LOG_WARN("Decryptable packet failed decoding, relay opaquely");
             return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
         }
+        // The sender's key is missing rather than wrong: no retransmission can decode before it sends a NodeInfo, so it is
+        // told.
+        if (wantsUnknownPublicKeyAnswer(p))
+            return RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY;
+        // A key we hold that does not decrypt is stale on one side. No retransmission decodes either, so the sender is
+        // told instead of retrying until it gives up.
+        if (wantsStaleKeyAnswer(p))
+            return RoutingAuthVerdict::NAK_NO_CHANNEL;
         LOG_WARN("Decryptable packet failed decoding, drop");
         return RoutingAuthVerdict::REJECT;
     }
@@ -1240,6 +1264,49 @@ static bool signedDataFits(meshtastic_Data *d)
     return sized && encodedSize + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN;
 }
 #endif
+
+#if !(MESHTASTIC_EXCLUDE_PKI)
+/** An encrypted unicast to us on channel 0, large enough to be PKI: the frames the decryptor tries the sender's key on. */
+static bool isPkiToUs(const meshtastic_MeshPacket *p)
+{
+    return p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag && p->channel == 0 && isToUs(p) && !isFromUs(p) &&
+           !isBroadcast(p->to) && p->encrypted.size > MESHTASTIC_PKC_OVERHEAD;
+}
+
+/** The decryptor's own lookup (hot, warm and key-proven cold tier). */
+static bool holdKeyForDecrypt(NodeNum n)
+{
+    meshtastic_NodeInfoLite_public_key_t key = {0, {0}};
+    return nodeDB->copyPublicKeyForDecrypt(n, key);
+}
+#endif
+
+bool isPkiFromUnknownKey(const meshtastic_MeshPacket *p)
+{
+#if !(MESHTASTIC_EXCLUDE_PKI)
+    return isPkiToUs(p) && !holdKeyForDecrypt(p->from);
+#else
+    return false;
+#endif
+}
+
+bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p)
+{
+    if (!p->want_ack || !isPkiFromUnknownKey(p))
+        return false; // nobody is waiting for the answer
+    // RoutingModule::handleReceivedProtobuf() screened frames before sniffReceived() answered one; the gate answers earlier.
+    return !(owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed);
+}
+
+bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
+{
+#if !(MESHTASTIC_EXCLUDE_PKI)
+    // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale.
+    return p->want_ack && !owner.is_licensed && isPkiToUs(p) && holdKeyForDecrypt(p->from);
+#else
+    return false;
+#endif
+}
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
 bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
@@ -1875,6 +1942,13 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
     // an unknown channel passes as opaque traffic and retains the existing relay behavior.
     const auto authVerdict = passesRoutingAuthGate(p);
     if (authVerdict == RoutingAuthVerdict::REJECT) {
+        packetPool.release(p);
+        return;
+    }
+    if (authVerdict == RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY || authVerdict == RoutingAuthVerdict::NAK_NO_CHANNEL) {
+        // Answered here because sniffReceived() never sees a frame the gate rejects.
+        nakUndecodable(p, authVerdict == RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY ? meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY
+                                                                                : meshtastic_Routing_Error_NO_CHANNEL);
         packetPool.release(p);
         return;
     }
