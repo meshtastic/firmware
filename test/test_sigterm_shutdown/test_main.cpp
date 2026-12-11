@@ -4,12 +4,15 @@
 // Why: systemctl stop and restart send SIGTERM. With no handler the kernel ended meshtasticd on the
 // spot, so nothing saved on the way out and no atexit hook ran - NodeDB changes since the last save,
 // queued module writes and open databases were all cut off. The handler may only set a flag (it runs
-// in signal context); the main loop takes the flag and leaves as an admin shutdown does. A second
-// SIGTERM must still kill outright, so a shutdown that hangs can be ended without SIGKILL.
+// in signal context); the main loop takes the flag and leaves as an admin shutdown does. One systemctl
+// stop can deliver SIGTERM twice within milliseconds (systemd signals the main PID and then the whole
+// cgroup, and meshtasticd-start.sh keeps a shell as the main PID), seen on a Debian 12 Pi under strace.
+// A repeat must therefore change nothing; a shutdown that hangs is ended by systemd's SIGKILL.
 //
 // Regressions guarded: SIGTERM killing the process instead of being deferred; the request seen more
 // than once, re-arming the shutdown each loop; a request reported with no signal sent; a second
-// SIGTERM swallowed, leaving a stuck daemon that only SIGKILL can end.
+// SIGTERM killing outright, which skipped the clean shutdown on every systemctl stop of the first
+// version of this handler.
 //
 // Each case runs in a forked child, because the disposition and the taken flag are process-wide and
 // one-way.
@@ -54,12 +57,15 @@ static int noRequestWithoutASignal()
     return takeTerminationRequest() ? 12 : 0;
 }
 
-static int secondSigtermKills()
+static int repeatedSigtermIsOneRequest()
 {
     installTerminationHandler();
     raise(SIGTERM);
-    raise(SIGTERM);
-    return 13; // only reached if the second signal was swallowed
+    raise(SIGTERM); // the cgroup's copy, before the main loop has run
+    if (!takeTerminationRequest())
+        return 13;
+    raise(SIGTERM); // and one arriving after the shutdown has started
+    return takeTerminationRequest() ? 14 : 0;
 }
 
 void setUp(void) {}
@@ -79,11 +85,11 @@ void test_no_request_without_a_signal(void)
     TEST_ASSERT_EQUAL_INT(0, WEXITSTATUS(status));
 }
 
-void test_second_sigterm_kills_outright(void)
+void test_repeated_sigterm_is_one_request_and_never_kills(void)
 {
-    const int status = runInChild(secondSigtermKills);
-    TEST_ASSERT_TRUE_MESSAGE(WIFSIGNALED(status), "second SIGTERM was swallowed");
-    TEST_ASSERT_EQUAL_INT(SIGTERM, WTERMSIG(status));
+    const int status = runInChild(repeatedSigtermIsOneRequest);
+    TEST_ASSERT_TRUE_MESSAGE(WIFEXITED(status), "a repeated SIGTERM killed the process, skipping the clean shutdown");
+    TEST_ASSERT_EQUAL_INT(0, WEXITSTATUS(status));
 }
 
 #else
@@ -100,7 +106,7 @@ void setup()
 #if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
     RUN_TEST(test_sigterm_is_deferred_and_taken_once);
     RUN_TEST(test_no_request_without_a_signal);
-    RUN_TEST(test_second_sigterm_kills_outright);
+    RUN_TEST(test_repeated_sigterm_is_one_request_and_never_kills);
 #endif
     exit(UNITY_END());
 }
