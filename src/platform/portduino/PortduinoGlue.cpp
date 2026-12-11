@@ -494,13 +494,11 @@ static std::atomic<bool> terminationRequested{false};
 static_assert(std::atomic<bool>::is_always_lock_free, "a signal handler may only touch lock-free atomics");
 static bool terminationTaken = false; // main loop only
 
-// Signal context: only set the flag. A second SIGTERM restores the default action and dies.
-static void onTerminationSignal(int sig)
+// Signal context: only set the flag. Repeats are ignored: systemd signals the unit's main PID and its cgroup, so one
+// stop can deliver two SIGTERMs. A hung shutdown is left to systemd's SIGKILL after TimeoutStopSec.
+static void onTerminationSignal(int)
 {
-    if (terminationRequested.exchange(true)) {
-        signal(sig, SIG_DFL);
-        raise(sig);
-    }
+    terminationRequested.store(true);
 }
 
 void installTerminationHandler()
