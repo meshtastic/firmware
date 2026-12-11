@@ -49,6 +49,7 @@
 #if HAS_HOST_POWEROFF
 #include "platform/portduino/LinuxPower.h"
 #endif
+#include "platform/portduino/PortduinoGlue.h"
 #endif
 
 #ifdef HAS_ADS1115
@@ -1032,6 +1033,14 @@ bool Power::setup()
 
 void Power::powerCommandsCheck()
 {
+#if defined(ARCH_PORTDUINO) && !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+    // SIGTERM leaves like an admin shutdown, so NodeDB is saved and atexit hooks run on the way out.
+    if (takeTerminationRequest()) {
+        LOG_INFO("SIGTERM received, shutting down");
+        rebootAtMsec = 0; // reboot() execs in place, so a reboot due in this pass would swallow the stop
+        shutdownAtMsec = Time::skipZero(Time::getMillis());
+    }
+#endif
     // 0 means "not scheduled" for both, and reads as long expired - test it first.
     if (rebootAtMsec && Throttle::deadlinePassed(rebootAtMsec)) {
         LOG_INFO("Rebooting");

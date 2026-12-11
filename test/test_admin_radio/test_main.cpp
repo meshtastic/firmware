@@ -59,6 +59,23 @@ class MockMeshService : public MeshService
 
 static MockMeshService *mockMeshService;
 
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+#include "PowerMon.h"
+#include "gps/GPS.h"
+
+// GPS's constructor is private; GPS.h befriends this name for the native tests. enablePin is what createGps() would bind;
+// setPowerState() writes through it.
+class GpsTestShim : public GPS
+{
+  public:
+    GpsTestShim() { enablePin = &pin; }
+
+  private:
+    GpioVirtPin pin;
+};
+static bool installedPowerMon = false; // setPowerState() also reports through powerMon, which boot normally creates
+#endif
+
 // -----------------------------------------------------------------------
 // getRegion() tests
 // -----------------------------------------------------------------------
@@ -1184,6 +1201,60 @@ static void test_handleSetConfig_persistsUnlicensedFirstRegionIdentity()
     TEST_ASSERT_EQUAL_UINT32(crc32Buffer(config.security.public_key.bytes, config.security.public_key.size),
                              nodeDB->getNodeNum());
 }
+
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+// Puts the node on oldRegion with a GPS that is installed but disabled, saves a LoRa config for newRegion/newPreset through
+// handleSetConfig, and returns whether the GPS came back on. A disabled GPS is what both the unset-region hold and a failed
+// boot probe leave behind, so the save cannot tell them apart except by the old region.
+static bool gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode oldRegion,
+                                    meshtastic_Config_LoRaConfig_RegionCode newRegion,
+                                    meshtastic_Config_LoRaConfig_ModemPreset newPreset)
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = oldRegion;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    initRegion();
+
+    if (!powerMon) {
+        powerMonInit();
+        installedPowerMon = true;
+    }
+    gps.reset(new GpsTestShim());
+    gps->disable();
+    TEST_ASSERT_FALSE_MESSAGE(gps->isEnabled(), "precondition: the GPS starts disabled");
+
+    testAdmin->deferSaves();
+    testAdmin->handleSetConfig(makeLoraSetConfig(newRegion, true, newPreset), false);
+    return gps->isEnabled();
+}
+
+// Under test: the GPS re-enable in AdminModule::handleSetConfig's LoRa branch.
+// Why: a LoRa save may bring back the GPS that an unset region held off, but a GPS that the boot probe gave up on is
+// disabled too, and re-enabling it re-runs the probe, which busy-waits in the main loop and starves the radio thread.
+// Regression guarded: every LoRa save, preset changes included, re-enabled a disabled GPS.
+static void test_handleSetConfig_firstRegionBringsBackTheGps()
+{
+    TEST_ASSERT_TRUE(gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode_UNSET,
+                                             meshtastic_Config_LoRaConfig_RegionCode_US,
+                                             meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST));
+}
+
+static void test_handleSetConfig_presetChangeLeavesADisabledGpsOff()
+{
+    TEST_ASSERT_FALSE(gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST));
+}
+
+static void test_handleSetConfig_regionChangeLeavesADisabledGpsOff()
+{
+    TEST_ASSERT_FALSE(gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_RegionCode_EU_868,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST));
+}
+#endif
 
 static void test_handleSetConfig_fromOthers_invalidPresetRejected()
 {
@@ -2618,6 +2689,14 @@ void setUp(void)
 }
 void tearDown(void)
 {
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+    gps.reset();
+    if (installedPowerMon) {
+        delete powerMon;
+        powerMon = nullptr;
+        installedPowerMon = false;
+    }
+#endif
     restoreAdminRadioGlobals();
     service = nullptr;
     delete mockMeshService;
@@ -2651,6 +2730,11 @@ void setup()
     RUN_TEST(test_pkcAdminBackupPreferencesReply_encodes);
     RUN_TEST(test_handleSetConfig_persistsLicensedFirstRegionIdentity);
     RUN_TEST(test_handleSetConfig_persistsUnlicensedFirstRegionIdentity);
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+    RUN_TEST(test_handleSetConfig_firstRegionBringsBackTheGps);
+    RUN_TEST(test_handleSetConfig_presetChangeLeavesADisabledGpsOff);
+    RUN_TEST(test_handleSetConfig_regionChangeLeavesADisabledGpsOff);
+#endif
     RUN_TEST(test_bootDefense_sanitizesStaleLicensedChannelsOnce);
     RUN_TEST(test_restorePreferences_sanitizesLicensedBackupBeforeReturn);
     RUN_TEST(test_getRegion_returnsCorrectRegion_US);

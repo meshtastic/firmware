@@ -694,6 +694,12 @@ bool MeshService::isToPhoneQueueEmpty()
     return toPhoneQueue.isEmpty();
 }
 
+bool MeshService::hasToPhoneRoomForTelemetry()
+{
+    // The last free slot stays for mesh traffic, for queues no larger than the cap (Portduino's MaxMessageQueue)
+    return toPhoneQueue.numUsed() < TOPHONE_TELEMETRY_MAX_QUEUED && toPhoneQueue.numFree() > 1;
+}
+
 uint32_t MeshService::GetTimeSinceMeshPacket(const meshtastic_MeshPacket *mp)
 {
     // rx_time may be an uptime-seconds placeholder while has_rx_time is false - don't age it as

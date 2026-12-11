@@ -240,6 +240,13 @@ class MeshService
 
     bool isToPhoneQueueEmpty();
 
+    /// Most packets waiting for the phone that still let a client-only telemetry reading in
+    static constexpr int TOPHONE_TELEMETRY_MAX_QUEUED = 3;
+
+    /// Room for a client-only telemetry reading: modules whose timers line up still get through, and a node with no
+    /// client keeps no more than a few of its own readings queued, leaving the rest for received mesh traffic
+    bool hasToPhoneRoomForTelemetry();
+
     ErrorCode sendQueueStatusToPhone(const meshtastic_QueueStatus &qs, ErrorCode res, uint32_t mesh_packet_id);
 
     /// Seconds since the packet arrived, or SINCE_UNKNOWN if it carries no trustworthy rx_time.
