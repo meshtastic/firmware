@@ -102,4 +102,62 @@ float NowCast::concentration(uint32_t epochSec) const
     return den > 0.0f ? num / den : NAN;
 }
 
+void NowCastSet::reset()
+{
+    for (uint8_t i = 0; i < kNodes; i++) {
+        slots[i].node = 0;
+        slots[i].lastEpoch = 0;
+        slots[i].used = false;
+        slots[i].history.reset();
+    }
+}
+
+void NowCastSet::add(uint32_t node, uint32_t epochSec, float ugm3)
+{
+    if (epochSec == 0 || std::isnan(ugm3) || ugm3 < 0.0f)
+        return;
+
+    int8_t slot = -1;
+    for (uint8_t i = 0; i < kNodes; i++) {
+        if (slots[i].used && slots[i].node == node) {
+            slot = static_cast<int8_t>(i);
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (uint8_t i = 0; i < kNodes; i++) {
+            if (!slots[i].used) {
+                slot = static_cast<int8_t>(i);
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (uint8_t i = 1; i < kNodes; i++) {
+            if (slots[i].lastEpoch < slots[slot].lastEpoch)
+                slot = static_cast<int8_t>(i);
+        }
+    }
+
+    if (!slots[slot].used || slots[slot].node != node) {
+        slots[slot].used = true;
+        slots[slot].node = node;
+        slots[slot].lastEpoch = 0;
+        slots[slot].history.reset();
+    }
+    if (epochSec > slots[slot].lastEpoch)
+        slots[slot].lastEpoch = epochSec;
+    slots[slot].history.add(epochSec, ugm3);
+}
+
+float NowCastSet::concentration(uint32_t node, uint32_t epochSec) const
+{
+    for (uint8_t i = 0; i < kNodes; i++) {
+        if (slots[i].used && slots[i].node == node)
+            return slots[i].history.concentration(epochSec);
+    }
+    return NAN;
+}
+
 } // namespace airquality

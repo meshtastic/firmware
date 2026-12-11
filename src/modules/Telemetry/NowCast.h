@@ -34,4 +34,26 @@ class NowCast
     bool seeded = false;
 };
 
+// NowCast history for the handful of nodes that actually report PM2.5. A mesh can hold hundreds
+// of nodes and almost none carry a particulate sensor, so this is a fixed set with
+// least-recently-heard eviction rather than a per-node allocation.
+class NowCastSet
+{
+  public:
+    static constexpr uint8_t kNodes = 4;
+
+    void add(uint32_t node, uint32_t epochSec, float ugm3);
+    float concentration(uint32_t node, uint32_t epochSec) const;
+    void reset();
+
+  private:
+    struct Slot {
+        uint32_t node = 0;
+        uint32_t lastEpoch = 0;
+        bool used = false;
+        NowCast history;
+    };
+    Slot slots[kNodes];
+};
+
 } // namespace airquality

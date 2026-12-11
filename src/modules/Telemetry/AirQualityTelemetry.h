@@ -74,8 +74,9 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     // uint32_t sendToPhoneIntervalMs = 1000; // Send to phone every minute
     uint32_t lastSentToPhone = 0;
 
-    // Hourly PM2.5 history for our own sensor, so the screen can show a real AQI. 12 slots.
-    airquality::NowCast pm25NowCast;
+    // Hourly PM2.5 history per reporting node, so the screen can show a real AQI for whichever
+    // node sent the packet it is drawing.
+    airquality::NowCastSet pm25History;
 
     // Map for supported sensors to re-scan
     std::map<uint8_t, ScanI2C::DeviceType> supportedSensors;

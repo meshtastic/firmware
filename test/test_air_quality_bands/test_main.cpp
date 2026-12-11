@@ -277,6 +277,56 @@ void test_nowcast_averages_samples_inside_one_hour()
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 20.0f, nc.concentration(kHourAligned + 3600u));
 }
 
+void feedHours(NowCastSet &set, uint32_t node, uint32_t startEpoch, uint8_t hours, float ugm3)
+{
+    for (uint8_t h = 0; h < hours; h++)
+        set.add(node, startEpoch + h * 3600u, ugm3);
+}
+
+void test_nowcast_set_keeps_reporting_nodes_apart()
+{
+    NowCastSet set;
+    feedHours(set, 0xA, kHourAligned, 3, 10.0f);
+    feedHours(set, 0xB, kHourAligned, 3, 50.0f);
+    const uint32_t now = kHourAligned + 2u * 3600u;
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 10.0f, set.concentration(0xA, now));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, set.concentration(0xB, now));
+    TEST_ASSERT_FLOAT_IS_NAN(set.concentration(0xC, now)); // never heard from
+}
+
+void test_nowcast_set_turns_a_two_minute_cadence_into_hourly_means()
+{
+    // 30 samples an hour is what makes the hourly term a mean rather than one instant, and it is
+    // roughly the cadence a node must report at to keep the sufficiency gate satisfied.
+    NowCastSet set;
+    for (uint32_t i = 0; i < 3u * 30u; i++)
+        set.add(7u, kHourAligned + i * 120u, (i % 2) ? 30.0f : 10.0f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 20.0f, set.concentration(7u, kHourAligned + 2u * 3600u));
+}
+
+void test_nowcast_set_evicts_the_node_heard_from_least_recently()
+{
+    NowCastSet set;
+    const uint32_t now = kHourAligned + 2u * 3600u;
+    for (uint8_t i = 0; i < NowCastSet::kNodes; i++)
+        feedHours(set, 100u + i, kHourAligned + i * 60u, 3, 10.0f);
+    TEST_ASSERT_FLOAT_IS_NOT_NAN(set.concentration(100u, now));
+
+    feedHours(set, 999u, kHourAligned + 10u * 60u, 3, 10.0f);
+    TEST_ASSERT_FLOAT_IS_NAN(set.concentration(100u, now));
+    TEST_ASSERT_FLOAT_IS_NOT_NAN(set.concentration(999u, now));
+    TEST_ASSERT_FLOAT_IS_NOT_NAN(set.concentration(100u + NowCastSet::kNodes - 1u, now));
+}
+
+void test_nowcast_set_does_not_hand_a_new_node_the_evicted_history()
+{
+    NowCastSet set;
+    for (uint8_t i = 0; i < NowCastSet::kNodes; i++)
+        feedHours(set, 200u + i, kHourAligned + i * 60u, 3, 500.0f);
+    set.add(777u, kHourAligned + 2u * 3600u, 5.0f); // one sample into a recycled slot
+    TEST_ASSERT_FLOAT_IS_NAN(set.concentration(777u, kHourAligned + 2u * 3600u));
+}
+
 } // namespace
 
 void setup()
@@ -311,6 +361,10 @@ void setup()
     RUN_TEST(test_nowcast_refuses_without_two_of_the_three_recent_hours);
     RUN_TEST(test_nowcast_ages_out_and_ignores_bad_samples);
     RUN_TEST(test_nowcast_averages_samples_inside_one_hour);
+    RUN_TEST(test_nowcast_set_keeps_reporting_nodes_apart);
+    RUN_TEST(test_nowcast_set_turns_a_two_minute_cadence_into_hourly_means);
+    RUN_TEST(test_nowcast_set_evicts_the_node_heard_from_least_recently);
+    RUN_TEST(test_nowcast_set_does_not_hand_a_new_node_the_evicted_history);
 
     exit(UNITY_END());
 }

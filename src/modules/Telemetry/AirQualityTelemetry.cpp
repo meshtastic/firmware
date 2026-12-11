@@ -401,19 +401,18 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     if (m.has_pm_nox_idx)
         entries.push_back("NOx: " + String(airquality::indexFromFloat(m.pm_nox_idx)));
 
-    // Only our own node has the hourly history a NowCast needs, so a remote node's packet
-    // gets its raw numbers and no index. Appended last so existing slots do not reshuffle.
-    if (isFromUs(lastMeasurementPacket)) {
-        const int16_t aqi = airquality::aqiFromPm25(pm25NowCast.concentration(getValidTime(RTCQualityDevice)));
-        if (aqi != airquality::kAqiUnavailable) {
-            String aqiStr = "AQI: " + String(aqi);
-            if (graphics::currentResolution == graphics::ScreenResolution::High) {
-                String withBand = aqiStr + " (" + String(airquality::aqiBandLabelShort(airquality::aqiBand(aqi))) + ")";
-                if (display->getStringWidth(withBand) < SCREEN_WIDTH / 2)
-                    aqiStr = withBand;
-            }
-            entries.push_back(aqiStr);
+    // Any node that reports often enough earns an AQI, our own included: the NowCast's own
+    // data-sufficiency gate decides that. Appended last so existing slots do not reshuffle.
+    const int16_t aqi =
+        airquality::aqiFromPm25(pm25History.concentration(getFrom(lastMeasurementPacket), getValidTime(RTCQualityDevice)));
+    if (aqi != airquality::kAqiUnavailable) {
+        String aqiStr = "AQI: " + String(aqi);
+        if (graphics::currentResolution == graphics::ScreenResolution::High) {
+            String withBand = aqiStr + " (" + String(airquality::aqiBandLabelShort(airquality::aqiBand(aqi))) + ")";
+            if (display->getStringWidth(withBand) < SCREEN_WIDTH / 2)
+                aqiStr = withBand;
         }
+        entries.push_back(aqiStr);
     }
 
     // The render list is the gate: a field that draws can never report "No Telemetry".
@@ -484,6 +483,14 @@ bool AirQualityTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPack
         if (t->variant.air_quality_metrics.has_pm_voc_idx || t->variant.air_quality_metrics.has_pm_nox_idx)
             LOG_INFO("VOC=%.0f, NOx=%.0f", t->variant.air_quality_metrics.pm_voc_idx, t->variant.air_quality_metrics.pm_nox_idx);
 #endif
+        // Bucket by our own clock, not the sender's: concentration() is asked with our clock, and
+        // a peer with a bad RTC would otherwise drop its samples into the wrong hours.
+        if (t->variant.air_quality_metrics.has_pm25_standard) {
+            const uint32_t now = getValidTime(RTCQualityDevice);
+            if (now)
+                pm25History.add(getFrom(&mp), now, (float)t->variant.air_quality_metrics.pm25_standard);
+        }
+
         // release previous packet before occupying a new spot
         if (lastMeasurementPacket != nullptr)
             packetPool.release(lastMeasurementPacket);
@@ -518,7 +525,7 @@ bool AirQualityTelemetryModule::getAirQualityTelemetry(meshtastic_Telemetry *m)
     if (valid && hasSensor && m->variant.air_quality_metrics.has_pm25_standard) {
         const uint32_t now = getValidTime(RTCQualityDevice);
         if (now)
-            pm25NowCast.add(now, (float)m->variant.air_quality_metrics.pm25_standard);
+            pm25History.add(nodeDB->getNodeNum(), now, (float)m->variant.air_quality_metrics.pm25_standard);
     }
 
     return valid && hasSensor;
