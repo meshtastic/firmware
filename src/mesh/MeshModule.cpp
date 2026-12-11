@@ -7,6 +7,7 @@
 #include "modules/RoutingModule.h"
 #include <algorithm>
 #include <assert.h>
+#include <cstring>
 
 std::vector<MeshModule *> *MeshModule::modules;
 
@@ -295,6 +296,17 @@ void setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
     if (p->priority == meshtastic_MeshPacket_Priority_UNSET)
         p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
     p->decoded.request_id = to.id;
+}
+
+bool MeshModule::isLoaded(const char *moduleName)
+{
+    if (!modules)
+        return false;
+    for (auto *m : *modules) {
+        if (m->name && strcmp(m->name, moduleName) == 0)
+            return true;
+    }
+    return false;
 }
 
 std::vector<MeshModule *> MeshModule::GetMeshModulesWithUIFrames(int startIndex)

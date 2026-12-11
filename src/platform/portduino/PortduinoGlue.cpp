@@ -41,6 +41,7 @@
 #endif
 #if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
 // execCommand(): spawn a shell with a deadline and kill its process group on timeout.
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -487,6 +488,37 @@ static void refusePeripheralConflicts()
 }
 #endif
 
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+// Atomic, not volatile: the kernel may run the handler on any thread while the main loop reads the flag.
+static std::atomic<bool> terminationRequested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "a signal handler may only touch lock-free atomics");
+static bool terminationTaken = false; // main loop only
+
+// Signal context: only set the flag. Repeats are ignored: systemd signals the unit's main PID and its cgroup, so one
+// stop can deliver two SIGTERMs. A hung shutdown is left to systemd's SIGKILL after TimeoutStopSec.
+static void onTerminationSignal(int)
+{
+    terminationRequested.store(true);
+}
+
+void installTerminationHandler()
+{
+    struct sigaction sa = {};
+    sa.sa_handler = onTerminationSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART; // blocking reads in other threads resume rather than fail with EINTR
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
+bool takeTerminationRequest()
+{
+    if (!terminationRequested.load() || terminationTaken)
+        return false;
+    terminationTaken = true;
+    return true;
+}
+#endif
+
 void portduinoSetup()
 {
     int max_GPIO = 0;
@@ -498,6 +530,10 @@ void portduinoSetup()
 
     // We do this super early so that we can log from the rest of the init code
     concurrency::hasBeenSetup = true;
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+    installTerminationHandler();
+#endif
     consoleInit();
 
 #ifdef ARCH_PORTDUINO_WASM
