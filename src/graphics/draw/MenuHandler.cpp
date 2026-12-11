@@ -3239,6 +3239,42 @@ void menuHandler::keyVerificationFinalPrompt()
     }
 }
 
+// Mirror the guards in Modules.cpp: a module compiled out can never be loaded, so don't reboot for it.
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+#define ENV_TELEMETRY_BUILT true
+#else
+#define ENV_TELEMETRY_BUILT false
+#endif
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+#define AQ_TELEMETRY_BUILT true
+#else
+#define AQ_TELEMETRY_BUILT false
+#endif
+#if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_POWER_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+#define POWER_TELEMETRY_BUILT true
+#else
+#define POWER_TELEMETRY_BUILT false
+#endif
+
+// Flips a telemetry *_screen_enabled flag and saves module config. Telemetry modules are only
+// constructed at boot, so turning on a frame whose module isn't loaded reboots to load it.
+// Returns true when a reboot was scheduled.
+static bool toggleTelemetryScreen(bool &screenEnabled, const char *moduleName, bool moduleBuilt)
+{
+    screenEnabled = !screenEnabled;
+    if (screenEnabled)
+        moduleConfig.has_telemetry = true;
+    service->reloadConfig(SEGMENT_MODULECONFIG);
+
+    if (screenEnabled && moduleBuilt && !MeshModule::isLoaded(moduleName)) {
+        LOG_INFO("%s not loaded, rebooting to show its frame", moduleName);
+        messageStore.saveToFlash(); // Power::reboot() doesn't save messages, same as rebootMenu()
+        rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
+        return true;
+    }
+    return false;
+}
+
 void menuHandler::frameTogglesMenu()
 {
     enum optionsNumbers {
@@ -3369,15 +3405,20 @@ void menuHandler::frameTogglesMenu()
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_env_telemetry) {
-            moduleConfig.telemetry.environment_screen_enabled = !moduleConfig.telemetry.environment_screen_enabled;
+            if (toggleTelemetryScreen(moduleConfig.telemetry.environment_screen_enabled, "EnvironmentTelemetry",
+                                      ENV_TELEMETRY_BUILT))
+                return;
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_aq_telemetry) {
-            moduleConfig.telemetry.air_quality_screen_enabled = !moduleConfig.telemetry.air_quality_screen_enabled;
+            if (toggleTelemetryScreen(moduleConfig.telemetry.air_quality_screen_enabled, "AirQualityTelemetry",
+                                      AQ_TELEMETRY_BUILT))
+                return;
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_power) {
-            moduleConfig.telemetry.power_screen_enabled = !moduleConfig.telemetry.power_screen_enabled;
+            if (toggleTelemetryScreen(moduleConfig.telemetry.power_screen_enabled, "PowerTelemetry", POWER_TELEMETRY_BUILT))
+                return;
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         }
