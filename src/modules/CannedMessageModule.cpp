@@ -248,6 +248,45 @@ static bool sendsAsPki(NodeNum dest)
     return node && node->num != nodeDB->getNodeNum() && nodeInfoLiteHasUser(node) && node->public_key.size == 32;
 }
 
+// Indices of the channels a message can be sent on (disabled slots skipped)
+static std::vector<uint8_t> enabledChannelIndices()
+{
+    std::vector<uint8_t> list;
+    for (uint8_t i = 0; i < channels.getNumChannels(); ++i) {
+        if (channels.getByIndex(i).role != meshtastic_Channel_Role_DISABLED)
+            list.push_back(i);
+    }
+    return list;
+}
+
+void CannedMessageModule::cycleFreetextChannel(int step)
+{
+    const std::vector<uint8_t> list = enabledChannelIndices();
+    if (list.empty())
+        return;
+
+    // From a DM, the first turn lands on the current channel's slot (or the first one)
+    int pos = -1;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i] == channel)
+            pos = static_cast<int>(i);
+    }
+    const int count = static_cast<int>(list.size());
+    if (dest != NODENUM_BROADCAST && pos >= 0)
+        step = 0;
+    pos = (pos < 0) ? 0 : ((pos + step) % count + count) % count;
+
+    dest = NODENUM_BROADCAST;
+    channel = list[pos];
+    lastDest = dest;
+    lastChannel = channel;
+    lastDestSet = true;
+
+    requestFocus();
+    if (screen)
+        screen->forceDisplay(true);
+}
+
 static bool returnToCannedList = false;
 bool hasKeyForNode(const meshtastic_NodeInfoLite *node)
 {
@@ -313,10 +352,27 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
 {
     (void)buffer;
 
+    const bool composing = (runState == CANNED_MESSAGE_RUN_STATE_FREETEXT);
     char header[96];
+    char suffix[32] = "";
     if (this->dest == NODENUM_BROADCAST) {
         const char *channelName = channels.getName(this->channel);
         snprintf(header, sizeof(header), "To: #%s", channelName ? channelName : "?");
+        // While composing, show where the channel picker is and the channel's unread count, e.g. "To: #Team (2/4) 3 new"
+        if (composing) {
+            const std::vector<uint8_t> list = enabledChannelIndices();
+            for (size_t i = 0; i < list.size() && list.size() > 1; ++i) {
+                if (list[i] == this->channel) {
+                    snprintf(suffix, sizeof(suffix), " (%u/%u)", (unsigned)(i + 1), (unsigned)list.size());
+                    break;
+                }
+            }
+            const uint8_t unread = graphics::MessageRenderer::getUnreadCount(this->channel);
+            if (unread > 0) {
+                const size_t len = strlen(suffix);
+                snprintf(suffix + len, sizeof(suffix) - len, " %u new", (unsigned)unread);
+            }
+        }
     } else {
         snprintf(header, sizeof(header), "To: @%s", getNodeName(this->dest));
     }
@@ -324,9 +380,30 @@ void CannedMessageModule::drawHeader(OLEDDisplay *display, int16_t x, int16_t y,
     // First row of text: inset horizontally by the header L/R margin and pushed down by the header margin
     const int headerX = x + BASEUI_HEADER_LR_MARGIN;
     const int headerY = y + BASEUI_HEADER_MARGIN;
-    const int maxWidth = std::max(0, display->getWidth() - headerX - BASEUI_HEADER_LR_MARGIN);
-    char truncatedHeader[96];
-    graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader), maxWidth);
+    int maxWidth = std::max(0, display->getWidth() - headerX - BASEUI_HEADER_LR_MARGIN);
+    if (composing) {
+        // Keep clear of the right-aligned "N left" counter drawFrame() puts on the same row
+        char counter[16];
+        const unsigned int used = this->freetext.length();
+        snprintf(counter, sizeof(counter), "%u left", used < maxFreetextBytes() ? maxFreetextBytes() - used : 0);
+        maxWidth = std::max(0, maxWidth - display->getStringWidth(counter) - display->getStringWidth(" "));
+    }
+    // The name is shortened first so the position and unread count stay visible; the suffix goes only when
+    // not even the start of the name (the whole name if shorter than "To: #Lo...") fits beside it
+    const int suffixWidth = suffix[0] ? display->getStringWidth(suffix) : 0;
+    const int minNameWidth = std::min(display->getStringWidth(header), display->getStringWidth("To: #Lo..."));
+    if (suffixWidth > 0 && maxWidth - suffixWidth < minNameWidth)
+        suffix[0] = '\0';
+    char truncatedHeader[128];
+    graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader) - sizeof(suffix),
+                                                   suffix[0] ? maxWidth - suffixWidth : maxWidth);
+    // A name starting with a wide emote can lose its first token; naming the channel matters more than the suffix
+    const size_t prefixLen = strlen("To: #");
+    if (suffix[0] && strncmp(truncatedHeader, header, prefixLen + 1) != 0) {
+        suffix[0] = '\0';
+        graphics::UIRenderer::truncateStringWithEmotes(display, header, truncatedHeader, sizeof(truncatedHeader), maxWidth);
+    }
+    strncat(truncatedHeader, suffix, sizeof(truncatedHeader) - strlen(truncatedHeader) - 1);
     graphics::UIRenderer::drawStringWithEmotes(display, headerX, headerY, truncatedHeader, FONT_HEIGHT_SMALL, 1, false);
 }
 
@@ -1040,6 +1117,19 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
         }
         return true;
     }
+
+#if !defined(USE_VIRTUAL_KEYBOARD)
+    // Rotary wheel, trackball or up/down arrows while composing: next / previous channel.
+    // Not on touch keyboards: taps arrive as USER_PRESS and their composer doesn't show the destination.
+    if (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN ||
+        event->inputEvent == INPUT_BROKER_ALT_PRESS || event->inputEvent == INPUT_BROKER_UP) {
+        lastTouchMillis = millis();
+        payload = 0; // or the wake-up scheduled by the last key would apply it again
+        const bool next = (event->inputEvent == INPUT_BROKER_USER_PRESS || event->inputEvent == INPUT_BROKER_DOWN);
+        cycleFreetextChannel(next ? 1 : -1);
+        return true;
+    }
+#endif
 
     // Backspace
     if (event->inputEvent == INPUT_BROKER_BACK && this->freetext.length() > 0) {
