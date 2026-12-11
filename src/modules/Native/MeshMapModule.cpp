@@ -101,9 +101,9 @@ static const char *const MIGRATIONS[] = {
     "  altitude INTEGER,"
     "  precision_bits INTEGER"
     ");"
-    "CREATE INDEX position_node ON position(nodenum, rx_time);",
+    "CREATE INDEX position_node ON position(nodenum, rx_time);"
 
-    // v2: who we were and how the radio was set, so readers can drop our own echoes and compute airtime.
+    // Who we were and how the radio was set, so readers can drop our own echoes and compute airtime.
     "CREATE TABLE session("
     "  started_at INTEGER NOT NULL," // one row per daemon start or radio reconfiguration
     "  our_nodenum INTEGER NOT NULL,"
@@ -116,13 +116,13 @@ static const char *const MIGRATIONS[] = {
     "  coding_rate INTEGER NOT NULL," // the x in 4/x
     "  preamble_symbols INTEGER NOT NULL"
     ");"
-    "CREATE INDEX session_time ON session(started_at);",
+    "CREATE INDEX session_time ON session(started_at);"
 
-    // v3: our NodeDB as last copied, so relays that never send in a window can still be named and placed.
+    // Our NodeDB as last copied, so relays that never send in a window can still be named and placed.
     "CREATE TABLE nodedb("
     "  nodenum INTEGER PRIMARY KEY,"
     "  updated_at INTEGER NOT NULL," // ms, when this row last changed
-    "  last_heard INTEGER NOT NULL," // NodeDB's, seconds
+    "  last_heard INTEGER,"          // NodeDB's, seconds; NULL when NodeDB never stamped it
     "  long_name TEXT,"              // NULL when NodeDB has no user for the node
     "  short_name TEXT,"
     "  hw_model INTEGER,"
@@ -260,8 +260,8 @@ bool MeshMapModule::prepareStatements()
         " heard_rf = excluded.heard_rf WHERE (last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr,"
         " via_mqtt, heard_rf) IS NOT (excluded.last_heard, excluded.long_name, excluded.short_name, excluded.hw_model,"
         " excluded.role, excluded.hops_away, excluded.next_hop, excluded.snr, excluded.via_mqtt, excluded.heard_rf);",
-        // updated_at covers entries NodeDB has never stamped (last_heard 0).
-        "DELETE FROM nodedb WHERE max(last_heard * 1000, updated_at) < ?1;",
+        // updated_at covers entries NodeDB has never stamped (last_heard NULL).
+        "DELETE FROM nodedb WHERE max(coalesce(last_heard, 0) * 1000, updated_at) < ?1;",
     };
     for (int i = 0; i < STMT_COUNT; i++) {
         if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
@@ -472,7 +472,8 @@ size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoL
             continue;
         bindU32(s, 1, n->num);
         sqlite3_bind_int64(s, 2, nowMs);
-        bindU32(s, 3, n->last_heard);
+        if (n->last_heard)
+            bindU32(s, 3, n->last_heard);
         if (nodeInfoLiteHasUser(n)) {
             sqlite3_bind_text(s, 4, n->long_name, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(s, 5, n->short_name, -1, SQLITE_TRANSIENT);

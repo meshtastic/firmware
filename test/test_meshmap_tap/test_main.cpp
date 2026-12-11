@@ -37,7 +37,7 @@
 // relay byte can then only be matched against what NodeDB knows. Guarded: a node without a user, hop count or
 // SNR stored as empty name, hops 0 (a direct neighbour) or 0 dB instead of NULL; every row rewritten each snapshot;
 // a changed hop count not written; nodes outside the retention window written back straight after a prune; an
-// entry NodeDB never stamped (last_heard 0) read as 1970 and dropped.
+// entry NodeDB never stamped (last_heard 0) read as 1970 and dropped, or stored as 0 rather than NULL.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -581,6 +581,7 @@ void test_nodedb_entry_never_stamped_is_kept_until_unchanged_for_the_retention_w
     meshtastic_NodeInfoLite unstamped = nodeInfo(0xf693bd54, 0);
 
     TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({&unstamped}, PRUNE_NOW_MS));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb WHERE last_heard IS NULL;"));
     map.prune(PRUNE_NOW_MS + 29 * DAY_MS);
     TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb;"));
 
