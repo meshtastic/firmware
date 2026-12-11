@@ -3,12 +3,13 @@
 # trunk-ignore-all(flake8/F821): For SConstruct imports
 """Pre-build script: embed the ESP32-C6 coprocessor firmware into the flash image.
 
-Registered as a ``pre:`` extra_script for CrowPanel Advanced ESP32-P4 variants
-that use the ``crowpanel-p4-16MB-c6.csv`` partition table.  Resolves the
-partition CSV itself (``$PARTITIONS_TABLE_CSV`` is unavailable at pre-script
-time), locates the ``c6fw`` data partition, copies the bundled C6 image into
-the build directory, and appends it to ``FLASH_EXTRA_IMAGES`` so both upload
-and factory merge-bin include it.
+Registered as a ``pre:`` extra_script for ESP32-P4 variants built with
+``AUTO_P4_C6_UPGRADE`` and a partition table that has a ``c6fw`` row (e.g.
+``esp32p4-16MB-c6.csv``).  Resolves the partition CSV itself
+(``$PARTITIONS_TABLE_CSV`` is unavailable at pre-script time), locates the
+``c6fw`` data partition, copies the bundled C6 image into the build directory,
+and appends it to ``FLASH_EXTRA_IMAGES`` so both upload and factory merge-bin
+include it.
 """
 
 import glob
@@ -18,7 +19,6 @@ import sys
 
 Import("env")  # noqa: F821
 
-EXPECTED_CSV = "crowpanel-p4-16MB-c6.csv"
 ESP_IMAGE_MAGIC = 0xE9
 
 
@@ -85,13 +85,6 @@ def main():
     csv_path = resolve_partitions_csv(env)
     if csv_path is None:
         print("[c6-flash-image] board_build.partitions not resolved, skipping.")
-        return
-
-    if os.path.basename(csv_path) != EXPECTED_CSV:
-        print(
-            f"[c6-flash-image] partition table is '{os.path.basename(csv_path)}', "
-            f"expected '{EXPECTED_CSV}', skipping."
-        )
         return
 
     c6fw_offset = find_c6fw_offset(csv_path)

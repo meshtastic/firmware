@@ -59,7 +59,7 @@
 #include <utility>
 
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
-#include "c6-flasher.h"
+#include "platform/esp32p4/c6-flasher.h"
 #endif
 
 #if HAS_SCREEN

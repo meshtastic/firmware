@@ -38,7 +38,7 @@
 #include <nvs_flash.h>
 
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
-#include "c6-flasher.h"
+#include "platform/esp32p4/c6-flasher.h"
 #endif
 
 // The console is the hardware USB-serial/JTAG peripheral only when Arduino's CDC-on-boot is on and the
