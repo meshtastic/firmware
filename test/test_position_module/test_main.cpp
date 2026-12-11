@@ -359,10 +359,21 @@ class RecordingRouter : public Router
   public:
     RecordingRouter() { addInterface(std::unique_ptr<RadioInterface>(new StubRadioInterface())); }
 
+    ~RecordingRouter()
+    {
+        for (auto *p : queued)
+            packetPool.release(p);
+    }
+
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
         sentPackets.push_back(*p);
-        packetPool.release(p);
+        // An accepted packet sits in the TX queue, and sendToMesh() still copies it for the phone afterwards,
+        // so hold it until teardown. SHOULD_RELEASE leaves it to the caller; any other failure frees it here.
+        if (sendResult == ERRNO_OK)
+            queued.push_back(p);
+        else if (sendResult != ERRNO_SHOULD_RELEASE)
+            packetPool.release(p);
         return sendResult;
     }
 
@@ -370,6 +381,9 @@ class RecordingRouter : public Router
 
     ErrorCode sendResult = ERRNO_OK;
     std::vector<meshtastic_MeshPacket> sentPackets;
+
+  private:
+    std::vector<meshtastic_MeshPacket *> queued;
 };
 
 class RecordingPrint : public Print
