@@ -19,6 +19,10 @@
 #if !MESHTASTIC_EXCLUDE_CANNEDMESSAGES
 #include "modules/CannedMessageModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
+#include "modules/BatteryCalibrationModule.h"
+#include "modules/BatteryCalibrationSampler.h"
+#endif
 #if HAS_SCREEN && BASEUI_HAS_GAMES
 #include "modules/games/GamesModule.h"
 #endif
@@ -270,6 +274,10 @@ void setupModules()
 #endif
 #ifdef DMSHELL_TEST_PEER
     dmShellTestModule = new DMShellTestModule();
+#endif
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
+    new BatteryCalibrationModule();
+    new BatteryCalibrationSampler();
 #endif
 #if HAS_TELEMETRY
     new DeviceTelemetryModule();

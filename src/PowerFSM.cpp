@@ -20,6 +20,9 @@
 #include "modules/StatusLEDModule.h"
 #include "sleep.h"
 #include "target_specific.h"
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
+#include "modules/BatteryCalibrationModule.h"
+#endif
 
 #ifdef MESHTASTIC_INCLUDE_INKHUD
 #include "graphics/niche/InkHUD/InkHUD.h"
@@ -119,6 +122,12 @@ static void sdsEnter()
 static void lowBattSDSEnter()
 {
     LOG_POWERFSM("State: Lower batt SDS");
+// Save OCV array to persistent memory if in battery calibration
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_BATTERY_CALIBRATION
+    if (batteryCalibrationModule && batteryCalibrationModule->persistCalibrationOcv()) {
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+    }
+#endif
     doDeepSleep(Default::getConfiguredOrDefaultMs(config.power.sds_secs), false, true);
 }
 extern Power *power;

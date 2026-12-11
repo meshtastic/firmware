@@ -54,6 +54,7 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #include "draw/PowerBankPage.h"
 #include "draw/UIRenderer.h"
 #include "graphics/TFTColorRegions.h"
+#include "modules/BatteryCalibrationModule.h"
 #include "modules/CannedMessageModule.h"
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/EnvironmentTelemetry.h"
@@ -331,6 +332,7 @@ void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_option
 #ifdef USE_EINK
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Skip full refresh for all overlay menus
 #endif
+    NotificationRenderer::bannerGeneration++; // bugfix for external modules
     // Store the message and set the expiration timestamp
     strncpy(NotificationRenderer::alertBannerMessage, banner_overlay_options.message, 255);
     NotificationRenderer::parseBannerMessageWithFonts(NotificationRenderer::alertBannerMessage);
@@ -344,6 +346,7 @@ void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_option
     NotificationRenderer::curSelected = banner_overlay_options.InitialSelected;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::current_notification_type = banner_overlay_options.notificationType;
+    NotificationRenderer::inEvent.inputEvent = INPUT_BROKER_NONE;
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
@@ -356,6 +359,7 @@ void Screen::showNodePicker(const char *message, uint32_t durationMs, std::funct
 #ifdef USE_EINK
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Skip full refresh for all overlay menus
 #endif
+    NotificationRenderer::bannerGeneration++;
     nodeDB->pause_sort(true);
     // Store the message and set the expiration timestamp
     strncpy(NotificationRenderer::alertBannerMessage, message, 255);
@@ -379,6 +383,7 @@ void Screen::showNumberPicker(const char *message, uint32_t durationMs, uint8_t 
 #ifdef USE_EINK
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Skip full refresh for all overlay menus
 #endif
+    NotificationRenderer::bannerGeneration++;
     // Store the message and set the expiration timestamp
     strncpy(NotificationRenderer::alertBannerMessage, message, 255);
     NotificationRenderer::alertBannerMessage[255] = '\0'; // Ensure null termination
@@ -443,6 +448,8 @@ void Screen::showTextInput(const char *header, const char *initialText, uint32_t
 #ifdef USE_EINK
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Show the keyboard at once, like the overlay menus
 #endif
+
+    NotificationRenderer::bannerGeneration++;
 
     // Start OnScreenKeyboardModule session (non-touch variant)
     OnScreenKeyboardModule::instance().start(header, initialText, durationMs, textCallback);
@@ -2414,7 +2421,10 @@ int Screen::handleInputEvent(const InputEvent *event)
                        this->ui->getUiState()->currentFrame == framesetInfo.positions.home) {
                 cannedMessageModule->LaunchWithDestination(NODENUM_BROADCAST);
             } else if (event->inputEvent == INPUT_BROKER_SELECT) {
-                if (this->ui->getUiState()->currentFrame == framesetInfo.positions.home) {
+                if (batteryCalibrationModule && this->ui->getUiState()->currentFrame < moduleFrames.size() &&
+                    moduleFrames.at(this->ui->getUiState()->currentFrame) == batteryCalibrationModule) {
+                    menuHandler::batteryCalibrationMenu();
+                } else if (this->ui->getUiState()->currentFrame == framesetInfo.positions.home) {
                     menuHandler::homeBaseMenu();
 #if BASEUI_HAS_GAMES
                 } else if (gamesModule && framesetInfo.positions.games != 255 &&
