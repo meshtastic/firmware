@@ -520,6 +520,9 @@ size_t MeshMapModule::snapshotNodeDB(NodeDB &nodeDb, int64_t nowMs)
             continue;
         nodes.emplace_back(n);
         nodes.back().hasPosition = nodeDb.copyNodePosition(n->num, nodes.back().position);
+        // set_fixed_position stores the client's position without a source; sendOurPosition() marks it manual the same way.
+        if (n->num == nodeDb.getNodeNum() && config.position.fixed_position && nodes.back().hasPosition)
+            nodes.back().position.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
     }
     return snapshotNodes(nodes, nowMs);
 }

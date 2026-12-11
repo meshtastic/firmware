@@ -973,6 +973,45 @@ void test_snapshotNodeDB_carries_our_own_position_and_a_peers(void)
     TEST_ASSERT_EQUAL_INT(0, map.snapshotNodeDB(*positionNodeDB, now + 300000));
 }
 
+// Under test: snapshotNodeDB() marks our own stored position LOC_MANUAL while config.position.fixed_position is set.
+// Why: set_fixed_position (AdminModule) stores the client's Position as sent, and clients leave location_source
+// unset, so a node with a fixed position read as "source unknown" in nodedb even though sendOurPosition() reports it
+// manual on the air. Readers use manual as the strongest "stationary" hint. Regression guarded: our fixed position
+// stored with a NULL source, or a peer's (or a non-fixed) unset source rewritten as manual.
+void test_snapshotNodeDB_marks_our_fixed_position_manual_and_nothing_else(void)
+{
+    if (!positionNodeDB)
+        positionNodeDB = new NodeDB();
+    NodeDB *saved = nodeDB;
+    nodeDB = positionNodeDB;
+    const bool savedFixed = config.position.fixed_position;
+    const NodeNum us = positionNodeDB->getNodeNum();
+    const NodeNum peer = 0x0e807cf0;
+    meshtastic_Position ours = positionAt(-TEST_LAT_I, -TEST_LON_I); // as a client sends it: no location_source
+    positionNodeDB->updatePosition(us, ours, RX_SRC_LOCAL);
+    positionNodeDB->updatePosition(peer, positionAt(TEST_LAT_I, TEST_LON_I), RX_SRC_RADIO);
+
+    config.position.fixed_position = false;
+    MeshMapModule map(dbPath);
+    const int64_t now = MeshMapModule::nowMs();
+    map.snapshotNodeDB(*positionNodeDB, now);
+    const int64_t unfixed =
+        scalar(map, ("SELECT coalesce(location_source, -1) FROM nodedb WHERE nodenum = " + std::to_string(us)).c_str());
+
+    config.position.fixed_position = true;
+    map.snapshotNodeDB(*positionNodeDB, now + 300000);
+    const int64_t fixed =
+        scalar(map, ("SELECT coalesce(location_source, -1) FROM nodedb WHERE nodenum = " + std::to_string(us)).c_str());
+    const int64_t peerSource =
+        scalar(map, ("SELECT coalesce(location_source, -1) FROM nodedb WHERE nodenum = " + std::to_string(peer)).c_str());
+    config.position.fixed_position = savedFixed;
+    nodeDB = saved;
+
+    TEST_ASSERT_EQUAL_INT64(-1, unfixed);
+    TEST_ASSERT_EQUAL_INT64(meshtastic_Position_LocSource_LOC_MANUAL, fixed);
+    TEST_ASSERT_EQUAL_INT64(-1, peerSource);
+}
+
 static bool fileExists(const std::string &path)
 {
     struct stat st;
@@ -1396,6 +1435,7 @@ void setup()
     RUN_TEST(test_nodedb_snapshot_carries_stored_position_and_null_without_one);
     RUN_TEST(test_nodedb_snapshot_rewrites_a_row_only_when_its_position_changes);
     RUN_TEST(test_snapshotNodeDB_carries_our_own_position_and_a_peers);
+    RUN_TEST(test_snapshotNodeDB_marks_our_fixed_position_manual_and_nothing_else);
     RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
     RUN_TEST(test_reboot_notification_closes_the_database);
     RUN_TEST(test_crc_failed_frame_is_stored_exactly_and_goes_nowhere_else);
