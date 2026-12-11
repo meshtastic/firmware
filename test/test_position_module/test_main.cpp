@@ -20,7 +20,8 @@
 // Regression guarded: the skip line on every tick (7,418 lines in 10.5 h on a field node),
 // sendOurPosition() being attempted with nothing to send on, a skip stamping the cadence or
 // consuming the channel change, the notice never coming back after sharing is switched on and off
-// again, and a router refusal being treated as sent. The log lines are read through
+// again (including when the on period only ever saw busy-channel ticks or a direct
+// sendOurPosition() from AdminModule), and a router refusal being treated as sent. The log lines are read through
 // console->setDestination() at the info log level; sends are what the router was handed.
 
 #include "MeshTypes.h"
@@ -627,6 +628,43 @@ static void test_runOnce_sharingOnThenOff_noticeReturnsOnce()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, logLinesContaining(kPolicySkipLine), "notice must return once after on -> off");
 }
 
+// The on -> off re-arm must not depend on the gate seeing sharing on. Here every tick while sharing is on is cut short
+// by the channel-utilization check, so the gate never runs; the notice must still come back once sharing goes off.
+static void test_runOnce_sharingOnOnlyWhileChannelBusy_noticeStillReturns()
+{
+    installGateFixture();
+    tick(kTicks);
+    TEST_ASSERT_EQUAL_UINT32(1, logLinesContaining(kPolicySkipLine));
+
+    setPositionSharing(true);
+    gateAirTime->logAirtime(RX_ALL_LOG, 40 * 1000); // 40 s busy in the 60 s window: over both thresholds
+    tick();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, positionSends(), "the busy channel must have cut the tick short");
+
+    setPositionSharing(false);
+    Time::advanceTestMillis(kPastEveryIntervalMs); // the busy window decays
+    tick(kTicks);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, logLinesContaining(kPolicySkipLine), "notice must return after on -> off");
+}
+
+// AdminModule's set_fixed_position calls sendOurPosition() directly, bypassing the runOnce() gate. A send there finds
+// sharing on, so it must re-arm the notice just as the gate would.
+static void test_directSendWhileSharing_reArmsNotice()
+{
+    installGateFixture();
+    tick(kTicks);
+    TEST_ASSERT_EQUAL_UINT32(1, logLinesContaining(kPolicySkipLine));
+
+    setPositionSharing(true);
+    TEST_ASSERT_TRUE(gateModule->sendOurPosition());
+    setPositionSharing(false);
+    tick(kTicks);
+
+    TEST_ASSERT_EQUAL_UINT32(1, positionSends());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, logLinesContaining(kPolicySkipLine), "notice must return after on -> off");
+}
+
 // A router refusal is a real failure, not a policy skip: lastGpsSend stays unstamped, so every tick retries, and the
 // first accepted send stamps the cadence so the ticks after it are quiet.
 static void test_runOnce_routerRefusal_retriesEveryTick()
@@ -704,6 +742,8 @@ void setup()
     RUN_TEST(test_runOnce_sharingOff_skipsQuietlyAfterOneNotice);
     RUN_TEST(test_runOnce_optInAfterSkips_nextTickSendsWithReplies);
     RUN_TEST(test_runOnce_sharingOnThenOff_noticeReturnsOnce);
+    RUN_TEST(test_runOnce_sharingOnOnlyWhileChannelBusy_noticeStillReturns);
+    RUN_TEST(test_directSendWhileSharing_reArmsNotice);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);
     RUN_TEST(test_trySmartBroadcast_sharingOff_isQuiet);
     exit(UNITY_END());
