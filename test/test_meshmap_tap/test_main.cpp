@@ -67,6 +67,19 @@
 // header-error frame's stale buffer stored as if it were the frame, or an unknown header's bytes thrown away; the
 // buffer of an earlier frame stored for a read that never filled it; rx_frame.payload missing, rebuilt from decoded
 // data, or set for a copy that did not come over LoRa; rx_corrupt outside retention pruning or its batching.
+//
+// Coding rate and airtime: rx_frame.cr and rx_frame.airtime_ms hold the x in 4/x from each LoRa copy's own header and the
+// airtime the radio logged for it (the rxMsec handleReceiveInterrupt() computes from that header). A reader timing frames
+// on our own session's coding rate understates a neighbour that moved to a higher one by up to ~60%. MeshPacket has no
+// field for either, so the radio hands them to MeshMapModule::noteLoraRx() just before deliverToReceiver(), keyed by
+// the pool packet's address, from and id, and observeRx() takes the note for that same packet. Every copy of a flood
+// shares from and id and may arrive at a different rate, hence the address. A note older than LORA_NOTE_MAX_AGE_MS is
+// ignored: the fromRadio queue drops its oldest packet when full, before observeRx() sees it, and the next packet in
+// that pool slot must not inherit its facts. Regressions guarded: cr or airtime_ms left NULL for a LoRa copy; the
+// thread path reading the chip's header status twice, or a captured frame's taken from the chip; duplicate copies
+// given one another's rate; a value stored for a copy no radio noted, for a non-LoRa copy, or for an unknown or bogus
+// header rate (airtime is still known there); a stale, already used or superseded note taken; the newest note evicted
+// instead of the oldest.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +93,7 @@
 
 #include "MeshTypes.h"
 #include "RadioLibInterface.h"
+#include "UptimeClock.h"
 #include "airtime.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
@@ -224,6 +238,7 @@ void setUp(void)
 void tearDown(void)
 {
     removeDbFiles();
+    Time::useRealClock();
 }
 
 void test_decodeWithChannelKeys_decodes_and_leaves_packet_untouched(void)
@@ -1110,6 +1125,10 @@ class TapRadio : public RadioLibInterface
     }
 
     uint32_t packetTimeMs = 0;
+    // What the chip reports of the frame's LoRa header on the thread path: valid, and the raw coding rate
+    bool headerInfoValid = false;
+    uint8_t headerRawCr = 0;
+    uint32_t headerInfoReads = 0;
 
     // The radio thread's path: RX_DONE has been raised and the frame is still in the chip.
     void receive()
@@ -1119,7 +1138,8 @@ class TapRadio : public RadioLibInterface
     }
 
     // The readout task's path: the frame was already taken into radioBuffer, with its state and metadata.
-    void receiveCaptured(const uint8_t *bytes, size_t len, int16_t state, float snr, int32_t rssi)
+    void receiveCaptured(const uint8_t *bytes, size_t len, int16_t state, float snr, int32_t rssi, bool headerValid = false,
+                         uint8_t rawCr = 0)
     {
         memcpy(&radioBuffer, bytes, len);
         CapturedRxInfo info = {};
@@ -1127,7 +1147,17 @@ class TapRadio : public RadioLibInterface
         info.len = (uint16_t)len;
         info.snr = snr;
         info.rssi = rssi;
+        info.headerInfoValid = headerValid;
+        info.rxCR = rawCr;
         handleReceiveInterrupt(&info);
+    }
+
+    bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
+    {
+        headerInfoReads++;
+        cr = headerRawCr;
+        hasCRC = true;
+        return headerInfoValid;
     }
 
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
@@ -1147,16 +1177,27 @@ class TapRadio : public RadioLibInterface
     FakeRxRadio *phy;
 };
 
-// Records every packet the radio delivers; nothing reaches NodeDB, modules or the decoders except through here.
+// Records every packet the radio delivers; nothing reaches NodeDB, modules or the decoders except through here. With
+// hold set it also keeps each pool packet, as the fromRadio queue does until Router::perhapsHandleReceived() takes it.
 class CaptureRouter : public Router
 {
   public:
     void enqueueReceivedMessage(meshtastic_MeshPacket *p) override
     {
         received.push_back(*p);
-        packetPool.release(p);
+        if (hold)
+            held.push_back(p);
+        else
+            packetPool.release(p);
+    }
+    ~CaptureRouter()
+    {
+        for (meshtastic_MeshPacket *p : held)
+            packetPool.release(p);
     }
     std::vector<meshtastic_MeshPacket> received;
+    bool hold = false;
+    std::vector<meshtastic_MeshPacket *> held;
 };
 
 // The region the radio's constructor and receive handler read, set before either runs.
@@ -1391,6 +1432,189 @@ void test_rx_frame_payload_is_the_over_the_air_bytes(void)
     TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_corrupt;"));
 }
 
+// The good-frame path notes each LoRa copy's coding rate and airtime for the observeRx() of that same pool packet: on
+// the thread path from the chip, read once; on the readout task's path from what the task read with the frame.
+void test_lora_copy_rx_frame_gets_the_coding_rate_and_airtime_the_radio_noted(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    rig.capture.hold = true;
+    const uint8_t body[] = {1, 2, 3};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8301, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.headerInfoValid = true;
+    rig.radio.headerRawCr = 2; // 4/6
+    rig.radio.packetTimeMs = 371;
+    rig.radio.receive();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.radio.headerInfoReads, "the chip's header status is read once per frame");
+
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8302, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    rig.radio.packetTimeMs = 512;
+    rig.radio.receiveCaptured(frame, len, RADIOLIB_ERR_NONE, 3.0f, -90, true, 4); // 4/8; the chip still says 4/6
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.radio.headerInfoReads, "a captured frame's header comes from the capture");
+    TEST_ASSERT_EQUAL_INT(2, rig.capture.held.size());
+
+    for (meshtastic_MeshPacket *p : rig.capture.held)
+        map.observeRx(*p);
+    TEST_ASSERT_EQUAL_INT(2, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(6, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8301;"));
+    TEST_ASSERT_EQUAL_INT64(371, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8301;"));
+    TEST_ASSERT_EQUAL_INT64(8, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8302;"));
+    TEST_ASSERT_EQUAL_INT64(512, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8302;"));
+}
+
+// Two copies of one flood relayed at different coding rates: same from and id, different pool packets. Observed in the
+// reverse of their arrival, each row still gets its own copy's rate and airtime.
+void test_duplicate_copies_each_keep_their_own_coding_rate(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    rig.capture.hold = true;
+    const uint8_t body[] = {0x42, 0x13};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    const size_t len =
+        airFrame(frame, encryptData(SENDER, NODENUM_BROADCAST, 0x8311, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 2)));
+    rig.radio.headerInfoValid = true;
+    const struct {
+        uint8_t relay, rawCr;
+        uint32_t ms;
+    } copies[] = {{0x44, 1, 300}, {0x9e, 4, 400}};
+    for (const auto &c : copies) {
+        frame[offsetof(PacketHeader, relay_node)] = c.relay;
+        loadFrame(rig.phy, frame, len);
+        rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+        rig.radio.headerRawCr = c.rawCr;
+        rig.radio.packetTimeMs = c.ms;
+        rig.radio.receive();
+    }
+    TEST_ASSERT_EQUAL_INT(2, rig.capture.held.size());
+    TEST_ASSERT_TRUE(rig.capture.held[0] != rig.capture.held[1]);
+
+    map.observeRx(*rig.capture.held[1]);
+    map.observeRx(*rig.capture.held[0]);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(5, scalar(map, "SELECT cr FROM rx_frame WHERE relay_byte = 0x44;"));
+    TEST_ASSERT_EQUAL_INT64(300, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE relay_byte = 0x44;"));
+    TEST_ASSERT_EQUAL_INT64(8, scalar(map, "SELECT cr FROM rx_frame WHERE relay_byte = 0x9e;"));
+    TEST_ASSERT_EQUAL_INT64(400, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE relay_byte = 0x9e;"));
+}
+
+// NULL where nothing measured it: a copy no radio noted, and a copy that did not come over LoRa even though a note
+// matches it. A LoRa copy whose header rate is unreadable or bogus keeps its airtime, with cr NULL.
+void test_copy_without_a_note_or_not_over_lora_stores_null_coding_rate_and_airtime(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {5};
+    const meshtastic_MeshPacket unnoted =
+        encryptData(SENDER, DEST, 0x8321, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1));
+    map.observeRx(unnoted);
+    meshtastic_MeshPacket mqtt = encryptData(SENDER, DEST, 0x8322, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1));
+    map.noteLoraRx(&mqtt, 7, 250);
+    mqtt.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    map.observeRx(mqtt);
+
+    RxRig rig(map);
+    rig.capture.hold = true;
+    rig.radio.packetTimeMs = 371;
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8323, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.headerInfoValid = false; // the chip would not say
+    rig.radio.headerRawCr = 2;
+    rig.radio.receive();
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8324, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.headerInfoValid = true;
+    rig.radio.headerRawCr = 0; // reserved
+    rig.radio.receive();
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8325, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1)));
+    rig.radio.receiveCaptured(frame, len, RADIOLIB_ERR_NONE, 1.0f, -100, true, 9); // above 7
+    TEST_ASSERT_EQUAL_INT(3, rig.capture.held.size());
+    for (meshtastic_MeshPacket *p : rig.capture.held)
+        map.observeRx(*p);
+    TEST_ASSERT_EQUAL_INT(5, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8321;")); // NULL
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8321;"));
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8322;"));
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8322;"));
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(*) FROM rx_frame WHERE packet_id IN (0x8323, 0x8324, 0x8325)"
+                                           " AND cr IS NULL AND airtime_ms = 371;"));
+}
+
+// A note waits LORA_NOTE_MAX_AGE_MS for its observeRx() and is taken once. The fromRadio queue drops its oldest packet
+// when full, before observeRx() sees it, so a later packet in that pool slot must not inherit the note left behind.
+void test_stale_or_used_note_is_not_taken(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {6};
+    Time::setTestMillis(100000);
+    meshtastic_MeshPacket fresh = encryptData(SENDER, DEST, 0x8331, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1));
+    map.noteLoraRx(&fresh, 6, 300);
+    Time::advanceTestMillis(MeshMapModule::LORA_NOTE_MAX_AGE_MS - 1);
+    map.observeRx(fresh);
+    map.observeRx(fresh); // the note is spent
+    meshtastic_MeshPacket stale = encryptData(SENDER, DEST, 0x8332, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1));
+    map.noteLoraRx(&stale, 7, 400);
+    Time::advanceTestMillis(MeshMapModule::LORA_NOTE_MAX_AGE_MS);
+    map.observeRx(stale);
+    TEST_ASSERT_EQUAL_INT(3, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(6, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8331 ORDER BY rowid LIMIT 1;"));
+    TEST_ASSERT_EQUAL_INT64(300, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8331 ORDER BY rowid LIMIT 1;"));
+    TEST_ASSERT_EQUAL_INT64(
+        1, scalar(map, "SELECT cr IS NULL AND airtime_ms IS NULL FROM rx_frame WHERE packet_id = 0x8331 ORDER BY rowid DESC;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT cr IS NULL AND airtime_ms IS NULL FROM rx_frame WHERE packet_id = 0x8332;"));
+}
+
+// The pool packet of a copy dropped before observeRx(), reused for the next copy of the same flood, is noted twice
+// under one key: only the later note may stand.
+void test_note_for_a_reused_pool_slot_replaces_the_dropped_copys(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {7};
+    meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x8341, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1));
+    map.noteLoraRx(&p, 5, 200); // the copy the router dropped
+    map.noteLoraRx(&p, 8, 350); // the next copy, in the same pool slot
+    map.observeRx(p);
+    map.observeRx(p);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(8, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8341 ORDER BY rowid LIMIT 1;"));
+    TEST_ASSERT_EQUAL_INT64(350, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8341 ORDER BY rowid LIMIT 1;"));
+    TEST_ASSERT_EQUAL_INT64_MESSAGE(-1, scalar(map, "SELECT cr FROM rx_frame WHERE packet_id = 0x8341 ORDER BY rowid DESC;"),
+                                    "the dropped copy's note must not be left for a later packet");
+}
+
+// With every slot waiting, one more note evicts the oldest, not the newest.
+void test_full_note_ring_evicts_the_oldest_note(void)
+{
+    MeshMapModule map(dbPath);
+    const uint8_t body[] = {8};
+    Time::setTestMillis(200000);
+    std::vector<meshtastic_MeshPacket> packets;
+    for (size_t i = 0; i <= MeshMapModule::LORA_NOTE_SLOTS; i++)
+        packets.push_back(
+            encryptData(SENDER, DEST, 0x8400 + (PacketId)i, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1)));
+    for (const meshtastic_MeshPacket &p : packets) {
+        map.noteLoraRx(&p, 5, 100 + p.id - 0x8400);
+        Time::advanceTestMillis(1);
+    }
+    for (const meshtastic_MeshPacket &p : packets)
+        map.observeRx(p);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT airtime_ms FROM rx_frame WHERE packet_id = 0x8400;"));
+    TEST_ASSERT_EQUAL_INT64((int64_t)MeshMapModule::LORA_NOTE_SLOTS,
+                            scalar(map, "SELECT count(*) FROM rx_frame WHERE airtime_ms = 100 + packet_id - 0x8400;"));
+}
+
 #else
 
 void setUp(void) {}
@@ -1443,6 +1667,12 @@ void setup()
     RUN_TEST(test_captured_frame_header_validity_comes_from_the_driver_state);
     RUN_TEST(test_read_that_never_filled_the_buffer_stores_no_raw);
     RUN_TEST(test_rx_frame_payload_is_the_over_the_air_bytes);
+    RUN_TEST(test_lora_copy_rx_frame_gets_the_coding_rate_and_airtime_the_radio_noted);
+    RUN_TEST(test_duplicate_copies_each_keep_their_own_coding_rate);
+    RUN_TEST(test_copy_without_a_note_or_not_over_lora_stores_null_coding_rate_and_airtime);
+    RUN_TEST(test_stale_or_used_note_is_not_taken);
+    RUN_TEST(test_note_for_a_reused_pool_slot_replaces_the_dropped_copys);
+    RUN_TEST(test_full_note_ring_evicts_the_oldest_note);
 #endif
     exit(UNITY_END());
 }

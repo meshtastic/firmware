@@ -12,9 +12,10 @@
 // keeps tables without its version; an older build quietly opening a newer schema; WAL not engaged,
 // which puts a rollback journal and an fsync per transaction on a Pi's SD card.
 //
-// rx_corrupt and rx_frame.payload are read by a separate analysis tool built against an agreed DDL, so their
-// columns are pinned by name, type, NOT NULL and order. Guarded: a column renamed, retyped, reordered or made
-// NOT NULL, which the reader would fail on or misread, and the time index a retention prune depends on.
+// rx_corrupt and rx_frame are read by a separate analysis tool built against an agreed DDL, so their columns are
+// pinned by name, type, NOT NULL and order; the reader times each frame on rx_frame.airtime_ms and its own header's
+// coding rate rx_frame.cr rather than on our session's. Guarded: a column renamed, retyped, reordered, dropped or
+// made NOT NULL, which the reader would fail on or misread, and the time index a retention prune depends on.
 //
 // position and nodedb's position columns are read by the same tool, so they are pinned the same way, along with
 // position's (nodenum, packet_id) WITHOUT ROWID key, which is what makes INSERT OR IGNORE store one row per packet
@@ -176,10 +177,12 @@ void test_raw_frame_columns_match_the_reader_contract(void)
     TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,size INTEGER 1,snr REAL 0,rssi INTEGER 0,airtime_ms INTEGER 0,"
                              "error INTEGER 1,header_valid INTEGER 0,raw BLOB 0",
                              columns(db, "rx_corrupt").c_str());
-    const std::string frame = columns(db, "rx_frame");
-    const std::string last = ",payload BLOB 0";
-    TEST_ASSERT_TRUE_MESSAGE(frame.size() > last.size() && frame.compare(frame.size() - last.size(), last.size(), last) == 0,
-                             frame.c_str());
+    TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,sender INTEGER 1,destination INTEGER 1,packet_id INTEGER 1,"
+                             "channel_hash INTEGER 0,hop_start INTEGER 0,hop_limit INTEGER 0,relay_byte INTEGER 0,"
+                             "next_hop_byte INTEGER 0,want_ack INTEGER 1,via_mqtt INTEGER 1,transport INTEGER 1,snr REAL 0,"
+                             "rssi INTEGER 0,size INTEGER 1,airtime_ms INTEGER 0,cr INTEGER 0,portnum INTEGER 0,"
+                             "our_action INTEGER 1,decoded INTEGER 1,payload BLOB 0",
+                             columns(db, "rx_frame").c_str());
 
     sqlite3_stmt *stmt = nullptr;
     sqlite3_prepare_v2(db, "SELECT name FROM pragma_index_info('rx_corrupt_time');", -1, &stmt, nullptr);

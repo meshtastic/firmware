@@ -60,6 +60,14 @@ class MeshMapModule : private concurrency::OSThread
     /// Record one received frame. Called for every frame, duplicates included; p is not modified.
     void observeRx(const meshtastic_MeshPacket &p);
 
+    /// How long a noteLoraRx() waits for the observeRx() of its packet, and how many can wait at once.
+    static constexpr uint32_t LORA_NOTE_MAX_AGE_MS = 5000;
+    static constexpr size_t LORA_NOTE_SLOTS = 16;
+
+    /// From the radio, before it hands p on: the coding-rate denominator and airtime (0 = unknown) observeRx() stores
+    /// for this copy. Keyed by the packet's address as well as from and id, since every copy of a flood shares those.
+    void noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs);
+
     /// The longest LoRa frame, PacketHeader included, as RadioBuffer holds it.
     static constexpr size_t MAX_FRAME_LEN = 256;
 
@@ -132,6 +140,8 @@ class MeshMapModule : private concurrency::OSThread
         uint32_t sender, destination, packetId, requestId;
         int16_t channelHash; // -1 when the frame arrived already decoded
         uint8_t hopStart, hopLimit, relayByte, nextHopByte, transport;
+        uint8_t codingRate; // the x in 4/x from this copy's LoRa header; 0 when unknown
+        uint32_t airtimeMs; // as the radio timed this copy; 0 when unknown
         bool wantAck, viaMqtt, hasRssi;
         float snr;
         int32_t rssi;
@@ -178,6 +188,14 @@ class MeshMapModule : private concurrency::OSThread
         STMT_COUNT
     };
 
+    struct LoraNote {
+        const meshtastic_MeshPacket *packet; // null when the slot is free
+        uint32_t from, id, notedAtMs, airtimeMs;
+        uint8_t codingRate;
+    };
+    /// Consume the note for this copy into o, if one is fresh enough. Call with queueLock held.
+    void takeLoraNote(const meshtastic_MeshPacket &p, Observation &o);
+
     void write(const Observation &o);
     void writeCorrupt(const CorruptObservation &c);
     void writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir);
@@ -192,6 +210,7 @@ class MeshMapModule : private concurrency::OSThread
     concurrency::Lock queueLock;
     std::deque<Observation> pending;
     std::deque<CorruptObservation> pendingCorrupt; // shares queueLock and MAX_QUEUED with pending
+    LoraNote loraNotes[LORA_NOTE_SLOTS] = {};      // also under queueLock
     uint32_t dropped = 0;
     uint32_t droppedReported = 0;
     uint32_t retentionDays;

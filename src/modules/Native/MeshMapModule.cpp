@@ -5,8 +5,10 @@
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
+#include "UptimeClock.h"
 #include "mesh/CryptoEngine.h"
 #include "mesh/Router.h"
+#include "mesh/Throttle.h"
 #include "mesh/mesh-pb-constants.h"
 #include "sleep.h"
 #include <cstdlib>
@@ -34,7 +36,8 @@ static const char *const MIGRATIONS[] = {
     "  snr REAL,"
     "  rssi INTEGER,"
     "  size INTEGER NOT NULL,"
-    "  airtime_ms INTEGER,"
+    "  airtime_ms INTEGER," // as the radio timed this copy; NULL when unknown or not LoRa
+    "  cr INTEGER,"         // coding-rate denominator 5-8 from the received LoRa header; NULL when unknown or not LoRa
     "  portnum INTEGER,"
     "  our_action INTEGER NOT NULL DEFAULT 0," // MeshMapAction
     "  decoded INTEGER NOT NULL DEFAULT 0,"    // MeshMapDecode
@@ -247,8 +250,8 @@ bool MeshMapModule::prepareStatements()
 {
     static const char *const SQL[STMT_COUNT] = {
         "INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, channel_hash, hop_start, hop_limit, relay_byte,"
-        " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, portnum, our_action, decoded, payload)"
-        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17, ?18);",
+        " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, airtime_ms, cr, portnum, our_action, decoded,"
+        " payload) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?20, ?16, 0, ?17, ?18);",
         "INSERT INTO rx_corrupt(rx_time_ms, size, snr, rssi, airtime_ms, error, header_valid, raw)"
         " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
         "DELETE FROM rx_corrupt WHERE rowid IN (SELECT rowid FROM rx_corrupt WHERE rx_time_ms < ?1 LIMIT ?2);",
@@ -362,7 +365,43 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
     }
 
     concurrency::LockGuard g(&queueLock);
+    if (isLora(o.transport))
+        takeLoraNote(p, o);
     pending.push_back(o);
+}
+
+void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs)
+{
+    if (!isReady())
+        return;
+    const uint32_t now = Time::getMillis();
+    concurrency::LockGuard g(&queueLock);
+    // The same key noted again (its pool slot reused after a drop) replaces its note; else a free slot, else the oldest.
+    LoraNote *slot = &loraNotes[0];
+    for (LoraNote &n : loraNotes) {
+        if (n.packet == p && n.from == p->from && n.id == p->id) {
+            slot = &n;
+            break;
+        }
+        if (slot->packet && (!n.packet || now - n.notedAtMs > now - slot->notedAtMs))
+            slot = &n;
+    }
+    *slot = {p, p->from, p->id, now, airtimeMs, codingRate};
+}
+
+void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
+{
+    for (LoraNote &n : loraNotes) {
+        if (n.packet != &p || n.from != p.from || n.id != p.id)
+            continue;
+        // A note left by a packet dropped before observeRx() must not lend its facts to a later one in that pool slot
+        if (Throttle::isWithinTimespanMs(n.notedAtMs, LORA_NOTE_MAX_AGE_MS)) {
+            o.codingRate = n.codingRate;
+            o.airtimeMs = n.airtimeMs;
+        }
+        n.packet = nullptr;
+        return;
+    }
 }
 
 void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi,
@@ -671,6 +710,10 @@ void MeshMapModule::write(const Observation &o)
             sqlite3_bind_int(s, 14, o.rssi);
     }
     sqlite3_bind_int(s, 15, o.size);
+    if (o.airtimeMs)
+        sqlite3_bind_int64(s, 19, o.airtimeMs);
+    if (o.codingRate)
+        sqlite3_bind_int(s, 20, o.codingRate);
     if (decoded)
         sqlite3_bind_int(s, 16, o.portnum);
     sqlite3_bind_int(s, 17, (int)o.decoded);

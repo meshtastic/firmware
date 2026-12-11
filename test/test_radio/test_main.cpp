@@ -3,7 +3,7 @@
 // Why: modem parameters, slot selection and stale-IRQ handling decide whether the radio
 // hears and transmits on the right channel.
 // Regression guarded: a preset clamp, a slot formula, or a stale RX flag re-arming a frame
-// too early.
+// too early; a received LoRa header's coding rate mapped to the wrong 4/x, or a bogus one timed.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -888,6 +888,50 @@ static void test_computePacketTime_rxWithoutHeaderInfoUsesConfiguredModem()
     delete radioIf;
 }
 
+// loraCodingRateDenominator() is the one raw-header-to-4/x mapping: computePacketTime() times a received frame on it and
+// MeshMap stores it as rx_frame.cr, so the two cannot drift. Raw 1-4 are 4/5..4/8, raw 7 is 4/8, raw 5 and 6 are the
+// SX127x/LR long-interleave codes kept as 5 and 6, and raw 0 or above 7 is unknown (0), never a rate to multiply by.
+static void test_loraCodingRateDenominator_mapsRawHeaderValues()
+{
+    TEST_ASSERT_EQUAL_UINT8(5, loraCodingRateDenominator(1));
+    TEST_ASSERT_EQUAL_UINT8(6, loraCodingRateDenominator(2));
+    TEST_ASSERT_EQUAL_UINT8(7, loraCodingRateDenominator(3));
+    TEST_ASSERT_EQUAL_UINT8(8, loraCodingRateDenominator(4));
+    TEST_ASSERT_EQUAL_UINT8(5, loraCodingRateDenominator(5));
+    TEST_ASSERT_EQUAL_UINT8(6, loraCodingRateDenominator(6));
+    TEST_ASSERT_EQUAL_UINT8(8, loraCodingRateDenominator(7));
+    TEST_ASSERT_EQUAL_UINT8(0, loraCodingRateDenominator(0));
+    TEST_ASSERT_EQUAL_UINT8(0, loraCodingRateDenominator(8));
+    TEST_ASSERT_EQUAL_UINT8(0, loraCodingRateDenominator(255));
+}
+
+// A bogus header rate (raw 0 or above 7) is ignored with its CRC flag, timing the frame on the configured modem; a
+// long-interleave code is timed as its own denominator. Pins that computePacketTime() kept its behaviour when its
+// mapping moved into loraCodingRateDenominator().
+static void test_computePacketTime_rxBogusHeaderCodingRateTimesTheConfiguredModem()
+{
+    auto *radioIf = makeTestableRadioLibInterface(); // configured 4/5, CRC on
+    FakeLoraRadio radio;
+    radio.headerInfoResult = RADIOLIB_ERR_NONE;
+    radio.headerCrcEnabled = false;
+    radio.calculatedTimeOnAir = 81000;
+
+    for (uint8_t raw : {(uint8_t)0, (uint8_t)8}) {
+        radio.headerCodingRate = raw;
+        TEST_ASSERT_EQUAL_UINT32(81, radioIf->computePacketTimePublic(radio, 32, true));
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(5, radio.lastCodingRate, "a bogus header rate must not be timed");
+        TEST_ASSERT_TRUE_MESSAGE(radio.lastCrcEnabled, "a bogus header's CRC flag must not be taken either");
+    }
+    for (uint8_t raw : {(uint8_t)5, (uint8_t)6}) {
+        radio.headerCodingRate = raw;
+        radioIf->computePacketTimePublic(radio, 32, true);
+        TEST_ASSERT_EQUAL_UINT8(raw, radio.lastCodingRate);
+        TEST_ASSERT_FALSE(radio.lastCrcEnabled);
+    }
+
+    delete radioIf;
+}
+
 // Every RADIOLIB_ERR_* is rejected, every duration a LoRa packet can actually take is kept.
 static void test_isRadioLibTimeError_separatesCodesFromDurations()
 {
@@ -1574,6 +1618,8 @@ void setup()
     RUN_TEST(test_computePacketTime_reportsNoAirtimeWhenNothingCanBeComputed);
     RUN_TEST(test_computePacketTime_rxUsesHeaderInfoAndIsGuarded);
     RUN_TEST(test_computePacketTime_rxWithoutHeaderInfoUsesConfiguredModem);
+    RUN_TEST(test_loraCodingRateDenominator_mapsRawHeaderValues);
+    RUN_TEST(test_computePacketTime_rxBogusHeaderCodingRateTimesTheConfiguredModem);
     RUN_TEST(test_isRadioLibTimeError_separatesCodesFromDurations);
     RUN_TEST(test_clearReadIrqs_alsoDiscardsTheUnreadFrame);
     RUN_TEST(test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble);
