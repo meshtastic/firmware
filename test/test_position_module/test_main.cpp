@@ -1,18 +1,23 @@
 // PositionModule's broadcast-policy and conversion helpers (src/modules/PositionModule.cpp):
 // positionWithinPrecisionCell(), effectiveBroadcastIntervalMs(), shouldSendPositionToPhone(),
-// copyAltitudeFields(), groundSpeedKmhToCmPerSec() and allocAtakPli()'s speed field.
+// copyAltitudeFields(), groundSpeedKmhToCmPerSec() and allocAtakPli()'s speed field, plus how a
+// detected but stalled hardware RTC affects the mesh-time gate and the position packet time.
 //
 // Why: these decide how often a node sends its position and what the payload carries.
 // Regression guarded: jitter inside the precision cell counted as movement, the stationary
 // interval floor not applied, the phone cadence ignored or broken by millis() rollover,
-// altitude presence lost, and ground speed sent in the wrong unit. Receive handling, NodeDB
-// updates and publication are not exercised here.
+// altitude presence lost, ground speed sent in the wrong unit, and a stalled RTC that still
+// blocks mesh time or stamps its stale time on outgoing positions. NodeDB updates and
+// publication are not exercised here.
 
 #include "TestUtil.h"
+#include "gps/RTC.h"
+#include "main.h"
 #include "mesh/NodeDB.h"
 #include "mesh/Router.h"
 #include "mesh/generated/meshtastic/atak.pb.h"
 #include "modules/PositionModule.h"
+#include "support/MockMeshService.h"
 #include <cstring>
 #include <unity.h>
 
@@ -277,6 +282,147 @@ static void test_allocAtakPli_speedIsCmPerSec()
     TEST_ASSERT_EQUAL_UINT32(2778U, tak.speed); // 100 km/h in cm/s, not the raw 100
 }
 
+// A PCF8563 that answers on I2C but whose oscillator is stopped reads back the last time written on
+// every boot. readFromRTC() marks it stalled, and hasWorkingHardwareRTC() then reports false. The
+// two places PositionModule used to test only rtc_found are pinned here through the module itself:
+// - trySetRtc() (reached from handleReceivedProtobuf()) must accept a remote position's time when the
+//   only "hardware RTC" is stalled. Before the fix the node ignored mesh time forever.
+// - allocPositionPacket() (reached from allocReply()) must not stamp a position with device-quality
+//   time from a stalled RTC; with only mesh-quality time it sends time 0.
+// Each test runs the working-RTC case first, so an always-true or always-false gate fails too.
+class PositionTimeProbe : public PositionModule
+{
+  public:
+    using PositionModule::allocReply;
+    using PositionModule::handleReceivedProtobuf;
+};
+
+static const uint32_t kMeshEpoch = 1800000000; // 2027-01-15, after any BUILD_EPOCH this tree is built with
+
+struct PositionTimeFixture {
+    NodeDB *savedNodeDB = nodeDB;
+    Router *savedRouter = router;
+    MeshService *savedService = service;
+    meshtastic_LocalConfig savedConfig = config;
+    meshtastic_Position savedLocalPosition = localPosition;
+    ScanI2C::DeviceAddress savedRtc = rtc_found;
+    meshtastic_Channel savedChannel0;
+    MockMeshService *svc = nullptr;
+    PositionTimeProbe *probe = nullptr;
+
+    PositionTimeFixture()
+    {
+        nodeDB = new NodeDB(); // its constructor loads the globals, so they are set afterwards
+        router = new Router();
+        svc = new MockMeshService();
+        service = svc;
+        savedChannel0 = channels.getByIndex(0);
+        meshtastic_Channel &ch = channels.getByIndex(0);
+        ch.role = meshtastic_Channel_Role_PRIMARY;
+        ch.settings.has_module_settings = true;
+        ch.settings.module_settings.position_precision = 32;
+        config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+        config.position.fixed_position = false;
+        localPosition = meshtastic_Position_init_zero;
+        localPosition.latitude_i = 374221234;
+        localPosition.longitude_i = -1220845678;
+        rtc_found = ScanI2C::DeviceAddress(ScanI2C::I2CPort::WIRE, 0x51);
+        resetRTCStateForTests();
+        probe = new PositionTimeProbe();
+    }
+
+    ~PositionTimeFixture()
+    {
+        delete probe;
+        meshtastic_MeshPacket *p;
+        while ((p = svc->getForPhone()) != nullptr)
+            svc->releaseToPool(p);
+        service = savedService;
+        delete svc;
+        delete router;
+        delete nodeDB;
+        nodeDB = savedNodeDB;
+        router = savedRouter;
+        config = savedConfig;
+        localPosition = savedLocalPosition;
+        channels.getByIndex(0) = savedChannel0;
+        rtc_found = savedRtc;
+        resetRTCStateForTests();
+    }
+
+    // Deliver a remote position carrying kMeshEpoch on the primary channel; returns the RTC quality after.
+    RTCQuality receiveRemoteTime()
+    {
+        meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+        mp.from = nodeDB->getNodeNum() ^ 0x5A5A5A5A;
+        mp.channel = 0;
+        mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        mp.decoded.portnum = meshtastic_PortNum_POSITION_APP;
+        meshtastic_Position pos = meshtastic_Position_init_zero;
+        pos.latitude_i = 374000000;
+        pos.longitude_i = -1220000000;
+        pos.time = kMeshEpoch;
+        pos.location_source = meshtastic_Position_LocSource_LOC_INTERNAL;
+        probe->handleReceivedProtobuf(mp, &pos);
+        return getRTCQuality();
+    }
+
+    // Build a position reply and decode its time field; UINT32_MAX if no packet came back.
+    uint32_t replyTime()
+    {
+        meshtastic_MeshPacket *mp = probe->allocReply();
+        if (!mp)
+            return UINT32_MAX;
+        meshtastic_Position out = meshtastic_Position_init_zero;
+        bool ok = pb_decode_from_bytes(mp->decoded.payload.bytes, mp->decoded.payload.size, &meshtastic_Position_msg, &out);
+        packetPool.release(mp);
+        return ok ? out.time : UINT32_MAX;
+    }
+};
+
+static void test_meshTimeGate_stalledRtcAcceptsMeshTime()
+{
+    RTCQuality withWorkingRtc, withStalledRtc;
+    uint32_t meshTime;
+    {
+        PositionTimeFixture f;
+        withWorkingRtc = f.receiveRemoteTime();
+    }
+    {
+        PositionTimeFixture f;
+        setRTCStalledForTests(true);
+        withStalledRtc = f.receiveRemoteTime();
+        meshTime = getValidTime(RTCQualityFromNet);
+    }
+
+    TEST_ASSERT_EQUAL_MESSAGE(RTCQualityNone, withWorkingRtc, "a working RTC still outranks mesh time");
+    TEST_ASSERT_EQUAL_MESSAGE(RTCQualityFromNet, withStalledRtc, "a stalled RTC must not block mesh time");
+    TEST_ASSERT_UINT32_WITHIN(5, kMeshEpoch, meshTime);
+}
+
+static void test_positionPacketTime_stalledRtcSendsNoTime()
+{
+    uint32_t withWorkingRtc, withStalledRtc;
+    {
+        PositionTimeFixture f;
+        struct timeval tv = {(time_t)kMeshEpoch, 0};
+        perhapsSetRTC(RTCQualityFromNet, &tv);
+        f.receiveRemoteTime(); // sets the module's precision from channel 0
+        withWorkingRtc = f.replyTime();
+    }
+    {
+        PositionTimeFixture f;
+        struct timeval tv = {(time_t)kMeshEpoch, 0};
+        perhapsSetRTC(RTCQualityFromNet, &tv);
+        setRTCStalledForTests(true);
+        f.receiveRemoteTime();
+        withStalledRtc = f.replyTime();
+    }
+
+    TEST_ASSERT_UINT32_WITHIN_MESSAGE(5, kMeshEpoch, withWorkingRtc, "a working RTC's time is sent");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, withStalledRtc, "mesh-quality time from a stalled RTC node is stripped");
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -311,6 +457,8 @@ void setup()
     RUN_TEST(test_groundSpeedKmhToCmPerSec_roundsToNearest);
     RUN_TEST(test_groundSpeedKmhToCmPerSec_saturatesAtMax);
     RUN_TEST(test_allocAtakPli_speedIsCmPerSec);
+    RUN_TEST(test_meshTimeGate_stalledRtcAcceptsMeshTime);
+    RUN_TEST(test_positionPacketTime_stalledRtcSendsNoTime);
     exit(UNITY_END());
 }
 
