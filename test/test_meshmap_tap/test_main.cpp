@@ -36,7 +36,8 @@
 // The nodedb table copies our NodeDB, because a relay usually never sends a frame of its own in a window and its
 // relay byte can then only be matched against what NodeDB knows. Guarded: a node without a user, hop count or
 // SNR stored as empty name, hops 0 (a direct neighbour) or 0 dB instead of NULL; every row rewritten each snapshot;
-// a changed hop count not written; nodes outside the retention window written back straight after a prune.
+// a changed hop count not written; nodes outside the retention window written back straight after a prune; an
+// entry NodeDB never stamped (last_heard 0) read as 1970 and dropped.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -573,6 +574,22 @@ void test_nodedb_rows_outside_retention_are_skipped_and_pruned(void)
     TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb;"));
 }
 
+// A field node heard directly over RF had last_heard 0 in NodeDB; reading 0 as 1970 dropped its row and its name.
+void test_nodedb_entry_never_stamped_is_kept_until_unchanged_for_the_retention_window(void)
+{
+    MeshMapModule map(dbPath, 30);
+    meshtastic_NodeInfoLite unstamped = nodeInfo(0xf693bd54, 0);
+
+    TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({&unstamped}, PRUNE_NOW_MS));
+    map.prune(PRUNE_NOW_MS + 29 * DAY_MS);
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM nodedb;"));
+
+    // Unchanged for longer than the window: pruned, and the next snapshot writes it back fresh.
+    map.prune(PRUNE_NOW_MS + 31 * DAY_MS);
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM nodedb;"));
+    TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({&unstamped}, PRUNE_NOW_MS + 31 * DAY_MS));
+}
+
 static bool fileExists(const std::string &path)
 {
     struct stat st;
@@ -653,6 +670,7 @@ void setup()
     RUN_TEST(test_nodedb_snapshot_stores_what_nodedb_knows_and_null_for_what_it_does_not);
     RUN_TEST(test_nodedb_snapshot_rewrites_only_rows_that_changed);
     RUN_TEST(test_nodedb_rows_outside_retention_are_skipped_and_pruned);
+    RUN_TEST(test_nodedb_entry_never_stamped_is_kept_until_unchanged_for_the_retention_window);
     RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
     RUN_TEST(test_reboot_notification_closes_the_database);
 #endif

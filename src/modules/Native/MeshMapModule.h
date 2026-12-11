@@ -100,7 +100,7 @@ class MeshMapModule : private concurrency::OSThread
     /// Delete one pass of rows older than the retention window, measured back from nowMs (epoch ms).
     PruneResult prune(int64_t nowMs);
 
-    /// Upsert these NodeDB entries into the nodedb table, skipping any not heard within the retention window.
+    /// Upsert these NodeDB entries into the nodedb table, skipping any last heard before the retention window.
     /// Returns the number of rows inserted or changed; unchanged entries are not rewritten.
     size_t snapshotNodes(const std::vector<const meshtastic_NodeInfoLite *> &nodes, int64_t nowMs);
 

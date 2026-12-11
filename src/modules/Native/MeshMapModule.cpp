@@ -260,7 +260,8 @@ bool MeshMapModule::prepareStatements()
         " heard_rf = excluded.heard_rf WHERE (last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr,"
         " via_mqtt, heard_rf) IS NOT (excluded.last_heard, excluded.long_name, excluded.short_name, excluded.hw_model,"
         " excluded.role, excluded.hops_away, excluded.next_hop, excluded.snr, excluded.via_mqtt, excluded.heard_rf);",
-        "DELETE FROM nodedb WHERE last_heard < ?1;",
+        // updated_at covers entries NodeDB has never stamped (last_heard 0).
+        "DELETE FROM nodedb WHERE max(last_heard * 1000, updated_at) < ?1;",
     };
     for (int i = 0; i < STMT_COUNT; i++) {
         if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
@@ -389,7 +390,7 @@ int32_t MeshMapModule::runOnce()
         std::vector<const meshtastic_NodeInfoLite *> nodes;
         for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
             const meshtastic_NodeInfoLite *n = nodeDB->getMeshNodeByIndex(i);
-            if (n && n->num != nodeDB->getNodeNum())
+            if (n) // ours too: it is the only place our own names are kept
                 nodes.push_back(n);
         }
         snapshotNodes(nodes, wallClockMs());
@@ -448,7 +449,7 @@ MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
     pruneTable(stmts[PRUNE_POSITION], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_LINK], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_NODE], cutoffS, r.removed);
-    pruneTable(stmts[PRUNE_NODEDB], cutoffS, r.removed);
+    pruneTable(stmts[PRUNE_NODEDB], cutoffMs, r.removed);
     if (!db.exec("COMMIT;")) {
         db.exec("ROLLBACK;");
         return {0, false};
@@ -466,7 +467,8 @@ size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoL
     size_t changed = 0;
     sqlite3_stmt *s = stmts[UPSERT_NODEDB];
     for (const meshtastic_NodeInfoLite *n : nodes) {
-        if (clockSet && (int64_t)n->last_heard < cutoffS)
+        // last_heard 0 is "never stamped", not old: such nodes can still be heard directly.
+        if (clockSet && n->last_heard != 0 && (int64_t)n->last_heard < cutoffS)
             continue;
         bindU32(s, 1, n->num);
         sqlite3_bind_int64(s, 2, nowMs);
