@@ -15,6 +15,13 @@
 // rx_corrupt and rx_frame.payload are read by a separate analysis tool built against an agreed DDL, so their
 // columns are pinned by name, type, NOT NULL and order. Guarded: a column renamed, retyped, reordered or made
 // NOT NULL, which the reader would fail on or misread, and the time index a retention prune depends on.
+//
+// position and nodedb's position columns are read by the same tool, so they are pinned the same way, along with
+// position's (nodenum, packet_id) WITHOUT ROWID key, which is what makes INSERT OR IGNORE store one row per packet
+// rather than per copy. Guarded: a column the reader expects missing or reshaped, the key dropped (every copy of a
+// flood becomes a row), and position_time not indexing rx_time_ms. The link table, link_dst and node.mobility /
+// node.mobility_conf were reserved and never written; guarded: any of them coming back, which a reader would take
+// for data that is simply absent.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -61,8 +68,7 @@ void test_fresh_database_reaches_current_schema(void)
 
     TEST_ASSERT_TRUE(map.isReady());
     TEST_ASSERT_EQUAL_INT(MeshMapModule::schemaVersion(), map.database().userVersion());
-    for (const char *table :
-         {"rx_frame", "node", "link", "remote_report", "position", "route_hop", "session", "nodedb", "rx_corrupt"})
+    for (const char *table : {"rx_frame", "node", "remote_report", "position", "route_hop", "session", "nodedb", "rx_corrupt"})
         TEST_ASSERT_TRUE_MESSAGE(tableExists(map.database().handle(), table), table);
 }
 
@@ -182,6 +188,61 @@ void test_raw_frame_columns_match_the_reader_contract(void)
     sqlite3_finalize(stmt);
 }
 
+// The comma-joined names of an index's columns, in order.
+static std::string indexColumns(sqlite3 *db, const char *index)
+{
+    sqlite3_stmt *stmt = nullptr;
+    const std::string sql = std::string("SELECT name FROM pragma_index_info('") + index + "') ORDER BY seqno;";
+    sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+    std::string out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (!out.empty())
+            out += ",";
+        out += reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+void test_position_and_nodedb_columns_match_the_reader_contract(void)
+{
+    MeshMapModule map(dbPath);
+    TEST_ASSERT_TRUE(map.isReady());
+    sqlite3 *db = map.database().handle();
+
+    TEST_ASSERT_EQUAL_STRING("nodenum INTEGER 1,packet_id INTEGER 1,rx_time_ms INTEGER 1,pos_time INTEGER 0,"
+                             "latitude_i INTEGER 1,longitude_i INTEGER 1,altitude INTEGER 0,precision_bits INTEGER 0,"
+                             "location_source INTEGER 0,ground_speed INTEGER 0",
+                             columns(db, "position").c_str());
+    // WITHOUT ROWID keyed on (nodenum, packet_id): the key is what makes INSERT OR IGNORE one row per packet.
+    sqlite3_stmt *stmt = nullptr;
+    sqlite3_prepare_v2(db, "SELECT sql LIKE '%WITHOUT ROWID%' FROM sqlite_master WHERE name = 'position';", -1, &stmt, nullptr);
+    TEST_ASSERT_EQUAL_INT(SQLITE_ROW, sqlite3_step(stmt));
+    TEST_ASSERT_EQUAL_INT64(1, sqlite3_column_int64(stmt, 0));
+    sqlite3_finalize(stmt);
+    TEST_ASSERT_EQUAL_STRING("nodenum,packet_id", indexColumns(db, "sqlite_autoindex_position_1").c_str());
+    TEST_ASSERT_EQUAL_STRING("rx_time_ms", indexColumns(db, "position_time").c_str());
+
+    const std::string nodedb = columns(db, "nodedb");
+    const std::string tail = ",heard_rf INTEGER 1,latitude_i INTEGER 0,longitude_i INTEGER 0,altitude INTEGER 0,"
+                             "position_time INTEGER 0,location_source INTEGER 0,precision_bits INTEGER 0";
+    TEST_ASSERT_TRUE_MESSAGE(nodedb.size() > tail.size() && nodedb.compare(nodedb.size() - tail.size(), tail.size(), tail) == 0,
+                             nodedb.c_str());
+}
+
+// link, link_dst and node.mobility/mobility_conf were reserved and never written; the analysis runs offline from rx_frame.
+void test_unused_link_table_and_mobility_columns_are_gone(void)
+{
+    MeshMapModule map(dbPath);
+    TEST_ASSERT_TRUE(map.isReady());
+    sqlite3 *db = map.database().handle();
+
+    TEST_ASSERT_FALSE(tableExists(db, "link"));
+    TEST_ASSERT_EQUAL_STRING("", indexColumns(db, "link_dst").c_str());
+    TEST_ASSERT_EQUAL_STRING("nodenum INTEGER 0,first_heard INTEGER 1,last_heard INTEGER 1,role INTEGER 0,hw_model INTEGER 0",
+                             columns(db, "node").c_str());
+}
+
 // DBPath in config.yaml is a directory and may be written with or without its trailing slash.
 void test_pathIn_joins_with_or_without_trailing_slash(void)
 {
@@ -209,6 +270,8 @@ void setup()
     RUN_TEST(test_unopenable_path_leaves_module_inert);
     RUN_TEST(test_database_is_in_wal_mode);
     RUN_TEST(test_raw_frame_columns_match_the_reader_contract);
+    RUN_TEST(test_position_and_nodedb_columns_match_the_reader_contract);
+    RUN_TEST(test_unused_link_table_and_mobility_columns_are_gone);
     RUN_TEST(test_pathIn_joins_with_or_without_trailing_slash);
 #endif
     exit(UNITY_END());

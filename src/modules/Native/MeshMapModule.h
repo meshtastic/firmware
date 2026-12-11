@@ -14,16 +14,12 @@
 #include <string>
 #include <vector>
 
+class NodeDB;
+
 // Codes stored in meshmap.db columns. Append only: rows written by older builds keep their meaning.
 
 /// rx_frame.our_action
 enum class MeshMapAction : uint8_t { NONE = 0, RELAYED = 1, RELAY_CANCELLED = 2, FILTERED = 3 };
-
-/// link.evidence - how a directed link was learned
-enum class MeshMapEvidence : uint8_t { DIRECT_RX = 0, NEIGHBOR_INFO = 1, TRACEROUTE = 2, FLOOD_INFERENCE = 3 };
-
-/// node.mobility
-enum class MeshMapMobility : uint8_t { UNKNOWN = 0, STATIONARY = 1, MOBILE = 2 };
 
 /// rx_frame.decoded
 enum class MeshMapDecode : uint8_t { NO_CHANNEL = 0, DECODED = 1, FAILED = 2 };
@@ -32,7 +28,7 @@ enum class MeshMapDecode : uint8_t { NO_CHANNEL = 0, DECODED = 1, FAILED = 2 };
 enum class MeshMapRouteDirection : uint8_t { TOWARDS = 0, BACK = 1 };
 
 /**
- * Native-only passive map of the mesh: who hears whom, how well, and which nodes move, kept in its
+ * Native-only passive map of the mesh: who hears whom, how well, and where nodes report themselves, kept in its
  * own SQLite database rather than NodeDB. Node numbers are stored as unsigned 32-bit values in
  * INTEGER columns - bind them with sqlite3_bind_int64, never sqlite3_bind_int.
  *
@@ -111,9 +107,20 @@ class MeshMapModule : private concurrency::OSThread
     /// Delete one pass of rows older than the retention window, measured back from nowMs (epoch ms).
     PruneResult prune(int64_t nowMs);
 
+    /// One NodeDB entry and the position NodeDB holds for it, as snapshotNodes() copies them.
+    struct NodeSnapshot {
+        NodeSnapshot(const meshtastic_NodeInfoLite *node) : node(node) {}
+        const meshtastic_NodeInfoLite *node;
+        bool hasPosition = false;
+        meshtastic_PositionLite position = meshtastic_PositionLite_init_zero;
+    };
+
     /// Upsert these NodeDB entries into the nodedb table, skipping any last heard before the retention window.
     /// Returns the number of rows inserted or changed; unchanged entries are not rewritten.
-    size_t snapshotNodes(const std::vector<const meshtastic_NodeInfoLite *> &nodes, int64_t nowMs);
+    size_t snapshotNodes(const std::vector<NodeSnapshot> &nodes, int64_t nowMs);
+
+    /// snapshotNodes() over every entry in nodeDb, our own included, with each one's stored position.
+    size_t snapshotNodeDB(NodeDB &nodeDb, int64_t nowMs);
 
   protected:
     int32_t runOnce() override;
@@ -159,11 +166,11 @@ class MeshMapModule : private concurrency::OSThread
         UPDATE_NODE_USER,
         INSERT_REPORT,
         INSERT_HOP,
+        INSERT_POSITION,
         PRUNE_FRAME,
         PRUNE_REPORT,
         PRUNE_HOP,
         PRUNE_POSITION,
-        PRUNE_LINK,
         PRUNE_NODE,
         INSERT_SESSION,
         UPSERT_NODEDB,
@@ -174,6 +181,7 @@ class MeshMapModule : private concurrency::OSThread
     void write(const Observation &o);
     void writeCorrupt(const CorruptObservation &c);
     void writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir);
+    void writePosition(const Observation &o, const meshtastic_Position &pos);
     bool prepareStatements();
     bool pruneTable(sqlite3_stmt *s, int64_t cutoff, size_t &removed);
     void finalizeStatements();

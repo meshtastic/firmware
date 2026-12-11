@@ -39,6 +39,17 @@
 // a changed hop count not written; nodes outside the retention window written back straight after a prune; an
 // entry NodeDB never stamped (last_heard 0) read as 1970 and dropped, or stored as 0 rather than NULL.
 //
+// Positions: write() decodes each decoded POSITION_APP copy into the position table, keyed (nodenum, packet_id) and
+// inserted OR IGNORE, so a flood heard five times is one fix, not five. The sender is `from`, whether the packet is a
+// request or a reply. A field the sender left out is NULL; lat 0 / lon 0 together is "no fix" and writes nothing.
+// snapshotNodeDB() copies NodeDB's own stored position (the nodePositions satellite map, via copyNodePosition())
+// into nodedb, our own entry included - nothing else records where this node is. Regressions guarded: a row per copy;
+// positions not written at all, or only for one of request/reply; an unset field stored as 0 (a fix at 1970, a node
+// at sea level, LOC_UNSET); a no-fix 0,0 stored as a point in the Gulf of Guinea, or a real point on the equator or
+// prime meridian dropped; the parsed part of a copy that failed to decode trusted; position outside the ms cutoff or
+// the batching rx_frame gets; nodedb missing our own location or a peer's; a moved node's nodedb row not rewritten,
+// or every row rewritten each snapshot. Coordinates are synthetic.
+//
 // Raw frames: RadioLibInterface::handleReceiveInterrupt() in src/mesh/RadioLibInterface.cpp hands a frame that failed
 // readData() to MeshMapModule::observeCorruptRx() (native builds with SQLite only), and observeRx() keeps each LoRa
 // copy's encrypted bytes in rx_frame.payload. Channel encryption is AES-CTR and relays forward the ciphertext byte for
@@ -146,6 +157,32 @@ static meshtastic_MeshPacket encryptRoute(NodeNum from, NodeNum to, PacketId id,
     const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_RouteDiscovery_msg, &r);
     TEST_ASSERT_GREATER_THAN(0, len);
     return encryptData(from, to, id, makeData(meshtastic_PortNum_TRACEROUTE_APP, buf, len, requestId));
+}
+
+// Synthetic coordinates only: 10.0 N, 20.0 E.
+static constexpr int32_t TEST_LAT_I = 100000000;
+static constexpr int32_t TEST_LON_I = 200000000;
+
+static meshtastic_Position positionAt(int32_t lat, int32_t lon)
+{
+    meshtastic_Position pos = meshtastic_Position_init_zero;
+    pos.has_latitude_i = pos.has_longitude_i = true;
+    pos.latitude_i = lat;
+    pos.longitude_i = lon;
+    return pos;
+}
+
+static meshtastic_Data positionData(const meshtastic_Position &pos, uint32_t requestId = 0)
+{
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN] = {};
+    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_Position_msg, &pos);
+    return makeData(meshtastic_PortNum_POSITION_APP, buf, len, requestId);
+}
+
+static meshtastic_MeshPacket encryptPosition(NodeNum from, NodeNum to, PacketId id, const meshtastic_Position &pos,
+                                             uint32_t requestId = 0)
+{
+    return encryptData(from, to, id, positionData(pos, requestId));
 }
 
 static int64_t scalar(MeshMapModule &map, const char *sql)
@@ -387,11 +424,142 @@ void test_nodeinfo_fills_role_and_hw_model(void)
     TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM remote_report;"));
 }
 
+void test_position_copy_writes_one_row_with_the_exact_fields(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_Position pos = positionAt(TEST_LAT_I, -TEST_LON_I);
+    pos.has_altitude = true;
+    pos.altitude = 123;
+    pos.time = 1780000000;
+    pos.precision_bits = 13;
+    pos.location_source = meshtastic_Position_LocSource_LOC_INTERNAL;
+    pos.has_ground_speed = true;
+    pos.ground_speed = 7;
+    const int64_t before = MeshMapModule::nowMs();
+
+    map.observeRx(encryptPosition(0xe66788f0, NODENUM_BROADCAST, 0x9a001, pos));
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM position;"));
+    // The sender reads back unsigned, and every field is the one the packet carried.
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM position WHERE nodenum = 3865544944 AND packet_id = 0x9a001"
+                                           " AND pos_time = 1780000000 AND latitude_i = 100000000 AND longitude_i = -200000000"
+                                           " AND altitude = 123 AND precision_bits = 13 AND location_source = 2"
+                                           " AND ground_speed = 7;"));
+    TEST_ASSERT_INT64_WITHIN(5000, before, scalar(map, "SELECT rx_time_ms FROM position;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT rx_time_ms = (SELECT rx_time_ms FROM rx_frame) FROM position;"));
+    TEST_ASSERT_EQUAL_INT64_MESSAGE(0, scalar(map, "SELECT count(*) FROM remote_report;"), "positions have their own table");
+}
+
+// A position request carries the requester's own position and the reply the responder's; each is from its sender.
+void test_position_request_and_reply_each_record_their_sender(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_Data request = positionData(positionAt(TEST_LAT_I, TEST_LON_I));
+    request.want_response = true;
+    map.observeRx(encryptData(SENDER, DEST, 0x9a101, request));
+    map.observeRx(encryptPosition(DEST, SENDER, 0x9a102, positionAt(-TEST_LAT_I, TEST_LON_I), 0x9a101));
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(TEST_LAT_I, scalar(map, "SELECT latitude_i FROM position WHERE nodenum = 0x11223344"
+                                                    " AND packet_id = 0x9a101;"));
+    TEST_ASSERT_EQUAL_INT64(-TEST_LAT_I, scalar(map, "SELECT latitude_i FROM position WHERE nodenum = 0x55667788"
+                                                     " AND packet_id = 0x9a102;"));
+}
+
+// Three copies of one flood: two relays over LoRa and one over MQTT. rx_frame keeps every copy; position keeps one.
+void test_position_second_copy_of_the_same_packet_adds_no_row(void)
+{
+    MeshMapModule map(dbPath);
+    meshtastic_MeshPacket p = encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a201, positionAt(TEST_LAT_I, TEST_LON_I));
+    // Copies a few ms apart, so the row's rx_time_ms shows which copy was kept.
+    map.observeRx(p);
+    testDelay(3);
+    p.relay_node = 0x44;
+    p.hop_limit = 2;
+    map.observeRx(p);
+    testDelay(3);
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    p.via_mqtt = true;
+    map.observeRx(p);
+    TEST_ASSERT_EQUAL_INT(3, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(DISTINCT rx_time_ms) FROM rx_frame WHERE packet_id = 0x9a201;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM position;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT rx_time_ms = (SELECT min(rx_time_ms) FROM rx_frame) FROM position;"));
+
+    // The same copy in a later flush is still the same packet.
+    map.observeRx(p);
+    map.flush();
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM position;"));
+}
+
+// A sender that leaves a field out must read as unknown, not as 0 - except altitude, where a present 0 is sea level.
+void test_position_unset_optionals_are_null(void)
+{
+    MeshMapModule map(dbPath);
+    map.observeRx(encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a301, positionAt(TEST_LAT_I, TEST_LON_I)));
+    meshtastic_Position seaLevel = positionAt(TEST_LAT_I, TEST_LON_I);
+    seaLevel.has_altitude = true;
+    seaLevel.altitude = 0;
+    seaLevel.has_ground_speed = true;
+    seaLevel.ground_speed = 0;
+    map.observeRx(encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a302, seaLevel));
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM position WHERE packet_id = 0x9a301 AND pos_time IS NULL"
+                                           " AND altitude IS NULL AND precision_bits IS NULL AND location_source IS NULL"
+                                           " AND ground_speed IS NULL AND latitude_i = 100000000 AND longitude_i = 200000000;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT altitude FROM position WHERE packet_id = 0x9a302;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT ground_speed FROM position WHERE packet_id = 0x9a302;"));
+}
+
+// 0,0 is what a node without a fix sends, and a bare request carries no coordinates at all. Either axis alone at 0 is a
+// real place on the equator or the prime meridian.
+void test_position_at_lat_0_lon_0_writes_nothing(void)
+{
+    MeshMapModule map(dbPath);
+    map.observeRx(encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a401, positionAt(0, 0)));
+    meshtastic_Position bare = meshtastic_Position_init_zero;
+    bare.time = 1780000000;
+    map.observeRx(encryptPosition(SENDER, DEST, 0x9a402, bare));
+    map.observeRx(encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a403, positionAt(0, TEST_LON_I)));
+    map.observeRx(encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a404, positionAt(TEST_LAT_I, 0)));
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64(4, scalar(map, "SELECT count(*) FROM rx_frame WHERE portnum = 3;"));
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM position;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM position WHERE packet_id IN (0x9a401, 0x9a402);"));
+}
+
+// A copy on a channel we hold whose Data stops parsing after its portnum and payload: what was parsed must not be
+// trusted. Also a copy on a channel we have no key for.
+void test_position_undecodable_copy_writes_nothing(void)
+{
+    MeshMapModule map(dbPath);
+    const meshtastic_Data data = positionData(positionAt(TEST_LAT_I, TEST_LON_I));
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    size_t len = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &data);
+    TEST_ASSERT_GREATER_THAN(0, len);
+    plain[len++] = 0x27; // field 4 with wire type 7, which does not exist
+    map.observeRx(encryptBytes(SENDER, NODENUM_BROADCAST, 0x9a501, plain, len));
+    meshtastic_MeshPacket foreign = encryptPosition(SENDER, NODENUM_BROADCAST, 0x9a502, positionAt(TEST_LAT_I, TEST_LON_I));
+    foreign.channel ^= 0x55;
+    map.observeRx(foreign);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_INT64((int)MeshMapDecode::FAILED, scalar(map, "SELECT decoded FROM rx_frame WHERE packet_id = 0x9a501;"));
+    TEST_ASSERT_EQUAL_INT64((int)MeshMapDecode::NO_CHANNEL,
+                            scalar(map, "SELECT decoded FROM rx_frame WHERE packet_id = 0x9a502;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM position;"));
+}
+
 void test_queue_is_bounded_and_counts_drops(void)
 {
     MeshMapModule map(dbPath);
     const uint8_t body[] = {1};
-    const meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x5001, makeData(meshtastic_PortNum_POSITION_APP, body, 1));
+    // A port the map does not parse: thousands of unparseable positions would each log a decode error.
+    const meshtastic_MeshPacket p = encryptData(SENDER, DEST, 0x5001, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 1));
 
     for (size_t i = 0; i < MeshMapModule::MAX_QUEUED + 5; i++)
         map.observeRx(p);
@@ -419,13 +587,13 @@ static void insertRowsAt(MeshMapModule &map, int64_t ms, uint32_t tag)
     exec(map, "INSERT INTO remote_report(rx_time_ms, sender, destination, packet_id, portnum, payload) VALUES(" + t + "," + n +
                   ",1," + n + ",70,x'00');");
     exec(map, "INSERT INTO route_hop(sender, packet_id, rx_time_ms, direction, idx) VALUES(" + n + "," + n + "," + t + ",0,0);");
-    exec(map, "INSERT INTO position(nodenum, rx_time, latitude_i, longitude_i) VALUES(" + n + "," + s + ",0,0);");
-    exec(map, "INSERT INTO link(src, dst, evidence, first_seen, last_seen) VALUES(" + n + ",1,0," + s + "," + s + ");");
+    exec(map, "INSERT INTO position(nodenum, packet_id, rx_time_ms, latitude_i, longitude_i) VALUES(" + n + "," + n + "," + t +
+                  ",100000000,200000000);");
     exec(map, "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(" + n + "," + s + "," + s + ");");
     exec(map, "INSERT INTO rx_corrupt(rx_time_ms, size, error) VALUES(" + t + ",20,-7);");
 }
 
-static const char *const PRUNED_TABLES[] = {"rx_frame", "remote_report", "route_hop", "position", "link", "node", "rx_corrupt"};
+static const char *const PRUNED_TABLES[] = {"rx_frame", "remote_report", "route_hop", "position", "node", "rx_corrupt"};
 
 void test_prune_removes_only_rows_older_than_retention(void)
 {
@@ -435,13 +603,14 @@ void test_prune_removes_only_rows_older_than_retention(void)
 
     const MeshMapModule::PruneResult r = map.prune(PRUNE_NOW_MS);
 
-    TEST_ASSERT_EQUAL_INT(7, r.removed);
+    TEST_ASSERT_EQUAL_INT(6, r.removed);
     TEST_ASSERT_FALSE(r.more);
     for (const char *table : PRUNED_TABLES) {
         TEST_ASSERT_EQUAL_INT64_MESSAGE(1, scalar(map, ("SELECT count(*) FROM " + std::string(table) + ";").c_str()), table);
     }
     TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT sender FROM rx_frame;"));
     TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT nodenum FROM node;"));
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT nodenum FROM position;"));
 }
 
 void test_prune_follows_the_times_observeRx_writes(void)
@@ -451,6 +620,7 @@ void test_prune_follows_the_times_observeRx_writes(void)
     route.route_count = 1;
     route.route[0] = RELAY_A;
     map.observeRx(encryptRoute(SENDER, DEST, 0x6001, route, 0));
+    map.observeRx(encryptPosition(SENDER, NODENUM_BROADCAST, 0x6002, positionAt(TEST_LAT_I, TEST_LON_I)));
     const uint8_t frame[20] = {};
     map.observeCorruptRx(MeshMapModule::nowMs(), frame, sizeof(frame), -3.0f, -110, 50, RADIOLIB_ERR_CRC_MISMATCH, 1);
     map.flush();
@@ -458,6 +628,7 @@ void test_prune_follows_the_times_observeRx_writes(void)
 
     TEST_ASSERT_EQUAL_INT(0, map.prune(nowMs).removed);
     TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM node;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM position;"));
 
     map.prune(nowMs + 31 * DAY_MS);
     for (const char *table : PRUNED_TABLES) {
@@ -502,6 +673,27 @@ void test_prune_drains_an_rx_corrupt_backlog_in_batches(void)
     TEST_ASSERT_EQUAL_INT(extra, r.removed);
     TEST_ASSERT_FALSE(r.more);
     TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_corrupt;"));
+}
+
+// position is a WITHOUT ROWID table, so its batched DELETE goes through the key rather than rowid.
+void test_prune_drains_a_position_backlog_in_batches(void)
+{
+    MeshMapModule map(dbPath, 30);
+    const int extra = 10;
+    exec(map, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < " +
+                  std::to_string(MeshMapModule::PRUNE_BATCH + extra) +
+                  ") INSERT INTO position(nodenum, packet_id, rx_time_ms, latitude_i, longitude_i) SELECT 1, x, " +
+                  std::to_string(PRUNE_NOW_MS - 40 * DAY_MS) + ", 100000000, 200000000 FROM c;");
+    insertRowsAt(map, PRUNE_NOW_MS - 29 * DAY_MS, 0x7fffffff);
+
+    MeshMapModule::PruneResult r = map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT(MeshMapModule::PRUNE_BATCH, r.removed);
+    TEST_ASSERT_TRUE(r.more);
+
+    r = map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT(extra, r.removed);
+    TEST_ASSERT_FALSE(r.more);
+    TEST_ASSERT_EQUAL_INT64(0x7fffffff, scalar(map, "SELECT group_concat(nodenum) FROM position;"));
 }
 
 void test_prune_does_nothing_with_retention_zero_or_an_unset_clock(void)
@@ -648,6 +840,137 @@ void test_nodedb_entry_never_stamped_is_kept_until_unchanged_for_the_retention_w
     map.prune(PRUNE_NOW_MS + 31 * DAY_MS);
     TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM nodedb;"));
     TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({&unstamped}, PRUNE_NOW_MS + 31 * DAY_MS));
+}
+
+static MeshMapModule::NodeSnapshot withPosition(const meshtastic_NodeInfoLite *n, int32_t lat, int32_t lon)
+{
+    MeshMapModule::NodeSnapshot s(n);
+    s.hasPosition = true;
+    s.position.latitude_i = lat;
+    s.position.longitude_i = lon;
+    return s;
+}
+
+static constexpr const char *NODEDB_POSITION = "SELECT coalesce(latitude_i, 'N') || ',' || coalesce(longitude_i, 'N') || ',' ||"
+                                               " coalesce(altitude, 'N') || ',' || coalesce(position_time, 'N') || ',' ||"
+                                               " coalesce(location_source, 'N') || ',' || coalesce(precision_bits, 'N')"
+                                               " FROM nodedb WHERE nodenum = ";
+
+static std::string nodedbPosition(MeshMapModule &map, NodeNum num)
+{
+    const std::string sql = std::string(NODEDB_POSITION) + std::to_string(num) + ";";
+    sqlite3_stmt *stmt = nullptr;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(map.database().handle(), sql.c_str(), -1, &stmt, nullptr));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SQLITE_ROW, sqlite3_step(stmt), sql.c_str());
+    const std::string out = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+// PositionLite has no presence flags: NodeDB stores an unset altitude, time, source or precision as 0 (a real 0 m as
+// 1 m).
+void test_nodedb_snapshot_carries_stored_position_and_null_without_one(void)
+{
+    MeshMapModule map(dbPath);
+    const meshtastic_NodeInfoLite full = nodeInfo(0x0e807cf0, PRUNE_NOW_MS / 1000 - 60);
+    const meshtastic_NodeInfoLite partial = nodeInfo(0xe66788f0, PRUNE_NOW_MS / 1000 - 60);
+    const meshtastic_NodeInfoLite noFix = nodeInfo(0x692c1c7a, PRUNE_NOW_MS / 1000 - 60);
+    const meshtastic_NodeInfoLite none = nodeInfo(0xf693bd54, PRUNE_NOW_MS / 1000 - 60);
+    MeshMapModule::NodeSnapshot a = withPosition(&full, TEST_LAT_I, -TEST_LON_I);
+    a.position.altitude = 321;
+    a.position.time = 1780000000;
+    a.position.location_source = meshtastic_Position_LocSource_LOC_EXTERNAL;
+    a.position.precision_bits = 32;
+
+    TEST_ASSERT_EQUAL_INT(
+        4, map.snapshotNodes({a, withPosition(&partial, 0, TEST_LON_I), withPosition(&noFix, 0, 0), &none}, PRUNE_NOW_MS));
+
+    TEST_ASSERT_EQUAL_STRING("100000000,-200000000,321,1780000000,3,32", nodedbPosition(map, 0x0e807cf0).c_str());
+    TEST_ASSERT_EQUAL_STRING("0,200000000,N,N,N,N", nodedbPosition(map, 0xe66788f0).c_str());
+    TEST_ASSERT_EQUAL_STRING("N,N,N,N,N,N", nodedbPosition(map, 0x692c1c7a).c_str());
+    TEST_ASSERT_EQUAL_STRING("N,N,N,N,N,N", nodedbPosition(map, 0xf693bd54).c_str());
+}
+
+// Each position column on its own must count as a change, and an unchanged position must not.
+void test_nodedb_snapshot_rewrites_a_row_only_when_its_position_changes(void)
+{
+    MeshMapModule map(dbPath);
+    const meshtastic_NodeInfoLite n = nodeInfo(0x0e807cf0, PRUNE_NOW_MS / 1000 - 60);
+    MeshMapModule::NodeSnapshot s = withPosition(&n, TEST_LAT_I, TEST_LON_I);
+    s.position.altitude = 50;
+    s.position.time = 1780000000;
+    s.position.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
+    s.position.precision_bits = 16;
+    int64_t now = PRUNE_NOW_MS;
+    TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({s}, now));
+    TEST_ASSERT_EQUAL_INT(0, map.snapshotNodes({s}, now += 300000));
+    TEST_ASSERT_EQUAL_INT64(PRUNE_NOW_MS, scalar(map, "SELECT updated_at FROM nodedb;"));
+
+    const struct {
+        const char *field;
+        void (*change)(meshtastic_PositionLite &);
+        const char *expect;
+    } changes[] = {
+        {"latitude_i", [](meshtastic_PositionLite &p) { p.latitude_i += 1; }, "100000001,200000000,50,1780000000,1,16"},
+        {"longitude_i", [](meshtastic_PositionLite &p) { p.longitude_i += 1; }, "100000001,200000001,50,1780000000,1,16"},
+        {"altitude", [](meshtastic_PositionLite &p) { p.altitude += 1; }, "100000001,200000001,51,1780000000,1,16"},
+        {"time", [](meshtastic_PositionLite &p) { p.time += 1; }, "100000001,200000001,51,1780000001,1,16"},
+        {"location_source", [](meshtastic_PositionLite &p) { p.location_source = meshtastic_Position_LocSource_LOC_INTERNAL; },
+         "100000001,200000001,51,1780000001,2,16"},
+        {"precision_bits", [](meshtastic_PositionLite &p) { p.precision_bits = 13; }, "100000001,200000001,51,1780000001,2,13"},
+    };
+    for (const auto &c : changes) {
+        c.change(s.position);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, map.snapshotNodes({s}, now += 300000), c.field);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(c.expect, nodedbPosition(map, 0x0e807cf0).c_str(), c.field);
+        TEST_ASSERT_EQUAL_INT64_MESSAGE(now, scalar(map, "SELECT updated_at FROM nodedb;"), c.field);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, map.snapshotNodes({s}, now + 1), c.field);
+    }
+
+    // Losing the position is a change too.
+    s.hasPosition = false;
+    TEST_ASSERT_EQUAL_INT(1, map.snapshotNodes({s}, now += 300000));
+    TEST_ASSERT_EQUAL_STRING("N,N,N,N,N,N", nodedbPosition(map, 0x0e807cf0).c_str());
+}
+
+// The real NodeDB, so the position comes from where NodeDB keeps it (the nodePositions satellite map, through
+// copyNodePosition) and our own entry - the only record of where we are - is included.
+static NodeDB *positionNodeDB = nullptr;
+
+void test_snapshotNodeDB_carries_our_own_position_and_a_peers(void)
+{
+    if (!positionNodeDB)
+        positionNodeDB = new NodeDB();
+    NodeDB *saved = nodeDB;
+    nodeDB = positionNodeDB;
+    const NodeNum us = positionNodeDB->getNodeNum();
+    const NodeNum peer = 0x0e807cf0;
+    meshtastic_Position ours = positionAt(-TEST_LAT_I, -TEST_LON_I);
+    ours.has_altitude = true;
+    ours.altitude = 0; // NodeDB keeps a real sea level as 1 m
+    ours.time = 1780000000;
+    ours.location_source = meshtastic_Position_LocSource_LOC_INTERNAL;
+    ours.precision_bits = 32;
+    positionNodeDB->updatePosition(us, ours, RX_SRC_LOCAL);
+    meshtastic_Position theirs = positionAt(TEST_LAT_I, TEST_LON_I);
+    theirs.has_altitude = true;
+    theirs.altitude = 75;
+    theirs.time = 1780000100;
+    positionNodeDB->updatePosition(peer, theirs, RX_SRC_RADIO);
+    const NodeNum unplaced = 0x692c1c7a;
+    positionNodeDB->getOrCreateMeshNode(unplaced);
+
+    MeshMapModule map(dbPath);
+    const int64_t now = MeshMapModule::nowMs();
+    const size_t written = map.snapshotNodeDB(*positionNodeDB, now);
+    nodeDB = saved;
+
+    TEST_ASSERT_EQUAL_INT(positionNodeDB->getNumMeshNodes(), written);
+    TEST_ASSERT_GREATER_OR_EQUAL(3, written);
+    TEST_ASSERT_EQUAL_STRING("-100000000,-200000000,1,1780000000,2,32", nodedbPosition(map, us).c_str());
+    TEST_ASSERT_EQUAL_STRING("100000000,200000000,75,1780000100,N,N", nodedbPosition(map, peer).c_str());
+    TEST_ASSERT_EQUAL_STRING("N,N,N,N,N,N", nodedbPosition(map, unplaced).c_str());
+    TEST_ASSERT_EQUAL_INT(0, map.snapshotNodeDB(*positionNodeDB, now + 300000));
 }
 
 static bool fileExists(const std::string &path)
@@ -1051,11 +1374,18 @@ void setup()
     RUN_TEST(test_traceroute_request_records_unknown_hops_including_the_one_we_heard);
     RUN_TEST(test_traceroute_reply_records_both_directions_and_endpoint);
     RUN_TEST(test_nodeinfo_fills_role_and_hw_model);
+    RUN_TEST(test_position_copy_writes_one_row_with_the_exact_fields);
+    RUN_TEST(test_position_request_and_reply_each_record_their_sender);
+    RUN_TEST(test_position_second_copy_of_the_same_packet_adds_no_row);
+    RUN_TEST(test_position_unset_optionals_are_null);
+    RUN_TEST(test_position_at_lat_0_lon_0_writes_nothing);
+    RUN_TEST(test_position_undecodable_copy_writes_nothing);
     RUN_TEST(test_queue_is_bounded_and_counts_drops);
     RUN_TEST(test_prune_removes_only_rows_older_than_retention);
     RUN_TEST(test_prune_follows_the_times_observeRx_writes);
     RUN_TEST(test_prune_drains_a_backlog_in_batches);
     RUN_TEST(test_prune_drains_an_rx_corrupt_backlog_in_batches);
+    RUN_TEST(test_prune_drains_a_position_backlog_in_batches);
     RUN_TEST(test_prune_does_nothing_with_retention_zero_or_an_unset_clock);
     RUN_TEST(test_session_is_recorded_once_and_again_on_change);
     RUN_TEST(test_custom_modem_settings_store_no_preset);
@@ -1063,6 +1393,9 @@ void setup()
     RUN_TEST(test_nodedb_snapshot_rewrites_only_rows_that_changed);
     RUN_TEST(test_nodedb_rows_outside_retention_are_skipped_and_pruned);
     RUN_TEST(test_nodedb_entry_never_stamped_is_kept_until_unchanged_for_the_retention_window);
+    RUN_TEST(test_nodedb_snapshot_carries_stored_position_and_null_without_one);
+    RUN_TEST(test_nodedb_snapshot_rewrites_a_row_only_when_its_position_changes);
+    RUN_TEST(test_snapshotNodeDB_carries_our_own_position_and_a_peers);
     RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
     RUN_TEST(test_reboot_notification_closes_the_database);
     RUN_TEST(test_crc_failed_frame_is_stored_exactly_and_goes_nowhere_else);

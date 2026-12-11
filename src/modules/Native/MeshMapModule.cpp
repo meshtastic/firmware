@@ -61,25 +61,8 @@ static const char *const MIGRATIONS[] = {
     "  first_heard INTEGER NOT NULL,"
     "  last_heard INTEGER NOT NULL,"
     "  role INTEGER,"
-    "  hw_model INTEGER,"
-    "  mobility INTEGER NOT NULL DEFAULT 0,"
-    "  mobility_conf REAL"
+    "  hw_model INTEGER"
     ");"
-
-    "CREATE TABLE link("
-    "  src INTEGER NOT NULL,"
-    "  dst INTEGER NOT NULL,"
-    "  evidence INTEGER NOT NULL,"
-    "  first_seen INTEGER NOT NULL,"
-    "  last_seen INTEGER NOT NULL,"
-    "  samples INTEGER NOT NULL DEFAULT 0,"
-    "  snr_avg REAL,"
-    "  snr_var REAL,"
-    "  successes INTEGER NOT NULL DEFAULT 0,"
-    "  attempts INTEGER NOT NULL DEFAULT 0,"
-    "  PRIMARY KEY (src, dst, evidence)"
-    ") WITHOUT ROWID;"
-    "CREATE INDEX link_dst ON link(dst);"
 
     // One row per copy heard, so a traceroute's partial routes are all kept and replies pair with requests.
     "CREATE TABLE remote_report("
@@ -107,15 +90,21 @@ static const char *const MIGRATIONS[] = {
     "CREATE INDEX route_hop_node ON route_hop(nodenum);"
     "CREATE INDEX route_hop_time ON route_hop(rx_time_ms);"
 
+    // One row per POSITION_APP packet, from the first copy heard.
     "CREATE TABLE position("
     "  nodenum INTEGER NOT NULL,"
-    "  rx_time INTEGER NOT NULL,"
+    "  packet_id INTEGER NOT NULL,"
+    "  rx_time_ms INTEGER NOT NULL,"
+    "  pos_time INTEGER," // s, the sender's own fix time; NULL when unset
     "  latitude_i INTEGER NOT NULL,"
     "  longitude_i INTEGER NOT NULL,"
-    "  altitude INTEGER,"
-    "  precision_bits INTEGER"
-    ");"
-    "CREATE INDEX position_node ON position(nodenum, rx_time);"
+    "  altitude INTEGER,"        // m MSL; NULL when unset
+    "  precision_bits INTEGER,"  // NULL when unset
+    "  location_source INTEGER," // meshtastic_Position_LocSource; NULL when unset
+    "  ground_speed INTEGER,"    // m/s; NULL when unset
+    "  PRIMARY KEY (nodenum, packet_id)"
+    ") WITHOUT ROWID;"
+    "CREATE INDEX position_time ON position(rx_time_ms);"
 
     // Who we were and how the radio was set, so readers can drop our own echoes and compute airtime.
     "CREATE TABLE session("
@@ -145,7 +134,13 @@ static const char *const MIGRATIONS[] = {
     "  next_hop INTEGER,"  // low byte; NULL when none chosen
     "  snr REAL,"          // dB of the last frame heard from it; NULL when never measured
     "  via_mqtt INTEGER NOT NULL,"
-    "  heard_rf INTEGER NOT NULL" // ever heard over our own radio
+    "  heard_rf INTEGER NOT NULL," // ever heard over our own radio
+    "  latitude_i INTEGER,"        // NodeDB's stored position; all NULL when it has none
+    "  longitude_i INTEGER,"
+    "  altitude INTEGER,"
+    "  position_time INTEGER," // s
+    "  location_source INTEGER,"
+    "  precision_bits INTEGER"
     ");"
     "CREATE INDEX nodedb_heard ON nodedb(last_heard);",
 };
@@ -155,7 +150,7 @@ int MeshMapModule::schemaVersion()
     return sizeof(MIGRATIONS) / sizeof(MIGRATIONS[0]);
 }
 
-// Ports whose decoded payload the map keeps (remote_report) or parses (node, route_hop).
+// Ports whose decoded payload the map keeps (remote_report) or parses (node, route_hop, position).
 static bool keepsPayload(meshtastic_PortNum port)
 {
     switch (port) {
@@ -164,6 +159,7 @@ static bool keepsPayload(meshtastic_PortNum port)
     case meshtastic_PortNum_TELEMETRY_APP:
     case meshtastic_PortNum_ROUTING_APP:
     case meshtastic_PortNum_NODEINFO_APP:
+    case meshtastic_PortNum_POSITION_APP:
         return true;
     default:
         return false;
@@ -172,7 +168,7 @@ static bool keepsPayload(meshtastic_PortNum port)
 
 static bool storesReport(meshtastic_PortNum port)
 {
-    return keepsPayload(port) && port != meshtastic_PortNum_NODEINFO_APP;
+    return keepsPayload(port) && port != meshtastic_PortNum_NODEINFO_APP && port != meshtastic_PortNum_POSITION_APP;
 }
 
 static bool isLora(uint8_t transport)
@@ -264,25 +260,35 @@ bool MeshMapModule::prepareStatements()
         // Two copies can share a millisecond (LoRa and MQTT at once); keeping the first is enough.
         "INSERT OR IGNORE INTO route_hop(sender, packet_id, rx_time_ms, direction, idx, nodenum, snr_q4)"
         " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        // Every copy of a packet carries the same position; the first one heard is kept.
+        "INSERT OR IGNORE INTO position(nodenum, packet_id, rx_time_ms, pos_time, latitude_i, longitude_i, altitude,"
+        " precision_bits, location_source, ground_speed) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
         // Prune: ?1 is the cutoff (ms for *_ms columns, else seconds); ?2 the batch size where the table can be large.
         "DELETE FROM rx_frame WHERE rowid IN (SELECT rowid FROM rx_frame WHERE rx_time_ms < ?1 LIMIT ?2);",
         "DELETE FROM remote_report WHERE rowid IN (SELECT rowid FROM remote_report WHERE rx_time_ms < ?1 LIMIT ?2);",
         // Traceroutes are rate limited, so route_hop's backlog is small enough to delete in one pass.
         "DELETE FROM route_hop WHERE rx_time_ms < ?1;",
-        "DELETE FROM position WHERE rx_time < ?1;",
-        "DELETE FROM link WHERE last_seen < ?1;",
+        "DELETE FROM position WHERE (nodenum, packet_id) IN"
+        " (SELECT nodenum, packet_id FROM position WHERE rx_time_ms < ?1 LIMIT ?2);",
         "DELETE FROM node WHERE last_heard < ?1;",
         "INSERT INTO session(started_at, our_nodenum, firmware, region, modem_preset, frequency_mhz, bandwidth_khz,"
         " spread_factor, coding_rate, preamble_symbols) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
         // Rewrites a row only when something besides updated_at differs.
         "INSERT INTO nodedb(nodenum, updated_at, last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr,"
-        " via_mqtt, heard_rf) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(nodenum) DO UPDATE SET"
+        " via_mqtt, heard_rf, latitude_i, longitude_i, altitude, position_time, location_source, precision_bits)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+        " ON CONFLICT(nodenum) DO UPDATE SET"
         " updated_at = excluded.updated_at, last_heard = excluded.last_heard, long_name = excluded.long_name,"
         " short_name = excluded.short_name, hw_model = excluded.hw_model, role = excluded.role,"
         " hops_away = excluded.hops_away, next_hop = excluded.next_hop, snr = excluded.snr, via_mqtt = excluded.via_mqtt,"
-        " heard_rf = excluded.heard_rf WHERE (last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr,"
-        " via_mqtt, heard_rf) IS NOT (excluded.last_heard, excluded.long_name, excluded.short_name, excluded.hw_model,"
-        " excluded.role, excluded.hops_away, excluded.next_hop, excluded.snr, excluded.via_mqtt, excluded.heard_rf);",
+        " heard_rf = excluded.heard_rf, latitude_i = excluded.latitude_i, longitude_i = excluded.longitude_i,"
+        " altitude = excluded.altitude, position_time = excluded.position_time, location_source = excluded.location_source,"
+        " precision_bits = excluded.precision_bits"
+        " WHERE (last_heard, long_name, short_name, hw_model, role, hops_away, next_hop, snr, via_mqtt, heard_rf, latitude_i,"
+        " longitude_i, altitude, position_time, location_source, precision_bits) IS NOT (excluded.last_heard,"
+        " excluded.long_name, excluded.short_name, excluded.hw_model, excluded.role, excluded.hops_away, excluded.next_hop,"
+        " excluded.snr, excluded.via_mqtt, excluded.heard_rf, excluded.latitude_i, excluded.longitude_i, excluded.altitude,"
+        " excluded.position_time, excluded.location_source, excluded.precision_bits);",
         // updated_at covers entries NodeDB has never stamped (last_heard NULL).
         "DELETE FROM nodedb WHERE max(coalesce(last_heard, 0) * 1000, updated_at) < ?1;",
     };
@@ -440,13 +446,7 @@ int32_t MeshMapModule::runOnce()
     flush();
     msUntilNodeSnapshot -= FLUSH_INTERVAL_MS;
     if (msUntilNodeSnapshot <= 0 && nodeDB) {
-        std::vector<const meshtastic_NodeInfoLite *> nodes;
-        for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
-            const meshtastic_NodeInfoLite *n = nodeDB->getMeshNodeByIndex(i);
-            if (n) // ours too: it is the only place our own names are kept
-                nodes.push_back(n);
-        }
-        snapshotNodes(nodes, nowMs());
+        snapshotNodeDB(*nodeDB, nowMs());
         msUntilNodeSnapshot = NODEDB_SNAPSHOT_INTERVAL_MS;
     }
     if (dropped != droppedReported) {
@@ -499,9 +499,8 @@ MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
     r.more |= pruneTable(stmts[PRUNE_FRAME], cutoffMs, r.removed);
     r.more |= pruneTable(stmts[PRUNE_REPORT], cutoffMs, r.removed);
     r.more |= pruneTable(stmts[PRUNE_CORRUPT], cutoffMs, r.removed);
+    r.more |= pruneTable(stmts[PRUNE_POSITION], cutoffMs, r.removed);
     pruneTable(stmts[PRUNE_HOP], cutoffMs, r.removed);
-    pruneTable(stmts[PRUNE_POSITION], cutoffS, r.removed);
-    pruneTable(stmts[PRUNE_LINK], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_NODE], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_NODEDB], cutoffMs, r.removed);
     if (!db.exec("COMMIT;")) {
@@ -511,7 +510,21 @@ MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
     return r;
 }
 
-size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoLite *> &nodes, int64_t nowMs)
+size_t MeshMapModule::snapshotNodeDB(NodeDB &nodeDb, int64_t nowMs)
+{
+    std::vector<NodeSnapshot> nodes;
+    // Our own entry too: it is the only place our own names and location are kept.
+    for (size_t i = 0; i < nodeDb.getNumMeshNodes(); i++) {
+        const meshtastic_NodeInfoLite *n = nodeDb.getMeshNodeByIndex(i);
+        if (!n)
+            continue;
+        nodes.emplace_back(n);
+        nodes.back().hasPosition = nodeDb.copyNodePosition(n->num, nodes.back().position);
+    }
+    return snapshotNodes(nodes, nowMs);
+}
+
+size_t MeshMapModule::snapshotNodes(const std::vector<NodeSnapshot> &nodes, int64_t nowMs)
 {
     if (!isReady() || nodes.empty() || !db.exec("BEGIN;"))
         return 0;
@@ -520,7 +533,8 @@ size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoL
     const int64_t cutoffS = (nowMs - (int64_t)retentionDays * 24 * 60 * 60 * 1000) / 1000;
     size_t changed = 0;
     sqlite3_stmt *s = stmts[UPSERT_NODEDB];
-    for (const meshtastic_NodeInfoLite *n : nodes) {
+    for (const NodeSnapshot &entry : nodes) {
+        const meshtastic_NodeInfoLite *n = entry.node;
         // last_heard 0 is "never stamped", not old: such nodes can still be heard directly.
         if (clockSet && n->last_heard != 0 && (int64_t)n->last_heard < cutoffS)
             continue;
@@ -543,6 +557,20 @@ size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoL
             sqlite3_bind_double(s, 10, n->snr);
         sqlite3_bind_int(s, 11, nodeInfoLiteViaMqtt(n) ? 1 : 0);
         sqlite3_bind_int(s, 12, (n->bitfield & NODEINFO_BITFIELD_HAS_RF_HEAR_MASK) ? 1 : 0);
+        const meshtastic_PositionLite &pos = entry.position;
+        // PositionLite has no presence flags: 0 is unset (a real 0 m altitude is stored as 1).
+        if (entry.hasPosition && (pos.latitude_i != 0 || pos.longitude_i != 0)) {
+            sqlite3_bind_int(s, 13, pos.latitude_i);
+            sqlite3_bind_int(s, 14, pos.longitude_i);
+            if (pos.altitude != 0)
+                sqlite3_bind_int(s, 15, pos.altitude);
+            if (pos.time != 0)
+                bindU32(s, 16, pos.time);
+            if (pos.location_source != meshtastic_Position_LocSource_LOC_UNSET)
+                sqlite3_bind_int(s, 17, pos.location_source);
+            if (pos.precision_bits != 0)
+                bindU32(s, 18, pos.precision_bits);
+        }
         const int rc = sqlite3_step(s);
         if (rc == SQLITE_DONE)
             changed += sqlite3_changes(db.handle());
@@ -684,7 +712,35 @@ void MeshMapModule::write(const Observation &o)
             if (o.requestId != 0)
                 writeRoute(o, route, MeshMapRouteDirection::BACK);
         }
+    } else if (o.portnum == meshtastic_PortNum_POSITION_APP) {
+        meshtastic_Position pos = meshtastic_Position_init_zero;
+        if (pb_decode_from_bytes(o.payload, o.payloadSize, &meshtastic_Position_msg, &pos))
+            writePosition(o, pos);
     }
+}
+
+// Requests and replies both carry the sender's own position; one without coordinates is a bare request.
+void MeshMapModule::writePosition(const Observation &o, const meshtastic_Position &pos)
+{
+    if (!pos.has_latitude_i || !pos.has_longitude_i || (pos.latitude_i == 0 && pos.longitude_i == 0))
+        return;
+    sqlite3_stmt *s = stmts[INSERT_POSITION];
+    bindU32(s, 1, o.sender);
+    bindU32(s, 2, o.packetId);
+    sqlite3_bind_int64(s, 3, o.rxTimeMs);
+    if (pos.time != 0)
+        bindU32(s, 4, pos.time);
+    sqlite3_bind_int(s, 5, pos.latitude_i);
+    sqlite3_bind_int(s, 6, pos.longitude_i);
+    if (pos.has_altitude)
+        sqlite3_bind_int(s, 7, pos.altitude);
+    if (pos.precision_bits != 0)
+        bindU32(s, 8, pos.precision_bits);
+    if (pos.location_source != meshtastic_Position_LocSource_LOC_UNSET)
+        sqlite3_bind_int(s, 9, pos.location_source);
+    if (pos.has_ground_speed)
+        bindU32(s, 10, pos.ground_speed);
+    step(s);
 }
 
 void MeshMapModule::writeCorrupt(const CorruptObservation &c)
