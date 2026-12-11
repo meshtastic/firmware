@@ -38,6 +38,24 @@
 // SNR stored as empty name, hops 0 (a direct neighbour) or 0 dB instead of NULL; every row rewritten each snapshot;
 // a changed hop count not written; nodes outside the retention window written back straight after a prune; an
 // entry NodeDB never stamped (last_heard 0) read as 1970 and dropped, or stored as 0 rather than NULL.
+//
+// Raw frames: RadioLibInterface::handleReceiveInterrupt() in src/mesh/RadioLibInterface.cpp hands a frame that failed
+// readData() to MeshMapModule::observeCorruptRx() (native builds with SQLite only), and observeRx() keeps each LoRa
+// copy's encrypted bytes in rx_frame.payload. Channel encryption is AES-CTR and relays forward the ciphertext byte for
+// byte, so a corrupt copy XORed with a good copy of the same packet shows exactly which bits the channel flipped; a
+// separate tool does that comparison, and these tests pin that the bytes it gets are the ones the radio read. The
+// tests drive the real receive handler through a PhysicalLayer fake that answers IRQ flags, a length and readData(),
+// and a Router that only records what reaches it - the Router is the only way into NodeDB or any decode path.
+// Header validity comes from the IRQ flags the handler already reads before readData() clears them, using RadioLib's
+// own test (HEADER_ERR without HEADER_VALID); the readout task's captured frames carry no flags, so there only the
+// driver's LORA_HEADER_DAMAGED says anything and a CRC mismatch is stored as unknown.
+//
+// Regressions guarded: a corrupt frame reaching the router (and through it NodeDB and the decoders) or rx_frame; the
+// error path no longer counting rxBad, clearing IRQ flags readData() already cleared, or firing the hook more than
+// once; stored bytes, size, SNR, RSSI, airtime, error or header validity differing from what the radio read; a
+// header-error frame's stale buffer stored as if it were the frame, or an unknown header's bytes thrown away; the
+// buffer of an earlier frame stored for a read that never filled it; rx_frame.payload missing, rebuilt from decoded
+// data, or set for a copy that did not come over LoRa; rx_corrupt outside retention pruning or its batching.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -50,14 +68,18 @@
 #if ARCH_PORTDUINO && HAS_SQLITE3
 
 #include "MeshTypes.h"
+#include "RadioLibInterface.h"
+#include "airtime.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
+#include "mesh/MeshRadio.h"
 #include "mesh/NodeDB.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
 #include "sleep.h"
 #include <ctime>
 #include <sys/stat.h>
+#include <vector>
 
 static constexpr NodeNum SENDER = 0x11223344;
 static constexpr NodeNum DEST = 0x55667788;
@@ -134,6 +156,20 @@ static int64_t scalar(MeshMapModule &map, const char *sql)
     const int64_t v = sqlite3_column_type(stmt, 0) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 0);
     sqlite3_finalize(stmt);
     return v;
+}
+
+// The column's bytes; NULL reads as empty with isNull set.
+static std::vector<uint8_t> blob(MeshMapModule &map, const char *sql, bool *isNull = nullptr)
+{
+    sqlite3_stmt *stmt = nullptr;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SQLITE_OK, sqlite3_prepare_v2(map.database().handle(), sql, -1, &stmt, nullptr), sql);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SQLITE_ROW, sqlite3_step(stmt), sql);
+    if (isNull)
+        *isNull = sqlite3_column_type(stmt, 0) == SQLITE_NULL;
+    const uint8_t *p = static_cast<const uint8_t *>(sqlite3_column_blob(stmt, 0));
+    std::vector<uint8_t> out(p, p + sqlite3_column_bytes(stmt, 0));
+    sqlite3_finalize(stmt);
+    return out;
 }
 
 void setUp(void)
@@ -386,9 +422,10 @@ static void insertRowsAt(MeshMapModule &map, int64_t ms, uint32_t tag)
     exec(map, "INSERT INTO position(nodenum, rx_time, latitude_i, longitude_i) VALUES(" + n + "," + s + ",0,0);");
     exec(map, "INSERT INTO link(src, dst, evidence, first_seen, last_seen) VALUES(" + n + ",1,0," + s + "," + s + ");");
     exec(map, "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(" + n + "," + s + "," + s + ");");
+    exec(map, "INSERT INTO rx_corrupt(rx_time_ms, size, error) VALUES(" + t + ",20,-7);");
 }
 
-static const char *const PRUNED_TABLES[] = {"rx_frame", "remote_report", "route_hop", "position", "link", "node"};
+static const char *const PRUNED_TABLES[] = {"rx_frame", "remote_report", "route_hop", "position", "link", "node", "rx_corrupt"};
 
 void test_prune_removes_only_rows_older_than_retention(void)
 {
@@ -398,7 +435,7 @@ void test_prune_removes_only_rows_older_than_retention(void)
 
     const MeshMapModule::PruneResult r = map.prune(PRUNE_NOW_MS);
 
-    TEST_ASSERT_EQUAL_INT(6, r.removed);
+    TEST_ASSERT_EQUAL_INT(7, r.removed);
     TEST_ASSERT_FALSE(r.more);
     for (const char *table : PRUNED_TABLES) {
         TEST_ASSERT_EQUAL_INT64_MESSAGE(1, scalar(map, ("SELECT count(*) FROM " + std::string(table) + ";").c_str()), table);
@@ -414,6 +451,8 @@ void test_prune_follows_the_times_observeRx_writes(void)
     route.route_count = 1;
     route.route[0] = RELAY_A;
     map.observeRx(encryptRoute(SENDER, DEST, 0x6001, route, 0));
+    const uint8_t frame[20] = {};
+    map.observeCorruptRx(MeshMapModule::nowMs(), frame, sizeof(frame), -3.0f, -110, 50, RADIOLIB_ERR_CRC_MISMATCH, 1);
     map.flush();
     const int64_t nowMs = (int64_t)time(nullptr) * 1000;
 
@@ -443,6 +482,26 @@ void test_prune_drains_a_backlog_in_batches(void)
     TEST_ASSERT_EQUAL_INT(extra, r.removed);
     TEST_ASSERT_FALSE(r.more);
     TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_frame;"));
+}
+
+// rx_corrupt fills fastest on the noisiest channels, so it drains in batches like rx_frame.
+void test_prune_drains_an_rx_corrupt_backlog_in_batches(void)
+{
+    MeshMapModule map(dbPath, 30);
+    const int extra = 10;
+    exec(map, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < " +
+                  std::to_string(MeshMapModule::PRUNE_BATCH + extra) +
+                  ") INSERT INTO rx_corrupt(rx_time_ms, size, error) SELECT " + std::to_string(PRUNE_NOW_MS - 40 * DAY_MS) +
+                  ", 20, -7 FROM c;");
+
+    MeshMapModule::PruneResult r = map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT(MeshMapModule::PRUNE_BATCH, r.removed);
+    TEST_ASSERT_TRUE(r.more);
+
+    r = map.prune(PRUNE_NOW_MS);
+    TEST_ASSERT_EQUAL_INT(extra, r.removed);
+    TEST_ASSERT_FALSE(r.more);
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_corrupt;"));
 }
 
 void test_prune_does_nothing_with_retention_zero_or_an_unset_clock(void)
@@ -639,6 +698,337 @@ void test_reboot_notification_closes_the_database(void)
     TEST_ASSERT_EQUAL_INT64(1, countRowsInFile("SELECT count(*) FROM rx_frame;"));
 }
 
+// A PhysicalLayer holding one received frame: the IRQ flags the handler reads, the length, and what readData() does,
+// which like SX126x copies the frame, clears every flag itself and only then reports a CRC mismatch.
+class FakeRxRadio : public PhysicalLayer
+{
+  public:
+    uint32_t irqFlags = 0;
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN] = {};
+    size_t frameLen = 0;
+    int16_t readState = RADIOLIB_ERR_NONE;
+    bool readFillsBuffer = true; // false: readData() fails before it reads, as on an SPI error
+    float snr = 0, rssi = 0;
+    uint32_t clearedIrqFlags = 0; // cleared by the interface, beyond readData()'s own clear
+
+    FakeRxRadio()
+    {
+        for (uint8_t i = 0; i < sizeof(irqMap) / sizeof(irqMap[0]); i++)
+            irqMap[i] = 1UL << i;
+    }
+
+    uint32_t getIrqFlags() override { return irqFlags; }
+    int16_t clearIrqFlags(uint32_t irq) override
+    {
+        clearedIrqFlags |= irq;
+        irqFlags &= ~irq;
+        return RADIOLIB_ERR_NONE;
+    }
+    size_t getPacketLength(bool) override { return frameLen; }
+    int16_t readData(uint8_t *data, size_t len) override
+    {
+        if (!readFillsBuffer)
+            return readState;
+        memcpy(data, frame, len < frameLen ? len : frameLen);
+        irqFlags = 0;
+        return readState;
+    }
+    float getSNR() override { return snr; }
+    float getRSSI() override { return rssi; }
+    Module *getMod() override { return nullptr; }
+};
+
+// Test shim: the real receive handler, on either path, with the chip-specific hooks stubbed.
+class TapRadio : public RadioLibInterface
+{
+  public:
+    explicit TapRadio(FakeRxRadio *phy)
+        : RadioLibInterface(nullptr, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, phy), phy(phy)
+    {
+    }
+
+    uint32_t packetTimeMs = 0;
+
+    // The radio thread's path: RX_DONE has been raised and the frame is still in the chip.
+    void receive()
+    {
+        isReceiving = true;
+        handleReceiveInterrupt();
+    }
+
+    // The readout task's path: the frame was already taken into radioBuffer, with its state and metadata.
+    void receiveCaptured(const uint8_t *bytes, size_t len, int16_t state, float snr, int32_t rssi)
+    {
+        memcpy(&radioBuffer, bytes, len);
+        CapturedRxInfo info = {};
+        info.state = state;
+        info.len = (uint16_t)len;
+        info.snr = snr;
+        info.rssi = rssi;
+        handleReceiveInterrupt(&info);
+    }
+
+    uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
+    int16_t getCurrentRSSI() override { return 0; }
+    bool isChannelActive() override { return false; }
+    bool isActivelyReceiving() override { return false; }
+    void addReceiveMetadata(meshtastic_MeshPacket *mp) override
+    {
+        mp->rx_snr = phy->snr;
+        mp->rx_rssi = lround(phy->rssi);
+        mp->has_rx_rssi = true;
+    }
+    void setRadioIsr(void (*)()) override {}
+    void clearRadioIsr() override {}
+
+  private:
+    FakeRxRadio *phy;
+};
+
+// Records every packet the radio delivers; nothing reaches NodeDB, modules or the decoders except through here.
+class CaptureRouter : public Router
+{
+  public:
+    void enqueueReceivedMessage(meshtastic_MeshPacket *p) override
+    {
+        received.push_back(*p);
+        packetPool.release(p);
+    }
+    std::vector<meshtastic_MeshPacket> received;
+};
+
+// The region the radio's constructor and receive handler read, set before either runs.
+struct UsRegion {
+    UsRegion()
+    {
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+        initRegion();
+    }
+};
+
+// The receive path wired to a map, a recording router and an airtime log, as meshtasticd wires them.
+struct RxRig {
+    UsRegion region;
+    FakeRxRadio phy;
+    TapRadio radio{&phy};
+    CaptureRouter capture;
+    AirTime air;
+
+    explicit RxRig(MeshMapModule &map)
+    {
+        router = &capture;
+        airTime = &air;
+        meshMapModule = &map;
+        radio.packetTimeMs = 371;
+    }
+    ~RxRig()
+    {
+        meshMapModule = nullptr;
+        airTime = nullptr;
+        router = nullptr;
+    }
+};
+
+static constexpr uint32_t IRQ_RX_DONE = 1UL << RADIOLIB_IRQ_RX_DONE;
+static constexpr uint32_t IRQ_CRC_ERR = 1UL << RADIOLIB_IRQ_CRC_ERR;
+static constexpr uint32_t IRQ_HEADER_VALID = 1UL << RADIOLIB_IRQ_HEADER_VALID;
+static constexpr uint32_t IRQ_HEADER_ERR = 1UL << RADIOLIB_IRQ_HEADER_ERR;
+static constexpr uint32_t IRQ_PREAMBLE = 1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED;
+
+// The frame as a remote node puts it on the air: PacketHeader, then the channel-encrypted payload.
+static size_t airFrame(uint8_t *out, const meshtastic_MeshPacket &p)
+{
+    PacketHeader h = {};
+    h.to = p.to;
+    h.from = p.from;
+    h.id = p.id;
+    h.flags = (p.hop_limit & PACKET_FLAGS_HOP_LIMIT_MASK) | (p.hop_start << PACKET_FLAGS_HOP_START_SHIFT);
+    h.channel = p.channel;
+    h.next_hop = p.next_hop;
+    h.relay_node = p.relay_node;
+    memcpy(out, &h, sizeof(h));
+    memcpy(out + sizeof(h), p.encrypted.bytes, p.encrypted.size);
+    return sizeof(h) + p.encrypted.size;
+}
+
+static void loadFrame(FakeRxRadio &phy, const uint8_t *bytes, size_t len)
+{
+    memcpy(phy.frame, bytes, len);
+    phy.frameLen = len;
+}
+
+// A known frame with bits flipped in its header and payload, as a noisy channel would leave it.
+void test_crc_failed_frame_is_stored_exactly_and_goes_nowhere_else(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    const uint8_t body[] = {7, 7, 7, 7, 7, 7, 7, 7};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    const size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8001, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 8)));
+    frame[5] ^= 0x10; // the sender, so a decoder would credit a node that does not exist
+    frame[sizeof(PacketHeader) + 3] ^= 0x81;
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID | IRQ_PREAMBLE;
+    rig.phy.readState = RADIOLIB_ERR_CRC_MISMATCH;
+    rig.phy.snr = -7.25f;
+    rig.phy.rssi = -118.0f;
+
+    rig.radio.receive();
+
+    TEST_ASSERT_EQUAL_UINT32(1, rig.radio.rxBad);
+    TEST_ASSERT_EQUAL_UINT32(0, rig.radio.rxGood);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.phy.clearedIrqFlags, "readData() cleared the flags; clearing again drops a frame");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig.capture.received.size(), "a corrupt frame must never reach the router");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, map.queued(), "the hook fires once per corrupt frame");
+    TEST_ASSERT_EQUAL_INT(1, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64((int64_t)len, scalar(map, "SELECT size FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT snr = -7.25 FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(-118, scalar(map, "SELECT rssi FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(371, scalar(map, "SELECT airtime_ms FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(RADIOLIB_ERR_CRC_MISMATCH, scalar(map, "SELECT error FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT header_valid FROM rx_corrupt;"));
+    const std::vector<uint8_t> raw = blob(map, "SELECT raw FROM rx_corrupt;");
+    TEST_ASSERT_EQUAL_INT(len, raw.size());
+    TEST_ASSERT_EQUAL_MEMORY(frame, raw.data(), len);
+    const int64_t now = MeshMapModule::nowMs();
+    TEST_ASSERT_INT64_WITHIN(5000, now, scalar(map, "SELECT rx_time_ms FROM rx_corrupt;"));
+
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_frame;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM node;"));
+
+    // With the map off the radio behaves exactly as before: counted, not delivered, nothing queued
+    meshMapModule = nullptr;
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID;
+    rig.radio.receive();
+    TEST_ASSERT_EQUAL_UINT32(2, rig.radio.rxBad);
+    TEST_ASSERT_EQUAL_INT(0, rig.capture.received.size());
+    TEST_ASSERT_EQUAL_INT(0, map.queued());
+}
+
+// No RX_DONE and a header error without a valid header: RadioLib reports CRC_MISMATCH, but the length it read is the
+// previous frame's and the buffer junk, so only the fact of the reception is kept.
+void test_header_error_frame_stores_header_valid_0_and_no_raw(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    uint8_t junk[40];
+    memset(junk, 0xa5, sizeof(junk));
+    loadFrame(rig.phy, junk, sizeof(junk));
+    rig.phy.irqFlags = IRQ_HEADER_ERR | IRQ_PREAMBLE;
+    rig.phy.readState = RADIOLIB_ERR_CRC_MISMATCH;
+    rig.phy.snr = -19.5f;
+    rig.phy.rssi = -126.0f;
+
+    rig.radio.receive();
+    map.flush();
+
+    TEST_ASSERT_EQUAL_UINT32(1, rig.radio.rxBad);
+    TEST_ASSERT_EQUAL_INT(0, rig.capture.received.size());
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT header_valid FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM rx_corrupt WHERE raw IS NULL;"));
+    TEST_ASSERT_EQUAL_INT64(40, scalar(map, "SELECT size FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(RADIOLIB_ERR_CRC_MISMATCH, scalar(map, "SELECT error FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(-126, scalar(map, "SELECT rssi FROM rx_corrupt;"));
+}
+
+// The readout task's frames carry no IRQ flags. A driver that reports LORA_HEADER_DAMAGED says the header failed; a
+// plain CRC mismatch leaves it unknown, and an unknown header's bytes are kept, not thrown away as junk.
+void test_captured_frame_header_validity_comes_from_the_driver_state(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    uint8_t frame[48];
+    for (size_t i = 0; i < sizeof(frame); i++)
+        frame[i] = (uint8_t)(i * 37);
+
+    rig.radio.receiveCaptured(frame, sizeof(frame), RADIOLIB_ERR_CRC_MISMATCH, 4.5f, -101);
+    rig.radio.receiveCaptured(frame, 30, RADIOLIB_ERR_LORA_HEADER_DAMAGED, -2.0f, -115);
+    map.flush();
+
+    TEST_ASSERT_EQUAL_UINT32(2, rig.radio.rxBad);
+    TEST_ASSERT_EQUAL_INT(0, rig.capture.received.size());
+    TEST_ASSERT_EQUAL_INT64(-1, scalar(map, "SELECT header_valid FROM rx_corrupt WHERE error = -7;")); // NULL
+    const std::vector<uint8_t> raw = blob(map, "SELECT raw FROM rx_corrupt WHERE error = -7;");
+    TEST_ASSERT_EQUAL_INT(sizeof(frame), raw.size());
+    TEST_ASSERT_EQUAL_MEMORY(frame, raw.data(), sizeof(frame));
+    TEST_ASSERT_EQUAL_INT64(-101, scalar(map, "SELECT rssi FROM rx_corrupt WHERE error = -7;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT snr = 4.5 FROM rx_corrupt WHERE error = -7;"));
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT header_valid FROM rx_corrupt WHERE error = -24;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM rx_corrupt WHERE error = -24 AND raw IS NULL;"));
+}
+
+// A read that fails before it reaches the buffer (an SPI error) leaves the previous frame there. Stored as raw, it would
+// compare clean against that frame's good copies and pass for a reception with no bit errors.
+void test_read_that_never_filled_the_buffer_stores_no_raw(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    const uint8_t body[] = {1, 2, 3, 4};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    const size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8101, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 4)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.receive(); // a good frame, left in radioBuffer
+    TEST_ASSERT_EQUAL_INT(1, rig.capture.received.size());
+
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.phy.readState = RADIOLIB_ERR_SPI_CMD_FAILED;
+    rig.phy.readFillsBuffer = false;
+    rig.radio.receive();
+    map.flush();
+
+    TEST_ASSERT_EQUAL_UINT32(1, rig.radio.rxBad);
+    TEST_ASSERT_EQUAL_INT(1, rig.capture.received.size());
+    TEST_ASSERT_EQUAL_INT64(RADIOLIB_ERR_SPI_CMD_FAILED, scalar(map, "SELECT error FROM rx_corrupt;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM rx_corrupt WHERE raw IS NULL;"));
+}
+
+// Two LoRa copies of one flood (relayed byte for byte, different relay byte) and an MQTT copy. Each LoRa row holds the
+// exact bytes after the frame's 16-byte PacketHeader; the MQTT row holds none.
+void test_rx_frame_payload_is_the_over_the_air_bytes(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    const uint8_t body[] = {0x42, 0x13, 0x37, 0x00, 0xff};
+    meshtastic_MeshPacket sent =
+        encryptData(SENDER, NODENUM_BROADCAST, 0x8201, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 5));
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    const size_t len = airFrame(frame, sent);
+    const size_t payloadLen = len - sizeof(PacketHeader);
+
+    for (uint8_t relay : {(uint8_t)0x44, (uint8_t)0x9e}) {
+        frame[offsetof(PacketHeader, relay_node)] = relay;
+        loadFrame(rig.phy, frame, len);
+        rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+        rig.phy.readState = RADIOLIB_ERR_NONE;
+        rig.radio.receive();
+    }
+    TEST_ASSERT_EQUAL_INT(2, rig.capture.received.size());
+    // What Router::perhapsHandleReceived() hands the tap, ahead of duplicate filtering
+    for (const meshtastic_MeshPacket &p : rig.capture.received)
+        map.observeRx(p);
+    meshtastic_MeshPacket mqtt = rig.capture.received[0];
+    mqtt.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    map.observeRx(mqtt);
+    TEST_ASSERT_EQUAL_INT(3, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(3, scalar(map, "SELECT count(*) FROM rx_frame WHERE packet_id = 0x8201 AND decoded = 1;"));
+    const std::vector<uint8_t> first = blob(map, "SELECT payload FROM rx_frame WHERE relay_byte = 0x44 AND transport = 1;");
+    const std::vector<uint8_t> second = blob(map, "SELECT payload FROM rx_frame WHERE relay_byte = 0x9e;");
+    TEST_ASSERT_EQUAL_INT(payloadLen, first.size());
+    TEST_ASSERT_EQUAL_MEMORY(frame + sizeof(PacketHeader), first.data(), payloadLen);
+    TEST_ASSERT_EQUAL_INT(payloadLen, second.size());
+    TEST_ASSERT_EQUAL_MEMORY(frame + sizeof(PacketHeader), second.data(), payloadLen);
+    TEST_ASSERT_EQUAL_MEMORY(sent.encrypted.bytes, first.data(), payloadLen);
+    bool isNull = false;
+    blob(map, "SELECT payload FROM rx_frame WHERE transport = 5;", &isNull);
+    TEST_ASSERT_TRUE_MESSAGE(isNull, "a copy that did not come over LoRa has no over-the-air bytes");
+    TEST_ASSERT_EQUAL_INT64(0, scalar(map, "SELECT count(*) FROM rx_corrupt;"));
+}
+
 #else
 
 void setUp(void) {}
@@ -665,6 +1055,7 @@ void setup()
     RUN_TEST(test_prune_removes_only_rows_older_than_retention);
     RUN_TEST(test_prune_follows_the_times_observeRx_writes);
     RUN_TEST(test_prune_drains_a_backlog_in_batches);
+    RUN_TEST(test_prune_drains_an_rx_corrupt_backlog_in_batches);
     RUN_TEST(test_prune_does_nothing_with_retention_zero_or_an_unset_clock);
     RUN_TEST(test_session_is_recorded_once_and_again_on_change);
     RUN_TEST(test_custom_modem_settings_store_no_preset);
@@ -674,6 +1065,11 @@ void setup()
     RUN_TEST(test_nodedb_entry_never_stamped_is_kept_until_unchanged_for_the_retention_window);
     RUN_TEST(test_shutdown_writes_the_queue_and_merges_the_wal);
     RUN_TEST(test_reboot_notification_closes_the_database);
+    RUN_TEST(test_crc_failed_frame_is_stored_exactly_and_goes_nowhere_else);
+    RUN_TEST(test_header_error_frame_stores_header_valid_0_and_no_raw);
+    RUN_TEST(test_captured_frame_header_validity_comes_from_the_driver_state);
+    RUN_TEST(test_read_that_never_filled_the_buffer_stores_no_raw);
+    RUN_TEST(test_rx_frame_payload_is_the_over_the_air_bytes);
 #endif
     exit(UNITY_END());
 }

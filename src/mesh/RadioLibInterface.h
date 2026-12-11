@@ -447,6 +447,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Detach the sent packet and undo its pre-TX switch; the caller re-arms RX, then finishSentPacket(). */
     meshtastic_MeshPacket *handleTransmitInterrupt();
 
+  protected:
     /** A frame the readout task took out of the radio, and what addReceiveMetadata() would have read with it */
     struct CapturedRxInfo {
         int32_t rssi;
@@ -460,6 +461,12 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** Read out and deliver the frame behind RX_DONE; with captured, deliver one the readout task already took */
     void handleReceiveInterrupt(const CapturedRxInfo *captured = nullptr);
+
+  private:
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    /** Copy a frame readData() rejected into MeshMap, from the error path; headerValid is 1, 0 or -1 for unknown */
+    void observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state, int8_t headerValid);
+#endif
 
     /** Set across the getPacketTime() of a captured frame, so computePacketTime() takes that frame's header info
      *  instead of reading the chip. Only ever set and cleared on the radio thread, inside handleReceiveInterrupt(). */

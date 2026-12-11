@@ -37,10 +37,24 @@ static const char *const MIGRATIONS[] = {
     "  airtime_ms INTEGER,"
     "  portnum INTEGER,"
     "  our_action INTEGER NOT NULL DEFAULT 0," // MeshMapAction
-    "  decoded INTEGER NOT NULL DEFAULT 0"     // MeshMapDecode
+    "  decoded INTEGER NOT NULL DEFAULT 0,"    // MeshMapDecode
+    "  payload BLOB"                           // encrypted, as received after the 16-byte PacketHeader; NULL when not over LoRa
     ");"
     "CREATE INDEX rx_frame_packet ON rx_frame(sender, packet_id);"
     "CREATE INDEX rx_frame_time ON rx_frame(rx_time_ms);"
+
+    // Frames that failed their CRC or header check. Nothing here is trusted, so raw is left unparsed.
+    "CREATE TABLE rx_corrupt("
+    "  rx_time_ms INTEGER NOT NULL,"
+    "  size INTEGER NOT NULL,"
+    "  snr REAL,"
+    "  rssi INTEGER,"
+    "  airtime_ms INTEGER,"
+    "  error INTEGER NOT NULL," // RadioLib state
+    "  header_valid INTEGER,"   // 1 valid LoRa header, 0 header error, NULL unknown
+    "  raw BLOB"                // the whole frame as read, PacketHeader included; NULL when header_valid = 0
+    ");"
+    "CREATE INDEX rx_corrupt_time ON rx_corrupt(rx_time_ms);"
 
     "CREATE TABLE node("
     "  nodenum INTEGER PRIMARY KEY,"
@@ -161,12 +175,18 @@ static bool storesReport(meshtastic_PortNum port)
     return keepsPayload(port) && port != meshtastic_PortNum_NODEINFO_APP;
 }
 
+static bool isLora(uint8_t transport)
+{
+    return transport >= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA &&
+           transport <= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT3;
+}
+
 static void bindU32(sqlite3_stmt *s, int i, uint32_t v)
 {
     sqlite3_bind_int64(s, i, (sqlite3_int64)v);
 }
 
-static int64_t wallClockMs()
+int64_t MeshMapModule::nowMs()
 {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
@@ -231,8 +251,11 @@ bool MeshMapModule::prepareStatements()
 {
     static const char *const SQL[STMT_COUNT] = {
         "INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, channel_hash, hop_start, hop_limit, relay_byte,"
-        " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, portnum, our_action, decoded)"
-        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17);",
+        " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, portnum, our_action, decoded, payload)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17, ?18);",
+        "INSERT INTO rx_corrupt(rx_time_ms, size, snr, rssi, airtime_ms, error, header_valid, raw)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        "DELETE FROM rx_corrupt WHERE rowid IN (SELECT rowid FROM rx_corrupt WHERE rx_time_ms < ?1 LIMIT ?2);",
         "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(?1, ?2, ?2) ON CONFLICT(nodenum) DO UPDATE SET"
         " first_heard = min(first_heard, excluded.first_heard), last_heard = max(last_heard, excluded.last_heard);",
         "UPDATE node SET role = ?2, hw_model = ?3 WHERE nodenum = ?1;",
@@ -278,14 +301,14 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
         return;
     {
         concurrency::LockGuard g(&queueLock);
-        if (pending.size() >= MAX_QUEUED) {
+        if (pending.size() + pendingCorrupt.size() >= MAX_QUEUED) {
             dropped++;
             return;
         }
     }
 
     Observation o = {};
-    o.rxTimeMs = wallClockMs();
+    o.rxTimeMs = nowMs();
     o.sender = p.from;
     o.destination = p.to;
     o.packetId = p.id;
@@ -304,6 +327,10 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
     if (p.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
         o.channelHash = p.channel; // the hash until something decodes it
         o.size = p.encrypted.size;
+        // For LoRa, the radio copied the frame after its PacketHeader into encrypted verbatim; nothing changes it before here
+        o.hasAirPayload = isLora(o.transport);
+        if (o.hasAirPayload)
+            memcpy(o.airPayload, p.encrypted.bytes, p.encrypted.size);
         ChannelIndex chIndex;
         ChannelDecodeResult result;
         {
@@ -332,10 +359,36 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
     pending.push_back(o);
 }
 
+void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi,
+                                     uint32_t airtimeMs, int16_t error, int8_t headerValid)
+{
+    if (!isReady())
+        return;
+    CorruptObservation c;
+    c.rxTimeMs = rxTimeMs;
+    c.snr = snr;
+    c.rssi = rssi;
+    c.airtimeMs = airtimeMs;
+    c.error = error;
+    c.headerValid = headerValid;
+    c.size = (uint16_t)len;
+    // After a header error the length is stale and the buffer junk; an unknown header is still kept
+    c.hasRaw = bytes && headerValid != 0;
+    if (c.hasRaw)
+        memcpy(c.raw, bytes, len < sizeof(c.raw) ? len : sizeof(c.raw));
+
+    concurrency::LockGuard g(&queueLock);
+    if (pending.size() + pendingCorrupt.size() >= MAX_QUEUED) {
+        dropped++;
+        return;
+    }
+    pendingCorrupt.push_back(c);
+}
+
 size_t MeshMapModule::queued()
 {
     concurrency::LockGuard g(&queueLock);
-    return pending.size();
+    return pending.size() + pendingCorrupt.size();
 }
 
 bool MeshMapModule::recordSession(const SessionParams &p, int64_t nowMs)
@@ -382,7 +435,7 @@ int32_t MeshMapModule::runOnce()
         p.spreadFactor = radio->getSpreadFactor();
         p.codingRate = radio->getCodingRate();
         p.preambleSymbols = radio->getPreambleLength();
-        recordSession(p, wallClockMs());
+        recordSession(p, nowMs());
     }
     flush();
     msUntilNodeSnapshot -= FLUSH_INTERVAL_MS;
@@ -393,7 +446,7 @@ int32_t MeshMapModule::runOnce()
             if (n) // ours too: it is the only place our own names are kept
                 nodes.push_back(n);
         }
-        snapshotNodes(nodes, wallClockMs());
+        snapshotNodes(nodes, nowMs());
         msUntilNodeSnapshot = NODEDB_SNAPSHOT_INTERVAL_MS;
     }
     if (dropped != droppedReported) {
@@ -402,7 +455,7 @@ int32_t MeshMapModule::runOnce()
     }
     msUntilPrune -= FLUSH_INTERVAL_MS;
     if (msUntilPrune <= 0) {
-        PruneResult r = prune(wallClockMs());
+        PruneResult r = prune(nowMs());
         if (r.removed)
             LOG_INFO("MeshMap: pruned %u rows older than %u days", (unsigned)r.removed, retentionDays);
         // A backlog drains one batch per flush tick instead of all at once.
@@ -445,6 +498,7 @@ MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
         return r;
     r.more |= pruneTable(stmts[PRUNE_FRAME], cutoffMs, r.removed);
     r.more |= pruneTable(stmts[PRUNE_REPORT], cutoffMs, r.removed);
+    r.more |= pruneTable(stmts[PRUNE_CORRUPT], cutoffMs, r.removed);
     pruneTable(stmts[PRUNE_HOP], cutoffMs, r.removed);
     pruneTable(stmts[PRUNE_POSITION], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_LINK], cutoffS, r.removed);
@@ -507,22 +561,26 @@ size_t MeshMapModule::snapshotNodes(const std::vector<const meshtastic_NodeInfoL
 size_t MeshMapModule::flush()
 {
     std::deque<Observation> batch;
+    std::deque<CorruptObservation> corrupt;
     {
         concurrency::LockGuard g(&queueLock);
         batch.swap(pending);
+        corrupt.swap(pendingCorrupt);
     }
-    if (batch.empty() || !isReady())
+    if ((batch.empty() && corrupt.empty()) || !isReady())
         return 0;
 
     if (!db.exec("BEGIN;"))
         return 0;
     for (const auto &o : batch)
         write(o);
+    for (const auto &c : corrupt)
+        writeCorrupt(c);
     if (!db.exec("COMMIT;")) {
         db.exec("ROLLBACK;");
         return 0;
     }
-    return batch.size();
+    return batch.size() + corrupt.size();
 }
 
 static void step(sqlite3_stmt *s)
@@ -576,8 +634,7 @@ void MeshMapModule::write(const Observation &o)
     sqlite3_bind_int(s, 11, o.viaMqtt);
     sqlite3_bind_int(s, 12, o.transport);
     // SNR and RSSI only mean something for a frame our own radio heard
-    if (o.transport >= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA &&
-        o.transport <= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT3) {
+    if (isLora(o.transport)) {
         sqlite3_bind_double(s, 13, o.snr);
         if (o.hasRssi)
             sqlite3_bind_int(s, 14, o.rssi);
@@ -586,6 +643,8 @@ void MeshMapModule::write(const Observation &o)
     if (decoded)
         sqlite3_bind_int(s, 16, o.portnum);
     sqlite3_bind_int(s, 17, (int)o.decoded);
+    if (o.hasAirPayload)
+        sqlite3_bind_blob(s, 18, o.airPayload, o.size, SQLITE_STATIC);
     step(s);
 
     s = stmts[UPSERT_NODE];
@@ -626,6 +685,23 @@ void MeshMapModule::write(const Observation &o)
                 writeRoute(o, route, MeshMapRouteDirection::BACK);
         }
     }
+}
+
+void MeshMapModule::writeCorrupt(const CorruptObservation &c)
+{
+    sqlite3_stmt *s = stmts[INSERT_CORRUPT];
+    sqlite3_bind_int64(s, 1, c.rxTimeMs);
+    sqlite3_bind_int(s, 2, c.size);
+    sqlite3_bind_double(s, 3, c.snr);
+    sqlite3_bind_int(s, 4, c.rssi);
+    if (c.airtimeMs)
+        sqlite3_bind_int64(s, 5, c.airtimeMs);
+    sqlite3_bind_int(s, 6, c.error);
+    if (c.headerValid >= 0)
+        sqlite3_bind_int(s, 7, c.headerValid);
+    if (c.hasRaw)
+        sqlite3_bind_blob(s, 8, c.raw, c.size < sizeof(c.raw) ? c.size : sizeof(c.raw), SQLITE_STATIC);
+    step(s);
 }
 
 // Row idx < route length is the relay route[idx]; the row after it, when the SNR list is one longer, is the endpoint's

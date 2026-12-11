@@ -11,6 +11,10 @@
 // exists" and disables the map from the first restart on; a half-applied migration that bumps or
 // keeps tables without its version; an older build quietly opening a newer schema; WAL not engaged,
 // which puts a rollback journal and an fsync per transaction on a Pi's SD card.
+//
+// rx_corrupt and rx_frame.payload are read by a separate analysis tool built against an agreed DDL, so their
+// columns are pinned by name, type, NOT NULL and order. Guarded: a column renamed, retyped, reordered or made
+// NOT NULL, which the reader would fail on or misread, and the time index a retention prune depends on.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -57,7 +61,8 @@ void test_fresh_database_reaches_current_schema(void)
 
     TEST_ASSERT_TRUE(map.isReady());
     TEST_ASSERT_EQUAL_INT(MeshMapModule::schemaVersion(), map.database().userVersion());
-    for (const char *table : {"rx_frame", "node", "link", "remote_report", "position", "route_hop", "session", "nodedb"})
+    for (const char *table :
+         {"rx_frame", "node", "link", "remote_report", "position", "route_hop", "session", "nodedb", "rx_corrupt"})
         TEST_ASSERT_TRUE_MESSAGE(tableExists(map.database().handle(), table), table);
 }
 
@@ -139,6 +144,44 @@ void test_database_is_in_wal_mode(void)
     sqlite3_finalize(stmt);
 }
 
+// "name TYPE notnull" for each column, in order.
+static std::string columns(sqlite3 *db, const char *table)
+{
+    sqlite3_stmt *stmt = nullptr;
+    const std::string sql = std::string("PRAGMA table_info(") + table + ");";
+    sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+    std::string out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (!out.empty())
+            out += ",";
+        out += std::string(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1))) + " " +
+               reinterpret_cast<const char *>(sqlite3_column_text(stmt, 2)) + " " + std::to_string(sqlite3_column_int(stmt, 3));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+void test_raw_frame_columns_match_the_reader_contract(void)
+{
+    MeshMapModule map(dbPath);
+    TEST_ASSERT_TRUE(map.isReady());
+    sqlite3 *db = map.database().handle();
+
+    TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,size INTEGER 1,snr REAL 0,rssi INTEGER 0,airtime_ms INTEGER 0,"
+                             "error INTEGER 1,header_valid INTEGER 0,raw BLOB 0",
+                             columns(db, "rx_corrupt").c_str());
+    const std::string frame = columns(db, "rx_frame");
+    const std::string last = ",payload BLOB 0";
+    TEST_ASSERT_TRUE_MESSAGE(frame.size() > last.size() && frame.compare(frame.size() - last.size(), last.size(), last) == 0,
+                             frame.c_str());
+
+    sqlite3_stmt *stmt = nullptr;
+    sqlite3_prepare_v2(db, "SELECT name FROM pragma_index_info('rx_corrupt_time');", -1, &stmt, nullptr);
+    TEST_ASSERT_EQUAL_INT(SQLITE_ROW, sqlite3_step(stmt));
+    TEST_ASSERT_EQUAL_STRING("rx_time_ms", reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)));
+    sqlite3_finalize(stmt);
+}
+
 // DBPath in config.yaml is a directory and may be written with or without its trailing slash.
 void test_pathIn_joins_with_or_without_trailing_slash(void)
 {
@@ -165,6 +208,7 @@ void setup()
     RUN_TEST(test_failed_migration_rolls_back_to_previous_version);
     RUN_TEST(test_unopenable_path_leaves_module_inert);
     RUN_TEST(test_database_is_in_wal_mode);
+    RUN_TEST(test_raw_frame_columns_match_the_reader_contract);
     RUN_TEST(test_pathIn_joins_with_or_without_trailing_slash);
 #endif
     exit(UNITY_END());

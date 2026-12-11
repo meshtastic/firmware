@@ -64,6 +64,17 @@ class MeshMapModule : private concurrency::OSThread
     /// Record one received frame. Called for every frame, duplicates included; p is not modified.
     void observeRx(const meshtastic_MeshPacket &p);
 
+    /// The longest LoRa frame, PacketHeader included, as RadioBuffer holds it.
+    static constexpr size_t MAX_FRAME_LEN = 256;
+
+    /// Record a frame the radio read and rejected. Only copies; nothing in it is decoded or routed.
+    /// headerValid is 1, 0 or -1 (unknown); bytes is null where the read never filled the buffer.
+    void observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi, uint32_t airtimeMs,
+                          int16_t error, int8_t headerValid);
+
+    /// Epoch milliseconds now, as rx_time_ms is stamped.
+    static int64_t nowMs();
+
     /// Write everything queued so far. Returns the number of observations written.
     size_t flush();
 
@@ -122,11 +133,28 @@ class MeshMapModule : private concurrency::OSThread
         meshtastic_PortNum portnum;
         uint16_t payloadSize; // 0 unless the port is one the map parses or keeps
         uint8_t payload[meshtastic_Constants_DATA_PAYLOAD_LEN];
+        bool hasAirPayload; // a LoRa copy: airPayload holds its size bytes as received
+        uint8_t airPayload[sizeof(meshtastic_MeshPacket_encrypted_t::bytes)];
+    };
+
+    /// One rejected frame as the map keeps it until the next flush.
+    struct CorruptObservation {
+        int64_t rxTimeMs;
+        float snr;
+        int32_t rssi;
+        uint32_t airtimeMs; // 0 when unknown
+        int16_t error;
+        int8_t headerValid;
+        bool hasRaw;
+        uint16_t size;
+        uint8_t raw[MAX_FRAME_LEN];
     };
 
   private:
     enum Stmt {
         INSERT_FRAME,
+        INSERT_CORRUPT,
+        PRUNE_CORRUPT,
         UPSERT_NODE,
         UPDATE_NODE_USER,
         INSERT_REPORT,
@@ -144,6 +172,7 @@ class MeshMapModule : private concurrency::OSThread
     };
 
     void write(const Observation &o);
+    void writeCorrupt(const CorruptObservation &c);
     void writeRoute(const Observation &o, const meshtastic_RouteDiscovery &r, MeshMapRouteDirection dir);
     bool prepareStatements();
     bool pruneTable(sqlite3_stmt *s, int64_t cutoff, size_t &removed);
@@ -154,6 +183,7 @@ class MeshMapModule : private concurrency::OSThread
     sqlite3_stmt *stmts[STMT_COUNT] = {};
     concurrency::Lock queueLock;
     std::deque<Observation> pending;
+    std::deque<CorruptObservation> pendingCorrupt; // shares queueLock and MAX_QUEUED with pending
     uint32_t dropped = 0;
     uint32_t droppedReported = 0;
     uint32_t retentionDays;

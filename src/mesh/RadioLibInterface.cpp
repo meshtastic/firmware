@@ -20,6 +20,9 @@
 #include "PortduinoGlue.h"
 #include "meshUtils.h"
 #endif
+#if ARCH_PORTDUINO && HAS_SQLITE3
+#include "modules/Native/MeshMapModule.h"
+#endif
 
 // The chip's RSSI includes any FEM LNA gain ahead of it; refer it to the antenna so it does not step when the LNA switches
 static int32_t rssiAtAntenna(int32_t chipRssi)
@@ -884,6 +887,16 @@ static bool readDataLeftIrqFlags(int16_t state)
     return state != RADIOLIB_ERR_NONE && state != RADIOLIB_ERR_CRC_MISMATCH && state != RADIOLIB_ERR_LORA_HEADER_DAMAGED;
 }
 
+#if ARCH_PORTDUINO && HAS_SQLITE3
+/// 1 when the flags show a valid LoRa header, 0 a header error without one (RadioLib's own test), -1 neither
+static int8_t headerValidity(PhysicalLayer *iface, uint32_t irq)
+{
+    if (irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_VALID))
+        return 1;
+    return (irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_ERR)) ? 0 : -1;
+}
+#endif
+
 void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 {
     const bool wasCadHandoff = cadHandoffRxStart != 0;
@@ -892,6 +905,9 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     preambleHoldHeaderSeen = false;
 
     size_t length;
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    int8_t headerValid = -1; // what the flags said of this frame's header, before readData() clears them
+#endif
     if (captured) {
         length = captured->len; // the readout task already took the frame into radioBuffer
     } else {
@@ -905,7 +921,14 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
         isReceiving = false;
 
+#if ARCH_PORTDUINO && HAS_SQLITE3
+        // checkIrq()'s one flag read, kept so a failed frame can say whether its header was valid
+        const uint32_t irq = iface->getIrqFlags();
+        const bool haveFrame = irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_RX_DONE);
+        headerValid = headerValidity(iface, irq);
+#else
         const bool haveFrame = iface->checkIrq(RADIOLIB_IRQ_RX_DONE) == 1;
+#endif
 
         // A CAD handoff's RX window expired with nothing on air. There is no packet to read, so don't count
         // it as a bad one - the caller's rearmReceive() puts the radio back to listening.
@@ -974,6 +997,9 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         return;
     }
     if (state != RADIOLIB_ERR_NONE) {
+#if ARCH_PORTDUINO && HAS_SQLITE3
+        observeCorruptRx(captured, length, rxMsec, state, headerValid);
+#endif
         // Log PacketHeader similar to RadioInterface::printPacket so we can try to match RX errors to other packets in the logs.
         LOG_ERROR("Ignore rx packet, error=%d (maybe id=0x%08x fr=0x%08x to=0x%08x flags=0x%02x rxSNR=%g rxRSSI=%i "
                   "nextHop=0x%x relay=0x%x)",
@@ -1058,6 +1084,23 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         }
     }
 }
+
+#if ARCH_PORTDUINO && HAS_SQLITE3
+void RadioLibInterface::observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state,
+                                         int8_t headerValid)
+{
+    static_assert(sizeof(RadioBuffer) <= MeshMapModule::MAX_FRAME_LEN, "MeshMap must hold a whole frame");
+    if (!meshMapModule || !meshMapModule->isReady())
+        return;
+    if (state == RADIOLIB_ERR_LORA_HEADER_DAMAGED) // the driver's own verdict, where it gives one apart from CRC
+        headerValid = 0;
+    const float snr = captured ? captured->snr : iface->getSNR();
+    const int32_t rssi = captured ? captured->rssi : lround(iface->getRSSI());
+    // Any other error returned before readData() filled radioBuffer, which then still holds an earlier frame
+    const uint8_t *bytes = readDataLeftIrqFlags(state) ? nullptr : (const uint8_t *)&radioBuffer;
+    meshMapModule->observeCorruptRx(MeshMapModule::nowMs(), bytes, length, snr, rssi, rxMsec, state, headerValid);
+}
+#endif
 
 void RadioLibInterface::startReceive()
 {
