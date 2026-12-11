@@ -33,12 +33,16 @@
 #include <libnotify/notify.h>
 #endif
 
-#if defined(HAS_RGB_LED)
-#include "AmbientLightingThread.h"
+#ifdef UNPHONE
+#include "unPhone.h"
+extern unPhone unphone;
+#endif
+
 uint8_t red = 0;
 uint8_t green = 0;
 uint8_t blue = 0;
 uint8_t white = 0;
+#if defined(HAS_RGB_LED)
 uint8_t colorState = 1;
 uint8_t brightnessIndex = 0;
 uint8_t brightnessValues[] = {0, 10, 20, 30, 50, 90, 160, 170}; // blue gets multiplied by 1.5
@@ -262,17 +266,14 @@ void ExternalNotificationModule::setExternalState(uint8_t index, bool on)
         break;
     }
 
-#if defined(HAS_RGB_LED)
     if (!on) {
         red = 0;
         green = 0;
         blue = 0;
         white = 0;
     }
-    if (ambientLightingThread) {
-        ambientLightingThread->setLighting(moduleConfig.ambient_lighting.current, red, green, blue);
-    }
-#endif
+    const AmbientColor color = {red, green, blue};
+    ambientColorChanged.notifyObservers(&color);
 
 #ifdef HAS_DRV2605
     // Only trigger DRV2605 when setting vibration motor
