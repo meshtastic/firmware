@@ -12,8 +12,10 @@
 // channel, so "valid position, no channel with position_precision > 0" is the default state of
 // every node with a GPS fix or a fixed position. In that state runOnce() must not call
 // sendOurPosition() at all and must log the policy skip once at INFO, not on every 5 s tick;
-// leaving lastGpsSend unstamped so the first tick after a channel opts in sends at once, and
-// leaving currentGeneration alone so that send still asks for replies. A real send failure (the
+// leaving lastGpsSend unstamped so a skip never advances the cadence (a node that has not sent yet,
+// or whose interval ran out while sharing was off, sends on the first tick after a channel opts in;
+// the stationary floor still applies as usual), and leaving currentGeneration alone so that send
+// still asks for replies. A real send failure (the
 // router refusing the packet) is not a policy skip and keeps retrying on every tick.
 // Regression guarded: the skip line on every tick (7,418 lines in 10.5 h on a field node),
 // sendOurPosition() being attempted with nothing to send on, a skip stamping the cadence or
@@ -453,7 +455,6 @@ void installGateFixture()
 
     Time::resetMonotonicForTests();
     Time::setTestMillis(kClockBaseMs);
-    Time::serviceMonotonic();
 
     gateNodeDB = new GateNodeDB(); // its constructor loads the globals, so they are set afterwards
     nodeDB = gateNodeDB;

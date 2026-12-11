@@ -604,7 +604,7 @@ int32_t PositionModule::runOnce()
         effectiveBroadcastIntervalMs(intervalMs, stationary, (uint32_t)default_position_stationary_broadcast_secs * 1000UL);
 
     if (lastGpsSend == 0 || msSinceLastSend >= effectiveIntervalMs) {
-        // A policy skip leaves lastGpsSend alone, so the first tick after a channel opts in sends
+        // A policy skip leaves lastGpsSend alone: it does not advance the cadence, so a send already due goes on opt-in
         if (nodeDB->hasValidPosition(node) && positionSharingEnabled(true) && sendOurPosition()) {
             lastGpsSend = now;
 
