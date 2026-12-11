@@ -65,8 +65,8 @@ extern void stc8_gpio_set_level(int gpio, unsigned char level);
 extern void stc8_gpio_set_level(int gpio, unsigned char level);
 
 #define GPS_DEFAULT_NOT_PRESENT 1
-#define GPS_RX_PIN 54
-#define GPS_TX_PIN 53
+#define GPS_RX_PIN 48
+#define GPS_TX_PIN 47
 
 // NS4168 amp
 #define AUDIO_POWER_ENABLE LOW
