@@ -533,6 +533,7 @@ PiWebServerThread::PiWebServerThread()
         u_map_put(&configWeb.mime_types, ".woff", "font/woff");
         u_map_put(&configWeb.mime_types, ".ico", "image/x-icon");
         u_map_put(&configWeb.mime_types, ".svg", "image/svg+xml");
+        u_map_put(&configWeb.mime_types, ".wasm", "application/wasm");
 
         webrootpath = portduino_config.webserver_root_path;
 
