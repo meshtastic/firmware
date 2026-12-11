@@ -604,7 +604,8 @@ int32_t PositionModule::runOnce()
         effectiveBroadcastIntervalMs(intervalMs, stationary, (uint32_t)default_position_stationary_broadcast_secs * 1000UL);
 
     if (lastGpsSend == 0 || msSinceLastSend >= effectiveIntervalMs) {
-        if (nodeDB->hasValidPosition(node) && sendOurPosition()) {
+        // A policy skip leaves lastGpsSend alone, so the first tick after a channel opts in sends
+        if (nodeDB->hasValidPosition(node) && positionSharingEnabled(true) && sendOurPosition()) {
             lastGpsSend = now;
 
             meshtastic_PositionLite selfPos;
@@ -708,8 +709,25 @@ struct SmartPosition PositionModule::getDistanceTraveledSinceLastSend(meshtastic
                          .hasTraveledOverThreshold = distanceTraveled >= distanceTravelThreshold};
 }
 
+bool PositionModule::positionSharingEnabled(bool announceOff)
+{
+    uint8_t channel;
+    if (findPositionChannel(channel)) {
+        sharingOffAnnounced = false;
+        return true;
+    }
+    if (announceOff && !sharingOffAnnounced) {
+        LOG_INFO("Position broadcasts off: no channel has position sharing enabled");
+        sharingOffAnnounced = true;
+    }
+    return false;
+}
+
 void PositionModule::trySmartBroadcast(const meshtastic_PositionLite &selfPos, uint32_t nowMs)
 {
+    if (!positionSharingEnabled(false))
+        return; // quiet: runOnce() announces the policy skip
+
     auto smartPosition = getDistanceTraveledSinceLastSend(selfPos);
     if (!smartPosition.hasTraveledOverThreshold)
         return;
