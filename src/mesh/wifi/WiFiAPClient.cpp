@@ -415,6 +415,11 @@ bool initWifi()
             // This is needed to improve performance.
             esp_wifi_set_ps(WIFI_PS_NONE); // Disable radio power saving
 
+            // The default fast scan joins the first AP found for the SSID scanning up from channel 1, ignoring signal.
+            // Scan every channel so that, where several APs share the SSID, the node joins the strongest one.
+            WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+            WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
             WiFi.onEvent(
                 [](WiFiEvent_t event, WiFiEventInfo_t info) {
                     LOG_WARN("WiFi lost connection. Reason: %d", info.wifi_sta_disconnected.reason);
