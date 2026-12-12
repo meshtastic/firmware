@@ -719,7 +719,7 @@ bool PositionModule::positionSharingEnabled(bool announceOff)
         return true;
     }
     if (announceOff && !sharingOffAnnounced) {
-        LOG_INFO("Position broadcasts off: no channel has position sharing enabled");
+        LOG_INFO("Position broadcasts off: no channel shares position");
         sharingOffAnnounced = true;
     }
     return false;
