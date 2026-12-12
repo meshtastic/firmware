@@ -37,17 +37,17 @@ extern "C" {
 #define NUM_ANALOG_OUTPUTS (0)
 #define ADC_RESOLUTION 14
 
-// LEDs (active low): LED1 P1.10 status, LED0 P2.09
+// LEDs (active high): LED1 P1.10 status, LED0 P2.09
 #define PIN_LED1 42
 #define PIN_LED2 73
 #define LED_BUILTIN PIN_LED1
-#define LED_STATE_ON 0
+#define LED_STATE_ON 1
 
 // BTN0 P1.13 (active low)
 #define PIN_BUTTON1 45
 #define BUTTON_NEED_PULLUP
 
-// Serial1: VCOM0 of the on-board J-Link (UARTE20): TX P1.04, RX P1.05
+// Serial1: VCOM1 of the on-board J-Link (UARTE20): TX P1.04, RX P1.05
 #define PIN_SERIAL1_RX 37
 #define PIN_SERIAL1_TX 36
 #define SERIAL1_UARTE NRF_UARTE20
