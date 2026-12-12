@@ -4975,6 +4975,7 @@ bool NodeDB::generateCryptoKeyPair(const uint8_t *privateKey)
     }
 
     bool keygenSuccess = false;
+    bool storedKeyKept = false;
     // Record whether the stored key is a known compromised/low-entropy key so main.cpp can warn the
     // user. A detected low-entropy key is regenerated below, but the flag stays set so the
     // "Compromised keys were detected and regenerated" notification still fires.
@@ -4993,9 +4994,12 @@ bool NodeDB::generateCryptoKeyPair(const uint8_t *privateKey)
     // Try to regenerate public key from existing private key if it's valid and not low entropy
     else if (config.security.private_key.size == 32 && !keyIsLowEntropy) {
         LOG_DEBUG("Regenerate PKI public key from private key");
+        uint8_t storedPrivateKey[32];
+        memcpy(storedPrivateKey, config.security.private_key.bytes, sizeof(storedPrivateKey));
         if (!derivePublicKeyFromPrivate())
             return false;
         keygenSuccess = true;
+        storedKeyKept = memcmp(storedPrivateKey, config.security.private_key.bytes, sizeof(storedPrivateKey)) == 0;
     } else {
         // Generate a new key pair
         LOG_INFO("Generate new PKI keys");
@@ -5015,8 +5019,11 @@ bool NodeDB::generateCryptoKeyPair(const uint8_t *privateKey)
         LOG_DEBUG("Set DH private key for crypto operations");
         crypto->setDHPrivateKey(config.security.private_key.bytes);
 
-        if (createNewIdentity() && owner.is_licensed)
+        const bool identityMoved = createNewIdentity();
+        if (identityMoved && owner.is_licensed)
             licensedIdentityMigrationPending = true;
+        else if (identityMoved && storedKeyKept)
+            identityMigrationPending = true;
     }
     return keygenSuccess;
 #else
@@ -5040,6 +5047,23 @@ bool NodeDB::notifyPendingLicensedIdentityMigration()
     return true;
 }
 
+bool NodeDB::notifyPendingIdentityMigration()
+{
+    if (!identityMigrationPending || !service)
+        return false;
+    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
+    if (!notification)
+        return false;
+    notification->level = meshtastic_LogRecord_Level_WARNING;
+    notification->time = getValidTime(RTCQualityFromNet);
+    snprintf(notification->message, sizeof(notification->message), IDENTITY_MIGRATION_WARNING_FMT, identityMovedFrom,
+             getNodeNum());
+    LOG_WARN("%s", notification->message);
+    service->sendClientNotification(notification);
+    identityMigrationPending = false;
+    return true;
+}
+
 bool NodeDB::createNewIdentity()
 {
     uint32_t oldNodeNum = getNodeNum();
@@ -5048,6 +5072,9 @@ bool NodeDB::createNewIdentity()
     // If the key hasn't changed, nothing to do
     if (newNodeNum == oldNodeNum)
         return false;
+
+    identityMovedFrom = oldNodeNum;
+    LOG_INFO("Node number moved from 0x%08x to 0x%08x", oldNodeNum, newNodeNum);
 
     // Remove the old node entry entirely rather than retiring it in place. Flagging the old identity as
     // ignored (the previous behavior) left a keyless ghost of ourselves that survived cleanup/eviction, was
