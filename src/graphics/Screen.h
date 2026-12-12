@@ -243,7 +243,9 @@ class Screen : public concurrency::OSThread
 
   public:
     OLEDDisplay *getDisplayDevice() { return dispdev; }
-    explicit Screen(ScanI2C::DeviceAddress, meshtastic_Config_DisplayConfig_OledType, OLEDDISPLAY_GEOMETRY);
+    // i2cFrequency 0 keeps the display driver's default bus speed
+    explicit Screen(ScanI2C::DeviceAddress, meshtastic_Config_DisplayConfig_OledType, OLEDDISPLAY_GEOMETRY,
+                    uint32_t i2cFrequency = 0);
 
     // Screen dimension accessors
     inline int getHeight() const { return displayHeight; }

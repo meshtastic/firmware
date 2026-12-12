@@ -416,6 +416,7 @@ void setup()
 #if HAS_SCREEN
     meshtastic_Config_DisplayConfig_OledType screen_model =
         meshtastic_Config_DisplayConfig_OledType::meshtastic_Config_DisplayConfig_OledType_OLED_AUTO;
+    uint32_t screen_i2c_hz = 0; // 0 = display driver default
 #endif
     OLEDDISPLAY_GEOMETRY screen_geometry = GEOMETRY_128_64;
 
@@ -730,6 +731,12 @@ void setup()
         default:
             screen_model = meshtastic_Config_DisplayConfig_OledType::meshtastic_Config_DisplayConfig_OledType_OLED_AUTO;
         }
+        // An I2C screen ghosts above 100 kHz with a PMSA003I on its bus (seen on RAK4631 + SH1106)
+        auto pmsa = i2cScanner->find(ScanI2C::DeviceType::PMSA003I);
+        if (pmsa.type != ScanI2C::DeviceType::NONE && pmsa.address.port == screen_found.port) {
+            screen_i2c_hz = 100000;
+            LOG_INFO("PMSA003I shares the screen I2C bus, screen clock set to 100kHz");
+        }
     }
 #endif
 
@@ -1009,15 +1016,15 @@ void setup()
     if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
 
 #if defined(HAS_SPI_TFT) || defined(USE_EINK) || defined(USE_SPISSD1306)
-        screen = std::make_unique<graphics::Screen>(screen_found, screen_model, screen_geometry);
+        screen = std::make_unique<graphics::Screen>(screen_found, screen_model, screen_geometry, screen_i2c_hz);
 #elif defined(ARCH_PORTDUINO)
         if ((screen_found.port != ScanI2C::I2CPort::NO_I2C || portduino_config.displayPanel) &&
             config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
-            screen = std::make_unique<graphics::Screen>(screen_found, screen_model, screen_geometry);
+            screen = std::make_unique<graphics::Screen>(screen_found, screen_model, screen_geometry, screen_i2c_hz);
         }
 #else
         if (screen_found.port != ScanI2C::I2CPort::NO_I2C)
-            screen = std::make_unique<graphics::Screen>(screen_found, screen_model, screen_geometry);
+            screen = std::make_unique<graphics::Screen>(screen_found, screen_model, screen_geometry, screen_i2c_hz);
 #endif
     }
 #endif // HAS_SCREEN
