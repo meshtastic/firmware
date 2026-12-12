@@ -77,6 +77,7 @@ extern void stc8_gpio_set_level(int gpio, unsigned char level);
 
 // LoRa
 #define USE_SX1262
+#define LORA_SCK 8
 #define LORA_MISO 7
 #define LORA_MOSI 6
 #define LORA_CS 10
