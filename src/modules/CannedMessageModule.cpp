@@ -11,6 +11,7 @@
 #include "MessageStore.h"
 #include "NodeDB.h"
 #include "SPILock.h"
+#include "WaypointUtils.h" // utf8FromCodepoint
 #include "buzz.h"
 #include "detect/ScanI2C.h"
 #include "gps/RTC.h"
@@ -21,10 +22,12 @@
 #include "graphics/draw/NotificationRenderer.h"
 #include "graphics/draw/UIRenderer.h"
 #include "graphics/emotes.h"
+#include "graphics/fontpack/StrokeInput.h"
 #include "graphics/images.h"
 #include "input/SerialKeyboard.h"
 #include "main.h" // for cardkb_found
 #include "mesh/generated/meshtastic/cannedmessages.pb.h"
+#include "meshUtils.h"
 #include "modules/AdminModule.h"
 #include "modules/AtakPluginModule.h"
 #include "modules/ExternalNotificationModule.h" // for buzzer control
@@ -142,6 +145,21 @@ void CannedMessageModule::LaunchWithDestination(NodeNum newDest, uint8_t newChan
     notifyObservers(&e);
 
     LOG_TRACE("[CannedMessage] LaunchWithDestination dest=0x%08x ch=%d", dest, channel);
+}
+
+bool CannedMessageModule::insertFreetext(const String &text)
+{
+    if (this->freetext.length() + text.length() > maxFreetextBytes())
+        return false;
+    if (this->cursor > this->freetext.length())
+        this->cursor = this->freetext.length();
+    if (this->cursor == this->freetext.length()) {
+        this->freetext += text;
+    } else {
+        this->freetext = this->freetext.substring(0, this->cursor) + text + this->freetext.substring(this->cursor);
+    }
+    this->cursor += text.length();
+    return true;
 }
 
 // Compose through the on-screen keyboard used by devices without a physical one
@@ -624,6 +642,17 @@ int CannedMessageModule::handleInputEvent(const InputEvent *event)
 void CannedMessageModule::updateState(cannedMessageModuleRunState newState, bool shouldRequestFocus)
 {
     runState = newState;
+    // Leaving the compose screen (sent, timed out, cancelled): strokes typed and a syllable being composed stay behind,
+    // or the next message would start with them
+    if (runState != CANNED_MESSAGE_RUN_STATE_FREETEXT) {
+#if HAS_STROKE_INPUT
+        graphics::StrokeInput::reset();
+#endif
+#if HAS_HANGUL_INPUT
+        hg_init(&hangul);
+        hangulShown = "";
+#endif
+    }
     if (inputBroker) {
         if (runState == CANNED_MESSAGE_RUN_STATE_FREETEXT) {
             inputBroker->menuMode =
@@ -991,6 +1020,9 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
 
     // All hardware keys fall through to here (CardKB, physical, etc.)
 
+    if (handleInputModeKey(event) || handleHangulInput(event) || handleStrokeInput(event))
+        return true;
+
     if (event->kbchar == INPUT_BROKER_MSG_EMOTE_LIST) {
         if (graphics::numEmotes > 0) { // no picker on EXCLUDE_EMOJI builds (empty emotes[])
             updateState(CANNED_MESSAGE_RUN_STATE_EMOTE_PICKER);
@@ -1100,6 +1132,340 @@ bool CannedMessageModule::handleFreeTextInput(const InputEvent *event)
     return false;
 }
 
+void CannedMessageModule::freetextChanged()
+{
+    lastTouchMillis = millis();
+    requestFocus();
+    UIFrameEvent e;
+    e.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
+    notifyObservers(&e);
+}
+
+// Alt+Space: the compose screen goes from letters to strokes, then to 한, then back to letters, each mode only when what
+// it needs is installed (a stroke dictionary; a font pack with Hangul)
+bool CannedMessageModule::handleInputModeKey(const InputEvent *event)
+{
+#if HAS_STROKE_INPUT || HAS_HANGUL_INPUT
+    if (event->kbchar != INPUT_BROKER_MSG_STROKE_MODE)
+        return false;
+    enum { LETTERS, STROKES, HANGUL, MODES };
+    bool available[MODES] = {true, false, false};
+    String missing;
+#if HAS_STROKE_INPUT
+    available[STROKES] = graphics::StrokeInput::available();
+    graphics::StrokeInput::reset();
+    missing += "stroke dictionary";
+#endif
+#if HAS_HANGUL_INPUT
+    available[HANGUL] = graphics::FontPacks::hasGlyph(0xAC00) && graphics::FontPacks::hasGlyph(0x3131); // 가, ㄱ
+    hangulCommit();
+    missing += missing.length() ? ", Hangul" : "Hangul";
+#endif
+    const int current = strokeMode ? STROKES : hangulMode ? HANGUL : LETTERS;
+    int next = LETTERS;
+    for (int i = 1; i < MODES; i++) {
+        const int mode = (current + i) % MODES;
+        if (available[mode]) {
+            next = mode;
+            break;
+        }
+    }
+#if HAS_STROKE_INPUT
+    strokeMode = next == STROKES;
+#endif
+#if HAS_HANGUL_INPUT
+    hangulMode = next == HANGUL;
+#endif
+    if (current == LETTERS && next == LETTERS) {
+        missing = "No input mode: " + missing;
+        LOG_INFO("Input modes: %s", missing.c_str());
+        if (screen)
+            screen->showSimpleBanner(missing.c_str(), 2000);
+    }
+    freetextChanged();
+    return true;
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+// Stroke input (五笔画), in stroke mode (Alt+Space, handleInputModeKey): W E R S D (printed 1 to 5) type 横 竖 撇 点 折
+// and A (printed *) any stroke; the candidates show at the bottom of the screen. Space or Enter takes the first, Sym + 1
+// to 9 the others, Z/X or Alt + left/right page (the T-Deck Pro's keyboard has no arrows), backspace removes a stroke, a
+// held backspace or Esc all of them. With no strokes typed, keys other than the stroke keys type as usual (digits,
+// punctuation, space)
+bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
+{
+#if HAS_STROKE_INPUT
+    namespace SI = graphics::StrokeInput;
+    if (!strokeMode)
+        return false;
+
+    const bool composing = SI::strokeCount() > 0;
+    if (composing && event->kbchar == INPUT_BROKER_MSG_DELETE_WORD) {
+        SI::reset(); // a held Backspace deletes the character being typed, strokes and all
+        freetextChanged();
+        return true;
+    }
+    if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(event->kbchar)));
+        uint8_t stroke = 0;
+        switch (c) {
+        case 'w':
+            stroke = 1; // 横
+            break;
+        case 'e':
+            stroke = 2; // 竖
+            break;
+        case 'r':
+            stroke = 3; // 撇
+            break;
+        case 's':
+            stroke = 4; // 点
+            break;
+        case 'd':
+            stroke = 5; // 折
+            break;
+        case 'a':
+            stroke = SI::kAnyStroke;
+            break;
+        default:
+            break;
+        }
+        if (stroke) {
+            SI::addStroke(stroke);
+            freetextChanged();
+            return true;
+        }
+        if (composing && c >= '1' && c <= '9') {
+            pickStrokeCandidate(c - '1');
+            return true;
+        }
+        if (composing && c == ' ') {
+            pickStrokeCandidate(0);
+            return true;
+        }
+        if (composing && (c == 'z' || c == 'x')) {
+            if (c == 'z')
+                SI::prevPage();
+            else
+                SI::nextPage();
+            freetextChanged();
+            return true;
+        }
+        if (composing || (c >= 'a' && c <= 'z'))
+            return true; // the other letters type nothing in stroke mode
+        return false;    // digits, punctuation, space: typed as usual
+    }
+    if (!composing)
+        return false;
+    if (event->inputEvent == INPUT_BROKER_BACK) {
+        SI::removeStroke();
+    } else if (event->inputEvent == INPUT_BROKER_LEFT) {
+        SI::prevPage();
+    } else if (event->inputEvent == INPUT_BROKER_RIGHT) {
+        SI::nextPage();
+    } else if (event->inputEvent == INPUT_BROKER_CANCEL) {
+        SI::reset();
+    } else if (isSelectEvent(event)) {
+        pickStrokeCandidate(0);
+        return true;
+    } else {
+        return false;
+    }
+    freetextChanged();
+    return true;
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+// Korean input (나랏글), in 한 mode (Alt+Space, handleInputModeKey): the keys printed with a phone keypad's digits type its
+// 나랏글 keys: W E R (1 2 3) ㄱ ㄴ ㅏㅓ, S D F (4 5 6) ㄹ ㅁ ㅗㅜ, Z X C (7 8 9) ㅅ ㅇ ㅣ, A (*) 획추가, mic (0) ㅡ, Q (#)
+// 쌍자음. The syllable being composed stands at the cursor; space, punctuation, Enter and the cursor keys finish it, backspace
+// removes its last letter (a held one the whole word) and Esc drops it. The other letters type nothing
+bool CannedMessageModule::handleHangulInput(const InputEvent *event)
+{
+#if HAS_HANGUL_INPUT
+    if (!hangulMode)
+        return false;
+    // The text changed elsewhere (sent, cleared): nothing is being composed any more
+    if (hangulShown.length() > 0 &&
+        (cursor < hangulShown.length() || freetext.substring(cursor - hangulShown.length(), cursor) != hangulShown))
+        hangulCommit();
+
+    if (event->kbchar == INPUT_BROKER_MSG_DELETE_WORD) {
+        hangulCommit(); // a held Backspace deletes the word, the syllable being composed with it
+        return false;
+    }
+    if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
+        if (event->kbchar == INPUT_BROKER_MSG_MIC)
+            return hangulKey(HG_KEY_EU);
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(event->kbchar)));
+        static const char kKeys[] = "wersdfzxca"; // HG_KEY_G ... HG_KEY_STROKE
+        const char *at = c ? strchr(kKeys, c) : nullptr;
+        if (at)
+            return hangulKey(static_cast<hg_key>(at - kKeys));
+        if (c == 'q')
+            return hangulKey(HG_KEY_DOUBLE);
+        if (c >= 'a' && c <= 'z')
+            return true; // the other letters type nothing in Korean
+        hangulCommit();  // space, digits, punctuation: typed as usual after the syllable
+        return false;
+    }
+    if (!hg_composing_any(&hangul))
+        return false;
+    if (event->inputEvent == INPUT_BROKER_BACK) {
+        if (hg_backspace(&hangul) == HG_BACKSPACE_REJOINED) {
+            // The syllable before the one shown is composed again (그루 → 글): it leaves the finished text
+            const unsigned int shownStart = cursor - hangulShown.length();
+            const unsigned int prevStart = utf8PrevBoundary(freetext.c_str(), freetext.length(), shownStart);
+            freetext.remove(prevStart, shownStart - prevStart);
+            cursor -= shownStart - prevStart;
+        }
+        hangulShow("");
+        return true;
+    }
+    if (event->inputEvent == INPUT_BROKER_CANCEL) {
+        hg_init(&hangul);
+        hangulShow("");
+        return true;
+    }
+    hangulCommit(); // Enter, the cursor keys...: as usual, after the syllable
+    return false;
+#else
+    (void)event;
+    return false;
+#endif
+}
+
+bool CannedMessageModule::hangulKey(hg_key key)
+{
+#if HAS_HANGUL_INPUT
+    // Room for what a key may finish and what stays composed (3 bytes each); otherwise the key does nothing
+    if (freetext.length() - hangulShown.length() + 3 * (HG_MAX_OUT + 2) > maxFreetextBytes())
+        return true;
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_press(&hangul, key, out);
+    String done;
+    for (int i = 0; i < n; i++)
+        done += WaypointUtils::utf8FromCodepoint(out[i]).c_str();
+    hangulShow(done);
+#else
+    (void)key;
+#endif
+    return true;
+}
+
+void CannedMessageModule::hangulShow(const String &done)
+{
+#if HAS_HANGUL_INPUT
+    uint32_t cps[HG_MAX_OUT];
+    const int n = hg_composing(&hangul, cps);
+    String composing;
+    for (int i = 0; i < n; i++)
+        composing += WaypointUtils::utf8FromCodepoint(cps[i]).c_str();
+    // In place of the syllable shown before
+    const unsigned int shown = hangulShown.length();
+    freetext.remove(cursor - shown, shown);
+    cursor -= shown;
+    hangulShown = insertFreetext(done + composing) ? composing : String();
+    freetextChanged();
+#else
+    (void)done;
+#endif
+}
+
+void CannedMessageModule::hangulCommit()
+{
+#if HAS_HANGUL_INPUT
+    hg_init(&hangul);
+    hangulShown = "";
+#endif
+}
+
+// The input mode, at the bottom of the compose screen
+void CannedMessageModule::drawHangulInput(OLEDDisplay *display, int16_t x, int16_t y)
+{
+#if HAS_HANGUL_INPUT
+    if (!hangulMode)
+        return;
+    const int lineH = FONT_HEIGHT_SMALL;
+    const int16_t lineY = y + display->getHeight() - lineH - 1;
+    display->setColor(BLACK);
+    display->fillRect(x, lineY - 2, display->getWidth(), y + display->getHeight() - (lineY - 2));
+    display->setColor(WHITE);
+    display->drawHorizontalLine(x, lineY - 2, display->getWidth());
+    graphics::UIRenderer::drawStringWithEmotes(display, x + BASEUI_BODY_LR_MARGIN, lineY, "한", lineH, 1, false);
+#else
+    (void)display;
+    (void)x;
+    (void)y;
+#endif
+}
+
+void CannedMessageModule::pickStrokeCandidate(int i)
+{
+#if HAS_STROKE_INPUT
+    // Only when it fits: otherwise the strokes stay, and the user can delete text to make room
+    uint32_t cp = graphics::StrokeInput::pageCandidate(i);
+    if (cp && insertFreetext(String(WaypointUtils::utf8FromCodepoint(cp).c_str())))
+        graphics::StrokeInput::pick(i);
+    freetextChanged();
+#else
+    (void)i;
+#endif
+}
+
+// The strokes typed so far and the candidates, at the bottom of the compose screen
+void CannedMessageModule::drawStrokeInput(OLEDDisplay *display, int16_t x, int16_t y)
+{
+#if HAS_STROKE_INPUT
+    if (!strokeMode)
+        return;
+    namespace SI = graphics::StrokeInput;
+    static const char *const kStrokeGlyph[] = {"", "一", "丨", "丿", "丶", "乙", "*"};
+    const int lineH = FONT_HEIGHT_SMALL;
+    const int16_t candidateY = y + display->getHeight() - lineH - 1;
+    const int16_t strokeY = candidateY - lineH - 1;
+    const int16_t textX = x + BASEUI_BODY_LR_MARGIN;
+
+    display->setColor(BLACK);
+    display->fillRect(x, strokeY - 2, display->getWidth(), y + display->getHeight() - (strokeY - 2));
+    display->setColor(WHITE);
+    display->drawHorizontalLine(x, strokeY - 2, display->getWidth());
+
+    std::string strokes = "筆 ";
+    for (int i = 0; i < SI::strokeCount(); i++)
+        strokes += kStrokeGlyph[SI::strokeAt(i) <= SI::kAnyStroke ? SI::strokeAt(i) : 0];
+    graphics::UIRenderer::drawStringWithEmotes(display, textX, strokeY, strokes, lineH, 1, false);
+
+    // The page, right-aligned on the stroke line: the candidates take the whole width of theirs
+    if (SI::pageCount() > 1) {
+        const std::string pageText = std::to_string(SI::page() + 1) + "/" + std::to_string(SI::pageCount());
+        display->setTextAlignment(TEXT_ALIGN_LEFT);
+        display->drawString(x + display->getWidth() - display->getStringWidth(pageText.c_str()) - BASEUI_BODY_LR_MARGIN, strokeY,
+                            pageText.c_str());
+    }
+
+    std::string line;
+    const int n = SI::pageCandidateCount();
+    for (int i = 0; i < n; i++) {
+        line += static_cast<char>('1' + i);
+        line += WaypointUtils::utf8FromCodepoint(SI::pageCandidate(i));
+    }
+    if (n == 0 && SI::strokeCount() > 0)
+        line = "-";
+    graphics::UIRenderer::drawStringWithEmotes(display, textX, candidateY, line, lineH, 1, false);
+#else
+    (void)display;
+    (void)x;
+    (void)y;
+#endif
+}
+
 int CannedMessageModule::handleEmotePickerInput(const InputEvent *event)
 {
     int numEmotes = graphics::numEmotes;
@@ -1137,15 +1503,7 @@ int CannedMessageModule::handleEmotePickerInput(const InputEvent *event)
     if (isSelect) {
         String label = graphics::emotes[emotePickerIndex].label;
         String emoteInsert = label; // Just the text label, e.g., ":thumbsup:"
-        // Whole or not at all: the editor's limit applies, and half a label would be garbage
-        if (freetext.length() + emoteInsert.length() <= maxFreetextBytes()) {
-            if (cursor == freetext.length()) {
-                freetext += emoteInsert;
-            } else {
-                freetext = freetext.substring(0, cursor) + emoteInsert + freetext.substring(cursor);
-            }
-            cursor += emoteInsert.length();
-        }
+        insertFreetext(emoteInsert);
         updateState(CANNED_MESSAGE_RUN_STATE_FREETEXT, true);
         screen->forceDisplay();
         return 1;
@@ -1531,18 +1889,7 @@ int32_t CannedMessageModule::runOnce()
                 // Only insert ASCII printable characters (32-126)
                 if (this->payload >= 32 && this->payload <= 126) {
                     requestFocus();
-                    if (this->cursor == this->freetext.length()) {
-                        this->freetext += (char)this->payload;
-                    } else {
-                        this->freetext = this->freetext.substring(0, this->cursor) + (char)this->payload +
-                                         this->freetext.substring(this->cursor);
-                    }
-                    this->cursor++;
-                    const unsigned int maxChars = maxFreetextBytes();
-                    if (this->freetext.length() > maxChars) {
-                        this->cursor = maxChars;
-                        this->freetext = this->freetext.substring(0, maxChars);
-                    }
+                    insertFreetext(String((char)this->payload));
                 }
                 break;
             }
@@ -2198,6 +2545,8 @@ void CannedMessageModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *st
             drawWrappedEmoteText(display, inputX, inputY, msgWithCursor.c_str(),
                                  display->getWidth() - inputX - BASEUI_BODY_LR_MARGIN, FONT_HEIGHT_SMALL);
         }
+        drawStrokeInput(display, x, y);
+        drawHangulInput(display, x, y);
 #endif
         return;
     }
