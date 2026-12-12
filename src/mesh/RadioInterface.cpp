@@ -573,12 +573,18 @@ std::unique_ptr<RadioInterface> initLoRa()
     }
 #endif
     if ((!rIf) && (config.lora.region != meshtastic_Config_LoRaConfig_RegionCode_LORA_24)) {
-        rIf = std::unique_ptr<SX1268Interface>(new SX1268Interface(loraHal, SX126X_CS, SX126X_DIO1, SX126X_RESET, SX126X_BUSY));
-        if (!rIf->init()) {
+        auto sxIf =
+            std::unique_ptr<SX1268Interface>(new SX1268Interface(loraHal, SX126X_CS, SX126X_DIO1, SX126X_RESET, SX126X_BUSY));
+#if defined(SX126X_DIO3_TCXO_VOLTAGE) && !defined(TCXO_OPTIONAL)
+        // Same as the SX1262 branch: modules such as EBYTE E22-400M30S have a TCXO powered from DIO3
+        sxIf->setTCXOVoltage(SX126X_DIO3_TCXO_VOLTAGE);
+#endif
+        if (!sxIf->init()) {
             LOG_WARN("No SX1268 radio");
             rIf = nullptr;
         } else {
             LOG_INFO("SX1268 init success");
+            rIf = std::move(sxIf);
             radioType = SX1268_RADIO;
         }
     }
