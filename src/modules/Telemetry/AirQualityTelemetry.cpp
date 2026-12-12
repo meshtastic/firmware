@@ -7,13 +7,23 @@
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
 #include "AirQualityTelemetry.h"
 #include "Default.h"
+#include "FSCommon.h"
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
 #include "Router.h"
+#include "TelemetryPublish.h"
+#include "TelemetrySensorPower.h"
 #include "TransmitHistory.h"
 #include "UnitConversions.h"
 #include "detect/ScanI2CTwoWire.h"
+// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
+#if !defined(AIR_QUALITY_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
+#define AIR_QUALITY_TELEMETRY_HISTORY_PATH "/prefs/aq_history.bin"
+#endif
+#ifdef AIR_QUALITY_TELEMETRY_HISTORY_PATH
+#include "FileTelemetryStore.h"
+#endif
 #include "gps/RTC.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
@@ -21,8 +31,6 @@
 #include "main.h"
 #include "sleep.h"
 #include <Throttle.h>
-
-static constexpr uint16_t TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY = 0x8004;
 
 // Sensors
 #include "AirQualityBands.h"
@@ -153,16 +161,34 @@ void AirQualityTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #endif
 }
 
+std::forward_list<TelemetrySensor *> &AirQualityTelemetryModule::sensorList()
+{
+    return sensors;
+}
+
+TelemetryStore<meshtastic_AirQualityMetrics> *AirQualityTelemetryModule::makePersistentStore()
+{
+#ifdef AIR_QUALITY_TELEMETRY_HISTORY_PATH
+    auto *persistent = makeFileTelemetryStore<meshtastic_AirQualityMetrics>(
+        AIR_QUALITY_TELEMETRY_HISTORY_PATH, AIR_QUALITY_TELEMETRY_HISTORY_SIZE, AIR_QUALITY_TELEMETRY_HISTORY_FS);
+    if (persistent && persistent->isUsable())
+        return persistent;
+    // No card, full filesystem, whatever: measuring into RAM beats not measuring
+    delete persistent;
+    LOG_WARN("%s history: %s unusable, keeping readings in RAM", TAG, AIR_QUALITY_TELEMETRY_HISTORY_PATH);
+    return nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 int32_t AirQualityTelemetryModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.air_quality_interval,
-                                                                   default_telemetry_broadcast_interval_secs);
-        LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
-        doDeepSleep(nightyNightMs, true, false);
+        enterSharedDeepSleep(); // returns only when a read or publish is too close to be worth sleeping
     }
 
     uint32_t result = UINT32_MAX;
@@ -170,8 +196,11 @@ int32_t AirQualityTelemetryModule::runOnce()
     if (!(moduleConfig.telemetry.air_quality_enabled || moduleConfig.telemetry.air_quality_screen_enabled ||
           AIR_QUALITY_TELEMETRY_MODULE_ENABLE)) {
         // If this module is not enabled, and the user doesn't want the display screen don't waste any OSThread time on it
-        return disable();
+        return disableTelemetry();
     }
+
+    if (!history)
+        return disableTelemetry();
 
     if (firstTime) {
         // This is the first time the OSThread library has called this function, so
@@ -193,133 +222,33 @@ int32_t AirQualityTelemetryModule::runOnce()
             }
         }
 
+        restoreSchedule();
+
         // it's possible to have this module enabled, only for displaying values on the screen.
-        // therefore, we should only enable the sensor loop if measurement is also enabled
-        return result == UINT32_MAX ? disable() : setStartDelay();
-    } else {
-        // if we somehow got to a second run of this module with measurement disabled, then just wait forever
-        if (!moduleConfig.telemetry.air_quality_enabled && !AIR_QUALITY_TELEMETRY_MODULE_ENABLE) {
-            return disable();
-        }
-
-        // Tick sensors that run their own sampling cadence, as EnvironmentTelemetry does. A
-        // sensor that does not override runOnce() returns INT32_MAX, so this is a no-op for all
-        // the others.
-        for (TelemetrySensor *sensor : sensors) {
-            uint32_t sensorDelay = (uint32_t)sensor->runOnce();
-            if (sensorDelay < result)
-                result = sensorDelay;
-        }
-
-        uint32_t telemetryIntervalMs = Default::getConfiguredOrDefaultMsScaled(
-            moduleConfig.telemetry.air_quality_interval, default_telemetry_broadcast_interval_secs, numOnlineNodes);
-
-        uint32_t lastTelemetry =
-            transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY) : 0;
-
-        bool telemetryAllowed =
-            airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
-            airTime->isTxAllowedAirUtil();
-
-        bool phoneAllowed = service->hasToPhoneRoomForTelemetry();
-
-        // Wake up the sensor in either one of these conditions:
-        // - We can publish the data on the mesh shortly
-        // - Or we can send it to the phone
-        // TODO: This will need to be refurbished once we implement separate intervals
-        LOG_INFO("Waking sensors");
-        for (TelemetrySensor *sensor : sensors) {
-            if (!sensor->canSleep()) {
-                LOG_DEBUG("%s: no sleep support, skip", sensor->sensorName);
-                continue;
-            }
-
-            bool telemetryDue = (lastTelemetry == 0) ||
-                                !Throttle::isWithinTimespanMs(lastTelemetry - sensor->wakeUpTimeMs(), telemetryIntervalMs);
-
-            bool phoneDue = (lastSentToPhone == 0) ||
-                            !Throttle::isWithinTimespanMs(lastSentToPhone - sensor->wakeUpTimeMs(), sendToPhoneIntervalMs);
-
-            bool shouldWake = (telemetryDue && telemetryAllowed) || (phoneDue && phoneAllowed);
-
-            if (!shouldWake) {
-                continue;
-            }
-
-            if (!sensor->isActive()) {
-                LOG_DEBUG("Waking %s", sensor->sensorName);
-                if (awakeAheadOfTimeMs == 0)
-                    startAirQualityTelemetryCycle = millis();
-                awakeAheadOfTimeMs = max(awakeAheadOfTimeMs, sensor->wakeUpTimeMs());
-                // TODO multiple sensors with different wake up times collide
-                return sensor->wakeUp();
-            }
-
-            int32_t pending = sensor->pendingForReadyMs();
-            if (pending) {
-                LOG_DEBUG("%s pending %dms", sensor->sensorName, pending);
-                return pending;
-            }
-        }
-
-        bool telemetryDue = (lastTelemetry == 0) || !Throttle::isWithinTimespanMs(lastTelemetry, telemetryIntervalMs);
-        bool phoneDue = (lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs);
-
-        if (telemetryDue && telemetryAllowed) {
-            if (sendTelemetry()) {
-                if (transmitHistory) {
-                    transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY);
-                }
-                // Correct the awake time, trimming to 0
-                const unsigned long elapsed = millis() - startAirQualityTelemetryCycle;
-                awakeAheadOfTimeMs = elapsed >= awakeAheadOfTimeMs ? 0 : awakeAheadOfTimeMs - elapsed;
-                // LOG_DEBUG("Time to publish. Correcting ahead of time by: %d", awakeAheadOfTimeMs);
-            } else {
-                awakeAheadOfTimeMs = 0;
-            }
-        } else if (phoneDue && phoneAllowed) {
-            // Mesh transmission isn't due yet, but we can still update the phone.
-            if (sendTelemetry(NODENUM_BROADCAST, true)) {
-                lastSentToPhone = Time::skipZero(Time::getMillis());
-                // Correct the awake time, trimming to 0
-                const unsigned long elapsed = millis() - startAirQualityTelemetryCycle;
-                awakeAheadOfTimeMs = elapsed >= awakeAheadOfTimeMs ? 0 : awakeAheadOfTimeMs - elapsed;
-                // LOG_DEBUG("Time to publish. Correcting ahead of time by: %d", awakeAheadOfTimeMs);
-            } else {
-                awakeAheadOfTimeMs = 0;
-            }
-        } else {
-            // if for some reason we end up here after waking up, but not able to send, then reset
-            // the counter
-            awakeAheadOfTimeMs = 0;
-        }
-
-        // Send to sleep sensors that can be to save power
-        for (TelemetrySensor *sensor : sensors) {
-            LOG_DEBUG("Checking if %s can be sent to sleep", sensor->sensorName);
-            if (sensor->isActive() && sensor->canSleep()) {
-                if (sensor->wakeUpTimeMs() < (int32_t)telemetryIntervalMs) {
-                    LOG_DEBUG("Disabling %s until next period", sensor->sensorName);
-                    sensor->sleep();
-                } else {
-                    LOG_DEBUG("Sensor stays enabled due to warm up period");
-                }
-            }
-        }
-    }
-    if (sleepOnNextExecution) {
-        // Honor the pre-sleep grace period armed in sendTelemetry(): OSThread reschedules with
-        // this return value, which would otherwise override setIntervalFromNow() and delay or
-        // mistime the pending deep sleep
-        return FIVE_SECONDS_MS;
+        // therefore, we should only enable the sensor loop if measurement is also enabled.
+        // A power-saving SENSOR woke up for this read, so it does not wait out the broadcast spacing.
+        if (result == UINT32_MAX)
+            return disableTelemetry();
+        measuring = true;
+        return isPowerSavingSensor() ? result : setStartDelay();
     }
 
-    // Update next interval if we were ahead
-    uint32_t correctedIntervalMs = sendToPhoneIntervalMs + awakeAheadOfTimeMs;
-    awakeAheadOfTimeMs = 0;
-    startAirQualityTelemetryCycle = 0;
-    LOG_DEBUG("Corrected interval in ms: %u", correctedIntervalMs);
-    return min(correctedIntervalMs, result);
+    // if we somehow got to a second run of this module with measurement disabled, then just wait forever
+    if (!moduleConfig.telemetry.air_quality_enabled && !AIR_QUALITY_TELEMETRY_MODULE_ENABLE) {
+        measuring = false;
+        return disableTelemetry();
+    }
+
+    // Tick sensors that run their own sampling cadence (e.g. SGP40), as EnvironmentTelemetry does. A sensor that does
+    // not override runOnce() returns INT32_MAX, so this is a no-op for all the others.
+    uint32_t pollMs = UINT32_MAX;
+    for (TelemetrySensor *sensor : sensors) {
+        uint32_t delay = (uint32_t)sensor->runOnce();
+        if (delay < pollMs)
+            pollMs = delay;
+    }
+
+    return runSchedule(pollMs);
 }
 
 bool AirQualityTelemetryModule::wantUIFrame()
@@ -490,7 +419,8 @@ bool AirQualityTelemetryModule::getAirQualityTelemetry(meshtastic_Telemetry *m)
     // There, if any sensor fails to read - valid = false.
     bool valid = false;
     bool hasSensor = false;
-    m->time = getTime();
+    // getTime() falls back to uptime-as-epoch when unset; 0 lets the receiver use its rx time
+    m->time = getValidTime(RTCQualityDevice);
     m->which_variant = meshtastic_Telemetry_air_quality_metrics_tag;
     m->variant.air_quality_metrics = meshtastic_AirQualityMetrics_init_zero;
 
@@ -526,116 +456,54 @@ meshtastic_MeshPacket *AirQualityTelemetryModule::allocReply()
         }
         // Check for a request for air quality metrics
         if (decoded->which_variant == meshtastic_Telemetry_air_quality_metrics_tag) {
-            meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-            if (getAirQualityTelemetry(&m)) {
-                LOG_INFO("Air quality telemetry reply to request");
-                return allocDataProtobuf(m);
-            } else {
+            // From the last read: reading here would block on I2C and return nothing useful while
+            // the sensors are asleep or warming up
+            if (!moduleConfig.telemetry.air_quality_enabled && !AIR_QUALITY_TELEMETRY_MODULE_ENABLE) {
+                LOG_INFO("Air quality measurement disabled, no reply to request"); // the reading seeded from history stays unused
                 return NULL;
             }
+            if (!hasLatest) {
+                LOG_INFO("No air quality reading yet, no reply to request");
+                return NULL;
+            }
+            LOG_INFO("Air quality telemetry reply to request");
+            return allocDataProtobuf(latest);
         }
     }
     return NULL;
 }
 
-bool AirQualityTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
+void AirQualityTelemetryModule::logTelemetry(const meshtastic_Telemetry &m)
 {
-    meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-    m.which_variant = meshtastic_Telemetry_air_quality_metrics_tag;
-    m.time = getTime();
+    const auto &a = m.variant.air_quality_metrics;
 
-    bool validTelemetry = getAirQualityTelemetry(&m);
-    if (validTelemetry) {
-
-        bool hasAnyPM =
-            m.variant.air_quality_metrics.has_pm10_standard || m.variant.air_quality_metrics.has_pm25_standard ||
-            m.variant.air_quality_metrics.has_pm100_standard || m.variant.air_quality_metrics.has_pm10_environmental ||
-            m.variant.air_quality_metrics.has_pm25_environmental || m.variant.air_quality_metrics.has_pm100_environmental;
-
-        if (hasAnyPM) {
-            LOG_INFO("Send: pm10_standard=%u, pm25_standard=%u, pm100_standard=%u", m.variant.air_quality_metrics.pm10_standard,
-                     m.variant.air_quality_metrics.pm25_standard, m.variant.air_quality_metrics.pm100_standard);
-            if (m.variant.air_quality_metrics.has_pm10_environmental)
-                LOG_INFO("pm10_environmental=%u, pm25_environmental=%u, pm100_environmental=%u",
-                         m.variant.air_quality_metrics.pm10_environmental, m.variant.air_quality_metrics.pm25_environmental,
-                         m.variant.air_quality_metrics.pm100_environmental);
-        }
-
-        bool hasAnyCO2 = m.variant.air_quality_metrics.has_co2 || m.variant.air_quality_metrics.has_co2_temperature ||
-                         m.variant.air_quality_metrics.has_co2_humidity;
-
-        if (hasAnyCO2) {
-            LOG_INFO("Send: co2=%i, co2_t=%.2f, co2_rh=%.2f", m.variant.air_quality_metrics.co2,
-                     m.variant.air_quality_metrics.co2_temperature, m.variant.air_quality_metrics.co2_humidity);
-        }
-
-        bool hasAnyHCHO = m.variant.air_quality_metrics.has_form_formaldehyde ||
-                          m.variant.air_quality_metrics.has_form_temperature || m.variant.air_quality_metrics.has_form_humidity;
-
-        if (hasAnyHCHO) {
-            LOG_INFO("Send: hcho=%.2f, hcho_t=%.2f, hcho_rh=%.2f", m.variant.air_quality_metrics.form_formaldehyde,
-                     m.variant.air_quality_metrics.form_temperature, m.variant.air_quality_metrics.form_humidity);
-        }
-
-        bool hasAnyGasIdx = m.variant.air_quality_metrics.has_pm_voc_idx || m.variant.air_quality_metrics.has_pm_nox_idx;
-
-        if (hasAnyGasIdx) {
-            LOG_INFO("Send: voc_idx=%.0f, nox_idx=%.0f", m.variant.air_quality_metrics.pm_voc_idx,
-                     m.variant.air_quality_metrics.pm_nox_idx);
-        }
-
-        meshtastic_MeshPacket *p = allocDataProtobuf(m);
-        if (!p) {
-            validTelemetry = false;
-        } else {
-            p->to = dest;
-            p->decoded.want_response = false;
-            if (config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR)
-                p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
-            else
-                p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
-
-            // release previous packet before occupying a new spot
-            if (lastMeasurementPacket != nullptr)
-                packetPool.release(lastMeasurementPacket);
-
-            lastMeasurementPacket = packetPool.allocCopy(*p);
-            if (phoneOnly) {
-                LOG_INFO("Sending packet to phone");
-                service->sendToPhone(p);
-            } else {
-                LOG_INFO("Sending packet to mesh");
-                service->sendToMesh(p, RX_SRC_LOCAL, true);
-
-                if (isPowerSavingSensor()) {
-                    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-                    if (notification) {
-                        notification->level = meshtastic_LogRecord_Level_INFO;
-                        notification->type = meshtastic_ClientNotification_NotificationType_TELEMETRY_SENT_SLEEPING;
-                        notification->time = getValidTime(RTCQualityFromNet);
-                        sprintf(notification->message, "Sending telemetry and sleeping for %us interval in a moment",
-                                Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.air_quality_interval,
-                                                                  default_telemetry_broadcast_interval_secs) /
-                                    1000U);
-                        service->sendClientNotification(notification);
-                    }
-                }
-            }
-        }
+    if (a.has_pm10_standard || a.has_pm25_standard || a.has_pm100_standard || a.has_pm10_environmental ||
+        a.has_pm25_environmental || a.has_pm100_environmental) {
+        LOG_INFO("Send: pm10_standard=%u, pm25_standard=%u, pm100_standard=%u", a.pm10_standard, a.pm25_standard,
+                 a.pm100_standard);
+        if (a.has_pm10_environmental)
+            LOG_INFO("pm10_environmental=%u, pm25_environmental=%u, pm100_environmental=%u", a.pm10_environmental,
+                     a.pm25_environmental, a.pm100_environmental);
     }
 
-    // Arm the pre-sleep sequence even when no valid reading was available this cycle: a
-    // power-saving SENSOR node must still return to deep sleep, otherwise it stays awake
-    // until the next telemetry interval and drains its battery
-    if (!phoneOnly && isPowerSavingSensor()) {
-        if (!validTelemetry)
-            LOG_WARN("AQ telemetry unavailable, sleep without send");
-        sleepOnNextExecution = true;
-        preflightSleepDeferrals = 0;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-    return validTelemetry;
+    if (a.has_co2 || a.has_co2_temperature || a.has_co2_humidity)
+        LOG_INFO("Send: co2=%i, co2_t=%.2f, co2_rh=%.2f", a.co2, a.co2_temperature, a.co2_humidity);
+
+    if (a.has_form_formaldehyde || a.has_form_temperature || a.has_form_humidity)
+        LOG_INFO("Send: hcho=%.2f, hcho_t=%.2f, hcho_rh=%.2f", a.form_formaldehyde, a.form_temperature, a.form_humidity);
+
+    if (a.has_pm_voc_idx || a.has_pm_nox_idx)
+        LOG_INFO("Send: voc_idx=%.0f, nox_idx=%.0f", a.pm_voc_idx, a.pm_nox_idx);
+}
+
+void AirQualityTelemetryModule::rememberForScreen(const meshtastic_Telemetry &m)
+{
+    meshtastic_MeshPacket *p = allocDataProtobuf(m);
+    if (!p)
+        return;
+    if (lastMeasurementPacket != nullptr)
+        packetPool.release(lastMeasurementPacket);
+    lastMeasurementPacket = p;
 }
 
 AdminMessageHandleResult AirQualityTelemetryModule::handleAdminMessageForModule(const meshtastic_MeshPacket &mp,

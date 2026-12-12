@@ -35,7 +35,53 @@ MLX90614Sensor mlx90614Sensor;
 #endif
 #include <Throttle.h>
 
-static constexpr uint16_t TX_HISTORY_KEY_HEALTH_TELEMETRY = 0x8003;
+#include "FSCommon.h"
+
+// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
+#if !defined(HEALTH_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
+#define HEALTH_TELEMETRY_HISTORY_PATH "/prefs/health_history.bin"
+#endif
+#ifdef HEALTH_TELEMETRY_HISTORY_PATH
+#include "FileTelemetryStore.h"
+#endif
+
+TelemetryStore<meshtastic_HealthMetrics> *HealthTelemetryModule::makePersistentStore()
+{
+#ifdef HEALTH_TELEMETRY_HISTORY_PATH
+    auto *persistent = makeFileTelemetryStore<meshtastic_HealthMetrics>(
+        HEALTH_TELEMETRY_HISTORY_PATH, HEALTH_TELEMETRY_HISTORY_SIZE, HEALTH_TELEMETRY_HISTORY_FS);
+    if (persistent && persistent->isUsable())
+        return persistent;
+    // No card, full filesystem, whatever: measuring into RAM beats not measuring
+    delete persistent;
+    LOG_WARN("%s history: %s unusable, keeping readings in RAM", TAG, HEALTH_TELEMETRY_HISTORY_PATH);
+#endif
+    return nullptr;
+}
+
+// Health reads fixed MAX30102/MLX90614 instances, none of which sleeps between reads
+static std::forward_list<TelemetrySensor *> noSleepingSensors;
+
+std::forward_list<TelemetrySensor *> &HealthTelemetryModule::sensorList()
+{
+    return noSleepingSensors;
+}
+
+void HealthTelemetryModule::onNewLatest(const meshtastic_Telemetry &m, bool)
+{
+    meshtastic_MeshPacket *p = allocDataProtobuf(m);
+    if (!p)
+        return;
+    if (lastMeasurementPacket != nullptr)
+        packetPool.release(lastMeasurementPacket);
+    lastMeasurementPacket = p;
+}
+
+void HealthTelemetryModule::logTelemetry(const meshtastic_Telemetry &m)
+{
+    LOG_INFO("Send: temperature=%f, heart_bpm=%d, spO2=%d", m.variant.health_metrics.temperature,
+             m.variant.health_metrics.heart_bpm, m.variant.health_metrics.spO2);
+}
 
 int32_t HealthTelemetryModule::runOnce()
 {
@@ -43,64 +89,32 @@ int32_t HealthTelemetryModule::runOnce()
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.health_update_interval,
-                                                                   default_telemetry_broadcast_interval_secs);
-        LOG_DEBUG("Sleep for %ims, then awake to send metrics again", nightyNightMs);
-        doDeepSleep(nightyNightMs, true, false);
+        enterSharedDeepSleep(); // returns only when a read or publish is too close to be worth sleeping
     }
 
-    uint32_t result = UINT32_MAX;
-
-    if (!(moduleConfig.telemetry.health_measurement_enabled || moduleConfig.telemetry.health_screen_enabled)) {
-        // If this module is not enabled, and the user doesn't want the display screen don't waste any OSThread time on it
-        return disable();
-    }
+    if (!moduleConfig.telemetry.health_measurement_enabled || !history)
+        return disableTelemetry();
 
     if (firstTime) {
         // This is the first time the OSThread library has called this function, so do some setup
         firstTime = false;
+        uint32_t result = UINT32_MAX;
+        LOG_INFO("Health Telemetry: init");
+        if (mlx90614Sensor.hasSensor())
+            result = mlx90614Sensor.runOnce();
+        if (max30102Sensor.hasSensor())
+            result = max30102Sensor.runOnce();
 
-        if (moduleConfig.telemetry.health_measurement_enabled) {
-            LOG_INFO("Health Telemetry: init");
-            // Initialize sensors
-            if (mlx90614Sensor.hasSensor())
-                result = mlx90614Sensor.runOnce();
-            if (max30102Sensor.hasSensor())
-                result = max30102Sensor.runOnce();
-        }
-        return result == UINT32_MAX ? disable() : setStartDelay();
-    } else {
-        // if we somehow got to a second run of this module with measurement disabled, then just wait forever
-        if (!moduleConfig.telemetry.health_measurement_enabled) {
-            return disable();
-        }
+        restoreSchedule();
 
-        uint32_t lastTelemetry = transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_HEALTH_TELEMETRY) : 0;
-        if (((lastTelemetry == 0) ||
-             !Throttle::isWithinTimespanMs(lastTelemetry,
-                                           Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.health_update_interval,
-                                                                                   default_telemetry_broadcast_interval_secs,
-                                                                                   numOnlineNodes, TrafficType::TELEMETRY))) &&
-            airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
-            airTime->isTxAllowedAirUtil()) {
-            sendTelemetry();
-            if (transmitHistory)
-                transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_HEALTH_TELEMETRY);
-        } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
-                   (service->hasToPhoneRoomForTelemetry())) {
-            // Just send to phone when it's not our time to send to mesh yet
-            // Only while the to-phone queue has room (a client is draining it)
-            sendTelemetry(NODENUM_BROADCAST, true);
-            lastSentToPhone = Time::skipZero(Time::getMillis());
-        }
+        if (result == UINT32_MAX)
+            return disableTelemetry();
+        measuring = true;
+        // A power-saving SENSOR woke up for this read, so it does not wait out the broadcast spacing
+        return isPowerSavingSensor() ? max(result, (uint32_t)DEFAULT_SENSOR_MINIMUM_WAIT_TIME_BETWEEN_READS) : setStartDelay();
     }
-    if (sleepOnNextExecution) {
-        // Honor the pre-sleep grace period armed in sendTelemetry(): OSThread reschedules with
-        // this return value, which would otherwise override setIntervalFromNow() with the
-        // sensor polling interval and trigger deep sleep while the TX is still on air
-        return FIVE_SECONDS_MS;
-    }
-    return min(sendToPhoneIntervalMs, result);
+
+    return runSchedule(UINT32_MAX);
 }
 
 bool HealthTelemetryModule::wantUIFrame()
@@ -191,7 +205,8 @@ bool HealthTelemetryModule::getHealthTelemetry(meshtastic_Telemetry *m)
     bool valid = false;
     bool hasSensor = false;
     bool get_metrics;
-    m->time = getTime();
+    // getTime() falls back to uptime-as-epoch when unset; 0 lets the receiver use its rx time
+    m->time = getValidTime(RTCQualityDevice);
     m->which_variant = meshtastic_Telemetry_health_metrics_tag;
     m->variant.health_metrics = meshtastic_HealthMetrics_init_zero;
 
@@ -239,57 +254,6 @@ meshtastic_MeshPacket *HealthTelemetryModule::allocReply()
         }
     }
     return NULL;
-}
-
-bool HealthTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
-{
-    meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-    m.which_variant = meshtastic_Telemetry_health_metrics_tag;
-    m.time = getTime();
-    bool validTelemetry = getHealthTelemetry(&m);
-    if (validTelemetry) {
-        LOG_INFO("Send: temperature=%f, heart_bpm=%d, spO2=%d", m.variant.health_metrics.temperature,
-                 m.variant.health_metrics.heart_bpm, m.variant.health_metrics.spO2);
-
-        sensor_read_error_count = 0;
-
-        meshtastic_MeshPacket *p = allocDataProtobuf(m);
-        if (!p) {
-            validTelemetry = false;
-        } else {
-            p->to = dest;
-            p->decoded.want_response = false;
-            if (config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR)
-                p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
-            else
-                p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
-            // release previous packet before occupying a new spot
-            if (lastMeasurementPacket != nullptr)
-                packetPool.release(lastMeasurementPacket);
-
-            lastMeasurementPacket = packetPool.allocCopy(*p);
-            if (phoneOnly) {
-                LOG_INFO("Send packet to phone");
-                service->sendToPhone(p);
-            } else {
-                LOG_INFO("Send packet to mesh");
-                service->sendToMesh(p, RX_SRC_LOCAL, true);
-            }
-        }
-    }
-
-    // Arm the pre-sleep sequence even when no valid reading was available this cycle: a
-    // power-saving SENSOR node must still return to deep sleep, otherwise it stays awake
-    // until the next telemetry interval and drains its battery
-    if (!phoneOnly && isPowerSavingSensor()) {
-        if (!validTelemetry)
-            LOG_WARN("Health telemetry unavailable this cycle, sleep without sending");
-        sleepOnNextExecution = true;
-        preflightSleepDeferrals = 0;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-    return validTelemetry;
 }
 
 #endif

@@ -24,12 +24,54 @@
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
 
-static constexpr uint16_t TX_HISTORY_KEY_POWER_TELEMETRY = 0x8005;
+#include "FSCommon.h"
 
-namespace graphics
+// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
+#if !defined(POWER_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
+#define POWER_TELEMETRY_HISTORY_PATH "/prefs/power_history.bin"
+#endif
+#ifdef POWER_TELEMETRY_HISTORY_PATH
+#include "FileTelemetryStore.h"
+#endif
+
+// Power reads fixed INA/MAX17048 instances, none of which sleeps between reads
+static std::forward_list<TelemetrySensor *> noSleepingSensors;
+
+std::forward_list<TelemetrySensor *> &PowerTelemetryModule::sensorList()
 {
-extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const char *titleStr, bool force_no_invert,
-                             bool show_date);
+    return noSleepingSensors;
+}
+
+TelemetryStore<meshtastic_PowerMetrics> *PowerTelemetryModule::makePersistentStore()
+{
+#ifdef POWER_TELEMETRY_HISTORY_PATH
+    auto *persistent = makeFileTelemetryStore<meshtastic_PowerMetrics>(POWER_TELEMETRY_HISTORY_PATH, POWER_TELEMETRY_HISTORY_SIZE,
+                                                                       POWER_TELEMETRY_HISTORY_FS);
+    if (persistent && persistent->isUsable())
+        return persistent;
+    // No card, full filesystem, whatever: measuring into RAM beats not measuring
+    delete persistent;
+    LOG_WARN("%s history: %s unusable, keeping readings in RAM", TAG, POWER_TELEMETRY_HISTORY_PATH);
+#endif
+    return nullptr;
+}
+
+void PowerTelemetryModule::onNewLatest(const meshtastic_Telemetry &m, bool)
+{
+    meshtastic_MeshPacket *p = allocDataProtobuf(m);
+    if (!p)
+        return;
+    if (lastMeasurementPacket != nullptr)
+        packetPool.release(lastMeasurementPacket);
+    lastMeasurementPacket = p;
+}
+
+void PowerTelemetryModule::logTelemetry(const meshtastic_Telemetry &m)
+{
+    const meshtastic_PowerMetrics &p = m.variant.power_metrics;
+    LOG_INFO("Send: ch1_voltage=%f, ch2_voltage=%f, ch3_voltage=%f", p.ch1_voltage, p.ch2_voltage, p.ch3_voltage);
+    if (p.has_ch1_current || p.has_ch2_current || p.has_ch3_current)
+        LOG_INFO("Send: ch1_current=%f, ch2_current=%f, ch3_current=%f", p.ch1_current, p.ch2_current, p.ch3_current);
 }
 
 int32_t PowerTelemetryModule::runOnce()
@@ -38,83 +80,49 @@ int32_t PowerTelemetryModule::runOnce()
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.power_update_interval,
-                                                                   default_telemetry_broadcast_interval_secs);
-        LOG_DEBUG("Sleep for %ims, then awake to send metrics again", nightyNightMs);
-        doDeepSleep(nightyNightMs, true, false);
+        enterSharedDeepSleep(); // returns only when a read or publish is too close to be worth sleeping
     }
 
-    /*
-        Uncomment the preferences below if you want to use the module
-        without having to configure it from the PythonAPI or WebUI.
-    */
-
-    // moduleConfig.telemetry.power_measurement_enabled = 1;
-    // moduleConfig.telemetry.power_screen_enabled = 1;
-    // moduleConfig.telemetry.power_update_interval = 45;
-
-    if (!(moduleConfig.telemetry.power_measurement_enabled)) {
-        // If this module is not enabled, and the user doesn't want the display screen don't waste any OSThread time on it
-        return disable();
-    }
-
-    uint32_t sendToMeshIntervalMs = Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.power_update_interval,
-                                                                            default_telemetry_broadcast_interval_secs,
-                                                                            numOnlineNodes, TrafficType::TELEMETRY);
+    if (!moduleConfig.telemetry.power_measurement_enabled || !history)
+        return disableTelemetry();
 
     if (firstTime) {
         // This is the first time the OSThread library has called this function, so do some setup
-        firstTime = 0;
+        firstTime = false;
         uint32_t result = UINT32_MAX;
 
 #if HAS_TELEMETRY
-        if (moduleConfig.telemetry.power_measurement_enabled) {
-            LOG_INFO("Power Telemetry: init");
-            // If sensor is already initialized by EnvironmentTelemetryModule, then we don't need to initialize it again,
-            // but we need to set the result to != UINT32_MAX to avoid it being disabled
-            if (ina219Sensor.hasSensor())
-                result = ina219Sensor.isInitialized() ? 0 : ina219Sensor.runOnce();
-            if (ina226Sensor.hasSensor())
-                result = ina226Sensor.isInitialized() ? 0 : ina226Sensor.runOnce();
-            if (ina260Sensor.hasSensor())
-                result = ina260Sensor.isInitialized() ? 0 : ina260Sensor.runOnce();
-            if (ina3221Sensor.hasSensor())
-                result = ina3221Sensor.isInitialized() ? 0 : ina3221Sensor.runOnce();
-            if (max17048Sensor.hasSensor())
-                result = max17048Sensor.isInitialized() ? 0 : max17048Sensor.runOnce();
-        }
-
-        // it's possible to have this module enabled, only for displaying values on the screen.
-        // therefore, we should only enable the sensor loop if measurement is also enabled
-        return result == UINT32_MAX ? disable() : setStartDelay();
-#else
-        return disable();
+        LOG_INFO("Power Telemetry: init");
+        // If sensor is already initialized by EnvironmentTelemetryModule, then we don't need to initialize it again,
+        // but we need to set the result to != UINT32_MAX to avoid it being disabled
+        if (ina219Sensor.hasSensor())
+            result = ina219Sensor.isInitialized() ? 0 : ina219Sensor.runOnce();
+        if (ina226Sensor.hasSensor())
+            result = ina226Sensor.isInitialized() ? 0 : ina226Sensor.runOnce();
+        if (ina260Sensor.hasSensor())
+            result = ina260Sensor.isInitialized() ? 0 : ina260Sensor.runOnce();
+        if (ina3221Sensor.hasSensor())
+            result = ina3221Sensor.isInitialized() ? 0 : ina3221Sensor.runOnce();
+        if (max17048Sensor.hasSensor())
+            result = max17048Sensor.isInitialized() ? 0 : max17048Sensor.runOnce();
 #endif
-    } else {
-        // if we somehow got to a second run of this module with measurement disabled, then just wait forever
-        if (!moduleConfig.telemetry.power_measurement_enabled)
-            return disable();
 
-        uint32_t lastTelemetry = transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_POWER_TELEMETRY) : 0;
-        if (((lastTelemetry == 0) || !Throttle::isWithinTimespanMs(lastTelemetry, sendToMeshIntervalMs)) &&
-            airTime->isTxAllowedAirUtil()) {
-            sendTelemetry();
-            if (transmitHistory)
-                transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_POWER_TELEMETRY);
-        } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
-                   (service->hasToPhoneRoomForTelemetry())) {
-            // Just send to phone when it's not our time to send to mesh yet
-            // Only while the to-phone queue has room (a client is draining it)
-            sendTelemetry(NODENUM_BROADCAST, true);
-            lastSentToPhone = Time::skipZero(Time::getMillis());
-        }
+        restoreSchedule();
+
+        if (result == UINT32_MAX)
+            return disableTelemetry();
+        measuring = true;
+        // A power-saving SENSOR woke up for this read, so it does not wait out the broadcast spacing
+        return isPowerSavingSensor() ? max(result, (uint32_t)DEFAULT_SENSOR_MINIMUM_WAIT_TIME_BETWEEN_READS) : setStartDelay();
     }
-    if (sleepOnNextExecution) {
-        // Honor the pre-sleep grace period armed in sendTelemetry(): OSThread reschedules with
-        // this return value, which would otherwise override setIntervalFromNow()
-        return FIVE_SECONDS_MS;
-    }
-    return min(sendToPhoneIntervalMs, sendToMeshIntervalMs);
+
+    return runSchedule(UINT32_MAX);
+}
+
+namespace graphics
+{
+extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const char *titleStr, bool force_no_invert,
+                             bool show_date);
 }
 
 bool PowerTelemetryModule::wantUIFrame()
@@ -213,7 +221,8 @@ bool PowerTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPacket &m
 bool PowerTelemetryModule::getPowerTelemetry(meshtastic_Telemetry *m)
 {
     bool valid = false;
-    m->time = getTime();
+    // getTime() falls back to uptime-as-epoch when unset; 0 lets the receiver use its rx time
+    m->time = getValidTime(RTCQualityDevice);
     m->which_variant = meshtastic_Telemetry_power_metrics_tag;
 
     m->variant.power_metrics = meshtastic_PowerMetrics_init_zero;
@@ -264,64 +273,6 @@ meshtastic_MeshPacket *PowerTelemetryModule::allocReply()
     }
 
     return NULL;
-}
-
-bool PowerTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
-{
-    meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-    m.which_variant = meshtastic_Telemetry_power_metrics_tag;
-    m.time = getTime();
-    bool validTelemetry = getPowerTelemetry(&m);
-    if (validTelemetry) {
-        LOG_INFO("Send: ch1_voltage=%f, ch2_voltage=%f, ch3_voltage=%f", m.variant.power_metrics.ch1_voltage,
-                 m.variant.power_metrics.ch2_voltage, m.variant.power_metrics.ch3_voltage);
-
-        bool hasAnyCurrent = m.variant.power_metrics.has_ch1_current || m.variant.power_metrics.has_ch2_current ||
-                             m.variant.power_metrics.has_ch3_current;
-        if (hasAnyCurrent) {
-            LOG_INFO("Send: ch1_current=%f, ch2_current=%f, ch3_current=%f", m.variant.power_metrics.ch1_current,
-                     m.variant.power_metrics.ch2_current, m.variant.power_metrics.ch3_current);
-        }
-
-        sensor_read_error_count = 0;
-
-        meshtastic_MeshPacket *p = allocDataProtobuf(m);
-        if (!p) {
-            validTelemetry = false;
-        } else {
-            p->to = dest;
-            p->decoded.want_response = false;
-            if (config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR)
-                p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
-            else
-                p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
-            // release previous packet before occupying a new spot
-            if (lastMeasurementPacket != nullptr)
-                packetPool.release(lastMeasurementPacket);
-
-            lastMeasurementPacket = packetPool.allocCopy(*p);
-            if (phoneOnly) {
-                LOG_INFO("Send packet to phone");
-                service->sendToPhone(p);
-            } else {
-                LOG_INFO("Send packet to mesh");
-                service->sendToMesh(p, RX_SRC_LOCAL, true);
-            }
-        }
-    }
-
-    // Arm the pre-sleep sequence even when no valid reading was available this cycle: a
-    // power-saving SENSOR node must still return to deep sleep, otherwise it stays awake
-    // until the next telemetry interval and drains its battery
-    if (!phoneOnly && isPowerSavingSensor()) {
-        if (!validTelemetry)
-            LOG_WARN("Power telemetry unavailable this cycle, sleep without sending");
-        sleepOnNextExecution = true;
-        preflightSleepDeferrals = 0;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-    return validTelemetry;
 }
 
 #endif

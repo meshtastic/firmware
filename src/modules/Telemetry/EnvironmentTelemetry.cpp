@@ -11,6 +11,8 @@
 #include "Power.h"
 #include "PowerFSM.h"
 #include "Router.h"
+#include "TelemetryPublish.h"
+#include "TelemetrySensorPower.h"
 #include "TransmitHistory.h"
 #include "UnitConversions.h"
 #include "buzz.h"
@@ -159,7 +161,15 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
 #define DISPLAY_RECEIVEID_MEASUREMENTS_ON_SCREEN true
 
 #include "AirQualityBands.h"
+#include "FSCommon.h"
 #include "Sensor/AddI2CSensorTemplate.h"
+// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
+#if !defined(ENVIRONMENT_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
+#define ENVIRONMENT_TELEMETRY_HISTORY_PATH "/prefs/env_history.bin"
+#endif
+#ifdef ENVIRONMENT_TELEMETRY_HISTORY_PATH
+#include "FileTelemetryStore.h"
+#endif
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
 
@@ -175,7 +185,6 @@ namespace
 EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Mesh;
 } // namespace
 
-static constexpr uint16_t TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY = 0x8002;
 static constexpr uint32_t IMMEDIATE_SEND_MAX_STALENESS_MS = 5UL * 60UL * 1000; // 5 minutes
 static constexpr uint32_t LOCAL_DISPLAY_REFRESH_INTERVAL_MS = 1000;
 
@@ -244,12 +253,12 @@ bool EnvironmentTelemetryModule::shouldDisplayLocalMeasurement() const
 
 bool EnvironmentTelemetryModule::refreshLocalMeasurementPacket()
 {
-    meshtastic_Telemetry local = meshtastic_Telemetry_init_zero;
-    if (!getEnvironmentTelemetry(&local)) {
+    // The scheduled reading: reading the sensors here would double every read and wake sleeping sensors.
+    // A screen-only module has no sensors (i2cScanFinished adds none), so it shows only mesh readings.
+    if (!hasLatest)
         return false;
-    }
 
-    meshtastic_MeshPacket *localPacket = allocDataProtobuf(local);
+    meshtastic_MeshPacket *localPacket = allocDataProtobuf(latest);
     if (localPacket == nullptr) {
         return false;
     }
@@ -409,16 +418,42 @@ void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #endif
 }
 
+std::forward_list<TelemetrySensor *> &EnvironmentTelemetryModule::sensorList()
+{
+    return sensors;
+}
+
+TelemetryStore<meshtastic_EnvironmentMetrics> *EnvironmentTelemetryModule::makePersistentStore()
+{
+#ifdef ENVIRONMENT_TELEMETRY_HISTORY_PATH
+    auto *persistent = makeFileTelemetryStore<meshtastic_EnvironmentMetrics>(
+        ENVIRONMENT_TELEMETRY_HISTORY_PATH, ENVIRONMENT_TELEMETRY_HISTORY_SIZE, ENVIRONMENT_TELEMETRY_HISTORY_FS);
+    if (persistent && persistent->isUsable())
+        return persistent;
+    // No card, full filesystem, whatever: measuring into RAM beats not measuring
+    delete persistent;
+    LOG_WARN("%s history: %s unusable, keeping readings in RAM", TAG, ENVIRONMENT_TELEMETRY_HISTORY_PATH);
+    return nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+void EnvironmentTelemetryModule::onNewLatest(const meshtastic_Telemetry &, bool seeded)
+{
+    if (seeded)
+        return;
+    lastLocalDisplayRefreshMs = 0; // the screen picks up the new reading now
+    refreshDisplayedMeasurement();
+}
+
 int32_t EnvironmentTelemetryModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
         sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.environment_update_interval,
-                                                                   default_telemetry_broadcast_interval_secs);
-        LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
-        doDeepSleep(nightyNightMs, true, false);
+        enterSharedDeepSleep(); // returns only when a read or publish is too close to be worth sleeping
     }
 
     uint32_t result = UINT32_MAX;
@@ -426,8 +461,11 @@ int32_t EnvironmentTelemetryModule::runOnce()
     if (!(moduleConfig.telemetry.environment_measurement_enabled || moduleConfig.telemetry.environment_screen_enabled ||
           ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE)) {
         // If this module is not enabled, and the user doesn't want the display screen don't waste any OSThread time on it
-        return disable();
+        return disableTelemetry();
     }
+
+    if (!history)
+        return disableTelemetry();
 
     if (firstTime) {
         // This is the first time the OSThread library has called this function, so do some setup
@@ -465,58 +503,44 @@ int32_t EnvironmentTelemetryModule::runOnce()
 #endif
             refreshDisplayedMeasurement();
         }
-        // it's possible to have this module enabled, only for displaying values on the screen.
-        // therefore, we should only enable the sensor loop if measurement is also enabled
-        return result == UINT32_MAX ? disable() : setStartDelay();
-    } else {
-        // if we somehow got to a second run of this module with measurement disabled, then just wait forever
-        if (!moduleConfig.telemetry.environment_measurement_enabled && !ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE) {
-            return disable();
-        }
 
-        for (TelemetrySensor *sensor : sensors) {
-            uint32_t delay = sensor->runOnce();
-            if (delay < result) {
-                result = delay;
-            }
-        }
+        restoreSchedule();
         refreshDisplayedMeasurement();
 
-        // Give up on a stale immediate-send request rather than fire an arbitrarily late broadcast.
-        if (immediateSendRequested &&
-            !Throttle::isWithinTimespanMs(immediateSendRequestedAtMs, IMMEDIATE_SEND_MAX_STALENESS_MS)) {
-            immediateSendRequested = false;
-        }
+        // it's possible to have this module enabled, only for displaying values on the screen.
+        // therefore, we should only enable the sensor loop if measurement is also enabled.
+        // A power-saving SENSOR woke up for this read, so it does not wait out the broadcast spacing.
+        if (result == UINT32_MAX)
+            return disableTelemetry();
+        measuring = true;
+        return isPowerSavingSensor() ? result : setStartDelay();
+    }
 
-        uint32_t lastTelemetry =
-            transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY) : 0;
-        if (((lastTelemetry == 0) || immediateSendRequested ||
-             !Throttle::isWithinTimespanMs(
-                 lastTelemetry, Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.environment_update_interval,
-                                                                        default_telemetry_broadcast_interval_secs, numOnlineNodes,
-                                                                        TrafficType::TELEMETRY))) &&
-            airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
-            airTime->isTxAllowedAirUtil()) {
-            sendTelemetry();
-            immediateSendRequested = false;
-            if (transmitHistory)
-                transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY);
-        } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
-                   (service->hasToPhoneRoomForTelemetry())) {
-            // Just send to phone when it's not our time to send to mesh yet
-            // Only while the to-phone queue has room (a client is draining it)
-            sendTelemetry(NODENUM_BROADCAST, true);
-            lastSentToPhone = Time::skipZero(Time::getMillis());
-        }
+    // if we somehow got to a second run of this module with measurement disabled, then just wait forever
+    if (!moduleConfig.telemetry.environment_measurement_enabled && !ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE) {
+        measuring = false;
+        return disableTelemetry();
     }
-    if (sleepOnNextExecution) {
-        // Honor the pre-sleep grace period armed in sendTelemetry(): OSThread reschedules with
-        // this return value, which would otherwise override setIntervalFromNow() with the sensor
-        // polling interval (sub-second while a BME680 reading is in flight) and trigger deep sleep
-        // while the TX is still on air
-        return FIVE_SECONDS_MS;
+
+    // Some sensors need polling between reads (e.g. BME680 measurement in flight)
+    uint32_t pollMs = UINT32_MAX;
+    for (TelemetrySensor *sensor : sensors) {
+        uint32_t delay = sensor->runOnce();
+        if (delay < pollMs)
+            pollMs = delay;
     }
-    return min(sendToPhoneIntervalMs, result);
+    refreshDisplayedMeasurement();
+
+    // Give up on a stale immediate-send request rather than fire an arbitrarily late broadcast.
+    if (immediateSendRequested && !Throttle::isWithinTimespanMs(immediateSendRequestedAtMs, IMMEDIATE_SEND_MAX_STALENESS_MS)) {
+        immediateSendRequested = false;
+    }
+    if (immediateSendRequested && immediateReadPending) {
+        immediateReadPending = false;
+        schedule.lastStoredMs = 0; // read and store now, the gap since the last reading stays known
+    }
+
+    return runSchedule(pollMs);
 }
 
 bool EnvironmentTelemetryModule::wantUIFrame()
@@ -743,7 +767,8 @@ bool EnvironmentTelemetryModule::getEnvironmentTelemetry(meshtastic_Telemetry *m
     // getMetrics() doesn't always get evaluated because of
     // short-circuit evaluation rules in c++
     bool get_metrics;
-    m->time = getTime();
+    // getTime() falls back to uptime-as-epoch when unset; 0 lets the receiver use its rx time
+    m->time = getValidTime(RTCQualityDevice);
     m->which_variant = meshtastic_Telemetry_environment_metrics_tag;
     m->variant.environment_metrics = meshtastic_EnvironmentMetrics_init_zero;
 
@@ -824,118 +849,68 @@ meshtastic_MeshPacket *EnvironmentTelemetryModule::allocReply()
         }
         // Check for a request for environment metrics
         if (decoded->which_variant == meshtastic_Telemetry_environment_metrics_tag) {
-            meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-            if (getEnvironmentTelemetry(&m)) {
-                LOG_INFO("Environment telemetry reply to request");
-                return allocDataProtobuf(m);
-            } else {
+            // From the last read, like the screen: no extra read on request
+            if (!moduleConfig.telemetry.environment_measurement_enabled && !ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE) {
+                LOG_INFO("Environment measurement disabled, no reply to request"); // the reading seeded from history stays unused
                 return NULL;
             }
+            if (!hasLatest) {
+                LOG_INFO("No environment reading yet, no reply to request");
+                return NULL;
+            }
+            LOG_INFO("Environment telemetry reply to request");
+            return allocDataProtobuf(latest);
         }
     }
     return NULL;
 }
 
-bool EnvironmentTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
+void EnvironmentTelemetryModule::logTelemetry(const meshtastic_Telemetry &m)
 {
-    meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
-    m.which_variant = meshtastic_Telemetry_environment_metrics_tag;
-    m.time = getTime();
+    if (m.variant.environment_metrics.has_temperature || m.variant.environment_metrics.has_relative_humidity ||
+        m.variant.environment_metrics.has_barometric_pressure)
+        LOG_INFO("Send: barometric_pressure=%fkPa, relative_humidity=%f%RH, temperature=%fdegC",
+                 m.variant.environment_metrics.barometric_pressure, m.variant.environment_metrics.relative_humidity,
+                 m.variant.environment_metrics.temperature);
 
-    bool validTelemetry = getEnvironmentTelemetry(&m);
+    if (m.variant.environment_metrics.has_voltage || m.variant.environment_metrics.has_current ||
+        m.variant.environment_metrics.has_iaq || m.variant.environment_metrics.has_gas_resistance)
+        LOG_INFO("Send: voltage=%f, current=%f, IAQ=%d, gas_resistance=%f", m.variant.environment_metrics.voltage,
+                 m.variant.environment_metrics.current, m.variant.environment_metrics.iaq,
+                 m.variant.environment_metrics.gas_resistance);
 
-    if (validTelemetry) {
-        if (m.variant.environment_metrics.has_temperature || m.variant.environment_metrics.has_relative_humidity ||
-            m.variant.environment_metrics.has_barometric_pressure)
-            LOG_INFO("Send: barometric_pressure=%fkPa, relative_humidity=%f%RH, temperature=%fdegC",
-                     m.variant.environment_metrics.barometric_pressure, m.variant.environment_metrics.relative_humidity,
-                     m.variant.environment_metrics.temperature);
+    if (m.variant.environment_metrics.has_distance || m.variant.environment_metrics.has_lux)
+        LOG_INFO("Send: distance=%f, lux=%f", m.variant.environment_metrics.distance, m.variant.environment_metrics.lux);
 
-        if (m.variant.environment_metrics.has_voltage || m.variant.environment_metrics.has_current ||
-            m.variant.environment_metrics.has_iaq || m.variant.environment_metrics.has_gas_resistance)
-            LOG_INFO("Send: voltage=%f, current=%f, IAQ=%d, gas_resistance=%f", m.variant.environment_metrics.voltage,
-                     m.variant.environment_metrics.current, m.variant.environment_metrics.iaq,
-                     m.variant.environment_metrics.gas_resistance);
+    if (m.variant.environment_metrics.has_wind_speed || m.variant.environment_metrics.has_wind_direction)
+        LOG_INFO("Send: wind speed=%fm/s, direction=%d degrees", m.variant.environment_metrics.wind_speed,
+                 m.variant.environment_metrics.wind_direction);
 
-        if (m.variant.environment_metrics.has_distance || m.variant.environment_metrics.has_lux)
-            LOG_INFO("Send: distance=%f, lux=%f", m.variant.environment_metrics.distance, m.variant.environment_metrics.lux);
+    if (m.variant.environment_metrics.has_weight)
+        LOG_INFO("Send: weight=%fkg", m.variant.environment_metrics.weight);
 
-        if (m.variant.environment_metrics.has_wind_speed || m.variant.environment_metrics.has_wind_direction)
-            LOG_INFO("Send: wind speed=%fm/s, direction=%d degrees", m.variant.environment_metrics.wind_speed,
-                     m.variant.environment_metrics.wind_direction);
+    if (m.variant.environment_metrics.has_radiation)
+        LOG_INFO("Send: radiation=%fµR/h", m.variant.environment_metrics.radiation);
 
-        if (m.variant.environment_metrics.has_weight)
-            LOG_INFO("Send: weight=%fkg", m.variant.environment_metrics.weight);
+    if (m.variant.environment_metrics.has_soil_temperature || m.variant.environment_metrics.has_soil_moisture)
+        LOG_INFO("Send: soil_temperature=%f, soil_moisture=%u", m.variant.environment_metrics.soil_temperature,
+                 m.variant.environment_metrics.soil_moisture);
 
-        if (m.variant.environment_metrics.has_radiation)
-            LOG_INFO("Send: radiation=%fµR/h", m.variant.environment_metrics.radiation);
+    if (m.variant.environment_metrics.has_adc_voltage_ch0 || m.variant.environment_metrics.has_adc_voltage_ch1 ||
+        m.variant.environment_metrics.has_adc_voltage_ch2 || m.variant.environment_metrics.has_adc_voltage_ch3)
+        LOG_INFO("Send: adc_ch0=%f, adc_ch1=%f, adc_ch2=%f, adc_ch3=%f", m.variant.environment_metrics.adc_voltage_ch0,
+                 m.variant.environment_metrics.adc_voltage_ch1, m.variant.environment_metrics.adc_voltage_ch2,
+                 m.variant.environment_metrics.adc_voltage_ch3);
 
-        if (m.variant.environment_metrics.has_soil_temperature || m.variant.environment_metrics.has_soil_moisture)
-            LOG_INFO("Send: soil_temperature=%f, soil_moisture=%u", m.variant.environment_metrics.soil_temperature,
-                     m.variant.environment_metrics.soil_moisture);
+    if (m.variant.environment_metrics.has_adc_voltage_ch4 || m.variant.environment_metrics.has_adc_voltage_ch5 ||
+        m.variant.environment_metrics.has_adc_voltage_ch6 || m.variant.environment_metrics.has_adc_voltage_ch7)
+        LOG_INFO("Send: adc_ch4=%f, adc_ch5=%f, adc_ch6=%f, adc_ch7=%f", m.variant.environment_metrics.adc_voltage_ch4,
+                 m.variant.environment_metrics.adc_voltage_ch5, m.variant.environment_metrics.adc_voltage_ch6,
+                 m.variant.environment_metrics.adc_voltage_ch7);
 
-        if (m.variant.environment_metrics.has_adc_voltage_ch0 || m.variant.environment_metrics.has_adc_voltage_ch1 ||
-            m.variant.environment_metrics.has_adc_voltage_ch2 || m.variant.environment_metrics.has_adc_voltage_ch3)
-            LOG_INFO("Send: adc_ch0=%f, adc_ch1=%f, adc_ch2=%f, adc_ch3=%f", m.variant.environment_metrics.adc_voltage_ch0,
-                     m.variant.environment_metrics.adc_voltage_ch1, m.variant.environment_metrics.adc_voltage_ch2,
-                     m.variant.environment_metrics.adc_voltage_ch3);
-
-        if (m.variant.environment_metrics.has_adc_voltage_ch4 || m.variant.environment_metrics.has_adc_voltage_ch5 ||
-            m.variant.environment_metrics.has_adc_voltage_ch6 || m.variant.environment_metrics.has_adc_voltage_ch7)
-            LOG_INFO("Send: adc_ch4=%f, adc_ch5=%f, adc_ch6=%f, adc_ch7=%f", m.variant.environment_metrics.adc_voltage_ch4,
-                     m.variant.environment_metrics.adc_voltage_ch5, m.variant.environment_metrics.adc_voltage_ch6,
-                     m.variant.environment_metrics.adc_voltage_ch7);
-
-        if (m.variant.environment_metrics.has_lightning_strike_count_1h)
-            LOG_INFO("Send: lightning=%u, distance=%fkm", m.variant.environment_metrics.lightning_strike_count_1h,
-                     m.variant.environment_metrics.lightning_distance_km);
-
-        meshtastic_MeshPacket *p = allocDataProtobuf(m);
-        if (!p) {
-            validTelemetry = false;
-        } else {
-            p->to = dest;
-            p->decoded.want_response = false;
-            if (config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR)
-                p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
-            else
-                p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
-            if (phoneOnly) {
-                LOG_INFO("Send packet to phone");
-                service->sendToPhone(p);
-            } else {
-                LOG_INFO("Send packet to mesh");
-                service->sendToMesh(p, RX_SRC_LOCAL, true);
-
-                if (isPowerSavingSensor()) {
-                    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-                    if (notification) {
-                        notification->level = meshtastic_LogRecord_Level_INFO;
-                        notification->type = meshtastic_ClientNotification_NotificationType_TELEMETRY_SENT_SLEEPING;
-                        notification->time = getValidTime(RTCQualityFromNet);
-                        sprintf(notification->message, "Sending telemetry and sleeping for %us interval in a moment",
-                                Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.environment_update_interval,
-                                                                  default_telemetry_broadcast_interval_secs) /
-                                    1000U);
-                        service->sendClientNotification(notification);
-                    }
-                }
-            }
-        }
-    }
-
-    // Arm the pre-sleep sequence even when no valid reading was available this cycle (e.g. a
-    // failed sensor read): a power-saving SENSOR node must still return to deep sleep,
-    // otherwise it stays awake until the next telemetry interval and drains its battery
-    if (!phoneOnly && isPowerSavingSensor()) {
-        if (!validTelemetry)
-            LOG_WARN("Env telemetry unavailable, sleep without send");
-        sleepOnNextExecution = true;
-        preflightSleepDeferrals = 0;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-    return validTelemetry;
+    if (m.variant.environment_metrics.has_lightning_strike_count_1h)
+        LOG_INFO("Send: lightning=%u, distance=%fkm", m.variant.environment_metrics.lightning_strike_count_1h,
+                 m.variant.environment_metrics.lightning_distance_km);
 }
 
 AdminMessageHandleResult EnvironmentTelemetryModule::handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
