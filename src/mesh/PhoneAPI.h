@@ -309,9 +309,9 @@ class PhoneAPI
     void prefetchReplayStatus();
     meshtastic_MeshPacket makeReplayPositionPacket(const meshtastic_NodeInfoLite *header, const meshtastic_PositionLite &pos);
     meshtastic_MeshPacket makeReplayTelemetryPacket(const meshtastic_NodeInfoLite *header,
-                                                    const meshtastic_DeviceMetrics &metrics);
+                                                    const meshtastic_DeviceMetrics &metrics, uint32_t captureTime);
     meshtastic_MeshPacket makeReplayEnvironmentPacket(const meshtastic_NodeInfoLite *header,
-                                                      const meshtastic_EnvironmentMetrics &env);
+                                                      const meshtastic_EnvironmentMetrics &env, uint32_t captureTime);
     meshtastic_MeshPacket makeReplayStatusPacket(const meshtastic_NodeInfoLite *header, const meshtastic_StatusMessage &status);
 
     // Post-sync replay drain: pop one cached packet from the active phase, advancing
