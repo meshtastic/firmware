@@ -61,6 +61,10 @@
 #include "nrfx_power.h"
 #endif
 
+#if defined(ARCH_AMBIQ)
+#include "am_mcu_apollo.h" // NVIC_SystemReset()
+#endif
+
 #if defined(ARCH_NRF52)
 #include "Nrf52SaadcLock.h"
 #include "concurrency/LockGuard.h"
@@ -1100,6 +1104,8 @@ void Power::reboot()
     ::reboot();
 #elif defined(ARCH_STM32)
     HAL_NVIC_SystemReset();
+#elif defined(ARCH_AMBIQ)
+    NVIC_SystemReset();
 #else
     // 0 disarms; UINT32_MAX would read as long expired and reboot-loop.
     rebootAtMsec = 0;
@@ -1135,7 +1141,7 @@ void Power::shutdown()
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
     waypointStore.saveToFlash();
 #endif
-#if defined(ARCH_NRF52) || defined(ARCH_ESP32) || defined(ARCH_RP2040) || defined(ARCH_STM32WL)
+#if defined(ARCH_NRF52) || defined(ARCH_ESP32) || defined(ARCH_RP2040) || defined(ARCH_STM32WL) || defined(ARCH_AMBIQ)
 #ifdef PIN_LED1
     ledOff(PIN_LED1);
 #endif
