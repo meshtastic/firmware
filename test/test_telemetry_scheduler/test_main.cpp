@@ -531,6 +531,79 @@ static void test_batch_takesUnpublishedOldestFirstWithTimeOrDelta()
     TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
 }
 
+// A RAM store that numbers its readings like the file store does, with chosen sequence numbers.
+struct NumberedStore : RamTelemetryStore<meshtastic_AirQualityMetrics> {
+    std::vector<uint32_t> seqs;
+    NumberedStore() : RamTelemetryStore<meshtastic_AirQualityMetrics>(8) {}
+    void pushSeq(uint32_t pm, uint32_t seq)
+    {
+        push(aq(pm), 1700000000 + seq, 360);
+        seqs.push_back(seq);
+    }
+    bool at(uint16_t i, TelemetryReading<meshtastic_AirQualityMetrics> &out) override
+    {
+        if (!RamTelemetryStore<meshtastic_AirQualityMetrics>::at(i, out))
+            return false;
+        out.seq = seqs[i];
+        return true;
+    }
+};
+
+// first_seq is the oldest reading's store sequence, modulo 16384; the others follow it by position.
+static void test_batch_firstSeqWrapsAtModulus()
+{
+    NumberedStore store;
+    store.pushSeq(1, 16383);
+    store.pushSeq(2, 16384);
+    store.pushSeq(3, 16385);
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
+    meshtastic_TelemetryRecordHistory h;
+    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+    TEST_ASSERT_TRUE(h.has_first_seq);
+    TEST_ASSERT_EQUAL_UINT32(16383, h.first_seq);
+}
+
+// Numbering by position needs consecutive readings: a batch stops at a gap, the rest go in the next one.
+static void test_batch_stopsAtSeqGap()
+{
+    NumberedStore store;
+    store.pushSeq(1, 5);
+    store.pushSeq(2, 6);
+    store.pushSeq(3, 8);
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    TEST_ASSERT_EQUAL_UINT16(2, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
+    meshtastic_TelemetryRecordHistory h;
+    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+    TEST_ASSERT_EQUAL_UINT32(5, h.first_seq);
+
+    store.markPublished(idx, 2, TELEMETRY_PUBLISHED_MESH);
+    TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
+    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+    TEST_ASSERT_EQUAL_UINT32(8, h.first_seq);
+}
+
+// A store that does not number its readings (RAM fallback) sends no first_seq.
+static void test_batch_noFirstSeqWithoutNumbering()
+{
+    RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
+    store.push(aq(1), 1700000000, 360);
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
+    meshtastic_TelemetryRecordHistory h;
+    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+    TEST_ASSERT_FALSE(h.has_first_seq);
+}
+
 // A clockless node that gets a clock mid-batch: [A(delta), B(delta), C(time)] can only be dated back from C
 // if C also carries the gap from B. Later timed readings need no gap.
 static void test_batch_firstTimedAfterUntimedKeepsDelta()
@@ -800,6 +873,9 @@ void setup()
     RUN_TEST(test_sleep_imminentWorkGivesNoBudget);
     RUN_TEST(test_sleep_noScheduleNoBudget);
     RUN_TEST(test_sleep_unregisteredOnDestruction);
+    RUN_TEST(test_batch_firstSeqWrapsAtModulus);
+    RUN_TEST(test_batch_stopsAtSeqGap);
+    RUN_TEST(test_batch_noFirstSeqWithoutNumbering);
     exit(UNITY_END());
 }
 

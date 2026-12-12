@@ -19,6 +19,7 @@ template <typename T> struct TelemetryReading {
     uint32_t time = 0;         // seconds since 1970 when captured, 0 if the clock was not valid then
     uint32_t deltaSecs = 0;    // seconds since the previous stored reading, 0 if unknown
     uint8_t publishedMask = 0; // which consumers have taken it
+    uint32_t seq = 0;          // store sequence, consecutive across reboots; 0 if the store does not number readings
 };
 
 /// Readings the local loop took between offloads, oldest first. at() copies because a backing store

@@ -252,6 +252,7 @@ class FileTelemetryStore : public TelemetryStore<T>
         out.time = r.time;
         out.deltaSecs = r.deltaSecs;
         out.publishedMask = r.publishedMask;
+        out.seq = r.seq;
         return true;
     }
 

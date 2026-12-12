@@ -11,6 +11,8 @@
 
 #ifndef TELEMETRY_MAX_READINGS_PER_MESH_PACKET
 #define TELEMETRY_MAX_READINGS_PER_MESH_PACKET 10
+/// first_seq wraps here: 2 bytes on the wire, and a wrap takes 68 days at the shortest read interval
+#define TELEMETRY_SEQ_MODULUS 16384
 #endif
 
 static constexpr uint16_t TELEMETRY_MAX_READINGS_PER_BATCH =
@@ -152,6 +154,7 @@ uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel 
     *batch = meshtastic_TelemetryRecordHistory_init_zero;
 
     uint16_t taken = 0;
+    uint32_t firstSeq = 0, lastSeq = 0;
     TelemetryReading<T> reading;
     bool previousUntimed = false;
     for (uint16_t i = 0; i < store.size() && taken < maxReadings; i++) {
@@ -159,11 +162,21 @@ uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel 
             continue;
         const bool untimed = reading.time == 0;
         if (!(reading.publishedMask & ch)) {
+            // first_seq numbers the readings by position, so a batch stops at a gap; the rest go next time
+            if (taken > 0 && (reading.seq == 0) != (firstSeq == 0))
+                break;
+            if (taken > 0 && firstSeq != 0 && reading.seq != lastSeq + 1)
+                break;
+            if (taken == 0)
+                firstSeq = reading.seq;
+            lastSeq = reading.seq;
             fillTelemetryRecord(batch->readings[taken], reading, previousUntimed);
             indices[taken++] = i;
         }
         previousUntimed = untimed;
     }
+    batch->has_first_seq = firstSeq != 0;
+    batch->first_seq = firstSeq % TELEMETRY_SEQ_MODULUS;
 
     // Sized first: encoding a batch that does not fit logs an error for each reading dropped
     for (; taken > 0; taken--) {
