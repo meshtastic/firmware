@@ -32,6 +32,14 @@ ErrorCode ReliableRouter::send(meshtastic_MeshPacket *p)
         return meshtastic_Routing_Error_NOT_AUTHORIZED;
     }
 
+    // Backstop, before the retransmission record is armed: sendLocal() keeps local-only waypoints on this device, so one
+    // reaching here came another way. It must not go out, and retrying it would only NAK a waypoint that never leaves.
+    if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
+        LOG_DEBUG("Hold local-only waypoint 0x%08x on this device", p->id);
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+
     const GlobalPacketId key(p);
     const bool retransmitting = p->want_ack;
 

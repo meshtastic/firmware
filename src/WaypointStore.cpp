@@ -18,7 +18,8 @@
 namespace
 {
 
-constexpr uint8_t WAYPOINT_STORE_VERSION = 3;
+// 4: the two new Waypoint fields widened meshtastic_Waypoint_size, so StoredWaypointRecord's stride changed.
+constexpr uint8_t WAYPOINT_STORE_VERSION = 4;
 constexpr const char *WAYPOINT_STORE_FILENAME = "/Waypoints_default.wpts";
 
 #ifndef WAYPOINT_AUTOSAVE_INTERVAL_SEC
@@ -193,11 +194,24 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
         return false;
 
     const StoredWaypoint *existing = findWaypoint(entry.waypoint.id);
+    // A local-only waypoint is ours alone (remote packets can never set the flag, see below). A packet off the mesh with
+    // its id, an edit or a deletion, must not touch it: that would let anyone who knows the id lift a privacy zone.
+    if (!locallyAuthored && existing && existing->waypoint.local_only) {
+        LOG_WARN("Ignore waypoint 0x%08x from 0x%08x: it matches a local-only waypoint", entry.waypoint.id, getFrom(&packet));
+        return true;
+    }
     entry.notificationPreferences = mergeNotificationPreferences(
         locallyAuthored, existing != nullptr, existing ? existing->notificationPreferences : 0, entry.waypoint);
     clearWireNotificationPreferences(entry.waypoint);
     entry.receivedTime = packet.rx_time ? packet.rx_time : getTime();
     entry.creatorNodeNum = getFrom(&packet);
+    if (!locallyAuthored) {
+        // Local-only is a claim about where a waypoint came from, so only we can make it about our own. Dropping the
+        // precision with it keeps a remote waypoint from shaping what we share.
+        entry.waypoint.local_only = false;
+        entry.waypoint.has_inside_position_precision = false;
+        entry.waypoint.inside_position_precision = 0;
+    }
 
     if (stored)
         *stored = entry;
@@ -341,6 +355,10 @@ void WaypointStore::loadFromFlash()
     g_waypointStoreHasUnsavedChanges = false;
     g_lastWaypointAutoSaveMs = Time::getMillis();
 #endif
+
+    // Observers are built before the store is loaded, so without this a privacy zone restored from flash would not
+    // reach GeofenceModule until the next waypoint change.
+    notifyChanged();
 }
 
 void WaypointStore::clearAllWaypoints()
