@@ -10,18 +10,20 @@ void KeiMeshKeypad::begin(uint8_t addr, TwoWire *wire)
     if (!readRegister(REG_ID, &id, 1) || id != ID_VALUE)
         LOG_WARN("KeiMesh keypad: unexpected ID 0x%02x", id);
 
-    // Drop keys pressed while the host was booting
-    writeRegister(REG_CMD, CMD_RESET);
+    // Drop keys pressed while the host was booting; readKey() retries until this lands
+    resetPending = !writeRegister(REG_CMD, CMD_RESET);
 }
 
-uint8_t KeiMeshKeypad::readKeys(uint8_t *buf, uint8_t maxLen)
+bool KeiMeshKeypad::readKey(uint8_t &key)
 {
+    if (resetPending) {
+        resetPending = !writeRegister(REG_CMD, CMD_RESET);
+        return false;
+    }
     uint8_t count = 0;
     if (!readRegister(REG_FIFO_COUNT, &count, 1) || count == 0)
-        return 0;
-    if (count > maxLen)
-        count = maxLen;
-    return readRegister(REG_FIFO, buf, count) ? count : 0;
+        return false;
+    return readRegister(REG_FIFO, &key, 1);
 }
 
 bool KeiMeshKeypad::readRegister(uint8_t reg, uint8_t *buf, uint8_t len)
@@ -39,12 +41,12 @@ bool KeiMeshKeypad::readRegister(uint8_t reg, uint8_t *buf, uint8_t len)
     return true;
 }
 
-void KeiMeshKeypad::writeRegister(uint8_t reg, uint8_t value)
+bool KeiMeshKeypad::writeRegister(uint8_t reg, uint8_t value)
 {
     if (!wire)
-        return;
+        return false;
     wire->beginTransmission(addr);
     wire->write(reg);
     wire->write(value);
-    wire->endTransmission();
+    return wire->endTransmission() == 0;
 }

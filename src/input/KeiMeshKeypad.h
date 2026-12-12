@@ -15,17 +15,17 @@ class KeiMeshKeypad
 
     static constexpr uint8_t ID_VALUE = 0x4B;
     static constexpr uint8_t CMD_RESET = 0x01;
-    static constexpr uint8_t FIFO_SIZE = 32;
 
     void begin(uint8_t addr, TwoWire *wire);
 
-    // Reads up to maxLen queued key codes into buf, returning how many were read.
-    uint8_t readKeys(uint8_t *buf, uint8_t maxLen);
+    // Pops the oldest queued key code into key; false if none is queued.
+    bool readKey(uint8_t &key);
 
   private:
     bool readRegister(uint8_t reg, uint8_t *buf, uint8_t len);
-    void writeRegister(uint8_t reg, uint8_t value);
+    bool writeRegister(uint8_t reg, uint8_t value);
 
     TwoWire *wire = nullptr;
     uint8_t addr = KEIMESH_KB_ADDR;
+    bool resetPending = false;
 };

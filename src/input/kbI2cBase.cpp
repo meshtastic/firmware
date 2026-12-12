@@ -650,12 +650,12 @@ int32_t KbI2cBase::runOnce()
         break;
     }
     case 0x13: { // KeiMesh multi-tap keypad
-        uint8_t keys[KeiMeshKeypad::FIFO_SIZE];
-        uint8_t n = keiMeshKeypad.readKeys(keys, sizeof(keys));
-        for (uint8_t i = 0; i < n; i++) {
+        // One key per poll: a banner keeps only the latest event until it redraws (30 fps), so a burst would drop keys
+        uint8_t key;
+        if (keiMeshKeypad.readKey(key)) {
             InputEvent e = {};
             e.source = this->_originName;
-            switch (keys[i]) {
+            switch (key) {
             case 0x08: // Backspace
                 e.inputEvent = INPUT_BROKER_BACK;
                 break;
@@ -678,9 +678,9 @@ int32_t KbI2cBase::runOnce()
                 e.inputEvent = INPUT_BROKER_RIGHT;
                 break;
             default:
-                if (keys[i] >= 0x20 && keys[i] < 0x7f) {
+                if (key >= 0x20 && key < 0x7f) {
                     e.inputEvent = INPUT_BROKER_ANYKEY;
-                    e.kbchar = keys[i];
+                    e.kbchar = key;
                 }
                 break;
             }
