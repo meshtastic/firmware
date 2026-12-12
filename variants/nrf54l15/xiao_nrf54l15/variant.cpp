@@ -19,4 +19,10 @@ void initVariant()
 {
     pinMode(PIN_LED1, OUTPUT);
     ledOff(PIN_LED1);
+
+    // As Seeed's board files set it at boot; unpowered, BLE loses about 10 dB
+    pinMode(PIN_RF_SW_CTL, OUTPUT);
+    digitalWrite(PIN_RF_SW_CTL, LOW);
+    pinMode(PIN_RF_SW, OUTPUT);
+    digitalWrite(PIN_RF_SW, HIGH);
 }

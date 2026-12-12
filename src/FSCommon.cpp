@@ -17,13 +17,14 @@
 #endif
 
 #if defined(ARCH_NRF52) || defined(ARCH_STM32)
-// Adafruit_LittleFS (nRF52) and STM32_LittleFS both wrap littlefs v1, which predates lfs_fs_size().
-// Count the blocks currently in use with lfs_traverse() instead.
+#if LFS_VERSION_MAJOR < 2
+// nRF52 and STM32 bundle littlefs v1, which predates lfs_fs_size(); count the used blocks with lfs_traverse().
 static int fsCountBlockCb(void *ctx, lfs_block_t)
 {
     *static_cast<size_t *>(ctx) += 1;
     return 0;
 }
+#endif
 
 size_t fsTotalBytes()
 {
@@ -41,7 +42,11 @@ size_t fsUsedBytes()
     size_t blocks = 0;
     FSCom._lockFS();
 #if LFS_VERSION_MAJOR >= 2
-    int err = lfs_fs_traverse(fs, fsCountBlockCb, &blocks);
+    // nRF54 bundles littlefs v2, where lfs_fs_traverse() reports a subdirectory's pair twice
+    const lfs_ssize_t used = lfs_fs_size(fs);
+    const int err = used < 0 ? (int)used : 0;
+    if (used > 0)
+        blocks = (size_t)used;
 #else
     int err = lfs_traverse(fs, fsCountBlockCb, &blocks);
 #endif
@@ -83,7 +88,7 @@ size_t fsUsedBytes()
     return (size_t)(info.capacity - info.available);
 }
 #else
-// ESP32 LittleFS and the nRF54L15 wrapper expose these directly.
+// ESP32 LittleFS exposes these directly.
 size_t fsTotalBytes()
 {
     return FSCom.totalBytes();
@@ -326,58 +331,45 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
 void listDir(const char *dirname, uint8_t levels, bool del)
 {
 #ifdef FSCom
-    char buffer[255];
     File root = FSCom.open(dirname, FILE_O_READ);
     if (!root || !root.isDirectory())
         return;
 
     File file = root.openNextFile();
     while (file && file.name()[0]) { // file.name()[0] check: workaround for Adafruit LittleFS nRF52 bug #4395
-#ifdef ARCH_ESP32
-        const char *filepath = file.path();
+#if defined(ARCH_ESP32)
+        const String path = file.path();
+#elif defined(ARCH_PORTDUINO)
+        const String path = file.name(); // Portduino's name() is the full path
 #else
-        const char *filepath = file.name();
+        // Adafruit (nRF52, nRF54), STM32 and arduino-pico return the name without its directory
+        const String path = String(strcmp(dirname, "/") ? dirname : "") + "/" + file.name();
 #endif
         if (file.isDirectory() && !String(file.name()).endsWith(".")) {
             if (levels) {
-                listDir(filepath, levels - 1, del);
+                listDir(path.c_str(), levels - 1, del);
+                file.close();
                 if (del) {
-                    LOG_DEBUG("Remove %s", filepath);
-                    strncpy(buffer, filepath, sizeof(buffer) - 1);
-                    buffer[sizeof(buffer) - 1] = '\0';
-                    file.close();
-                    FSCom.rmdir(buffer);
-                } else {
-                    file.close();
+                    LOG_DEBUG("Remove %s", path.c_str());
+                    FSCom.rmdir(path.c_str());
                 }
             }
         } else {
             if (del) {
-                LOG_DEBUG("Delete %s", filepath);
-                strncpy(buffer, filepath, sizeof(buffer) - 1);
-                buffer[sizeof(buffer) - 1] = '\0';
+                LOG_DEBUG("Delete %s", path.c_str());
                 file.close();
-                FSCom.remove(buffer);
+                FSCom.remove(path.c_str());
             } else {
-                LOG_TRACE(" %s (%i Bytes)", filepath, file.size());
+                LOG_TRACE(" %s (%i Bytes)", path.c_str(), file.size());
                 file.close();
             }
         }
         file = root.openNextFile();
     }
-#ifdef ARCH_ESP32
-    const char *rootpath = root.path();
-#else
-    const char *rootpath = root.name();
-#endif
+    root.close();
     if (del) {
-        LOG_DEBUG("Remove %s", rootpath);
-        strncpy(buffer, rootpath, sizeof(buffer) - 1);
-        buffer[sizeof(buffer) - 1] = '\0';
-        root.close();
-        FSCom.rmdir(buffer);
-    } else {
-        root.close();
+        LOG_DEBUG("Remove %s", dirname);
+        FSCom.rmdir(dirname);
     }
 #endif
 }
