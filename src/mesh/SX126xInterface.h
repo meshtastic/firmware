@@ -188,6 +188,10 @@ class SX126xInterface : public RadioLibInterface
     volatile int16_t rearmErr = 0;
 #endif
 
+    /** recovers from brownout/reset, or sets output power at transmit time */
+    int8_t clipChipOutputPower(int8_t targetDbm) override;
+    int16_t applyRuntimeTxPower(int8_t targetDbm) override;
+
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
 };

@@ -132,6 +132,7 @@ bool SX126xInterface::reinitChip()
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
 
+    programmedTxPowerValid = false; // begin() resets the chip
     int res = beginChip(useRegulatorLDO);
     // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
     // follow it so logs and later begin() calls reflect the oscillator actually in use.
@@ -156,6 +157,7 @@ bool SX126xInterface::reinitChip()
     }
 #endif
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         applyTcxoStartupDelay(lora, tcxoVoltage);
 #ifdef SX126X_PA_RAMP_US
         // Set custom PA ramp time for boards requiring longer stabilization (e.g., T-Beam 1W needs >800us)
@@ -261,7 +263,25 @@ bool SX126xInterface::reinitChip()
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX126x re-init failed %s%d", radioLibErr, res);
+    else
+        noteProgrammedTxPower(power);
     return res == RADIOLIB_ERR_NONE;
+}
+
+int8_t SX126xInterface::clipChipOutputPower(int8_t targetDbm)
+{
+    int8_t clipped = targetDbm;
+    lora.checkOutputPower(targetDbm, &clipped);
+    return clipped;
+}
+
+int16_t SX126xInterface::applyRuntimeTxPower(int8_t targetDbm)
+{
+#ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
+    return setOutputPowerFixedPa(targetDbm);
+#else
+    return lora.setOutputPower(targetDbm);
+#endif
 }
 
 int16_t SX126xInterface::programModemParams()
@@ -314,12 +334,10 @@ int16_t SX126xInterface::programModemParams()
     if (power < -9)
         power = -9;
 
-#ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
-    err = setOutputPowerFixedPa(power); // external PA: fixed PA config
-#else
-    err = lora.setOutputPower(power);
-#endif
-    if (err != RADIOLIB_ERR_NONE) {
+    err = applyRuntimeTxPower(power);
+    if (err == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
+    } else {
         // Don't abort: this power is operator config (tx_power/SX126X_MAX_POWER); a value above the
         // driver's max would crash the daemon before reloadConfig() persists. Flag it and keep prior power.
         LOG_ERROR("SX126X setOutputPower %d dBm rejected (%s%d); keep previous Tx power", power, radioLibErr, err);

@@ -72,6 +72,11 @@ enum class TrafficType { POSITION, TELEMETRY };
 #else
 #define default_ringtone_nag_secs 15
 #endif
+
+#ifndef USERPREFS_CLIENT_BASE_FILLIN_ATTENUATION_DB
+#define USERPREFS_CLIENT_BASE_FILLIN_ATTENUATION_DB 6
+#endif
+
 #define default_network_ipv6_enabled false
 
 #define default_mqtt_address "mqtt.meshtastic.org"

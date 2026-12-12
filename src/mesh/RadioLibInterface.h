@@ -172,6 +172,20 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /// are _trying_ to receive a packet currently (note - we might just be waiting for one)
     bool isReceiving = false;
 
+    int8_t programmedTxPower = 0;
+    bool programmedTxPowerValid = false;
+    void noteProgrammedTxPower(int8_t pwr)
+    {
+        programmedTxPower = pwr;
+        programmedTxPowerValid = true;
+    }
+    virtual int16_t applyRuntimeTxPower(int8_t targetDbm)
+    {
+        (void)targetDbm;
+        return RADIOLIB_ERR_UNSUPPORTED;
+    }
+    void releaseEvictedPacket(meshtastic_MeshPacket *evicted);
+
     /// has the radio IRQ ever been armed? latches true and is never cleared, so ISR context only reads it
     volatile bool isrEverArmed = false;
 
@@ -648,7 +662,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /**
      * If the packet is not already in the late rebroadcast window, move it there
      */
-    void clampToLateRebroadcastWindow(NodeNum from, PacketId id);
+    void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override;
+    void clampToFillInWindow(NodeNum from, PacketId id, bool reducedPower) override;
+    bool updatePendingFillInHopStart(NodeNum from, PacketId id, uint8_t candidateHopStart) override;
 
     /**
      * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
