@@ -557,6 +557,14 @@ static meshtastic_MeshBeacon fuzzBeacon()
     b.offer_region = (meshtastic_Config_LoRaConfig_RegionCode)rngRange(32);
     b.has_offer_preset = (rngRange(2) == 0);
     b.offer_preset = (meshtastic_Config_LoRaConfig_ModemPreset)rngRange(_meshtastic_Config_LoRaConfig_ModemPreset_ARRAYSIZE);
+    b.has_offer_frequency_slot = (rngRange(2) == 0);
+    b.offer_frequency_slot = rngNext();
+    b.has_offer_custom_modem = (rngRange(2) == 0);
+    b.offer_custom_modem.bandwidth = rngNext();
+    b.offer_custom_modem.spread_factor = rngNext();
+    b.offer_custom_modem.coding_rate = rngNext();
+    b.has_offer_override_frequency = (rngRange(2) == 0);
+    b.offer_override_frequency = (float)rngRange(3000);
     return b;
 }
 
@@ -576,8 +584,9 @@ void test_E6_beacon_listener_fuzz(void)
         mp.decoded.portnum = meshtastic_PortNum_MESH_BEACON_APP;
 
         meshtastic_MeshBeacon b = fuzzBeacon();
-        bool hasOffer =
-            b.has_offer_channel || b.offer_region != meshtastic_Config_LoRaConfig_RegionCode_UNSET || b.has_offer_preset;
+        bool hasOffer = b.has_offer_channel || b.offer_region != meshtastic_Config_LoRaConfig_RegionCode_UNSET ||
+                        b.has_offer_preset || b.has_offer_frequency_slot || b.has_offer_custom_modem ||
+                        b.has_offer_override_frequency;
 
         // The listener must never consume the packet (it flows on to the phone)...
         TEST_ASSERT_FALSE(beacon.handleReceivedProtobuf(mp, &b));
