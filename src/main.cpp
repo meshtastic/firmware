@@ -57,6 +57,11 @@
 #include "target_specific.h"
 #include <memory>
 #include <utility>
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
+#include "platform/esp32p4/c6-flasher.h"
+#endif
+
 #if HAS_SCREEN
 #include "MessageStore.h"
 #endif
@@ -67,8 +72,7 @@
 #include "mesh/http/WebServer.h"
 #endif
 #if !MESHTASTIC_EXCLUDE_BLUETOOTH
-#include "nimble/NimbleBluetooth.h"
-NimbleBluetooth *nimbleBluetooth = nullptr;
+BluetoothApi *bluetoothApi = nullptr;
 #endif
 #endif
 
@@ -884,6 +888,10 @@ void setup()
     if (config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
         tftSetup();
     }
+#endif
+
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
+    c6_upgrade_transfer_if_pending();
 #endif
 
     router = new ReliableRouter();

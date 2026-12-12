@@ -1,0 +1,3 @@
+# Match the Wi-Fi headers and C6 image bundled with the Arduino framework.
+espressif/esp_hosted==2.12.13
+espressif/esp_wifi_remote==1.6.4
