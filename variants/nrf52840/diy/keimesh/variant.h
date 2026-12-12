@@ -61,11 +61,13 @@ P1.06 reaches the keypad's CH32V003 SWIO through JP1 and is left untouched.
 #define ADC_MULTIPLIER VBAT_DIVIDER_COMP
 #define VBAT_RAW_TO_SCALED(x) (REAL_VBAT_MV_PER_LSB * x)
 
-// I2C: SSD1306 and the KeiMesh keypad (0x5E)
+// I2C: 128x64 OLED and the KeiMesh keypad (0x5E)
 #define WIRE_INTERFACES_COUNT 1
 #define PIN_WIRE_SDA (32 + 4) // P1.04
 #define PIN_WIRE_SCL (0 + 11) // P0.11
-#define USE_SSD1306
+// SH1106 OLED. Not probed: this panel's status byte sometimes reads like an SSD1306's,
+// and the SSD1306 driver then leaves most of the screen unwritten.
+#define USE_SH1106
 
 // LED
 #define PIN_LED1 (0 + 15) // P0.15
@@ -81,17 +83,13 @@ P1.06 reaches the keypad's CH32V003 SWIO through JP1 and is left untouched.
 // Buzzer - PWM
 #define PIN_BUZZER (32 + 0) // P1.00
 
-// WS-003CB scroll wheel: A/B to common, push to GND, all active low
-#define INPUTDRIVER_ENCODER_TYPE 4
-#define INPUTDRIVER_ENCODER_A (32 + 1)   // P1.01 CCW
-#define INPUTDRIVER_ENCODER_B (32 + 7)   // P1.07 CW
-#define INPUTDRIVER_ENCODER_BTN (32 + 2) // P1.02 PUSH
-// If one click moves twice set 4->2 (or 1); if it scrolls the wrong way set INVERT 1.
-#define INPUTDRIVER_ENCODER_STEPS_PER_DETENT 4
-// #define INPUTDRIVER_ENCODER_INVERT 1
-// Plain UP/DOWN on the home frame opens canned messages; these step frames instead
-#define INPUTDRIVER_ENCODER_EVENT_CW INPUT_BROKER_USER_PRESS
-#define INPUTDRIVER_ENCODER_EVENT_CCW INPUT_BROKER_ALT_PRESS
+// WS-003CB scroll wheel: separate CW and CCW contacts that each close once per click (not
+// quadrature), push to GND, all active low. Driven as a two-way rocker (UpDownInterruptImpl1).
+#define INPUTDRIVER_ENCODER_TYPE 2
+#define INPUTDRIVER_TWO_WAY_ROCKER
+#define INPUTDRIVER_TWO_WAY_ROCKER_LEFT (32 + 1)  // P1.01 CCW, up
+#define INPUTDRIVER_TWO_WAY_ROCKER_RIGHT (32 + 7) // P1.07 CW, down
+#define INPUTDRIVER_TWO_WAY_ROCKER_BTN (32 + 2)   // P1.02 PUSH
 
 // SPI / Elecrow LR1262 (SX1262)
 #define SPI_INTERFACES_COUNT 1

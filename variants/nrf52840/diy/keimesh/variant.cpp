@@ -42,6 +42,6 @@ void initVariant()
 void variant_shutdown()
 {
     // Wake from deep sleep on the scroll-wheel push
-    nrf_gpio_cfg_input(INPUTDRIVER_ENCODER_BTN, NRF_GPIO_PIN_PULLUP);
-    nrf_gpio_cfg_sense_set(INPUTDRIVER_ENCODER_BTN, NRF_GPIO_PIN_SENSE_LOW);
+    nrf_gpio_cfg_input(INPUTDRIVER_TWO_WAY_ROCKER_BTN, NRF_GPIO_PIN_PULLUP);
+    nrf_gpio_cfg_sense_set(INPUTDRIVER_TWO_WAY_ROCKER_BTN, NRF_GPIO_PIN_SENSE_LOW);
 }
