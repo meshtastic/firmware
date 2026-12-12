@@ -12,6 +12,8 @@
 // L76K WAKE_UP (LilyGO's GPS_EN_PIN): high keeps the GPS awake, low lets it enter standby.
 // The L76K runs from the board's 3V3 rail, so this pin is the only GPS power control.
 #define PIN_GPS_STANDBY 16
+// The 1PPS line also drives the green LED and sits high during standby; hold it low then.
+#define GPS_STANDBY_HOLDS_PPS_LOW
 #define HAS_GPS 1
 #define GPS_BAUDRATE 9600
 
