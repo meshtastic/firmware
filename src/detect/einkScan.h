@@ -1,6 +1,6 @@
 #include "../configuration.h"
 
-#ifdef RAK_4631
+#if defined(RAK_4631) && defined(PIN_EINK_CS)
 #include "../main.h"
 #include <SPI.h>
 
