@@ -1,5 +1,6 @@
 #include "ScanI2CTwoWire.h"
 #include "configuration.h"
+#include "detect/AHT10Detection.h"
 #include "detect/DS248XDetection.h"
 #include "detect/INA219Detection.h"
 #include "detect/ScanI2C.h"
@@ -296,6 +297,15 @@ static bool readByteRegister(TwoWire *i2cBus, uint8_t address, uint8_t reg, uint
     return true;
 }
 
+static bool readByte(TwoWire *i2cBus, uint8_t address, uint8_t &value)
+{
+    if (i2cBus->requestFrom(address, (uint8_t)1) != 1 || !i2cBus->available())
+        return false;
+
+    value = i2cBus->read();
+    return true;
+}
+
 // The INA219 has no manufacturer or die ID register to check, so it is inferred from "something
 // answered here and it wasn't anything else we know". That makes positively identifying the other
 // occupants of this address the only way to keep them out of the fallback.
@@ -494,9 +504,6 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                 SCAN_SIMPLE_CASE(TSTC8_KB_V1_ADDR, STC8HKB, "STC8H KB", (uint8_t)addr.address);
                 SCAN_SIMPLE_CASE(TSTC8_KB_V2_ADDR, STC8HKB, "STC8H KB", (uint8_t)addr.address);
                 SCAN_SIMPLE_CASE(ST7567_ADDRESS, SCREEN_ST7567, "ST7567", (uint8_t)addr.address);
-#ifdef HAS_NCP5623
-                SCAN_SIMPLE_CASE(NCP5623_ADDR, NCP5623, "NCP5623", (uint8_t)addr.address);
-#endif
 #if defined(HAS_LP5562) && (LP5562_ADDR != MMC5983MA_ADDR)
                 SCAN_SIMPLE_CASE(LP5562_ADDR, LP5562, "LP5562", (uint8_t)addr.address);
 #endif
@@ -584,22 +591,29 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                     break;
                 }
                 break;
-#ifndef HAS_NCP5623
-            case AHT10_ADDR: { // same as FocalTech FT6x06/FT6x36 touch controllers
-                // An AHT has no register map and answers every read with its status byte, so FocalTech ID registers
-                // (vendor 0xA8, chip 0xA3) that read back different values can only be a touch controller
+            case AHT10_ADDR: { // same as FocalTech FT6x06/FT6x36 touch controllers and NCP5623
+#ifdef HAS_NCP5623
+                constexpr bool supportsNcp5623 = true;
+#else
+                constexpr bool supportsNcp5623 = false;
+#endif
+                uint8_t status = 0;
+                const bool statusByteRead = readByte(i2cBus, addr.address, status);
+
+                // AHT reads always return status; differing FocalTech IDs mean touch. Never write those probe
+                // commands to an unreadable write-only NCP5623.
                 uint8_t vendor = 0, chip = 0;
-                if (readByteRegister(i2cBus, addr.address, 0xA8, vendor) && vendor != 0 &&
+                if ((statusByteRead || !supportsNcp5623) && readByteRegister(i2cBus, addr.address, 0xA8, vendor) && vendor != 0 &&
                     readByteRegister(i2cBus, addr.address, 0xA3, chip) && chip != vendor) {
                     LOG_INFO("FocalTech touch (chip 0x%x, vendor 0x%x) at 0x%x, not an AHT10", chip, vendor,
                              (uint8_t)addr.address);
                     break;
                 }
-                logFoundDevice("AHT10", (uint8_t)addr.address);
-                type = AHT10;
+
+                type = classifyAht10Ncp5623Probe(supportsNcp5623, statusByteRead);
+                logFoundDevice(type == AHT10 ? "AHT10" : "NCP5623", (uint8_t)addr.address);
                 break;
             }
-#endif
 #if !defined(M5STACK_UNITC6L)
             case INA_ADDR: // same as HM330X, ES7210 and SHT2X
             case INA_ADDR_ALTERNATE:
