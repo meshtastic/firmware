@@ -304,12 +304,14 @@ bool SENXXSensor::idle(bool checkState)
     // starting the measure mode
 
     if (checkState) {
-        // If the stabilisation period is not passed for a model with a VOC sensor, don't go to idle
-        if (hasVOC) {
+        // SEN6X has no RHT/Gas-only mode: in one-shot it stops after each read and its VOC algorithm restarts every
+        // time, so the state never converges and is not worth keeping (the accepted cost of one-shot on a SEN6X)
+        if (hasVOC && !(isSen6xFamily() && oneShotMode)) {
             // Get VOC state before going to idle mode
             vocValid = false;
             if (vocStateFromSensor()) {
                 vocValid = vocStateValid();
+                LOG_DEBUG("%s: VOC state read to save (valid %d)", sensorName, vocValid);
                 // Check if we have time, and store it
                 uint32_t now; // If time is RTCQualityNone, it will return zero
                 now = getValidTime(RTCQuality::RTCQualityDevice);
@@ -317,10 +319,6 @@ bool SENXXSensor::idle(bool checkState)
                 if (now) {
                     vocTime = now;
                 }
-            }
-
-            if (!(vocStateStable() && vocValid)) {
-                return true;
             }
         }
         // Save state and prefs (on all models)
@@ -334,10 +332,6 @@ bool SENXXSensor::idle(bool checkState)
     // SEN6X has no low-power "RHT/Gas only" mode - it must always fully stop.
     // Within SEN5X, models without gas sensing (SEN50) also fully stop; SEN54/SEN55
     // instead switch to the RHT/Gas-only mode to keep the VOC engine warm.
-    // TODO - Decide if for variants with VOC/NOx sensor, the device will be kept on to avoid messing
-    // up with the engine. In principle, since we are giving the VOC state, the algorithm should work fine,
-    // however, from tests, we don't see the same.
-    // Recommendation: if it has VOC / NOx, suggest NOT to use oneShot mode
     if (isSen6xFamily() || !hasVOC) {
         if (!sendCommand(SENXX_STOP_MEASUREMENT)) {
             LOG_ERROR("%s: Error stopping measurement", sensorName);
@@ -606,8 +600,8 @@ void SENXXSensor::reconcileTimeDependentState(uint32_t now)
         saveState();
     }
 
-    // Restore the saved VOC state only if it is valid and recent
-    if (hasVOC && vocValid && vocStateRecent(now)) {
+    // Restore the saved VOC state only if it is valid and recent, and the gas engine was not kept running
+    if (hasVOC && !gasEngineKept && vocValid && vocStateRecent(now)) {
         vocStateToSensor();
     }
 }
@@ -648,14 +642,10 @@ uint32_t SENXXSensor::wakeUpInternal()
     delay(50); // From Sensirion Datasheet
 
     pmMeasureStarted = millis();
+    pnThresholdPolled = false;
+    pnReadCredit = false;
     state = SENXX_MEASUREMENT;
     return SENXX_PM_WARMUP_MS_1;
-}
-
-bool SENXXSensor::vocStateStable()
-{
-    uint32_t sinceFirstMeasureStarted = (millis() - rhtGasMeasureStarted) / 1000;
-    return sinceFirstMeasureStarted > SENXX_VOC_STATE_WARMUP_S;
 }
 
 bool SENXXSensor::startCleaning()
@@ -664,6 +654,8 @@ bool SENXXSensor::startCleaning()
     // RTCQuality::RTCQualityDevice
     SENXXState previousState = state;
     state = SENXX_CLEANING;
+    // Values are not updated while cleaning, so the next read needs the data-ready flag
+    pnReadCredit = false;
 
     // Note that cleaning command can only be run when the sensor is in measurement mode
     if (!sendCommand(SENXX_START_MEASUREMENT)) {
@@ -717,15 +709,23 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
     delay(50); // without this there is an error on the deviceReset function
 
-    if (!sendCommand(SENXX_RESET)) {
-        LOG_ERROR("%s: error resetting device", sensorName);
-        return false;
-    }
-    delay(200); // From Sensirion Datasheet
-
     if (!findModel()) {
         LOG_ERROR("%s: error finding sensor model", sensorName);
         return false;
+    }
+
+    // A sensor still measuring from before a reboot (e.g. deep sleep) is kept running: a reset would restart
+    // the VOC/NOx algorithms
+    SENXXState running = runningMode();
+    gasEngineKept = hasVOC && running != SENXX_IDLE;
+    if (running == SENXX_IDLE) {
+        if (!sendCommand(SENXX_RESET)) {
+            LOG_ERROR("%s: error resetting device", sensorName);
+            return false;
+        }
+        delay(200); // From Sensirion Datasheet
+    } else {
+        LOG_INFO("%s: kept running (%s)", sensorName, running == SENXX_RHTGAS_ONLY ? "RHT/Gas only" : "measuring");
     }
 
     // Check the firmware version
@@ -758,13 +758,40 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     // If reconcileTimeDependentState() just started a cleaning cycle, leave state as
     // SENXX_CLEANING - idle(false) would send SENXX_STOP_MEASUREMENT and clobber it
     // mid-cycle. pendingForReadyMs() will poll it to completion once the scheduler starts.
-    rhtGasMeasureStarted = millis();
+    warnGasInOneShot();
     if (state != SENXX_CLEANING) {
-        idle(false);
+        if (running == SENXX_MEASUREMENT && !oneShotMode) {
+            // Continuous mode: PM is already warm
+            state = SENXX_MEASUREMENT;
+            pmMeasureStarted = millis() - SENXX_PM_WARMUP_MS_2;
+        } else if (running == SENXX_RHTGAS_ONLY && oneShotMode) {
+            state = SENXX_RHTGAS_ONLY;
+        } else {
+            idle(false);
+        }
     }
 
     initI2CSensor();
     return true;
+}
+
+SENXXSensor::SENXXState SENXXSensor::runningMode()
+{
+    // Measured values are only readable while measuring; PM is unknown in RHT/Gas-only mode. Retried, so a
+    // transient I2C error does not reset a running sensor
+    bool read = false;
+    for (uint8_t attempt = 0; attempt < 3 && !(read = readValues()); attempt++)
+        delay(20);
+    if (!read) {
+        return SENXX_IDLE;
+    }
+    if (senxxmeasurement.pM2p5 != UINT16_MAX) {
+        return SENXX_MEASUREMENT;
+    }
+    if (senxxmeasurement.humidity != FLT_MAX) {
+        return SENXX_RHTGAS_ONLY;
+    }
+    return SENXX_IDLE;
 }
 
 bool SENXXSensor::readValues()
@@ -999,7 +1026,8 @@ uint8_t SENXXSensor::getMeasurements()
         return 2;
     }
 
-    bool dataReady = dataReadyBuffer[1];
+    // The PN threshold poll clears the flag; its sample is the latest one, which the next read returns
+    bool dataReady = dataReadyBuffer[1] || pnReadCredit;
     uint32_t sinceLastDataPollMs = now - lastDataPoll;
     // Check if data is ready, and if since last time we requested is less than SENXX_POLL_INTERVAL
     if (!dataReady || (sinceLastDataPollMs < SENXX_POLL_INTERVAL)) {
@@ -1017,6 +1045,7 @@ uint8_t SENXXSensor::getMeasurements()
     }
 
     lastDataPoll = now;
+    pnReadCredit = false;
 
     return 0;
 }
@@ -1024,6 +1053,13 @@ uint8_t SENXXSensor::getMeasurements()
 int32_t SENXXSensor::wakeUpTimeMs()
 {
     return SENXX_PM_WARMUP_MS_2;
+}
+
+// getMeasurements() refuses data within SENXX_POLL_INTERVAL of the last poll, so ready is not ready before that
+uint32_t SENXXSensor::pendingPollMs(uint32_t now)
+{
+    const uint32_t sincePoll = now - lastDataPoll;
+    return lastDataPoll && sincePoll < SENXX_POLL_INTERVAL ? SENXX_POLL_INTERVAL - sincePoll : 0;
 }
 
 int32_t SENXXSensor::pendingForReadyMs()
@@ -1048,28 +1084,38 @@ int32_t SENXXSensor::pendingForReadyMs()
             return SENXX_PM_WARMUP_MS_1 - sincePmMeasureStarted;
         }
 
-        // Get PN values to check if we are above or below threshold
-        readPNValues(true);
-        lastDataPoll = now;
+        // Get PN values to check if we are above or below threshold, once per measurement. Kept apart from
+        // senxxmeasurement, which a differential read from getMetrics() can overwrite, and from lastDataPoll,
+        // so a high concentration is read at once
+        if (!pnThresholdPolled) {
+            if (readPNValues(true)) {
+                pnThresholdPolled = true;
+                pnReadCredit = true;
+                pN4p0Cumulative = senxxmeasurement.pN4p0;
+            } else if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
+                // Unknown concentration: retry, and never read before the full warm-up
+                return min((uint32_t)SENXX_POLL_INTERVAL, SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted);
+            }
+        }
 
         // If the reading is low (the threshold is in #/cm3) and second warmUp hasn't passed we return to come back later
-        if ((senxxmeasurement.pN4p0 / 100) < SENXX_PN4P0_CONC_THD && sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
+        if ((pN4p0Cumulative / 100) < SENXX_PN4P0_CONC_THD && sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
             state = SENXX_MEASUREMENT_2;
             // Report how many seconds are pending to cover the first warm up period
-            return SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted;
+            return max(SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted, pendingPollMs(now));
         }
         // CO2 sensor has an additional warmup time
         if (hasCO2 && sincePmMeasureStarted < SEN6X_CO2_WARMUP_MS) {
-            return SEN6X_CO2_WARMUP_MS - sincePmMeasureStarted;
+            return max(SEN6X_CO2_WARMUP_MS - sincePmMeasureStarted, pendingPollMs(now));
         }
-        return 0;
+        return pendingPollMs(now);
     }
     case SENXX_MEASUREMENT_2: {
         if (sincePmMeasureStarted < SENXX_PM_WARMUP_MS_2) {
             // Report how many seconds are pending to cover the first warm up period
             return SENXX_PM_WARMUP_MS_2 - sincePmMeasureStarted;
         }
-        return 0;
+        return pendingPollMs(now);
     }
     case SENXX_CLEANING: {
         uint32_t sinceCleaningStarted = now - cleaningStarted;
@@ -1151,12 +1197,13 @@ bool SENXXSensor::getMetrics(meshtastic_Telemetry *measurement)
             }
         }
 
-        if (hasVOC && senxxmeasurement.vocIndex != FLT_MAX) {
+        // VOC/NOx indexes range 1-500; 0 means the gas algorithm has no output yet
+        if (hasVOC && senxxmeasurement.vocIndex != FLT_MAX && senxxmeasurement.vocIndex >= 1) {
             measurement->variant.air_quality_metrics.has_pm_voc_idx = true;
             measurement->variant.air_quality_metrics.pm_voc_idx = senxxmeasurement.vocIndex;
         }
 
-        if (hasNOx && senxxmeasurement.noxIndex != FLT_MAX) {
+        if (hasNOx && senxxmeasurement.noxIndex != FLT_MAX && senxxmeasurement.noxIndex >= 1) {
             measurement->variant.air_quality_metrics.has_pm_nox_idx = true;
             measurement->variant.air_quality_metrics.pm_nox_idx = senxxmeasurement.noxIndex;
         }
@@ -1398,6 +1445,15 @@ void SENXXSensor::setMode(bool setOneShot)
 {
     oneShotMode = setOneShot;
     LOG_INFO("%s: %s mode", sensorName, oneShotMode ? "One shot" : "Continuous");
+    warnGasInOneShot();
+}
+
+void SENXXSensor::warnGasInOneShot()
+{
+    // SEN6X has no RHT/Gas-only mode: stopping it between reads restarts the VOC/NOx algorithms
+    if (isSen6xFamily() && hasVOC && oneShotMode)
+        LOG_WARN("%s: one-shot mode stops the sensor between reads, VOC/NOx are not reported. Use continuous mode for them",
+                 sensorName);
 }
 
 AdminMessageHandleResult SENXXSensor::handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,

@@ -41,15 +41,6 @@ Time after which the co2 sensor in some SEN6X variants give stable data
 #define SENXX_VOC_VALID_TIME 600
 #define SENXX_VOC_VALID_DATE 1514764800
 
-/*
-Time after which the sensor can go to sleep, as the warmup period has passed
-and the VOCs sensor will is allowed to stop (although needs to recover the state
-each time)
-Note: for Testing 5' is enough. Sensirion recommends 1h
-This can be bypassed completely if switching to low-power RHT/Gas mode and setting
-SENXX_VOC_STATE_WARMUP_S 0
-*/
-#define SENXX_VOC_STATE_WARMUP_S 3600
 #define SENXX_VOC_STATE_BUFFER_SIZE 8
 
 /* Sensirion recommends taking a reading after 15 seconds,
@@ -217,6 +208,7 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     // Recommendation: if it has VOC / NOx, suggest NOT to use oneShot mode
     bool oneShotMode = true;
     void setMode(bool setOneShot);
+    void warnGasInOneShot();
     bool vocStateValid();
 
     // Tracks getRTCQuality() across calls so we can notice the moment a real clock
@@ -254,6 +246,8 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     uint8_t getMeasurements();
     bool readPNValues(bool cumulative);
     bool readValues();
+    // Mode a sensor is already in (e.g. kept through deep sleep): measuring, RHT/Gas only, or idle
+    SENXXState runningMode();
 
     // Actual wakeUp() logic, factored out so handleAdminMessage() can resume
     // measurement after a calibration pause without nesting a second I2C-clock
@@ -265,8 +259,12 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     // quality improves mid-session (see checkRTCQualityImproved()), which would corrupt
     // these short elapsed-time computations. millis() is immune to that and wraps only every ~49 days.
     uint32_t pmMeasureStarted = 0;
-    uint32_t rhtGasMeasureStarted = 0;
     uint32_t lastDataPoll = 0;
+    // PN4.0 threshold check of the current measurement: done, and the cumulative value it read
+    bool pnThresholdPolled = false;
+    // The next read may skip the data-ready flag, which the threshold poll cleared
+    bool pnReadCredit = false;
+    uint32_t pN4p0Cumulative = 0;
     uint32_t cleaningStarted = 0;
     _SENXXMeasurements senxxmeasurement{};
 
@@ -290,10 +288,12 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     uint8_t vocState[SENXX_VOC_STATE_BUFFER_SIZE]{};
     uint32_t vocTime = 0;
     bool vocValid = false;
+    // The VOC/NOx engine was found running at init, so its state is not restored over it
+    bool gasEngineKept = false;
 
     bool vocStateFromSensor();
     bool vocStateToSensor();
-    bool vocStateStable();
+    uint32_t pendingPollMs(uint32_t now);
     bool vocStateRecent(uint32_t now);
 
   public:
