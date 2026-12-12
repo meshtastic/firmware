@@ -4,6 +4,7 @@
 #ifndef PB_MESHTASTIC_MESHTASTIC_PORTNUMS_PB_H_INCLUDED
 #define PB_MESHTASTIC_MESHTASTIC_PORTNUMS_PB_H_INCLUDED
 #include <pb.h>
+#include "meshtastic/field_metadata.pb.h"
 
 #if PB_PROTO_HEADER_VERSION != 40
 #error Regenerate this file with the current version of nanopb generator.
@@ -122,7 +123,8 @@ typedef enum _meshtastic_PortNum {
     meshtastic_PortNum_STORE_FORWARD_APP = 65,
     /* Optional port for messages for the range test module.
  ENCODING: ASCII Plaintext
- NOTE: This portnum traffic is not sent to the public MQTT starting at firmware version 2.2.9 */
+ NOTE: This portnum traffic is not sent to the public MQTT starting at firmware version 2.2.9
+ Deprecated in 2.8: the Range Test module is compiled out of every firmware target, so nothing emits this portnum. */
     meshtastic_PortNum_RANGE_TEST_APP = 66,
     /* Provides a format to send and receive telemetry data from the Meshtastic network.
  Maintained by Charles Crossan (crossan007) : crossan007@gmail.com

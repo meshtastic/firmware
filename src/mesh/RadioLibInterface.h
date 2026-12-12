@@ -53,6 +53,13 @@
 #error "RADIO_SPI_BULK: no buffered SPI call on this architecture"
 #endif
 
+/// The x in 4/x for a received LoRa header's raw coding rate, or 0 for a value no Meshtastic peer sends: raw 0 is
+/// reserved and >7 undefined or an LR2021-only convolutional rate. Raw 5 and 6 (long interleave) stay 5 and 6.
+constexpr uint8_t loraCodingRateDenominator(uint8_t raw)
+{
+    return raw < 1 || raw > 7 ? 0 : raw < 5 ? raw + 4 : raw == 7 ? 8 : raw;
+}
+
 /**
  * We need to override the RadioLib ArduinoHal class to add mutex protection for SPI bus access
  */
@@ -461,7 +468,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Read out and deliver the frame behind RX_DONE; with captured, deliver one the readout task already took */
     void handleReceiveInterrupt(const CapturedRxInfo *captured = nullptr);
 
-    /** Set across the getPacketTime() of a captured frame, so computePacketTime() takes that frame's header info
+    /** Set across the getPacketTime() of a received frame, so computePacketTime() takes the header info read with it
      *  instead of reading the chip. Only ever set and cleared on the radio thread, inside handleReceiveInterrupt(). */
     const CapturedRxInfo *rxCapturedHeader = nullptr;
 
@@ -575,8 +582,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
             // Received packet configuration must be the same as configured, except for coding rate and CRC
             uint8_t rxCR = 0;
             bool hasCRC = true;
-            // A frame the readout task took carries its own header info, read off the chip with it. Asking the chip
-            // here would read the status of whatever it is receiving now, since the resume leaves it listening.
+            // A frame handleReceiveInterrupt() is timing carries the header info read with it. Asking the chip here
+            // would read the status of whatever it is receiving now, since the resume leaves it listening.
             bool haveHeaderInfo;
             if (rxCapturedHeader) {
                 haveHeaderInfo = rxCapturedHeader->headerInfoValid;
@@ -587,19 +594,12 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
                 haveHeaderInfo = lora.getLoRaRxHeaderInfo(&rxCR, &hasCRC) == RADIOLIB_ERR_NONE;
             }
             if (haveHeaderInfo) {
-                // Raw 0 is reserved and >7 is either undefined or an LR2021-only convolutional rate no
-                // Meshtastic peer can send. calculateTimeOnAir() would multiply by it unchecked.
-                if (rxCR < 1 || rxCR > 7) {
+                // calculateTimeOnAir() would multiply by a bogus rate unchecked
+                const uint8_t crDenominator = loraCodingRateDenominator(rxCR);
+                if (!crDenominator) {
                     LOG_WARN("Bogus RX coding rate %d from radio, use configured %d", rxCR, dr.lora.codingRate);
                 } else {
-                    // Go from raw header value to denominator
-                    if (rxCR < 5) {
-                        rxCR += 4;
-                    } else if (rxCR == 7) {
-                        rxCR = 8;
-                    }
-
-                    dr.lora.codingRate = rxCR;
+                    dr.lora.codingRate = crDenominator;
                     pc.lora.crcEnabled = hasCRC;
                 }
             }

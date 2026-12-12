@@ -120,6 +120,12 @@ PB_BIND(meshtastic_LoRaRegionPresets, meshtastic_LoRaRegionPresets, AUTO)
 PB_BIND(meshtastic_LoRaRegionPresetMap, meshtastic_LoRaRegionPresetMap, 2)
 
 
+PB_BIND(meshtastic_RxReportSubscription, meshtastic_RxReportSubscription, AUTO)
+
+
+PB_BIND(meshtastic_RxReport, meshtastic_RxReport, AUTO)
+
+
 PB_BIND(meshtastic_Heartbeat, meshtastic_Heartbeat, AUTO)
 
 
@@ -133,6 +139,8 @@ PB_BIND(meshtastic_resend_chunks, meshtastic_resend_chunks, AUTO)
 
 
 PB_BIND(meshtastic_ChunkedPayloadResponse, meshtastic_ChunkedPayloadResponse, AUTO)
+
+
 
 
 
