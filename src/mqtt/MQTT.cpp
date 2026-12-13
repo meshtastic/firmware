@@ -968,7 +968,8 @@ bool MQTT::publishOwnPacket(meshtastic_MeshPacket &mp)
         return false;
     const char *channelId = channels.getGlobalId(chIndex);
 
-    // Router::send() never sees this packet, so encrypt it here the way it would on air
+    // Router::send() never sees this packet, so sign and encrypt it here the way it would on air
+    prepareOwnPacketForEncoding(&mp, chIndex);
     if (moduleConfig.mqtt.encryption_enabled) {
         uint8_t scratch[sizeof(mp.encrypted.bytes)];
         const size_t numBytes = pb_encode_to_bytes(scratch, sizeof(scratch), &meshtastic_Data_msg, &mp.decoded);
