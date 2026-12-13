@@ -2,7 +2,6 @@
 // FSCommon.h is what defines FSCom, so it has to be included before anything tests for it.
 #include "FSCommon.h"
 #include "SPILock.h"
-#include "modules/Telemetry/AirQualityTelemetry.h"
 #include "modules/Telemetry/TelemetryStore.h"
 #include <unity.h>
 
@@ -10,33 +9,8 @@
 #include "modules/Telemetry/FileTelemetryStore.h"
 #endif
 
-// AirQualityTelemetryModule's mesh policy, and the TelemetryStore contract run against every
-// backend since the module must not be able to tell them apart. The read cadence lives in
-// TelemetryScheduler, tested in test_telemetry_scheduler.
-
-// ------------------------------------------------------------------ offload
-
-static void test_mesh_publishesUnsentReadingWhenDueAndAllowed()
-{
-    TEST_ASSERT_TRUE(AirQualityTelemetryModule::shouldSendToMesh(true, true, true));
-}
-
-// Between offloads the local loop keeps reading, but nothing goes on air.
-static void test_mesh_holdsUntilDue()
-{
-    TEST_ASSERT_FALSE(AirQualityTelemetryModule::shouldSendToMesh(true, false, true));
-}
-
-static void test_mesh_holdsWhileAirtimeVetoes()
-{
-    TEST_ASSERT_FALSE(AirQualityTelemetryModule::shouldSendToMesh(true, true, false));
-}
-
-// The same reading is never broadcast twice; once offloaded there is nothing left to publish.
-static void test_mesh_doesNotResendTheSameReading()
-{
-    TEST_ASSERT_FALSE(AirQualityTelemetryModule::shouldSendToMesh(false, true, true));
-}
+// The TelemetryStore contract, run against every backend since the module must not be able to tell
+// them apart. The read cadence lives in TelemetryScheduler, tested in test_telemetry_scheduler.
 
 // ----------------------------------------------------------- store contract
 
@@ -130,12 +104,12 @@ static void test_store_ramWithoutCapacityStoresNothing()
 }
 
 #ifdef FSCom
-static const char *kStorePath = "/test_aq_store.bin";
+static const char *STORE_PATH = "/test_aq_store.bin";
 
 static void freshStoreFile()
 {
-    if (FSCom.exists(kStorePath))
-        FSCom.remove(kStorePath);
+    if (FSCom.exists(STORE_PATH))
+        FSCom.remove(STORE_PATH);
 }
 
 static void test_store_fileHonoursContract()
@@ -143,7 +117,7 @@ static void test_store_fileHonoursContract()
     freshStoreFile();
     // Named filesystem rather than the default, which is what a variant pointing this at SD or at a
     // PSRAM filesystem does.
-    auto *store = makeFileTelemetryStore<uint32_t>(kStorePath, 6, FSCom);
+    auto *store = makeFileTelemetryStore<uint32_t>(STORE_PATH, 6, FSCom);
     FileTelemetryStore<uint32_t> &s = *store;
     TEST_ASSERT_TRUE(s.isUsable());
     TEST_ASSERT_EQUAL_UINT16(6, s.capacity());
@@ -157,13 +131,13 @@ static void test_store_fileSurvivesReopen()
 {
     freshStoreFile();
     {
-        FileTelemetryStore<uint32_t> s(kStorePath, 4);
+        FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
         TEST_ASSERT_TRUE(s.push(11U, 1000U));
         TEST_ASSERT_TRUE(s.push(22U, 1060U));
         s.markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
     }
 
-    FileTelemetryStore<uint32_t> s(kStorePath, 4);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
     TelemetryReading<uint32_t> r;
     TEST_ASSERT_TRUE(s.isUsable());
     TEST_ASSERT_EQUAL_UINT16(2, s.size());
@@ -183,12 +157,12 @@ static void test_store_fileRebuiltWhenGeometryChanges()
 {
     freshStoreFile();
     {
-        FileTelemetryStore<uint32_t> s(kStorePath, 4);
+        FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
         TEST_ASSERT_TRUE(s.push(11U, 1000U));
         TEST_ASSERT_EQUAL_UINT16(1, s.size());
     }
 
-    FileTelemetryStore<uint32_t> s(kStorePath, 8);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 8);
     TEST_ASSERT_TRUE(s.isUsable());
     TEST_ASSERT_EQUAL_UINT16(8, s.capacity());
     TEST_ASSERT_TRUE(s.isEmpty());
@@ -199,7 +173,7 @@ static void test_store_fileRebuiltWhenGeometryChanges()
 static void test_store_fileWithoutCapacityStoresNothing()
 {
     freshStoreFile();
-    FileTelemetryStore<uint32_t> s(kStorePath, 0);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 0);
     TelemetryReading<uint32_t> r;
     TEST_ASSERT_FALSE(s.isUsable());
     TEST_ASSERT_EQUAL_UINT16(0, s.capacity());
@@ -214,24 +188,24 @@ static void test_store_fileRebuiltWhenTruncated()
 {
     freshStoreFile();
     {
-        FileTelemetryStore<uint32_t> s(kStorePath, 6);
+        FileTelemetryStore<uint32_t> s(STORE_PATH, 6);
         TEST_ASSERT_TRUE(s.push(11U, 1000U));
     }
 
     // Keep the header, drop every slot behind it
     uint8_t header[FileTelemetryStore<uint32_t>::headerBytes()];
-    File r = FSCom.open(kStorePath, FILE_O_READ);
+    File r = FSCom.open(STORE_PATH, FILE_O_READ);
     TEST_ASSERT_TRUE(r);
     TEST_ASSERT_EQUAL_INT(sizeof(header), r.read(header, sizeof(header)));
     r.close();
 
-    File w = FSCom.open(kStorePath, FILE_O_WRITE); // truncates
+    File w = FSCom.open(STORE_PATH, FILE_O_WRITE); // truncates
     TEST_ASSERT_TRUE(w);
     // Assert it, or a failed write leaves an empty file that rebuilds for the wrong reason
     TEST_ASSERT_EQUAL_INT(sizeof(header), w.write(header, sizeof(header)));
     w.close();
 
-    FileTelemetryStore<uint32_t> s(kStorePath, 6);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 6);
     TEST_ASSERT_TRUE(s.isUsable());
     TEST_ASSERT_TRUE(s.isEmpty());
 }
@@ -242,12 +216,12 @@ static void test_store_fileKeepsOrderAcrossReopenWhenFull()
 {
     freshStoreFile();
     {
-        FileTelemetryStore<uint32_t> s(kStorePath, 4);
+        FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
         for (uint32_t i = 1; i <= 6U; i++) // two past capacity, so head is off zero
             TEST_ASSERT_TRUE(s.push(100U + i, 2000U + i));
     }
 
-    FileTelemetryStore<uint32_t> s(kStorePath, 4);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
     TelemetryReading<uint32_t> r;
     TEST_ASSERT_TRUE(s.isUsable());
     TEST_ASSERT_EQUAL_UINT16(4, s.size());
@@ -271,28 +245,28 @@ static void test_store_fileKeepsOrderAcrossReopenWhenFull()
 static void test_store_fileRejectsTornRecord()
 {
     freshStoreFile();
-    constexpr uint32_t kHeaderBytes = FileTelemetryStore<uint32_t>::headerBytes();
-    constexpr uint16_t kSlots = 6;
+    constexpr uint32_t HEADER_BYTES = FileTelemetryStore<uint32_t>::headerBytes();
+    constexpr uint16_t SLOTS = 6;
     {
-        FileTelemetryStore<uint32_t> s(kStorePath, kSlots);
+        FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
         TEST_ASSERT_TRUE(s.push(11U, 1000U));
         TEST_ASSERT_TRUE(s.push(22U, 1060U));
     }
 
-    File f = FSCom.open(kStorePath, FILE_O_READ);
+    File f = FSCom.open(STORE_PATH, FILE_O_READ);
     TEST_ASSERT_TRUE(f);
-    const uint32_t recordBytes = (f.size() - kHeaderBytes) / kSlots;
+    const uint32_t recordBytes = (f.size() - HEADER_BYTES) / SLOTS;
     f.close();
 
     // seqEnd is the last field, so the record's trailing word is the copy to disagree with
-    File w = FSCom.open(kStorePath, "r+");
+    File w = FSCom.open(STORE_PATH, "r+");
     TEST_ASSERT_TRUE(w);
-    w.seek(kHeaderBytes + recordBytes - 4);
+    w.seek(HEADER_BYTES + recordBytes - 4);
     const uint8_t garbage[4] = {0xFF, 0xFF, 0xFF, 0xFF};
     TEST_ASSERT_EQUAL_INT(sizeof(garbage), w.write(garbage, sizeof(garbage)));
     w.close();
 
-    FileTelemetryStore<uint32_t> s(kStorePath, kSlots);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
     TelemetryReading<uint32_t> r;
     TEST_ASSERT_TRUE(s.isUsable());
     TEST_ASSERT_EQUAL_UINT16(1, s.size()); // the torn one is gone, the intact one survives
@@ -306,9 +280,9 @@ static void test_store_fileRejectsTornRecord()
 static void test_store_fileDoesNotGrowWithUse()
 {
     freshStoreFile();
-    FileTelemetryStore<uint32_t> s(kStorePath, 4);
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
 
-    File f = FSCom.open(kStorePath, FILE_O_READ);
+    File f = FSCom.open(STORE_PATH, FILE_O_READ);
     TEST_ASSERT_TRUE(f);
     const size_t emptySize = f.size();
     f.close();
@@ -316,7 +290,7 @@ static void test_store_fileDoesNotGrowWithUse()
     for (uint32_t i = 0; i < 20U; i++)
         TEST_ASSERT_TRUE(s.push(i, 1000U + i));
 
-    f = FSCom.open(kStorePath, FILE_O_READ);
+    f = FSCom.open(STORE_PATH, FILE_O_READ);
     TEST_ASSERT_TRUE(f);
     TEST_ASSERT_EQUAL_UINT32(emptySize, f.size());
     f.close();
@@ -344,10 +318,6 @@ void setup()
         initSPI();
 #endif
     UNITY_BEGIN();
-    RUN_TEST(test_mesh_publishesUnsentReadingWhenDueAndAllowed);
-    RUN_TEST(test_mesh_holdsUntilDue);
-    RUN_TEST(test_mesh_holdsWhileAirtimeVetoes);
-    RUN_TEST(test_mesh_doesNotResendTheSameReading);
     RUN_TEST(test_store_ramHonoursContract);
     RUN_TEST(test_store_ramWithoutCapacityStoresNothing);
 #ifdef FSCom

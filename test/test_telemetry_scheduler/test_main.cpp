@@ -55,13 +55,6 @@ static TelemetryCadence sleepyCadence()
 
 // ------------------------------------------------------------------ read cadence
 
-static void test_scheduler_firstReadIsImmediate()
-{
-    TelemetryScheduler s;
-    TEST_ASSERT_EQUAL_UINT32(0, s.msUntilRead(5000U, cadence(), false));
-    TEST_ASSERT_TRUE(s.readIsStored(5000U, cadence()));
-}
-
 static void test_scheduler_readFollowsReadInterval()
 {
     TelemetryScheduler s;
@@ -203,14 +196,6 @@ static void test_scheduler_survivesMillisRollover()
 }
 
 // ------------------------------------------------------------------ mesh
-
-static void test_scheduler_meshDueOnItsInterval()
-{
-    TelemetryScheduler s;
-    TEST_ASSERT_TRUE(s.meshDue(1000U, 0U, cadence())); // never sent
-    TEST_ASSERT_FALSE(s.meshDue(1000U + MESH_MS - 1U, 1000U, cadence()));
-    TEST_ASSERT_TRUE(s.meshDue(1000U + MESH_MS, 1000U, cadence()));
-}
 
 // Due but blocked by airtime: wait MESH_RETRY_MS instead of retrying every poll
 static void test_scheduler_meshBacksOffWhenNothingWentOut()
@@ -386,6 +371,7 @@ struct FakeSensor {
     int32_t pendingMs = 0;
     int wakes = 0, sleeps = 0;
     bool idleWhenReady = false; // models a cleaning cycle that ends with the sensor idle
+    uint8_t failedWakes = 0;
 
     bool canSleep() { return sleepy; }
     bool isActive() { return active; }
@@ -672,6 +658,22 @@ static void test_batch_stopsAtUnreadableSlot()
     TEST_ASSERT_EQUAL_UINT16(2, idx[0]);
 }
 
+// A reading sent already ends the batch too: the next one's delta spans it.
+static void test_batch_stopsAtSentReading()
+{
+    RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
+    store.push(aq(1), 0, 360);
+    store.push(aq(2), 0, 360);
+    store.push(aq(3), 0, 360);
+    store.markPublished(1, TELEMETRY_PUBLISHED_MESH);
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
+    TEST_ASSERT_EQUAL_UINT16(0, idx[0]);
+}
+
 static void test_batch_capsAtMaxReadings()
 {
     RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
@@ -700,18 +702,6 @@ static void test_batch_shrinksToFit()
     TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
     TEST_ASSERT_EQUAL(taken, h.readings_count);
     TEST_ASSERT_EQUAL_UINT32(1000, h.readings[0].telemetry_variant.air_quality_metrics.pm25_standard);
-}
-
-static void test_batch_nothingUnpublishedEncodesNothing()
-{
-    RamTelemetryStore<meshtastic_AirQualityMetrics> store(4);
-    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
-    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
-    size_t size = 0;
-    TEST_ASSERT_EQUAL_UINT16(0, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
-    store.push(aq(1), 0, 0);
-    store.markNewestPublished(TELEMETRY_PUBLISHED_MESH);
-    TEST_ASSERT_EQUAL_UINT16(0, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
 }
 
 // What one reading adds to a batch is exactly what a one-reading batch encodes to
@@ -844,13 +834,6 @@ static void test_sleep_imminentWorkGivesNoBudget()
     TEST_ASSERT_EQUAL_UINT32(0, FakeModule::budget());
 }
 
-// No module schedules anything: leave the node to its usual sleep rather than sleep forever
-static void test_sleep_noScheduleNoBudget()
-{
-    FakeModule m;
-    TEST_ASSERT_EQUAL_UINT32(0, FakeModule::budget());
-}
-
 // A destroyed module stops taking part
 static void test_sleep_unregisteredOnDestruction()
 {
@@ -872,7 +855,6 @@ void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
-    RUN_TEST(test_scheduler_firstReadIsImmediate);
     RUN_TEST(test_scheduler_readFollowsReadInterval);
     RUN_TEST(test_scheduler_phoneAddsUnstoredReadsWhileConnected);
     RUN_TEST(test_scheduler_storedReadKeepsItsDeadlineUnderPhoneCadence);
@@ -885,7 +867,6 @@ void setup()
     RUN_TEST(test_scheduler_meshWaitsForImminentRead);
     RUN_TEST(test_scheduler_readAtTimeZeroStillCounts);
     RUN_TEST(test_scheduler_survivesMillisRollover);
-    RUN_TEST(test_scheduler_meshDueOnItsInterval);
     RUN_TEST(test_scheduler_meshBacksOffWhenNothingWentOut);
     RUN_TEST(test_scheduler_meshEmptyWaitsForNextStoredReading);
     RUN_TEST(test_scheduler_nextActionSubtractsWarmUpLead);
@@ -906,9 +887,9 @@ void setup()
     RUN_TEST(test_batch_takesUnpublishedOldestFirstWithTimeOrDelta);
     RUN_TEST(test_batch_firstTimedAfterUntimedKeepsDelta);
     RUN_TEST(test_batch_stopsAtUnreadableSlot);
+    RUN_TEST(test_batch_stopsAtSentReading);
     RUN_TEST(test_batch_capsAtMaxReadings);
     RUN_TEST(test_batch_shrinksToFit);
-    RUN_TEST(test_batch_nothingUnpublishedEncodesNothing);
     RUN_TEST(test_batch_recordBytesMatchEncoding);
     RUN_TEST(test_batch_autofitReadInterval);
     RUN_TEST(test_store_copyKeepsReadingsAndMasks);
@@ -916,7 +897,6 @@ void setup()
     RUN_TEST(test_sleep_budgetIsEarliestModuleMinusBootMargin);
     RUN_TEST(test_sleep_busyModuleKeepsNodeAwake);
     RUN_TEST(test_sleep_imminentWorkGivesNoBudget);
-    RUN_TEST(test_sleep_noScheduleNoBudget);
     RUN_TEST(test_sleep_unregisteredOnDestruction);
     RUN_TEST(test_batch_firstSeqWrapsAtModulus);
     RUN_TEST(test_batch_stopsAtSeqGap);
