@@ -25,7 +25,12 @@ bool SCD30Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
     scd30.begin(*_bus, _address);
 
-    if (!startMeasurement()) {
+    // A reading waiting means it measured through the reboot or deep sleep (it also resumes after a power cycle): keep it
+    uint16_t dataReady = 0;
+    if (scd30.getDataReady(dataReady) == SCD30_NO_ERROR && dataReady) {
+        LOG_INFO("%s: kept measuring", sensorName);
+        state = SCD30_MEASUREMENT;
+    } else if (!startMeasurement()) {
         LOG_ERROR("%s: Failed to start periodic measurement", sensorName);
         return false;
     }
