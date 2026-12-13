@@ -33,6 +33,7 @@ class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
     bool setAmbientPressure(uint32_t ambientPressure);
     bool factoryReset();
     bool setPowerMode(bool _lowPower);
+    bool keepRunningMeasurement();
     bool startMeasurement();
     bool stopMeasurement();
 

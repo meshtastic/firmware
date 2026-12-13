@@ -28,6 +28,12 @@ bool SCD4XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     // From SCD4X library
     delay(30);
 
+    if (keepRunningMeasurement()) {
+        status = 1;
+        initI2CSensor();
+        return true;
+    }
+
     // Stop periodic measurement
     if (!stopMeasurement()) {
         return false;
@@ -160,6 +166,22 @@ bool SCD4XSensor::performFRC(uint32_t targetCO2)
 
     LOG_INFO("%s: FRC done. Correction output: %u", sensorName, (uint16_t)(frcCorr - 0x8000));
 
+    return true;
+}
+
+bool SCD4XSensor::keepRunningMeasurement()
+{
+    // Still measuring from before a reboot or deep sleep: keep it, so its readings carry on without a restart and the
+    // ~35 s wait for the first one. Periodic mode refuses idle-only commands such as getSerialNumber()
+    uint64_t serialNumber = 0;
+    if (scd4x.getSerialNumber(serialNumber) == SCD4X_NO_ERROR)
+        return false;
+    bool dataReady = false;
+    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR)
+        return false;
+    LOG_INFO("%s: kept measuring", sensorName);
+    state = SCD4X_MEASUREMENT;
+    co2MeasureStarted = millis() - SCD4X_WARMUP_MS; // already past its first reading
     return true;
 }
 
