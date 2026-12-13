@@ -13,6 +13,7 @@
 #include "graphics/ScreenMirror.h"
 #include "input/InputBroker.h"
 #include "meshUtils.h"
+#include "modules/GeofenceModule.h"
 #include <ErriezCRC32.h>
 #include <FSCommon.h>
 #include <Throttle.h>
@@ -608,6 +609,12 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         nodeDB->setLocalPosition(r->set_fixed_position);
         config.position.fixed_position = true;
         saveChanges(SEGMENT_NODEDATABASE | SEGMENT_CONFIG, false);
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+        // The position just moved without a GPS fix or a phone update, so neither hook ran. Resolve the zones before
+        // the send below, or a fixed position dropped inside one goes out at the old clamp.
+        if (geofenceModule)
+            geofenceModule->reevaluateOurPosition();
+#endif
 #if !MESHTASTIC_EXCLUDE_GPS
         if (gps != nullptr)
             gps->enable();

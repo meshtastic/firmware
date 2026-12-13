@@ -89,7 +89,7 @@ void test_packet_without_rx_time_still_expires()
     packet.rx_time = 300; // uptime seconds, not an epoch
 
     waypointStore.clearAllWaypoints();
-    TEST_ASSERT_TRUE(waypointStore.addFromPacket(packet, false));
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(packet, false) == WaypointIngest::Applied);
     TEST_ASSERT_NULL(waypointStore.findWaypoint(wp.id));
     waypointStore.clearAllWaypoints();
 }

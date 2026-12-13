@@ -11,7 +11,9 @@
 #include "concurrency/LockGuard.h"
 #include "gps/RTC.h"
 #include "meshUtils.h"
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <pb_decode.h>
 #include <pb_encode.h>
 
@@ -183,22 +185,31 @@ void WaypointStore::addStoredWaypoint(const StoredWaypoint &entry)
     removeWaypointById(entry.waypoint.id);
 
     waypoints.push_front(entry);
-    while (waypoints.size() > WAYPOINT_HISTORY_LIMIT)
-        waypoints.pop_back();
+    while (waypoints.size() > WAYPOINT_HISTORY_LIMIT) {
+        // Mesh traffic must not be able to evict a privacy zone: ten remote waypoints would otherwise lift one without
+        // knowing anything about it. Drop the oldest ordinary waypoint, and fall back to the oldest of all only when
+        // every one of them is a zone of ours.
+        auto victim =
+            std::find_if(waypoints.rbegin(), waypoints.rend(), [](const StoredWaypoint &e) { return !e.waypoint.local_only; });
+        if (victim == waypoints.rend())
+            waypoints.pop_back();
+        else
+            waypoints.erase(std::next(victim).base());
+    }
 }
 
-bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored)
+WaypointIngest WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored)
 {
     StoredWaypoint entry;
     if (!decodeWaypointPayload(packet.decoded.payload.bytes, packet.decoded.payload.size, entry.waypoint))
-        return false;
+        return WaypointIngest::Malformed;
 
     const StoredWaypoint *existing = findWaypoint(entry.waypoint.id);
     // A local-only waypoint is ours alone (remote packets can never set the flag, see below). A packet off the mesh with
     // its id, an edit or a deletion, must not touch it: that would let anyone who knows the id lift a privacy zone.
     if (!locallyAuthored && existing && existing->waypoint.local_only) {
         LOG_WARN("Ignore waypoint 0x%08x from 0x%08x: it matches a local-only waypoint", entry.waypoint.id, getFrom(&packet));
-        return true;
+        return WaypointIngest::Ignored;
     }
     entry.notificationPreferences = mergeNotificationPreferences(
         locallyAuthored, existing != nullptr, existing ? existing->notificationPreferences : 0, entry.waypoint);
@@ -225,12 +236,12 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
             if (storedEntry.waypoint.id != entry.waypoint.id)
                 continue;
             if (storedEntry.waypoint.locked_to != 0 && storedEntry.waypoint.locked_to != entry.creatorNodeNum)
-                return true; // Packet handled, but the deletion is not honored
+                return WaypointIngest::Ignored; // Packet handled, but the deletion is not honored
             break;
         }
 
         removeWaypoint(entry.waypoint.id);
-        return true;
+        return WaypointIngest::Applied;
     }
 
     addStoredWaypoint(entry);
@@ -240,7 +251,7 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
 #endif
     notifyChanged();
 
-    return true;
+    return WaypointIngest::Applied;
 }
 
 bool WaypointStore::purgeExpired(uint32_t now)

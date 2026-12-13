@@ -168,26 +168,34 @@ void GeofenceModule::evaluateOurPosition(int32_t ptLat_i, int32_t ptLon_i, bool 
     const uint32_t margin = current != POSITION_PRIVACY_CLAMP_NONE ? PRIVACY_ZONE_EXIT_MARGIN_M : 0;
     const uint32_t matched =
         resolvePrivacyPrecision(waypointStore.getWaypoints(), nodeDB->getNodeNum(), ptLat_i, ptLon_i, haveFix, margin);
-    applyPrivacyClamp(nextPrivacyClamp(current, matched, nowMs, privacyLoosening, privacyLooseningSinceMs));
+    applyPrivacyClamp(nextPrivacyClamp(current, matched, nowMs, privacyDwell));
 }
 
-uint32_t GeofenceModule::nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, bool &loosening,
-                                          uint32_t &looseningSinceMs)
+void GeofenceModule::reevaluateOurPosition()
+{
+    evaluateOurPosition(localPosition.latitude_i, localPosition.longitude_i, nodeDB->hasLocalPositionSinceBoot(),
+                        Time::stampMillis());
+}
+
+uint32_t GeofenceModule::nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, PrivacyDwell &dwell)
 {
     // Same or tighter: apply at once, and any exit under way is over.
     if (matched <= current) {
-        loosening = false;
+        dwell.pending = false;
         return matched;
     }
-    // Looser: the dwell counts from the first fix that called for it, not from the last one inside, so a fix after a
-    // long gap can't end it the moment we are seen outside.
-    if (!loosening) {
-        loosening = true;
-        looseningSinceMs = nowMs;
+    // Looser: the dwell counts from the first fix that called for this value, not from the last one inside, so a fix
+    // after a long gap can't end it the moment we are seen outside. A different looser value starts its own dwell --
+    // leaving a precision 0 zone inside a precision 13 zone and then leaving that one too must wait out the second
+    // exit, not finish the first one's timer.
+    if (!dwell.pending || dwell.to != matched) {
+        dwell.pending = true;
+        dwell.to = matched;
+        dwell.sinceMs = nowMs;
     }
-    if (nowMs - looseningSinceMs < PRIVACY_ZONE_EXIT_DWELL_MS)
+    if (nowMs - dwell.sinceMs < PRIVACY_ZONE_EXIT_DWELL_MS)
         return current;
-    loosening = false;
+    dwell.pending = false;
     return matched;
 }
 
@@ -197,7 +205,7 @@ int GeofenceModule::onWaypointStoreChanged(const WaypointStore *)
     crossingInside.reset();
     // Zones may have just loaded from flash or changed under us. Re-resolve with whatever fix we have; before the first
     // fix of the boot this fails closed, so a node that wakes up at home does not announce it.
-    evaluateOurPosition(localPosition.latitude_i, localPosition.longitude_i, nodeDB->hasLocalPositionSinceBoot(), millis());
+    reevaluateOurPosition();
     return 0;
 }
 

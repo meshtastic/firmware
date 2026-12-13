@@ -52,10 +52,20 @@ class GeofenceModule : public Observable<const GeofenceNotificationEvent *>
     // Re-resolves our own position against the privacy zones and publishes the clamp every send path reads.
     void evaluateOurPosition(int32_t ptLat_i, int32_t ptLon_i, bool haveFix, uint32_t nowMs);
 
+    // A looser clamp waiting out the exit dwell: which one, and since when it was first called for.
+    struct PrivacyDwell {
+        bool pending = false;
+        uint32_t to = 0;
+        uint32_t sinceMs = 0;
+    };
+
     // The clamp to hold given the current one and the one the latest fix calls for. Tighter applies at once; looser only
-    // after it has been called for continuously for the exit dwell, timed from the first fix that called for it.
-    static uint32_t nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, bool &loosening,
-                                     uint32_t &looseningSinceMs);
+    // after that same value has been called for continuously for the exit dwell. Each looser value gets its own dwell, so
+    // leaving a zone inside a zone cannot have the outer exit ride the inner one's timer.
+    static uint32_t nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, PrivacyDwell &dwell);
+
+    // Re-resolve the clamp from localPosition, for the paths that move us without a GPS fix or a phone position.
+    void reevaluateOurPosition();
 
     // Box-only geofences do not require a waypoint center because their corners are absolute.
     static bool shouldTrack(const meshtastic_Waypoint &wp, uint8_t notificationPreferences, uint32_t now);
@@ -90,9 +100,7 @@ class GeofenceModule : public Observable<const GeofenceNotificationEvent *>
 
     void applyPrivacyClamp(uint32_t precisionBits);
 
-    // Exit dwell: whether a looser clamp is being called for, and since when.
-    bool privacyLoosening = false;
-    uint32_t privacyLooseningSinceMs = 0;
+    PrivacyDwell privacyDwell;
     CallbackObserver<GeofenceModule, const WaypointStore *> waypointStoreObserver =
         CallbackObserver<GeofenceModule, const WaypointStore *>(this, &GeofenceModule::onWaypointStoreChanged);
 };

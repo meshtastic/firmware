@@ -283,13 +283,13 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket(uint32_t atPrecision)
     // localPosition, not from p above, so a privacy zone is applied here to a copy. Channel precision has never applied
     // to TAK and still doesn't.
     if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
-        const uint32_t clamp = getPositionPrivacyClamp();
-        if (clamp == 0)
+        const uint32_t privacyClamp = getPositionPrivacyClamp();
+        if (privacyClamp == 0)
             return nullptr;
         meshtastic_Position takPosition = meshtastic_Position_init_default;
         takPosition.latitude_i = localPosition.latitude_i;
         takPosition.longitude_i = localPosition.longitude_i;
-        applyPositionPrecision(takPosition, std::min<uint32_t>(32, clamp));
+        applyPositionPrecision(takPosition, std::min<uint32_t>(32, privacyClamp));
         return allocAtakPli(takPosition.latitude_i, takPosition.longitude_i);
     }
 #endif
@@ -658,13 +658,21 @@ int32_t PositionModule::runOnce()
 
 void PositionModule::sendLostAndFoundText()
 {
+    // The position packet that precedes this text already honors a privacy zone, so the text has to as well -- otherwise
+    // the beacon spells out in plain language exactly what the zone just withheld.
+    const uint32_t privacyClamp = getPositionPrivacyClamp();
+    if (privacyClamp == 0)
+        return;
+    const uint32_t textPrecision = std::min<uint32_t>(32, privacyClamp);
+
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
         return;
     p->to = NODENUM_BROADCAST;
     char message[128];
-    int written = snprintf(message, sizeof(message), "🚨I'm lost! Lat / Lon: %f, %f\a", (lastGpsLatitude * 1e-7),
-                           (lastGpsLongitude * 1e-7));
+    int written = snprintf(message, sizeof(message), "🚨I'm lost! Lat / Lon: %f, %f\a",
+                           (truncateCoordinate(lastGpsLatitude, textPrecision) * 1e-7),
+                           (truncateCoordinate(lastGpsLongitude, textPrecision) * 1e-7));
     p->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
     p->want_ack = false;
     if (written < 0) {
@@ -781,8 +789,7 @@ void PositionModule::handleNewPosition()
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
     // Our own GPS moving is the main way we cross a privacy zone, so re-resolve the clamp before anything sends.
     if (geofenceModule)
-        geofenceModule->evaluateOurPosition(localPosition.latitude_i, localPosition.longitude_i,
-                                            nodeDB->hasLocalPositionSinceBoot(), Time::stampMillis());
+        geofenceModule->reevaluateOurPosition();
 #endif
     // We limit our GPS broadcasts to a max rate
     if (nodeDB->hasValidPosition(node2)) {
