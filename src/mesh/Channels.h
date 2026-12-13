@@ -81,7 +81,7 @@ class Channels
      *
      * @return false if the channel hash or channel is invalid
      */
-    bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash);
+    bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, bool quiet = false);
 
     /** Given a channel index setup crypto for encoding that channel (or the primary channel if that channel is unsecured)
      *

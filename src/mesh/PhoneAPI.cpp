@@ -20,6 +20,7 @@
 #include "PowerFSM.h"
 #include "RadioInterface.h"
 #include "Router.h"
+#include "RxReports.h"
 #include "SPILock.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
@@ -342,6 +343,7 @@ void PhoneAPI::handleStartConfig()
     if (!isConnected()) {
         onConnectionChanged(true);
         observe(&service->fromNumChanged);
+        observe(&rxReports.ready);
 #ifdef FSCom
         observe(&xModem.packetReady);
 #endif
@@ -449,6 +451,7 @@ void PhoneAPI::close()
         state = STATE_SEND_NOTHING;
         resetReadIndex();
         unobserve(&service->fromNumChanged);
+        unobserve(&rxReports.ready);
 #ifdef FSCom
         unobserve(&xModem.packetReady);
 #endif
@@ -493,6 +496,8 @@ void PhoneAPI::close()
         }
 #endif
     }
+    rxReports.release(this); // a subscription ends with its connection
+    rxSubAnswerPending = false;
 #if HAS_SCREEN_MIRROR
     releaseMirror();
 #endif
@@ -547,6 +552,8 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
         case meshtastic_ToRadio_want_config_id_tag:
             config_nonce = toRadioScratch.want_config_id;
             LOG_INFO("Client wants config, nonce=%u", config_nonce);
+            rxReports.release(this); // a config request starts a new client, which subscribes for itself
+            rxSubAnswerPending = false;
             handleStartConfig();
             break;
         case meshtastic_ToRadio_disconnect_tag:
@@ -580,6 +587,28 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             }
             break;
 #endif
+        case meshtastic_ToRadio_rx_report_subscription_tag: {
+            if (state == STATE_SEND_NOTHING) {
+                LOG_WARN("Rx report sub before want_config"); // no connection yet to answer on or end with
+                break;
+            }
+            meshtastic_RxReportSubscription granted = meshtastic_RxReportSubscription_init_zero;
+            bool allowed = true;
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            allowed = getAdminAuthorized();
+            if (!allowed)
+                LOG_INFO("Lockdown: drop rx report sub");
+#endif
+            if (allowed && rxReports.subscribe(this, toRadioScratch.rx_report_subscription))
+                granted = toRadioScratch.rx_report_subscription;
+            else if (allowed)
+                LOG_WARN("Rx report sub refused"); // every client slot is taken, or built without them
+            rxSubAnswer = granted;                 // the client learns what is in effect, refusals included
+            rxSubAnswerPending = true;
+            if (state == STATE_SEND_PACKETS)
+                onNowHasData(0);
+            break;
+        }
         case meshtastic_ToRadio_heartbeat_tag:
             // nonce==1 is a special "nodeinfo ping" trigger: force a fresh
             // NodeInfo broadcast on the 60-second shorterTimeout path so
@@ -1167,6 +1196,17 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
                 fromRadioScratch.packet = *packetForPhone;
                 releasePhonePacket();
             }
+        } else if (rxSubAnswerPending) {
+            fromRadioScratch.which_payload_variant = meshtastic_FromRadio_rx_report_subscription_tag;
+            fromRadioScratch.rx_report_subscription = rxSubAnswer;
+            rxSubAnswerPending = false;
+        } else if (rxReports.hasFor(this)) {
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            if (!getAdminAuthorized())
+                rxReports.release(this); // lockdown came on after it subscribed
+            else
+#endif
+                rxReports.nextFor(this, fromRadioScratch);
         } else if (replayPending()) {
             // No live packet pending - feed the phone one cached satellite-DB packet.
             // popReplayPacket advances through positions->telemetry->environment->status,
@@ -1831,7 +1871,7 @@ bool PhoneAPI::available()
         if (!packetForPhone)
             packetForPhone = service->getForPhone();
         hasPacket = !!packetForPhone;
-        if (hasPacket)
+        if (hasPacket || rxSubAnswerPending || rxReports.hasFor(this))
             return true;
         // Trailing replay drain - feeds cached satellite-DB packets alongside
         // (lower priority than) live traffic.
@@ -2171,6 +2211,13 @@ int PhoneAPI::onNotify(uint32_t newValue)
         return timeout ? -1 : 0;
     }
 #endif
+
+    // a receive report wakes only the connections that subscribed, and never moves FromNum
+    if (newValue == RxReportStream::WAKE) {
+        if (state == STATE_SEND_PACKETS && rxReports.hasFor(this))
+            onNowHasData(0);
+        return timeout ? -1 : 0;
+    }
 
     if (state == STATE_SEND_PACKETS) {
         // Consumed by every connected client in this one notify pass, so no per-connection bookkeeping.

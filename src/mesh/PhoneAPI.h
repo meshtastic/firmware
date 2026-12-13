@@ -140,6 +140,9 @@ class PhoneAPI
     size_t replayEnvironmentIndex = 0;
     size_t replayStatusIndex = 0;
     ReplayPhase replayPhase = REPLAY_PHASE_IDLE; // armed by sendConfigComplete() for full/default sync
+    // The answer to the client's last rx_report_subscription, sent once config is done.
+    meshtastic_RxReportSubscription rxSubAnswer = meshtastic_RxReportSubscription_init_zero;
+    bool rxSubAnswerPending = false;
 
     meshtastic_ToRadio toRadioScratch = {
         0}; // this is a static scratch object, any data must be copied elsewhere before returning

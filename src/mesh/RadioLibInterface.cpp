@@ -3,6 +3,7 @@
 #include "NodeDB.h"
 #include "PowerMon.h"
 #include "RadioTxHook.h"
+#include "RxReports.h"
 #include "SPILock.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
@@ -946,7 +947,14 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         return;
     }
 
-    rxCapturedHeader = captured; // null on the thread path, where the chip still holds this frame's status
+    // Read once, here on the thread path where the chip still holds this frame's status, for the timing and MeshMap
+    CapturedRxInfo chipHeader = {};
+    if (!captured) {
+        RadioSequence seq(this);
+        chipHeader.headerInfoValid = readRxHeaderInfo(chipHeader.rxCR, chipHeader.hasCRC);
+    }
+    const CapturedRxInfo &rxHeader = captured ? *captured : chipHeader;
+    rxCapturedHeader = &rxHeader;
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
 
@@ -1054,6 +1062,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
             airTime->logAirtime(RX_LOG, rxMsec);
 
+            rxReports.noteLoraRx(mp, rxHeader.headerInfoValid ? loraCodingRateDenominator(rxHeader.rxCR) : 0, rxMsec);
             deliverToReceiver(mp);
         }
     }
