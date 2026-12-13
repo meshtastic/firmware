@@ -5062,6 +5062,8 @@ bool NodeDB::createNewIdentity()
     }
 
     myNodeInfo.my_node_num = newNodeNum;
+    // Our last NodeInfo went out under the old number, so it must not hold back the one announcing the new number.
+    TransmitHistory::getInstance()->forget(meshtastic_PortNum_NODEINFO_APP);
 
     // The number has moved, so the caller must persist it whatever happens next. Returning false here
     // would leave the new key saved against the old number, which is the break this exists to prevent.
