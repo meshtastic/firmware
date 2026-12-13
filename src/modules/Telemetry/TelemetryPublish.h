@@ -6,12 +6,19 @@
 #include "TelemetryScheduler.h"
 #include "mesh/Channels.h"
 
-/// Bytes a batch may take so the frame fits on air (header, Data fields, AEAD tag on the primary channel)
+/// Bytes a batch may take so the frame fits on air: header, Data fields, and the AEAD tag on the primary channel,
+/// or the signature Router::perhapsEncode() adds to a broadcast when the policy signs (it skips one that won't fit)
 inline size_t telemetryBatchBudget()
 {
     constexpr size_t DATA_FIELDS_BYTES = 10; // portnum, payload tag and length, bitfield
-    const size_t aead = channels.isAEADEnabled(channels.getPrimaryIndex()) ? MESHTASTIC_AEAD_OVERHEAD : 0;
-    const size_t frame = MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - DATA_FIELDS_BYTES - aead;
+    const bool aeadChannel = channels.isAEADEnabled(channels.getPrimaryIndex());
+    size_t overhead = aeadChannel ? MESHTASTIC_AEAD_OVERHEAD : 0;
+#if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
+    if (!aeadChannel && config.security.packet_signature_policy !=
+                            meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE)
+        overhead = 2 + sizeof(meshtastic_Data_xeddsa_signature_t::bytes); // field tag and length, signature
+#endif
+    const size_t frame = MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - DATA_FIELDS_BYTES - overhead;
     return frame < meshtastic_Constants_DATA_PAYLOAD_LEN ? frame : meshtastic_Constants_DATA_PAYLOAD_LEN;
 }
 
