@@ -70,7 +70,9 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         c.publishOnReads = isPowerSavingSensor();
         // A SENSOR batches only when its read interval is set and shorter than the mesh interval;
         // otherwise each reading goes out alone as Telemetry, which every client understands.
+#if !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
         c.batchReadings = readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;
+#endif
         return c;
     }
 
@@ -83,6 +85,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 
     void updateAutofit()
     {
+#if !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
         const TelemetryCadence c = configuredCadence();
         const uint32_t fitted = autofitTelemetryReadMs(*history, c);
         if (fitted == fitReadMs)
@@ -93,6 +96,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         else
             LOG_INFO("%s: readings fit the mesh packet again, read every %us", Derived::TAG, (unsigned)(c.readMs / 1000));
         fitReadMs = fitted;
+#endif
     }
 
     uint32_t lastMeshMs() const
@@ -276,6 +280,9 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 
     bool sendBufferedTelemetry()
     {
+#if MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+        return false;
+#else
         if (sendTelemetryBatch(*history, self().allocDataPacket()) == 0)
             return false;
         // The batch is not copied to the client. Its newest reading goes to the phone queue as plain Telemetry, for the
@@ -284,6 +291,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
         notifySleepAfterSend();
         return true;
+#endif
     }
 
     bool screenShowsModule()
