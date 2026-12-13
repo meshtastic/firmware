@@ -106,9 +106,13 @@ class BaseTelemetryModule
             return true;
         LOG_ERROR("%s history: store refused a reading, continue in RAM", tag);
         auto *ram = new (std::nothrow) RamTelemetryStore<T>(ramSlots);
-        if (!ram)
+        if (!ram || ram->capacity() == 0) {
+            delete ram; // no room for readings: keep what the old store can still give
             return false;
-        LOG_INFO("%s history: %u readings kept", tag, (unsigned)copyTelemetryReadings(*store, *ram));
+        }
+        const uint16_t kept = copyTelemetryReadings(*store, *ram);
+        LOG_INFO("%s history: %u readings kept", tag, (unsigned)kept);
+        (void)kept;
         store.reset(ram);
         return store->push(metrics, time, deltaSecs);
     }

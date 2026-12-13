@@ -255,10 +255,10 @@ bool EnvironmentTelemetryModule::refreshLocalMeasurementPacket()
 {
     // The scheduled reading: reading the sensors here would double every read and wake sleeping sensors.
     // A screen-only module has no sensors (i2cScanFinished adds none), so it shows only mesh readings.
-    if (!hasLatest)
+    if (!hasLatest || !measurementEnabled())
         return false;
 
-    meshtastic_MeshPacket *localPacket = allocDataProtobuf(latest);
+    meshtastic_MeshPacket *localPacket = allocLatestPacket(latest);
     if (localPacket == nullptr) {
         return false;
     }

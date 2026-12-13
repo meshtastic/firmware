@@ -32,9 +32,8 @@ inline bool telemetryMqttUplinkConfigured()
 #endif
 }
 
-/// Bytes a batch may take so the whole frame fits on air: LoRa header, the Data fields around the
-/// payload, and the AEAD tag when the primary channel uses it. The direct MQTT uplink keeps the same
-/// limit, so a batch it publishes could also have gone over the mesh.
+/// Bytes a batch may take so the frame fits on air (header, Data fields, AEAD tag on the primary channel).
+/// The direct MQTT uplink keeps the same limit, so its batches could also go over the mesh.
 inline size_t telemetryBatchBudget()
 {
     constexpr size_t DATA_FIELDS_BYTES = 10; // portnum, payload tag and length, bitfield
@@ -43,8 +42,7 @@ inline size_t telemetryBatchBudget()
     return frame < meshtastic_Constants_DATA_PAYLOAD_LEN ? frame : meshtastic_Constants_DATA_PAYLOAD_LEN;
 }
 
-/// Send the readings target has not had yet as one TelemetryRecordHistory, taking ownership of p.
-/// They are marked only once the mesh queue or the broker has taken the packet.
+/// Send the readings target has not had as one TelemetryRecordHistory (owns p), marked once taken.
 /// @return readings sent, 0 if none
 template <typename T>
 uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, TelemetryPublishChannel target)
@@ -105,9 +103,7 @@ template <typename T> uint32_t autofitTelemetryReadMs(TelemetryStore<T> &store, 
     return readMs > configured.readMs ? readMs : 0;
 }
 
-/// Publish the readings the broker has not had yet one by one as Telemetry, oldest first, the way a
-/// SENSOR that does not batch sends them over the mesh. alloc(const meshtastic_Telemetry &) returns a
-/// packet for one reading. Stops at the first one the broker does not take.
+/// Publish the readings the broker has not had one by one as Telemetry, oldest first, until one is refused.
 /// @return readings published
 template <typename T, typename Alloc> uint16_t publishTelemetryReadings(TelemetryStore<T> &store, Alloc alloc)
 {

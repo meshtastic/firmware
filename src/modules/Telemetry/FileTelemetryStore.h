@@ -33,10 +33,8 @@ class FileTelemetryStore : public TelemetryStore<T>
         uint16_t slots;
     };
 
-    // Not packed: T holds floats and unaligned access faults. Drift is caught by hdr.recordSize.
-    // seq orders the ring and doubles as the occupied flag, so it is never handed out as 0. It is
-    // repeated at the tail because a short or interrupted write lands the new head over a stale
-    // tail, which is the one corruption a single-record store can actually see.
+    // Not packed: unaligned floats fault. seq orders the ring (0 = empty slot); its copy at the tail
+    // catches a torn write, which lands a new head over a stale tail.
     struct Record {
         uint32_t seq;
         uint32_t time;
@@ -53,9 +51,8 @@ class FileTelemetryStore : public TelemetryStore<T>
     Header hdr = {};
     bool usable = false;
 
-    // Derived from the records on open, never persisted on its own. A ring whose order lives in the
-    // header needs that header committed after every push, and a push that overwrote the oldest slot
-    // has nothing to roll back to if the commit fails.
+    // Derived from the records on open, never persisted: a header committed per push could not
+    // roll back a push that overwrote the oldest slot.
     uint16_t head = 0;
     uint16_t count = 0;
     uint32_t lastSeq = 0;

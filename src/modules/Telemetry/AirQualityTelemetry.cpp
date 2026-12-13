@@ -493,7 +493,7 @@ void AirQualityTelemetryModule::logTelemetry(const meshtastic_Telemetry &m)
 
 void AirQualityTelemetryModule::rememberForScreen(const meshtastic_Telemetry &m)
 {
-    meshtastic_MeshPacket *p = allocDataProtobuf(m);
+    meshtastic_MeshPacket *p = allocLatestPacket(m);
     if (!p)
         return;
     if (lastMeasurementPacket != nullptr)

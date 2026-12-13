@@ -17,6 +17,8 @@ template <typename Sensors> uint32_t sensorWakeLeadMs(Sensors &sensors)
     return lead;
 }
 
+#define TELEMETRY_SENSOR_WAKE_RETRIES 3
+
 /// Wake each sleeping sensor once its warm-up no longer fits before the read.
 /// @return ms until the next wake-up or the read; when the read is due, ms until the slowest sensor
 /// is ready, 0 = read now.
@@ -51,6 +53,13 @@ template <typename Sensors> uint32_t prepareSensorsForRead(Sensors &sensors, uin
             LOG_DEBUG("Re-waking %s after it went idle", sensor->sensorName);
             sensor->wakeUp();
             pending = sensor->pendingForReadyMs();
+        }
+        if (sensor->isActive()) {
+            sensor->failedWakes = 0;
+        } else if (msUntilRead == 0 && sensor->failedWakes < TELEMETRY_SENSOR_WAKE_RETRIES) {
+            // Did not start: try again shortly rather than read a stopped sensor; a few times, so others still get read
+            sensor->failedWakes++;
+            pending = sensor->wakeUpTimeMs() > 1000 ? sensor->wakeUpTimeMs() : 1000;
         }
         if (pending > 0 && (uint32_t)pending > pendingMs)
             pendingMs = pending;

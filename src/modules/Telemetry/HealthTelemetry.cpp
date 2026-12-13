@@ -69,7 +69,7 @@ std::forward_list<TelemetrySensor *> &HealthTelemetryModule::sensorList()
 
 void HealthTelemetryModule::onNewLatest(const meshtastic_Telemetry &m, bool)
 {
-    meshtastic_MeshPacket *p = allocDataProtobuf(m);
+    meshtastic_MeshPacket *p = allocLatestPacket(m);
     if (!p)
         return;
     if (lastMeasurementPacket != nullptr)

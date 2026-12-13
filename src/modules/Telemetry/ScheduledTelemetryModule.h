@@ -22,27 +22,8 @@
 #include <memory>
 #include <new>
 
-/**
- * The scheduled read, store and publish shared by the telemetry modules: a read grid that stores readings, mesh
- * publishes (single or batched), the MQTT uplink, the phone copy and the shared deep sleep.
- *
- * Derived supplies (and befriends this class for them):
- *   static constexpr const char *TAG;                        log prefix
- *   static constexpr uint16_t TX_HISTORY_KEY;                TransmitHistory key
- *   static constexpr TelemetrySleepSlot SLEEP_SLOT;
- *   uint32_t meshIntervalSecs() const;                       configured mesh interval, 0 = default
- *   uint32_t readIntervalSecs() const;                       configured read interval, 0 = unset
- *   uint32_t phoneIntervalSecs() const;                      compile-time override (userPrefs), 0 = default
- *   bool measurementEnabled() const;
- *   TelemetryStore<TMetrics> *makePersistentStore();         a usable file store, else nullptr (RAM)
- *   uint16_t historySlots() const;
- *   bool readSensors(meshtastic_Telemetry *m);
- *   void logTelemetry(const meshtastic_Telemetry &m);
- *   void onNewLatest(const meshtastic_Telemetry &m, bool seeded);   screen hook
- *   std::forward_list<TelemetrySensor *> &sensorList();      this module's sensors (defined in its .cpp)
- *   static TMetrics metricsOf(const meshtastic_Telemetry &m);
- *   allocDataProtobuf() / allocDataPacket() from ProtobufModule
- */
+/// Scheduled read, store and publish shared by the telemetry modules. Derived supplies the hooks called via
+/// self() (TAG, intervals, store, readSensors, onNewLatest, sensorList...) and befriends this class for them.
 template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : public BaseTelemetryModule
 {
   public:
@@ -61,6 +42,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     uint32_t fitReadMs = 0;                                       // autofit read interval, 0 = the configured one fits
     meshtastic_Telemetry latest = meshtastic_Telemetry_init_zero; // newest valid read, stored or not
     bool hasLatest = false;
+    bool latestSeeded = false; // latest came from history, not from a read this boot
     bool warmingUp = false;
     bool measuring = false; // initialised with sensors to read, so it takes part in the shared sleep
     bool firstTime = true;
@@ -73,9 +55,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         TelemetryCadence c;
         c.meshMs = Default::getConfiguredOrDefaultMsScaled(meshSecs, default_telemetry_broadcast_interval_secs,
                                                            self().numOnlineNodes, TrafficType::TELEMETRY);
-        // Unset: read as often as the mesh publishes, as before the read interval existed. That is the scaled mesh
-        // interval, so a regional throttle or a busy mesh slows the reads too.
-        // Readings kept in RAM die in deep sleep: read at the publishes then, as if no read interval were set
+        // Unset, or readings in RAM that die in deep sleep: read at the (scaled) mesh interval
         const bool keepsReadings = !isPowerSavingSensor() || (history && history->persistent());
         const uint32_t readSecs = keepsReadings ? self().readIntervalSecs() : 0;
         c.readMs = readSecs ? Default::getConfiguredOrDefaultMs(
@@ -91,9 +71,8 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         c.mqttMs = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && moduleConfig.mqtt.telemetry_uplink_enabled
                        ? (c.publishOnReads ? c.meshMs : c.readMs)
                        : 0;
-        // A SENSOR batches only when it reads more often than it publishes; otherwise each reading goes out
-        // on its own as Telemetry, which every client and node already understands. Only with a read interval set:
-        // a scaled mesh interval alone never switches a node to batches.
+        // A SENSOR batches only when its read interval is set and shorter than the mesh interval;
+        // otherwise each reading goes out alone as Telemetry, which every client understands.
         c.batchReadings = readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;
         return c;
     }
@@ -175,7 +154,25 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             return;
         latest = toTelemetry(reading);
         hasLatest = true;
+        latestSeeded = true;
         self().onNewLatest(latest, true);
+    }
+
+    static bool meshAirtimeAllowed()
+    {
+        return airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
+               airTime->isTxAllowedAirUtil();
+    }
+
+    /// A packet of the latest reading for the screen, aged from its capture when it came from history
+    meshtastic_MeshPacket *allocLatestPacket(const meshtastic_Telemetry &m)
+    {
+        meshtastic_MeshPacket *p = self().allocDataProtobuf(m);
+        if (p && latestSeeded) {
+            p->rx_time = m.time;
+            p->has_rx_time = m.time != 0; // capture time unknown: the screen shows no age
+        }
+        return p;
     }
 
     /// First run after boot or a wake-up: restore the read grid, or start one from what was last sent
@@ -205,6 +202,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         if (valid) {
             latest = m;
             hasLatest = true;
+            latestSeeded = false;
             latestOnPhone = false;
             self().onNewLatest(m, false);
             if (stored)
@@ -219,7 +217,8 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         schedule.onRead(nowMs, onCadence, valid && stored, cadence.readMs, sharedReadAnchorMs(this));
 
         // A mesh send due in this step copies the phone, so it would get the same reading twice
-        const bool meshCopySoon = stored && schedule.meshDue(nowMs, lastMeshMs(), cadence) && !cadence.batchReadings;
+        const bool meshCopySoon =
+            stored && schedule.meshDue(nowMs, lastMeshMs(), cadence) && !cadence.batchReadings && meshAirtimeAllowed();
         if (valid && phoneConnected && !meshCopySoon && service->hasToPhoneRoomForTelemetry() &&
             sendTelemetry(NODENUM_BROADCAST, true) && stored)
             history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
@@ -262,15 +261,18 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         }
 
         LOG_INFO("%s: send packet to mesh", Derived::TAG);
-        // The copy to the phone only when it has not had this reading yet
-        const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, !phoneHasIt);
+        // The copy to the phone only when it has not had this reading yet and its queue takes it
+        const bool ccPhone = !phoneHasIt && service->hasToPhoneRoomForTelemetry();
+        const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, ccPhone);
         if (res != ERRNO_OK) {
             LOG_WARN("%s: mesh refused the reading (%d), keep it for later", Derived::TAG, res);
             return false;
         }
         history->markNewestPublished(TELEMETRY_PUBLISHED_MESH);
-        history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
-        latestOnPhone = true; // the newest stored reading is the latest one
+        if (ccPhone) {
+            history->markNewestPublished(TELEMETRY_PUBLISHED_PHONE);
+            latestOnPhone = true; // the newest stored reading is the latest one
+        }
         notifySleepAfterSend();
         return true;
     }
@@ -310,11 +312,8 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         service->sendClientNotification(notification);
     }
 
-    /**
-     * One scheduled step after the module's own checks and sensor polling: read when due, publish to mesh and MQTT,
-     * then arm the shared deep sleep or return the time to the next action.
-     * @param pollMs soonest poll a sensor asked for, UINT32_MAX for none
-     */
+    /// One scheduled step: read when due, publish to mesh and MQTT, then sleep or return ms to the next action.
+    /// @param pollMs soonest poll a sensor asked for, UINT32_MAX for none
     int32_t runSchedule(uint32_t pollMs)
     {
         const TelemetryCadence c = cadence();
@@ -339,9 +338,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         }
 
         const uint32_t lastMesh = lastMeshMs();
-        const bool meshAllowed =
-            airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
-            airTime->isTxAllowedAirUtil();
+        const bool meshAllowed = meshAirtimeAllowed();
         const bool meshDue =
             immediateSendRequested || (schedule.meshDue(nowMs, lastMesh, c) && !schedule.storedReadSoon(nowMs, c));
 
@@ -362,9 +359,8 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             }
         }
 
-        // SENSOR role: readings the broker has not had, straight to it without going on air.
-        // Unreachable broker: the readings stay pending for MQTT. Awake, that counts as an attempt so the due
-        // uplink does not spin; on reads, the next read's wake-up tries again.
+        // SENSOR role: readings the broker has not had, straight to it. Unreachable, they stay pending; the
+        // attempt still counts so an awake node does not spin, and a sleepy one retries on the next read.
         if (schedule.mqttDue(nowMs, c)) {
             if (telemetryMqttUplinkAvailable()) {
                 if (c.batchReadings)

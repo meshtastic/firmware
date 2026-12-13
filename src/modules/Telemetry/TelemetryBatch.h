@@ -11,9 +11,9 @@
 
 #ifndef TELEMETRY_MAX_READINGS_PER_MESH_PACKET
 #define TELEMETRY_MAX_READINGS_PER_MESH_PACKET 10
+#endif
 /// first_seq wraps here: 2 bytes on the wire, and a wrap takes 11 days at the shortest read interval
 #define TELEMETRY_SEQ_MODULUS 16384
-#endif
 
 static constexpr uint16_t TELEMETRY_MAX_READINGS_PER_BATCH =
     sizeof(meshtastic_TelemetryRecordHistory::readings) / sizeof(meshtastic_TelemetryRecordHistory::readings[0]);
@@ -137,8 +137,7 @@ inline uint32_t telemetryAutofitReadMs(uint32_t readMs, uint32_t meshMs, uint16_
     return fittedSecs * 1000;
 }
 
-/// Encode the oldest readings ch has not taken, up to maxReadings, dropping the newest of them until
-/// the batch fits buf. Their store indices go to indices[], which holds TELEMETRY_MAX_READINGS_PER_BATCH.
+/// Encode the oldest readings ch has not taken, up to maxReadings, shrunk to fit buf; their indices go to indices[].
 /// @return readings encoded, 0 if there were none or nothing fits
 template <typename T>
 uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel ch, uint16_t maxReadings, uint8_t *buf,
@@ -164,7 +163,10 @@ uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel 
             continue;
         }
         const bool untimed = reading.time == 0;
-        if (!(reading.publishedMask & ch)) {
+        if (reading.publishedMask & ch) {
+            if (taken > 0) // a reading sent already: a delta across it would misdate the ones before
+                break;
+        } else {
             // first_seq numbers the readings by position, so a batch stops at a gap; the rest go next time
             if (taken > 0 && (reading.seq == 0) != (firstSeq == 0))
                 break;

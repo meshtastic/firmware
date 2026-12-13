@@ -63,11 +63,14 @@ static bool isConnected = false;
 static uint32_t lastPositionUnavailableWarning = 0;
 static const uint32_t POSITION_UNAVAILABLE_WARNING_INTERVAL_MS = 15000; // 15 seconds
 
-// What a SENSOR with the direct telemetry uplink publishes itself: its batches, and its environment and
-// air quality readings when it does not batch. Device metrics and the rest still go by the channel uplink.
+// What a SENSOR with the direct telemetry uplink publishes itself: its batches, and its stored readings
+// when it does not batch. Device metrics and the rest still go by the channel uplink.
 bool isDirectlyUplinkedTelemetry(const meshtastic_Data &d)
 {
     if (!moduleConfig.mqtt.telemetry_uplink_enabled || config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR)
+        return false;
+    // The direct uplink publishes only on the primary channel (publishOwnPacket): without it, keep the channel uplink
+    if (!channels.getByIndex(channels.getPrimaryIndex()).settings.uplink_enabled)
         return false;
     // A reply to a request is not a stored reading: the requester may be listening on MQTT
     if (d.request_id != 0)
@@ -80,7 +83,9 @@ bool isDirectlyUplinkedTelemetry(const meshtastic_Data &d)
     if (!pb_decode_from_bytes(d.payload.bytes, d.payload.size, &meshtastic_Telemetry_msg, &t))
         return false;
     return t.which_variant == meshtastic_Telemetry_environment_metrics_tag ||
-           t.which_variant == meshtastic_Telemetry_air_quality_metrics_tag;
+           t.which_variant == meshtastic_Telemetry_air_quality_metrics_tag ||
+           t.which_variant == meshtastic_Telemetry_power_metrics_tag ||
+           t.which_variant == meshtastic_Telemetry_health_metrics_tag;
 }
 
 inline bool shouldDropMqttDownlink(const meshtastic_MeshPacket &packet)
