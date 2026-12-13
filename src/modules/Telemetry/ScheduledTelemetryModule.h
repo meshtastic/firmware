@@ -66,8 +66,11 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         c.phoneMs = Default::getConfiguredOrDefaultMs(
             phoneSecs ? Default::getConfiguredOrMinimumValue(phoneSecs, min_telemetry_phone_interval_secs) : 0,
             default_telemetry_phone_interval_secs);
-        // Deep sleeping: publish on the read wake-ups rather than waking for it
+        // Deep sleeping, each uplink costs a Wi-Fi join: batch it like the mesh, on the read wake-ups
         c.publishOnReads = isPowerSavingSensor();
+        c.mqttMs = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && moduleConfig.mqtt.telemetry_uplink_enabled
+                       ? (c.publishOnReads ? c.meshMs : c.readMs)
+                       : 0;
         // A SENSOR batches only when its read interval is set and shorter than the mesh interval;
         // otherwise each reading goes out alone as Telemetry, which every client understands.
         c.batchReadings = readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;
@@ -276,7 +279,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 
     bool sendBufferedTelemetry()
     {
-        if (sendTelemetryBatch(*history, self().allocDataPacket()) == 0)
+        if (sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MESH) == 0)
             return false;
         // The batch is not copied to the client. Its newest reading goes to the phone queue as plain Telemetry, for the
         // app (now or when it connects) and never on air, unless the phone already has it
@@ -309,7 +312,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         service->sendClientNotification(notification);
     }
 
-    /// One scheduled step: read when due, publish to the mesh, then sleep or return ms to the next action.
+    /// One scheduled step: read when due, publish to mesh and MQTT, then sleep or return ms to the next action.
     /// @param pollMs soonest poll a sensor asked for, UINT32_MAX for none
     int32_t runSchedule(uint32_t pollMs)
     {
@@ -353,6 +356,21 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
                 LOG_DEBUG("%s: mesh due, %s, retry later", Derived::TAG, meshAllowed ? "nothing new to send" : "airtime limit");
                 schedule.onMeshSkipped(nowMs,
                                        meshAllowed ? schedule.meshRetryWhenEmpty(nowMs, c) : TelemetryScheduler::MESH_RETRY_MS);
+            }
+        }
+
+        // SENSOR role: readings the broker has not had, straight to it. Unreachable, they stay pending; the
+        // attempt still counts so an awake node does not spin, and a sleepy one retries on the next read.
+        if (schedule.mqttDue(nowMs, c)) {
+            if (telemetryMqttUplinkAvailable()) {
+                if (c.batchReadings)
+                    sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT);
+                else
+                    publishTelemetryReadings(*history,
+                                             [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
+                schedule.onMqttPublished(nowMs);
+            } else if (!c.publishOnReads) {
+                schedule.onMqttPublished(nowMs);
             }
         }
 

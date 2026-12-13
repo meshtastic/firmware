@@ -59,10 +59,10 @@ static void checkStoreContract(TelemetryStore<uint32_t> &s, const char *backend)
     TEST_ASSERT_TRUE_MESSAGE(s.at(1, r), backend);
     TEST_ASSERT_FALSE_MESSAGE(r.publishedMask & TELEMETRY_PUBLISHED_MESH, backend);
 
-    // The phone is an independent consumer.
-    s.markPublished(1, TELEMETRY_PUBLISHED_PHONE);
+    // The direct uplink is a third, independent consumer.
+    s.markPublished(1, TELEMETRY_PUBLISHED_MQTT);
     TEST_ASSERT_TRUE_MESSAGE(s.at(1, r), backend);
-    TEST_ASSERT_TRUE_MESSAGE(r.publishedMask & TELEMETRY_PUBLISHED_PHONE, backend);
+    TEST_ASSERT_TRUE_MESSAGE(r.publishedMask & TELEMETRY_PUBLISHED_MQTT, backend);
     TEST_ASSERT_FALSE_MESSAGE(r.publishedMask & TELEMETRY_PUBLISHED_MESH, backend);
     TEST_ASSERT_TRUE_MESSAGE(s.hasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), backend);
 

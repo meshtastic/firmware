@@ -4,13 +4,14 @@
 #include <stdint.h>
 
 /// Cadences of one telemetry module, in ms. readMs paces stored readings, phoneMs paces reads while a
-/// client is connected, meshMs paces what goes on air.
-/// publishOnReads: the mesh goes out only in a read's wake-up, so a deep-sleeping node does not wake for it.
+/// client is connected, meshMs paces what goes on air, mqttMs the direct uplink (0 = off).
+/// publishOnReads: mesh and mqtt go out only in a read's wake-up, so a deep-sleeping node does not wake for them.
 /// batchReadings: several readings per publish, sent as one TelemetryRecordHistory instead of the newest alone.
 struct TelemetryCadence {
     uint32_t readMs;
     uint32_t phoneMs;
     uint32_t meshMs;
+    uint32_t mqttMs;
     bool publishOnReads = false;
     bool batchReadings = false;
 };
@@ -30,9 +31,10 @@ inline void applyTelemetryAutofit(TelemetryCadence &c, uint32_t fitReadMs)
 class TelemetryScheduler
 {
   public:
-    uint32_t lastStoredMs = 0;      // last read on the stored cadence, valid or not
-    uint32_t lastValidMs = 0;       // last read that went into the store, for deltaSecs
-    uint32_t lastReadMs = 0;        // last read of any kind
+    uint32_t lastStoredMs = 0; // last read on the stored cadence, valid or not
+    uint32_t lastValidMs = 0;  // last read that went into the store, for deltaSecs
+    uint32_t lastReadMs = 0;   // last read of any kind
+    uint32_t lastMqttMs = 0;
     uint32_t lastMeshSentMs = 0;    // kept here too: TransmitHistory's stamp is boot-relative until the clock is set
     bool ownsMeshStamp = false;     // lastMeshSentMs is the whole story (0 = never), the caller's stamp no longer counts
     uint32_t lastMeshAttemptMs = 0; // last time the mesh was due but nothing went out
@@ -154,8 +156,15 @@ class TelemetryScheduler
         ownsMeshStamp = true;
     }
 
-    /// ms until the module next has work: the read minus the sensor warm-up lead, or the mesh publish
-    /// (publishOnReads: only the read, the publish rides on it)
+    bool mqttDue(uint32_t nowMs, const TelemetryCadence &c) const
+    {
+        return c.mqttMs && remaining(nowMs, lastMqttMs, c.mqttMs) <= publishSlackMs(c);
+    }
+
+    void onMqttPublished(uint32_t nowMs) { lastMqttMs = nowMs ? nowMs : 1; }
+
+    /// ms until the module next has work: the read minus the sensor warm-up lead, the mesh or the mqtt publish
+    /// (publishOnReads: only the read, the publishes ride on it)
     uint32_t msUntilNextAction(uint32_t nowMs, const TelemetryCadence &c, bool phoneConnected, uint32_t lastMeshMs,
                                uint32_t readLeadMs) const
     {
@@ -168,21 +177,30 @@ class TelemetryScheduler
             mesh = remaining(nowMs, lastStoredMs, c.readMs);
         if (mesh < ms)
             ms = mesh;
+        if (c.mqttMs) {
+            const uint32_t mqtt = remaining(nowMs, lastMqttMs, c.mqttMs);
+            if (mqtt < ms)
+                ms = mqtt;
+        }
         return ms;
     }
 
     /// Ages of the stamps, so they can be carried across a deep sleep that restarts millis()
     struct Ages {
-        uint32_t stored, valid, mesh; // ms before the reference point, UINT32_MAX = never
+        uint32_t stored, valid, mqtt, mesh; // ms before the reference point, UINT32_MAX = never
     };
 
-    Ages agesAt(uint32_t nowMs) const { return {age(nowMs, lastStoredMs), age(nowMs, lastValidMs), age(nowMs, lastMeshSentMs)}; }
+    Ages agesAt(uint32_t nowMs) const
+    {
+        return {age(nowMs, lastStoredMs), age(nowMs, lastValidMs), age(nowMs, lastMqttMs), age(nowMs, lastMeshSentMs)};
+    }
 
     /// Rebuild the stamps from ages measured at nowMs (after adding the time spent asleep)
     void restoreAges(uint32_t nowMs, const Ages &a)
     {
         lastStoredMs = fromAge(nowMs, a.stored);
         lastValidMs = fromAge(nowMs, a.valid);
+        lastMqttMs = fromAge(nowMs, a.mqtt);
         lastMeshSentMs = fromAge(nowMs, a.mesh);
     }
 
@@ -209,7 +227,7 @@ class TelemetryScheduler
         if (r.magic != Retained::MAGIC)
             return false;
         Ages a = r.ages;
-        for (uint32_t *v : {&a.stored, &a.valid, &a.mesh}) {
+        for (uint32_t *v : {&a.stored, &a.valid, &a.mqtt, &a.mesh}) {
             if (*v != UINT32_MAX)
                 *v = (UINT32_MAX - *v > msSinceSave) ? *v + msSinceSave : UINT32_MAX - 1;
         }
