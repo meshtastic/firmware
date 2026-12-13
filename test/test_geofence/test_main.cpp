@@ -471,6 +471,38 @@ static void test_store_remoteWaypointsCannotEvictALocalOnlyZone()
     waypointStore.clearAllWaypoints();
 }
 
+static void test_store_aStoreFullOfZonesRefusesARemoteWaypoint()
+{
+    waypointStore.clearAllWaypoints();
+    for (uint32_t i = 0; i < WAYPOINT_HISTORY_LIMIT; i++) {
+        meshtastic_Waypoint zone = makeZone(200 + i, 0, 200, kUs, true).waypoint;
+        TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(zone, kUs), true) == WaypointIngest::Applied);
+    }
+    TEST_ASSERT_EQUAL_UINT32(WAYPOINT_HISTORY_LIMIT, waypointStore.getWaypoints().size());
+
+    // No ordinary slot to take, and a remote packet may not have a zone's. Refused, not quietly dropped: reporting
+    // Applied here would draw a "New Waypoint" banner for something the store never kept.
+    meshtastic_Waypoint wp = meshtastic_Waypoint_init_zero;
+    wp.id = 9001;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(wp, kThem), false) == WaypointIngest::Ignored);
+    TEST_ASSERT_NULL(waypointStore.findWaypoint(9001));
+    TEST_ASSERT_EQUAL_UINT32(WAYPOINT_HISTORY_LIMIT, waypointStore.getWaypoints().size());
+
+    // Our own edit still manages its own slots, so an eleventh zone from us replaces the oldest.
+    meshtastic_Waypoint mine = makeZone(9002, 0, 200, kUs, true).waypoint;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(mine, kUs), true) == WaypointIngest::Applied);
+    TEST_ASSERT_NOT_NULL(waypointStore.findWaypoint(9002));
+    waypointStore.clearAllWaypoints();
+}
+
+static void test_resolvePrivacy_hugeRadiusSaturatesInsteadOfWrapping()
+{
+    // radius + the 50 m exit margin must not wrap to 0, which insideRadius() reads as "no circle at all".
+    std::deque<StoredWaypoint> wps;
+    wps.push_back(makeZone(1, 0, UINT32_MAX - 49, kUs, true));
+    TEST_ASSERT_EQUAL_UINT32(0, GeofenceModule::resolvePrivacyPrecision(wps, kUs, 100, 100, true, 50));
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -527,6 +559,8 @@ void setup()
     RUN_TEST(test_privacyClamp_comingBackInsideRestartsTheDwell);
     RUN_TEST(test_store_meshPacketCannotReplaceOrDeleteALocalOnlyZone);
     RUN_TEST(test_store_remoteWaypointsCannotEvictALocalOnlyZone);
+    RUN_TEST(test_store_aStoreFullOfZonesRefusesARemoteWaypoint);
+    RUN_TEST(test_resolvePrivacy_hugeRadiusSaturatesInsteadOfWrapping);
     exit(UNITY_END());
 }
 

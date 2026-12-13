@@ -136,8 +136,10 @@ uint32_t GeofenceModule::resolvePrivacyPrecision(const std::deque<StoredWaypoint
         const meshtastic_Waypoint &wp = entry.waypoint;
         if (!isPrivacyZone(wp, entry.creatorNodeNum, ourNode))
             continue;
-        // Keep radius 0 meaning "no circle" even while the exit margin is applied.
-        const uint32_t radius = wp.geofence_radius ? wp.geofence_radius + extraRadiusMeters : 0;
+        // Keep radius 0 meaning "no circle" even while the exit margin is applied, and saturate rather than wrap:
+        // a radius near UINT32_MAX plus the margin would land on 0, which reads as no circle at all.
+        const uint32_t grown = wp.geofence_radius + extraRadiusMeters;
+        const uint32_t radius = wp.geofence_radius ? (grown < wp.geofence_radius ? UINT32_MAX : grown) : 0;
         const bool matched =
             !haveFix || insideAny(ptLat_i, ptLon_i, wp.latitude_i, wp.longitude_i, radius, wp.has_bounding_box, wp.bounding_box);
         if (matched && wp.inside_position_precision < tightest)

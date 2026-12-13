@@ -63,7 +63,7 @@ class WaypointStore : public Observable<const WaypointStore *>
     static void clearWireNotificationPreferences(meshtastic_Waypoint &wp);
 
   private:
-    void addStoredWaypoint(const StoredWaypoint &entry);
+    bool addStoredWaypoint(const StoredWaypoint &entry, bool locallyAuthored);
     bool removeWaypointById(uint32_t id);
     void notifyChanged();
 

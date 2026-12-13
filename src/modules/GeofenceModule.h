@@ -59,13 +59,15 @@ class GeofenceModule : public Observable<const GeofenceNotificationEvent *>
         uint32_t sinceMs = 0;
     };
 
-    // The clamp to hold given the current one and the one the latest fix calls for. Tighter applies at once; looser only
-    // after that same value has been called for continuously for the exit dwell. Each looser value gets its own dwell, so
-    // leaving a zone inside a zone cannot have the outer exit ride the inner one's timer.
+    // Tighter applies at once; each looser value waits out its own exit dwell, so leaving a zone inside a zone
+    // cannot have the outer exit ride the inner one's timer.
     static uint32_t nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, PrivacyDwell &dwell);
 
     // Re-resolve the clamp from localPosition, for the paths that move us without a GPS fix or a phone position.
     void reevaluateOurPosition();
+
+    // A dwell only ends on a later evaluation, so the periodic caller needs to know one is waiting.
+    bool privacyDwellPending() const { return privacyDwell.pending; }
 
     // Box-only geofences do not require a waypoint center because their corners are absolute.
     static bool shouldTrack(const meshtastic_Waypoint &wp, uint8_t notificationPreferences, uint32_t now);

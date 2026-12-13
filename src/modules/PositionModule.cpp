@@ -131,7 +131,6 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
     }
 
     nodeDB->updatePosition(sender, p);
-    precision = getPositionPrecisionForChannel(mp.channel);
 
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
     if (geofenceModule) {
@@ -143,6 +142,8 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
             geofenceModule->evaluatePosition(sender, p);
     }
 #endif
+    // Read after the evaluation above, or allocReply() answers a request with the clamp this fix just replaced.
+    precision = getPositionPrecisionForChannel(mp.channel);
 
     return false; // Let others look at this message also if they want
 }
@@ -584,6 +585,13 @@ int32_t PositionModule::runOnce()
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
     if (node == nullptr)
         return RUNONCE_INTERVAL;
+
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+    // An exit dwell only ends on a later evaluation. Without GPS nothing else calls for one, so a fixed-position
+    // node that deletes its last zone would hold the tighter clamp until it rebooted.
+    if (geofenceModule && geofenceModule->privacyDwellPending())
+        geofenceModule->reevaluateOurPosition();
+#endif
 
     uint32_t now = Time::stampMillis();
 

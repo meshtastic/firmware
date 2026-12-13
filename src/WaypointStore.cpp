@@ -180,22 +180,24 @@ bool WaypointStore::setNotificationPreference(uint32_t id, WaypointNotificationP
     return false;
 }
 
-void WaypointStore::addStoredWaypoint(const StoredWaypoint &entry)
+// False when the store is full of privacy zones and this packet is not ours to make room with.
+bool WaypointStore::addStoredWaypoint(const StoredWaypoint &entry, bool locallyAuthored)
 {
     removeWaypointById(entry.waypoint.id);
 
-    waypoints.push_front(entry);
-    while (waypoints.size() > WAYPOINT_HISTORY_LIMIT) {
-        // Mesh traffic must not be able to evict a privacy zone: ten remote waypoints would otherwise lift one without
-        // knowing anything about it. Drop the oldest ordinary waypoint, and fall back to the oldest of all only when
-        // every one of them is a zone of ours.
-        auto victim =
-            std::find_if(waypoints.rbegin(), waypoints.rend(), [](const StoredWaypoint &e) { return !e.waypoint.local_only; });
+    while (waypoints.size() >= WAYPOINT_HISTORY_LIMIT) {
+        // Mesh traffic must not evict a privacy zone: ten remote waypoints would otherwise lift one without knowing
+        // anything about it. Our own edits still manage their own slots.
+        auto victim = std::find_if(waypoints.rbegin(), waypoints.rend(), [locallyAuthored](const StoredWaypoint &e) {
+            return locallyAuthored || !e.waypoint.local_only;
+        });
         if (victim == waypoints.rend())
-            waypoints.pop_back();
-        else
-            waypoints.erase(std::next(victim).base());
+            return false;
+        waypoints.erase(std::next(victim).base());
     }
+
+    waypoints.push_front(entry);
+    return true;
 }
 
 WaypointIngest WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored)
@@ -244,7 +246,8 @@ WaypointIngest WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet,
         return WaypointIngest::Applied;
     }
 
-    addStoredWaypoint(entry);
+    if (!addStoredWaypoint(entry, locallyAuthored))
+        return WaypointIngest::Ignored;
 
 #if ENABLE_WAYPOINT_PERSISTENCE
     markWaypointStoreUnsaved();
