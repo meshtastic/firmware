@@ -433,12 +433,12 @@ ErrorCode MeshService::sendToMesh(meshtastic_MeshPacket *p, RxSource src, bool c
     const bool localDelivery = isToUs(p);
     if (src == RX_SRC_LOCAL && localDelivery)
         ccToPhone = true;
+    // sendLocal() redirects a local-only waypoint from us to ourselves, so SHOULD_RELEASE below means it was stored,
+    // not refused. Decided here rather than from p->to afterwards: the router may have freed the packet by then.
+    const bool deliveredLocally = localDelivery || (isFromUs(p) && isLocalOnlyWaypoint(p));
 
     // Note: We might return !OK if our fifo was full, at that point the only option we have is to drop it
     ErrorCode res = router->sendLocal(p, src);
-    // sendLocal() redirects a local-only waypoint to us. Re-read the destination, or SHOULD_RELEASE for one that was
-    // stored is reported to the phone as a refusal.
-    const bool deliveredLocally = localDelivery || isToUs(p);
 
     /* NOTE(pboldin): Prepare and send QueueStatus message to the phone as a
      * high-priority message. */
