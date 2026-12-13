@@ -1525,7 +1525,11 @@ class LGFX : public lgfx::LGFX_Device
             cfg.pin_int = -1; // don't use SCREEN_TOUCH_INT;
             cfg.pin_rst = SCREEN_TOUCH_RST;
             cfg.bus_shared = true;
+#ifdef SENSECAP_INDICATOR
+            cfg.offset_rotation = 2; // the touch panel sits 180 degrees from the picture
+#else
             cfg.offset_rotation = TFT_OFFSET_ROTATION;
+#endif
 
             cfg.i2c_addr = TOUCH_SLAVE_ADDRESS;
 #ifndef SENSECAP_INDICATOR // Touch_FT6336_Wire uses Wire as it is already set up
