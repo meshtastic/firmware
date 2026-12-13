@@ -23,6 +23,13 @@ class NodeDB;
 enum class MeshMapAction : uint8_t { NONE = 0, RELAYED = 1, RELAY_CANCELLED = 2, FILTERED = 3 };
 
 /// rx_frame.decoded
+/// The instantaneous RSSI samples taken while one frame was arriving; n == 0 when none were.
+struct MeshMapFrameRssi {
+    uint16_t n = 0;
+    int16_t min = 0, max = 0; // dBm, antenna-referred like a packet's RSSI
+    float mean = 0;
+};
+
 enum class MeshMapDecode : uint8_t { NO_CHANNEL = 0, DECODED = 1, FAILED = 2 };
 
 /// route_hop.direction
@@ -68,7 +75,8 @@ class MeshMapModule : private concurrency::OSThread
     /// From the radio, before it hands p on: the coding-rate denominator and airtime (0 = unknown) observeRx() stores
     /// for this copy. Keyed by the packet's address as well as from and id, since every copy of a flood shares those.
     /// freqErrorHz is the chip's frequency error estimate, NAN when unknown.
-    void noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs, float freqErrorHz = NAN);
+    void noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs, float freqErrorHz = NAN,
+                    const MeshMapFrameRssi &inFrame = {});
 
     /// The longest LoRa frame, PacketHeader included, as RadioBuffer holds it.
     static constexpr size_t MAX_FRAME_LEN = 256;
@@ -76,7 +84,13 @@ class MeshMapModule : private concurrency::OSThread
     /// Record a frame the radio read and rejected. Only copies; nothing in it is decoded or routed.
     /// headerValid is 1, 0 or -1 (unknown); bytes is null where the read never filled the buffer.
     void observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi, uint32_t airtimeMs,
-                          int16_t error, int8_t headerValid, float freqErrorHz = NAN);
+                          int16_t error, int8_t headerValid, float freqErrorHz = NAN, const MeshMapFrameRssi &inFrame = {});
+
+    /// The noise table's width: instantaneous RSSI samples are kept as one row per bucket of this many milliseconds.
+    static constexpr int64_t NOISE_BUCKET_MS = 10000;
+
+    /// One instantaneous RSSI sample (antenna-referred dBm) taken at rxTimeMs, for the noise table.
+    void noteRssiSample(int64_t rxTimeMs, int16_t dbm);
 
     /// Epoch milliseconds now, as rx_time_ms is stamped.
     static int64_t nowMs();
@@ -145,6 +159,7 @@ class MeshMapModule : private concurrency::OSThread
         uint8_t codingRate; // the x in 4/x from this copy's LoRa header; 0 when unknown
         uint32_t airtimeMs; // as the radio timed this copy; 0 when unknown
         float freqErrorHz;  // the chip's frequency error estimate for this copy; NAN when unknown
+        MeshMapFrameRssi inFrame;
         bool wantAck, viaMqtt, hasRssi;
         float snr;
         int32_t rssi;
@@ -164,6 +179,7 @@ class MeshMapModule : private concurrency::OSThread
         int32_t rssi;
         uint32_t airtimeMs; // 0 when unknown
         float freqErrorHz;  // NAN when unknown
+        MeshMapFrameRssi inFrame;
         int16_t error;
         int8_t headerValid;
         bool hasRaw;
@@ -189,6 +205,8 @@ class MeshMapModule : private concurrency::OSThread
         INSERT_SESSION,
         UPSERT_NODEDB,
         PRUNE_NODEDB,
+        INSERT_NOISE,
+        PRUNE_NOISE,
         STMT_COUNT
     };
 
@@ -197,7 +215,18 @@ class MeshMapModule : private concurrency::OSThread
         uint32_t from, id, notedAtMs, airtimeMs;
         uint8_t codingRate;
         float freqErrorHz;
+        MeshMapFrameRssi inFrame;
     };
+
+    /// One noise row: the samples taken in the bucket starting at startMs.
+    struct NoiseBucket {
+        int64_t startMs;
+        uint32_t n;
+        int16_t min, max;
+        int64_t sum;
+    };
+    void writeNoise(const NoiseBucket &b);
+    static void bindFrameRssi(sqlite3_stmt *s, int first, const MeshMapFrameRssi &r);
     /// Consume the note for this copy into o, if one is fresh enough. Call with queueLock held.
     void takeLoraNote(const meshtastic_MeshPacket &p, Observation &o);
 
@@ -216,6 +245,8 @@ class MeshMapModule : private concurrency::OSThread
     std::deque<Observation> pending;
     std::deque<CorruptObservation> pendingCorrupt; // shares queueLock and MAX_QUEUED with pending
     LoraNote loraNotes[LORA_NOTE_SLOTS] = {};      // also under queueLock
+    NoiseBucket noiseBucket = {};                  // the bucket filling now, also under queueLock; n == 0 when empty
+    std::deque<NoiseBucket> pendingNoise;          // finished buckets, also under queueLock
     uint32_t dropped = 0;
     uint32_t droppedReported = 0;
     uint32_t retentionDays;

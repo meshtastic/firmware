@@ -1669,6 +1669,9 @@ bool applyConfig(YAML::Node yamlConfig)
             portduino_config.meshmap_enabled = (yamlConfig["MeshMap"]["Enabled"]).as<bool>(false);
             portduino_config.meshmap_db_path = (yamlConfig["MeshMap"]["DBPath"]).as<std::string>("/var/lib/meshtasticd/");
             portduino_config.meshmap_retention_days = std::max(0, (yamlConfig["MeshMap"]["RetentionDays"]).as<int>(30));
+            // Every read is an SPI command on the radio, so anything faster than 20 ms is held to 20
+            const int rssiSampleMs = (yamlConfig["MeshMap"]["RssiSampleMs"]).as<int>(0);
+            portduino_config.meshmap_rssi_sample_ms = rssiSampleMs > 0 ? std::max(20, rssiSampleMs) : 0;
         }
 
         if (yamlConfig["Security"] && yamlConfig["Security"]["AdminKeys"]) {

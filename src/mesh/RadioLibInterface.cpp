@@ -21,6 +21,7 @@
 #include "meshUtils.h"
 #endif
 #if ARCH_PORTDUINO && HAS_SQLITE3
+#include "concurrency/OSThread.h"
 #include "modules/Native/MeshMapModule.h"
 #endif
 
@@ -86,6 +87,31 @@ RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE c
 #if defined(ARCH_STM32WL) && defined(USE_SX1262)
     module.setCb_digitalWrite(stm32wl_emulate_digitalWrite);
     module.setCb_digitalRead(stm32wl_emulate_digitalRead);
+#endif
+
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    // One sampler for the process: it reads whichever radio is current, so a re-created interface needs no new one
+    static concurrency::OSThread *rssiSampler = nullptr;
+    if (!rssiSampler && portduino_config.meshmap_enabled && portduino_config.meshmap_rssi_sample_ms > 0) {
+        class RssiSampler : public concurrency::OSThread
+        {
+          public:
+            explicit RssiSampler(uint32_t intervalMs) : OSThread("RssiSampler", intervalMs), intervalMs(intervalMs) {}
+
+          protected:
+            int32_t runOnce() override
+            {
+                if (RadioLibInterface::instance)
+                    RadioLibInterface::instance->sampleRssiForMap();
+                return intervalMs;
+            }
+
+          private:
+            uint32_t intervalMs;
+        };
+        rssiSampler = new RssiSampler(portduino_config.meshmap_rssi_sample_ms);
+        LOG_INFO("MeshMap: sampling RSSI every %d ms", portduino_config.meshmap_rssi_sample_ms);
+    }
 #endif
 }
 
@@ -975,11 +1001,15 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         RadioSequence seq(this);
         chipHeader.headerInfoValid = readRxHeaderInfo(chipHeader.rxCR, chipHeader.hasCRC);
         chipHeader.freqErrorHz = frequencyErrorForMap();
+        chipHeader.doneMs = Time::getMillis();
     }
     const CapturedRxInfo &rxHeader = captured ? *captured : chipHeader;
     rxCapturedHeader = &rxHeader;
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    const MeshMapFrameRssi inFrame = rssiDuring(rxHeader.doneMs ? rxHeader.doneMs : Time::getMillis(), rxMsec);
+#endif
 
 #ifndef DISABLE_WELCOME_UNSET
     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
@@ -1006,7 +1036,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     }
     if (state != RADIOLIB_ERR_NONE) {
 #if ARCH_PORTDUINO && HAS_SQLITE3
-        observeCorruptRx(captured, length, rxMsec, state, headerValid, rxHeader.freqErrorHz);
+        observeCorruptRx(captured, length, rxMsec, state, headerValid, rxHeader.freqErrorHz, inFrame);
 #endif
         // Log PacketHeader similar to RadioInterface::printPacket so we can try to match RX errors to other packets in the logs.
         LOG_ERROR("Ignore rx packet, error=%d (maybe id=0x%08x fr=0x%08x to=0x%08x flags=0x%02x rxSNR=%g rxRSSI=%i "
@@ -1091,7 +1121,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 #if ARCH_PORTDUINO && HAS_SQLITE3
             if (meshMapModule)
                 meshMapModule->noteLoraRx(mp, rxHeader.headerInfoValid ? loraCodingRateDenominator(rxHeader.rxCR) : 0, rxMsec,
-                                          rxHeader.freqErrorHz);
+                                          rxHeader.freqErrorHz, inFrame);
 #endif
             deliverToReceiver(mp);
         }
@@ -1100,7 +1130,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
 #if ARCH_PORTDUINO && HAS_SQLITE3
 void RadioLibInterface::observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state,
-                                         int8_t headerValid, float freqErrorHz)
+                                         int8_t headerValid, float freqErrorHz, const MeshMapFrameRssi &inFrame)
 {
     static_assert(sizeof(RadioBuffer) <= MeshMapModule::MAX_FRAME_LEN, "MeshMap must hold a whole frame");
     if (!meshMapModule || !meshMapModule->isReady())
@@ -1111,7 +1141,54 @@ void RadioLibInterface::observeCorruptRx(const CapturedRxInfo *captured, size_t 
     const int32_t rssi = captured ? captured->rssi : lround(iface->getRSSI());
     // Any other error returned before readData() filled radioBuffer, which then still holds an earlier frame
     const uint8_t *bytes = readDataLeftIrqFlags(state) ? nullptr : (const uint8_t *)&radioBuffer;
-    meshMapModule->observeCorruptRx(MeshMapModule::nowMs(), bytes, length, snr, rssi, rxMsec, state, headerValid, freqErrorHz);
+    meshMapModule->observeCorruptRx(MeshMapModule::nowMs(), bytes, length, snr, rssi, rxMsec, state, headerValid, freqErrorHz,
+                                    inFrame);
+}
+
+void RadioLibInterface::recordRssiSample(uint32_t ms, int16_t dbm)
+{
+    rssiSamples[rssiSampleNext] = {ms, dbm};
+    rssiSampleNext = (rssiSampleNext + 1) % RSSI_SAMPLE_RING;
+    if (rssiSampleCount < RSSI_SAMPLE_RING)
+        rssiSampleCount++;
+}
+
+MeshMapFrameRssi RadioLibInterface::rssiDuring(uint32_t endMs, uint32_t spanMs) const
+{
+    MeshMapFrameRssi r;
+    int32_t sum = 0;
+    for (size_t i = 0; i < rssiSampleCount; i++) {
+        const RssiSample &s = rssiSamples[i];
+        // Unsigned differences, so a millis() wrap between sample and frame end still measures right
+        if (endMs - s.ms > spanMs)
+            continue;
+        if (r.n == 0 || s.dbm < r.min)
+            r.min = s.dbm;
+        if (r.n == 0 || s.dbm > r.max)
+            r.max = s.dbm;
+        sum += s.dbm;
+        r.n++;
+    }
+    if (r.n)
+        r.mean = (float)sum / r.n;
+    return r;
+}
+
+void RadioLibInterface::sampleRssiForMap()
+{
+    // Also during a reception: a burst partway through a frame is what this is for. Not mid-TX, where the chip is no receiver.
+    if (!meshMapModule || !meshMapModule->isReady() || !isReceiving || sendingPacket != NULL)
+        return;
+    int16_t rssi;
+    {
+        RadioSequence seq(this);
+        rssi = getCurrentRSSI();
+    }
+    if (!isValidNoiseRssi(rssi))
+        return;
+    const int16_t dbm = (int16_t)rssiAtAntenna(rssi);
+    recordRssiSample(Time::getMillis(), dbm);
+    meshMapModule->noteRssiSample(MeshMapModule::nowMs(), dbm);
 }
 #endif
 
@@ -1528,6 +1605,7 @@ void RadioLibInterface::readOutFromTask()
     // resume it never left it - and its packet status describes the frame it is receiving now, not this one.
     f.info.headerInfoValid = readRxHeaderInfo(f.info.rxCR, f.info.hasCRC);
     f.info.freqErrorHz = frequencyErrorForMap();
+    f.info.doneMs = Time::getMillis();
     rxReadoutFrames = rxReadoutFrames + 1;
     __asm__ __volatile__("" ::: "memory"); // the entry is written before the head that publishes it
     rxRingHead = next;

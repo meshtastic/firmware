@@ -17,6 +17,8 @@
 // coding rate rx_frame.cr rather than on our session's. Guarded: a column renamed, retyped, reordered, dropped or
 // made NOT NULL, which the reader would fail on or misread, and the time index a retention prune depends on.
 //
+// noise is read by the same tool, pinned the same way with the time index its prune uses.
+//
 // position and nodedb's position columns are read by the same tool, so they are pinned the same way, along with
 // position's (nodenum, packet_id) WITHOUT ROWID key, which is what makes INSERT OR IGNORE store one row per packet
 // rather than per copy. Guarded: a column the reader expects missing or reshaped, the key dropped (every copy of a
@@ -175,14 +177,17 @@ void test_raw_frame_columns_match_the_reader_contract(void)
     sqlite3 *db = map.database().handle();
 
     TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,size INTEGER 1,snr REAL 0,rssi INTEGER 0,airtime_ms INTEGER 0,"
-                             "error INTEGER 1,header_valid INTEGER 0,raw BLOB 0,fei_hz REAL 0",
+                             "error INTEGER 1,header_valid INTEGER 0,raw BLOB 0,fei_hz REAL 0,"
+                             "rssi_n INTEGER 0,rssi_min INTEGER 0,rssi_max INTEGER 0,rssi_mean REAL 0",
                              columns(db, "rx_corrupt").c_str());
-    TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,sender INTEGER 1,destination INTEGER 1,packet_id INTEGER 1,"
-                             "channel_hash INTEGER 0,hop_start INTEGER 0,hop_limit INTEGER 0,relay_byte INTEGER 0,"
-                             "next_hop_byte INTEGER 0,want_ack INTEGER 1,via_mqtt INTEGER 1,transport INTEGER 1,snr REAL 0,"
-                             "rssi INTEGER 0,size INTEGER 1,airtime_ms INTEGER 0,cr INTEGER 0,portnum INTEGER 0,"
-                             "our_action INTEGER 1,decoded INTEGER 1,payload BLOB 0,fei_hz REAL 0",
-                             columns(db, "rx_frame").c_str());
+    TEST_ASSERT_EQUAL_STRING(
+        "rx_time_ms INTEGER 1,sender INTEGER 1,destination INTEGER 1,packet_id INTEGER 1,"
+        "channel_hash INTEGER 0,hop_start INTEGER 0,hop_limit INTEGER 0,relay_byte INTEGER 0,"
+        "next_hop_byte INTEGER 0,want_ack INTEGER 1,via_mqtt INTEGER 1,transport INTEGER 1,snr REAL 0,"
+        "rssi INTEGER 0,size INTEGER 1,airtime_ms INTEGER 0,cr INTEGER 0,portnum INTEGER 0,"
+        "our_action INTEGER 1,decoded INTEGER 1,payload BLOB 0,fei_hz REAL 0,rssi_n INTEGER 0,rssi_min INTEGER 0,"
+        "rssi_max INTEGER 0,rssi_mean REAL 0",
+        columns(db, "rx_frame").c_str());
 
     sqlite3_stmt *stmt = nullptr;
     sqlite3_prepare_v2(db, "SELECT name FROM pragma_index_info('rx_corrupt_time');", -1, &stmt, nullptr);
@@ -205,6 +210,15 @@ static std::string indexColumns(sqlite3 *db, const char *index)
     }
     sqlite3_finalize(stmt);
     return out;
+}
+
+void test_noise_columns_match_the_reader_contract(void)
+{
+    MeshMapModule map(dbPath);
+    TEST_ASSERT_TRUE(map.isReady());
+    sqlite3 *db = map.database().handle();
+    TEST_ASSERT_EQUAL_STRING("t_ms INTEGER 1,n INTEGER 1,min INTEGER 1,mean REAL 1,max INTEGER 1", columns(db, "noise").c_str());
+    TEST_ASSERT_EQUAL_STRING("t_ms", indexColumns(db, "noise_time").c_str());
 }
 
 void test_position_and_nodedb_columns_match_the_reader_contract(void)
@@ -274,6 +288,7 @@ void setup()
     RUN_TEST(test_database_is_in_wal_mode);
     RUN_TEST(test_raw_frame_columns_match_the_reader_contract);
     RUN_TEST(test_position_and_nodedb_columns_match_the_reader_contract);
+    RUN_TEST(test_noise_columns_match_the_reader_contract);
     RUN_TEST(test_unused_link_table_and_mobility_columns_are_gone);
     RUN_TEST(test_pathIn_joins_with_or_without_trailing_slash);
 #endif

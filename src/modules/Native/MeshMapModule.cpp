@@ -151,6 +151,25 @@ static const char *const MIGRATIONS[] = {
     // v2: the chip's frequency error estimate in Hz for each frame, NULL when unknown
     "ALTER TABLE rx_frame ADD COLUMN fei_hz REAL;"
     "ALTER TABLE rx_corrupt ADD COLUMN fei_hz REAL;",
+
+    // v3: instantaneous RSSI (antenna-referred dBm) sampled while each frame arrived, all NULL when no sample fell in its
+    // airtime; and noise, every sample in each NOISE_BUCKET_MS bucket starting at t_ms, frames included.
+    "ALTER TABLE rx_frame ADD COLUMN rssi_n INTEGER;"
+    "ALTER TABLE rx_frame ADD COLUMN rssi_min INTEGER;"
+    "ALTER TABLE rx_frame ADD COLUMN rssi_max INTEGER;"
+    "ALTER TABLE rx_frame ADD COLUMN rssi_mean REAL;"
+    "ALTER TABLE rx_corrupt ADD COLUMN rssi_n INTEGER;"
+    "ALTER TABLE rx_corrupt ADD COLUMN rssi_min INTEGER;"
+    "ALTER TABLE rx_corrupt ADD COLUMN rssi_max INTEGER;"
+    "ALTER TABLE rx_corrupt ADD COLUMN rssi_mean REAL;"
+    "CREATE TABLE noise("
+    "  t_ms INTEGER NOT NULL,"
+    "  n INTEGER NOT NULL,"
+    "  min INTEGER NOT NULL,"
+    "  mean REAL NOT NULL,"
+    "  max INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX noise_time ON noise(t_ms);",
 };
 
 int MeshMapModule::schemaVersion()
@@ -237,6 +256,13 @@ void MeshMapModule::shutdown()
 {
     if (!isReady())
         return;
+    {
+        // The bucket still filling is written as it stands
+        concurrency::LockGuard g(&queueLock);
+        if (noiseBucket.n)
+            pendingNoise.push_back(noiseBucket);
+        noiseBucket.n = 0;
+    }
     const size_t written = flush();
     finalizeStatements();
     db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -256,10 +282,10 @@ bool MeshMapModule::prepareStatements()
     static const char *const SQL[STMT_COUNT] = {
         "INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, channel_hash, hop_start, hop_limit, relay_byte,"
         " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, airtime_ms, cr, portnum, our_action, decoded,"
-        " payload, fei_hz) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?20, ?16, 0, ?17, ?18,"
-        " ?21);",
-        "INSERT INTO rx_corrupt(rx_time_ms, size, snr, rssi, airtime_ms, error, header_valid, raw, fei_hz)"
-        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        " payload, fei_hz, rssi_n, rssi_min, rssi_max, rssi_mean) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,"
+        " ?14, ?15, ?19, ?20, ?16, 0, ?17, ?18, ?21, ?22, ?23, ?24, ?25);",
+        "INSERT INTO rx_corrupt(rx_time_ms, size, snr, rssi, airtime_ms, error, header_valid, raw, fei_hz, rssi_n, rssi_min,"
+        " rssi_max, rssi_mean) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);",
         "DELETE FROM rx_corrupt WHERE rowid IN (SELECT rowid FROM rx_corrupt WHERE rx_time_ms < ?1 LIMIT ?2);",
         "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(?1, ?2, ?2) ON CONFLICT(nodenum) DO UPDATE SET"
         " first_heard = min(first_heard, excluded.first_heard), last_heard = max(last_heard, excluded.last_heard);",
@@ -300,6 +326,8 @@ bool MeshMapModule::prepareStatements()
         " excluded.position_time, excluded.location_source, excluded.precision_bits);",
         // updated_at covers entries NodeDB has never stamped (last_heard NULL).
         "DELETE FROM nodedb WHERE max(coalesce(last_heard, 0) * 1000, updated_at) < ?1;",
+        "INSERT INTO noise(t_ms, n, min, mean, max) VALUES(?1, ?2, ?3, ?4, ?5);",
+        "DELETE FROM noise WHERE rowid IN (SELECT rowid FROM noise WHERE t_ms < ?1 LIMIT ?2);",
     };
     for (int i = 0; i < STMT_COUNT; i++) {
         if (sqlite3_prepare_v2(db.handle(), SQL[i], -1, &stmts[i], nullptr) != SQLITE_OK) {
@@ -377,7 +405,8 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
     pending.push_back(o);
 }
 
-void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs, float freqErrorHz)
+void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs, float freqErrorHz,
+                               const MeshMapFrameRssi &inFrame)
 {
     if (!isReady())
         return;
@@ -393,7 +422,7 @@ void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRat
         if (slot->packet && (!n.packet || now - n.notedAtMs > now - slot->notedAtMs))
             slot = &n;
     }
-    *slot = {p, p->from, p->id, now, airtimeMs, codingRate, freqErrorHz};
+    *slot = {p, p->from, p->id, now, airtimeMs, codingRate, freqErrorHz, inFrame};
 }
 
 void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
@@ -406,6 +435,7 @@ void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
             o.codingRate = n.codingRate;
             o.airtimeMs = n.airtimeMs;
             o.freqErrorHz = n.freqErrorHz;
+            o.inFrame = n.inFrame;
         }
         n.packet = nullptr;
         return;
@@ -413,7 +443,8 @@ void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
 }
 
 void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi,
-                                     uint32_t airtimeMs, int16_t error, int8_t headerValid, float freqErrorHz)
+                                     uint32_t airtimeMs, int16_t error, int8_t headerValid, float freqErrorHz,
+                                     const MeshMapFrameRssi &inFrame)
 {
     if (!isReady())
         return;
@@ -423,6 +454,7 @@ void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, siz
     c.rssi = rssi;
     c.airtimeMs = airtimeMs;
     c.freqErrorHz = freqErrorHz;
+    c.inFrame = inFrame;
     c.error = error;
     c.headerValid = headerValid;
     c.size = (uint16_t)len;
@@ -439,10 +471,32 @@ void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, siz
     pendingCorrupt.push_back(c);
 }
 
+void MeshMapModule::noteRssiSample(int64_t rxTimeMs, int16_t dbm)
+{
+    if (!isReady())
+        return;
+    const int64_t start = rxTimeMs - rxTimeMs % NOISE_BUCKET_MS;
+    concurrency::LockGuard g(&queueLock);
+    if (noiseBucket.n && noiseBucket.startMs != start) {
+        if (pendingNoise.size() >= MAX_QUEUED)
+            dropped++;
+        else
+            pendingNoise.push_back(noiseBucket);
+        noiseBucket.n = 0;
+    }
+    if (noiseBucket.n == 0) {
+        noiseBucket = {start, 0, dbm, dbm, 0};
+    }
+    noiseBucket.min = dbm < noiseBucket.min ? dbm : noiseBucket.min;
+    noiseBucket.max = dbm > noiseBucket.max ? dbm : noiseBucket.max;
+    noiseBucket.sum += dbm;
+    noiseBucket.n++;
+}
+
 size_t MeshMapModule::queued()
 {
     concurrency::LockGuard g(&queueLock);
-    return pending.size() + pendingCorrupt.size();
+    return pending.size() + pendingCorrupt.size() + pendingNoise.size();
 }
 
 bool MeshMapModule::recordSession(const SessionParams &p, int64_t nowMs)
@@ -548,6 +602,7 @@ MeshMapModule::PruneResult MeshMapModule::prune(int64_t nowMs)
     r.more |= pruneTable(stmts[PRUNE_REPORT], cutoffMs, r.removed);
     r.more |= pruneTable(stmts[PRUNE_CORRUPT], cutoffMs, r.removed);
     r.more |= pruneTable(stmts[PRUNE_POSITION], cutoffMs, r.removed);
+    r.more |= pruneTable(stmts[PRUNE_NOISE], cutoffMs, r.removed);
     pruneTable(stmts[PRUNE_HOP], cutoffMs, r.removed);
     pruneTable(stmts[PRUNE_NODE], cutoffS, r.removed);
     pruneTable(stmts[PRUNE_NODEDB], cutoffMs, r.removed);
@@ -641,12 +696,14 @@ size_t MeshMapModule::flush()
 {
     std::deque<Observation> batch;
     std::deque<CorruptObservation> corrupt;
+    std::deque<NoiseBucket> noise;
     {
         concurrency::LockGuard g(&queueLock);
         batch.swap(pending);
         corrupt.swap(pendingCorrupt);
+        noise.swap(pendingNoise);
     }
-    if ((batch.empty() && corrupt.empty()) || !isReady())
+    if ((batch.empty() && corrupt.empty() && noise.empty()) || !isReady())
         return 0;
 
     if (!db.exec("BEGIN;"))
@@ -655,11 +712,13 @@ size_t MeshMapModule::flush()
         write(o);
     for (const auto &c : corrupt)
         writeCorrupt(c);
+    for (const auto &b : noise)
+        writeNoise(b);
     if (!db.exec("COMMIT;")) {
         db.exec("ROLLBACK;");
         return 0;
     }
-    return batch.size() + corrupt.size();
+    return batch.size() + corrupt.size() + noise.size();
 }
 
 static void step(sqlite3_stmt *s)
@@ -725,6 +784,7 @@ void MeshMapModule::write(const Observation &o)
         sqlite3_bind_int(s, 20, o.codingRate);
     if (!std::isnan(o.freqErrorHz))
         sqlite3_bind_double(s, 21, o.freqErrorHz);
+    bindFrameRssi(s, 22, o.inFrame);
     if (decoded)
         sqlite3_bind_int(s, 16, o.portnum);
     sqlite3_bind_int(s, 17, (int)o.decoded);
@@ -816,6 +876,29 @@ void MeshMapModule::writeCorrupt(const CorruptObservation &c)
         sqlite3_bind_blob(s, 8, c.raw, c.size < sizeof(c.raw) ? c.size : sizeof(c.raw), SQLITE_STATIC);
     if (!std::isnan(c.freqErrorHz))
         sqlite3_bind_double(s, 9, c.freqErrorHz);
+    bindFrameRssi(s, 10, c.inFrame);
+    step(s);
+}
+
+// n, min, max and mean at first..first+3; all left NULL when no sample fell in the frame
+void MeshMapModule::bindFrameRssi(sqlite3_stmt *s, int first, const MeshMapFrameRssi &r)
+{
+    if (!r.n)
+        return;
+    sqlite3_bind_int(s, first, r.n);
+    sqlite3_bind_int(s, first + 1, r.min);
+    sqlite3_bind_int(s, first + 2, r.max);
+    sqlite3_bind_double(s, first + 3, r.mean);
+}
+
+void MeshMapModule::writeNoise(const NoiseBucket &b)
+{
+    sqlite3_stmt *s = stmts[INSERT_NOISE];
+    sqlite3_bind_int64(s, 1, b.startMs);
+    sqlite3_bind_int64(s, 2, b.n);
+    sqlite3_bind_int(s, 3, b.min);
+    sqlite3_bind_double(s, 4, (double)b.sum / b.n);
+    sqlite3_bind_int(s, 5, b.max);
     step(s);
 }
 

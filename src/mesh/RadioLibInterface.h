@@ -16,6 +16,10 @@
 
 #define RADIOLIB_PIN_TYPE uint32_t
 
+#if ARCH_PORTDUINO && HAS_SQLITE3
+struct MeshMapFrameRssi;
+#endif
+
 // Each received frame is read out of the radio by a FreeRTOS task woken by RX_DONE, rather than whenever the main loop next
 // runs the radio thread: the radio holds one frame, and the next one overwrites it. It needs FreeRTOS and a DIO1 interrupt;
 // -DMESHTASTIC_EXCLUDE_READOUT_TASK=1 keeps the readout on the radio thread.
@@ -202,6 +206,18 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * can reject.
      */
     virtual int16_t getCurrentRSSI() = 0;
+
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    /** Keep one instantaneous RSSI reading, antenna-referred dBm, taken at ms (Time::getMillis()) */
+    void recordRssiSample(uint32_t ms, int16_t dbm);
+
+  public:
+    /** For MeshMap's RssiSampleMs: one instantaneous RSSI reading while in RX and not transmitting, kept for the frames
+     *  read out after it and handed to MeshMap's noise table. Called from the main loop, like updateNoiseFloor(). */
+    void sampleRssiForMap();
+
+  protected:
+#endif
 
   public:
     /** Our ISR code currently needs this to find our active instance
@@ -465,6 +481,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         bool hasCRC;             // the LoRa header's CRC flag, likewise
         bool headerInfoValid;    // false where the chip would not report them
         float freqErrorHz = NAN; // the chip's frequency error estimate for the frame; NAN where not read
+        uint32_t doneMs = 0;     // when the frame's status was read, in Time::getMillis(); 0 where not stamped
     };
 
     /** Read out and deliver the frame behind RX_DONE; with captured, deliver one the readout task already took */
@@ -474,11 +491,25 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 #if ARCH_PORTDUINO && HAS_SQLITE3
     /** Copy a frame readData() rejected into MeshMap, from the error path; headerValid is 1, 0 or -1 for unknown */
     void observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state, int8_t headerValid,
-                          float freqErrorHz);
+                          float freqErrorHz, const MeshMapFrameRssi &inFrame);
 #endif
 
     /** readFrequencyError() where MeshMap will keep it, else NAN without touching the chip */
     float frequencyErrorForMap();
+
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    /** The RSSI samples taken in the spanMs up to endMs, the airtime of a frame that ended then */
+    MeshMapFrameRssi rssiDuring(uint32_t endMs, uint32_t spanMs) const;
+
+    struct RssiSample {
+        uint32_t ms; // Time::getMillis()
+        int16_t dbm; // referred to the antenna, like a packet's RSSI
+    };
+    // Covers the longest LoRa frame at 20 ms sampling
+    static constexpr size_t RSSI_SAMPLE_RING = 256;
+    RssiSample rssiSamples[RSSI_SAMPLE_RING] = {};
+    size_t rssiSampleNext = 0, rssiSampleCount = 0;
+#endif
 
     /** Set across the getPacketTime() of a received frame, so computePacketTime() takes the header info read with it
      *  instead of reading the chip. Only ever set and cleared on the radio thread, inside handleReceiveInterrupt(). */

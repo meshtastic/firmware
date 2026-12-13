@@ -357,6 +357,7 @@ extern struct portduino_config_struct {
     bool meshmap_enabled = false;
     std::string meshmap_db_path = "/var/lib/meshtasticd/";
     int meshmap_retention_days = 30;
+    int meshmap_rssi_sample_ms = 0; // 0 = off
 
     // Security
     std::vector<std::array<uint8_t, 32>> admin_keys;
@@ -827,6 +828,8 @@ extern struct portduino_config_struct {
             out << YAML::Key << "Enabled" << YAML::Value << meshmap_enabled;
             out << YAML::Key << "DBPath" << YAML::Value << meshmap_db_path;
             out << YAML::Key << "RetentionDays" << YAML::Value << meshmap_retention_days;
+            if (meshmap_rssi_sample_ms > 0)
+                out << YAML::Key << "RssiSampleMs" << YAML::Value << meshmap_rssi_sample_ms;
             out << YAML::EndMap; // MeshMap
         }
 

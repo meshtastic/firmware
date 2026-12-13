@@ -85,6 +85,13 @@
 // once with the header info on the thread path, or by the readout task for a captured frame, and NULL where the driver
 // has none. It travels with the coding rate in the same note. Regressions guarded: a corrupt frame stored without it; a
 // captured frame's taken from the chip after the fact; NAN stored as a number instead of NULL.
+//
+// RSSI during a frame: with MeshMap.RssiSampleMs set, the radio samples the chip's instantaneous RSSI from the main loop
+// and each frame row, good or corrupt, gets the count, min, max and mean of the samples inside its airtime, ending when
+// its status was read. A burst of interference partway through a frame shows as rssi_max well above the packet's RSSI.
+// Every sample also goes into noise, one row per NOISE_BUCKET_MS bucket. Regressions guarded: samples from before a
+// frame's airtime counted in it; a frame with no sample in its airtime stored with zeros instead of NULLs; a bucket
+// written before it closes, or the open bucket lost at shutdown; noise outside retention pruning.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -1169,6 +1176,9 @@ class TapRadio : public RadioLibInterface
         return headerInfoValid;
     }
 
+    // Stands in for the sampler: one instantaneous RSSI reading at ms
+    void sampleRssi(uint32_t ms, int16_t dbm) { recordRssiSample(ms, dbm); }
+
     float readFrequencyError() override
     {
         freqErrorReads++;
@@ -1696,6 +1706,109 @@ void test_frequency_error_the_driver_lacks_is_stored_as_null(void)
     TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT fei_hz IS NULL FROM rx_corrupt;"));
 }
 
+// Samples 500, 250 and 100 ms before the frame ends, with airtime 371 ms: only the last two fall inside it. A good frame
+// and a CRC failure each get those two.
+void test_frame_rows_carry_the_rssi_sampled_while_they_arrived(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    rig.capture.hold = true;
+    const uint32_t now = Time::getMillis();
+    rig.radio.sampleRssi(now - 500, -70); // before the frame: a strong neighbour that ended
+    rig.radio.sampleRssi(now - 250, -90); // a burst partway through
+    rig.radio.sampleRssi(now - 100, -100);
+
+    const uint8_t body[] = {1, 2, 3};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8601, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.receive();
+
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8602, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    frame[sizeof(PacketHeader) + 1] ^= 0x40;
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID;
+    rig.phy.readState = RADIOLIB_ERR_CRC_MISMATCH;
+    rig.radio.receive();
+
+    for (meshtastic_MeshPacket *p : rig.capture.held)
+        map.observeRx(*p);
+    TEST_ASSERT_EQUAL_INT(2, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(
+        1, scalar(map, "SELECT rssi_n = 2 AND rssi_min = -100 AND rssi_max = -90 AND rssi_mean = -95 FROM rx_frame;"));
+    TEST_ASSERT_EQUAL_INT64(
+        1, scalar(map, "SELECT rssi_n = 2 AND rssi_min = -100 AND rssi_max = -90 AND rssi_mean = -95 FROM rx_corrupt;"));
+}
+
+// Sampling off, or every sample older than the frame: all four columns NULL, not a count of 0 with zero dBm.
+void test_frame_with_no_rssi_sample_in_its_airtime_stores_null(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    rig.capture.hold = true;
+    rig.radio.sampleRssi(Time::getMillis() - 2000, -80);
+
+    const uint8_t body[] = {1, 2, 3};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8611, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID;
+    rig.phy.readState = RADIOLIB_ERR_CRC_MISMATCH;
+    rig.radio.receive();
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8612, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.phy.readState = RADIOLIB_ERR_NONE;
+    rig.radio.receive();
+
+    for (meshtastic_MeshPacket *p : rig.capture.held)
+        map.observeRx(*p);
+    TEST_ASSERT_EQUAL_INT(2, map.flush());
+
+    const char *nulls = " WHERE rssi_n IS NULL AND rssi_min IS NULL AND rssi_max IS NULL AND rssi_mean IS NULL;";
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, (std::string("SELECT count(*) FROM rx_frame") + nulls).c_str()));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, (std::string("SELECT count(*) FROM rx_corrupt") + nulls).c_str()));
+}
+
+// Three samples in one bucket and one in the next: the first is written once the second opens, and the second, still
+// open, at shutdown.
+void test_noise_samples_are_bucketed_and_the_open_bucket_written_at_shutdown(void)
+{
+    const int64_t b = 1800000000000LL; // a bucket boundary
+    {
+        MeshMapModule map(dbPath);
+        map.noteRssiSample(b + 100, -110);
+        map.noteRssiSample(b + 5000, -80);
+        map.noteRssiSample(b + 9999, -104);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, map.flush(), "a bucket still filling is not written");
+        map.noteRssiSample(b + MeshMapModule::NOISE_BUCKET_MS + 1, -100);
+        TEST_ASSERT_EQUAL_INT(1, map.flush());
+        TEST_ASSERT_EQUAL_INT64(1, scalar(map, ("SELECT t_ms = " + std::to_string(b) +
+                                                " AND n = 3 AND min = -110 AND max = -80 AND mean = -98 FROM noise;")
+                                                   .c_str()));
+        map.shutdown();
+    }
+    MeshMapModule reopened(dbPath);
+    TEST_ASSERT_EQUAL_INT64(2, scalar(reopened, "SELECT count(*) FROM noise;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(reopened, ("SELECT n = 1 AND min = -100 FROM noise WHERE t_ms = " +
+                                                 std::to_string(b + MeshMapModule::NOISE_BUCKET_MS) + ";")
+                                                    .c_str()));
+}
+
+void test_prune_removes_noise_outside_retention(void)
+{
+    MeshMapModule map(dbPath, 1);
+    const int64_t now = MeshMapModule::nowMs();
+    const int64_t day = 24LL * 60 * 60 * 1000;
+    exec(map, "INSERT INTO noise(t_ms, n, min, mean, max) VALUES(" + std::to_string(now - 2 * day) + ", 1, -100, -100, -100);");
+    exec(map, "INSERT INTO noise(t_ms, n, min, mean, max) VALUES(" + std::to_string(now - day / 2) + ", 1, -100, -100, -100);");
+    map.prune(now);
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT count(*) FROM noise;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, ("SELECT t_ms = " + std::to_string(now - day / 2) + " FROM noise;").c_str()));
+}
+
 #else
 
 void setUp(void) {}
@@ -1756,6 +1869,10 @@ void setup()
     RUN_TEST(test_full_note_ring_evicts_the_oldest_note);
     RUN_TEST(test_frequency_error_is_stored_for_good_and_corrupt_frames);
     RUN_TEST(test_frequency_error_the_driver_lacks_is_stored_as_null);
+    RUN_TEST(test_frame_rows_carry_the_rssi_sampled_while_they_arrived);
+    RUN_TEST(test_frame_with_no_rssi_sample_in_its_airtime_stores_null);
+    RUN_TEST(test_noise_samples_are_bucketed_and_the_open_bucket_written_at_shutdown);
+    RUN_TEST(test_prune_removes_noise_outside_retention);
 #endif
     exit(UNITY_END());
 }
