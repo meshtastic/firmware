@@ -175,13 +175,13 @@ void test_raw_frame_columns_match_the_reader_contract(void)
     sqlite3 *db = map.database().handle();
 
     TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,size INTEGER 1,snr REAL 0,rssi INTEGER 0,airtime_ms INTEGER 0,"
-                             "error INTEGER 1,header_valid INTEGER 0,raw BLOB 0",
+                             "error INTEGER 1,header_valid INTEGER 0,raw BLOB 0,fei_hz REAL 0",
                              columns(db, "rx_corrupt").c_str());
     TEST_ASSERT_EQUAL_STRING("rx_time_ms INTEGER 1,sender INTEGER 1,destination INTEGER 1,packet_id INTEGER 1,"
                              "channel_hash INTEGER 0,hop_start INTEGER 0,hop_limit INTEGER 0,relay_byte INTEGER 0,"
                              "next_hop_byte INTEGER 0,want_ack INTEGER 1,via_mqtt INTEGER 1,transport INTEGER 1,snr REAL 0,"
                              "rssi INTEGER 0,size INTEGER 1,airtime_ms INTEGER 0,cr INTEGER 0,portnum INTEGER 0,"
-                             "our_action INTEGER 1,decoded INTEGER 1,payload BLOB 0",
+                             "our_action INTEGER 1,decoded INTEGER 1,payload BLOB 0,fei_hz REAL 0",
                              columns(db, "rx_frame").c_str());
 
     sqlite3_stmt *stmt = nullptr;

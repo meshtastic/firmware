@@ -974,6 +974,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     if (!captured) {
         RadioSequence seq(this);
         chipHeader.headerInfoValid = readRxHeaderInfo(chipHeader.rxCR, chipHeader.hasCRC);
+        chipHeader.freqErrorHz = frequencyErrorForMap();
     }
     const CapturedRxInfo &rxHeader = captured ? *captured : chipHeader;
     rxCapturedHeader = &rxHeader;
@@ -1005,7 +1006,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     }
     if (state != RADIOLIB_ERR_NONE) {
 #if ARCH_PORTDUINO && HAS_SQLITE3
-        observeCorruptRx(captured, length, rxMsec, state, headerValid);
+        observeCorruptRx(captured, length, rxMsec, state, headerValid, rxHeader.freqErrorHz);
 #endif
         // Log PacketHeader similar to RadioInterface::printPacket so we can try to match RX errors to other packets in the logs.
         LOG_ERROR("Ignore rx packet, error=%d (maybe id=0x%08x fr=0x%08x to=0x%08x flags=0x%02x rxSNR=%g rxRSSI=%i "
@@ -1089,7 +1090,8 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
 #if ARCH_PORTDUINO && HAS_SQLITE3
             if (meshMapModule)
-                meshMapModule->noteLoraRx(mp, rxHeader.headerInfoValid ? loraCodingRateDenominator(rxHeader.rxCR) : 0, rxMsec);
+                meshMapModule->noteLoraRx(mp, rxHeader.headerInfoValid ? loraCodingRateDenominator(rxHeader.rxCR) : 0, rxMsec,
+                                          rxHeader.freqErrorHz);
 #endif
             deliverToReceiver(mp);
         }
@@ -1098,7 +1100,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
 #if ARCH_PORTDUINO && HAS_SQLITE3
 void RadioLibInterface::observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state,
-                                         int8_t headerValid)
+                                         int8_t headerValid, float freqErrorHz)
 {
     static_assert(sizeof(RadioBuffer) <= MeshMapModule::MAX_FRAME_LEN, "MeshMap must hold a whole frame");
     if (!meshMapModule || !meshMapModule->isReady())
@@ -1109,9 +1111,19 @@ void RadioLibInterface::observeCorruptRx(const CapturedRxInfo *captured, size_t 
     const int32_t rssi = captured ? captured->rssi : lround(iface->getRSSI());
     // Any other error returned before readData() filled radioBuffer, which then still holds an earlier frame
     const uint8_t *bytes = readDataLeftIrqFlags(state) ? nullptr : (const uint8_t *)&radioBuffer;
-    meshMapModule->observeCorruptRx(MeshMapModule::nowMs(), bytes, length, snr, rssi, rxMsec, state, headerValid);
+    meshMapModule->observeCorruptRx(MeshMapModule::nowMs(), bytes, length, snr, rssi, rxMsec, state, headerValid, freqErrorHz);
 }
 #endif
+
+// Only MeshMap keeps the frequency error, so only a build with it spends the SPI reads
+float RadioLibInterface::frequencyErrorForMap()
+{
+#if ARCH_PORTDUINO && HAS_SQLITE3
+    if (meshMapModule)
+        return readFrequencyError();
+#endif
+    return NAN;
+}
 
 void RadioLibInterface::startReceive()
 {
@@ -1515,6 +1527,7 @@ void RadioLibInterface::readOutFromTask()
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a
     // resume it never left it - and its packet status describes the frame it is receiving now, not this one.
     f.info.headerInfoValid = readRxHeaderInfo(f.info.rxCR, f.info.hasCRC);
+    f.info.freqErrorHz = frequencyErrorForMap();
     rxReadoutFrames = rxReadoutFrames + 1;
     __asm__ __volatile__("" ::: "memory"); // the entry is written before the head that publishes it
     rxRingHead = next;

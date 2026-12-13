@@ -9,6 +9,7 @@
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/deviceonly.pb.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include <cmath>
 #include <deque>
 #include <stdint.h>
 #include <string>
@@ -66,7 +67,8 @@ class MeshMapModule : private concurrency::OSThread
 
     /// From the radio, before it hands p on: the coding-rate denominator and airtime (0 = unknown) observeRx() stores
     /// for this copy. Keyed by the packet's address as well as from and id, since every copy of a flood shares those.
-    void noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs);
+    /// freqErrorHz is the chip's frequency error estimate, NAN when unknown.
+    void noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs, float freqErrorHz = NAN);
 
     /// The longest LoRa frame, PacketHeader included, as RadioBuffer holds it.
     static constexpr size_t MAX_FRAME_LEN = 256;
@@ -74,7 +76,7 @@ class MeshMapModule : private concurrency::OSThread
     /// Record a frame the radio read and rejected. Only copies; nothing in it is decoded or routed.
     /// headerValid is 1, 0 or -1 (unknown); bytes is null where the read never filled the buffer.
     void observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi, uint32_t airtimeMs,
-                          int16_t error, int8_t headerValid);
+                          int16_t error, int8_t headerValid, float freqErrorHz = NAN);
 
     /// Epoch milliseconds now, as rx_time_ms is stamped.
     static int64_t nowMs();
@@ -142,6 +144,7 @@ class MeshMapModule : private concurrency::OSThread
         uint8_t hopStart, hopLimit, relayByte, nextHopByte, transport;
         uint8_t codingRate; // the x in 4/x from this copy's LoRa header; 0 when unknown
         uint32_t airtimeMs; // as the radio timed this copy; 0 when unknown
+        float freqErrorHz;  // the chip's frequency error estimate for this copy; NAN when unknown
         bool wantAck, viaMqtt, hasRssi;
         float snr;
         int32_t rssi;
@@ -160,6 +163,7 @@ class MeshMapModule : private concurrency::OSThread
         float snr;
         int32_t rssi;
         uint32_t airtimeMs; // 0 when unknown
+        float freqErrorHz;  // NAN when unknown
         int16_t error;
         int8_t headerValid;
         bool hasRaw;
@@ -192,6 +196,7 @@ class MeshMapModule : private concurrency::OSThread
         const meshtastic_MeshPacket *packet; // null when the slot is free
         uint32_t from, id, notedAtMs, airtimeMs;
         uint8_t codingRate;
+        float freqErrorHz;
     };
     /// Consume the note for this copy into o, if one is fresh enough. Call with queueLock held.
     void takeLoraNote(const meshtastic_MeshPacket &p, Observation &o);

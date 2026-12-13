@@ -80,6 +80,11 @@
 // given one another's rate; a value stored for a copy no radio noted, for a non-LoRa copy, or for an unknown or bogus
 // header rate (airtime is still known there); a stale, already used or superseded note taken; the newest note evicted
 // instead of the oldest.
+//
+// Frequency error: rx_frame.fei_hz and rx_corrupt.fei_hz hold the chip's frequency error estimate for each frame, read
+// once with the header info on the thread path, or by the readout task for a captured frame, and NULL where the driver
+// has none. It travels with the coding rate in the same note. Regressions guarded: a corrupt frame stored without it; a
+// captured frame's taken from the chip after the fact; NAN stored as a number instead of NULL.
 #include "TestUtil.h"
 #include <cstdio>
 #include <cstdlib>
@@ -1129,6 +1134,9 @@ class TapRadio : public RadioLibInterface
     bool headerInfoValid = false;
     uint8_t headerRawCr = 0;
     uint32_t headerInfoReads = 0;
+    // What the chip reports as the frame's frequency error on the thread path; NAN where the driver has none
+    float freqErrorHz = NAN;
+    uint32_t freqErrorReads = 0;
 
     // The radio thread's path: RX_DONE has been raised and the frame is still in the chip.
     void receive()
@@ -1139,7 +1147,7 @@ class TapRadio : public RadioLibInterface
 
     // The readout task's path: the frame was already taken into radioBuffer, with its state and metadata.
     void receiveCaptured(const uint8_t *bytes, size_t len, int16_t state, float snr, int32_t rssi, bool headerValid = false,
-                         uint8_t rawCr = 0)
+                         uint8_t rawCr = 0, float capturedFreqErrorHz = NAN)
     {
         memcpy(&radioBuffer, bytes, len);
         CapturedRxInfo info = {};
@@ -1149,6 +1157,7 @@ class TapRadio : public RadioLibInterface
         info.rssi = rssi;
         info.headerInfoValid = headerValid;
         info.rxCR = rawCr;
+        info.freqErrorHz = capturedFreqErrorHz;
         handleReceiveInterrupt(&info);
     }
 
@@ -1158,6 +1167,12 @@ class TapRadio : public RadioLibInterface
         cr = headerRawCr;
         hasCRC = true;
         return headerInfoValid;
+    }
+
+    float readFrequencyError() override
+    {
+        freqErrorReads++;
+        return freqErrorHz;
     }
 
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
@@ -1615,6 +1630,72 @@ void test_full_note_ring_evicts_the_oldest_note(void)
                             scalar(map, "SELECT count(*) FROM rx_frame WHERE airtime_ms = 100 + packet_id - 0x8400;"));
 }
 
+// A good frame on the thread path, a captured one and a CRC failure: each row has its own frame's frequency error, the
+// captured frame's from the capture, and the chip is read once per thread-path frame.
+void test_frequency_error_is_stored_for_good_and_corrupt_frames(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    rig.capture.hold = true;
+    const uint8_t body[] = {1, 2, 3};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8501, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.freqErrorHz = -1234.5f;
+    rig.radio.receive();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.radio.freqErrorReads, "the chip's frequency error is read once per frame");
+
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8502, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    rig.radio.receiveCaptured(frame, len, RADIOLIB_ERR_NONE, 3.0f, -90, true, 1, 2500.0f);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.radio.freqErrorReads, "a captured frame's frequency error comes from the capture");
+
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8503, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    frame[sizeof(PacketHeader) + 1] ^= 0x40;
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID;
+    rig.phy.readState = RADIOLIB_ERR_CRC_MISMATCH;
+    rig.radio.freqErrorHz = 4321.0f;
+    rig.radio.receive();
+
+    for (meshtastic_MeshPacket *p : rig.capture.held)
+        map.observeRx(*p);
+    TEST_ASSERT_EQUAL_INT(3, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT fei_hz = -1234.5 FROM rx_frame WHERE packet_id = 0x8501;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT fei_hz = 2500 FROM rx_frame WHERE packet_id = 0x8502;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT fei_hz = 4321 FROM rx_corrupt;"));
+}
+
+// A driver with no frequency error leaves NULL on both tables, not NaN or 0; so does a copy no radio noted.
+void test_frequency_error_the_driver_lacks_is_stored_as_null(void)
+{
+    MeshMapModule map(dbPath);
+    RxRig rig(map);
+    rig.capture.hold = true;
+    const uint8_t body[] = {1, 2, 3};
+    uint8_t frame[MeshMapModule::MAX_FRAME_LEN];
+    size_t len = airFrame(frame, encryptData(SENDER, DEST, 0x8511, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    rig.radio.receive();
+
+    len = airFrame(frame, encryptData(SENDER, DEST, 0x8512, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3)));
+    loadFrame(rig.phy, frame, len);
+    rig.phy.irqFlags = IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_VALID;
+    rig.phy.readState = RADIOLIB_ERR_CRC_MISMATCH;
+    rig.radio.receive();
+
+    for (meshtastic_MeshPacket *p : rig.capture.held)
+        map.observeRx(*p);
+    meshtastic_MeshPacket unnoted = encryptData(SENDER, DEST, 0x8513, makeData(meshtastic_PortNum_TEXT_MESSAGE_APP, body, 3));
+    map.observeRx(unnoted);
+    TEST_ASSERT_EQUAL_INT(3, map.flush());
+
+    TEST_ASSERT_EQUAL_INT64(2, scalar(map, "SELECT count(*) FROM rx_frame WHERE fei_hz IS NULL;"));
+    TEST_ASSERT_EQUAL_INT64(1, scalar(map, "SELECT fei_hz IS NULL FROM rx_corrupt;"));
+}
+
 #else
 
 void setUp(void) {}
@@ -1673,6 +1754,8 @@ void setup()
     RUN_TEST(test_stale_or_used_note_is_not_taken);
     RUN_TEST(test_note_for_a_reused_pool_slot_replaces_the_dropped_copys);
     RUN_TEST(test_full_note_ring_evicts_the_oldest_note);
+    RUN_TEST(test_frequency_error_is_stored_for_good_and_corrupt_frames);
+    RUN_TEST(test_frequency_error_the_driver_lacks_is_stored_as_null);
 #endif
     exit(UNITY_END());
 }

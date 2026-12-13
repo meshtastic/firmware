@@ -11,6 +11,7 @@
 #include "mesh/Throttle.h"
 #include "mesh/mesh-pb-constants.h"
 #include "sleep.h"
+#include <cmath>
 #include <cstdlib>
 #include <sys/time.h>
 
@@ -146,6 +147,10 @@ static const char *const MIGRATIONS[] = {
     "  precision_bits INTEGER"
     ");"
     "CREATE INDEX nodedb_heard ON nodedb(last_heard);",
+
+    // v2: the chip's frequency error estimate in Hz for each frame, NULL when unknown
+    "ALTER TABLE rx_frame ADD COLUMN fei_hz REAL;"
+    "ALTER TABLE rx_corrupt ADD COLUMN fei_hz REAL;",
 };
 
 int MeshMapModule::schemaVersion()
@@ -251,9 +256,10 @@ bool MeshMapModule::prepareStatements()
     static const char *const SQL[STMT_COUNT] = {
         "INSERT INTO rx_frame(rx_time_ms, sender, destination, packet_id, channel_hash, hop_start, hop_limit, relay_byte,"
         " next_hop_byte, want_ack, via_mqtt, transport, snr, rssi, size, airtime_ms, cr, portnum, our_action, decoded,"
-        " payload) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?20, ?16, 0, ?17, ?18);",
-        "INSERT INTO rx_corrupt(rx_time_ms, size, snr, rssi, airtime_ms, error, header_valid, raw)"
-        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        " payload, fei_hz) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?20, ?16, 0, ?17, ?18,"
+        " ?21);",
+        "INSERT INTO rx_corrupt(rx_time_ms, size, snr, rssi, airtime_ms, error, header_valid, raw, fei_hz)"
+        " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
         "DELETE FROM rx_corrupt WHERE rowid IN (SELECT rowid FROM rx_corrupt WHERE rx_time_ms < ?1 LIMIT ?2);",
         "INSERT INTO node(nodenum, first_heard, last_heard) VALUES(?1, ?2, ?2) ON CONFLICT(nodenum) DO UPDATE SET"
         " first_heard = min(first_heard, excluded.first_heard), last_heard = max(last_heard, excluded.last_heard);",
@@ -331,6 +337,7 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
     o.snr = p.rx_snr;
     o.hasRssi = p.has_rx_rssi;
     o.rssi = p.rx_rssi;
+    o.freqErrorHz = NAN;
 
     meshtastic_Data data;
     if (p.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
@@ -370,7 +377,7 @@ void MeshMapModule::observeRx(const meshtastic_MeshPacket &p)
     pending.push_back(o);
 }
 
-void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs)
+void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRate, uint32_t airtimeMs, float freqErrorHz)
 {
     if (!isReady())
         return;
@@ -386,7 +393,7 @@ void MeshMapModule::noteLoraRx(const meshtastic_MeshPacket *p, uint8_t codingRat
         if (slot->packet && (!n.packet || now - n.notedAtMs > now - slot->notedAtMs))
             slot = &n;
     }
-    *slot = {p, p->from, p->id, now, airtimeMs, codingRate};
+    *slot = {p, p->from, p->id, now, airtimeMs, codingRate, freqErrorHz};
 }
 
 void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
@@ -398,6 +405,7 @@ void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
         if (Throttle::isWithinTimespanMs(n.notedAtMs, LORA_NOTE_MAX_AGE_MS)) {
             o.codingRate = n.codingRate;
             o.airtimeMs = n.airtimeMs;
+            o.freqErrorHz = n.freqErrorHz;
         }
         n.packet = nullptr;
         return;
@@ -405,7 +413,7 @@ void MeshMapModule::takeLoraNote(const meshtastic_MeshPacket &p, Observation &o)
 }
 
 void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, size_t len, float snr, int32_t rssi,
-                                     uint32_t airtimeMs, int16_t error, int8_t headerValid)
+                                     uint32_t airtimeMs, int16_t error, int8_t headerValid, float freqErrorHz)
 {
     if (!isReady())
         return;
@@ -414,6 +422,7 @@ void MeshMapModule::observeCorruptRx(int64_t rxTimeMs, const uint8_t *bytes, siz
     c.snr = snr;
     c.rssi = rssi;
     c.airtimeMs = airtimeMs;
+    c.freqErrorHz = freqErrorHz;
     c.error = error;
     c.headerValid = headerValid;
     c.size = (uint16_t)len;
@@ -714,6 +723,8 @@ void MeshMapModule::write(const Observation &o)
         sqlite3_bind_int64(s, 19, o.airtimeMs);
     if (o.codingRate)
         sqlite3_bind_int(s, 20, o.codingRate);
+    if (!std::isnan(o.freqErrorHz))
+        sqlite3_bind_double(s, 21, o.freqErrorHz);
     if (decoded)
         sqlite3_bind_int(s, 16, o.portnum);
     sqlite3_bind_int(s, 17, (int)o.decoded);
@@ -803,6 +814,8 @@ void MeshMapModule::writeCorrupt(const CorruptObservation &c)
         sqlite3_bind_int(s, 7, c.headerValid);
     if (c.hasRaw)
         sqlite3_bind_blob(s, 8, c.raw, c.size < sizeof(c.raw) ? c.size : sizeof(c.raw), SQLITE_STATIC);
+    if (!std::isnan(c.freqErrorHz))
+        sqlite3_bind_double(s, 9, c.freqErrorHz);
     step(s);
 }
 

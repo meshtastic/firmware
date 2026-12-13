@@ -461,9 +461,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         float snr;
         int16_t state; // readData()'s result
         uint16_t len;
-        uint8_t rxCR;         // the LoRa header's raw coding rate, read with the frame
-        bool hasCRC;          // the LoRa header's CRC flag, likewise
-        bool headerInfoValid; // false where the chip would not report them
+        uint8_t rxCR;            // the LoRa header's raw coding rate, read with the frame
+        bool hasCRC;             // the LoRa header's CRC flag, likewise
+        bool headerInfoValid;    // false where the chip would not report them
+        float freqErrorHz = NAN; // the chip's frequency error estimate for the frame; NAN where not read
     };
 
     /** Read out and deliver the frame behind RX_DONE; with captured, deliver one the readout task already took */
@@ -472,8 +473,12 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
   private:
 #if ARCH_PORTDUINO && HAS_SQLITE3
     /** Copy a frame readData() rejected into MeshMap, from the error path; headerValid is 1, 0 or -1 for unknown */
-    void observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state, int8_t headerValid);
+    void observeCorruptRx(const CapturedRxInfo *captured, size_t length, uint32_t rxMsec, int16_t state, int8_t headerValid,
+                          float freqErrorHz);
 #endif
+
+    /** readFrequencyError() where MeshMap will keep it, else NAN without touching the chip */
+    float frequencyErrorForMap();
 
     /** Set across the getPacketTime() of a received frame, so computePacketTime() takes the header info read with it
      *  instead of reading the chip. Only ever set and cleared on the radio thread, inside handleReceiveInterrupt(). */
@@ -565,6 +570,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** The LoRa header's raw coding rate and CRC flag for the frame the chip holds now; false where it cannot report
      *  them. Read with the frame, not later: on a chip left listening the status describes whatever it is receiving. */
     virtual bool readRxHeaderInfo(uint8_t &, bool &) { return false; }
+
+    /** The chip's frequency error estimate in Hz for the frame it holds now, read like readRxHeaderInfo(); NAN where the
+     *  driver has none. It is set by the demodulator, so it is there for a frame that then fails its CRC as well. */
+    virtual float readFrequencyError() { return NAN; }
 
     /** Drop what the chip still holds of a frame nobody will read out. Only a chip that receives into a FIFO keeps it:
      *  there the next readout would start with the dropped frame's bytes. */
