@@ -5,14 +5,14 @@
 #include "TelemetryBatch.h"
 #include "TelemetryScheduler.h"
 #include "mesh/Channels.h"
-#if !MESHTASTIC_EXCLUDE_MQTT
+#if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
 #include "mqtt/MQTT.h"
 #endif
 
 /// The direct uplink is configured and the broker is reachable
 inline bool telemetryMqttUplinkAvailable()
 {
-#if !MESHTASTIC_EXCLUDE_MQTT
+#if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
     return moduleConfig.mqtt.enabled && moduleConfig.mqtt.telemetry_uplink_enabled && mqtt &&
            mqtt->uplinksOwnPacketsOn(channels.getPrimaryIndex());
 #else
@@ -24,7 +24,7 @@ inline bool telemetryMqttUplinkAvailable()
 /// The direct uplink publishes only with uplink on the primary channel (MQTT::publishOwnPacket).
 inline bool telemetryMqttUplinkConfigured()
 {
-#if !MESHTASTIC_EXCLUDE_MQTT
+#if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
     return moduleConfig.mqtt.enabled && moduleConfig.mqtt.telemetry_uplink_enabled &&
            channels.getByIndex(channels.getPrimaryIndex()).settings.uplink_enabled;
 #else
@@ -82,7 +82,7 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
         }
         LOG_INFO("Telemetry: send %u buffered readings to mesh, %u bytes", (unsigned)taken, (unsigned)size);
     } else {
-#if !MESHTASTIC_EXCLUDE_MQTT
+#if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
         const bool sent = mqtt && mqtt->publishOwnPacket(*p);
 #else
         const bool sent = false;
@@ -113,7 +113,7 @@ template <typename T> uint32_t autofitTelemetryReadMs(TelemetryStore<T> &store, 
 /// @return readings published
 template <typename T, typename Alloc> uint16_t publishTelemetryReadings(TelemetryStore<T> &store, Alloc alloc)
 {
-#if !MESHTASTIC_EXCLUDE_MQTT
+#if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
     uint16_t sent = 0;
     TelemetryReading<T> reading;
     for (uint16_t i = 0; i < store.size() && sent < TELEMETRY_MAX_READINGS_PER_BATCH; i++) {

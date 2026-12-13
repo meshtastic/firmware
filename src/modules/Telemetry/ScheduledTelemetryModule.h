@@ -68,9 +68,13 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             default_telemetry_phone_interval_secs);
         // Deep sleeping, each uplink costs a Wi-Fi join: batch it like the mesh, on the read wake-ups
         c.publishOnReads = isPowerSavingSensor();
+#if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
         c.mqttMs = config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && moduleConfig.mqtt.telemetry_uplink_enabled
                        ? (c.publishOnReads ? c.meshMs : c.readMs)
                        : 0;
+#else
+        c.mqttMs = 0; // no network of its own: no direct uplink
+#endif
         // A SENSOR batches only when its read interval is set and shorter than the mesh interval;
         // otherwise each reading goes out alone as Telemetry, which every client understands.
         c.batchReadings = readSecs && config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR && c.readMs < c.meshMs;

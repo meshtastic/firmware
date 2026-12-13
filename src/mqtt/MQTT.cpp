@@ -63,6 +63,7 @@ static bool isConnected = false;
 static uint32_t lastPositionUnavailableWarning = 0;
 static const uint32_t POSITION_UNAVAILABLE_WARNING_INTERVAL_MS = 15000; // 15 seconds
 
+#if HAS_NETWORKING
 // What a SENSOR with the direct telemetry uplink publishes itself: its batches, and its stored readings
 // when it does not batch. Device metrics and the rest still go by the channel uplink.
 bool isDirectlyUplinkedTelemetry(const meshtastic_Data &d)
@@ -87,6 +88,7 @@ bool isDirectlyUplinkedTelemetry(const meshtastic_Data &d)
            t.which_variant == meshtastic_Telemetry_power_metrics_tag ||
            t.which_variant == meshtastic_Telemetry_health_metrics_tag;
 }
+#endif
 
 inline bool shouldDropMqttDownlink(const meshtastic_MeshPacket &packet)
 {
@@ -796,10 +798,12 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
         }
 
         // With the direct telemetry uplink on, our stored readings reach the broker only that way, never twice
+#if HAS_NETWORKING
         if (isFromUs(&mp_decoded) && isDirectlyUplinkedTelemetry(mp_decoded.decoded)) {
             LOG_DEBUG("MQTT onSend - own telemetry goes by direct uplink");
             return;
         }
+#endif
 
         if (isConfiguredForDefaultServer && (mp_decoded.decoded.portnum == meshtastic_PortNum_RANGE_TEST_APP ||
                                              mp_decoded.decoded.portnum == meshtastic_PortNum_DETECTION_SENSOR_APP)) {
@@ -955,6 +959,7 @@ void MQTT::perhapsReportToMap()
     last_report_to_map = Time::skipZero(Time::getMillis());
 }
 
+#if HAS_NETWORKING
 bool MQTT::uplinksOwnPacketsOn(ChannelIndex chIndex)
 {
     return (moduleConfig.mqtt.proxy_to_client_enabled || isConnectedDirectly()) &&
@@ -1006,3 +1011,4 @@ bool MQTT::publishOwnPacket(meshtastic_MeshPacket &mp)
     LOG_DEBUG("MQTT publish own packet to %s, %u bytes", topic.c_str(), (unsigned)numBytes);
     return publish(topic.c_str(), bytes, numBytes, false);
 }
+#endif
