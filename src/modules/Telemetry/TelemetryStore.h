@@ -11,7 +11,6 @@
 enum TelemetryPublishChannel : uint8_t {
     TELEMETRY_PUBLISHED_MESH = 1 << 0,
     TELEMETRY_PUBLISHED_PHONE = 1 << 1,
-    TELEMETRY_PUBLISHED_MQTT = 1 << 2,
 };
 
 template <typename T> struct TelemetryReading {
@@ -138,7 +137,7 @@ template <typename T> uint16_t dropTimelessTelemetryReadings(TelemetryStore<T> &
             continue;
         if (!(r.publishedMask & TELEMETRY_PUBLISHED_MESH))
             dropped++;
-        for (TelemetryPublishChannel ch : {TELEMETRY_PUBLISHED_MESH, TELEMETRY_PUBLISHED_PHONE, TELEMETRY_PUBLISHED_MQTT}) {
+        for (TelemetryPublishChannel ch : {TELEMETRY_PUBLISHED_MESH, TELEMETRY_PUBLISHED_PHONE}) {
             if (!(r.publishedMask & ch))
                 store.markPublished(i, ch);
         }
@@ -155,7 +154,7 @@ template <typename T> uint16_t copyTelemetryReadings(TelemetryStore<T> &from, Te
     for (uint16_t i = 0; i < from.size(); i++) {
         if (!from.at(i, r) || !to.push(r.metrics, r.time, r.deltaSecs))
             continue;
-        for (TelemetryPublishChannel ch : {TELEMETRY_PUBLISHED_MESH, TELEMETRY_PUBLISHED_PHONE, TELEMETRY_PUBLISHED_MQTT}) {
+        for (TelemetryPublishChannel ch : {TELEMETRY_PUBLISHED_MESH, TELEMETRY_PUBLISHED_PHONE}) {
             if (r.publishedMask & ch)
                 to.markPublished(to.size() - 1, ch);
         }

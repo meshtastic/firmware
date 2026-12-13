@@ -23,7 +23,7 @@
 //    registered module is idle, until the earliest one needs the node.
 //
 // Regressions guarded: reads drifting by the warm-up each cycle, or happening on a cold sensor;
-// phone cadence filling the store and multiplying mesh/MQTT traffic; a sensor slept when it cannot
+// phone cadence filling the store and multiplying mesh traffic; a sensor slept when it cannot
 // warm up in time (it would never produce a reading); a busy loop while airtime blocks the mesh;
 // deltaSecs lost or doubled across deep sleep; one module putting the node to sleep through another
 // module's read.
@@ -32,9 +32,9 @@ static constexpr uint32_t READ_MS = 360000U;  // 6 min
 static constexpr uint32_t PHONE_MS = 60000U;  // 1 min
 static constexpr uint32_t MESH_MS = 1800000U; // 30 min
 
-static TelemetryCadence cadence(uint32_t mqttMs = 0)
+static TelemetryCadence cadence()
 {
-    return {READ_MS, PHONE_MS, MESH_MS, mqttMs};
+    return {READ_MS, PHONE_MS, MESH_MS};
 }
 
 // SENSOR reading more often than it publishes: readings go out in batches
@@ -48,7 +48,7 @@ static TelemetryCadence batchedCadence()
 // Power-saving SENSOR: the publishes ride on the read wake-ups
 static TelemetryCadence sleepyCadence()
 {
-    TelemetryCadence c = {READ_MS, PHONE_MS, MESH_MS, MESH_MS};
+    TelemetryCadence c = cadence();
     c.publishOnReads = true;
     return c;
 }
@@ -237,16 +237,13 @@ static void test_scheduler_nextActionSubtractsWarmUpLead()
     TEST_ASSERT_EQUAL_UINT32(0, s.msUntilNextAction(1000U + READ_MS - 10000U, cadence(), false, 1000U, 30000U));
 }
 
-static void test_scheduler_nextActionTakesEarliestOfReadMeshMqtt()
+static void test_scheduler_nextActionTakesEarliestOfReadAndMesh()
 {
     TelemetryScheduler s;
     s.onRead(1000U, true, true);
-    s.onMqttPublished(1000U);
     // mesh due in 60 s beats the read
     const uint32_t lastMesh = 1000U + 60000U - MESH_MS;
     TEST_ASSERT_EQUAL_UINT32(60000U, s.msUntilNextAction(1000U, cadence(), false, lastMesh, 0U));
-    // mqtt every 2 min beats a mesh sent just now
-    TEST_ASSERT_EQUAL_UINT32(120000U, s.msUntilNextAction(1000U, cadence(120000U), false, 1000U, 0U));
 }
 
 // Power saving: only reads wake the node; a publish due before the next read waits for it, and one
@@ -255,7 +252,6 @@ static void test_scheduler_publishesRideOnReadsWhenSleepy()
 {
     TelemetryScheduler s;
     s.onRead(1000U, true, true, READ_MS);
-    s.onMqttPublished(1000U);
     const uint32_t lastMesh = 1000U + 60000U - MESH_MS; // mesh due in 60 s
     TEST_ASSERT_EQUAL_UINT32(READ_MS - 30000U, s.msUntilNextAction(1000U, sleepyCadence(), false, lastMesh, 30000U));
 
@@ -263,8 +259,6 @@ static void test_scheduler_publishesRideOnReadsWhenSleepy()
     const uint32_t read5 = 1000U + 5 * READ_MS;
     TEST_ASSERT_TRUE(s.meshDue(read5, 3000U, sleepyCadence()));
     TEST_ASSERT_FALSE(s.meshDue(read5, 3000U, cadence()));
-    TEST_ASSERT_TRUE(s.mqttDue(read5 - 2000U, sleepyCadence()));
-    TEST_ASSERT_FALSE(s.mqttDue(read5 - 2000U - TelemetryScheduler::PUBLISH_SLACK_MS, sleepyCadence()));
 }
 
 // The publish slack never shortens an airtime retry: a rejected send waits its full backoff
@@ -285,7 +279,6 @@ static void test_scheduler_retainedAcrossDeepSleep()
 {
     TelemetryScheduler before;
     before.onRead(100000U, true, true);
-    before.onMqttPublished(100000U);
     before.onMeshSent(100000U);
 
     TelemetryScheduler::Retained r = {};
@@ -530,8 +523,8 @@ static void test_batch_takesUnpublishedOldestFirstWithTimeOrDelta()
     TEST_ASSERT_TRUE(h.readings[1].has_delta_secs);
     TEST_ASSERT_EQUAL_UINT32(360, h.readings[1].delta_secs);
 
-    // The other channels still see all three
-    TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
+    // The phone channel still sees all three
+    TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_PHONE, 10, buf, sizeof(buf), size, idx));
 }
 
 // A RAM store that numbers its readings like the file store does, with chosen sequence numbers.
@@ -752,7 +745,7 @@ static void test_store_dropTimelessMarksOnlyReadingsWithoutTime()
 
     // Only the timeless reading the mesh had not had counts; both end up taken by every consumer
     TEST_ASSERT_EQUAL_UINT16(1, dropTimelessTelemetryReadings(store));
-    const uint8_t all = TELEMETRY_PUBLISHED_MESH | TELEMETRY_PUBLISHED_PHONE | TELEMETRY_PUBLISHED_MQTT;
+    const uint8_t all = TELEMETRY_PUBLISHED_MESH | TELEMETRY_PUBLISHED_PHONE;
     TelemetryReading<meshtastic_AirQualityMetrics> r;
     TEST_ASSERT_TRUE(store.at(0, r));
     TEST_ASSERT_EQUAL_UINT8(0, r.publishedMask);
@@ -773,7 +766,7 @@ static void test_store_copyKeepsReadingsAndMasks()
     from.push(aq(20), 0U, 60U);
     from.push(aq(30), 1120U);
     from.markPublished(0, TELEMETRY_PUBLISHED_MESH);
-    from.markPublished(1, TELEMETRY_PUBLISHED_MQTT);
+    from.markPublished(1, TELEMETRY_PUBLISHED_PHONE);
 
     TEST_ASSERT_EQUAL_UINT16(3, copyTelemetryReadings(from, to));
     TEST_ASSERT_EQUAL_UINT16(3, to.size());
@@ -784,7 +777,7 @@ static void test_store_copyKeepsReadingsAndMasks()
     TEST_ASSERT_EQUAL_UINT8(TELEMETRY_PUBLISHED_MESH, r.publishedMask);
     TEST_ASSERT_TRUE(to.at(1, r));
     TEST_ASSERT_EQUAL_UINT32(60U, r.deltaSecs);
-    TEST_ASSERT_EQUAL_UINT8(TELEMETRY_PUBLISHED_MQTT, r.publishedMask);
+    TEST_ASSERT_EQUAL_UINT8(TELEMETRY_PUBLISHED_PHONE, r.publishedMask);
     TEST_ASSERT_TRUE(to.at(2, r));
     TEST_ASSERT_EQUAL_UINT8(0, r.publishedMask);
 
@@ -793,7 +786,7 @@ static void test_store_copyKeepsReadingsAndMasks()
     copyTelemetryReadings(from, small);
     TEST_ASSERT_TRUE(small.at(0, r));
     TEST_ASSERT_EQUAL_UINT32(20U, r.metrics.pm25_standard);
-    TEST_ASSERT_EQUAL_UINT8(TELEMETRY_PUBLISHED_MQTT, r.publishedMask);
+    TEST_ASSERT_EQUAL_UINT8(TELEMETRY_PUBLISHED_PHONE, r.publishedMask);
 }
 
 // ------------------------------------------------------------------ shared deep sleep
@@ -870,7 +863,7 @@ void setup()
     RUN_TEST(test_scheduler_meshBacksOffWhenNothingWentOut);
     RUN_TEST(test_scheduler_meshEmptyWaitsForNextStoredReading);
     RUN_TEST(test_scheduler_nextActionSubtractsWarmUpLead);
-    RUN_TEST(test_scheduler_nextActionTakesEarliestOfReadMeshMqtt);
+    RUN_TEST(test_scheduler_nextActionTakesEarliestOfReadAndMesh);
     RUN_TEST(test_scheduler_publishesRideOnReadsWhenSleepy);
     RUN_TEST(test_scheduler_slackDoesNotShortenRetry);
     RUN_TEST(test_scheduler_retainedAcrossDeepSleep);

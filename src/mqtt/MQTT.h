@@ -44,13 +44,6 @@ class MQTT : private concurrency::OSThread
      */
     void onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex);
 
-    /// Publish our own packet straight to the broker on the primary channel, encrypted like Router::send()
-    /// when MQTT encryption is on. False if not connected or that channel does not uplink.
-    bool publishOwnPacket(meshtastic_MeshPacket &mp);
-
-    /// True when a packet this node sends on chIndex reaches the broker through onSend()
-    bool uplinksOwnPacketsOn(ChannelIndex chIndex);
-
     bool isConnectedDirectly();
 
     bool publish(const char *topic, const char *payload, bool retained);
