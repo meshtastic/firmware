@@ -53,9 +53,10 @@ int32_t DeviceTelemetryModule::runOnce()
 bool DeviceTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *t)
 {
     if (t->which_variant == meshtastic_Telemetry_device_metrics_tag) {
-        // A request sets the variant with no fields: it is not a reading, so it must not replace the sender's metrics
-        const meshtastic_DeviceMetrics &m = t->variant.device_metrics;
-        if (!(m.has_battery_level || m.has_voltage || m.has_channel_utilization || m.has_air_util_tx || m.has_uptime_seconds))
+        // A request sets the variant with no fields: it is not a reading, so it must not replace the sender's metrics.
+        // ProtobufModule zeroes the struct before decoding, so an empty one compares equal to init_zero.
+        static const meshtastic_DeviceMetrics empty = meshtastic_DeviceMetrics_init_zero;
+        if (memcmp(&t->variant.device_metrics, &empty, sizeof(empty)) == 0)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
         const char *sender = getSenderShortName(mp);
