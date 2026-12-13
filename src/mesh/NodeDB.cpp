@@ -1134,8 +1134,6 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
 
 #ifdef ARCH_NRF52
         LOG_INFO("Clear bluetooth bonds");
-        bond_print_list(BLE_GAP_ROLE_PERIPH);
-        bond_print_list(BLE_GAP_ROLE_CENTRAL);
         Bluefruit.Periph.clearBonds();
         Bluefruit.Central.clearBonds();
 #endif
