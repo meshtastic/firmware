@@ -26,8 +26,9 @@
 
 #include "FSCommon.h"
 
-// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32: tiny flash.
-#if !defined(POWER_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
+// SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32 (tiny flash)
+// nor without batching.
+#if !defined(POWER_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32) && !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
 #define POWER_TELEMETRY_HISTORY_PATH "/prefs/power_history.bin"
 #endif
 #ifdef POWER_TELEMETRY_HISTORY_PATH
