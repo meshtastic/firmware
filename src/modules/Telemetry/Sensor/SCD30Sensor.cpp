@@ -30,6 +30,7 @@ bool SCD30Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     if (scd30.getDataReady(dataReady) == SCD30_NO_ERROR && dataReady) {
         LOG_INFO("%s: kept measuring", sensorName);
         state = SCD30_MEASUREMENT;
+        keptAtInit = true;
     } else if (!startMeasurement()) {
         LOG_ERROR("%s: Failed to start periodic measurement", sensorName);
         return false;
@@ -61,8 +62,15 @@ bool SCD30Sensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (scd30.readMeasurementData(co2, temperature, humidity) != SCD30_NO_ERROR) {
         LOG_ERROR("%s: Failed to read measurement data", sensorName);
+        if (keptAtInit) {
+            // The kept measurement was not running after all: start it
+            keptAtInit = false;
+            state = SCD30_IDLE;
+            startMeasurement();
+        }
         return false;
     }
+    keptAtInit = false;
 
     if (co2 == 0) {
         LOG_ERROR("%s: Invalid CO₂ reading", sensorName);

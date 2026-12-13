@@ -102,8 +102,16 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (error != SCD4X_NO_ERROR || !dataReady) {
         LOG_ERROR("SCD4X: Data is not ready");
+        if (keptAtInit) {
+            // The kept measurement was not running after all: start it the full way
+            keptAtInit = false;
+            stopMeasurement();
+            if (startMeasurement())
+                co2MeasureStarted = millis();
+        }
         return false;
     }
+    keptAtInit = false;
 
     error = scd4x.readMeasurement(co2, temperature, humidity);
 
@@ -181,6 +189,7 @@ bool SCD4XSensor::keepRunningMeasurement()
         return false;
     LOG_INFO("%s: kept measuring", sensorName);
     state = SCD4X_MEASUREMENT;
+    keptAtInit = true;
     co2MeasureStarted = millis() - SCD4X_WARMUP_MS; // already past its first reading
     return true;
 }
