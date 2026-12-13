@@ -42,7 +42,13 @@ static const char *const MIGRATIONS[] = {
     "  portnum INTEGER,"
     "  our_action INTEGER NOT NULL DEFAULT 0," // MeshMapAction
     "  decoded INTEGER NOT NULL DEFAULT 0,"    // MeshMapDecode
-    "  payload BLOB"                           // encrypted, as received after the 16-byte PacketHeader; NULL when not over LoRa
+    "  payload BLOB,"                          // encrypted, as received after the 16-byte PacketHeader; NULL when not over LoRa
+    "  fei_hz REAL,"                           // the chip's frequency error estimate; NULL when unknown
+    // Instantaneous RSSI samples (antenna-referred dBm) taken during the frame's airtime; all NULL when none fell in it.
+    "  rssi_n INTEGER,"
+    "  rssi_min INTEGER,"
+    "  rssi_max INTEGER,"
+    "  rssi_mean REAL"
     ");"
     "CREATE INDEX rx_frame_packet ON rx_frame(sender, packet_id);"
     "CREATE INDEX rx_frame_time ON rx_frame(rx_time_ms);"
@@ -56,7 +62,12 @@ static const char *const MIGRATIONS[] = {
     "  airtime_ms INTEGER,"
     "  error INTEGER NOT NULL," // RadioLib state
     "  header_valid INTEGER,"   // 1 valid LoRa header, 0 header error, NULL unknown
-    "  raw BLOB"                // the whole frame as read, PacketHeader included; NULL when header_valid = 0
+    "  raw BLOB,"               // the whole frame as read, PacketHeader included; NULL when header_valid = 0
+    "  fei_hz REAL,"            // as in rx_frame
+    "  rssi_n INTEGER,"
+    "  rssi_min INTEGER,"
+    "  rssi_max INTEGER,"
+    "  rssi_mean REAL"
     ");"
     "CREATE INDEX rx_corrupt_time ON rx_corrupt(rx_time_ms);"
 
@@ -146,22 +157,9 @@ static const char *const MIGRATIONS[] = {
     "  location_source INTEGER,"
     "  precision_bits INTEGER"
     ");"
-    "CREATE INDEX nodedb_heard ON nodedb(last_heard);",
+    "CREATE INDEX nodedb_heard ON nodedb(last_heard);"
 
-    // v2: the chip's frequency error estimate in Hz for each frame, NULL when unknown
-    "ALTER TABLE rx_frame ADD COLUMN fei_hz REAL;"
-    "ALTER TABLE rx_corrupt ADD COLUMN fei_hz REAL;",
-
-    // v3: instantaneous RSSI (antenna-referred dBm) sampled while each frame arrived, all NULL when no sample fell in its
-    // airtime; and noise, every sample in each NOISE_BUCKET_MS bucket starting at t_ms, frames included.
-    "ALTER TABLE rx_frame ADD COLUMN rssi_n INTEGER;"
-    "ALTER TABLE rx_frame ADD COLUMN rssi_min INTEGER;"
-    "ALTER TABLE rx_frame ADD COLUMN rssi_max INTEGER;"
-    "ALTER TABLE rx_frame ADD COLUMN rssi_mean REAL;"
-    "ALTER TABLE rx_corrupt ADD COLUMN rssi_n INTEGER;"
-    "ALTER TABLE rx_corrupt ADD COLUMN rssi_min INTEGER;"
-    "ALTER TABLE rx_corrupt ADD COLUMN rssi_max INTEGER;"
-    "ALTER TABLE rx_corrupt ADD COLUMN rssi_mean REAL;"
+    // Every RSSI sample, frames included, per NOISE_BUCKET_MS bucket starting at t_ms.
     "CREATE TABLE noise("
     "  t_ms INTEGER NOT NULL,"
     "  n INTEGER NOT NULL,"

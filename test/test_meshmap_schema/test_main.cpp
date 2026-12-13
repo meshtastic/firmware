@@ -70,8 +70,11 @@ void test_fresh_database_reaches_current_schema(void)
     MeshMapModule map(dbPath);
 
     TEST_ASSERT_TRUE(map.isReady());
+    // One v1 until MeshMap ships: a file from a pre-release build reports v2 or v3 and must be refused, not migrated.
+    TEST_ASSERT_EQUAL_INT(1, MeshMapModule::schemaVersion());
     TEST_ASSERT_EQUAL_INT(MeshMapModule::schemaVersion(), map.database().userVersion());
-    for (const char *table : {"rx_frame", "node", "remote_report", "position", "route_hop", "session", "nodedb", "rx_corrupt"})
+    for (const char *table :
+         {"rx_frame", "node", "remote_report", "position", "route_hop", "session", "nodedb", "rx_corrupt", "noise"})
         TEST_ASSERT_TRUE_MESSAGE(tableExists(map.database().handle(), table), table);
 }
 
