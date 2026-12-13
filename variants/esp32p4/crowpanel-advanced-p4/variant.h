@@ -1,3 +1,5 @@
+#include <cstdint>
+
 #define HAS_WIRE 0
 #define I2C_SDA1 45
 #define I2C_SCL1 46
@@ -13,22 +15,44 @@
 #define SCREEN_TOUCH_INT 42
 #define SLEEP_TIME 180
 
+// The STC8H1Kxx MCU on the I2C bus (Wire1, SDA=45/SCL=46, slave addr 0x2F)
+// doubles as the battery monitor on every CrowPanel Advanced P4 board: the
+// 5" board and the 7"/9"/10.1" boards (STC8H1K08-36I, U14 on the schematic,
+// ADC_VBAT/POWER_CHRG nets). It serves 11 bytes of battery info at sequential
+// registers starting at STC8_REG_ADDR_BATTERY (mirrors the Waveshare
+// bsp_stc8h1kxx.h Battery_info_t). Confirmed for the larger boards by their
+// factory firmware ("stc8 i2c register fail" / "stc8 read battery info fail"
+// strings, same bsp_i2c stack).
+#define HAS_STC8_BATTERY
+#define STC8_I2C_SLAVE_DEV_ADDR 0x2F
+#define STC8_REG_ADDR_BATTERY 0x00
+
+typedef struct {
+    uint32_t adc_voltage; // Raw collected voltage (mV) before divider conversion
+    uint32_t bat_voltage; // Battery voltage after divider conversion (mV)
+    uint8_t bat_level;    // Battery percentage charge (%)
+    uint8_t bat_state;    // Stc8BatChargeState
+    uint8_t led_state;    // STC8 charge LED state (not used by firmware)
+} Stc8BatteryInfo;
+
+enum Stc8BatChargeState {
+    STC8_BAT_CHARGE_IDLE = 0,
+    STC8_BAT_CHARGE_CHARGING,      // Charging
+    STC8_BAT_CHARGE_FULLY_CHARGED, // Already full
+    STC8_BAT_CHARGE_NO_CHARGE,     // Not charging
+    STC8_BAT_CHARGE_ERROR,         // Error condition
+};
+
+extern bool stc8_battery_info_get(Stc8BatteryInfo *info);
+
 #if defined(CROWPANEL_ADV_P4_50)
 
+// Only the audio-amp SD pin path is needed here; the STC8 I2C port/pins,
+// backlight PWM register and touch/CSI reset outputs are handled inside
+// device-ui (LGFX_ELECROW_P4_50.h), which carries its own copies.
 extern void stc8_gpio_set_level(int gpio, unsigned char level);
-#define STC8_I2C_SLAVE_DEV_ADDR 0x2F
-#define STC8_I2C_PORT 1
-#define STC8_I2C_SDA_PIN 45
-#define STC8_I2C_SCL_PIN 46
-#define STC8_I2C_FREQ_HZ 400000
-
 #define STC8_REG_ADDR_SET_GPIO 0x18
-#define STC8_REG_ADDR_SET_PWM 0x20
-
-#define STC8_GPIO_OUT_TP_RST 0
-#define STC8_GPIO_OUT_CSI_RST 1
 #define STC8_GPIO_OUT_AUDIO_SD 2
-#define STC8_GPIO_OUT_LCD_BL_POWER 3
 
 // NS4168 amp
 #define AUDIO_POWER_ENABLE LOW
@@ -62,7 +86,6 @@ extern void stc8_gpio_set_level(int gpio, unsigned char level);
 // CrowPanel Advanced P4 70/90/101 wireless module socket signal pins changed
 // since v1.2 the original IO53 and IO54 were adjusted to IO27 and IO28,
 // and IO27 and IO28 were adjusted to IO53 and IO54, respectively.
-extern void stc8_gpio_set_level(int gpio, unsigned char level);
 
 #define GPS_DEFAULT_NOT_PRESENT 1
 #define GPS_RX_PIN 48

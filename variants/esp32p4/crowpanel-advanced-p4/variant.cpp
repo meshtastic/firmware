@@ -13,6 +13,33 @@ void stc8_gpio_set_level(int gpio, unsigned char level)
 }
 #endif
 
+#ifdef HAS_STC8_BATTERY
+bool stc8_battery_info_get(Stc8BatteryInfo *info)
+{
+    if (!info)
+        return false;
+    // The STC8 serves the battery info as sequential registers starting at
+    // STC8_REG_ADDR_BATTERY. Read one byte at a time (write the register
+    // address, then repeated-start read), mirroring the Waveshare demo's
+    // i2c_read_reg / stc8_battery_info_get.
+    uint8_t raw[sizeof(Stc8BatteryInfo)];
+    for (size_t i = 0; i < sizeof(raw); i++) {
+        Wire1.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
+        Wire1.write(STC8_REG_ADDR_BATTERY + i);
+        Wire1.endTransmission(false); // repeated start, keep the register pointer
+        if (Wire1.requestFrom((int)STC8_I2C_SLAVE_DEV_ADDR, 1) != 1)
+            return false;
+        raw[i] = Wire1.read();
+    }
+    info->adc_voltage = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+    info->bat_voltage = (uint32_t)raw[4] | ((uint32_t)raw[5] << 8) | ((uint32_t)raw[6] << 16) | ((uint32_t)raw[7] << 24);
+    info->bat_level = raw[8];
+    info->bat_state = raw[9];
+    info->led_state = raw[10];
+    return true;
+}
+#endif
+
 extern "C" void initVariant(void)
 {
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_SDMMC_POWER_PIN)
