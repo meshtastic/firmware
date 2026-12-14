@@ -1,0 +1,10 @@
+# FAULT: a radio in each IO extension slot on the factory solder bridges. Expect an ERROR for the
+# second radio, an ERROR that GPIO24 is both slot 1 Busy (SB17) and slot 2 Reset (SB21), and exit 1.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300
+    IOExtSlot2: RAK13300

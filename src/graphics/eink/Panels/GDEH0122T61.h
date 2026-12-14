@@ -14,9 +14,9 @@ class GDEH0122T61 : public PanelProfile
     {
         prePowerOn();
         SPIClass *spi = beginSpi();
-        auto *drv = new NicheGraphics::Drivers::GDEH0122T61();
-        drv->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
-        return drv;
+        auto *driver = new NicheGraphics::Drivers::GDEH0122T61();
+        driver->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
+        return driver;
     }
 };
 } // namespace NicheGraphics::Panels

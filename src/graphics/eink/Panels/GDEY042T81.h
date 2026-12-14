@@ -14,9 +14,9 @@ class GDEY042T81 : public PanelProfile
     {
         prePowerOn();
         SPIClass *spi = beginSpi();
-        auto *drv = new NicheGraphics::Drivers::GDEY042T81();
-        drv->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
-        return drv;
+        auto *driver = new NicheGraphics::Drivers::GDEY042T81();
+        driver->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
+        return driver;
     }
 };
 } // namespace NicheGraphics::Panels
