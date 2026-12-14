@@ -130,19 +130,15 @@ static bool thickMarkers()
     return currentResolution == ScreenResolution::High;
 }
 
-/** Draw a marker stroke, doubled into a 2 px line on high-res panels. */
+/** Draw a marker stroke; high-res panels use a 2x2 pen so every shape stays symmetric. */
 static void markerLine(OLEDDisplay *display, int x0, int y0, int x1, int y1)
 {
     display->drawLine(x0, y0, x1, y1);
     if (!thickMarkers())
         return;
-    // Thicken along the shallower axis so the second line never lands on the first.
-    const int dx = (x1 > x0) ? x1 - x0 : x0 - x1;
-    const int dy = (y1 > y0) ? y1 - y0 : y0 - y1;
-    if (dx >= dy)
-        display->drawLine(x0, y0 + 1, x1, y1 + 1);
-    else
-        display->drawLine(x0 + 1, y0, x1 + 1, y1);
+    display->drawLine(x0 + 1, y0, x1 + 1, y1);
+    display->drawLine(x0, y0 + 1, x1, y1 + 1);
+    display->drawLine(x0 + 1, y0 + 1, x1 + 1, y1 + 1);
 }
 
 /**
@@ -336,19 +332,6 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     const int pad = (currentResolution == ScreenResolution::High) ? 9 : 4;
 
     // -----------------------------------------------------------------------
-    // Radar circle - right side, padded, centred in the area below the header.
-    // -----------------------------------------------------------------------
-    // Capped at half the width so the node list keeps a usable column.
-    // Compact: everything right of the tiny-font list column.
-    const int radarDiam = compact ? std::min(sh - 2, sw - kCompactListW) : std::min(contentH - 2 * pad, sw / 2);
-    const int radarRadius = radarDiam / 2;
-    const int radarCX = compact ? x + sw - 1 - radarRadius : x + sw - pad - radarRadius;
-    const int radarCY = y + headerH + contentH / 2;
-
-    // Node list panel fills the space to the left of the radar circle.
-    const int listRight = radarCX - radarRadius - 4; // 4 px gap between list and circle
-
-    // -----------------------------------------------------------------------
     // GPS - bail gracefully if unavailable.  No fix → no scale to report,
     // so the header stays plain.
     // -----------------------------------------------------------------------
@@ -438,6 +421,64 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     const float scale = niceScaleMeters(maxDistM, s_zoomLevel);
 
     // -----------------------------------------------------------------------
+    // List metrics - measured first so the radar can make room for the widest name + distance.
+    // -----------------------------------------------------------------------
+    const int rowsPerCol = (kMaxPlotted + listCols - 1) / listCols;
+    const int rowPitch = std::max(kMinRowPitch, (listContentH - kListTopPad) / rowsPerCol);
+    const int listRows = std::min(plottedCount, listCols * std::max(1, (listContentH - kListTopPad) / rowPitch));
+
+    const int nameOffset = 7 + 2 * markerRadius();
+    constexpr int kNameDistGap = 6;
+    constexpr int kListRadarGap = 4;
+    constexpr int kMinRadarPad = 4;
+    int maxNameW = 0;
+    int maxDistW = 0;
+    auto listNeedW = [&]() {
+        display->setFont(listFont);
+        maxNameW = 0;
+        maxDistW = display->getStringWidth("999m"); // floor, so the layout doesn't jump as distances change
+        for (int i = 0; i < listRows; i++) {
+            char buf[10] = "";
+            nodeLabel(buf, sizeof(buf), entries[i].node);
+            maxNameW = std::max(maxNameW, (int)display->getStringWidth(buf));
+            formatDistM(buf, sizeof(buf), entries[i].distM);
+            maxDistW = std::max(maxDistW, (int)display->getStringWidth(buf));
+        }
+        return listCols * (nameOffset + maxNameW + kNameDistGap + maxDistW) + (listCols - 1) * kNameDistGap;
+    };
+
+    // -----------------------------------------------------------------------
+    // Radar circle - right side, centred in the area below the header.
+    // -----------------------------------------------------------------------
+    // Full size is capped at half the width; compact panels use everything right of the tiny-font list.
+    const int fullDiam = compact ? std::min(sh - 2, sw - kCompactListW) : std::min(contentH - 2 * pad, sw / 2);
+    const int minDiam = fullDiam * 3 / 4;
+    int radarDiam = fullDiam;
+    int radarPad = pad;
+    // Radar gives way to the list: edge padding first, then size down to minDiam.
+    auto fitRadar = [&]() {
+        const int deficit = listNeedW() - (sw - pad - fullDiam - kListRadarGap);
+        const int fromPad = std::max(0, std::min(deficit, pad - kMinRadarPad));
+        radarPad = pad - fromPad;
+        radarDiam = fullDiam - std::max(0, deficit - fromPad);
+        return radarDiam >= minDiam;
+    };
+    // Past minDiam the list drops to the smaller font instead.
+    if (!compact && !fitRadar() && listFont != FONT_SMALL_LOCAL) {
+        listFont = FONT_SMALL_LOCAL;
+        listFontH = _fontHeight(FONT_SMALL_LOCAL);
+        fitRadar();
+    }
+    radarDiam = std::max(radarDiam, minDiam);
+
+    const int radarRadius = radarDiam / 2;
+    const int radarCX = compact ? x + sw - 1 - radarRadius : x + sw - radarPad - radarRadius;
+    const int radarCY = y + headerH + contentH / 2;
+
+    // Node list panel fills the space to the left of the radar circle.
+    const int listRight = radarCX - radarRadius - kListRadarGap;
+
+    // -----------------------------------------------------------------------
     // Header - "Radar <scale>", drawn now that we know the outer-ring range.
     // Keeps the scale legible in the title bar instead of overlapping the
     // inner ring.
@@ -523,34 +564,8 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     //
     // Each row: marker symbol (matches the radar dot) | short name | distance.
     // -----------------------------------------------------------------------
-    const int rowsPerCol = (kMaxPlotted + listCols - 1) / listCols;
-    const int rowPitch = std::max(kMinRowPitch, (listContentH - kListTopPad) / rowsPerCol);
-    const int listRows = std::min(plottedCount, listCols * std::max(1, (listContentH - kListTopPad) / rowPitch));
+    display->setFont(listFont);
     const int colW = (listRight - x) / listCols;
-
-    const int nameOffset = 7 + 2 * markerRadius();
-    constexpr int kNameDistGap = 6;
-    int maxNameW = 0;
-    int maxDistW = 0;
-    auto measureList = [&]() {
-        display->setFont(listFont);
-        maxNameW = 0;
-        maxDistW = display->getStringWidth("999m"); // floor, so the font doesn't flip as distances change
-        for (int i = 0; i < listRows; i++) {
-            char buf[10] = "";
-            nodeLabel(buf, sizeof(buf), entries[i].node);
-            maxNameW = std::max(maxNameW, (int)display->getStringWidth(buf));
-            formatDistM(buf, sizeof(buf), entries[i].distM);
-            maxDistW = std::max(maxDistW, (int)display->getStringWidth(buf));
-        }
-        return nameOffset + maxNameW + kNameDistGap + maxDistW <= colW - (listCols > 1 ? kNameDistGap : 0);
-    };
-    // Radar size wins: if the widest name + distance won't fit, the list drops to the smaller font.
-    if (!measureList() && listFont != FONT_SMALL_LOCAL) {
-        listFont = FONT_SMALL_LOCAL;
-        listFontH = _fontHeight(FONT_SMALL_LOCAL);
-        measureList();
-    }
     // Distances sit just after the longest name, not at the far column edge.
     const int distOffset = nameOffset + maxNameW + kNameDistGap;
 
