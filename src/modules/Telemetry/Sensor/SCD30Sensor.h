@@ -54,7 +54,6 @@ class SCD30Sensor : public TelemetrySensor, public CO2CalibrationSensor
     // Parameters
     uint16_t ascActive = 1;
     uint16_t measurementInterval = 2;
-    bool keptAtInit = false; // measurement kept from before the boot, unconfirmed until a read gets data
 
   public:
     SCD30Sensor();

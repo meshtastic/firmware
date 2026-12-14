@@ -30,7 +30,6 @@ bool SCD30Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     if (scd30.getDataReady(dataReady) == SCD30_NO_ERROR && dataReady) {
         LOG_INFO("%s: kept measuring", sensorName);
         state = SCD30_MEASUREMENT;
-        keptAtInit = true;
     } else if (!startMeasurement()) {
         LOG_ERROR("%s: Failed to start periodic measurement", sensorName);
         return false;
@@ -60,20 +59,18 @@ bool SCD30Sensor::getMetrics(meshtastic_Telemetry *measurement)
     ReClockI2CGuard clockGuard(reClockI2C, SCD30_I2C_CLOCK_SPEED);
 #endif /* SCD30_I2C_CLOCK_SPEED */
 
-    if (scd30.readMeasurementData(co2, temperature, humidity) != SCD30_NO_ERROR) {
-        LOG_ERROR("%s: Failed to read measurement data", sensorName);
-        if (keptAtInit) {
-            // The kept measurement was not running after all: start it
-            keptAtInit = false;
-            state = SCD30_IDLE;
-            startMeasurement();
-        }
+    if (state == SCD30_IDLE) {
+        // A failed start is never retried by the scheduler (it does not sleep): retry it here
+        startMeasurement();
         return false;
     }
-    keptAtInit = false;
 
-    if (co2 == 0) {
-        LOG_ERROR("%s: Invalid CO₂ reading", sensorName);
+    // A stopped SCD30 still answers, with NaN: an invalid reading means it is not measuring, so start it
+    if (scd30.readMeasurementData(co2, temperature, humidity) != SCD30_NO_ERROR || !(co2 > 0) || isnan(temperature) ||
+        isnan(humidity)) {
+        LOG_ERROR("%s: No valid reading, start measuring", sensorName);
+        state = SCD30_IDLE;
+        startMeasurement();
         return false;
     }
 

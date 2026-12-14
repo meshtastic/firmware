@@ -77,6 +77,9 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (state != SCD4X_MEASUREMENT) {
         LOG_ERROR("%s: Not in measurement mode", sensorName);
+        // A failed restart is never retried by the scheduler (low-power mode does not sleep): retry it here
+        if (state == SCD4X_IDLE && startMeasurement())
+            co2MeasureStarted = millis();
         return false;
     }
 
