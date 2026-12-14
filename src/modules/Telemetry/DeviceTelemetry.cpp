@@ -56,7 +56,7 @@ bool DeviceTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
         // A request sets the variant with no fields: it is not a reading, so it must not replace the sender's metrics.
         // ProtobufModule zeroes the struct before decoding, so an empty one compares equal to init_zero.
         static const meshtastic_DeviceMetrics empty = meshtastic_DeviceMetrics_init_zero;
-        if (memcmp(&t->variant.device_metrics, &empty, sizeof(empty)) == 0)
+        if (!t->variant.device_metrics.has_battery_level)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
         const char *sender = getSenderShortName(mp);

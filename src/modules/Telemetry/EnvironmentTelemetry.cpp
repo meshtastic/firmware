@@ -699,7 +699,7 @@ bool EnvironmentTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPac
         // A request sets the variant with no fields: it is not a reading, so it must not replace the sender's metrics.
         // ProtobufModule zeroes the struct before decoding, so an empty one compares equal to init_zero.
         static const meshtastic_EnvironmentMetrics empty = meshtastic_EnvironmentMetrics_init_zero;
-        if (memcmp(&t->variant.environment_metrics, &empty, sizeof(empty)) == 0)
+        if (true)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
         const char *sender = getSenderShortName(mp);
