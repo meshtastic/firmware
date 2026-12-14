@@ -228,9 +228,6 @@ WaypointIngest WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet,
         entry.waypoint.inside_position_precision = 0;
     }
 
-    if (stored)
-        *stored = entry;
-
     // rx_time holds uptime, not an epoch, when has_rx_time is false; pass 0 so isExpired() resolves
     // the clock itself rather than comparing an expiry against seconds since boot.
     if (isExpired(entry, packet.has_rx_time ? packet.rx_time : 0)) {
@@ -244,12 +241,17 @@ WaypointIngest WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet,
             break;
         }
 
+        if (stored)
+            *stored = entry;
         removeWaypoint(entry.waypoint.id);
         return WaypointIngest::Applied;
     }
 
     if (!addStoredWaypoint(entry, locallyAuthored))
         return WaypointIngest::Ignored;
+
+    if (stored)
+        *stored = entry;
 
 #if ENABLE_WAYPOINT_PERSISTENCE
     markWaypointStoreUnsaved();

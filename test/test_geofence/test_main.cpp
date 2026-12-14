@@ -471,6 +471,48 @@ static void test_store_remoteWaypointsCannotEvictALocalOnlyZone()
     waypointStore.clearAllWaypoints();
 }
 
+static void test_store_ignoredLeavesTheCallersStoredEntryAlone()
+{
+    waypointStore.clearAllWaypoints();
+    // Ignored means the store deliberately changed nothing, so *stored must still hold whatever the caller put there:
+    // a caller trusting the header and announcing it would banner a waypoint that was refused.
+    StoredWaypoint out;
+    out.waypoint = meshtastic_Waypoint_init_zero;
+    out.waypoint.id = 0xDEADBEEF;
+
+    // 1. a mesh packet carrying the id of one of our zones
+    meshtastic_Waypoint zone = makeZone(4242, 0, 200, kUs, true).waypoint;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(zone, kUs), true) == WaypointIngest::Applied);
+    meshtastic_Waypoint over = meshtastic_Waypoint_init_zero;
+    over.id = 4242;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(over, kThem), false, &out) == WaypointIngest::Ignored);
+    TEST_ASSERT_EQUAL_UINT32(0xDEADBEEF, out.waypoint.id);
+
+    // 2. a deletion of a waypoint locked to somebody else
+    waypointStore.clearAllWaypoints();
+    meshtastic_Waypoint locked = meshtastic_Waypoint_init_zero;
+    locked.id = 4243;
+    locked.locked_to = kThem;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(locked, kThem), false) == WaypointIngest::Applied);
+    meshtastic_Waypoint del = meshtastic_Waypoint_init_zero;
+    del.id = 4243;
+    del.expire = 1;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(del, 0x3333CCCC), false, &out) == WaypointIngest::Ignored);
+    TEST_ASSERT_EQUAL_UINT32(0xDEADBEEF, out.waypoint.id);
+
+    // 3. no slot a mesh packet may take
+    waypointStore.clearAllWaypoints();
+    for (uint32_t i = 0; i < WAYPOINT_HISTORY_LIMIT; i++) {
+        meshtastic_Waypoint z = makeZone(5000 + i, 0, 200, kUs, true).waypoint;
+        TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(z, kUs), true) == WaypointIngest::Applied);
+    }
+    meshtastic_Waypoint fresh = meshtastic_Waypoint_init_zero;
+    fresh.id = 5100;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(fresh, kThem), false, &out) == WaypointIngest::Ignored);
+    TEST_ASSERT_EQUAL_UINT32(0xDEADBEEF, out.waypoint.id);
+    waypointStore.clearAllWaypoints();
+}
+
 static void test_store_ourOwnWaypointPrefersAnOrdinarySlotOverAZone()
 {
     waypointStore.clearAllWaypoints();
@@ -581,6 +623,7 @@ void setup()
     RUN_TEST(test_privacyClamp_comingBackInsideRestartsTheDwell);
     RUN_TEST(test_store_meshPacketCannotReplaceOrDeleteALocalOnlyZone);
     RUN_TEST(test_store_remoteWaypointsCannotEvictALocalOnlyZone);
+    RUN_TEST(test_store_ignoredLeavesTheCallersStoredEntryAlone);
     RUN_TEST(test_store_ourOwnWaypointPrefersAnOrdinarySlotOverAZone);
     RUN_TEST(test_store_aStoreFullOfZonesRefusesARemoteWaypoint);
     RUN_TEST(test_resolvePrivacy_hugeRadiusSaturatesInsteadOfWrapping);
