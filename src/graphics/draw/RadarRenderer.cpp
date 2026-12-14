@@ -116,19 +116,25 @@ static void formatRingNum(char *buf, size_t len, float metres, float scale)
 // Node marker shapes
 // ---------------------------------------------------------------------------
 
-/** Half-extent of a marker glyph: bigger stroke on high-res panels, 3x3 on tiny ones. */
+/** Half-extent of a marker glyph: 7x7 on high-res panels, 5x5 on low-res, 3x3 on tiny ones. */
 static int markerRadius()
 {
     if (currentResolution == ScreenResolution::High)
-        return 4;
+        return 3;
     return (currentResolution == ScreenResolution::UltraLow) ? 1 : 2;
 }
 
+/** High-res panels draw 2 px marker strokes. */
+static bool thickMarkers()
+{
+    return currentResolution == ScreenResolution::High;
+}
+
 /** Draw a marker stroke, doubled into a 2 px line on high-res panels. */
-static void markerLine(OLEDDisplay *display, int x0, int y0, int x1, int y1, int r)
+static void markerLine(OLEDDisplay *display, int x0, int y0, int x1, int y1)
 {
     display->drawLine(x0, y0, x1, y1);
-    if (r < 4)
+    if (!thickMarkers())
         return;
     // Thicken along the shallower axis so the second line never lands on the first.
     const int dx = (x1 > x0) ? x1 - x0 : x0 - x1;
@@ -148,7 +154,7 @@ static void markerLine(OLEDDisplay *display, int x0, int y0, int x1, int y1, int
  *   3  □  hollow square      8  ○  hollow circle
  *   4  ◆  diamond            9+ *  asterisk
  *
- * Shapes fit within a (2r+1) box, r from markerRadius().
+ * Shapes fit within a (2r+1) box, r from markerRadius(); ■ and high-res □ are smaller.
  */
 static void drawMarker(OLEDDisplay *display, int px, int py, uint8_t sym)
 {
@@ -159,48 +165,54 @@ static void drawMarker(OLEDDisplay *display, int px, int py, uint8_t sym)
         display->fillRect(px - f, py - f, 2 * f + 1, 2 * f + 1);
         break;
     case 1: // +
-        markerLine(display, px - r, py, px + r, py, r);
-        markerLine(display, px, py - r, px, py + r, r);
+        markerLine(display, px - r, py, px + r, py);
+        markerLine(display, px, py - r, px, py + r);
         break;
     case 2: // ×
-        markerLine(display, px - r, py - r, px + r, py + r, r);
-        markerLine(display, px + r, py - r, px - r, py + r, r);
+        markerLine(display, px - r, py - r, px + r, py + r);
+        markerLine(display, px + r, py - r, px - r, py + r);
         break;
     case 3: // □
-        markerLine(display, px - r, py - r, px + r, py - r, r);
-        markerLine(display, px + r, py - r, px + r, py + r, r);
-        markerLine(display, px + r, py + r, px - r, py + r, r);
-        markerLine(display, px - r, py + r, px - r, py - r, r);
+        if (thickMarkers()) {
+            // Same 5x5 footprint as the filled square, 2 px border around a 1 px hole.
+            display->drawRect(px - f, py - f, 2 * f + 1, 2 * f + 1);
+            display->drawRect(px - f + 1, py - f + 1, 2 * f - 1, 2 * f - 1);
+        } else {
+            markerLine(display, px - r, py - r, px + r, py - r);
+            markerLine(display, px + r, py - r, px + r, py + r);
+            markerLine(display, px + r, py + r, px - r, py + r);
+            markerLine(display, px - r, py + r, px - r, py - r);
+        }
         break;
     case 4: // ◆ diamond
-        markerLine(display, px, py - r, px + r, py, r);
-        markerLine(display, px + r, py, px, py + r, r);
-        markerLine(display, px, py + r, px - r, py, r);
-        markerLine(display, px - r, py, px, py - r, r);
+        markerLine(display, px, py - r, px + r, py);
+        markerLine(display, px + r, py, px, py + r);
+        markerLine(display, px, py + r, px - r, py);
+        markerLine(display, px - r, py, px, py - r);
         break;
     case 5: // △ triangle up
-        markerLine(display, px, py - r, px + r, py + r, r);
-        markerLine(display, px, py - r, px - r, py + r, r);
-        markerLine(display, px - r, py + r, px + r, py + r, r);
+        markerLine(display, px, py - r, px + r, py + r);
+        markerLine(display, px, py - r, px - r, py + r);
+        markerLine(display, px - r, py + r, px + r, py + r);
         break;
     case 6: // ▽ triangle down
-        markerLine(display, px, py + r, px + r, py - r, r);
-        markerLine(display, px, py + r, px - r, py - r, r);
-        markerLine(display, px - r, py - r, px + r, py - r, r);
+        markerLine(display, px, py + r, px + r, py - r);
+        markerLine(display, px, py + r, px - r, py - r);
+        markerLine(display, px - r, py - r, px + r, py - r);
         break;
     case 7: // - horizontal bar
-        markerLine(display, px - r, py, px + r, py, r);
+        markerLine(display, px - r, py, px + r, py);
         break;
     case 8: // ○ hollow circle
         display->drawCircle(px, py, r);
-        if (r >= 4)
+        if (thickMarkers())
             display->drawCircle(px, py, r - 1);
         break;
     default: // * asterisk (+ and × combined)
-        markerLine(display, px - r, py, px + r, py, r);
-        markerLine(display, px, py - r, px, py + r, r);
-        markerLine(display, px - r, py - r, px + r, py + r, r);
-        markerLine(display, px + r, py - r, px - r, py + r, r);
+        markerLine(display, px - r, py, px + r, py);
+        markerLine(display, px, py - r, px, py + r);
+        markerLine(display, px - r, py - r, px + r, py + r);
+        markerLine(display, px + r, py - r, px - r, py + r);
         break;
     }
 }
@@ -407,7 +419,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // Short high-res landscape panels (e.g. 250x122 e-ink): smaller font, two list columns.
     const bool shortPanel = currentResolution == ScreenResolution::High && sh < 150;
     const uint8_t *listFont = shortPanel ? FONT_SMALL_LOCAL : FONT_SMALL;
-    const int listFontH = shortPanel ? _fontHeight(FONT_SMALL_LOCAL) : FONT_HEIGHT_SMALL;
+    int listFontH = shortPanel ? _fontHeight(FONT_SMALL_LOCAL) : FONT_HEIGHT_SMALL;
     const int listCols = shortPanel ? 2 : 1;
     constexpr int kListTopPad = 5;
     // Short panels keep rows clear of each other; elsewhere rows may overlap the bbox (ink is half of it).
@@ -511,26 +523,39 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     //
     // Each row: marker symbol (matches the radar dot) | short name | distance.
     // -----------------------------------------------------------------------
-    display->setFont(listFont);
-
     const int rowsPerCol = (kMaxPlotted + listCols - 1) / listCols;
     const int rowPitch = std::max(kMinRowPitch, (listContentH - kListTopPad) / rowsPerCol);
     const int listRows = std::min(plottedCount, listCols * std::max(1, (listContentH - kListTopPad) / rowPitch));
     const int colW = (listRight - x) / listCols;
 
-    // Marker centred on the visible text height, not the taller glyph bbox.
-    const int symOffsetY = (listFontH - 2) / 2;
-
-    // Distances sit just after the longest name, not at the far column edge.
     const int nameOffset = 7 + 2 * markerRadius();
     constexpr int kNameDistGap = 6;
     int maxNameW = 0;
-    for (int i = 0; i < listRows; i++) {
-        char name[10];
-        nodeLabel(name, sizeof(name), entries[i].node);
-        maxNameW = std::max(maxNameW, (int)display->getStringWidth(name));
+    int maxDistW = 0;
+    auto measureList = [&]() {
+        display->setFont(listFont);
+        maxNameW = 0;
+        maxDistW = display->getStringWidth("999m"); // floor, so the font doesn't flip as distances change
+        for (int i = 0; i < listRows; i++) {
+            char buf[10] = "";
+            nodeLabel(buf, sizeof(buf), entries[i].node);
+            maxNameW = std::max(maxNameW, (int)display->getStringWidth(buf));
+            formatDistM(buf, sizeof(buf), entries[i].distM);
+            maxDistW = std::max(maxDistW, (int)display->getStringWidth(buf));
+        }
+        return nameOffset + maxNameW + kNameDistGap + maxDistW <= colW - (listCols > 1 ? kNameDistGap : 0);
+    };
+    // Radar size wins: if the widest name + distance won't fit, the list drops to the smaller font.
+    if (!measureList() && listFont != FONT_SMALL_LOCAL) {
+        listFont = FONT_SMALL_LOCAL;
+        listFontH = _fontHeight(FONT_SMALL_LOCAL);
+        measureList();
     }
+    // Distances sit just after the longest name, not at the far column edge.
     const int distOffset = nameOffset + maxNameW + kNameDistGap;
+
+    // Marker centred on the visible text height, not the taller glyph bbox.
+    const int symOffsetY = (listFontH - 2) / 2;
 
     for (int i = 0; i < listRows; i++) {
         const Entry &e = entries[i];
