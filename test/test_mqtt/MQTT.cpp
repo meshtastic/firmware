@@ -1352,6 +1352,22 @@ void test_usingCustomServer(void)
     TEST_ASSERT_FALSE(mqtt->isUsingDefaultServer());
 }
 
+// isUsingDefaultServer treats whitespace, case differences, and a trailing DNS root dot as the default broker.
+void test_usingDefaultServerNormalized(void)
+{
+    strcpy(moduleConfig.mqtt.address, "  MQTT.MESHTASTIC.ORG. :1883");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_TRUE(mqtt->isUsingDefaultServer());
+
+    strcpy(moduleConfig.mqtt.address, "mqtt.meshtastic.org.");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_TRUE(mqtt->isUsingDefaultServer());
+
+    strcpy(moduleConfig.mqtt.address, "mqtt.example.local");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_FALSE(mqtt->isUsingDefaultServer());
+}
+
 // Test that isEnabled returns true the MQTT module is enabled.
 void test_enabled(void)
 {
@@ -1652,6 +1668,7 @@ void setup()
     RUN_TEST(test_usingDefaultServerWithPort);
     RUN_TEST(test_usingDefaultServerWithInvalidPort);
     RUN_TEST(test_usingCustomServer);
+    RUN_TEST(test_usingDefaultServerNormalized);
     RUN_TEST(test_enabled);
     RUN_TEST(test_disabled);
     RUN_TEST(test_mqttInitSkipsAllocationWhenDisabled);

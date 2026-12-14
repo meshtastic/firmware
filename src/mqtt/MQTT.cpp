@@ -33,6 +33,7 @@
 #include "Default.h"
 #include <Throttle.h>
 #include <assert.h>
+#include <cctype>
 #include <utility>
 
 #include "IPAddress.h"
@@ -244,7 +245,26 @@ std::pair<String, uint16_t> parseHostAndPort(String server, uint16_t port = 0)
 
 bool isDefaultServer(const String &host)
 {
-    return host.length() == 0 || host == default_mqtt_address;
+    const char *s = host.c_str();
+    // parseHostAndPort() terminates at ':' with a NUL byte without shrinking String::length().
+    size_t len = strlen(s);
+    while (len > 0 && isspace(static_cast<unsigned char>(*s))) {
+        s++;
+        len--;
+    }
+    while (len > 0 && (isspace(static_cast<unsigned char>(s[len - 1])) || s[len - 1] == '.')) {
+        len--;
+    }
+    if (len == 0)
+        return true;
+    constexpr size_t defLen = sizeof(default_mqtt_address) - 1;
+    if (len != defLen)
+        return false;
+    for (size_t i = 0; i < defLen; i++) {
+        if (tolower(static_cast<unsigned char>(s[i])) != tolower(static_cast<unsigned char>(default_mqtt_address[i])))
+            return false;
+    }
+    return true;
 }
 
 // "msh/<region>" is what the default broker's convention produces; any other suffix is the user's own.
@@ -443,6 +463,11 @@ MQTT::MQTT() : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE)
         auto [host, parsedPort] = parseHostAndPort(moduleConfig.mqtt.address);
         (void)parsedPort;
         isConfiguredForDefaultServer = isDefaultServer(host);
+#if USERPREFS_MQTT_UPLINK_ALL_SEEN
+        if (isConfiguredForDefaultServer) {
+            LOG_WARN("USERPREFS_MQTT_UPLINK_ALL_SEEN ignored on default MQTT server");
+        }
+#endif
         IPAddress ip;
         isMqttServerAddressPrivate = ip.fromString(host.c_str()) && isPrivateIpAddress(ip);
 

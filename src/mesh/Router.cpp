@@ -218,6 +218,87 @@ static void clearRoutingAuthCache()
     routingAuthCache.valid = false;
 }
 
+#if (USERPREFS_MQTT_UPLINK_ALL_SEEN || defined(PIO_UNIT_TESTING)) && !MESHTASTIC_EXCLUDE_MQTT
+static bool copyRoutingAuthCacheWire(const meshtastic_MeshPacket &decoded, meshtastic_MeshPacket *wireOut)
+{
+    if (!routingAuthCacheLock || !wireOut)
+        return false;
+    concurrency::LockGuard guard(routingAuthCacheLock);
+    if (!routingAuthCache.valid || routingAuthCache.wire.which_payload_variant != meshtastic_MeshPacket_encrypted_tag ||
+        routingAuthCache.wire.from != decoded.from || routingAuthCache.wire.id != decoded.id) {
+        return false;
+    }
+    *wireOut = routingAuthCache.wire;
+    return true;
+}
+
+#ifdef PIO_UNIT_TESTING
+static bool mqttUplinkAllSeenForTest = (USERPREFS_MQTT_UPLINK_ALL_SEEN != 0);
+void setMqttUplinkAllSeenForTest(bool enabled)
+{
+    mqttUplinkAllSeenForTest = enabled;
+}
+bool getMqttUplinkAllSeenForTest()
+{
+    return mqttUplinkAllSeenForTest;
+}
+#endif
+
+static bool isMqttUplinkAllSeenEnabled()
+{
+#ifdef PIO_UNIT_TESTING
+    return mqttUplinkAllSeenForTest;
+#else
+    return USERPREFS_MQTT_UPLINK_ALL_SEEN != 0;
+#endif
+}
+
+static bool isFilteredByPostDecodePolicy(const meshtastic_MeshPacket &p)
+{
+    if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return true;
+
+#if MESHTASTIC_PREHOP_DROP
+    if (shouldSkipHandleForPostDecodeHop(p))
+        return true;
+#endif
+
+    if (p.decoded.portnum == meshtastic_PortNum_NEIGHBORINFO_APP &&
+        (!moduleConfig.has_neighbor_info || !moduleConfig.neighbor_info.enabled)) {
+        return true;
+    }
+
+#if !MESHTASTIC_EXCLUDE_BEACON
+    if (p.decoded.portnum == meshtastic_PortNum_MESH_BEACON_APP &&
+        (!moduleConfig.has_mesh_beacon ||
+         !(moduleConfig.mesh_beacon.flags & meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LISTEN_ENABLED))) {
+        return true;
+    }
+#endif
+
+    bool shouldIgnoreNonstandardPorts =
+        config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+#if USERPREFS_EVENT_MODE
+    shouldIgnoreNonstandardPorts = true;
+#endif
+    if (shouldIgnoreNonstandardPorts &&
+        !IS_ONE_OF(p.decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
+                   meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_NODEINFO_APP, meshtastic_PortNum_ROUTING_APP,
+                   meshtastic_PortNum_TELEMETRY_APP, meshtastic_PortNum_ADMIN_APP, meshtastic_PortNum_ALERT_APP,
+                   meshtastic_PortNum_KEY_VERIFICATION_APP, meshtastic_PortNum_WAYPOINT_APP, meshtastic_PortNum_STORE_FORWARD_APP,
+                   meshtastic_PortNum_TRACEROUTE_APP, meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP)) {
+        return true;
+    }
+
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
+    if (isBlockedEventCoordinatePacket(&p))
+        return true;
+#endif
+
+    return false;
+}
+#endif
+
 #ifdef PIO_UNIT_TESTING
 uint32_t routingAuthEvaluationCount()
 {
@@ -1798,35 +1879,8 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 #if !MESHTASTIC_EXCLUDE_MQTT
         if (p_encrypted == nullptr) {
             LOG_WARN("p_encrypted null, skip MQTT publish");
-        } else {
-            // Publish received message to MQTT if we're not the original transmitter of the packet. PKI DMs we can't
-            // decrypt never get here; perhapsUplinkOpaquePki() publishes those.
-            if (decodedState == DecodeState::DECODE_SUCCESS && moduleConfig.mqtt.enabled && !isFromUs(p) && mqtt) {
-                if (decodedState == DecodeState::DECODE_SUCCESS && p->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP &&
-                    moduleConfig.mqtt.encryption_enabled) {
-                    // For TRACEROUTE_APP packets release the original encrypted packet and encrypt a new from the changed packet
-                    // Only release the original after successful allocation to avoid losing an incomplete but valid packet
-                    auto *p_encrypted_new = packetPool.allocCopy(*p);
-                    if (p_encrypted_new) {
-                        auto encodeResult = perhapsEncode(p_encrypted_new);
-                        if (encodeResult != meshtastic_Routing_Error_NONE) {
-                            // Encryption failed, release the new packet and fall back to sending the original encrypted packet to
-                            // MQTT
-                            LOG_WARN("New TR packet encrypt failed, send original TR to MQTT");
-                            packetPool.release(p_encrypted_new);
-                            p_encrypted_new = nullptr;
-                        } else {
-                            // Successfully re-encrypted, release the original encrypted packet and use the new one for MQTT
-                            packetPool.release(p_encrypted);
-                            p_encrypted = p_encrypted_new;
-                        }
-                    } else {
-                        // Allocation failed, log a warning and fall back to sending the original encrypted packet to MQTT
-                        LOG_WARN("Alloc encrypted TR packet failed, send original TR to MQTT");
-                    }
-                }
-                mqtt->onSend(*p_encrypted, *p, p->channel);
-            }
+        } else if (decodedState == DecodeState::DECODE_SUCCESS && !isFromUs(p)) {
+            publishDecodedToMqtt(p, p_encrypted, true);
         }
 #endif
     }
@@ -1838,6 +1892,79 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 
     packetPool.release(p_encrypted); // Release the encrypted packet (release() handles nullptr)
 }
+
+#if !MESHTASTIC_EXCLUDE_MQTT
+void Router::publishDecodedToMqtt(const meshtastic_MeshPacket *decoded, const meshtastic_MeshPacket *pEncrypted,
+                                  bool reencryptTraceroute)
+{
+    if (!mqtt || !moduleConfig.mqtt.enabled)
+        return;
+
+    const meshtastic_MeshPacket *encryptedToSend = pEncrypted;
+    meshtastic_MeshPacket *encodedCopy = nullptr;
+
+    if (moduleConfig.mqtt.encryption_enabled) {
+        const bool isTraceroute = reencryptTraceroute && decoded->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP;
+        const bool needFreshEncode =
+            isTraceroute || !encryptedToSend || encryptedToSend->which_payload_variant != meshtastic_MeshPacket_encrypted_tag;
+        if (needFreshEncode) {
+            encodedCopy = packetPool.allocCopy(*decoded);
+            if (!encodedCopy || perhapsEncode(encodedCopy) != meshtastic_Routing_Error_NONE) {
+                packetPool.release(encodedCopy);
+                encodedCopy = nullptr;
+                if (!encryptedToSend || encryptedToSend->which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+                    LOG_WARN("Encrypt packet for MQTT failed, skip publish");
+                    return;
+                }
+                LOG_WARN("New TR packet encrypt failed, fallback to original");
+            } else {
+                encryptedToSend = encodedCopy;
+            }
+        }
+    } else if (!encryptedToSend) {
+        encryptedToSend = decoded;
+    }
+
+    mqtt->onSend(*encryptedToSend, *decoded, decoded->channel);
+    packetPool.release(encodedCopy);
+}
+
+#if USERPREFS_MQTT_UPLINK_ALL_SEEN || defined(PIO_UNIT_TESTING)
+void Router::publishFilteredToMqtt(meshtastic_MeshPacket *p)
+{
+    if (!isMqttUplinkAllSeenEnabled() || !mqtt || !moduleConfig.mqtt.enabled || mqtt->isUsingDefaultServer() || p->via_mqtt)
+        return;
+
+    const bool wasAlreadyDecoded = (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag);
+    UniquePacketPoolPacket pEncrypted = wasAlreadyDecoded ? packetPool.allocUniqueZeroed() : packetPool.allocUniqueCopy(*p);
+    if (!wasAlreadyDecoded) {
+        if (!pEncrypted) {
+            LOG_WARN("pEncrypted null, skip filtered MQTT publish");
+            return;
+        }
+        if (!applyRoutingAuthCache(p)) {
+            if (perhapsDecode(p) != DecodeState::DECODE_SUCCESS)
+                return;
+        }
+    } else if (pEncrypted && !copyRoutingAuthCacheWire(*p, pEncrypted.get())) {
+        pEncrypted.reset();
+    }
+
+    // Only uplink duplicate copies for decodable channel messages, never PKI DMs.
+    if (p->pki_encrypted || isFilteredByPostDecodePolicy(*p))
+        return;
+
+    const RxTimeStamp rxStamp = computeRxTimeStamp();
+    p->rx_time = rxStamp.time;
+    p->has_rx_time = rxStamp.valid;
+    if (pEncrypted) {
+        pEncrypted->rx_time = rxStamp.time;
+        pEncrypted->has_rx_time = rxStamp.valid;
+    }
+    publishDecodedToMqtt(p, pEncrypted.get(), wasAlreadyDecoded);
+}
+#endif
+#endif
 
 void Router::perhapsUplinkOpaquePki(meshtastic_MeshPacket *p)
 {
@@ -1966,6 +2093,9 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
     }
 
     if (shouldFilterReceived(p)) {
+#if (USERPREFS_MQTT_UPLINK_ALL_SEEN || defined(PIO_UNIT_TESTING)) && !MESHTASTIC_EXCLUDE_MQTT
+        publishFilteredToMqtt(p);
+#endif
         clearRoutingAuthCache();
         LOG_DEBUG("Incoming msg filtered from 0x%08x", p->from);
         packetPool.release(p);
@@ -1975,6 +2105,9 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
     // Echoes of packets we sent are in PacketHistory, so the filter above consumed them (implicit ACK,
     // dupe). Our number on anything else is not new inbound traffic: keep it from modules and the phone.
     if (isFromUs(p)) {
+#if (USERPREFS_MQTT_UPLINK_ALL_SEEN || defined(PIO_UNIT_TESTING)) && !MESHTASTIC_EXCLUDE_MQTT
+        publishFilteredToMqtt(p);
+#endif
         clearRoutingAuthCache();
         LOG_DEBUG("Drop received packet 0x%08x with our own node number", p->id);
         packetPool.release(p);
