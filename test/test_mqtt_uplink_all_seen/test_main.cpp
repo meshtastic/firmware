@@ -394,6 +394,82 @@ void test_enabled_does_not_leak_packet_pool(void)
     TEST_ASSERT_EQUAL_INT32(before, livePacketPoolBytes());
 }
 
+void test_enabled_address_change_to_default_without_restart_blocks_duplicates(void)
+{
+    setMqttUplinkAllSeenForTest(true);
+    TEST_ASSERT_FALSE(uplinkMqtt->isUsingDefaultServer());
+
+    // Mutate address to the default broker without reconstructing MQTT.
+    strncpy(moduleConfig.mqtt.address, "mqtt.meshtastic.org", sizeof(moduleConfig.mqtt.address) - 1);
+    TEST_ASSERT_TRUE(uplinkMqtt->isUsingDefaultServer());
+
+    const meshtastic_MeshPacket first = makeChannelTextPacket(REMOTE_NODE, NODENUM_BROADCAST, 0x105310B0, 3, 3, 0x11, 5.0f, -79);
+    meshtastic_MeshPacket second = makeRelayedCopy(first);
+    second.relay_node = 0x22;
+
+    runPipelineIngress(first);
+    runPipelineIngress(second);
+
+    TEST_ASSERT_EQUAL_INT(1, uplinkMqtt->queueSize());
+    popAndVerifyEnvelope(channels.getGlobalId(0), 0x105310B0, 0x11, 5.0f, -79, 3, true);
+}
+
+class CacheRaceRouter : public ReliableRouter
+{
+  public:
+    bool injectViaMqttOverwrite = false;
+    meshtastic_MeshPacket viaMqttPacket = meshtastic_MeshPacket_init_zero;
+
+  protected:
+    bool shouldFilterReceived(const meshtastic_MeshPacket *p) override
+    {
+        const bool filtered = ReliableRouter::shouldFilterReceived(p);
+        if (filtered && injectViaMqttOverwrite) {
+            injectViaMqttOverwrite = false;
+            TEST_ASSERT_EQUAL(RoutingAuthVerdict::ACCEPT, passesRoutingAuthGate(&viaMqttPacket));
+        }
+        return filtered;
+    }
+};
+
+void test_enabled_upgraded_duplicate_ignores_via_mqtt_cache_overwrite(void)
+{
+    setMqttUplinkAllSeenForTest(true);
+    const PacketId id = 0x105310C0;
+
+    CacheRaceRouter raceRouter;
+    auto raceRadioOwner = std::make_unique<AuthPipelineRadio>();
+    AuthPipelineRadio *raceRadio = raceRadioOwner.get();
+    raceRouter.addInterface(std::move(raceRadioOwner));
+
+    Router *savedRouter = router;
+    router = &raceRouter;
+
+    auto sendToRaceRouter = [&raceRouter](const meshtastic_MeshPacket &pkt) {
+        meshtastic_MeshPacket *copy = packetPool.allocCopy(pkt);
+        TEST_ASSERT_NOT_NULL(copy);
+        raceRouter.enqueueReceivedMessage(copy);
+        raceRouter.runOnce();
+    };
+
+    const meshtastic_MeshPacket first = makeChannelTextPacket(REMOTE_NODE, NODENUM_BROADCAST, id, 1, 3, 0x11, 2.0f, -95);
+    sendToRaceRouter(first);
+
+    raceRadio->holdInTxQueue(REMOTE_NODE, id);
+    raceRouter.injectViaMqttOverwrite = true;
+    raceRouter.viaMqttPacket = makeChannelTextPacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 3, 0xCC, 1.0f, -88);
+    raceRouter.viaMqttPacket.via_mqtt = true;
+
+    const meshtastic_MeshPacket upgraded = makeChannelTextPacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 3, 0x88, 9.5f, -64);
+    sendToRaceRouter(upgraded);
+
+    router = savedRouter;
+
+    TEST_ASSERT_EQUAL_INT(2, uplinkMqtt->queueSize());
+    popAndVerifyEnvelope(channels.getGlobalId(0), id, 0x11, 2.0f, -95, 1, true);
+    popAndVerifyEnvelope(channels.getGlobalId(0), id, 0x88, 9.5f, -64, 2, true);
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -410,6 +486,8 @@ void setup()
     RUN_TEST(test_enabled_upgraded_duplicate_uplinks_encrypted_copy);
     RUN_TEST(test_enabled_plaintext_mode_uplinks_decoded_duplicate);
     RUN_TEST(test_enabled_does_not_leak_packet_pool);
+    RUN_TEST(test_enabled_address_change_to_default_without_restart_blocks_duplicates);
+    RUN_TEST(test_enabled_upgraded_duplicate_ignores_via_mqtt_cache_overwrite);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);

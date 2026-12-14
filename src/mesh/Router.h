@@ -285,7 +285,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 #if !MESHTASTIC_EXCLUDE_MQTT
     /** Publish a decoded channel/PKI packet to MQTT, re-encrypting traceroutes when encryption is enabled. */
     void publishDecodedToMqtt(const meshtastic_MeshPacket *decoded, const meshtastic_MeshPacket *pEncrypted,
-                              bool reencryptTraceroute);
+                              bool reencryptTraceroute, bool disallowDefaultServer = false);
 #if USERPREFS_MQTT_UPLINK_ALL_SEEN || defined(PIO_UNIT_TESTING)
     /** Uplink a filtered duplicate or own-number echo to MQTT when uplink-all-seen is active on a non-default broker. */
     void publishFilteredToMqtt(meshtastic_MeshPacket *p);

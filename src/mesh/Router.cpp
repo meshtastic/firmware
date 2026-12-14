@@ -224,11 +224,14 @@ static bool copyRoutingAuthCacheWire(const meshtastic_MeshPacket &decoded, mesht
     if (!routingAuthCacheLock || !wireOut)
         return false;
     concurrency::LockGuard guard(routingAuthCacheLock);
-    if (!routingAuthCache.valid || routingAuthCache.wire.which_payload_variant != meshtastic_MeshPacket_encrypted_tag ||
-        routingAuthCache.wire.from != decoded.from || routingAuthCache.wire.id != decoded.id) {
+    const meshtastic_MeshPacket &wire = routingAuthCache.wire;
+    if (!routingAuthCache.valid || wire.which_payload_variant != meshtastic_MeshPacket_encrypted_tag || wire.via_mqtt ||
+        wire.from != decoded.from || wire.id != decoded.id || wire.relay_node != decoded.relay_node ||
+        wire.hop_limit != decoded.hop_limit || wire.transport_mechanism != decoded.transport_mechanism ||
+        wire.rx_snr != decoded.rx_snr || wire.rx_rssi != decoded.rx_rssi) {
         return false;
     }
-    *wireOut = routingAuthCache.wire;
+    *wireOut = wire;
     return true;
 }
 
@@ -1895,7 +1898,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 
 #if !MESHTASTIC_EXCLUDE_MQTT
 void Router::publishDecodedToMqtt(const meshtastic_MeshPacket *decoded, const meshtastic_MeshPacket *pEncrypted,
-                                  bool reencryptTraceroute)
+                                  bool reencryptTraceroute, bool disallowDefaultServer)
 {
     if (!mqtt || !moduleConfig.mqtt.enabled)
         return;
@@ -1925,7 +1928,7 @@ void Router::publishDecodedToMqtt(const meshtastic_MeshPacket *decoded, const me
         encryptedToSend = decoded;
     }
 
-    mqtt->onSend(*encryptedToSend, *decoded, decoded->channel);
+    mqtt->onSend(*encryptedToSend, *decoded, decoded->channel, disallowDefaultServer);
     packetPool.release(encodedCopy);
 }
 
@@ -1961,7 +1964,7 @@ void Router::publishFilteredToMqtt(meshtastic_MeshPacket *p)
         pEncrypted->rx_time = rxStamp.time;
         pEncrypted->has_rx_time = rxStamp.valid;
     }
-    publishDecodedToMqtt(p, pEncrypted.get(), wasAlreadyDecoded);
+    publishDecodedToMqtt(p, pEncrypted.get(), wasAlreadyDecoded, true);
 }
 #endif
 #endif

@@ -267,6 +267,13 @@ bool isDefaultServer(const String &host)
     return true;
 }
 
+bool isDefaultServerAddress(const char *address)
+{
+    auto [host, parsedPort] = parseHostAndPort(address ? address : "");
+    (void)parsedPort;
+    return isDefaultServer(host);
+}
+
 // "msh/<region>" is what the default broker's convention produces; any other suffix is the user's own.
 bool isRegionRootTopic(const char *root)
 {
@@ -491,6 +498,12 @@ MQTT::MQTT() : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE)
     }
 }
 
+bool MQTT::isUsingDefaultServer()
+{
+    // Fail closed across un-rebooted address changes in either direction until reconnect updates the socket.
+    return isConfiguredForDefaultServer || isDefaultServerAddress(moduleConfig.mqtt.address);
+}
+
 bool MQTT::isConnectedDirectly()
 {
 #if HAS_NETWORKING
@@ -554,6 +567,7 @@ void MQTT::reconnect()
     if (wantsLink()) {
         if (moduleConfig.mqtt.proxy_to_client_enabled) {
             LOG_INFO("MQTT connect via client proxy instead");
+            isConfiguredForDefaultServer = isDefaultServerAddress(moduleConfig.mqtt.address);
             enabled = true;
             runASAP = true;
             reconnectCount = 0;
@@ -574,6 +588,7 @@ void MQTT::reconnect()
         }
 #endif
         if (connectPubSub(ps_config, pubSub, *clientConnection)) {
+            isConfiguredForDefaultServer = isDefaultServer(ps_config.serverAddr);
             enabled = true; // Start running background process again
             runASAP = true;
             reconnectCount = 0;
@@ -754,22 +769,29 @@ void MQTT::publishNodeInfo()
 }
 void MQTT::publishQueuedMessages()
 {
-    if (mqttQueue.isEmpty())
-        return;
-
     if (!moduleConfig.mqtt.proxy_to_client_enabled && !isConnected)
         return;
 
-    LOG_DEBUG("Publish enqueued MQTT message");
-    const std::unique_ptr<QueueEntry> entry(mqttQueue.dequeuePtr(0));
-    LOG_INFO("publish %s, %u bytes from queue", entry->topic.c_str(), entry->envBytes.size());
-    publish(entry->topic.c_str(), entry->envBytes.data(), entry->envBytes.size(), false);
+    while (!mqttQueue.isEmpty()) {
+        const std::unique_ptr<QueueEntry> entry(mqttQueue.dequeuePtr(0));
+        if (entry->disallowDefaultServer && isUsingDefaultServer()) {
+            LOG_DEBUG("Drop queued MQTT msg disallowed on default server");
+            continue;
+        }
+        LOG_DEBUG("Publish enqueued MQTT message");
+        LOG_INFO("publish %s, %u bytes from queue", entry->topic.c_str(), entry->envBytes.size());
+        publish(entry->topic.c_str(), entry->envBytes.data(), entry->envBytes.size(), false);
+        return;
+    }
 }
 
-void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex)
+void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex,
+                  bool disallowDefaultServer)
 {
     if (mp_encrypted.via_mqtt)
         return; // Don't send messages that came from MQTT back into MQTT
+    if (disallowDefaultServer && isUsingDefaultServer())
+        return;
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
     if (isBlockedEventCoordinatePacket(&mp_decoded)) {
         LOG_DEBUG("MQTT onSend - Suppress coordinate packet on event channel");
@@ -795,8 +817,8 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
             return;
         }
 
-        if (isConfiguredForDefaultServer && (mp_decoded.decoded.portnum == meshtastic_PortNum_RANGE_TEST_APP ||
-                                             mp_decoded.decoded.portnum == meshtastic_PortNum_DETECTION_SENSOR_APP)) {
+        if (isUsingDefaultServer() && (mp_decoded.decoded.portnum == meshtastic_PortNum_RANGE_TEST_APP ||
+                                       mp_decoded.decoded.portnum == meshtastic_PortNum_DETECTION_SENSOR_APP)) {
             LOG_DEBUG("MQTT onSend - Ignore range test/detection sensor msg on public mqtt");
             return;
         }
@@ -853,6 +875,7 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
         }
         entry->topic = std::move(topic);
         entry->envBytes.assign(bytes, numBytes);
+        entry->disallowDefaultServer = disallowDefaultServer;
         if (mqttQueue.enqueue(entry, 0) == false) {
             LOG_CRIT("Can't add msg to mqttQueue");
             abort();
