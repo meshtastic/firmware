@@ -1224,8 +1224,9 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
 void Power::readPowerStatus()
 {
 #ifdef HAS_STC8_BATTERY
-    // Refresh the cached STC8 battery info before consuming it
-    stc8BatteryLevel.runOnce();
+    // Refresh the cached STC8 battery info before consuming it; adopt the STC8 if its boot probe failed
+    if (stc8BatteryLevel.runOnce() && (!batteryLevel || batteryLevel == &analogLevel))
+        batteryLevel = &stc8BatteryLevel;
 #endif
     int32_t batteryVoltageMv = -1; // Assume unknown
     int8_t batteryChargePercent = -1;

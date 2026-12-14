@@ -324,7 +324,7 @@ void esp32Setup()
     LOG_DEBUG("Number of Device Reboots: %d", rebootCounter);
 
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
-    c6_upgrade_if_needed();
+    c6UpgradeIfNeeded();
 #endif
 
 #if !MESHTASTIC_EXCLUDE_WIFI

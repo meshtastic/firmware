@@ -23,7 +23,7 @@
 #define C6_PARTITION_LABEL "c6fw"
 #define C6_NVS_NS "meshtastic"
 #define C6_NVS_KEY_DONE "c6UpgradeDone"
-#define C6_NVS_KEY_ATTEMPTS "c6UpgradeAttempts"
+#define C6_NVS_KEY_ATTEMPTS "c6UpgAttempts" // NVS keys are limited to 15 characters
 
 static const char *TAG = "[C6]";
 
@@ -81,8 +81,8 @@ static size_t computeImageSizeFromPartition(const esp_partition_t *part)
         offset += sizeof(esp_image_segment_header_t) + segHdr.data_len;
     }
 
-    totalSize += (16 - (totalSize % 16)) % 16;
-    totalSize += 1;
+    // The checksum byte is the last byte of the 16-byte aligned block (esptool append_checksum)
+    totalSize = (totalSize + 1 + 15) & ~static_cast<size_t>(15);
     if (imgHdr.hash_appended == 1)
         totalSize += 32;
 
@@ -94,7 +94,8 @@ static void incrementAttempts()
     Preferences prefs;
     prefs.begin(C6_NVS_NS, false);
     uint32_t attempts = prefs.getUInt(C6_NVS_KEY_ATTEMPTS, 0);
-    prefs.putUInt(C6_NVS_KEY_ATTEMPTS, attempts + 1);
+    if (prefs.putUInt(C6_NVS_KEY_ATTEMPTS, attempts + 1) == 0)
+        LOG_ERROR("Failed to persist C6 upgrade attempt counter");
     prefs.end();
 }
 
@@ -124,7 +125,7 @@ static uint32_t getAttempts()
     return val;
 }
 
-void c6_upgrade_if_needed()
+void c6UpgradeIfNeeded()
 {
     parseTargetVersion();
 
@@ -197,7 +198,7 @@ void c6_upgrade_if_needed()
     LOG_INFO("Upgrade pending: %s (%u bytes)", c6StatusText, (unsigned)c6ImageSize);
 }
 
-void c6_upgrade_transfer_if_pending()
+void c6UpgradeTransferIfPending()
 {
     if (!c6Pending)
         return;
@@ -266,7 +267,7 @@ void c6_upgrade_transfer_if_pending()
 
 #else
 
-void c6_upgrade_if_needed() {}
-void c6_upgrade_transfer_if_pending() {}
+void c6UpgradeIfNeeded() {}
+void c6UpgradeTransferIfPending() {}
 
 #endif

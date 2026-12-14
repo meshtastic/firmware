@@ -140,13 +140,13 @@ class HostedBluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
 
     void runOnceHandleFromPhoneQueue()
     {
-        if (fromPhoneQueueSize == 0) {
-            return;
-        }
-
         BLEValue val;
         {
+            // Check under the lock: onDisconnect can clear the queue between an unlocked check and the pop
             std::lock_guard<std::mutex> guard(fromPhoneMutex);
+            if (fromPhoneQueueSize == 0) {
+                return;
+            }
             val = fromPhoneQueue[0];
             for (size_t i = 1; i < fromPhoneQueueSize; ++i) {
                 fromPhoneQueue[i - 1] = fromPhoneQueue[i];
@@ -441,13 +441,18 @@ bool HostedBluetooth::registerCallbacks()
     // esp_event_handler_unregister can safely fail if the handler wasn't present.
     esp_event_handler_unregister(ESP_HOSTED_EVENT, ESP_EVENT_ANY_ID, hostedEventHandler);
 
-    esp_err_t err = esp_event_handler_register(ESP_HOSTED_EVENT, ESP_EVENT_ANY_ID, hostedEventHandler, this);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        LOG_ERROR("Failed to register hosted event handler: %s", esp_err_to_name(err));
+    // ESP-Hosted creates the default event loop only during transport init, which runs after this point.
+    // Without the loop, esp_event_handler_register() returns ESP_ERR_INVALID_STATE and installs nothing.
+    esp_err_t err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) { // ESP_ERR_INVALID_STATE: loop already exists
+        LOG_ERROR("Failed to create default event loop: %s", esp_err_to_name(err));
         return false;
     }
-    if (err == ESP_ERR_INVALID_STATE) {
-        LOG_WARN("Hosted event handler already registered, continuing");
+
+    err = esp_event_handler_register(ESP_HOSTED_EVENT, ESP_EVENT_ANY_ID, hostedEventHandler, this);
+    if (err != ESP_OK) {
+        LOG_ERROR("Failed to register hosted event handler: %s", esp_err_to_name(err));
+        return false;
     }
 
     callbacksRegistered = true;
@@ -471,13 +476,14 @@ void HostedBluetooth::setup()
         return;
     }
 
-    // Ensure co-processor is released from reset before bringing transport back up.
-    setSlaveResetLine(false);
-    LOG_DEBUG("[HostedBluetooth] setup(): Released co-processor from reset");
-
+    // Register first so a failure leaves the co-processor reset state untouched.
     if (!registerCallbacks()) {
         return;
     }
+
+    // Ensure co-processor is released from reset before bringing transport back up.
+    setSlaveResetLine(false);
+    LOG_DEBUG("[HostedBluetooth] setup(): Released co-processor from reset");
 
     active = setupGatt();
     firstRssiLogged.store(false);
@@ -548,7 +554,6 @@ int HostedBluetooth::getRssi()
         const auto peers = bleServer->getPeerDevices(true);
         if (!peers.empty()) {
             connHandle = peers.begin()->first;
-            hostedConnHandle = connHandle;
         }
     }
     if (connHandle == BLE_HS_CONN_HANDLE_NONE) {
@@ -607,26 +612,27 @@ bool HostedBluetooth::setupGatt()
     BLEDevice::setPower(ESP_PWR_LVL_P9);
 #endif
 
-    BLESecurity *security = new BLESecurity();
-    security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
-    security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    // BLESecurity only forwards to static NimBLEDevice setters; a stack instance suffices.
+    BLESecurity security;
+    security.setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    security.setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
     if (config.bluetooth.mode != meshtastic_Config_BluetoothConfig_PairingMode_NO_PIN) {
-        security->setCapability(ESP_IO_CAP_OUT);
+        security.setCapability(ESP_IO_CAP_OUT);
         if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_RANDOM_PIN) {
             LOG_INFO("Hosted BLE using random passkey");
-            security->setPassKey(false);
+            security.setPassKey(false);
         } else {
             LOG_INFO("Hosted BLE using fixed passkey");
-            security->setPassKey(true, config.bluetooth.fixed_pin);
+            security.setPassKey(true, config.bluetooth.fixed_pin);
         }
         // Enable authorization requirements:
         // - bonding: true (for persistent storage of the keys)
         // - MITM: true (enables Man-In-The-Middle protection for password prompts)
         // - secure connection: true (enables secure connection for encryption)
-        security->setAuthenticationMode(true, true, true);
+        security.setAuthenticationMode(true, true, true);
     } else {
-        security->setCapability(ESP_IO_CAP_NONE);
-        security->setAuthenticationMode(true, false, false);
+        security.setCapability(ESP_IO_CAP_NONE);
+        security.setAuthenticationMode(true, false, false);
     }
 
     if (!securityCallbacks) {

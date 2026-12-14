@@ -891,7 +891,7 @@ void setup()
 #endif
 
 #if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(AUTO_P4_C6_UPGRADE)
-    c6_upgrade_transfer_if_pending();
+    c6UpgradeTransferIfPending();
 #endif
 
     router = new ReliableRouter();
