@@ -64,7 +64,7 @@ size_t SafeFile::write(const uint8_t *buffer, size_t size)
  *
  * @return false for failure
  */
-bool SafeFile::close()
+bool SafeFile::close(bool commit)
 {
     if (!f)
         return false;
@@ -72,6 +72,14 @@ bool SafeFile::close()
     spiLock->lock();
     f.close();
     spiLock->unlock();
+
+    if (!commit) {
+        concurrency::LockGuard g(spiLock);
+        String filenameTmp = filename;
+        filenameTmp += ".tmp";
+        FSCom.remove(filenameTmp.c_str());
+        return false;
+    }
 
     if (!testReadback())
         return false;
