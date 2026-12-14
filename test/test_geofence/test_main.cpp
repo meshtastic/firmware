@@ -471,6 +471,28 @@ static void test_store_remoteWaypointsCannotEvictALocalOnlyZone()
     waypointStore.clearAllWaypoints();
 }
 
+static void test_store_ourOwnWaypointPrefersAnOrdinarySlotOverAZone()
+{
+    waypointStore.clearAllWaypoints();
+    // Zone oldest, ordinary waypoints above it. Our own eleventh must spend the oldest ordinary slot, not the zone:
+    // destroying a zone to make room loosens our position precision with no banner to say so.
+    meshtastic_Waypoint zone = makeZone(55, 0, 200, kUs, true).waypoint;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(zone, kUs), true) == WaypointIngest::Applied);
+    for (uint32_t i = 0; i < WAYPOINT_HISTORY_LIMIT - 1; i++) {
+        meshtastic_Waypoint wp = meshtastic_Waypoint_init_zero;
+        wp.id = 3000 + i;
+        TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(wp, kUs), true) == WaypointIngest::Applied);
+    }
+    TEST_ASSERT_EQUAL_UINT32(WAYPOINT_HISTORY_LIMIT, waypointStore.getWaypoints().size());
+
+    meshtastic_Waypoint mine = meshtastic_Waypoint_init_zero;
+    mine.id = 3100;
+    TEST_ASSERT_TRUE(waypointStore.addFromPacket(waypointPacket(mine, kUs), true) == WaypointIngest::Applied);
+    TEST_ASSERT_NOT_NULL(waypointStore.findWaypoint(55));
+    TEST_ASSERT_NULL(waypointStore.findWaypoint(3000));
+    waypointStore.clearAllWaypoints();
+}
+
 static void test_store_aStoreFullOfZonesRefusesARemoteWaypoint()
 {
     waypointStore.clearAllWaypoints();
@@ -559,6 +581,7 @@ void setup()
     RUN_TEST(test_privacyClamp_comingBackInsideRestartsTheDwell);
     RUN_TEST(test_store_meshPacketCannotReplaceOrDeleteALocalOnlyZone);
     RUN_TEST(test_store_remoteWaypointsCannotEvictALocalOnlyZone);
+    RUN_TEST(test_store_ourOwnWaypointPrefersAnOrdinarySlotOverAZone);
     RUN_TEST(test_store_aStoreFullOfZonesRefusesARemoteWaypoint);
     RUN_TEST(test_resolvePrivacy_hugeRadiusSaturatesInsteadOfWrapping);
     exit(UNITY_END());

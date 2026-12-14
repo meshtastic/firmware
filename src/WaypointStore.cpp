@@ -187,12 +187,14 @@ bool WaypointStore::addStoredWaypoint(const StoredWaypoint &entry, bool locallyA
 
     while (waypoints.size() >= WAYPOINT_HISTORY_LIMIT) {
         // Mesh traffic must not evict a privacy zone: ten remote waypoints would otherwise lift one without knowing
-        // anything about it. Our own edits still manage their own slots.
-        auto victim = std::find_if(waypoints.rbegin(), waypoints.rend(), [locallyAuthored](const StoredWaypoint &e) {
-            return locallyAuthored || !e.waypoint.local_only;
-        });
-        if (victim == waypoints.rend())
-            return false;
+        // anything about it. Our own edits take a zone's slot only once every slot holds one.
+        auto victim =
+            std::find_if(waypoints.rbegin(), waypoints.rend(), [](const StoredWaypoint &e) { return !e.waypoint.local_only; });
+        if (victim == waypoints.rend()) {
+            if (!locallyAuthored)
+                return false;
+            victim = waypoints.rbegin();
+        }
         waypoints.erase(std::next(victim).base());
     }
 
