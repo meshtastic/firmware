@@ -5,6 +5,7 @@
 // MIN_SPEED_KMH. After the node slows down the last good course is held for
 // HOLD_MS (so a short stop does not snap the radar to north-up), then dropped.
 // A stale or lost fix drops it too.
+#include "Arduino.h"
 #include "TestUtil.h"
 #include "graphics/draw/CourseHeading.h"
 #include <cstdint>
