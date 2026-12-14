@@ -46,6 +46,7 @@ class SafeFile : public Print
     File f;
     bool fullAtomic;
     uint8_t hash = 0;
+    size_t expectedBytes = 0;
 };
 
 #endif
