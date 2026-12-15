@@ -1593,7 +1593,9 @@ void NodeDB::installDefaultModuleConfig()
     LOG_INFO("Install default ModuleConfig");
     memset(&moduleConfig, 0, sizeof(meshtastic_LocalModuleConfig));
 
-    moduleConfig.version = DEVICESTATE_CUR_VER;
+    // Fresh defaults are already opt-in: stamp the opt-in watermark so that migration, which is for
+    // upgrades, can't clear the telemetry a userPrefs build switches on below
+    moduleConfig.version = std::max<uint32_t>(DEVICESTATE_CUR_VER, POSITION_TELEMETRY_OPTIN_VER);
     moduleConfig.has_mqtt = true;
     moduleConfig.has_range_test = true;
     moduleConfig.has_serial = true;
@@ -3061,12 +3063,15 @@ void NodeDB::loadFromDisk()
 
     state = loadProto(moduleConfigFileName, meshtastic_LocalModuleConfig_size, sizeof(meshtastic_LocalModuleConfig),
                       &meshtastic_LocalModuleConfig_msg, &moduleConfig);
+    bool moduleConfigInstalled = false;
     if (state != LoadFileResult::LOAD_SUCCESS) {
         installDefaultModuleConfig(); // Our in RAM copy might now be corrupt
+        moduleConfigInstalled = true;
     } else {
         if (moduleConfig.version < DEVICESTATE_MIN_VER) {
             LOG_WARN("moduleConfig %d is old, discard", moduleConfig.version);
             installDefaultModuleConfig();
+            moduleConfigInstalled = true;
         } else {
             LOG_INFO("Loaded saved moduleConfig v%d", moduleConfig.version);
         }
@@ -3214,6 +3219,8 @@ void NodeDB::loadFromDisk()
         optInDisableTelemetryBroadcast(moduleConfig);
         moduleConfig.version = POSITION_TELEMETRY_OPTIN_VER;
         saveToDisk(SEGMENT_MODULECONFIG);
+    } else if (moduleConfigInstalled) {
+        saveToDisk(SEGMENT_MODULECONFIG); // fresh defaults skip the migration, which used to persist them
     }
 
     if (channels.ensureLicensedOperation()) {
