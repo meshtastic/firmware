@@ -2,6 +2,7 @@
 #include "modules/RS485Module.h"
 #include "Default.h"
 #include "NodeDB.h"
+#include "gps/RTC.h"
 #include "PowerFSM.h"
 #include "RadioLibInterface.h"
 #include "airtime.h"
@@ -114,6 +115,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonModbusGet  = new ResourceNode("/json/serial", "GET",  &handleJsonModbusGet);
     ResourceNode *nodeJsonModbusPost = new ResourceNode("/json/serial", "POST", &handleJsonModbusPost);
 
+    ResourceNode *nodeJsonSetPosOptions = new ResourceNode("/json/setpos", "OPTIONS", &handleJsonSetPos);
+    ResourceNode *nodeJsonSetPos        = new ResourceNode("/json/setpos", "POST",    &handleJsonSetPos);
+
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
     ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
         res->setHeader("Location", "/index.html");
@@ -147,6 +151,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonMessages);
     secureServer->registerNode(nodeJsonModbusGet);
     secureServer->registerNode(nodeJsonModbusPost);
+    secureServer->registerNode(nodeJsonSetPosOptions);
+    secureServer->registerNode(nodeJsonSetPos);
     secureServer->registerNode(nodeAdmin);
     secureServer->registerNode(nodeRootRedirect);
     secureServer->registerNode(nodeRoot); // This has to be last
@@ -177,6 +183,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonMessages);
     insecureServer->registerNode(nodeJsonModbusGet);
     insecureServer->registerNode(nodeJsonModbusPost);
+    insecureServer->registerNode(nodeJsonSetPosOptions);
+    insecureServer->registerNode(nodeJsonSetPos);
     insecureServer->registerNode(nodeAdmin);
     insecureServer->registerNode(nodeRootRedirect);
     insecureServer->registerNode(nodeRoot); // This has to be last
@@ -1854,6 +1862,80 @@ void handleJsonMessages(HTTPRequest *req, HTTPResponse *res)
     }
     out += "],\"status\":\"ok\"}";
     writeAll(res, out);
+}
+
+void handleJsonSetPos(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    if (req->getMethod() == "OPTIONS") {
+        res->setStatusCode(204);
+        res->print("");
+        return;
+    }
+
+    // Parse JSON body: {"lat": 43.123, "lon": -80.456, "alt": 0, "fixed": true}
+    std::string body;
+    {
+        byte buf[512];
+        size_t readLen = 0;
+        while ((readLen = req->readChars((char *)buf, sizeof(buf) - 1)) > 0)
+            body.append((char *)buf, readLen);
+    }
+
+    auto getNum = [&](const char *key) -> double {
+        std::string k = std::string("\"") + key + "\"";
+        auto pos = body.find(k);
+        if (pos == std::string::npos) return 0.0;
+        pos = body.find_first_of("-0123456789.", pos + k.size() + 1);
+        if (pos == std::string::npos) return 0.0;
+        return strtod(body.c_str() + pos, nullptr);
+    };
+    auto getBool = [&](const char *key) -> bool {
+        std::string k = std::string("\"") + key + "\"";
+        auto pos = body.find(k);
+        if (pos == std::string::npos) return false;
+        pos = body.find_first_not_of(" \t\r\n:", pos + k.size());
+        if (pos == std::string::npos) return false;
+        return body.compare(pos, 4, "true") == 0;
+    };
+
+    double lat = getNum("lat");
+    double lon = getNum("lon");
+    int32_t alt = (int32_t)getNum("alt");
+    bool fixedEnable = getBool("fixed");
+
+    // Clamp coordinates
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+        res->setStatusCode(400);
+        res->print("{\"status\":\"error\",\"error\":\"invalid coordinates\"}");
+        return;
+    }
+
+    meshtastic_Position pos = meshtastic_Position_init_default;
+    pos.latitude_i  = (int32_t)(lat * 1e7);
+    pos.longitude_i = (int32_t)(lon * 1e7);
+    pos.altitude    = alt;
+    pos.has_altitude = alt != 0;
+    pos.time        = getValidTime(RTCQualityFromNet, false);
+    pos.timestamp   = pos.time;
+
+    meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
+    if (node) {
+        nodeDB->updatePosition(nodeDB->getNodeNum(), pos, RX_SRC_LOCAL);
+        nodeDB->setLocalPosition(pos);
+    }
+    if (fixedEnable) {
+        config.position.fixed_position = true;
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+    }
+    nodeDB->saveToDisk(SEGMENT_DEVICESTATE);
+
+    res->print("{\"status\":\"ok\",\"lat_i\":");
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%d,\"lon_i\":%d,\"alt\":%d}", pos.latitude_i, pos.longitude_i, pos.altitude);
+    res->print(tmp);
 }
 
 void handleJsonModbusGet(HTTPRequest *req, HTTPResponse *res)
