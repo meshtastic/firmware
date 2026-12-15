@@ -1,4 +1,5 @@
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
+#include "Default.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
 #include "RadioLibInterface.h"
@@ -1742,6 +1743,8 @@ void handleJsonSend(HTTPRequest *req, HTTPResponse *res)
     p->to         = to;
     p->channel    = channel;
     p->want_ack   = false;
+    p->hop_limit  = Default::getConfiguredOrDefaultHopLimit(config.lora.hop_limit);
+    p->decoded.has_bitfield = true; // mark as modern firmware so hop_start=0 edge case stays VALID
     p->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
     size_t len = text.size();
     if (len > sizeof(p->decoded.payload.bytes) - 1)
