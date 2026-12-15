@@ -1,10 +1,4 @@
-// Unit tests for graphics::CourseHeading - the GPS course-over-ground heading
-// the radar uses for course-up when the node has no magnetometer.
-//
-// Course over ground is noise when stationary, so it is only trusted above
-// MIN_SPEED_KMH. After the node slows down the last good course is held for
-// HOLD_MS (so a short stop does not snap the radar to north-up), then dropped.
-// A stale or lost fix drops it too.
+// Unit tests for graphics::CourseHeading (radar course-up without a compass).
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "graphics/draw/CourseHeading.h"
@@ -51,8 +45,7 @@ void test_below_min_speed_is_ignored(void)
     TEST_ASSERT_FALSE(c.update(true, 0, CourseHeading::MIN_SPEED_KMH - 1, kEastE5, 1000, deg));
 }
 
-// Stationary jitter must not rotate the radar: the course reported while slow
-// is ignored.
+// Course reported while slow is jitter and must not rotate the radar.
 void test_slowing_down_holds_last_course(void)
 {
     CourseHeading c;
@@ -78,8 +71,7 @@ void test_lost_lock_drops_heading(void)
     TEST_ASSERT_FALSE(c.update(false, 0, kWalkKmh, kEastE5, 2000, deg));
 }
 
-// A sleeping GPS keeps its last (moving) speed; an old fix must not keep the
-// radar course-up.
+// A sleeping GPS keeps its last speed, so an old fix must not keep course-up.
 void test_stale_fix_drops_heading(void)
 {
     CourseHeading c;

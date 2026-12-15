@@ -16,10 +16,9 @@ class Screen;
  * The user's node sits at the centre; remote nodes with valid positions are
  * plotted as small markers at their true bearing and proportional distance.
  *
- * With a compass the radar is heading-up (the direction the device faces is
- * at the top).  Without one it is course-up while moving (GPS direction of
- * travel at the top) and north-up when stationary.  A "N" label rotates to
- * show true north.
+ * When the BMX160 (RAK12034) is connected the radar is heading-up (the
+ * direction the device faces is at the top).  A "N" label rotates to show
+ * true north.  Without IMU it is course-up while moving, else north-up.
  *
  * Heading mode and zoom level are toggled via the long-press radar menu.
  */

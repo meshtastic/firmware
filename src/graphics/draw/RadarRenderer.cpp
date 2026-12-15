@@ -303,7 +303,7 @@ static void plotNode(OLEDDisplay *display, int cx, int cy, int radius, float bea
  * config.display.bearings_view_radar is true.  The caller draws the footer; this
  * function owns the header and content area.
  */
-// Compass when present, else GPS course while moving (no-compass nodes fall back to north-up when still).
+// Compass if present, else GPS course while moving.
 static bool currentHeadingDeg(float &headingDeg)
 {
     if (screen->hasHeading()) {
