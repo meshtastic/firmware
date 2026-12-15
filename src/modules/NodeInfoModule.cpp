@@ -31,18 +31,14 @@ bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
 
     auto p = *pptr;
 
-    // Suppress replies to senders we've replied to recently (12H window)
+    // Suppress replies to senders we've replied to recently (12H window); allocReply() records the reply.
     if (mp.decoded.want_response && !isFromUs(&mp)) {
-        const NodeNum sender = getFrom(&mp);
         // A local dedup window, not a wall-clock reading - uptime avoids RTC jumps and replayed
         // packets' stale rx_time perturbing it. Seconds, not millis - this is a wide window.
-        const uint32_t nowSecs = Time::getUptimeSecs();
-        auto it = lastNodeInfoSeen.find(sender);
-        if (it != lastNodeInfoSeen.end() && (uint32_t)(nowSecs - it->second) < NodeInfoReplySuppressSeconds) {
+        auto it = lastNodeInfoSeen.find(getFrom(&mp));
+        if (it != lastNodeInfoSeen.end() && (uint32_t)(Time::getUptimeSecs() - it->second) < NodeInfoReplySuppressSeconds) {
             suppressReplyForCurrentRequest = true;
         }
-        lastNodeInfoSeen[sender] = nowSecs;
-        pruneLastNodeInfoCache();
     }
 
     if (p.is_licensed != owner.is_licensed) {
@@ -193,12 +189,20 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
         strcpy(u.id, nodeDB->getNodeId().c_str());
 
         LOG_INFO("Send owner %s/%s/%s", u.id, u.long_name, u.short_name);
+        meshtastic_MeshPacket *reply = allocDataProtobuf(u);
+        if (!reply)
+            return NULL; // no packet buffer: nothing goes out, so neither window below may start
         // The framework sends its own reply, so stamp here for that path. sendOurNodeInfo() stamps
         // after the router accepts the packet instead - a send that never went out must not throttle
         // the next one, and the floor it would sit out is 30 minutes.
         if (transmitHistory && !deferHistoryStamp)
             transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
-        return allocDataProtobuf(u);
+        // Only an answered request starts the 12-hour window: one the floor refused must be answered later.
+        if (isReplyingToExternalRequest) {
+            lastNodeInfoSeen[getFrom(currentRequest)] = Time::getUptimeSecs();
+            pruneLastNodeInfoCache();
+        }
+        return reply;
     }
 }
 
