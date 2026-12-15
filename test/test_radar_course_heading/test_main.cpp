@@ -1,4 +1,6 @@
-// Unit tests for graphics::CourseHeading (radar course-up without a compass).
+// graphics::CourseHeading (src/graphics/draw/CourseHeading.h): radar course-up from GPS course when there is no compass.
+// Course is jitter below MIN_SPEED_KMH, so it must be ignored there and held only HOLD_MS after the last moving fix.
+// Guards against the radar spinning while stationary, or staying course-up long after the node stopped.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "graphics/draw/CourseHeading.h"
@@ -96,6 +98,16 @@ void test_hold_survives_uptime_wrap(void)
     TEST_ASSERT_TRUE(c.update(true, 0, 0, kEastE5, start + 5000, deg));
 }
 
+// Redraws keep re-reading a cached moving fix; the hold must still expire HOLD_MS after that fix.
+void test_redraws_of_cached_fix_do_not_extend_hold(void)
+{
+    CourseHeading c;
+    float deg = 0.0f;
+    c.update(true, 0, kWalkKmh, kEastE5, 1000, deg);
+    c.update(true, 29000, kWalkKmh, kEastE5, 30000, deg);
+    TEST_ASSERT_FALSE(c.update(true, 0, 0, kEastE5, 1000 + CourseHeading::HOLD_MS, deg));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -110,6 +122,7 @@ void setup()
     RUN_TEST(test_stale_fix_drops_heading);
     RUN_TEST(test_bogus_course_is_ignored);
     RUN_TEST(test_hold_survives_uptime_wrap);
+    RUN_TEST(test_redraws_of_cached_fix_do_not_extend_hold);
     exit(UNITY_END());
 }
 
