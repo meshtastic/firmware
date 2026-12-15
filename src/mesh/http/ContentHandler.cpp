@@ -1,5 +1,5 @@
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
-#include "modules/ModbusModule.h"
+#include "modules/RS485Module.h"
 #include "Default.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
@@ -111,8 +111,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
 
     ResourceNode *nodeJsonMessages = new ResourceNode("/json/messages", "GET", &handleJsonMessages);
 
-    ResourceNode *nodeJsonModbusGet  = new ResourceNode("/json/modbus", "GET",  &handleJsonModbusGet);
-    ResourceNode *nodeJsonModbusPost = new ResourceNode("/json/modbus", "POST", &handleJsonModbusPost);
+    ResourceNode *nodeJsonModbusGet  = new ResourceNode("/json/serial", "GET",  &handleJsonModbusGet);
+    ResourceNode *nodeJsonModbusPost = new ResourceNode("/json/serial", "POST", &handleJsonModbusPost);
 
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
     ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
@@ -1860,14 +1860,14 @@ void handleJsonModbusGet(HTTPRequest *req, HTTPResponse *res)
 {
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Access-Control-Allow-Origin", "*");
-    if (!ModbusModule::instance) {
-        res->print("{\"error\":\"Modbus module not loaded\"}");
+    if (!RS485Module::instance) {
+        res->print("{\"channels\":[],\"readings\":[],\"status\":\"ok\"}");
         return;
     }
-    std::string out = "{\"config\":";
-    out += ModbusModule::instance->jsonConfig();
-    out += ",\"reading\":";
-    out += ModbusModule::instance->jsonReading();
+    std::string out = "{\"channels\":";
+    out += RS485Module::instance->jsonChannels();
+    out += ",\"readings\":";
+    out += RS485Module::instance->jsonReadings();
     out += ",\"status\":\"ok\"}";
     writeAll(res, out);
 }
@@ -1876,18 +1876,17 @@ void handleJsonModbusPost(HTTPRequest *req, HTTPResponse *res)
 {
     res->setHeader("Content-Type", "application/json");
     res->setHeader("Access-Control-Allow-Origin", "*");
-    if (!ModbusModule::instance) {
-        res->print("{\"error\":\"Modbus module not loaded\"}");
+    if (!RS485Module::instance) {
+        res->print("{\"error\":\"Serial module not loaded\"}");
         return;
     }
-    // Read body
     std::string body;
     uint8_t buf[256];
     size_t n;
     while ((n = req->readBytes(buf, sizeof(buf))) > 0)
         body.append(reinterpret_cast<char *>(buf), n);
 
-    if (!ModbusModule::instance->applyConfigJson(body.c_str(), body.size())) {
+    if (!RS485Module::instance->applyConfigJson(body.c_str(), body.size())) {
         res->print("{\"error\":\"invalid config\"}");
         return;
     }
