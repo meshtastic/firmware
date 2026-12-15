@@ -1206,6 +1206,9 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
     bool configChanged = false;
     bool moduleConfigChanged = false;
     bool channelsChanged = false;
+    double fixedLat = 0, fixedLon = 0;
+    int32_t fixedAlt = 0;
+    bool fixedLatSet = false, fixedLonSet = false;
 
     while (parser.nextField()) {
         std::string name = parser.getFieldName();
@@ -1301,6 +1304,12 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         } else if (name == "fixed_position") {
             config.position.fixed_position = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
             configChanged = true;
+        } else if (name == "fixed_lat") {
+            fixedLat = strtod(val, nullptr); fixedLatSet = true;
+        } else if (name == "fixed_lon") {
+            fixedLon = strtod(val, nullptr); fixedLonSet = true;
+        } else if (name == "fixed_alt") {
+            fixedAlt = (int32_t)atol(val);
         } else if (name == "position_broadcast_secs") {
             config.position.position_broadcast_secs = (uint32_t)atol(val);
             configChanged = true;
@@ -1478,6 +1487,25 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
                 }
             }
         }
+    }
+
+    // Apply fixed position coordinates if both lat and lon were provided
+    if (fixedLatSet && fixedLonSet && fixedLat >= -90.0 && fixedLat <= 90.0 &&
+        fixedLon >= -180.0 && fixedLon <= 180.0) {
+        meshtastic_Position fixPos = meshtastic_Position_init_default;
+        fixPos.latitude_i  = (int32_t)(fixedLat * 1e7);
+        fixPos.longitude_i = (int32_t)(fixedLon * 1e7);
+        fixPos.altitude    = fixedAlt;
+        fixPos.has_altitude = fixedAlt != 0;
+        fixPos.time        = getValidTime(RTCQualityFromNet, false);
+        fixPos.timestamp   = fixPos.time;
+        meshtastic_NodeInfoLite *myNode = nodeDB->getMeshNode(nodeDB->getNodeNum());
+        if (myNode) {
+            nodeDB->updatePosition(nodeDB->getNodeNum(), fixPos, RX_SRC_LOCAL);
+            nodeDB->setLocalPosition(fixPos);
+        }
+        config.position.fixed_position = true;
+        configChanged = true;
     }
 
     int saved = 0;
