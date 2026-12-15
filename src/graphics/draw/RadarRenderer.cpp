@@ -116,7 +116,7 @@ static void formatRingNum(char *buf, size_t len, float metres, float scale)
 // Node marker shapes
 // ---------------------------------------------------------------------------
 
-/** Half-extent of a marker glyph: 7x7 on high-res panels, 5x5 on low-res, 3x3 on tiny ones. */
+/** Half-extent of a marker glyph: bigger stroke on high-res panels, 3x3 on tiny ones. */
 static int markerRadius()
 {
     if (currentResolution == ScreenResolution::High)
@@ -124,13 +124,12 @@ static int markerRadius()
     return (currentResolution == ScreenResolution::UltraLow) ? 1 : 2;
 }
 
-/** High-res panels draw 2 px marker strokes. */
 static bool thickMarkers()
 {
     return currentResolution == ScreenResolution::High;
 }
 
-/** Draw a marker stroke; high-res panels use a 2x2 pen so every shape stays symmetric. */
+/** Draw a marker stroke; high-res panels use a 2x2 pen so shapes stay symmetric. */
 static void markerLine(OLEDDisplay *display, int x0, int y0, int x1, int y1)
 {
     display->drawLine(x0, y0, x1, y1);
@@ -150,7 +149,7 @@ static void markerLine(OLEDDisplay *display, int x0, int y0, int x1, int y1)
  *   3  □  hollow square      8  ○  hollow circle
  *   4  ◆  diamond            9+ *  asterisk
  *
- * Shapes fit within a (2r+1) box, r from markerRadius(); ■ and high-res □ are smaller.
+ * Shapes fit within a (2r+1) box, r from markerRadius().
  */
 static void drawMarker(OLEDDisplay *display, int px, int py, uint8_t sym)
 {
@@ -170,7 +169,6 @@ static void drawMarker(OLEDDisplay *display, int px, int py, uint8_t sym)
         break;
     case 3: // □
         if (thickMarkers()) {
-            // Same 5x5 footprint as the filled square, 2 px border around a 1 px hole.
             display->drawRect(px - f, py - f, 2 * f + 1, 2 * f + 1);
             display->drawRect(px - f + 1, py - f + 1, 2 * f - 1, 2 * f - 1);
         } else {
@@ -420,9 +418,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
 
     const float scale = niceScaleMeters(maxDistM, s_zoomLevel);
 
-    // -----------------------------------------------------------------------
-    // List metrics - measured first so the radar can make room for the widest name + distance.
-    // -----------------------------------------------------------------------
+    // List is measured first so the radar can make room for the widest name + distance.
     const int rowsPerCol = (kMaxPlotted + listCols - 1) / listCols;
     const int rowPitch = std::max(kMinRowPitch, (listContentH - kListTopPad) / rowsPerCol);
     const int listRows = std::min(plottedCount, listCols * std::max(1, (listContentH - kListTopPad) / rowPitch));
@@ -448,14 +444,15 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     };
 
     // -----------------------------------------------------------------------
-    // Radar circle - right side, centred in the area below the header.
+    // Radar circle - right side, padded, centred in the area below the header.
     // -----------------------------------------------------------------------
-    // Full size is capped at half the width; compact panels use everything right of the tiny-font list.
+    // Capped at half the width so the node list keeps a usable column.
+    // Compact: everything right of the tiny-font list column.
     const int fullDiam = compact ? std::min(sh - 2, sw - kCompactListW) : std::min(contentH - 2 * pad, sw / 2);
     const int minDiam = fullDiam * 3 / 4;
     int radarDiam = fullDiam;
     int radarPad = pad;
-    // Radar gives way to the list: edge padding first, then size down to minDiam.
+    // Radar gives way to the list (edge padding, then size down to minDiam; past that a smaller list font).
     auto fitRadar = [&]() {
         const int deficit = listNeedW() - (sw - pad - fullDiam - kListRadarGap);
         const int fromPad = std::max(0, std::min(deficit, pad - kMinRadarPad));
@@ -463,7 +460,6 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
         radarDiam = fullDiam - std::max(0, deficit - fromPad);
         return radarDiam >= minDiam;
     };
-    // Past minDiam the list drops to the smaller font instead.
     if (!compact && !fitRadar() && listFont != FONT_SMALL_LOCAL) {
         listFont = FONT_SMALL_LOCAL;
         listFontH = _fontHeight(FONT_SMALL_LOCAL);
