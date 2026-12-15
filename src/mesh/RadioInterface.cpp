@@ -864,8 +864,8 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range (outdated comment)
-    return 2 * packetAirtime + 2 * (pow_of_2(CWmax) + CWmax) * slotTimeMsec + PROCESSING_TIME_MSEC;
-    //Max possible delay is always max delay
+    return 2 * packetAirtime + 2 * (pow_of_2(2*CWmax) + 2*CWmax) * slotTimeMsec + PROCESSING_TIME_MSEC;
+    //Max possible delay is always max delay.  Does this solve the issue with long fast and other presets retrying at 150-180 by delaying it past 272 for future use?
 }
 
 /** The delay to use when we want to send something */
@@ -877,7 +877,8 @@ uint32_t RadioInterface::getTxDelayMsec()
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, pow_of_2(CWsize)) * slotTimeMsec;
+    return random(0, pow_of_2(4 + CWsize)) * slotTimeMsec;
+    //Changed delay from 8-256 time slots to 16 to 256 time slots.  This is for the change to CWmin and CWmax
 }
 
 /** The CW size to use when calculating SNR_based delays */
@@ -892,15 +893,15 @@ uint8_t RadioInterface::getCWsize(float snr)
     float clampedSNR = snr < SNR_MIN ? SNR_MIN : (snr > SNR_MAX ? SNR_MAX : snr);
 
     return map(clampedSNR, SNR_MIN, SNR_MAX, CWmax, CWmin);
-    // This will make High quality signals have a lower value in the 3-8 CW range instead of high quality signals having the high value they do now.
+    // This will make High quality signals have a lower value in the 0-4 CW range instead of high quality signals having the high value they do now.
 }
 
 /** The worst-case SNR_based packet delay */
 uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
-    // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax + pow_of_2(CWmax)) * slotTimeMsec;  
-    // Worst wait is always the max time now so it's a constant.  Essentially (256 + 16) * slotTimeMsec  .   Function left in since it will likely need to change for future improvements.
+    // offset the maximum delay for routers: (4 * CWmax * slotTimeMsec)
+    return (4 * CWmax + (CWsize+1)*32 + (CWsize == 4 ? 96 : 0)) * slotTimeMsec;  
+    // Worst weight changed with change to rebroadcast delay slot
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -933,13 +934,13 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
     uint8_t CWsize = getCWsize(snr);
     // LOG_DEBUG("rx_snr of %f so setting CWsize to:%d", snr, CWsize);
     if (shouldRebroadcastEarlyLikeRouter(p)) {
-        //Same rebroadcast probabilties but gives far away nodes more slots instead of close nodes more slots.  This reduces collision.
-        delay = random(2 * (CWmax - CWsize), 2 * CWmax) * slotTimeMsec;
+        //Similiar rebroadcast probabilties but gives far away nodes more slots instead of close nodes more slots.  This reduces collision.  From 0-6/0-16 to 0-16/12-16
+        delay = random(3 * (CWmax - CWsize), 4 * CWmax) * slotTimeMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(pow_of_2(CWmax) - pow_of_2(CWsize), pow_of_2(CWmax)) * slotTimeMsec;
-        //Either same or similiar rebroadcast probabilties but gives far away nodes more slots instead of close nodes more slots.  This reduces collision.
+        delay = (4 * CWmax * slotTimeMsec) + random(CWsize*32, (CWsize+1)*32 + (CWsize == 4 ? 96 : 0)) * slotTimeMsec;
+        //Reduces collision by having ranges with at least 32 rebroadcast slots.  Keeps crowded early slots less crowded by moving closer nodes to later slots.  Gives better priority to further nodes by keeping them in a seperate brackets.
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 
