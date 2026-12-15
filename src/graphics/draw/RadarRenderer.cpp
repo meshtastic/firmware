@@ -429,10 +429,10 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     constexpr int kMinRadarPad = 4;
     int maxNameW = 0;
     int maxDistW = 0;
-    auto listNeedW = [&]() {
+    auto listNeedW = [&](bool distFloor) {
         display->setFont(listFont);
         maxNameW = 0;
-        maxDistW = display->getStringWidth("999m"); // floor, so the layout doesn't jump as distances change
+        maxDistW = distFloor ? display->getStringWidth("999m") : 0;
         for (int i = 0; i < listRows; i++) {
             char buf[10] = "";
             nodeLabel(buf, sizeof(buf), entries[i].node);
@@ -454,7 +454,9 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     int radarPad = pad;
     // Radar gives way to the list (edge padding, then size down to minDiam; past that a smaller list font).
     auto fitRadar = [&]() {
-        const int deficit = listNeedW() - (sw - pad - fullDiam - kListRadarGap);
+        const int avail = sw - pad - fullDiam - kListRadarGap;
+        // Shrink only for real overlap; once shrinking, size for "999m" so the radar doesn't jump as distances change.
+        const int deficit = listNeedW(false) <= avail ? 0 : listNeedW(true) - avail;
         const int fromPad = std::max(0, std::min(deficit, pad - kMinRadarPad));
         radarPad = pad - fromPad;
         radarDiam = fullDiam - std::max(0, deficit - fromPad);
