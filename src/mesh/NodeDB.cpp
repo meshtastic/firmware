@@ -2426,7 +2426,7 @@ void NodeDB::installDefaultDeviceState()
     snprintf(owner.long_name, sizeof(owner.long_name), "Meshtastic %04x", getNodeNum() & 0x0ffff);
 #endif
 
-    clampLongName(owner.long_name); // vendor userprefs may exceed the local cap
+    clampLongName(owner.long_name, sizeof(owner.long_name)); // vendor userprefs may exceed the local cap
 
 #ifdef USERPREFS_CONFIG_OWNER_SHORT_NAME
     snprintf(owner.short_name, sizeof(owner.short_name), (const char *)USERPREFS_CONFIG_OWNER_SHORT_NAME);
@@ -2665,9 +2665,14 @@ void NodeDB::clampLoadedLoraConfig()
     // Coerce LoRa config fields derived from presets while bootstrapping.
     // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
     if (config.has_lora && config.lora.use_preset) {
-        channels.resolvePrimaryIndex();
-        // Rename a legacy "Default" primary to "" first, or the slot is hashed from "Default" instead of the preset name
-        channels.fixupChannel(channels.getPrimaryIndex());
+        // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
+        // empty table would write getByIndex()'s shared dummy channel
+        if (channels.getNumChannels() > 0) {
+            // A table with no PRIMARY would hash whatever slot 0 holds, and the slot it picks is saved
+            channels.ensurePrimary();
+            // Rename a legacy "Default" primary to "" first, or the slot is hashed from "Default" instead of the preset name
+            channels.fixupChannel(channels.getPrimaryIndex());
+        }
         RadioInterface::clampConfigLora(config.lora);
     }
 }
@@ -2909,7 +2914,7 @@ void NodeDB::loadFromDisk()
 
     // Devicestate saved by firmware that allowed 39-byte names gets clamped on
     // first load; from here on owner never carries more than the local cap.
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
                       &config);
@@ -5077,6 +5082,8 @@ bool NodeDB::createNewIdentity()
     }
 
     myNodeInfo.my_node_num = newNodeNum;
+    // Our last NodeInfo went out under the old number, so it must not hold back the one announcing the new number.
+    TransmitHistory::getInstance()->forget(meshtastic_PortNum_NODEINFO_APP);
 
     // The number has moved, so the caller must persist it whatever happens next. Returning false here
     // would leave the new key saved against the old number, which is the break this exists to prevent.
