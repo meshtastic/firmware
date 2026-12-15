@@ -817,11 +817,25 @@ void handleReport(HTTPRequest *req, HTTPResponse *res)
     out += RadioLibInterface::instance ? jsonNum((int)RadioLibInterface::instance->getChannelNum() + 1) : "0";
     out += "}";
 
-    // wifi
+    // wifi — STA runtime info + AP status
     out += ",\"wifi\":{\"ip\":";
     out += jsonEscape(wifiIP);
+    out += ",\"subnet\":";
+    out += jsonEscape(WiFi.subnetMask().toString().c_str());
+    out += ",\"gateway\":";
+    out += jsonEscape(WiFi.gatewayIP().toString().c_str());
+    out += ",\"dns\":";
+    out += jsonEscape(WiFi.dnsIP().toString().c_str());
     out += ",\"rssi\":";
     out += jsonNum(WiFi.RSSI());
+    out += ",\"bssid\":";
+    out += jsonEscape(WiFi.BSSIDstr().c_str());
+    out += ",\"channel\":";
+    out += jsonNum((int)WiFi.channel());
+    out += ",\"ap_ip\":";
+    out += jsonEscape(WiFi.softAPIP().toString().c_str());
+    out += ",\"ap_clients\":";
+    out += jsonNum((int)WiFi.softAPgetStationNum());
     out += "}";
 
     // firmware version and hardware model
@@ -1475,8 +1489,36 @@ void handleJsonMqttTest(HTTPRequest *req, HTTPResponse *res)
         return;
     }
 #if HAS_WIFI
-    const char *addr = moduleConfig.mqtt.address[0] ? moduleConfig.mqtt.address : "mqtt.meshtastic.org";
-    uint16_t port = moduleConfig.mqtt.tls_enabled ? 8883 : 1883;
+    // Read optional address/tls overrides from POST body (form values not yet saved)
+    char bodyAddr[256] = {0};
+    bool bodyTls = false;
+    bool hasTlsOverride = false;
+    {
+        HTTPURLEncodedBodyParser parser(req);
+        while (parser.nextField()) {
+            std::string name = parser.getFieldName();
+            char val[256] = {0};
+            size_t total = 0;
+            while (!parser.endOfField()) {
+                byte buf[64];
+                size_t n = parser.read(buf, sizeof(buf) - 1);
+                if (n > 0 && total + n < sizeof(val) - 1) {
+                    memcpy(val + total, buf, n);
+                    total += n;
+                }
+            }
+            val[total] = 0;
+            if (name == "address" && val[0]) {
+                strncpy(bodyAddr, val, sizeof(bodyAddr) - 1);
+            } else if (name == "tls_enabled") {
+                bodyTls = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+                hasTlsOverride = true;
+            }
+        }
+    }
+    const char *addr = bodyAddr[0] ? bodyAddr : (moduleConfig.mqtt.address[0] ? moduleConfig.mqtt.address : "mqtt.meshtastic.org");
+    bool tlsOn = hasTlsOverride ? bodyTls : moduleConfig.mqtt.tls_enabled;
+    uint16_t port = tlsOn ? 8883 : 1883;
     WiFiClient client;
     uint32_t t0 = millis();
     bool ok = client.connect(addr, port, 4000);
