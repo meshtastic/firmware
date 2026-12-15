@@ -10,6 +10,9 @@ meshtastic_NodeInfo TypeConversions::ConvertToNodeInfo(const meshtastic_NodeInfo
     meshtastic_NodeInfo info = meshtastic_NodeInfo_init_default;
 
     info.num = lite->num;
+    // NodeInfo.snr (wire) is still proto3 singular float - unlike NodeInfoLite.snr_q4, it has no
+    // presence bit and cannot distinguish a genuine 0 dB from "unknown". nodeInfoLiteHasSnr(lite)
+    // is available if a future NodeInfo revision needs to carry that distinction to clients.
     info.snr = lite->snr;
     info.last_heard = lite->last_heard;
     info.channel = lite->channel;
@@ -18,6 +21,8 @@ meshtastic_NodeInfo TypeConversions::ConvertToNodeInfo(const meshtastic_NodeInfo
     info.is_ignored = nodeInfoLiteIsIgnored(lite);
     info.is_key_manually_verified = nodeInfoLiteIsKeyManuallyVerified(lite);
     info.is_muted = nodeInfoLiteIsMuted(lite);
+    info.has_xeddsa_signed = nodeInfoLiteHasXeddsaSigned(lite);
+    info.heard_on_current_lora = nodeDB && nodeInfoLiteHeardOnSlot(lite, nodeDB->committedLoraSlot());
 
     if (lite->has_hops_away) {
         info.has_hops_away = true;
@@ -69,7 +74,8 @@ meshtastic_PositionLite TypeConversions::ConvertToPositionLite(meshtastic_Positi
     meshtastic_PositionLite lite = meshtastic_PositionLite_init_default;
     lite.latitude_i = position.latitude_i;
     lite.longitude_i = position.longitude_i;
-    lite.altitude = position.altitude;
+    // PositionLite has no presence flag and reads 0 as "no altitude", so store a real 0 m reading as 1 m.
+    lite.altitude = position.has_altitude ? (position.altitude != 0 ? position.altitude : 1) : 0;
     lite.location_source = position.location_source;
     lite.time = position.time;
     lite.precision_bits = position.precision_bits;
@@ -93,7 +99,7 @@ meshtastic_Position TypeConversions::ConvertToPosition(meshtastic_PositionLite l
     position.time = lite.time;
     // Preserve the peer's broadcast precision; falls back to 0 for entries cached
     // before the precision_bits field existed in PositionLite (pre-migration data).
-    // iOS treats 0 as "unspecified precision" and won't render the pin — so for
+    // iOS treats 0 as "unspecified precision" and won't render the pin - so for
     // unset values, declare full precision so the stored lat/lon renders as a point.
     position.precision_bits = lite.precision_bits == 0 ? 32 : lite.precision_bits;
 
@@ -105,9 +111,10 @@ void TypeConversions::CopyUserToNodeInfoLite(meshtastic_NodeInfoLite *lite, cons
     if (!lite)
         return;
 
-    strncpy(lite->long_name, user.long_name, sizeof(lite->long_name));
-    lite->long_name[sizeof(lite->long_name) - 1] = '\0';
-    sanitizeUtf8(lite->long_name, sizeof(lite->long_name));
+    char longName[sizeof(user.long_name)];
+    memcpy(longName, user.long_name, sizeof(longName));
+    clampLongName(longName, sizeof(longName));
+    strncpy(lite->long_name, longName, sizeof(lite->long_name));
     strncpy(lite->short_name, user.short_name, sizeof(lite->short_name));
     lite->short_name[sizeof(lite->short_name) - 1] = '\0';
     sanitizeUtf8(lite->short_name, sizeof(lite->short_name));

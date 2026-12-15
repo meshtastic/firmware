@@ -2,7 +2,11 @@
 #include "FSCommon.h"
 #include "SPILock.h"
 #include "SafeFile.h"
+#include "Throttle.h"
+#include "UptimeClock.h"
+#include "concurrency/LockGuard.h"
 #include "graphics/draw/CompassRenderer.h"
+#include "mesh/NodeDB.h"
 
 #if !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_I2C
 
@@ -30,10 +34,24 @@ bool isRangeValid(float highest, float lowest)
     // NaN/Inf guard without pulling in extra math helpers.
     return (highest == highest) && (lowest == lowest) && (highest > lowest);
 }
+
+struct CompassAccelSample {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    uint32_t sampledAtMs = 0;
+    bool valid = false;
+};
+
+concurrency::Lock latestCompassAccelLock;
+CompassAccelSample latestCompassAccelSample;
+
+concurrency::Lock latestCompassMagLock;
+CompassAccelSample latestCompassMagSample;
 } // namespace
 
 // screen is defined in main.cpp
-extern graphics::Screen *screen;
+extern std::unique_ptr<graphics::Screen> screen;
 
 MotionSensor::MotionSensor(ScanI2C::FoundDevice foundDevice)
 {
@@ -134,8 +152,7 @@ void MotionSensor::beginCalibrationDisplay(bool &showingScreen)
 void MotionSensor::finishCalibrationIfExpired(bool &showingScreen, const char *filePath, float highestX, float lowestX,
                                               float highestY, float lowestY, float highestZ, float lowestZ)
 {
-    const uint32_t now = millis();
-    if ((int32_t)(now - endCalibrationAt) < 0)
+    if (!Throttle::deadlinePassed(endCalibrationAt))
         return;
 
     doCalibration = false;
@@ -155,7 +172,7 @@ void MotionSensor::startCalibrationWindow(uint16_t forSeconds)
 {
     doCalibration = true;
     const uint32_t calibrateFor = static_cast<uint32_t>(forSeconds) * 1000U;
-    endCalibrationAt = millis() + calibrateFor;
+    endCalibrationAt = Time::timerEndsAtMillis(calibrateFor);
 #if !defined(MESHTASTIC_EXCLUDE_SCREEN) && HAS_SCREEN
     if (screen)
         screen->setEndCalibration(endCalibrationAt);
@@ -204,6 +221,64 @@ float MotionSensor::applyCompassOrientation(float heading)
     }
 }
 
+void MotionSensor::publishCompassAccelSample(float x, float y, float z)
+{
+    concurrency::LockGuard guard(&latestCompassAccelLock);
+    latestCompassAccelSample.x = x;
+    latestCompassAccelSample.y = y;
+    latestCompassAccelSample.z = z;
+    latestCompassAccelSample.sampledAtMs = millis();
+    latestCompassAccelSample.valid = true;
+}
+
+bool MotionSensor::getLatestCompassAccelSample(float &x, float &y, float &z, uint32_t &ageMs)
+{
+    uint32_t sampledAtMs = 0;
+    {
+        concurrency::LockGuard guard(&latestCompassAccelLock);
+        if (!latestCompassAccelSample.valid) {
+            return false;
+        }
+
+        x = latestCompassAccelSample.x;
+        y = latestCompassAccelSample.y;
+        z = latestCompassAccelSample.z;
+        sampledAtMs = latestCompassAccelSample.sampledAtMs;
+    }
+
+    ageMs = millis() - sampledAtMs;
+    return true;
+}
+
+void MotionSensor::publishCompassMagSample(float x, float y, float z)
+{
+    concurrency::LockGuard guard(&latestCompassMagLock);
+    latestCompassMagSample.x = x;
+    latestCompassMagSample.y = y;
+    latestCompassMagSample.z = z;
+    latestCompassMagSample.sampledAtMs = millis();
+    latestCompassMagSample.valid = true;
+}
+
+bool MotionSensor::getLatestCompassMagSample(float &x, float &y, float &z, uint32_t &ageMs)
+{
+    uint32_t sampledAtMs = 0;
+    {
+        concurrency::LockGuard guard(&latestCompassMagLock);
+        if (!latestCompassMagSample.valid) {
+            return false;
+        }
+
+        x = latestCompassMagSample.x;
+        y = latestCompassMagSample.y;
+        z = latestCompassMagSample.z;
+        sampledAtMs = latestCompassMagSample.sampledAtMs;
+    }
+
+    ageMs = millis() - sampledAtMs;
+    return true;
+}
+
 #if !defined(MESHTASTIC_EXCLUDE_SCREEN) && HAS_SCREEN
 void MotionSensor::drawFrameCalibration(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
@@ -215,11 +290,14 @@ void MotionSensor::drawFrameCalibration(OLEDDisplay *display, OLEDDisplayUiState
     const bool compactLayout = (height <= 80);
     const int16_t margin = 4;
 
-    const uint32_t now = millis();
+    const uint32_t now = Time::getMillis();
     const uint32_t endCalibrationAt = screen->getEndCalibration();
     uint32_t timeRemaining = 0;
-    if (endCalibrationAt > now) {
-        timeRemaining = (endCalibrationAt - now + 999) / 1000;
+    // Signed delta, as in finishCalibrationIfExpired(): this needs the remaining magnitude, not
+    // just whether the deadline passed, so it cannot use Throttle::deadlinePassed().
+    const int32_t remainingMs = (int32_t)(endCalibrationAt - now);
+    if (remainingMs > 0) {
+        timeRemaining = ((uint32_t)remainingMs + 999) / 1000;
     }
 
     int16_t compassX = 0, compassY = 0;
@@ -292,6 +370,39 @@ void MotionSensor::drawFrameCalibration(OLEDDisplay *display, OLEDDisplayUiState
 
     display->drawCircle(compassX, compassY, compassDiam / 2);
     graphics::CompassRenderer::drawCompassNorth(display, compassX, compassY, screen->getHeading() * PI / 180, (compassDiam / 2));
+}
+#endif
+
+#if HAS_SCREEN_AUTO_ROTATE
+void MotionSensor::followOrientation(float x, float y, float z)
+{
+    // Gravity reads as an acceleration upwards: the component along an axis that points up is positive
+    const float up = AUTO_ROTATE_UP_AXIS;
+    const float left = AUTO_ROTATE_LEFT_AXIS;
+    const float inPlane2 = up * up + left * left;
+    const float total2 = inPlane2 + z * z;
+    // Lying (nearly) flat: no edge is up, so the picture stays as it is
+    static constexpr float kMinTilt2 = 0.25f; // the screen tilted 30 degrees or more (sin^2)
+    // An edge counts as up within 30 degrees of vertical in the screen's plane: between two, nothing changes
+    static constexpr float kEdgeUp2 = 0.75f; // cos^2 30 degrees
+    static constexpr uint32_t kHoldMs = 700;
+
+    static int8_t candidate = -1;
+    static uint32_t candidateSince = 0;
+    int8_t turns = -1;
+    if (total2 > 0 && inPlane2 >= kMinTilt2 * total2) {
+        if (up * up >= kEdgeUp2 * inPlane2)
+            turns = up > 0 ? 0 : 2;
+        else if (left * left >= kEdgeUp2 * inPlane2)
+            turns = left > 0 ? 1 : 3; // left edge up: the device was turned a quarter turn clockwise
+    }
+    if (turns != candidate) {
+        candidate = turns;
+        candidateSince = millis();
+        return;
+    }
+    if (turns >= 0 && screen && Throttle::hasElapsed(candidateSince, kHoldMs))
+        screen->requestQuarterTurns(turns);
 }
 #endif
 
