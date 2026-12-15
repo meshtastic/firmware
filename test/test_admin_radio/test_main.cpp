@@ -852,29 +852,31 @@ static void restoreAdminRadioGlobals()
     initRegion();
 }
 
-// NodeDB::loadFromDisk() runs clampLoadedLoraConfig() before NodeDB::NodeDB() snapshots configCRC
-// and channelFileCRC. Mutations applied by the clamp (clearing an invalid channel_num or renaming a
-// legacy "Default" primary channel to "") must still be flagged for persistence, or the same invalid
-// config is reloaded on every subsequent reboot.
+static void rebootReplacementNodeDB()
+{
+    delete replacementNodeDB;
+    replacementNodeDB = nullptr;
+    nodeDB = nullptr;
+    nodeDatabase.version = 0;
+    nodeDatabase.nodes.clear();
+    devicestate = meshtastic_DeviceState_init_zero;
+    config = meshtastic_LocalConfig_init_zero;
+    channelFile = meshtastic_ChannelFile_init_zero;
+    error_code = meshtastic_CriticalErrorCode_NONE;
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    replacementNodeDB = new NodeDB();
+    nodeDB = replacementNodeDB;
+}
+
+// Under test: boot-clamp persistence across NodeDB::loadFromDisk() and NodeDB::NodeDB() in src/mesh/NodeDB.cpp.
+// Why: loadFromDisk() runs clampLoadedLoraConfig() before NodeDB::NodeDB() snapshots configCRC and channelFileCRC,
+// so mutations applied by the clamp (clearing an invalid channel_num or renaming a legacy "Default" primary to "")
+// must still be flagged for persistence.
+// Regression guarded: clamped LoRa/channel state stayed RAM-only and reloaded the same invalid files on every reboot.
 static void test_nodedb_bootClampLoraConfigPersistsToDisk()
 {
     restorePrefsOnDisk = true;
-
-    auto rebootNodeDB = []() {
-        delete replacementNodeDB;
-        replacementNodeDB = nullptr;
-        nodeDB = nullptr;
-        nodeDatabase.version = 0;
-        nodeDatabase.nodes.clear();
-        devicestate = meshtastic_DeviceState_init_zero;
-        config = meshtastic_LocalConfig_init_zero;
-        channelFile = meshtastic_ChannelFile_init_zero;
-        error_code = meshtastic_CriticalErrorCode_NONE;
-        capturedWarnings.clear();
-        capturedTypes.clear();
-        replacementNodeDB = new NodeDB();
-        nodeDB = replacementNodeDB;
-    };
 
     // Settle key generation and boot interval defaults first so only the clamp mutates the next boot.
     config.has_lora = true;
@@ -885,14 +887,14 @@ static void test_nodedb_bootClampLoraConfigPersistsToDisk()
     config.lora.channel_num = 1;
     channels.initDefaults();
     TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
-    rebootNodeDB();
+    rebootReplacementNodeDB();
 
     config.lora.channel_num = 200; // exceeds US LongFast's 104 slots
     strncpy(channelFile.channels[0].settings.name, "Default", sizeof(channelFile.channels[0].settings.name));
     TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
 
     // Boot 1: clamps in memory AND must persist both repaired segments back to disk.
-    rebootNodeDB();
+    rebootReplacementNodeDB();
     TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
     TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
 
@@ -909,9 +911,60 @@ static void test_nodedb_bootClampLoraConfigPersistsToDisk()
     TEST_ASSERT_EQUAL_STRING("", diskChannels.channels[0].settings.name);
 
     // Boot 2: reads clean persisted files without re-clamping or re-latching INVALID_RADIO_SETTING.
-    rebootNodeDB();
+    rebootReplacementNodeDB();
     TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
     TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+    TEST_ASSERT_TRUE(capturedTypes.empty());
+}
+
+// Under test: channelsClampedOnLoad persistence for Channels::ensurePrimary() inside NodeDB::clampLoadedLoraConfig()
+// (src/mesh/NodeDB.cpp).
+// Why: when a saved channel table has no PRIMARY channel, clampLoadedLoraConfig() restores the default PRIMARY before
+// NodeDB::NodeDB() snapshots channelFileCRC; that repair must be written back to channels.proto even when config.lora
+// itself is valid and unchanged.
+// Regression guarded: a missing-PRIMARY repair stayed RAM-only and re-ran on every reboot.
+static void test_nodedb_bootClampRestoredPrimaryPersistsToDisk()
+{
+    restorePrefsOnDisk = true;
+
+    // Settle a valid LoRa config (channel_num = 1 needs no clamping) and default channels first.
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 1;
+    channels.initDefaults();
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
+    rebootReplacementNodeDB();
+
+    // Persist a malformed channel table with no PRIMARY slot, a stale name, and stale use_aead.
+    channelFile.channels[0].role = meshtastic_Channel_Role_DISABLED;
+    strncpy(channelFile.channels[0].settings.name, "A", sizeof(channelFile.channels[0].settings.name));
+    channelFile.channels[0].settings.use_aead = true;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CHANNELS));
+
+    // Boot 1: ensurePrimary() restores default PRIMARY in RAM AND NodeDB persists channels.proto back to disk.
+    rebootReplacementNodeDB();
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_FALSE(channelFile.channels[0].settings.use_aead);
+
+    meshtastic_ChannelFile diskChannels = meshtastic_ChannelFile_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(channelFileName, meshtastic_ChannelFile_size, sizeof(meshtastic_ChannelFile),
+                                        &meshtastic_ChannelFile_msg, &diskChannels));
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, diskChannels.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", diskChannels.channels[0].settings.name);
+    TEST_ASSERT_FALSE(diskChannels.channels[0].settings.use_aead);
+    TEST_ASSERT_EQUAL(1, diskChannels.channels[0].settings.psk.size);
+
+    // Boot 2: reads the repaired channels.proto cleanly without re-latching errors or notifications.
+    rebootReplacementNodeDB();
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_FALSE(channelFile.channels[0].settings.use_aead);
     TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
     TEST_ASSERT_TRUE(capturedTypes.empty());
 }
@@ -2954,6 +3007,7 @@ void setup()
     RUN_TEST(test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone);
     RUN_TEST(test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead);
     RUN_TEST(test_nodedb_bootClampLoraConfigPersistsToDisk);
+    RUN_TEST(test_nodedb_bootClampRestoredPrimaryPersistsToDisk);
     RUN_TEST(test_clampConfigLora_customBwTooWideClampedToDefaultBw);
     RUN_TEST(test_clampConfigLora_customBwValidLeftUnchanged);
     RUN_TEST(test_clampConfigLora_bogusPresetOnUnsetClampedToLongFast);
