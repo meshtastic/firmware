@@ -1901,7 +1901,10 @@ void AdminModule::handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uic
     // MUI/TFT devices build with HAS_SCREEN=0 (no BaseUI stack) but still persist
     // their UI settings through this message, so HAS_TFT must count as well.
 #if HAS_SCREEN || HAS_TFT
-    nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uicfg);
+    const bool saved = nodeDB->saveProto(
+        "/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uicfg);
+    if (saved)
+        uiconfig = uicfg; // keep the RAM copy served by get_ui_config in sync with disk
 #endif
 }
 
