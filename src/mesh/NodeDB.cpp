@@ -1595,7 +1595,7 @@ void NodeDB::installDefaultModuleConfig()
 
     // Fresh defaults are already opt-in: stamp the opt-in watermark so that migration, which is for
     // upgrades, can't clear the telemetry a userPrefs build switches on below
-    moduleConfig.version = std::max<uint32_t>(DEVICESTATE_CUR_VER, POSITION_TELEMETRY_OPTIN_VER);
+    moduleConfig.version = DEVICESTATE_CUR_VER;
     moduleConfig.has_mqtt = true;
     moduleConfig.has_range_test = true;
     moduleConfig.has_serial = true;
