@@ -150,6 +150,13 @@ void peripheralsEmit(YAML::Emitter &out);
 // A node number written as `0xea618fb4`, `!a28e145b`, or decimal. Shared by loadConfig and --check.
 bool nodeNumberFromYaml(const YAML::Node &node, uint32_t &out);
 #endif
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+/// Route SIGTERM (systemctl stop) into the normal shutdown path; a second SIGTERM kills outright.
+void installTerminationHandler();
+/// True once, on the first poll after a SIGTERM arrived.
+bool takeTerminationRequest();
+#endif
 // A command that outlives its limit is killed, along with anything it started, so a hung script
 // stalls the main loop for at most this long.
 constexpr uint32_t EXEC_DEFAULT_TIMEOUT_MS = 10000;

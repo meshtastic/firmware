@@ -108,6 +108,9 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     // Broadcast early when we have moved far enough since the last send, subject to the minimum
     // interval. Stamps the cadence and the last-sent coords only on a send that went out.
     void trySmartBroadcast(const meshtastic_PositionLite &selfPos, uint32_t nowMs);
+    // True when some channel shares position. With announceOff, logs "off" once until sharing is seen on again.
+    bool positionSharingEnabled(bool announceOff);
+    bool sharingOffAnnounced = false;
     // True when our position is unchanged since the last broadcast: it truncates to the same
     // precision grid cell, so re-sending would be a duplicate that traffic management dedups
     // downstream anyway. Used to hold stationary broadcasts to a 12h floor. useConfiguredPrecision
