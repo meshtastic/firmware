@@ -1,4 +1,5 @@
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
+#include "modules/ModbusModule.h"
 #include "Default.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
@@ -110,6 +111,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
 
     ResourceNode *nodeJsonMessages = new ResourceNode("/json/messages", "GET", &handleJsonMessages);
 
+    ResourceNode *nodeJsonModbusGet  = new ResourceNode("/json/modbus", "GET",  &handleJsonModbusGet);
+    ResourceNode *nodeJsonModbusPost = new ResourceNode("/json/modbus", "POST", &handleJsonModbusPost);
+
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
     ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
         res->setHeader("Location", "/index.html");
@@ -141,6 +145,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonSendOptions);
     secureServer->registerNode(nodeJsonSend);
     secureServer->registerNode(nodeJsonMessages);
+    secureServer->registerNode(nodeJsonModbusGet);
+    secureServer->registerNode(nodeJsonModbusPost);
     secureServer->registerNode(nodeAdmin);
     secureServer->registerNode(nodeRootRedirect);
     secureServer->registerNode(nodeRoot); // This has to be last
@@ -169,6 +175,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonSendOptions);
     insecureServer->registerNode(nodeJsonSend);
     insecureServer->registerNode(nodeJsonMessages);
+    insecureServer->registerNode(nodeJsonModbusGet);
+    insecureServer->registerNode(nodeJsonModbusPost);
     insecureServer->registerNode(nodeAdmin);
     insecureServer->registerNode(nodeRootRedirect);
     insecureServer->registerNode(nodeRoot); // This has to be last
@@ -1846,5 +1854,43 @@ void handleJsonMessages(HTTPRequest *req, HTTPResponse *res)
     }
     out += "],\"status\":\"ok\"}";
     writeAll(res, out);
+}
+
+void handleJsonModbusGet(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    if (!ModbusModule::instance) {
+        res->print("{\"error\":\"Modbus module not loaded\"}");
+        return;
+    }
+    std::string out = "{\"config\":";
+    out += ModbusModule::instance->jsonConfig();
+    out += ",\"reading\":";
+    out += ModbusModule::instance->jsonReading();
+    out += ",\"status\":\"ok\"}";
+    writeAll(res, out);
+}
+
+void handleJsonModbusPost(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    if (!ModbusModule::instance) {
+        res->print("{\"error\":\"Modbus module not loaded\"}");
+        return;
+    }
+    // Read body
+    std::string body;
+    uint8_t buf[256];
+    size_t n;
+    while ((n = req->readBytes(buf, sizeof(buf))) > 0)
+        body.append(reinterpret_cast<char *>(buf), n);
+
+    if (!ModbusModule::instance->applyConfigJson(body.c_str(), body.size())) {
+        res->print("{\"error\":\"invalid config\"}");
+        return;
+    }
+    res->print("{\"status\":\"ok\"}");
 }
 #endif

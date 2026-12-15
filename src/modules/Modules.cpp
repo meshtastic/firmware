@@ -1,4 +1,7 @@
 #include "configuration.h"
+#ifdef ARCH_ESP32
+#include "modules/ModbusModule.h"
+#endif
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
 #include "buzz/BuzzerFeedbackThread.h"
 #include "modules/SystemCommandsModule.h"
@@ -308,6 +311,7 @@ void setupModules()
     }
 #endif
 #ifdef ARCH_ESP32
+    new ModbusModule();
     // Only run on an esp32 based device.
 #if defined(USE_SX1280) && !MESHTASTIC_EXCLUDE_AUDIO
     audioModule = new AudioModule();
