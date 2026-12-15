@@ -48,21 +48,23 @@ using namespace concurrency;
 
 // AP PSK (NVS-backed, empty = open network)
 static char apPsk[65] = {0};
+static char apSsid[32] = {0};
+static bool apEnabled = true;
 
 #ifdef ARCH_ESP32
-static void loadApPsk()
+static void loadApConfig()
 {
     Preferences prefs;
     prefs.begin("wifi", true);
     prefs.getString("ap_psk", apPsk, sizeof(apPsk));
+    apEnabled = prefs.getBool("ap_en", true);
     prefs.end();
 }
 #endif
 
-const char *getApPsk()
-{
-    return apPsk;
-}
+const char *getApPsk() { return apPsk; }
+const char *getApSsid() { return apSsid; }
+bool getApEnabled() { return apEnabled; }
 
 void setApPsk(const char *psk)
 {
@@ -75,6 +77,38 @@ void setApPsk(const char *psk)
     prefs.putString("ap_psk", apPsk);
     prefs.end();
 #endif
+}
+
+void setApEnabled(bool en)
+{
+    apEnabled = en;
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("wifi", false);
+    prefs.putBool("ap_en", en);
+    prefs.end();
+#endif
+}
+
+void applyApLive(bool en, const char *psk)
+{
+    if (psk) setApPsk(psk);
+    setApEnabled(en);
+    bool wantSTA = config.network.wifi_enabled && config.network.wifi_ssid[0];
+    if (en) {
+        WiFi.mode(wantSTA ? WIFI_AP_STA : WIFI_AP);
+        const char *pskPtr = (*apPsk) ? apPsk : nullptr;
+        WiFi.softAP(apSsid, pskPtr, 6, 0, 4);
+#ifdef ARCH_ESP32
+        WiFi.setTxPower(WIFI_POWER_19_5dBm);
+#endif
+        LOG_INFO("AP applied live — SSID: %s, PSK: %s", apSsid, pskPtr ? "(set)" : "(open)");
+    } else {
+        WiFi.softAPdisconnect(false);
+        if (wantSTA)
+            WiFi.mode(WIFI_STA);
+        LOG_INFO("AP disabled live");
+    }
 }
 
 // NTP
@@ -428,7 +462,7 @@ bool initWifi()
     bool wantSTA = config.network.wifi_enabled && (wifiName[0] != 0);
 
 #ifdef ARCH_ESP32
-    loadApPsk();
+    loadApConfig();
 #endif
 
 #ifndef ARCH_RP2040
@@ -462,19 +496,23 @@ bool initWifi()
         WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 #endif
 
-    // Always start the AP (Meshtastic hotspot for direct device access).
-    // Channel 6 avoids overlap with the common ch1/ch11 home-router defaults.
-    char apSSID[32];
-    snprintf(apSSID, sizeof(apSSID), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
-    const char *apPskPtr = (*apPsk) ? apPsk : nullptr;
-    if (WiFi.softAP(apSSID, apPskPtr, 6, 0, 4)) {
-        LOG_INFO("WiFi AP started — SSID: %s, PSK: %s, IP: %s", apSSID,
-                 apPskPtr ? "(set)" : "(open)", WiFi.softAPIP().toString().c_str());
+    // Build SSID from MAC (stored globally so ContentHandler can expose it).
+    snprintf(apSsid, sizeof(apSsid), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
+
+    // Start AP unless explicitly disabled by the user via applyApLive(false).
+    if (apEnabled) {
+        const char *apPskPtr = (*apPsk) ? apPsk : nullptr;
+        if (WiFi.softAP(apSsid, apPskPtr, 6, 0, 4)) {
+            LOG_INFO("WiFi AP started — SSID: %s, PSK: %s, IP: %s", apSsid,
+                     apPskPtr ? "(set)" : "(open)", WiFi.softAPIP().toString().c_str());
 #ifdef ARCH_ESP32
-        WiFi.setTxPower(WIFI_POWER_19_5dBm);
+            WiFi.setTxPower(WIFI_POWER_19_5dBm);
 #endif
+        } else {
+            LOG_WARN("WiFi AP start failed");
+        }
     } else {
-        LOG_WARN("WiFi AP start failed");
+        LOG_INFO("WiFi AP disabled by user config — skipping softAP");
     }
 
     if (wantSTA) {

@@ -17,6 +17,7 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res);
 void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res);
 void handleJsonFactoryReset(HTTPRequest *req, HTTPResponse *res);
 void handleJsonMqttTest(HTTPRequest *req, HTTPResponse *res);
+void handleJsonApApply(HTTPRequest *req, HTTPResponse *res);
 void handleJsonSend(HTTPRequest *req, HTTPResponse *res);
 void handleJsonMessages(HTTPRequest *req, HTTPResponse *res);
 

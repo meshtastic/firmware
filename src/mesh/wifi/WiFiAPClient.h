@@ -25,9 +25,13 @@ bool isWifiAvailable();
 
 uint8_t getWifiDisconnectReason();
 
-// AP PSK management (stored in NVS; empty string = open network)
+// AP management (NVS-backed)
 const char *getApPsk();
 void setApPsk(const char *psk);
+const char *getApSsid();
+bool getApEnabled();
+void setApEnabled(bool en);
+void applyApLive(bool en, const char *psk);
 
 #if defined(USE_WS5500) || defined(USE_CH390D)
 // Startup Ethernet

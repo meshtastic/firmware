@@ -101,6 +101,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonMqttTestOptions = new ResourceNode("/json/mqtt/test", "OPTIONS", &handleJsonMqttTest);
     ResourceNode *nodeJsonMqttTest = new ResourceNode("/json/mqtt/test", "POST", &handleJsonMqttTest);
 
+    ResourceNode *nodeJsonApApplyOptions = new ResourceNode("/json/ap/apply", "OPTIONS", &handleJsonApApply);
+    ResourceNode *nodeJsonApApply = new ResourceNode("/json/ap/apply", "POST", &handleJsonApApply);
+
     ResourceNode *nodeJsonSendOptions = new ResourceNode("/json/send", "OPTIONS", &handleJsonSend);
     ResourceNode *nodeJsonSend = new ResourceNode("/json/send", "POST", &handleJsonSend);
 
@@ -132,6 +135,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonFactoryReset);
     secureServer->registerNode(nodeJsonMqttTestOptions);
     secureServer->registerNode(nodeJsonMqttTest);
+    secureServer->registerNode(nodeJsonApApplyOptions);
+    secureServer->registerNode(nodeJsonApApply);
     secureServer->registerNode(nodeJsonSendOptions);
     secureServer->registerNode(nodeJsonSend);
     secureServer->registerNode(nodeJsonMessages);
@@ -158,6 +163,8 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonFactoryReset);
     insecureServer->registerNode(nodeJsonMqttTestOptions);
     insecureServer->registerNode(nodeJsonMqttTest);
+    insecureServer->registerNode(nodeJsonApApplyOptions);
+    insecureServer->registerNode(nodeJsonApApply);
     insecureServer->registerNode(nodeJsonSendOptions);
     insecureServer->registerNode(nodeJsonSend);
     insecureServer->registerNode(nodeJsonMessages);
@@ -1013,6 +1020,10 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
     out += "},\"network\":{\"wifi_enabled\":";
     out += config.network.wifi_enabled ? "true" : "false";
     out += ",\"wifi_ssid\":" + jsonEscape(config.network.wifi_ssid);
+    out += ",\"ap_enabled\":";
+    out += getApEnabled() ? "true" : "false";
+    out += ",\"ap_ssid\":";
+    out += jsonEscape(getApSsid());
     out += ",\"ap_psk_set\":";
     out += (*getApPsk()) ? "true" : "false";
     out += ",\"ntp_server\":" + jsonEscape(config.network.ntp_server);
@@ -1536,6 +1547,64 @@ void handleJsonMqttTest(HTTPRequest *req, HTTPResponse *res)
     writeAll(res, out);
 #else
     writeAll(res, "{\"reachable\":false,\"status\":\"ok\",\"note\":\"WiFi not available\"}");
+#endif
+}
+
+void handleJsonApApply(HTTPRequest *req, HTTPResponse *res)
+{
+    if (webServerThread)
+        webServerThread->markActivity();
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+    res->setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    if (req->getMethod() == "OPTIONS") {
+        res->setStatusCode(204);
+        res->print("");
+        return;
+    }
+#if HAS_WIFI
+    bool en = getApEnabled();
+    char psk[65] = {0};
+    bool hasPsk = false;
+
+    HTTPURLEncodedBodyParser parser(req);
+    while (parser.nextField()) {
+        std::string name = parser.getFieldName();
+        char val[128] = {0};
+        size_t total = 0;
+        while (!parser.endOfField()) {
+            byte buf[64];
+            size_t n = parser.read(buf, sizeof(buf) - 1);
+            if (n > 0 && total + n < sizeof(val) - 1) {
+                memcpy(val + total, buf, n);
+                total += n;
+            }
+        }
+        val[total] = 0;
+        if (name == "enabled") {
+            en = (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+        } else if (name == "psk") {
+            strncpy(psk, val, sizeof(psk) - 1);
+            hasPsk = true;
+        }
+    }
+
+    applyApLive(en, hasPsk ? psk : nullptr);
+
+    std::string out = "{\"status\":\"ok\",\"enabled\":";
+    out += en ? "true" : "false";
+    out += ",\"ssid\":";
+    out += jsonEscape(getApSsid());
+    out += ",\"psk_set\":";
+    out += (*getApPsk()) ? "true" : "false";
+    out += ",\"ap_ip\":";
+    out += jsonEscape(WiFi.softAPIP().toString().c_str());
+    out += ",\"ap_clients\":";
+    out += jsonNum((int)WiFi.softAPgetStationNum());
+    out += "}";
+    writeAll(res, out);
+#else
+    writeAll(res, "{\"status\":\"error\",\"note\":\"WiFi not available\"}");
 #endif
 }
 
