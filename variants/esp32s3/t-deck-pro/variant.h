@@ -13,8 +13,6 @@ void tDeckProToggleBacklights();
 #define PIN_EINK_DC 35
 // V1.1 wires the panel reset to GPIO16; on V1.0 that pin is the light sensor's interrupt
 #define PIN_EINK_RES (tDeckProIsV11() ? 16 : -1)
-// V1.1 keeps its panel out of hibernate, which needs that reset to wake
-#define EINK_SKIP_HIBERNATE tDeckProIsV11()
 #define PIN_EINK_SCLK 36
 #define PIN_EINK_MOSI 33
 
@@ -58,8 +56,8 @@ void tDeckProToggleBacklights();
 
 // TCA8418 keyboard
 #define KB_BL_PIN 42
+#define KB_INT 15 // TCA8418 INT: low while key events are queued; wakes the keyboard thread and light sleep
 #ifdef MESHTASTIC_INCLUDE_INKHUD
-#define KB_INT 15
 #define WAKE_ON_TOUCH
 #define SCREEN_TOUCH_INT CST328_PIN_INT
 #endif

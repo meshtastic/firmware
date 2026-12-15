@@ -12,6 +12,9 @@
 #include "UptimeClock.h"
 #include "airtime.h"
 #include "configuration.h"
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+#include "input/InputBroker.h"
+#endif
 #include "gps/GPSLog.h"
 #include "gps/GeoCoord.h"
 #include "gps/RTC.h"
@@ -23,6 +26,17 @@
 #include <Throttle.h>
 
 PositionModule *positionModule;
+
+// Deep sleep reboots, so wait while the user is typing or reading; recent input holds off for the screen timeout
+static bool recentInputHoldsOffSleep()
+{
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+    return inputBroker && inputBroker->hadInputWithinMs(
+                              Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs));
+#else
+    return false;
+#endif
+}
 
 PositionModule::PositionModule()
     : ProtobufModule("position", meshtastic_PortNum_POSITION_APP, &meshtastic_Position_msg), concurrency::OSThread("Position")
@@ -359,6 +373,7 @@ bool PositionModule::sendOurPosition()
     // If we changed channels, ask everyone else for their latest info
     uint8_t positionChannel;
     if (findPositionChannel(positionChannel)) {
+        sharingOffAnnounced = false; // callers that bypass the runOnce() gate (AdminModule) must re-arm the off notice too
         LOG_INFO("Send pos@%x:6 to mesh (wantReplies=%d)", localPosition.timestamp, requestReplies);
         if (!sendOurPosition(NODENUM_BROADCAST, requestReplies, positionChannel))
             return false;
@@ -431,22 +446,31 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
     if (IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
                   meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) &&
         config.power.is_power_saving) {
-        meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-        if (notification) {
-            notification->level = meshtastic_LogRecord_Level_INFO;
-            notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
-            notification->time = getValidTime(RTCQualityFromNet);
-            sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
-                    Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
-                        1000U);
-            service->sendClientNotification(notification);
-        }
         sleepOnNextExecution = true;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
+        sleepHeldOff = recentInputHoldsOffSleep();
+        if (sleepHeldOff)
+            LOG_DEBUG("Position sent, sleep held off while user input is recent");
+        else
+            announceSleep();
         setIntervalFromNow(FIVE_SECONDS_MS);
     }
 
     return true;
+}
+
+void PositionModule::announceSleep()
+{
+    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
+    if (notification) {
+        notification->level = meshtastic_LogRecord_Level_INFO;
+        notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
+        notification->time = getValidTime(RTCQualityFromNet);
+        sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
+                Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
+                    1000U);
+        service->sendClientNotification(notification);
+    }
+    LOG_DEBUG("Start next execution in 5s, then sleep");
 }
 
 #define RUNONCE_INTERVAL 5000;
@@ -520,10 +544,21 @@ uint32_t PositionModule::groundSpeedKmhToCmPerSec(uint32_t kmh)
 int32_t PositionModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
-        sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
-        LOG_DEBUG("Sleep %ims, then wake to send position", nightyNightMs);
-        doDeepSleep(nightyNightMs, false, false);
+        if (recentInputHoldsOffSleep()) {
+            if (!sleepHeldOff)
+                LOG_DEBUG("Hold off sleep, user input is recent");
+            sleepHeldOff = true;
+        } else if (sleepHeldOff) {
+            // The phone was not told while sleep was held off: tell it now and sleep on the next run
+            sleepHeldOff = false;
+            announceSleep();
+            return FIVE_SECONDS_MS;
+        } else {
+            sleepOnNextExecution = false;
+            uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
+            LOG_DEBUG("Sleep %ims, then wake to send position", nightyNightMs);
+            doDeepSleep(nightyNightMs, false, false);
+        }
     }
 
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
@@ -547,6 +582,7 @@ int32_t PositionModule::runOnce()
     uint32_t intervalMs = Default::getConfiguredOrDefaultMsScaled(
         config.position.position_broadcast_secs, default_broadcast_interval_secs, numOnlineNodes, TrafficType::POSITION);
     uint32_t msSinceLastSend = now - lastGpsSend;
+    positionSharingEnabled(false); // keeps the off-notice latch current on ticks the channel-util check below cuts short
     // Only send packets if the channel util. is less than 25% utilized or we're a tracker with less than 40% utilized.
     if (!airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_TRACKER &&
                                          config.device.role != meshtastic_Config_DeviceConfig_Role_TAK_TRACKER)) {
@@ -570,7 +606,8 @@ int32_t PositionModule::runOnce()
         effectiveBroadcastIntervalMs(intervalMs, stationary, (uint32_t)default_position_stationary_broadcast_secs * 1000UL);
 
     if (lastGpsSend == 0 || msSinceLastSend >= effectiveIntervalMs) {
-        if (nodeDB->hasValidPosition(node) && sendOurPosition()) {
+        // A policy skip leaves lastGpsSend alone: it does not advance the cadence, so a send already due goes on opt-in
+        if (nodeDB->hasValidPosition(node) && positionSharingEnabled(true) && sendOurPosition()) {
             lastGpsSend = now;
 
             meshtastic_PositionLite selfPos;
@@ -674,8 +711,25 @@ struct SmartPosition PositionModule::getDistanceTraveledSinceLastSend(meshtastic
                          .hasTraveledOverThreshold = distanceTraveled >= distanceTravelThreshold};
 }
 
+bool PositionModule::positionSharingEnabled(bool announceOff)
+{
+    uint8_t channel;
+    if (findPositionChannel(channel)) {
+        sharingOffAnnounced = false;
+        return true;
+    }
+    if (announceOff && !sharingOffAnnounced) {
+        LOG_INFO("Position broadcasts off: no channel shares position");
+        sharingOffAnnounced = true;
+    }
+    return false;
+}
+
 void PositionModule::trySmartBroadcast(const meshtastic_PositionLite &selfPos, uint32_t nowMs)
 {
+    if (!positionSharingEnabled(false))
+        return; // quiet: runOnce() announces the policy skip
+
     auto smartPosition = getDistanceTraveledSinceLastSend(selfPos);
     if (!smartPosition.hasTraveledOverThreshold)
         return;

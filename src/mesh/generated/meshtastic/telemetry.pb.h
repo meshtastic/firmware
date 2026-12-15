@@ -131,7 +131,9 @@ typedef enum _meshtastic_TelemetrySensorType {
     /* TI INA228 20-bit current, voltage and power monitor */
     meshtastic_TelemetrySensorType_INA228 = 58,
     /* Analog Devices MAX31865 RTD-to-digital converter (PT100/PT1000) */
-    meshtastic_TelemetrySensorType_MAX31865 = 59
+    meshtastic_TelemetrySensorType_MAX31865 = 59,
+    /* Sensirion SGP40 VOC sensor, reporting a VOC Index via the Sensirion gas index algorithm */
+    meshtastic_TelemetrySensorType_SGP40 = 61
 } meshtastic_TelemetrySensorType;
 
 /* Struct definitions */
@@ -650,8 +652,8 @@ extern "C" {
 
 /* Helper constants for enums */
 #define _meshtastic_TelemetrySensorType_MIN meshtastic_TelemetrySensorType_SENSOR_UNSET
-#define _meshtastic_TelemetrySensorType_MAX meshtastic_TelemetrySensorType_MAX31865
-#define _meshtastic_TelemetrySensorType_ARRAYSIZE ((meshtastic_TelemetrySensorType)(meshtastic_TelemetrySensorType_MAX31865+1))
+#define _meshtastic_TelemetrySensorType_MAX meshtastic_TelemetrySensorType_SGP40
+#define _meshtastic_TelemetrySensorType_ARRAYSIZE ((meshtastic_TelemetrySensorType)(meshtastic_TelemetrySensorType_SGP40+1))
 
 
 

@@ -565,7 +565,7 @@ assert "unknown top-level section" 1 unknown-section.yaml check \
 	"unknown top-level section 'Telemetry'" \
 	"Result: 1 error, 0 warnings"
 assert "key left at the top level" 1 stranded-key.yaml check \
-	"'spidev' is a key of Display or Lora or Touchscreen" \
+	"'spidev' is a key of Display or Lora or MAX31865 or Touchscreen" \
 	"indent it one level" \
 	"Result: 1 error, 0 warnings"
 assert "top level is a list" 1 top-level-list.yaml check \
@@ -673,6 +673,127 @@ assert "a later rfswitch table replaces the earlier one" 0 rfswitch-replace/conf
 	"MODE_RX: [LOW, LOW]"
 
 echo
+echo "Peripheral sections:"
+assert "a peripheral next to the radio is echoed back" 0 peripheral-clean.yaml yaml \
+	"MAX31865:" \
+	"spidev: spidev0.1" \
+	"Wires: 3" \
+	"DRDY:" \
+	"pin: 26" \
+	"LIS3DH:" \
+	"pin: 23"
+assert "a peripheral next to the radio passes the check" 0 peripheral-clean.yaml check \
+	"Configuration looks good."
+assert "a peripheral on the radio's spidev is refused" 1 peripheral-spidev-on-radio.yaml check \
+	"MAX31865.spidev /dev/spidev0.0 is also used by Lora"
+assert "a peripheral pin on a radio pin is refused" 1 peripheral-pin-on-radio.yaml check \
+	"LIS3DH.INT1 is GPIO 16" \
+	"which Lora.IRQ already uses"
+assert "a pin a USB radio drives is free for a peripheral" 0 peripheral-ch341-enable-pin.yaml check \
+	"Configuration looks good." \
+	"!already uses"
+assert "an SPI peripheral accepts a bus above 9" 0 peripheral-spidev-high-bus.yaml check \
+	"Configuration looks good." \
+	"!bus 0-9" \
+	"!is not a spidev path"
+assert "a value outside the converter's range is refused" 1 peripheral-wires-out-of-range.yaml check \
+	"MAX31865.Wires must be 2-4"
+assert "an SPI peripheral without a spidev is refused" 1 peripheral-no-spidev.yaml check \
+	"MAX31865 has no spidev"
+assert "a peripheral on the display's spidev is refused" 1 peripheral-spidev-on-display.yaml check \
+	"MAX31865.spidev /dev/spidev1.0 is also used by Display"
+assert "a zero-padded spidev name is the same chip select" 1 peripheral-spidev-zero-padded.yaml check \
+	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
+assert "a peripheral on a display's default spidev is refused" 1 peripheral-spidev-on-implicit-display.yaml check \
+	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
+assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
+	"LIS3DH.INT1 is GPIO 16"
+
+echo
+echo "WisBlock carrier and modules:"
+assert "a carrier and two modules resolve to pins and buses" 0 wisblock/rak6421-gateway.yaml yaml \
+	"spidev: spidev0.0" \
+	"pin: 22" \
+	"pin: 24" \
+	"pin: 16" \
+	"I2CDevice: /dev/i2c-1" \
+	"!WisBlock:"
+assert "the resolved carrier passes the check" 0 wisblock/rak6421-gateway.yaml check \
+	"Configuration looks good."
+assert "an RTD module in the other IO extension slot gets its own spidev" 0 wisblock/rak6421-rtd-slot2.yaml yaml \
+	"spidev: spidev0.0" \
+	"MAX31865:" \
+	"spidev: spidev0.1" \
+	"Wires: 3" \
+	"DRDY:" \
+	"pin: 18" \
+	"I2CDevice: /dev/i2c-1"
+assert "the resolved RTD placement passes the check" 0 wisblock/rak6421-rtd-slot2.yaml check \
+	"Configuration looks good."
+assert "a placement sets a module's wire count" 0 wisblock/rak6421-rtd-wires-4.yaml yaml \
+	"spidev: spidev0.1" \
+	"Wires: 4" \
+	"!Wires: 3" \
+	"pin: 18"
+assert "a placement with a wire count passes the check" 0 wisblock/rak6421-rtd-wires-4.yaml check \
+	"Configuration looks good."
+assert "a placement cannot set a slot-wired line or an unknown setting" 1 wisblock/rak6421-setting-wired-by-slot.yaml check \
+	"WisBlock.Slots.IOExtSlot2.MAX31865.DRDY is wired by the slot and cannot be set here" \
+	"WisBlock.Slots.IOExtSlot2.MAX31865.Bias: the module has no such setting" \
+	"WisBlock.Slots.IOExtSlot2.LIS3DH: the module has no LIS3DH settings" \
+	"WisBlock.Slots.IOExtSlot1.Lora.Module cannot be set in a placement"
+assert "a module name with a path in it is refused" 1 wisblock/rak6421-module-path.yaml check \
+	"WisBlock.Slots.IOExtSlot1 '../wisblock/module-rak13300' is not a name" \
+	"!could not be read"
+assert "a placement with every slot commented out is flagged" 0 wisblock/rak6421-no-slots.yaml check \
+	"WisBlock.Slots places no module"
+assert "a WisBlock value that is not a map is refused" 1 wisblock/wisblock-not-a-map.yaml check \
+	"WisBlock must map Host, Carrier and Slots"
+assert "an empty Lora mapping next to the placement is not a second source" 0 wisblock/rak6421-empty-lora-map.yaml check \
+	"!as well as by the WisBlock modules" \
+	"Configuration looks good."
+assert "two WisBlock placements are refused" 1 wisblock/rak6421-two-placements/config.yaml check \
+	"WisBlock is set in" \
+	"keep one placement"
+assert "a sensor module reserves its interrupt lines" 0 wisblock/rak6421-rak1904-slot-a.yaml yaml \
+	"LIS3DH:" \
+	"INT1:" \
+	"pin: 6" \
+	"INT2:" \
+	"pin: 12" \
+	"spidev: spidev0.1"
+assert "a sensor interrupt on a radio pin is refused" 1 wisblock/rak6421-rak1904-int-on-radio.yaml check \
+	"GPIO12 is wired to more than one signal in use" \
+	"RAK13300 IOExtSlot1.IO2" \
+	"RAK1904 SensorSlotA.GPIO1"
+assert "an open solder bridge leaves out the line it fed" 0 wisblock/rak6421-slot2-sb21-open.yaml yaml \
+	"IOExtSlot2.IO4 is not connected (SB21/SB22 open)" \
+	"spidev: spidev0.1" \
+	"pin: 18" \
+	"!pin: 24"
+assert "a second radio and the shared GPIO24 are refused" 1 wisblock/rak6421-dual-radio.yaml check \
+	"brings a second LoRa radio" \
+	"GPIO24 is wired to more than one signal in use"
+assert "a module in the wrong kind of slot is refused" 1 wisblock/rak6421-wrong-slot-type.yaml check \
+	"RAK13300 is for io slots, but SensorSlotA is a sensor slot"
+assert "two solder bridges closed on one line are refused" 1 wisblock/rak6421-bridge-short.yaml check \
+	"solder bridges SB17 and SB18 are both closed" \
+	"!is not connected"
+assert "a flat LoRa config left in config.d is refused" 1 wisblock/rak6421-flat-lora-too/config.yaml check \
+	"Lora is set in ./config.d/lora-RAK6421-13302-slot2.yaml as well as by the WisBlock modules"
+assert "a Lora section next to the placement is refused" 1 wisblock/rak6421-lora-next-to-wisblock.yaml check \
+	"Lora is set in rak6421-lora-next-to-wisblock.yaml as well as by the WisBlock modules"
+assert "a placement with no other radio settings is still clean" 0 wisblock/rak6421-gateway.yaml check \
+	"!as well as by the WisBlock modules"
+assert "a config.d placement overrides Module: auto in config.yaml" 0 wisblock/rak6421-config-d-placement/config.yaml yaml \
+	"spidev: spidev0.1" \
+	"Module: sx1262" \
+	"!as well as by the WisBlock modules"
+assert "an empty Lora section next to the placement is not a second source" 0 wisblock/rak6421-empty-lora-section.yaml check \
+	"!as well as by the WisBlock modules" \
+	"Configuration looks good."
+
+echo
 echo "--check takes precedence over --output-yaml:"
 assert "report wins over the yaml dump" 0 valid.yaml check-yaml \
 	"meshtasticd configuration check" \
@@ -698,6 +819,8 @@ assert "sensors as a mapping are refused on a normal boot" 1 sensors-not-a-list.
 	"Sensors must be a list of entries with a Type and a Command"
 assert "MACAddress conflict is refused" 1 mac-conflict.yaml normal \
 	"Cannot set both MACAddress and MACAddressSource!"
+assert "a WisBlock conflict is refused on a normal boot" 1 wisblock/rak6421-dual-radio.yaml normal \
+	"WisBlock: ERROR"
 # Only meaningful on a build without rgbmatrix. A build that supports HUB75 accepts
 # the panel and goes on to start a node, which is not something to assert here.
 # Captured rather than piped: this run exits non-zero by design, and pipefail would
