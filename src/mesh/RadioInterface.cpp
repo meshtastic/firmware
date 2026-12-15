@@ -899,6 +899,7 @@ uint8_t RadioInterface::getCWsize(float snr)
 /** The worst-case SNR_based packet delay */
 uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
+    uint8_t CWsize = getCWsize(snr);
     // offset the maximum delay for routers: (4 * CWmax * slotTimeMsec)
     return (4 * CWmax + (CWsize+1)*32 + (CWsize == 4 ? 96 : 0)) * slotTimeMsec;  
     // Worst weight changed with change to rebroadcast delay slot
