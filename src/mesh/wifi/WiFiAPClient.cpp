@@ -32,6 +32,7 @@
 #include "mesh/http/WebServer.h"
 #endif
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <esp_wifi.h>
 static void WiFiEvent(WiFiEvent_t event);
 #elif defined(ARCH_RP2040)
@@ -44,6 +45,37 @@ static void WiFiEvent(WiFiEvent_t event);
 #endif
 
 using namespace concurrency;
+
+// AP PSK (NVS-backed, empty = open network)
+static char apPsk[65] = {0};
+
+#ifdef ARCH_ESP32
+static void loadApPsk()
+{
+    Preferences prefs;
+    prefs.begin("wifi", true);
+    prefs.getString("ap_psk", apPsk, sizeof(apPsk));
+    prefs.end();
+}
+#endif
+
+const char *getApPsk()
+{
+    return apPsk;
+}
+
+void setApPsk(const char *psk)
+{
+    if (!psk) psk = "";
+    strncpy(apPsk, psk, sizeof(apPsk) - 1);
+    apPsk[sizeof(apPsk) - 1] = '\0';
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("wifi", false);
+    prefs.putString("ap_psk", apPsk);
+    prefs.end();
+#endif
+}
 
 // NTP
 WiFiUDP ntpUDP;
@@ -345,7 +377,6 @@ static int32_t reconnectWiFi()
 
 bool isWifiAvailable()
 {
-
     if (config.network.wifi_enabled && (config.network.wifi_ssid[0])) {
         return true;
 #if defined(USE_WS5500) || defined(USE_CH390D)
@@ -355,6 +386,9 @@ bool isWifiAvailable()
 #ifndef ARCH_PORTDUINO
     } else if (WiFi.status() == WL_CONNECTED) {
         // it's likely we have wifi now, but user intends to turn it off in config!
+        return true;
+    } else if (WiFi.getMode() & WIFI_MODE_AP) {
+        // AP hotspot is running — local clients can reach the web server
         return true;
 #endif
     } else {
@@ -393,6 +427,10 @@ bool initWifi()
     const char *wifiPsw  = config.network.wifi_psk;
     bool wantSTA = config.network.wifi_enabled && (wifiName[0] != 0);
 
+#ifdef ARCH_ESP32
+    loadApPsk();
+#endif
+
 #ifndef ARCH_RP2040
     WiFi.persistent(false);
 #endif
@@ -424,11 +462,17 @@ bool initWifi()
         WiFiEvent_t::ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 #endif
 
-    // Always start the AP (Meshtastic hotspot for direct device access)
+    // Always start the AP (Meshtastic hotspot for direct device access).
+    // Channel 6 avoids overlap with the common ch1/ch11 home-router defaults.
     char apSSID[32];
     snprintf(apSSID, sizeof(apSSID), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
-    if (WiFi.softAP(apSSID, nullptr)) {
-        LOG_INFO("WiFi AP started — SSID: %s, IP: %s", apSSID, WiFi.softAPIP().toString().c_str());
+    const char *apPskPtr = (*apPsk) ? apPsk : nullptr;
+    if (WiFi.softAP(apSSID, apPskPtr, 6, 0, 4)) {
+        LOG_INFO("WiFi AP started — SSID: %s, PSK: %s, IP: %s", apSSID,
+                 apPskPtr ? "(set)" : "(open)", WiFi.softAPIP().toString().c_str());
+#ifdef ARCH_ESP32
+        WiFi.setTxPower(WIFI_POWER_19_5dBm);
+#endif
     } else {
         LOG_WARN("WiFi AP start failed");
     }

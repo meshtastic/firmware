@@ -999,6 +999,8 @@ void handleJsonConfigGet(HTTPRequest *req, HTTPResponse *res)
     out += "},\"network\":{\"wifi_enabled\":";
     out += config.network.wifi_enabled ? "true" : "false";
     out += ",\"wifi_ssid\":" + jsonEscape(config.network.wifi_ssid);
+    out += ",\"ap_psk_set\":";
+    out += (*getApPsk()) ? "true" : "false";
     out += ",\"ntp_server\":" + jsonEscape(config.network.ntp_server);
     out += ",\"address_mode\":";
     out += jsonNum((int)config.network.address_mode);
@@ -1201,6 +1203,8 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
                 config.network.wifi_psk[sizeof(config.network.wifi_psk) - 1] = 0;
                 configChanged = true;
             }
+        } else if (name == "ap_psk") {
+            setApPsk(val);
         } else if (name == "ntp_server") {
             strncpy(config.network.ntp_server, val, sizeof(config.network.ntp_server) - 1);
             config.network.ntp_server[sizeof(config.network.ntp_server) - 1] = 0;

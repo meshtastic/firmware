@@ -261,8 +261,7 @@ void createSSLCert()
         //  jm@casler.org (Oct 2020)
         xTaskCreate(taskCreateCert, /* Task function. */
                     "createCert",   /* String with name of task. */
-                    // 16384,          /* Stack size in bytes. */
-                    8192,  /* Stack size in bytes. */
+                    16384, /* Stack size in bytes. (8192 is too small for RSA-2048 keygen) */
                     NULL,  /* Parameter passed as input of the task */
                     16,    /* Priority of the task. */
                     NULL); /* Task handle. */
@@ -295,7 +294,9 @@ WebServerThread *webServerThread;
 
 WebServerThread::WebServerThread() : concurrency::OSThread("WebServer")
 {
-    if (!config.network.wifi_enabled && !config.network.eth_enabled) {
+    // Run whenever WiFi/Ethernet is configured OR the AP hotspot is active.
+    if (!config.network.wifi_enabled && !config.network.eth_enabled &&
+        !(WiFi.getMode() & WIFI_MODE_AP)) {
         disable();
     }
     lastActivityTime = Time::getMillis();
@@ -319,7 +320,8 @@ int32_t WebServerThread::getAdaptiveInterval()
 
 int32_t WebServerThread::runOnce()
 {
-    if (!config.network.wifi_enabled && !config.network.eth_enabled) {
+    if (!config.network.wifi_enabled && !config.network.eth_enabled &&
+        !(WiFi.getMode() & WIFI_MODE_AP)) {
         disable();
     }
 
@@ -346,9 +348,11 @@ void initWebServer()
     registerHandlers(insecureServer, secureServer);
     registerWebSocketAPI(insecureServer, secureServer);
 
-    if (secureServer) {
+    if (secureServer && cert && cert->getPKLength() > 0 && cert->getCertLength() > 0) {
         LOG_INFO("Start Secure Web Server");
         secureServer->start();
+    } else if (secureServer) {
+        LOG_WARN("Skipping HTTPS: certificate generation failed, HTTP only");
     }
     LOG_INFO("Start Insecure Web Server");
     insecureServer->start();
