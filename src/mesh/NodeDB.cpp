@@ -3220,7 +3220,7 @@ void NodeDB::loadFromDisk()
         moduleConfig.version = POSITION_TELEMETRY_OPTIN_VER;
         saveToDisk(SEGMENT_MODULECONFIG);
     } else if (moduleConfigInstalled) {
-        saveToDisk(SEGMENT_MODULECONFIG); // fresh defaults skip the migration, which used to persist them
+        ; // mutation: no boot save
     }
 
     if (channels.ensureLicensedOperation()) {
