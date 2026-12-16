@@ -1,5 +1,8 @@
 #if !MESHTASTIC_EXCLUDE_WEBSERVER
 #include "modules/RS485Module.h"
+#if !MESHTASTIC_EXCLUDE_GPS
+#include "modules/PositionModule.h"
+#endif
 #include "Default.h"
 #include "NodeDB.h"
 #include "gps/RTC.h"
@@ -25,6 +28,7 @@
 #include <cctype>
 #include <cmath>
 #include <sstream>
+#include "freertos/semphr.h"
 
 #ifdef ARCH_ESP32
 #include "esp_task_wdt.h"
@@ -115,8 +119,11 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeJsonModbusGet  = new ResourceNode("/json/serial", "GET",  &handleJsonModbusGet);
     ResourceNode *nodeJsonModbusPost = new ResourceNode("/json/serial", "POST", &handleJsonModbusPost);
 
-    ResourceNode *nodeJsonSetPosOptions = new ResourceNode("/json/setpos", "OPTIONS", &handleJsonSetPos);
-    ResourceNode *nodeJsonSetPos        = new ResourceNode("/json/setpos", "POST",    &handleJsonSetPos);
+    ResourceNode *nodeJsonSetPosOptions     = new ResourceNode("/json/setpos",         "OPTIONS", &handleJsonSetPos);
+    ResourceNode *nodeJsonSetPos            = new ResourceNode("/json/setpos",         "POST",    &handleJsonSetPos);
+    ResourceNode *nodeJsonBroadcastPosOpts  = new ResourceNode("/json/broadcastpos",   "OPTIONS", &handleJsonBroadcastPos);
+    ResourceNode *nodeJsonBroadcastPos      = new ResourceNode("/json/broadcastpos",   "POST",    &handleJsonBroadcastPos);
+    ResourceNode *nodeJsonPackets           = new ResourceNode("/json/packets",        "GET",     &handleJsonPackets);
 
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
     ResourceNode *nodeRootRedirect = new ResourceNode("/", "GET", [](HTTPRequest *req, HTTPResponse *res) {
@@ -153,6 +160,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     secureServer->registerNode(nodeJsonModbusPost);
     secureServer->registerNode(nodeJsonSetPosOptions);
     secureServer->registerNode(nodeJsonSetPos);
+    secureServer->registerNode(nodeJsonBroadcastPosOpts);
+    secureServer->registerNode(nodeJsonBroadcastPos);
+    secureServer->registerNode(nodeJsonPackets);
     secureServer->registerNode(nodeAdmin);
     secureServer->registerNode(nodeRootRedirect);
     secureServer->registerNode(nodeRoot); // This has to be last
@@ -185,6 +195,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     insecureServer->registerNode(nodeJsonModbusPost);
     insecureServer->registerNode(nodeJsonSetPosOptions);
     insecureServer->registerNode(nodeJsonSetPos);
+    insecureServer->registerNode(nodeJsonBroadcastPosOpts);
+    insecureServer->registerNode(nodeJsonBroadcastPos);
+    insecureServer->registerNode(nodeJsonPackets);
     insecureServer->registerNode(nodeAdmin);
     insecureServer->registerNode(nodeRootRedirect);
     insecureServer->registerNode(nodeRoot); // This has to be last
@@ -1507,6 +1520,10 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         config.position.fixed_position = true;
         configChanged = true;
         nodeDB->saveToDisk(SEGMENT_NODEDATABASE); // persist nodePositions so coords survive reboot
+#if !MESHTASTIC_EXCLUDE_GPS
+        if (positionModule)
+            positionModule->sendOurPosition(); // immediate LoRa broadcast; don't wait the 6h stationary floor
+#endif
     }
 
     int saved = 0;
@@ -1766,7 +1783,8 @@ void handleJsonSend(HTTPRequest *req, HTTPResponse *res)
         p += k.size();
         while (p < body.size() && body[p] == ' ') p++;
         if (p < body.size() && body[p] == '"') { p++; }
-        return strtol(body.c_str() + p, nullptr, 10);
+        // strtol overflows for NODENUM_BROADCAST (0xFFFFFFFF) on 32-bit long; use strtoul.
+        return (long)strtoul(body.c_str() + p, nullptr, 10);
     };
 
     std::string text = jsonStr("text");
@@ -1778,8 +1796,10 @@ void handleJsonSend(HTTPRequest *req, HTTPResponse *res)
     uint8_t channel = (uint8_t)jsonNum("channel", 0);
     uint32_t to     = (uint32_t)jsonNum("to", NODENUM_BROADCAST);
 
-    // Build the packet
-    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    // Build the packet — use router->allocForSending() so from/id/hop_limit/rx_time are set correctly.
+    // allocZeroed() leaves id=0 which the mesh dedup cache treats as a repeated packet, silently
+    // dropping every message after the first one sent via this endpoint.
+    meshtastic_MeshPacket *p = router->allocForSending();
     if (!p) {
         writeAll(res, "{\"rc\":1,\"error\":\"packet pool exhausted\"}");
         return;
@@ -1789,7 +1809,7 @@ void handleJsonSend(HTTPRequest *req, HTTPResponse *res)
     p->channel    = channel;
     p->want_ack   = false;
     p->hop_limit  = Default::getConfiguredOrDefaultHopLimit(config.lora.hop_limit);
-    p->decoded.has_bitfield = true; // mark as modern firmware so hop_start=0 edge case stays VALID
+    p->decoded.has_bitfield = true;
     p->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
     size_t len = text.size();
     if (len > sizeof(p->decoded.payload.bytes) - 1)
@@ -1961,10 +1981,33 @@ void handleJsonSetPos(HTTPRequest *req, HTTPResponse *res)
     }
     nodeDB->saveToDisk(SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE);
 
+    // Broadcast the new position immediately so nearby nodes see it without waiting for the
+    // stationary broadcast floor (~6 h). Reset lastGpsSend so the next scheduled tick fires.
+#if !MESHTASTIC_EXCLUDE_GPS
+    if (positionModule)
+        positionModule->sendOurPosition();
+#endif
+
     res->print("{\"status\":\"ok\",\"lat_i\":");
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "%d,\"lon_i\":%d,\"alt\":%d}", pos.latitude_i, pos.longitude_i, pos.altitude);
     res->print(tmp);
+}
+
+void handleJsonBroadcastPos(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+#if !MESHTASTIC_EXCLUDE_GPS
+    if (!positionModule) {
+        res->println("{\"status\":\"error\",\"error\":\"position module not running\"}");
+        return;
+    }
+    bool ok = positionModule->sendOurPositionDirect();
+    res->print(ok ? "{\"status\":\"ok\"}" : "{\"status\":\"error\",\"error\":\"no valid position\"}");
+#else
+    res->println("{\"status\":\"error\",\"error\":\"GPS excluded\"}");
+#endif
 }
 
 void handleJsonModbusGet(HTTPRequest *req, HTTPResponse *res)
@@ -2002,5 +2045,150 @@ void handleJsonModbusPost(HTTPRequest *req, HTTPResponse *res)
         return;
     }
     res->print("{\"status\":\"ok\"}");
+}
+
+// ---------------------------------------------------------------------------
+// GET /json/packets — raw packet log for the Debug Mode console
+// ---------------------------------------------------------------------------
+
+#define WEB_PKT_LOG_SIZE 64
+#define WEB_PKT_RAW_MAX  128 // raw payload bytes stored per packet (rest is truncated)
+
+struct WebPkt {
+    uint32_t from;
+    uint32_t to;
+    uint32_t ts;
+    uint32_t pkt_id;
+    uint32_t seq;        // monotonic counter — used for ?since= polling
+    int32_t  rssi;
+    float    snr;
+    uint16_t payload_size;
+    uint8_t  raw[WEB_PKT_RAW_MAX];
+    uint8_t  channel;
+    uint8_t  portnum;
+    uint8_t  hop_limit;
+    uint8_t  hop_start;
+    uint8_t  priority;
+    bool     is_tx;
+    bool     opaque;
+    bool     want_ack;
+    bool     via_mqtt;
+};
+
+static WebPkt webPktLog[WEB_PKT_LOG_SIZE];
+static uint8_t  webPktHead  = 0;
+static uint8_t  webPktCount = 0;
+static uint32_t webPktSeq   = 0;
+static SemaphoreHandle_t _webPktMutex = NULL;
+
+static inline void _ensureWebPktMutex()
+{
+    if (!_webPktMutex) _webPktMutex = xSemaphoreCreateMutex();
+}
+
+void webPktStore(const meshtastic_MeshPacket *p, bool is_tx)
+{
+    if (!p) return;
+    _ensureWebPktMutex();
+    bool decoded = (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag);
+    xSemaphoreTake(_webPktMutex, portMAX_DELAY);
+    WebPkt &e      = webPktLog[webPktHead];
+    e.from         = p->from;
+    e.to           = p->to;
+    e.ts           = p->rx_time;
+    e.pkt_id       = p->id;
+    e.seq          = ++webPktSeq;
+    e.rssi         = is_tx ? 0 : p->rx_rssi;
+    e.snr          = is_tx ? 0.0f : p->rx_snr;
+    e.channel      = p->channel;
+    e.portnum      = decoded ? (uint8_t)p->decoded.portnum : 0;
+    e.hop_limit    = p->hop_limit;
+    e.hop_start    = p->hop_start;
+    e.priority     = (uint8_t)p->priority;
+    e.is_tx        = is_tx;
+    e.opaque       = !decoded;
+    e.want_ack     = p->want_ack;
+    e.via_mqtt     = p->via_mqtt;
+    if (decoded) {
+        e.payload_size = (uint16_t)p->decoded.payload.size;
+        uint16_t copy  = e.payload_size < WEB_PKT_RAW_MAX ? e.payload_size : WEB_PKT_RAW_MAX;
+        memcpy(e.raw, p->decoded.payload.bytes, copy);
+        if (copy < WEB_PKT_RAW_MAX) memset(e.raw + copy, 0, WEB_PKT_RAW_MAX - copy);
+    } else {
+        e.payload_size = (uint16_t)p->encrypted.size;
+        uint16_t copy  = e.payload_size < WEB_PKT_RAW_MAX ? e.payload_size : WEB_PKT_RAW_MAX;
+        memcpy(e.raw, p->encrypted.bytes, copy);
+        if (copy < WEB_PKT_RAW_MAX) memset(e.raw + copy, 0, WEB_PKT_RAW_MAX - copy);
+    }
+    webPktHead = (webPktHead + 1) % WEB_PKT_LOG_SIZE;
+    if (webPktCount < WEB_PKT_LOG_SIZE) webPktCount++;
+    xSemaphoreGive(_webPktMutex);
+}
+
+void handleJsonPackets(HTTPRequest *req, HTTPResponse *res)
+{
+    res->setHeader("Content-Type", "application/json");
+    res->setHeader("Access-Control-Allow-Origin", "*");
+
+    // Parse query parameters
+    ResourceParameters *params = req->getParams();
+    std::string sinceVal, clearVal;
+    params->getQueryParameter("since", sinceVal);
+    params->getQueryParameter("clear", clearVal);
+    uint32_t sinceSeq = sinceVal.empty() ? 0 : (uint32_t)strtoul(sinceVal.c_str(), nullptr, 10);
+
+    _ensureWebPktMutex();
+    xSemaphoreTake(_webPktMutex, portMAX_DELAY);
+
+    if (!clearVal.empty() && clearVal != "0") {
+        webPktHead  = 0;
+        webPktCount = 0;
+        webPktSeq   = 0;
+        xSemaphoreGive(_webPktMutex);
+        res->setStatusCode(200);
+        res->print("{\"ok\":true,\"cleared\":true}");
+        return;
+    }
+
+    std::string out = "{\"packets\":[";
+    uint8_t start = webPktCount < WEB_PKT_LOG_SIZE ? 0 : webPktHead;
+    bool first = true;
+    for (uint8_t i = 0; i < webPktCount; i++) {
+        uint8_t idx = (start + i) % WEB_PKT_LOG_SIZE;
+        const WebPkt &e = webPktLog[idx];
+        if (e.seq <= sinceSeq) continue; // skip already-seen packets
+        char tmp[320];
+        if (!first) out += ',';
+        first = false;
+        snprintf(tmp, sizeof(tmp),
+                 "{\"dir\":\"%s\",\"from\":%lu,\"to\":%lu,\"ch\":%u,\"port\":%u,"
+                 "\"hop_l\":%u,\"hop_s\":%u,\"enc\":%s,\"rssi\":%ld,\"snr\":%.1f,"
+                 "\"id\":%lu,\"sz\":%u,\"want_ack\":%s,\"via_mqtt\":%s,"
+                 "\"prio\":%u,\"ts\":%lu,\"seq\":%lu,\"hex\":\"",
+                 e.is_tx ? "TX" : "RX",
+                 (unsigned long)e.from, (unsigned long)e.to,
+                 (unsigned)e.channel,   (unsigned)e.portnum,
+                 (unsigned)e.hop_limit, (unsigned)e.hop_start,
+                 e.opaque ? "true" : "false",
+                 (long)e.rssi, (double)e.snr,
+                 (unsigned long)e.pkt_id, (unsigned)e.payload_size,
+                 e.want_ack ? "true" : "false",
+                 e.via_mqtt ? "true" : "false",
+                 (unsigned)e.priority,
+                 (unsigned long)e.ts, (unsigned long)e.seq);
+        out += tmp;
+        uint16_t hexLen = e.payload_size < WEB_PKT_RAW_MAX ? e.payload_size : WEB_PKT_RAW_MAX;
+        char hx[3];
+        for (uint16_t b = 0; b < hexLen; b++) {
+            snprintf(hx, sizeof(hx), "%02x", e.raw[b]);
+            out += hx;
+        }
+        if (e.payload_size > WEB_PKT_RAW_MAX) out += "..";
+        out += "\"}";
+    }
+    out += "]}";
+    xSemaphoreGive(_webPktMutex);
+    res->setStatusCode(200);
+    res->print(out.c_str());
 }
 #endif
