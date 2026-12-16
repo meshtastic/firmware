@@ -1506,6 +1506,7 @@ void handleJsonConfigPost(HTTPRequest *req, HTTPResponse *res)
         }
         config.position.fixed_position = true;
         configChanged = true;
+        nodeDB->saveToDisk(SEGMENT_NODEDATABASE); // persist nodePositions so coords survive reboot
     }
 
     int saved = 0;
@@ -1958,7 +1959,7 @@ void handleJsonSetPos(HTTPRequest *req, HTTPResponse *res)
         config.position.fixed_position = true;
         nodeDB->saveToDisk(SEGMENT_CONFIG);
     }
-    nodeDB->saveToDisk(SEGMENT_DEVICESTATE);
+    nodeDB->saveToDisk(SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE);
 
     res->print("{\"status\":\"ok\",\"lat_i\":");
     char tmp[64];
