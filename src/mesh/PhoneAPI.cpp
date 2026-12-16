@@ -113,15 +113,25 @@ static void finishMirrorFrameRequest(const PhoneAPI *p)
 #endif
 
 // Per-link ClientHello, keyed by PhoneAPI* for the auth slots' nRF52 reason. Never held across LOG_*.
-#if defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)
-static constexpr size_t MAX_HELLO_SLOTS = 9; // BLE, two serial, WiFi and Ethernet TCP, HTTP, WebSocket, Ethernet HTTP, UI
-#else
-static constexpr size_t MAX_HELLO_SLOTS = 4; // BLE, two serial, UI
+// One slot per link a build can have: BLE, serial console, SerialModule and the on-device UI, plus its network APIs.
+static constexpr size_t MAX_HELLO_SLOTS = 4
+#if HAS_WIFI
+                                          + 3 // TCP, HTTP, WebSocket
 #endif
+#if HAS_ETHERNET
+                                          + 1 // TCP
+#if defined(HAS_ETHERNET_API) || defined(HAS_ETHERNET_TLS_API)
+                                          + 1 // HTTP
+#endif
+#endif
+    ;
 static constexpr size_t CLIENT_TAG_LEN = 112;
+// HTTP never closes; an idle HTTP link forgets its hello after the WebSocket API's idle timeout.
+static constexpr uint32_t HTTP_HELLO_IDLE_MS = 15 * 60 * 1000UL;
 struct HelloSlot {
     const PhoneAPI *who = nullptr;
     uint32_t sinceMsec = 0;
+    uint32_t lastSeenMsec = 0;
     meshtastic_ClientHello hello = meshtastic_ClientHello_init_zero;
 };
 static HelloSlot g_helloSlots[MAX_HELLO_SLOTS];
@@ -181,9 +191,11 @@ static bool storeHello(const PhoneAPI *p, const meshtastic_ClientHello &h)
 {
     concurrency::LockGuard g(&g_helloSlotsLock);
     HelloSlot *empty = nullptr;
+    uint32_t now = Time::getMillis();
     for (auto &s : g_helloSlots) {
         if (s.who == p) {
             s.hello = h;
+            s.lastSeenMsec = now;
             return true;
         }
         if (!s.who && !empty)
@@ -192,9 +204,30 @@ static bool storeHello(const PhoneAPI *p, const meshtastic_ClientHello &h)
     if (!empty)
         return false;
     empty->who = p;
-    empty->sinceMsec = Time::getMillis();
+    empty->sinceMsec = now;
+    empty->lastSeenMsec = now;
     empty->hello = h;
     return true;
+}
+
+// Refreshes p's last-seen time, or frees its slot when it has been idle past idleMs (returns true then).
+static bool touchHello(const PhoneAPI *p, uint32_t idleMs, const char *link, char *buf, size_t n, uint32_t &heldSecs)
+{
+    concurrency::LockGuard g(&g_helloSlotsLock);
+    uint32_t now = Time::getMillis();
+    for (auto &s : g_helloSlots) {
+        if (s.who != p)
+            continue;
+        if (Throttle::hasElapsed(s.lastSeenMsec, idleMs)) {
+            formatClientTag_LH(&s, link, buf, n);
+            heldSecs = (now - s.sinceMsec) / 1000;
+            s = HelloSlot();
+            return true;
+        }
+        s.lastSeenMsec = now;
+        return false;
+    }
+    return false;
 }
 
 // "<link> <app> <version>" or "<link> unidentified", to attribute a log line.
@@ -609,7 +642,7 @@ void PhoneAPI::close()
     char who[CLIENT_TAG_LEN];
     uint32_t heldSecs = 0;
     if (takeHello(this, linkTypeName(), who, sizeof(who), heldSecs))
-        LOG_INFO("Client gone: %s, after %us", who, heldSecs);
+        LOG_INFO("Client gone: %s, identified for %us", who, heldSecs);
 #if HAS_SCREEN_MIRROR
     releaseMirror();
 #endif
@@ -634,6 +667,16 @@ const char *PhoneAPI::linkTypeName() const
     }
 }
 
+void PhoneAPI::expireIdleHello()
+{
+    if (api_type != TYPE_HTTP)
+        return;
+    char who[CLIENT_TAG_LEN];
+    uint32_t heldSecs = 0;
+    if (touchHello(this, HTTP_HELLO_IDLE_MS, linkTypeName(), who, sizeof(who), heldSecs))
+        LOG_INFO("Client gone: %s, idle, identified for %us", who, heldSecs);
+}
+
 bool PhoneAPI::checkConnectionTimeout()
 {
     if (isConnected()) {
@@ -654,6 +697,7 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
 {
     powerFSM.trigger(EVENT_CONTACT_FROM_PHONE); // As long as the phone keeps talking to us, don't let the radio go to sleep
     lastContactMsec = Time::skipZero(Time::getMillis());
+    expireIdleHello();
 
     memset(&toRadioScratch, 0, sizeof(toRadioScratch));
     if (pb_decode_from_bytes(buf, bufLength, &meshtastic_ToRadio_msg, &toRadioScratch)) {
@@ -810,6 +854,7 @@ void PhoneAPI::fillMyInfo()
 
 size_t PhoneAPI::getFromRadio(uint8_t *buf)
 {
+    expireIdleHello(); // an HTTP client that only polls is still attached
     // Respond to heartbeat by sending queue status
     if (heartbeatReceived) {
         memset(&fromRadioScratch, 0, sizeof(fromRadioScratch));
