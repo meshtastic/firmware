@@ -175,9 +175,10 @@ void tearDown(void)
 
 /**
  * A status set by admin on a node that booted without one must be broadcast after the short coalescing
- * delay, not the 12 h interval, and the broadcast must also reach the node's own phone client.
+ * delay, not the 12 h interval, and the broadcast must also reach the node's own phone client. After that
+ * one send the module must fall back to the 12 h interval, or it rebroadcasts every 30 s forever.
  * Killed by: dropping reschedule() from the admin handler (interval stays 12 h); passing ccToPhone=false
- * in runOnce (phone queue empty).
+ * in runOnce (phone queue empty); returning the short delay after the send.
  */
 static void test_StatusMessage_adminChange_broadcastsSoonToMeshAndPhone(void)
 {
@@ -189,7 +190,7 @@ static void test_StatusMessage_adminChange_broadcastsSoonToMeshAndPhone(void)
     adminSetStatus("Poll test");
     TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
 
-    module.runOnce();
+    TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.runOnce());
     TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_HEX32(NODENUM_BROADCAST, mockRouter->sentPackets[0].to);
     TEST_ASSERT_EQUAL_STRING("Poll test", decodeStatus(mockRouter->sentPackets[0]).status);
