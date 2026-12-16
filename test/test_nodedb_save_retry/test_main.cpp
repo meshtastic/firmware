@@ -197,6 +197,33 @@ static void test_saveProto_failedRename_returnsFalse(void)
     TEST_ASSERT_FALSE(saved);
 }
 
+// Review check for #12684, not for merge: an encode that overruns protoSize has already streamed a prefix into
+// the .tmp, and that prefix must not be renamed over the live file.
+static void test_saveProto_encodeFailure_keepsLiveFile(void)
+{
+    std::vector<uint8_t> live;
+    TEST_ASSERT_TRUE(readFileBytes(configFileName, live));
+    TEST_ASSERT_TRUE(live.size() > 8);
+
+    const bool saved = nodeDB->saveProto(configFileName, 4, &meshtastic_LocalConfig_msg, &config, true);
+
+    std::vector<uint8_t> after;
+    readFileBytes(configFileName, after);
+    std::string tmp = std::string(configFileName) + ".tmp";
+    const bool tmpLeft = FSCom.exists(tmp.c_str());
+    // Restore the sandbox before asserting so a failure does not leak into later tests.
+    if (tmpLeft)
+        FSCom.remove(tmp.c_str());
+    writeFileBytes(configFileName, live);
+
+    printf("encode failure: saved=%d live=%u after=%u tmpLeft=%d\n", saved, (unsigned)live.size(), (unsigned)after.size(),
+           tmpLeft);
+    TEST_ASSERT_FALSE(saved);
+    TEST_ASSERT_EQUAL_size_t(live.size(), after.size());
+    TEST_ASSERT_EQUAL_MEMORY(live.data(), after.data(), live.size());
+    TEST_ASSERT_FALSE(tmpLeft);
+}
+
 #if !defined(_WIN32)
 // --- saveToDisk retry gate -------------------------------------------------------------------------
 
@@ -416,6 +443,7 @@ NSR_TEST_ENTRY void setup()
 
     printf("\n=== saveProto ===\n");
     RUN_TEST(test_saveProto_failedRename_returnsFalse);
+    RUN_TEST(test_saveProto_encodeFailure_keepsLiveFile);
 
 #if !defined(_WIN32)
     printf("\n=== saveToDisk retry gate ===\n");
