@@ -748,14 +748,18 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
             if (p->xeddsa_signed) {
                 memcpy(p->public_key.bytes, senderKey.bytes, 32);
                 p->public_key.size = 32;
-                // Learn this node as a signer, so Balanced and Strict refuse its unsigned identity updates.
-                // A warm-tier key must be re-admitted before setting the signer bit; otherwise that
-                // protection is forgotten as soon as the node is evicted from the hot store.
-                if (!node)
-                    node = nodeDB->getOrCreateMeshNode(p->from);
-                if (!node)
-                    return false;
-                nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_HAS_XEDDSA_SIGNED_MASK, true);
+                // Compatible signs directed admin even when NodeInfo is unsigned. Keep the verified
+                // key for authorization without changing the sender's identity signing history.
+                const bool directedAdmin =
+                    p->decoded.portnum == meshtastic_PortNum_ADMIN_APP && p->to != 0 && !isBroadcast(p->to);
+                if (!directedAdmin) {
+                    // Re-admit a warm-tier signer before recording its identity policy.
+                    if (!node)
+                        node = nodeDB->getOrCreateMeshNode(p->from);
+                    if (!node)
+                        return false;
+                    nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_HAS_XEDDSA_SIGNED_MASK, true);
+                }
                 LOG_TRACE("Verified XEdDSA signature from 0x%08x", p->from);
             } else {
                 LOG_WARN("XEdDSA signature verify failed from 0x%08x, drop", p->from);

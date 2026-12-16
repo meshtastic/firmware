@@ -448,6 +448,30 @@ void test_A1_valid_signature_accepted_and_learns_signer(void)
     TEST_ASSERT_TRUE_MESSAGE(remoteSignerBit(), "verified signature must set the signer bit");
 }
 
+// Compatible signs directed admin even when it sends unsigned NodeInfo. Balanced must still
+// accept that identity update, while preserving signer history learned from other traffic.
+void test_admin_signature_preserves_balanced_identity_policy(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED);
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->setPublicKey(REMOTE_NODE, pub);
+
+    for (bool priorSigner : {false, true}) {
+        mockNodeDB->setSignerBit(REMOTE_NODE, priorSigner);
+        auto admin = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        signWithCurrentKey(&admin);
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_TRUE(admin.xeddsa_signed);
+        TEST_ASSERT_EQUAL(sizeof(pub), admin.public_key.size);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(pub, admin.public_key.bytes, sizeof(pub));
+        TEST_ASSERT_EQUAL(priorSigner, mockNodeDB->refusesUnsignedIdentity(REMOTE_NODE, 0, false));
+    }
+}
+
 // A2: a tampered signature from a known key -> dropped.
 void test_A2_bad_signature_dropped(void)
 {
@@ -2710,6 +2734,7 @@ void setup()
 
     printf("\n=== Group A: receive-side accept/reject ===\n");
     RUN_TEST(test_A1_valid_signature_accepted_and_learns_signer);
+    RUN_TEST(test_admin_signature_preserves_balanced_identity_policy);
     RUN_TEST(test_A2_bad_signature_dropped);
     RUN_TEST(test_A3_signed_no_pubkey_accepted_unverified);
     RUN_TEST(test_A4_balanced_accepts_unsigned_broadcast_from_signer);
