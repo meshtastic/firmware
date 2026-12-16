@@ -892,8 +892,8 @@ uint8_t RadioInterface::getCWsize(float snr)
 
     float clampedSNR = snr < SNR_MIN ? SNR_MIN : (snr > SNR_MAX ? SNR_MAX : snr);
 
-    return map(clampedSNR, SNR_MIN, SNR_MAX, CWmax, CWmin);
-    // This will make High quality signals have a lower value in the 0-4 CW range instead of high quality signals having the high value they do now.
+    return map(clampedSNR, SNR_MIN, SNR_MAX, CWmin, CWmax);
+    // This will make High quality signals have a high value in the 0-4 CW range.
 }
 
 /** The worst-case SNR_based packet delay */
