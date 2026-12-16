@@ -1099,6 +1099,46 @@ void test_B10_licensed_oversized_unicast_remains_unsigned(void)
     TEST_ASSERT_EQUAL(0, p.decoded.xeddsa_signature.size);
 }
 
+// Compatible normally sends unsigned packets. A licensed remote admin exchange needs both
+// directions signed without opting ordinary traffic or local configuration into signing.
+void test_licensed_compatible_signs_only_remote_admin(void)
+{
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, pub);
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE);
+
+    for (bool reply : {false, true}) {
+        auto admin = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        admin.decoded.want_response = !reply;
+        admin.decoded.request_id = reply ? 42 : 0;
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_TRUE(admin.xeddsa_signed);
+        TEST_ASSERT_FALSE(admin.pki_encrypted);
+    }
+
+    auto text = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&text));
+    TEST_ASSERT_EQUAL(0, text.decoded.xeddsa_signature.size);
+    for (NodeNum dest : {LOCAL_NODE, NODENUM_BROADCAST}) {
+        auto admin = makeDecoded(LOCAL_NODE, dest, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_EQUAL(0, admin.decoded.xeddsa_signature.size);
+    }
+}
+
+// A receiver cannot use an unsigned admin request. Report the size error to the sender instead.
+void test_licensed_remote_admin_requires_room_for_signature(void)
+{
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    auto admin = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_ADMIN_APP, OVERSIZED_PAYLOAD);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_TOO_LARGE, perhapsEncode(&admin));
+}
+
 void test_B11_normal_unicast_still_uses_pki(void)
 {
     uint8_t localPub[32], localPriv[32], remotePub[32], remotePriv[32];
@@ -2708,6 +2748,8 @@ void setup()
     RUN_TEST(test_B8_licensed_broadcast_and_unicast_are_signed);
     RUN_TEST(test_B9_licensed_unicast_never_uses_pki_encryption);
     RUN_TEST(test_B10_licensed_oversized_unicast_remains_unsigned);
+    RUN_TEST(test_licensed_compatible_signs_only_remote_admin);
+    RUN_TEST(test_licensed_remote_admin_requires_room_for_signature);
     RUN_TEST(test_B11_normal_unicast_still_uses_pki);
     RUN_TEST(test_B12_licensed_receiver_does_not_decrypt_pki);
     RUN_TEST(test_B13_licensed_port_and_destination_signing_matrix);
