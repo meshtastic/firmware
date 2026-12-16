@@ -865,8 +865,7 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmax, 2*CWmax);  //Changed from 3-8 to 4-8 with the changes to CWmin and CWmax.  CWmin = 0/CWmax = 4 now.
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec +
-           PROCESSING_TIME_MSEC;//4*CWmax to get same 16 range.
+    return 2 * packetAirtime + (pow_of_2(CWsize) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec + PROCESSING_TIME_MSEC;  //4*CWmax to get same 16 range.
 }
 
 /** The delay to use when we want to send something */
