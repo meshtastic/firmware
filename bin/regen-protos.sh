@@ -10,11 +10,13 @@ echo "prebuilt binaries for your computer into nanopb-0.4.9"
 FIELDMETA_DIR="$(mktemp -d)"
 trap 'rm -rf "$FIELDMETA_DIR"' EXIT
 go -C protobufs/tools/protoc-gen-fieldmeta build -o "$FIELDMETA_DIR/protoc-gen-fieldmeta" .
+# Empty when the submodule has no tags fetched; the plugin then stamps an empty version.
+PROTOBUFS_VERSION="$(protobufs/scripts/protobufs-version.sh protobufs)"
 
 # the nanopb tool seems to require that the .options file be in the current directory!
 cd protobufs
 ../nanopb-0.4.9/generator-bin/protoc --experimental_allow_proto3_optional \
 	"--plugin=protoc-gen-fieldmeta=$FIELDMETA_DIR/protoc-gen-fieldmeta" \
 	"--nanopb_out=-S.cpp -v:../src/mesh/generated/" \
-	"--fieldmeta_out=target=c,attributes=sensitive:../src/mesh/generated/" \
+	"--fieldmeta_out=target=c,attributes=sensitive,protobufs_version=$PROTOBUFS_VERSION:../src/mesh/generated/" \
 	-I=../protobufs meshtastic/*.proto
