@@ -6,6 +6,8 @@
 class StatusMessageModule : public SinglePortModule, private concurrency::OSThread
 {
   public:
+    friend class StatusMessageModuleTestShim; // test/test_status_message reads the thread interval
+
     /** Constructor
      * name is for debugging output
      */
@@ -21,6 +23,13 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
     }
 
     virtual int32_t runOnce() override;
+
+    /** Broadcast the current status soon, cc'd to the phone, after it was changed (e.g. by remote admin).
+     * A cleared status is broadcast once too, so other nodes drop the old one. */
+    void reschedule();
+
+  private:
+    bool broadcastPending = false;
 
   protected:
     /** Called to handle a particular incoming message. The cached most-recent
