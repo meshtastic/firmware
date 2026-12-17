@@ -32,6 +32,7 @@
 #include "mqtt/MQTT.h"
 #endif
 #include "Default.h"
+#include "EventMode.h"
 #include "Throttle.h"
 #if ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
@@ -1742,9 +1743,8 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 
         bool shouldIgnoreNonstandardPorts =
             config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
-#if USERPREFS_EVENT_MODE
-        shouldIgnoreNonstandardPorts = true;
-#endif
+        if (eventMode::active())
+            shouldIgnoreNonstandardPorts = true;
         if (shouldIgnoreNonstandardPorts && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
             !IS_ONE_OF(p->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
                        meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_NODEINFO_APP, meshtastic_PortNum_ROUTING_APP,

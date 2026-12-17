@@ -83,6 +83,9 @@ bool factoryProfileRingtone(char *buf, size_t bufSize);
 // Fill `pos` with the profile's fixed position. False when the profile has none.
 bool factoryProfileFixedPosition(meshtastic_Position &pos);
 
+// The profile's event mode settings. False when it has none. Read once per boot through eventMode::active().
+bool factoryProfileEventMode(meshtastic_FactoryProfile_EventMode &eventMode);
+
 // True when the profile has a splash with something to draw: text, an image, or both.
 bool factoryProfileHasSplash(const meshtastic_FactoryProfile &profile);
 

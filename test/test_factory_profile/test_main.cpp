@@ -35,6 +35,8 @@
 //   limits or wider than the region, a frequency slot past the region's band, or hop_limit > 7
 // - a channel with a PSK length the crypto layer cannot use, or the one-byte index 0 (encryption off)
 // - a fixed position off the globe
+// - an event_mode hop limit above 7, or an event_mode edition below 16 (stock or a project edition) or
+//   past the last edition, so an event image could report itself as stock firmware
 // - a splash image whose byte count does not match its dimensions (the renderer would read past it)
 // - a splash with neither text nor image replacing the stock boot logo with a blank screen, a
 //   text-only splash handed to the renderer as an image, or a stock image showing a branded screen
@@ -437,6 +439,42 @@ void test_hop_limit_boundary()
     assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
 }
 
+void test_event_mode_bounds()
+{
+    auto p = withUsLora();
+    p.has_event_mode = true;
+    p.event_mode.edition = meshtastic_FirmwareEdition_HAMVENTION;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh()); // hop limit absent: the firmware's event default
+
+    p.event_mode.has_hop_limit = true;
+    p.event_mode.hop_limit = 0;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    p.event_mode.hop_limit = HOP_MAX;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    p.event_mode.hop_limit = HOP_MAX + 1;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    p.event_mode.hop_limit = 3;
+
+    // Below 16 are stock and project editions: an event image must not report itself as one
+    const meshtastic_FirmwareEdition notEvents[] = {meshtastic_FirmwareEdition_VANILLA, meshtastic_FirmwareEdition_SMART_CITIZEN,
+                                                    (meshtastic_FirmwareEdition)15, (meshtastic_FirmwareEdition)128};
+    for (auto edition : notEvents) {
+        p.event_mode.edition = edition;
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    }
+    const meshtastic_FirmwareEdition events[] = {meshtastic_FirmwareEdition_OPEN_SAUCE, meshtastic_FirmwareEdition_DIY_EDITION};
+    for (auto edition : events) {
+        p.event_mode.edition = edition;
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    }
+}
+
 void test_frequency_slot_boundary()
 {
     // The slot count comes from RadioInterface::frequencySlotCount(), the same arithmetic the radio tunes with.
@@ -652,11 +690,20 @@ void test_channel_position_precision_boundary()
 
 void test_invalid_utf8_name_rejected()
 {
+    // PB_VALIDATE_UTF8 makes pb_encode refuse bad UTF-8 and pb_decode reject it, so encode a marker and patch it
     auto p = baseProfile();
-    p.long_name[0] = (char)0xC3; // lead byte with no continuation
-    p.long_name[1] = 'A';
-    buildSlot(p);
-    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    strcpy(p.long_name, "~A");
+    const size_t len = buildSlot(p);
+    uint8_t *payload = slot + FACTORY_PROFILE_HEADER_SIZE;
+    uint8_t *marker = nullptr;
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (payload[i] == '~' && payload[i + 1] == 'A')
+            marker = payload + i;
+    }
+    TEST_ASSERT_NOT_NULL(marker);
+    *marker = 0xC3; // lead byte with no continuation
+    writeHeader(len);
+    assertStatus(FactoryProfileStatus::DECODE_FAILED, decodeFresh());
 }
 
 void test_splash_image_size_must_match_dimensions()
@@ -1302,6 +1349,7 @@ void setup()
     RUN_TEST(test_node_info_interval_floor);
     RUN_TEST(test_unknown_enums_rejected);
     RUN_TEST(test_hop_limit_boundary);
+    RUN_TEST(test_event_mode_bounds);
     RUN_TEST(test_frequency_slot_boundary);
     RUN_TEST(test_frequency_slot_without_region_rejected);
     RUN_TEST(test_frequency_and_duty_cycle_overrides_rejected);

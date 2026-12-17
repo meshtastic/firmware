@@ -1,4 +1,5 @@
 #pragma once
+#include "EventMode.h"
 #include <MeshRadio.h>
 #include <NodeDB.h>
 #include <RadioInterface.h>
@@ -89,20 +90,7 @@ enum class TrafficType { POSITION, TELEMETRY };
 
 class Default
 {
-#if USERPREFS_EVENT_MODE && defined(USERPREFS_EVENT_MODE_HOP_LIMIT)
-    static constexpr auto eventModeHopLimitSetting = USERPREFS_EVENT_MODE_HOP_LIMIT;
-#else
-    static constexpr auto eventModeHopLimitSetting = HOP_RELIABLE;
-#endif
-    using EventModeHopLimitType = typename std::remove_cv<decltype(eventModeHopLimitSetting)>::type;
-    static_assert(std::is_integral<EventModeHopLimitType>::value && !std::is_same<EventModeHopLimitType, bool>::value &&
-                      eventModeHopLimitSetting >= 0 && eventModeHopLimitSetting <= HOP_MAX,
-                  "USERPREFS_EVENT_MODE_HOP_LIMIT must be an integer between 0 and 7");
-
   public:
-    static constexpr uint8_t eventModeHopLimit = static_cast<uint8_t>(eventModeHopLimitSetting);
-    static constexpr uint8_t eventModeRelayHopLimit = eventModeHopLimit > 0 ? eventModeHopLimit - 1 : 0;
-
     static uint32_t getConfiguredOrDefaultMs(uint32_t configuredInterval);
     static uint32_t getConfiguredOrDefaultMs(uint32_t configuredInterval, uint32_t defaultInterval);
     static uint32_t getConfiguredOrDefault(uint32_t configured, uint32_t defaultValue);
@@ -146,10 +134,8 @@ class Default
             // In SF7 and BW=250khz (shortfast), this gives 0.00512 rather than the original 0.01
             float throttlingFactor = static_cast<float>(pow_of_2(sf)) / (bwKHz * 100.0f);
 
-#if USERPREFS_EVENT_MODE
-            // If we are in event mode, scale down the throttling factor by 4
-            throttlingFactor = static_cast<float>(pow_of_2(sf)) / (bwKHz * 25.0f);
-#endif
+            if (eventMode::active()) // scale down the throttling factor by 4
+                throttlingFactor = static_cast<float>(pow_of_2(sf)) / (bwKHz * 25.0f);
 
             // Scaling up traffic based on number of nodes over 40
             int nodesOverForty = (numOnlineNodes - 40);

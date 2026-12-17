@@ -1,5 +1,6 @@
 #include "NextHopRouter.h"
 #include "Default.h"
+#include "EventMode.h"
 #include "MeshTypes.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
@@ -13,17 +14,18 @@
 #include "NodeDB.h"
 #include "modules/RepeatScalingModule.h"
 
-#if USERPREFS_EVENT_MODE
 static void capEventRelayHops(meshtastic_MeshPacket *packet)
 {
-    if (packet->hop_limit <= Default::eventModeRelayHopLimit)
+    if (!eventMode::active())
+        return;
+    const uint8_t cap = eventMode::relayHopLimit();
+    if (packet->hop_limit <= cap)
         return;
 
-    const uint8_t reduction = packet->hop_limit - Default::eventModeRelayHopLimit;
+    const uint8_t reduction = packet->hop_limit - cap;
     packet->hop_start = reduction <= packet->hop_start ? packet->hop_start - reduction : 0;
-    packet->hop_limit = Default::eventModeRelayHopLimit;
+    packet->hop_limit = cap;
 }
-#endif
 
 NextHopRouter::NextHopRouter() {}
 
@@ -66,9 +68,7 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     if (!relay)
         return false;
     relay->hop_limit--;
-#if USERPREFS_EVENT_MODE
     capEventRelayHops(relay);
-#endif
     relay->relay_node = nodeDB->getLastByteOfNodeNum(getNodeNum());
     // A frame we cannot read gets no per-hop retry here, so it goes on as a flood, not along a route.
     // Left naming us, next_hop would make every relay after this one refuse it.
@@ -294,9 +294,7 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                     } else {
                         LOG_INFO("favorite-ROUTER/CLIENT_BASE-to-ROUTER/CLIENT_BASE rebroadcast: keep hop_limit");
                     }
-#if USERPREFS_EVENT_MODE
                     capEventRelayHops(tosend);
-#endif
 
                     ErrorCode res =
                         (p->next_hop == NO_NEXT_HOP_PREFERENCE) ? FloodingRouter::send(tosend) : NextHopRouter::send(tosend);

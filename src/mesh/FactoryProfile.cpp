@@ -274,6 +274,18 @@ bool validateChannels(const meshtastic_FactoryProfile &p, char *errBuf, size_t e
     return true;
 }
 
+// FirmwareEdition 16 to 126 are events and 127 is the DIY catch-all; below 16 are project editions
+constexpr meshtastic_FirmwareEdition kFirstEventEdition = meshtastic_FirmwareEdition_OPEN_SAUCE;
+
+bool validateEventMode(const meshtastic_FactoryProfile_EventMode &e, char *errBuf, size_t errLen)
+{
+    if (e.has_hop_limit && e.hop_limit > HOP_MAX)
+        return fail(errBuf, errLen, "event_mode.hop_limit %u above %u", (unsigned)e.hop_limit, (unsigned)HOP_MAX);
+    if (e.edition < kFirstEventEdition || e.edition > _meshtastic_FirmwareEdition_MAX)
+        return fail(errBuf, errLen, "event_mode.edition %d is not an event edition", e.edition);
+    return true;
+}
+
 bool validateSplash(const meshtastic_FactoryProfile_OemSplash &s, char *errBuf, size_t errLen)
 {
     if (s.font_size > _meshtastic_FactoryProfile_OemSplash_FontSize_MAX)
@@ -492,6 +504,8 @@ bool factoryProfileValidate(const meshtastic_FactoryProfile &p, char *errBuf, si
         return false;
     if (p.has_splash && !validateSplash(p.splash, errBuf, errLen))
         return false;
+    if (p.has_event_mode && !validateEventMode(p.event_mode, errBuf, errLen))
+        return false;
     return true;
 }
 
@@ -703,6 +717,16 @@ bool factoryProfileFixedPosition(meshtastic_Position &pos)
     pos.has_longitude_i = true;
     pos.altitude = profile->fixed_position.altitude;
     pos.has_altitude = true;
+    return true;
+}
+
+bool factoryProfileEventMode(meshtastic_FactoryProfile_EventMode &eventMode)
+{
+    auto profile = decodeAccepted([](meshtastic_FactoryProfile &) {});
+    if (!profile || !profile->has_event_mode)
+        return false;
+    eventMode = profile->event_mode;
+    LOG_INFO("Factory profile '%s' turns on event mode", profile->name);
     return true;
 }
 

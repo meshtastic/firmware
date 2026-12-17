@@ -7,6 +7,7 @@
 #include "Channels.h"
 #include "CryptoEngine.h"
 #include "Default.h"
+#include "EventMode.h"
 #include "FSCommon.h"
 #include "FactoryProfile.h"
 #include "MeshRadio.h"
@@ -627,11 +628,7 @@ NodeDB::NodeDB()
 
     // likewise the edition: it lives in persisted devicestate, so a vanilla install must
     // overwrite the previous event build's value. Before the CRC compare, so the change persists.
-#ifdef USERPREFS_FIRMWARE_EDITION
-    myNodeInfo.firmware_edition = USERPREFS_FIRMWARE_EDITION;
-#else
-    myNodeInfo.firmware_edition = meshtastic_FirmwareEdition_VANILLA;
-#endif
+    myNodeInfo.firmware_edition = eventMode::firmwareEdition();
     const NodeNum savedNodeNum = myNodeInfo.my_node_num;
     pickNewNodeNum();
     // Leaving a reserved number strands our saved self row under it; drop it before it becomes a phantom node.
@@ -1289,11 +1286,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     config.lora.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
 
-#if USERPREFS_EVENT_MODE
-    config.lora.hop_limit = Default::eventModeHopLimit;
-#else
-    config.lora.hop_limit = HOP_RELIABLE;
-#endif
+    config.lora.hop_limit = eventMode::active() ? eventMode::hopLimit() : HOP_RELIABLE;
 #ifdef USERPREFS_CONFIG_LORA_IGNORE_MQTT
     config.lora.ignore_mqtt = USERPREFS_CONFIG_LORA_IGNORE_MQTT;
 #else
@@ -2734,39 +2727,41 @@ void NodeDB::loadFromDisk()
     configDecodeFailed = false;
     configLoadComplete = false;
 
-#if !USERPREFS_EVENT_MODE
+    const bool inEventMode = eventMode::active();
+    selectRadioProfileStorage(inEventMode);
 #ifdef FSCom
-    const char *eventProfileFiles[] = {EVENT_CONFIG_FILE_NAME, EVENT_CHANNEL_FILE_NAME, EVENT_BACKUP_FILE_NAME};
-    spiLock->lock();
-    for (const char *filename : eventProfileFiles) {
-        if (FSCom.exists(filename) && !FSCom.remove(filename))
-            LOG_WARN("Can't remove stale event profile file %s", filename);
+    if (!inEventMode) {
+        const char *eventProfileFiles[] = {EVENT_CONFIG_FILE_NAME, EVENT_CHANNEL_FILE_NAME, EVENT_BACKUP_FILE_NAME};
+        spiLock->lock();
+        for (const char *filename : eventProfileFiles) {
+            if (FSCom.exists(filename) && !FSCom.remove(filename))
+                LOG_WARN("Can't remove stale event profile file %s", filename);
+        }
+        spiLock->unlock();
     }
-    spiLock->unlock();
-#endif
 #endif
 
-#if USERPREFS_EVENT_MODE
     // Seed only a missing event config; never overwrite normal files after a corrupt event config.
     bool eventConfigMissing = false;
     eventProfileStorageUnavailable = false;
 #ifdef FSCom
-    spiLock->lock();
-    eventConfigMissing = !FSCom.exists(configFileName);
-    if (eventConfigMissing) {
-        const size_t totalBytes = fsTotalBytes();
-        const size_t usedBytes = fsUsedBytes();
-        eventProfileStorageUnavailable = !hasEventProfileStorageSpace(totalBytes, usedBytes);
-        if (eventProfileStorageUnavailable) {
-            LOG_ERROR("Event profile needs %u bytes free; only %u available. Changes won't persist",
-                      static_cast<unsigned>(EVENT_PROFILE_STORAGE_RESERVATION_BYTES),
-                      static_cast<unsigned>(totalBytes >= usedBytes ? totalBytes - usedBytes : 0));
+    if (inEventMode) {
+        spiLock->lock();
+        eventConfigMissing = !FSCom.exists(configFileName);
+        if (eventConfigMissing) {
+            const size_t totalBytes = fsTotalBytes();
+            const size_t usedBytes = fsUsedBytes();
+            eventProfileStorageUnavailable = !hasEventProfileStorageSpace(totalBytes, usedBytes);
+            if (eventProfileStorageUnavailable) {
+                LOG_ERROR("Event profile needs %u bytes free; only %u available. Changes won't persist",
+                          static_cast<unsigned>(EVENT_PROFILE_STORAGE_RESERVATION_BYTES),
+                          static_cast<unsigned>(totalBytes >= usedBytes ? totalBytes - usedBytes : 0));
+            }
         }
+        spiLock->unlock();
     }
-    spiLock->unlock();
 #endif
     bool initializedEventConfig = false;
-#endif
 
     meshtastic_Config_SecurityConfig backupSecurity = meshtastic_Config_SecurityConfig_init_zero;
 
@@ -2956,8 +2951,7 @@ void NodeDB::loadFromDisk()
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
                       &config);
-#if USERPREFS_EVENT_MODE
-    if (eventConfigMissing && state != LoadFileResult::LOAD_SUCCESS) {
+    if (inEventMode && eventConfigMissing && state != LoadFileResult::LOAD_SUCCESS) {
         const LoadFileResult eventConfigState = state;
         const LoadFileResult standardConfigState =
             loadProto(STANDARD_CONFIG_FILE_NAME, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
@@ -2980,7 +2974,6 @@ void NodeDB::loadFromDisk()
             state = standardConfigState == LoadFileResult::DECODE_FAILED ? LoadFileResult::DECODE_FAILED : eventConfigState;
         }
     }
-#endif
     if (state == LoadFileResult::DECODE_FAILED) {
         // Config file present but undecodable this boot (corruption / torn write / transient decrypt fail).
         // loadProto() already zeroed `config`, so the keypair is gone from RAM; minting a new one would change
@@ -3037,14 +3030,19 @@ void NodeDB::loadFromDisk()
     config.lora.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
 
-#if USERPREFS_EVENT_MODE
+    // Nobody is a router in event mode, including a role carried over from the normal config
+    if (inEventMode && (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+                        config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE)) {
+        LOG_WARN("Event mode: role %d becomes CLIENT", config.device.role);
+        config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    }
+
     if (initializedEventConfig) {
         // This is the first durable event-profile write.  A failed write is
         // safe: normal files remain untouched and the next event boot retries.
         if (!saveToDisk(SEGMENT_CONFIG))
             LOG_ERROR("Can't persist initial event config");
     }
-#endif
 
     if (backupSecurity.private_key.size > 0) {
         LOG_DEBUG("Restore security config backup");
@@ -3187,41 +3185,37 @@ void NodeDB::loadFromDisk()
             }
         }
 
-        // Backups are outside saveToDisk(), but can contain radio profile PSKs. Only event builds
-        // introduce a second backup file, so leave normal-firmware backup handling unchanged.
-#if USERPREFS_EVENT_MODE
+        // Backups are outside saveToDisk(), but can contain radio profile PSKs. Only event mode
+        // introduces a second backup file, so leave normal-firmware backup handling unchanged.
 #ifdef FSCom
-        spiLock->lock();
-        const bool activeBackupExists = FSCom.exists(backupFileName);
-        spiLock->unlock();
-        if (activeBackupExists && !EncryptedStorage::isEncrypted(backupFileName)) {
-            LOG_INFO("Migrating %s to encrypted storage", backupFileName);
-            if (!EncryptedStorage::migrateFile(backupFileName)) {
-                LOG_ERROR("Can't migrate %s to encrypted storage", backupFileName);
-                storageCorruptThisLoad = true;
-            }
-        }
-#endif
-#endif
-
-        // Event firmware keeps the normal radio profile inactive, so migrate it separately.
-#if USERPREFS_EVENT_MODE
-#ifdef FSCom
-        const char *inactiveRadioProfileFiles[] = {STANDARD_CONFIG_FILE_NAME, STANDARD_CHANNEL_FILE_NAME,
-                                                   STANDARD_BACKUP_FILE_NAME};
-        for (const char *fn : inactiveRadioProfileFiles) {
+        if (inEventMode) {
             spiLock->lock();
-            const bool exists = FSCom.exists(fn);
+            const bool activeBackupExists = FSCom.exists(backupFileName);
             spiLock->unlock();
-            if (exists && !EncryptedStorage::isEncrypted(fn)) {
-                LOG_INFO("Migrating inactive radio profile %s to encrypted storage", fn);
-                if (!EncryptedStorage::migrateFile(fn)) {
-                    LOG_ERROR("Can't migrate %s to encrypted storage", fn);
+            if (activeBackupExists && !EncryptedStorage::isEncrypted(backupFileName)) {
+                LOG_INFO("Migrating %s to encrypted storage", backupFileName);
+                if (!EncryptedStorage::migrateFile(backupFileName)) {
+                    LOG_ERROR("Can't migrate %s to encrypted storage", backupFileName);
                     storageCorruptThisLoad = true;
                 }
             }
+
+            // Event mode keeps the normal radio profile inactive, so migrate it separately.
+            const char *inactiveRadioProfileFiles[] = {STANDARD_CONFIG_FILE_NAME, STANDARD_CHANNEL_FILE_NAME,
+                                                       STANDARD_BACKUP_FILE_NAME};
+            for (const char *fn : inactiveRadioProfileFiles) {
+                spiLock->lock();
+                const bool exists = FSCom.exists(fn);
+                spiLock->unlock();
+                if (exists && !EncryptedStorage::isEncrypted(fn)) {
+                    LOG_INFO("Migrating inactive radio profile %s to encrypted storage", fn);
+                    if (!EncryptedStorage::migrateFile(fn)) {
+                        LOG_ERROR("Can't migrate %s to encrypted storage", fn);
+                        storageCorruptThisLoad = true;
+                    }
+                }
+            }
         }
-#endif
 #endif
     }
 #endif
@@ -3616,8 +3610,7 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
     spiLock->unlock();
 #endif
 
-#if USERPREFS_EVENT_MODE
-    if (eventProfileStorageUnavailable) {
+    if (eventMode::active() && eventProfileStorageUnavailable) {
         if (saveWhat & SEGMENT_CONFIG) {
             LOG_WARN("Skip event config write: insufficient profile storage at boot");
             saveWhat &= ~SEGMENT_CONFIG;
@@ -3627,7 +3620,6 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
             saveWhat &= ~SEGMENT_CHANNELS;
         }
     }
-#endif
 
     if (saveWhat & SEGMENT_CONFIG) {
         config.has_device = true;

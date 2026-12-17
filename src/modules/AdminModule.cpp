@@ -32,6 +32,7 @@
 #endif
 
 #include "Default.h"
+#include "EventMode.h"
 #include "MeshRadio.h"
 #include "MessageStore.h"
 #include "RadioInterface.h"
@@ -953,13 +954,11 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                 requiresReboot = true;
             }
         }
-#if USERPREFS_EVENT_MODE
         // If we're in event mode, nobody is a Router or Router Late
-        if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
-            config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
+        if (eventMode::active() && (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+                                    config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE)) {
             config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
         }
-#endif
         break;
     } // case meshtastic_Config_device_tag
     case meshtastic_Config_position_tag:
