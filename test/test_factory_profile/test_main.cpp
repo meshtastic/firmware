@@ -635,6 +635,68 @@ void test_embedded_merges_change_nothing_on_stock_image()
     TEST_ASSERT_EQUAL_UINT32(0, cf.channels_count);
 }
 
+// ---- cross-repo contract ----
+
+// Payload produced by the web flasher's encodeFactoryProfile() (meshtastic/web-flasher
+// utils/factoryProfile/encode.ts) for a sample event profile. If either side changes field numbers,
+// types or the explicit-zero rule, this stops decoding to the same values.
+const uint8_t kFlasherPayload[] = {
+    0x08, 0x01, 0x12, 0x0f, 0x48, 0x61, 0x6d, 0x76, 0x65, 0x6e, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x32, 0x30, 0x32, 0x37, 0x1a, 0x08,
+    0x48, 0x61, 0x6d, 0x20, 0x4e, 0x6f, 0x64, 0x65, 0x22, 0x03, 0x48, 0x41, 0x4d, 0x2a, 0x38, 0x32, 0x0c, 0x38, 0x01, 0x08, 0x01,
+    0x10, 0x04, 0x58, 0x14, 0x40, 0x04, 0x48, 0x00, 0x0a, 0x02, 0x08, 0x01, 0x4a, 0x24, 0x20, 0x01, 0x1a, 0x20, 0x07, 0x07, 0x07,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x32, 0x16, 0x0a, 0x14, 0x08, 0x01, 0x12, 0x10, 0x6d, 0x71, 0x74, 0x74, 0x2e,
+    0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x6f, 0x72, 0x67, 0x3a, 0x1e, 0x1a, 0x0a, 0x48, 0x61, 0x6d, 0x76, 0x65, 0x6e,
+    0x74, 0x69, 0x6f, 0x6e, 0x12, 0x10, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09,
+    0x09, 0x3a, 0x08, 0x1a, 0x03, 0x4f, 0x70, 0x73, 0x12, 0x01, 0x01, 0x42, 0x06, 0x48, 0x69, 0x7c, 0x42, 0x79, 0x65, 0x5a, 0x11,
+    0x78, 0x3a, 0x64, 0x3d, 0x34, 0x2c, 0x6f, 0x3d, 0x35, 0x2c, 0x62, 0x3d, 0x31, 0x30, 0x30, 0x3a, 0x63, 0x4a, 0x10, 0x0a, 0x02,
+    0x48, 0x56, 0x10, 0x01, 0x18, 0x10, 0x20, 0x02, 0x2a, 0x04, 0x01, 0x02, 0x03, 0x04, 0x52, 0x15, 0x0d, 0x40, 0xbd, 0xa9, 0x17,
+    0x15, 0x20, 0xa0, 0xd1, 0xcd, 0x18, 0xfb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01};
+
+void test_flasher_encoded_profile_decodes()
+{
+    memset(slot, 0, sizeof(slot));
+    memcpy(slot + FACTORY_PROFILE_HEADER_SIZE, kFlasherPayload, sizeof(kFlasherPayload));
+    writeHeader(sizeof(kFlasherPayload));
+
+    static meshtastic_FactoryProfile p;
+    p = meshtastic_FactoryProfile_init_zero;
+    p.has_config = true;
+    p.config.has_lora = true;
+    p.config.lora.tx_enabled = true;             // firmware default the profile turns off explicitly
+    p.config.lora.sx126x_rx_boosted_gain = true; // firmware default the profile never mentions
+    assertStatus(FactoryProfileStatus::OK, factoryProfileDecode(slot, sizeof(slot), p, true, err, sizeof(err)));
+
+    TEST_ASSERT_EQUAL_STRING("Hamvention 2027", p.name);
+    TEST_ASSERT_EQUAL_STRING("Ham Node", p.long_name);
+    TEST_ASSERT_EQUAL_STRING("HAM", p.short_name);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, p.config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, p.config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(20, p.config.lora.channel_num);
+    TEST_ASSERT_EQUAL_UINT32(4, p.config.lora.hop_limit);
+    TEST_ASSERT_FALSE(p.config.lora.tx_enabled);
+    TEST_ASSERT_TRUE(p.config.lora.sx126x_rx_boosted_gain);
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE, p.config.device.role);
+    TEST_ASSERT_TRUE(p.config.security.is_managed);
+    TEST_ASSERT_EQUAL_UINT32(1, p.config.security.admin_key_count);
+    TEST_ASSERT_EQUAL_UINT8(7, p.config.security.admin_key[0].bytes[31]);
+    TEST_ASSERT_TRUE(p.module_config.mqtt.enabled);
+    TEST_ASSERT_EQUAL_STRING("mqtt.example.org", p.module_config.mqtt.address);
+    TEST_ASSERT_EQUAL_UINT32(2, p.channels_count);
+    TEST_ASSERT_EQUAL_STRING("Hamvention", p.channels[0].name);
+    TEST_ASSERT_EQUAL_UINT32(16, p.channels[0].psk.size);
+    TEST_ASSERT_EQUAL_STRING("Ops", p.channels[1].name);
+    TEST_ASSERT_EQUAL_UINT32(1, p.channels[1].psk.size);
+    TEST_ASSERT_EQUAL_STRING("Hi|Bye", p.canned_messages);
+    TEST_ASSERT_EQUAL_STRING("x:d=4,o=5,b=100:c", p.ringtone);
+    TEST_ASSERT_EQUAL_STRING("HV", p.splash.text);
+    TEST_ASSERT_EQUAL(meshtastic_FactoryProfile_OemSplash_FontSize_MEDIUM, p.splash.font_size);
+    TEST_ASSERT_EQUAL_UINT32(4, p.splash.image_xbm.size);
+    TEST_ASSERT_EQUAL_INT32(397000000, p.fixed_position.latitude_i);
+    TEST_ASSERT_EQUAL_INT32(-841900000, p.fixed_position.longitude_i);
+    TEST_ASSERT_EQUAL_INT32(-5, p.fixed_position.altitude);
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -682,6 +744,7 @@ void setup()
     RUN_TEST(test_apply_channels_without_channels_keeps_table);
     RUN_TEST(test_apply_owner_only_overrides_set_names);
     RUN_TEST(test_embedded_merges_change_nothing_on_stock_image);
+    RUN_TEST(test_flasher_encoded_profile_decodes);
     exit(UNITY_END());
 }
 
