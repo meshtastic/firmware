@@ -339,13 +339,15 @@ void setupMeshService(void)
 // False if Bluefruit.begin() failed: Bluefruit is then unusable, and Advertising.start() faults on a timer that
 // was never created. nrf52Bluetooth is set all the same, so PowerFSM keeps calling in here.
 static bool bleStarted = false;
-static bool passkeyConfigured;
+// Only a fixed PIN is known before pairing: in RANDOM_PIN mode the SoftDevice picks one as each pairing starts.
+static bool fixedPinActive = false;
+static uint32_t fixedPin;
 
 bool NRF52Bluetooth::getPasskey(uint32_t *pin)
 {
-    if (!passkeyConfigured)
+    if (!fixedPinActive)
         return false;
-    *pin = configuredPasskey;
+    *pin = fixedPin;
     return true;
 }
 
@@ -422,7 +424,10 @@ void NRF52Bluetooth::setup()
             snprintf(pinString, sizeof(pinString), "%06lu", (unsigned long)config.bluetooth.fixed_pin);
             LOG_INFO("Bluetooth pin set to '%s'", pinString);
             Bluefruit.Security.setPIN(pinString);
+            fixedPin = config.bluetooth.fixed_pin;
+            fixedPinActive = true;
         } else {
+            fixedPinActive = false;
             // No static passkey: the SoftDevice generates a fresh one for each pairing, which also lets it
             // negotiate LE Secure Connections.
             LOG_INFO("Use random passkey per pairing");
@@ -433,7 +438,7 @@ void NRF52Bluetooth::setup()
         Bluefruit.Security.setSecuredCallback(NRF52Bluetooth::onConnectionSecured);
         meshBleService.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM);
     } else {
-        passkeyConfigured = false;
+        fixedPinActive = false;
         Bluefruit.Security.setIOCaps(false, false, false);
         meshBleService.setPermission(SECMODE_OPEN, SECMODE_OPEN);
     }

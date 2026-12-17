@@ -650,7 +650,8 @@ void drawChirpy(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int1
     display->drawString(textX, getTextPositions(display)[line++], "World!");
 }
 
-// The PIN pairing will ask for: the fixed one, or the random one picked when Bluetooth started
+// The PIN the next pairing will ask for, when it is known in advance. ESP32 replaces a random PIN as each pairing
+// starts, so the link and its QR follow it; nRF52 picks a random PIN only once pairing starts, so the link omits it.
 static bool getPairingPin(uint32_t *pin)
 {
 #if defined(ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
