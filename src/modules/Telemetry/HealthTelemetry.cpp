@@ -39,8 +39,11 @@ MLX90614Sensor mlx90614Sensor;
 
 // SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32 (tiny flash)
 // nor without batching.
-#if !defined(HEALTH_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32) && !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+#if !defined(HEALTH_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
 #define HEALTH_TELEMETRY_HISTORY_PATH "/prefs/health_history.bin"
+#endif
+#if MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+#undef HEALTH_TELEMETRY_HISTORY_PATH
 #endif
 #ifdef HEALTH_TELEMETRY_HISTORY_PATH
 #include "FileTelemetryStore.h"

@@ -32,16 +32,18 @@ inline bool telemetryMqttUplinkConfigured()
 #endif
 }
 
-/// Bytes a batch may take so the frame fits on air: header, Data fields, AEAD tag or the signature a signing policy
-/// adds. The direct MQTT uplink keeps the same limit, so its batches could also go over the mesh.
-inline size_t telemetryBatchBudget()
+/// Bytes a batch may take so the frame fits on air: header, Data fields, and the AEAD tag of its channel, or the
+/// signature Router::perhapsEncode() adds to a broadcast when the policy signs (it skips one that won't fit). The
+/// direct MQTT uplink keeps the same limit, so its batches could also go over the mesh.
+inline size_t telemetryBatchBudget(uint8_t channel = 0, bool signatureRoom = true)
 {
     constexpr size_t DATA_FIELDS_BYTES = 10; // portnum, payload tag and length, bitfield
-    const bool aeadChannel = channels.isAEADEnabled(channels.getPrimaryIndex());
+    const bool aeadChannel = channels.isAEADEnabled(channel);
     size_t overhead = aeadChannel ? MESHTASTIC_AEAD_OVERHEAD : 0;
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
-    if (!aeadChannel && config.security.packet_signature_policy !=
-                            meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE)
+    if (signatureRoom && !aeadChannel &&
+        config.security.packet_signature_policy !=
+            meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE)
         overhead = 2 + sizeof(meshtastic_Data_xeddsa_signature_t::bytes); // field tag and length, signature
 #endif
     const size_t frame = MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH - DATA_FIELDS_BYTES - overhead;
@@ -60,8 +62,12 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
         target == TELEMETRY_PUBLISHED_MESH ? TELEMETRY_MAX_READINGS_PER_MESH_PACKET : TELEMETRY_MAX_READINGS_PER_BATCH;
     uint16_t indices[TELEMETRY_MAX_READINGS_PER_BATCH];
     size_t size = 0;
-    const uint16_t taken =
-        encodeTelemetryBatch(store, target, maxReadings, p->decoded.payload.bytes, telemetryBatchBudget(), size, indices);
+    uint16_t taken = encodeTelemetryBatch(store, target, maxReadings, p->decoded.payload.bytes,
+                                          telemetryBatchBudget(p->channel), size, indices);
+    // A reading too big to fit next to a signature goes alone and unsigned, or it would hold back every later one
+    if (taken == 0)
+        taken = encodeTelemetryBatch(store, target, 1, p->decoded.payload.bytes, telemetryBatchBudget(p->channel, false),
+                                     size, indices);
     if (taken == 0) {
         packetPool.release(p);
         return 0;

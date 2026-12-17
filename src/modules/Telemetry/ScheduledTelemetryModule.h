@@ -178,7 +178,8 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         meshtastic_MeshPacket *p = self().allocDataProtobuf(m);
         if (p && latestSeeded) {
             p->rx_time = m.time;
-            p->has_rx_time = m.time != 0; // capture time unknown: the screen shows no age
+            // Capture time unknown, or no valid clock to age it against yet: the screen shows no age
+            p->has_rx_time = m.time != 0 && getValidTime(RTCQualityFromNet) != 0;
         }
         return p;
     }
