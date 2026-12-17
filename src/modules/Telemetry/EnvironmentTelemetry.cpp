@@ -514,9 +514,8 @@ int32_t EnvironmentTelemetryModule::runOnce()
         // it's possible to have this module enabled, only for displaying values on the screen.
         // therefore, we should only enable the sensor loop if measurement is also enabled.
         // A power-saving SENSOR woke up for this read, so it does not wait out the broadcast spacing.
-        if (result == UINT32_MAX)
+        if (!startMeasuring(result))
             return disableTelemetry();
-        measuring = true;
         return isPowerSavingSensor() ? result : setStartDelay();
     }
 

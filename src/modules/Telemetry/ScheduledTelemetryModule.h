@@ -104,9 +104,12 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         return schedule.lastMeshMs(transmitHistory ? transmitHistory->getLastSentToMeshMillis(Derived::TX_HISTORY_KEY) : 0);
     }
 
+    bool readsSensors() override { return measuring && !self().sensorList().empty(); }
+
     uint32_t msUntilNeededAwake() override
     {
-        if (!measuring)
+        // Without sensors it only keeps a node sleeping that nothing else wakes
+        if (!measuring || (!readsSensors() && otherReadsSensors(this)))
             return UINT32_MAX;
         return schedule.msUntilNextAction(Time::getMillis(), cadence(), false, lastMeshMs(),
                                           sensorWakeLeadMs(self().sensorList()));
@@ -302,6 +305,22 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 #else
         return false;
 #endif
+    }
+
+    /// Initialised: take part in the read schedule. With no sensor found a power-saving SENSOR still keeps to it and
+    /// sleeps between reads, rather than staying awake until its battery runs out.
+    /// @param firstRunMs first run delay, UINT32_MAX when no sensor was found
+    /// @return false if the module has nothing to do
+    bool startMeasuring(uint32_t &firstRunMs)
+    {
+        if (firstRunMs == UINT32_MAX) {
+            if (!self().measurementEnabled() || !isPowerSavingSensor())
+                return false;
+            LOG_WARN("%s: no sensor found, keep sleeping on the read schedule", Derived::TAG);
+            firstRunMs = DEFAULT_SENSOR_MINIMUM_WAIT_TIME_BETWEEN_READS;
+        }
+        measuring = true;
+        return true;
     }
 
     void notifySleepAfterSend()

@@ -146,6 +146,15 @@ uint32_t BaseTelemetryModule::sharedReadAnchorMs(const BaseTelemetryModule *self
     return 0;
 }
 
+bool BaseTelemetryModule::otherReadsSensors(const BaseTelemetryModule *self)
+{
+    for (uint8_t i = 0; i < numSleepParticipants; i++) {
+        if (sleepParticipants[i] != self && sleepParticipants[i]->readsSensors())
+            return true;
+    }
+    return false;
+}
+
 void BaseTelemetryModule::enterSharedDeepSleep()
 {
     const uint32_t sleepMs = sharedSleepBudgetMs();

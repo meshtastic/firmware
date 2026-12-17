@@ -69,6 +69,8 @@ class BaseTelemetryModule
     virtual void onTelemetryDeepSleep(uint32_t sleepMs) {}
     /// A stamp on this module's stored-read grid, 0 = no grid yet
     virtual uint32_t readGridStampMs() const { return 0; }
+    /// Has sensors to read on its schedule
+    virtual bool readsSensors() { return false; }
 
     void registerForSharedSleep();
     void unregisterForSharedSleep();
@@ -81,6 +83,8 @@ class BaseTelemetryModule
 
     /// Another module's grid stamp, for a module (re)starting its grid to read in the same wake-up; 0 = none
     static uint32_t sharedReadAnchorMs(const BaseTelemetryModule *self);
+    /// Another sleep participant has sensors to read, and so keeps the node on a sleep schedule
+    static bool otherReadsSensors(const BaseTelemetryModule *self);
 
     /// A module published to the mesh since boot (each deep sleep ends in a reboot): the NodeDB is saved before sleeping
     static void noteSentToMesh() { sentToMeshThisWake = true; }
