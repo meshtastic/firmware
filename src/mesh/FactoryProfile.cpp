@@ -716,7 +716,7 @@ bool factoryProfileFixedPosition(meshtastic_Position &pos)
     pos.longitude_i = profile->fixed_position.longitude_i;
     pos.has_longitude_i = true;
     pos.altitude = profile->fixed_position.altitude;
-    pos.has_altitude = true;
+    pos.has_altitude = profile->fixed_position.has_altitude;
     return true;
 }
 

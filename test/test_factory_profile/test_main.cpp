@@ -34,7 +34,7 @@
 //   region, a frequency or duty-cycle override, a custom modem outside the radio's SF/CR/bandwidth
 //   limits or wider than the region, a frequency slot past the region's band, or hop_limit > 7
 // - a channel with a PSK length the crypto layer cannot use, or the one-byte index 0 (encryption off)
-// - a fixed position off the globe
+// - a fixed position off the globe, or one without an altitude pinning the node at 0 m
 // - an event_mode hop limit above 7, or an event_mode edition below 16 (stock or a project edition) or
 //   past the last edition, so an event image could report itself as stock firmware
 // - a splash image whose byte count does not match its dimensions (the renderer would read past it)
@@ -1077,6 +1077,30 @@ void test_merge_sets_fixed_position_flag()
     TEST_ASSERT_FALSE(none.position.fixed_position);
 }
 
+void test_fixed_position_altitude_only_when_set()
+{
+    // The altitude is optional, as in Position: coordinates alone leave it unset instead of 0 m
+    auto p = baseProfile();
+    p.has_fixed_position = true;
+    p.fixed_position.latitude_i = 397000000;
+    p.fixed_position.longitude_i = -841900000;
+    useSlot(p);
+    meshtastic_Position pos = meshtastic_Position_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileFixedPosition(pos));
+    TEST_ASSERT_TRUE(pos.has_latitude_i);
+    TEST_ASSERT_TRUE(pos.has_longitude_i);
+    TEST_ASSERT_FALSE(pos.has_altitude);
+
+    // An explicit 0 m is a real altitude
+    p.fixed_position.has_altitude = true;
+    p.fixed_position.altitude = 0;
+    useSlot(p);
+    meshtastic_Position seaLevel = meshtastic_Position_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileFixedPosition(seaLevel));
+    TEST_ASSERT_TRUE(seaLevel.has_altitude);
+    TEST_ASSERT_EQUAL_INT32(0, seaLevel.altitude);
+}
+
 void test_merge_signature_policy_matches_the_build()
 {
     // A build without XEdDSA can't check signatures, so it must not report a policy that claims it does
@@ -1311,6 +1335,7 @@ void test_flasher_encoded_profile_decodes()
     TEST_ASSERT_EQUAL_UINT32(4, p.splash.image_xbm.size);
     TEST_ASSERT_EQUAL_INT32(397000000, p.fixed_position.latitude_i);
     TEST_ASSERT_EQUAL_INT32(-841900000, p.fixed_position.longitude_i);
+    TEST_ASSERT_TRUE(p.fixed_position.has_altitude);
     TEST_ASSERT_EQUAL_INT32(-5, p.fixed_position.altitude);
 }
 
@@ -1381,6 +1406,7 @@ void setup()
     RUN_TEST(test_merge_config_keeps_identity_and_version);
     RUN_TEST(test_merge_profile_lists_replace_defaults);
     RUN_TEST(test_merge_sets_fixed_position_flag);
+    RUN_TEST(test_fixed_position_altitude_only_when_set);
     RUN_TEST(test_merge_signature_policy_matches_the_build);
     RUN_TEST(test_every_section_shares_one_decision);
     RUN_TEST(test_lora_modem_survives_a_default_reset);
