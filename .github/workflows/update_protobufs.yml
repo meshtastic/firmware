@@ -64,9 +64,14 @@ jobs:
           GIT_BRANCH: ${{ steps.resolve.outputs.branch }}
         run: |
           set -euo pipefail
-          git fetch --prune origin "+refs/heads/${GIT_BRANCH}:refs/remotes/origin/${GIT_BRANCH}"
+          # regen-protos.sh stamps the version from `git describe`, which needs the history back to a tag and the tags.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --unshallow origin
+          fi
+          git fetch --prune --tags origin "+refs/heads/${GIT_BRANCH}:refs/remotes/origin/${GIT_BRANCH}"
           git checkout --detach "refs/remotes/origin/${GIT_BRANCH}"
           git rev-parse HEAD
+          git describe --tags --long --match 'v[0-9]*' || echo "::warning::no protobufs tag reachable; the version stamp will be empty"
 
       - name: Download nanopb
         env:

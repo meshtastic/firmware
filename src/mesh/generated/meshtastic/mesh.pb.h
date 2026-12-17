@@ -461,7 +461,8 @@ typedef enum _meshtastic_ExcludedModules {
     meshtastic_ExcludedModules_EXTNOTIF_CONFIG = 4,
     /* Store and Forward module */
     meshtastic_ExcludedModules_STOREFORWARD_CONFIG = 8,
-    /* Range Test module */
+    /* Range Test module
+ Always set by firmware 2.8 and later, where the module is compiled out of every target; clients hide the config when it is set. */
     meshtastic_ExcludedModules_RANGETEST_CONFIG = 16,
     /* Telemetry module */
     meshtastic_ExcludedModules_TELEMETRY_CONFIG = 32,
@@ -893,6 +894,26 @@ typedef enum _meshtastic_ClientNotification_NotificationType {
  and packet_signature_policy (Balanced or Strict) refused it. The stored identity is kept. */
     meshtastic_ClientNotification_NotificationType_UNSIGNED_IDENTITY_UPDATE_IGNORED = 49
 } meshtastic_ClientNotification_NotificationType;
+
+/* The operating system the client runs on */
+typedef enum _meshtastic_ClientHello_Platform {
+    /* Not set */
+    meshtastic_ClientHello_Platform_PLATFORM_UNSET = 0,
+    /* Android */
+    meshtastic_ClientHello_Platform_ANDROID = 1,
+    /* iOS and iPadOS */
+    meshtastic_ClientHello_Platform_IOS = 2,
+    /* macOS */
+    meshtastic_ClientHello_Platform_MACOS = 3,
+    /* Windows */
+    meshtastic_ClientHello_Platform_WINDOWS = 4,
+    /* Linux */
+    meshtastic_ClientHello_Platform_LINUX = 5,
+    /* A browser */
+    meshtastic_ClientHello_Platform_WEB = 6,
+    /* Firmware on a device, such as the on-device UI */
+    meshtastic_ClientHello_Platform_EMBEDDED = 7
+} meshtastic_ClientHello_Platform;
 
 /* Physical panel technology, as a hint for client rendering and refresh
  expectations. */
@@ -1754,6 +1775,24 @@ typedef struct _meshtastic_FileInfo {
     uint32_t size_bytes;
 } meshtastic_FileInfo;
 
+/* Self-declared description of the client software on a local link, for attribution and debugging.
+ Untrusted text: never use it to enable, disable or change a feature.
+ Carries no user or device identifiers (no user name, node ID, device model, OS version, install ID, locale or location). */
+typedef struct _meshtastic_ClientHello {
+    /* Stable lowercase reverse-DNS identifier of the app, [a-z0-9._-], the same on every install, e.g. "org.example.app" */
+    char app_id[49];
+    /* The version the user sees, e.g. "2.8.6"; a non-release build appends semver build metadata naming its commit, e.g. "2.8.6+g1a2b3c4.debug" */
+    char app_version[49];
+    /* The operating system the client runs on */
+    meshtastic_ClientHello_Platform platform;
+    /* The client library the app is built on, if any, e.g. "meshtastic-python" */
+    char library[25];
+    /* The library's version, in the same form as app_version */
+    char library_version[33];
+    /* The protobufs the client's bindings were generated from: "2.8.3" for a release, "2.8.3+60.gc850826" past it; empty if unknown */
+    char protobufs_version[33];
+} meshtastic_ClientHello;
+
 typedef PB_BYTES_ARRAY_T(233) meshtastic_Compressed_data_t;
 /* Compressed message payload */
 typedef struct _meshtastic_Compressed {
@@ -2008,6 +2047,9 @@ typedef struct _meshtastic_ToRadio {
         meshtastic_MqttClientProxyMessage mqttClientProxyMessage;
         /* Heartbeat message (used to keep the device connection awake on serial) */
         meshtastic_Heartbeat heartbeat;
+        /* Names the client software, sent as the first ToRadio on a link, before want_config_id.
+     Optional and self-declared: the radio logs it and never gates anything on it. */
+        meshtastic_ClientHello client_hello;
     };
 } meshtastic_ToRadio;
 
@@ -2134,6 +2176,10 @@ extern "C" {
 #define _meshtastic_ClientNotification_NotificationType_MAX meshtastic_ClientNotification_NotificationType_UNSIGNED_IDENTITY_UPDATE_IGNORED
 #define _meshtastic_ClientNotification_NotificationType_ARRAYSIZE ((meshtastic_ClientNotification_NotificationType)(meshtastic_ClientNotification_NotificationType_UNSIGNED_IDENTITY_UPDATE_IGNORED+1))
 
+#define _meshtastic_ClientHello_Platform_MIN meshtastic_ClientHello_Platform_PLATFORM_UNSET
+#define _meshtastic_ClientHello_Platform_MAX meshtastic_ClientHello_Platform_EMBEDDED
+#define _meshtastic_ClientHello_Platform_ARRAYSIZE ((meshtastic_ClientHello_Platform)(meshtastic_ClientHello_Platform_EMBEDDED+1))
+
 #define _meshtastic_DisplayInfo_PanelClass_MIN meshtastic_DisplayInfo_PanelClass_PANEL_CLASS_UNSPECIFIED
 #define _meshtastic_DisplayInfo_PanelClass_MAX meshtastic_DisplayInfo_PanelClass_HUB75
 #define _meshtastic_DisplayInfo_PanelClass_ARRAYSIZE ((meshtastic_DisplayInfo_PanelClass)(meshtastic_DisplayInfo_PanelClass_HUB75+1))
@@ -2186,6 +2232,8 @@ extern "C" {
 
 
 
+
+#define meshtastic_ClientHello_platform_ENUMTYPE meshtastic_ClientHello_Platform
 
 #define meshtastic_Compressed_portnum_ENUMTYPE meshtastic_PortNum
 
@@ -2240,6 +2288,7 @@ extern "C" {
 #define meshtastic_LowEntropyKey_init_default    {0}
 #define meshtastic_FileInfo_init_default         {"", 0}
 #define meshtastic_ToRadio_init_default          {0, {meshtastic_MeshPacket_init_default}}
+#define meshtastic_ClientHello_init_default      {"", "", _meshtastic_ClientHello_Platform_MIN, "", "", ""}
 #define meshtastic_Compressed_init_default       {_meshtastic_PortNum_MIN, {0, {0}}}
 #define meshtastic_NeighborInfo_init_default     {0, 0, 0, 0, {meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default}}
 #define meshtastic_Neighbor_init_default         {0, 0, 0, 0}
@@ -2283,6 +2332,7 @@ extern "C" {
 #define meshtastic_LowEntropyKey_init_zero       {0}
 #define meshtastic_FileInfo_init_zero            {"", 0}
 #define meshtastic_ToRadio_init_zero             {0, {meshtastic_MeshPacket_init_zero}}
+#define meshtastic_ClientHello_init_zero         {"", "", _meshtastic_ClientHello_Platform_MIN, "", "", ""}
 #define meshtastic_Compressed_init_zero          {_meshtastic_PortNum_MIN, {0, {0}}}
 #define meshtastic_NeighborInfo_init_zero        {0, 0, 0, 0, {meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero}}
 #define meshtastic_Neighbor_init_zero            {0, 0, 0, 0}
@@ -2499,6 +2549,12 @@ extern "C" {
 #define meshtastic_ClientNotification_low_entropy_key_tag 15
 #define meshtastic_FileInfo_file_name_tag        1
 #define meshtastic_FileInfo_size_bytes_tag       2
+#define meshtastic_ClientHello_app_id_tag        1
+#define meshtastic_ClientHello_app_version_tag   2
+#define meshtastic_ClientHello_platform_tag      3
+#define meshtastic_ClientHello_library_tag       4
+#define meshtastic_ClientHello_library_version_tag 5
+#define meshtastic_ClientHello_protobufs_version_tag 6
 #define meshtastic_Compressed_portnum_tag        1
 #define meshtastic_Compressed_data_tag           2
 #define meshtastic_Neighbor_node_id_tag          1
@@ -2565,6 +2621,7 @@ extern "C" {
 #define meshtastic_ToRadio_xmodemPacket_tag      5
 #define meshtastic_ToRadio_mqttClientProxyMessage_tag 6
 #define meshtastic_ToRadio_heartbeat_tag         7
+#define meshtastic_ToRadio_client_hello_tag      9
 #define meshtastic_NodeRemoteHardwarePin_node_num_tag 1
 #define meshtastic_NodeRemoteHardwarePin_pin_tag 2
 #define meshtastic_ChunkedPayload_payload_id_tag 1
@@ -2955,13 +3012,25 @@ X(a, STATIC,   ONEOF,    UINT32,   (payload_variant,want_config_id,want_config_i
 X(a, STATIC,   ONEOF,    BOOL,     (payload_variant,disconnect,disconnect),   4) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,xmodemPacket,xmodemPacket),   5) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,mqttClientProxyMessage,mqttClientProxyMessage),   6) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,client_hello,client_hello),   9)
 #define meshtastic_ToRadio_CALLBACK NULL
 #define meshtastic_ToRadio_DEFAULT NULL
 #define meshtastic_ToRadio_payload_variant_packet_MSGTYPE meshtastic_MeshPacket
 #define meshtastic_ToRadio_payload_variant_xmodemPacket_MSGTYPE meshtastic_XModem
 #define meshtastic_ToRadio_payload_variant_mqttClientProxyMessage_MSGTYPE meshtastic_MqttClientProxyMessage
 #define meshtastic_ToRadio_payload_variant_heartbeat_MSGTYPE meshtastic_Heartbeat
+#define meshtastic_ToRadio_payload_variant_client_hello_MSGTYPE meshtastic_ClientHello
+
+#define meshtastic_ClientHello_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   app_id,            1) \
+X(a, STATIC,   SINGULAR, STRING,   app_version,       2) \
+X(a, STATIC,   SINGULAR, UENUM,    platform,          3) \
+X(a, STATIC,   SINGULAR, STRING,   library,           4) \
+X(a, STATIC,   SINGULAR, STRING,   library_version,   5) \
+X(a, STATIC,   SINGULAR, STRING,   protobufs_version,   6)
+#define meshtastic_ClientHello_CALLBACK NULL
+#define meshtastic_ClientHello_DEFAULT NULL
 
 #define meshtastic_Compressed_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UENUM,    portnum,           1) \
@@ -3101,6 +3170,7 @@ extern const pb_msgdesc_t meshtastic_DuplicatedPublicKey_msg;
 extern const pb_msgdesc_t meshtastic_LowEntropyKey_msg;
 extern const pb_msgdesc_t meshtastic_FileInfo_msg;
 extern const pb_msgdesc_t meshtastic_ToRadio_msg;
+extern const pb_msgdesc_t meshtastic_ClientHello_msg;
 extern const pb_msgdesc_t meshtastic_Compressed_msg;
 extern const pb_msgdesc_t meshtastic_NeighborInfo_msg;
 extern const pb_msgdesc_t meshtastic_Neighbor_msg;
@@ -3146,6 +3216,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_LowEntropyKey_fields &meshtastic_LowEntropyKey_msg
 #define meshtastic_FileInfo_fields &meshtastic_FileInfo_msg
 #define meshtastic_ToRadio_fields &meshtastic_ToRadio_msg
+#define meshtastic_ClientHello_fields &meshtastic_ClientHello_msg
 #define meshtastic_Compressed_fields &meshtastic_Compressed_msg
 #define meshtastic_NeighborInfo_fields &meshtastic_NeighborInfo_msg
 #define meshtastic_Neighbor_fields &meshtastic_Neighbor_msg
@@ -3166,6 +3237,7 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define MESHTASTIC_MESHTASTIC_MESH_PB_H_MAX_SIZE meshtastic_FromRadio_size
 #define meshtastic_BoundingBox_size              20
 #define meshtastic_ChunkedPayload_size           245
+#define meshtastic_ClientHello_size              196
 #define meshtastic_ClientNotification_size       484
 #define meshtastic_Compressed_size               239
 #define meshtastic_Data_size                     335

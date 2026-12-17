@@ -267,6 +267,12 @@ class PhoneAPI
     /// begin a new connection
     void handleStartConfig();
 
+    /// Protocol the client speaks on this link, for log lines (WiFi and Ethernet are both "TCP").
+    const char *linkTypeName() const;
+
+    /// HTTP links never close: forget an idle one's hello, and keep an active one's.
+    void expireIdleHello();
+
     enum APIType {
         TYPE_NONE, // Initial state, don't send anything until the client starts asking for config
         TYPE_BLE,

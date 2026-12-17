@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Protobufs version these bindings were generated from: "2.8.3" at a release tag, "2.8.3+60.gc850826" past it, empty if unknown. */
+#define meshtastic_PROTOBUFS_VERSION "2.8.3+63.ge1f3bb8"
+
 typedef struct {
     const char *message_type;
     int field_tag;

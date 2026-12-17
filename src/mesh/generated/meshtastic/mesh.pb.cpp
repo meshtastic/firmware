@@ -96,6 +96,9 @@ PB_BIND(meshtastic_FileInfo, meshtastic_FileInfo, AUTO)
 PB_BIND(meshtastic_ToRadio, meshtastic_ToRadio, 2)
 
 
+PB_BIND(meshtastic_ClientHello, meshtastic_ClientHello, AUTO)
+
+
 PB_BIND(meshtastic_Compressed, meshtastic_Compressed, AUTO)
 
 
@@ -133,6 +136,8 @@ PB_BIND(meshtastic_resend_chunks, meshtastic_resend_chunks, AUTO)
 
 
 PB_BIND(meshtastic_ChunkedPayloadResponse, meshtastic_ChunkedPayloadResponse, AUTO)
+
+
 
 
 

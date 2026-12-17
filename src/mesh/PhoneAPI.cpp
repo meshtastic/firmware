@@ -112,6 +112,152 @@ static void finishMirrorFrameRequest(const PhoneAPI *p)
 }
 #endif
 
+// Per-link ClientHello, keyed by PhoneAPI* for the auth slots' nRF52 reason. Never held across LOG_*.
+// One slot per link a build can have: BLE, serial console, SerialModule and the on-device UI, plus its network APIs.
+static constexpr size_t MAX_HELLO_SLOTS = 4
+#if HAS_WIFI
+                                          + 3 // TCP, HTTP, WebSocket
+#endif
+#if HAS_ETHERNET
+                                          + 1 // TCP
+#if defined(HAS_ETHERNET_API) || defined(HAS_ETHERNET_TLS_API)
+                                          + 1 // HTTP
+#endif
+#endif
+    ;
+static constexpr size_t CLIENT_TAG_LEN = 112;
+// HTTP never closes; an idle HTTP link forgets its hello after the WebSocket API's idle timeout.
+static constexpr uint32_t HTTP_HELLO_IDLE_MS = 15 * 60 * 1000UL;
+struct HelloSlot {
+    const PhoneAPI *who = nullptr;
+    uint32_t sinceMsec = 0;
+    uint32_t lastSeenMsec = 0;
+    meshtastic_ClientHello hello = meshtastic_ClientHello_init_zero;
+};
+static HelloSlot g_helloSlots[MAX_HELLO_SLOTS];
+static concurrency::Lock g_helloSlotsLock;
+
+static const char *platformName(meshtastic_ClientHello_Platform p)
+{
+    switch (p) {
+    case meshtastic_ClientHello_Platform_PLATFORM_UNSET:
+        return "unset";
+    case meshtastic_ClientHello_Platform_ANDROID:
+        return "android";
+    case meshtastic_ClientHello_Platform_IOS:
+        return "ios";
+    case meshtastic_ClientHello_Platform_MACOS:
+        return "macos";
+    case meshtastic_ClientHello_Platform_WINDOWS:
+        return "windows";
+    case meshtastic_ClientHello_Platform_LINUX:
+        return "linux";
+    case meshtastic_ClientHello_Platform_WEB:
+        return "web";
+    case meshtastic_ClientHello_Platform_EMBEDDED:
+        return "embedded";
+    default:
+        return "other";
+    }
+}
+
+static const char *orDash(const char *s)
+{
+    return *s ? s : "-";
+}
+
+// Self-declared text reaches the log: keep it printable ASCII.
+static void sanitizeHelloText(char *s, size_t n)
+{
+    s[n - 1] = '\0';
+    for (char *c = s; *c; ++c)
+        if (static_cast<unsigned char>(*c) < 0x20 || static_cast<unsigned char>(*c) > 0x7e)
+            *c = '?';
+}
+
+// Caller holds g_helloSlotsLock.
+static void formatClientTag_LH(const HelloSlot *s, const char *link, char *buf, size_t n)
+{
+    if (!s) {
+        snprintf(buf, n, "%s unidentified", link);
+        return;
+    }
+    const char *name = s->hello.app_id[0] ? s->hello.app_id : orDash(s->hello.library);
+    snprintf(buf, n, "%s %s %s", link, name, orDash(s->hello.app_version));
+}
+
+// Returns false when every slot belongs to another link.
+static bool storeHello(const PhoneAPI *p, const meshtastic_ClientHello &h)
+{
+    concurrency::LockGuard g(&g_helloSlotsLock);
+    HelloSlot *empty = nullptr;
+    uint32_t now = Time::getMillis();
+    for (auto &s : g_helloSlots) {
+        if (s.who == p) {
+            s.hello = h;
+            s.lastSeenMsec = now;
+            return true;
+        }
+        if (!s.who && !empty)
+            empty = &s;
+    }
+    if (!empty)
+        return false;
+    empty->who = p;
+    empty->sinceMsec = now;
+    empty->lastSeenMsec = now;
+    empty->hello = h;
+    return true;
+}
+
+// Refreshes p's last-seen time, or frees its slot when it has been idle past idleMs (returns true then).
+static bool touchHello(const PhoneAPI *p, uint32_t idleMs, const char *link, char *buf, size_t n, uint32_t &heldSecs)
+{
+    concurrency::LockGuard g(&g_helloSlotsLock);
+    uint32_t now = Time::getMillis();
+    for (auto &s : g_helloSlots) {
+        if (s.who != p)
+            continue;
+        if (Throttle::hasElapsed(s.lastSeenMsec, idleMs)) {
+            formatClientTag_LH(&s, link, buf, n);
+            heldSecs = (now - s.sinceMsec) / 1000;
+            s = HelloSlot();
+            return true;
+        }
+        s.lastSeenMsec = now;
+        return false;
+    }
+    return false;
+}
+
+// "<link> <app> <version>" or "<link> unidentified", to attribute a log line.
+static void describeClient(const PhoneAPI *p, const char *link, char *buf, size_t n)
+{
+    concurrency::LockGuard g(&g_helloSlotsLock);
+    const HelloSlot *found = nullptr;
+    for (const auto &s : g_helloSlots)
+        if (s.who == p) {
+            found = &s;
+            break;
+        }
+    formatClientTag_LH(found, link, buf, n);
+}
+
+// Frees p's slot; returns false if it held no hello.
+static bool takeHello(const PhoneAPI *p, const char *link, char *buf, size_t n, uint32_t &heldSecs)
+{
+    concurrency::LockGuard g(&g_helloSlotsLock);
+    for (auto &s : g_helloSlots) {
+        if (s.who == p) {
+            formatClientTag_LH(&s, link, buf, n);
+            heldSecs = (Time::getMillis() - s.sinceMsec) / 1000;
+            s = HelloSlot();
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace
 {
 constexpr uint8_t FILES_MANIFEST_LEVELS = 3;
@@ -493,9 +639,42 @@ void PhoneAPI::close()
         }
 #endif
     }
+    char who[CLIENT_TAG_LEN];
+    uint32_t heldSecs = 0;
+    if (takeHello(this, linkTypeName(), who, sizeof(who), heldSecs))
+        LOG_INFO("Client gone: %s, identified for %us", who, heldSecs);
 #if HAS_SCREEN_MIRROR
     releaseMirror();
 #endif
+}
+
+const char *PhoneAPI::linkTypeName() const
+{
+    switch (api_type) {
+    case TYPE_BLE:
+        return "BLE";
+    case TYPE_WIFI:
+    case TYPE_ETH:
+        return "TCP";
+    case TYPE_SERIAL:
+        return "serial";
+    case TYPE_PACKET:
+        return "internal";
+    case TYPE_HTTP:
+        return "HTTP";
+    default:
+        return "unknown";
+    }
+}
+
+void PhoneAPI::expireIdleHello()
+{
+    if (api_type != TYPE_HTTP)
+        return;
+    char who[CLIENT_TAG_LEN];
+    uint32_t heldSecs = 0;
+    if (touchHello(this, HTTP_HELLO_IDLE_MS, linkTypeName(), who, sizeof(who), heldSecs))
+        LOG_INFO("Client gone: %s, idle, identified for %us", who, heldSecs);
 }
 
 bool PhoneAPI::checkConnectionTimeout()
@@ -518,6 +697,7 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
 {
     powerFSM.trigger(EVENT_CONTACT_FROM_PHONE); // As long as the phone keeps talking to us, don't let the radio go to sleep
     lastContactMsec = Time::skipZero(Time::getMillis());
+    expireIdleHello();
 
     memset(&toRadioScratch, 0, sizeof(toRadioScratch));
     if (pb_decode_from_bytes(buf, bufLength, &meshtastic_ToRadio_msg, &toRadioScratch)) {
@@ -538,7 +718,9 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
                     ourNum != 0 && toRadioScratch.packet.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
                     toRadioScratch.packet.decoded.portnum == meshtastic_PortNum_ADMIN_APP && toRadioScratch.packet.to == ourNum;
                 if (!isLocalAdmin) {
-                    LOG_INFO("Lockdown: Drop non-admin ToRadio packet from unauthorized client");
+                    char who[CLIENT_TAG_LEN];
+                    describeClient(this, linkTypeName(), who, sizeof(who));
+                    LOG_INFO("Lockdown: Drop non-admin ToRadio packet from unauthorized client (%s)", who);
                     return false;
                 }
             }
@@ -549,10 +731,29 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             LOG_INFO("Client wants config, nonce=%u", config_nonce);
             handleStartConfig();
             break;
-        case meshtastic_ToRadio_disconnect_tag:
-            LOG_INFO("Disconnect from phone");
+        case meshtastic_ToRadio_disconnect_tag: {
+            char who[CLIENT_TAG_LEN];
+            describeClient(this, linkTypeName(), who, sizeof(who));
+            LOG_INFO("Disconnect from phone (%s)", who);
             close();
             break;
+        }
+        case meshtastic_ToRadio_client_hello_tag: {
+            // Accepted in any state and before authentication; it never gates anything.
+            meshtastic_ClientHello &h = toRadioScratch.client_hello;
+            sanitizeHelloText(h.app_id, sizeof(h.app_id));
+            sanitizeHelloText(h.app_version, sizeof(h.app_version));
+            sanitizeHelloText(h.library, sizeof(h.library));
+            sanitizeHelloText(h.library_version, sizeof(h.library_version));
+            sanitizeHelloText(h.protobufs_version, sizeof(h.protobufs_version));
+            bool stored = storeHello(this, h);
+            LOG_INFO("Client hello on %s: %s %s platform=%s library=%s %s protobufs=%s", linkTypeName(), orDash(h.app_id),
+                     orDash(h.app_version), platformName(h.platform), orDash(h.library), orDash(h.library_version),
+                     orDash(h.protobufs_version));
+            if (!stored)
+                LOG_WARN("Client hello slots full, %s link stays unidentified", linkTypeName());
+            break;
+        }
         case meshtastic_ToRadio_xmodemPacket_tag:
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
@@ -653,6 +854,7 @@ void PhoneAPI::fillMyInfo()
 
 size_t PhoneAPI::getFromRadio(uint8_t *buf)
 {
+    expireIdleHello(); // an HTTP client that only polls is still attached
     // Respond to heartbeat by sending queue status
     if (heartbeatReceived) {
         memset(&fromRadioScratch, 0, sizeof(fromRadioScratch));
@@ -2099,13 +2301,17 @@ bool PhoneAPI::handleToRadioPacket(meshtastic_MeshPacket &p)
     if (SimRadio::instance == nullptr)
 #endif
         if (p.id > 0 && wasSeenRecently(p.id)) {
-            LOG_DEBUG("Ignore phone packet, seen recently");
+            char who[CLIENT_TAG_LEN];
+            describeClient(this, linkTypeName(), who, sizeof(who));
+            LOG_DEBUG("Ignore phone packet, seen recently (%s)", who);
             return false;
         }
 
     if (p.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP && lastPortNumToRadio[p.decoded.portnum] &&
         Throttle::isWithinTimespanMs(lastPortNumToRadio[p.decoded.portnum], THIRTY_SECONDS_MS)) {
-        LOG_WARN("Rate limit portnum %d", p.decoded.portnum);
+        char who[CLIENT_TAG_LEN];
+        describeClient(this, linkTypeName(), who, sizeof(who));
+        LOG_WARN("Rate limit portnum %d (%s)", p.decoded.portnum, who);
         sendNotification(meshtastic_LogRecord_Level_WARNING, p.id, "TraceRoute can only be sent once every 30 seconds",
                          meshtastic_ClientNotification_NotificationType_TRACEROUTE_RATE_LIMITED);
         meshtastic_QueueStatus qs = router->getQueueStatus();
@@ -2123,7 +2329,9 @@ bool PhoneAPI::handleToRadioPacket(meshtastic_MeshPacket &p)
                lastPortNumToRadio[p.decoded.portnum] &&
                Throttle::isWithinTimespanMs(lastPortNumToRadio[p.decoded.portnum], TEN_SECONDS_MS)) {
         // TODO: [Issue #6700] Make this rate limit throttling scale up / down with the preset
-        LOG_WARN("Rate limit portnum %d", p.decoded.portnum);
+        char who[CLIENT_TAG_LEN];
+        describeClient(this, linkTypeName(), who, sizeof(who));
+        LOG_WARN("Rate limit portnum %d (%s)", p.decoded.portnum, who);
         meshtastic_QueueStatus qs = router->getQueueStatus();
         service->sendQueueStatusToPhone(qs, 0, p.id);
         service->sendRoutingErrorResponse(meshtastic_Routing_Error_RATE_LIMIT_EXCEEDED, &p);
