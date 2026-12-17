@@ -423,9 +423,9 @@ void NRF52Bluetooth::setup()
             char pinString[12];
             snprintf(pinString, sizeof(pinString), "%06lu", (unsigned long)config.bluetooth.fixed_pin);
             LOG_INFO("Bluetooth pin set to '%s'", pinString);
-            Bluefruit.Security.setPIN(pinString);
+            // A PIN over six digits is refused here, so the QR must not offer it either
+            fixedPinActive = Bluefruit.Security.setPIN(pinString);
             fixedPin = config.bluetooth.fixed_pin;
-            fixedPinActive = true;
         } else {
             fixedPinActive = false;
             // No static passkey: the SoftDevice generates a fresh one for each pairing, which also lets it
