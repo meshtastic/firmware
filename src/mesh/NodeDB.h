@@ -371,6 +371,11 @@ class NodeDB
     /// @return true if every segment was saved again
     bool formatAndResave();
 
+    /// Why formatAndResave() would not format now. LOW_POWER, FILE_TRANSFER and SETTINGS_LOADING clear on their own;
+    /// CONFIG_UNDECODED lasts the boot, RECENT_FORMAT the format backoff.
+    enum class FormatBlock : uint8_t { NONE, LOW_POWER, FILE_TRANSFER, SETTINGS_LOADING, CONFIG_UNDECODED, RECENT_FORMAT };
+    FormatBlock formatBlock() const;
+
     /// Write node changes that were deferred, at most once a minute. Called from the main loop.
     void saveNodeDatabaseIfDirty();
 

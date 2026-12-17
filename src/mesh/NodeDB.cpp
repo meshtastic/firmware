@@ -3724,30 +3724,51 @@ bool NodeDB::saveToDisk(int saveWhat)
     return success;
 }
 
+NodeDB::FormatBlock NodeDB::formatBlock() const
+{
+    if (!powerHAL_isPowerLevelSafe())
+        return FormatBlock::LOW_POWER;
+#ifdef FSCom
+    if (xModem.isBusy()) // The transfer holds a file open, and the node save defers until it ends
+        return FormatBlock::FILE_TRANSFER;
+#endif
+    if (!settingsLoaded)
+        return FormatBlock::SETTINGS_LOADING;
+    if (configDecodeFailed) // The format would delete the config file, and the node keypair in it
+        return FormatBlock::CONFIG_UNDECODED;
+    if (fsFormattedRecently())
+        return FormatBlock::RECENT_FORMAT;
+    return FormatBlock::NONE;
+}
+
 bool NodeDB::formatAndResave()
 {
-    if (!powerHAL_isPowerLevelSafe()) {
-        LOG_ERROR("formatAndResave() on unsafe device power level");
-        return false;
-    }
-    if (!settingsLoaded) {
-        LOG_WARN("Filesystem damaged while settings load, formatting once they have");
-        return false;
-    }
-    if (fsFormattedRecently()) {
-        LOG_ERROR("Filesystem damaged again since the last format, not formatting");
-        RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+#ifdef MESHTASTIC_ENCRYPTED_STORAGE
+    // Read before taking spiLock: it stats the DEK file.
+    const bool lockdown = EncryptedStorage::isLockdownActive() || EncryptedStorage::isUnlocked();
+#else
+    const bool lockdown = false;
+#endif
+    // Checked under the lock the format takes, so a second caller sees the first one's format time.
+    spiLock->lock();
+    const FormatBlock block = formatBlock();
+    const bool formatted = block == FormatBlock::NONE && !lockdown && fsFormat();
+    spiLock->unlock();
+
+    if (block != FormatBlock::NONE) {
+        static const char *const reasons[] = {
+            "", "low power", "file transfer active", "settings still loading", "config failed to decode", "formatted recently"};
+        LOG_WARN("Filesystem damaged, not formatting: %s", reasons[static_cast<uint8_t>(block)]);
+        if (block == FormatBlock::CONFIG_UNDECODED || block == FormatBlock::RECENT_FORMAT)
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
         return false;
     }
 #ifdef MESHTASTIC_ENCRYPTED_STORAGE
     // The format takes the DEK, after which saves are plaintext, while the private key and PSKs are still in RAM.
     // Reboot to format instead, which drops them: the node comes back with defaults.
-    if (EncryptedStorage::isLockdownActive() || EncryptedStorage::isUnlocked())
+    if (lockdown)
         lfs_assert("filesystem damaged with lockdown active");
 #endif
-    spiLock->lock();
-    const bool formatted = fsFormat();
-    spiLock->unlock();
 #ifdef ARCH_RP2040
     // The five-segment resave below needs a budget of its own.
     watchdog_update();

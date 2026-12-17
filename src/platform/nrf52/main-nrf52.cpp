@@ -364,19 +364,22 @@ inline void reportLittleFSCorruptionOnce()
 // after NodeDB has loaded whatever was still readable.
 inline void repairLittleFSIfCorrupt()
 {
-    // Waits out a low rail quietly: formatAndResave() would refuse, and this runs every loop.
-    if (!fsCorruptionReported() || !nodeDB || !powerHAL_isPowerLevelSafe())
+    if (!fsCorruptionReported() || !nodeDB)
         return;
-    static bool reportedBackoff = false;
-    if (fsFormattedRecently()) {
-        if (!reportedBackoff) {
-            reportedBackoff = true;
-            LOG_ERROR("LittleFS corrupt again since the last format, not formatting");
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+    const NodeDB::FormatBlock block = nodeDB->formatBlock();
+    // These clear on their own, and this runs every loop: wait quietly.
+    if (block == NodeDB::FormatBlock::LOW_POWER || block == NodeDB::FormatBlock::FILE_TRANSFER ||
+        block == NodeDB::FormatBlock::SETTINGS_LOADING)
+        return;
+    static bool reportedRefusal = false;
+    if (block != NodeDB::FormatBlock::NONE) {
+        if (!reportedRefusal) {
+            reportedRefusal = true;
+            nodeDB->formatAndResave(); // Refuses, logging why and recording the critical error
         }
         return;
     }
-    reportedBackoff = false; // A later backoff after this repair reports again
+    reportedRefusal = false; // A refusal after this repair reports again
     LOG_WARN("LittleFS corruption detected, formatting and resaving settings");
     if (nodeDB->formatAndResave())
         LOG_INFO("LittleFS format complete; settings resaved");
