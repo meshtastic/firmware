@@ -6,10 +6,10 @@
 #ifdef CROWPANEL_ADV_P4_50
 void stc8_gpio_set_level(int gpio, unsigned char level)
 {
-    Wire1.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
-    Wire1.write(STC8_REG_ADDR_SET_GPIO + gpio);
-    Wire1.write(level);
-    Wire1.endTransmission();
+    Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
+    Wire.write(STC8_REG_ADDR_SET_GPIO + gpio);
+    Wire.write(level);
+    Wire.endTransmission();
 }
 #endif
 
@@ -24,12 +24,12 @@ bool stc8_battery_info_get(Stc8BatteryInfo *info)
     // i2c_read_reg / stc8_battery_info_get.
     uint8_t raw[sizeof(Stc8BatteryInfo)];
     for (size_t i = 0; i < sizeof(raw); i++) {
-        Wire1.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
-        Wire1.write(STC8_REG_ADDR_BATTERY + i);
-        Wire1.endTransmission(false); // repeated start, keep the register pointer
-        if (Wire1.requestFrom((int)STC8_I2C_SLAVE_DEV_ADDR, 1) != 1)
+        Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
+        Wire.write(STC8_REG_ADDR_BATTERY + i);
+        Wire.endTransmission(false); // repeated start, keep the register pointer
+        if (Wire.requestFrom((int)STC8_I2C_SLAVE_DEV_ADDR, 1) != 1)
             return false;
-        raw[i] = Wire1.read();
+        raw[i] = Wire.read();
     }
     info->adc_voltage = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
     info->bat_voltage = (uint32_t)raw[4] | ((uint32_t)raw[5] << 8) | ((uint32_t)raw[6] << 16) | ((uint32_t)raw[7] << 24);

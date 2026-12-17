@@ -1,8 +1,8 @@
 #include <cstdint>
 
 #define HAS_WIRE 1
-#define I2C_SDA1 45
-#define I2C_SCL1 46
+#define I2C_SDA SDA
+#define I2C_SCL SCL
 
 #define HAS_I2S
 #define DAC_I2S_BCK 22
