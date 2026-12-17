@@ -843,10 +843,11 @@ NodeDB::NodeDB()
         saveWhat |= SEGMENT_NODEDATABASE;
 #endif
         setLocalPosition(fixedGPS);
+        const bool configChanges = !config.position.fixed_position;
         config.position.fixed_position = true;
         // Same for config, whose CRC compare also ran before this block. Keep that compare's
         // degraded-boot guard so an unreadable config is never overwritten with UNSET defaults.
-        if (!configDecodeFailed)
+        if (configChanges && !configDecodeFailed)
             saveWhat |= SEGMENT_CONFIG;
     };
     (void)installFixedPosition;
@@ -870,7 +871,11 @@ NodeDB::NodeDB()
 #endif
     }
 #endif
-    if (myNodeInfo.reboot_count == 1) {
+    // The profile's position is a factory default: its config merge sets fixed_position, so install the
+    // coordinates whenever this node has none stored (first boot or reset, any platform, new identity)
+    meshtastic_PositionLite storedFixed;
+    if (config.position.fixed_position &&
+        !(copyNodePosition(getNodeNum(), storedFixed) && (storedFixed.latitude_i != 0 || storedFixed.longitude_i != 0))) {
         meshtastic_Position fixedGPS = meshtastic_Position_init_default;
         if (factoryProfileFixedPosition(fixedGPS))
             installFixedPosition(fixedGPS);
@@ -1521,6 +1526,10 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     initConfigIntervals();
     variantDefaultConfig();
     variantDefaultModuleConfig();
+    // A role the profile picks gets that role's defaults first, as a client's role change does
+    meshtastic_Config_DeviceConfig_Role profileRole;
+    if (factoryProfileRole(profileRole))
+        installRoleDefaults(profileRole);
     factoryProfileMergeConfig(config);
 }
 
@@ -1912,6 +1921,9 @@ void NodeDB::installDefaultModuleConfig()
 #endif // !MESHTASTIC_EXCLUDE_BEACON
 
     initModuleConfigIntervals();
+    meshtastic_Config_DeviceConfig_Role profileRole;
+    if (factoryProfileRole(profileRole))
+        installRoleModuleDefaults(profileRole);
     factoryProfileMergeModuleConfig(moduleConfig);
 }
 
@@ -1919,21 +1931,15 @@ void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
 {
     if (role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
         initConfigIntervals();
-        initModuleConfigIntervals();
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
         config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
     } else if (role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
     } else if (role == meshtastic_Config_DeviceConfig_Role_SENSOR) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
-        moduleConfig.telemetry.environment_measurement_enabled = true;
-        moduleConfig.telemetry.environment_update_interval = 300;
     } else if (role == meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND) {
         config.position.position_broadcast_smart_enabled = false;
         config.position.position_broadcast_secs = 300; // Every 5 minutes
@@ -1945,11 +1951,9 @@ void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
         config.position.position_flags =
             (meshtastic_Config_PositionConfig_PositionFlags_ALTITUDE | meshtastic_Config_PositionConfig_PositionFlags_SPEED |
              meshtastic_Config_PositionConfig_PositionFlags_HEADING | meshtastic_Config_PositionConfig_PositionFlags_DOP);
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
     } else if (role == meshtastic_Config_DeviceConfig_Role_TRACKER) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
     } else if (role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
@@ -1962,12 +1966,31 @@ void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
         config.position.position_flags =
             (meshtastic_Config_PositionConfig_PositionFlags_ALTITUDE | meshtastic_Config_PositionConfig_PositionFlags_SPEED |
              meshtastic_Config_PositionConfig_PositionFlags_HEADING | meshtastic_Config_PositionConfig_PositionFlags_DOP);
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
     } else if (role == meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN) {
         config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY;
         config.device.node_info_broadcast_secs = MAX_INTERVAL;
         config.position.position_broadcast_smart_enabled = false;
         config.position.position_broadcast_secs = MAX_INTERVAL;
+    }
+    installRoleModuleDefaults(role);
+}
+
+void NodeDB::installRoleModuleDefaults(meshtastic_Config_DeviceConfig_Role role)
+{
+    if (role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
+        initModuleConfigIntervals();
+        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
+        moduleConfig.telemetry.device_update_interval = ONE_DAY;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_SENSOR) {
+        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
+        moduleConfig.telemetry.environment_measurement_enabled = true;
+        moduleConfig.telemetry.environment_update_interval = 300;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_TAK || role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
+        moduleConfig.telemetry.device_update_interval = ONE_DAY;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_TRACKER) {
+        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN) {
         moduleConfig.neighbor_info.update_interval = MAX_INTERVAL;
         moduleConfig.telemetry.device_update_interval = MAX_INTERVAL;
         moduleConfig.telemetry.environment_update_interval = MAX_INTERVAL;

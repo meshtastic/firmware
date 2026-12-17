@@ -492,6 +492,8 @@ class NodeDB
                    bool fullAtomic = true);
 
     void installRoleDefaults(meshtastic_Config_DeviceConfig_Role role);
+    /// The module-config half of installRoleDefaults(), for when the rest of config must stay as it is
+    void installRoleModuleDefaults(meshtastic_Config_DeviceConfig_Role role);
 
     const meshtastic_NodeInfoLite *readNextMeshNode(uint32_t &readIndex);
 

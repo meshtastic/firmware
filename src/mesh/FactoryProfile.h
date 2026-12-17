@@ -42,7 +42,7 @@ enum class FactoryProfileStatus : uint8_t {
 
 const char *factoryProfileStatusName(FactoryProfileStatus status);
 
-// Check the slot header and CRC, decode the payload onto `profile` and validate it.
+// Check the slot header and CRC, validate the payload over the stock defaults, then decode it onto `profile`.
 // With `mergeOntoExisting` the decode only overwrites fields present on the wire, so a caller can
 // pre-fill sections with the firmware defaults. Anything but OK leaves `profile` unspecified.
 FactoryProfileStatus factoryProfileDecode(const uint8_t *slot, size_t slotLen, meshtastic_FactoryProfile &profile,
@@ -60,12 +60,21 @@ void factoryProfileApplyOwner(const meshtastic_FactoryProfile &profile, meshtast
 // The slot compiled into this image.
 const uint8_t *factoryProfileEmbeddedSlot();
 
-// Merge the embedded profile's sections onto already-installed defaults. Each returns true if it
-// changed anything; on any failure the target is left untouched.
+// Merge the embedded profile onto installed defaults; every section shares one accept/reject decision per boot.
+// True if applied, else the target is untouched. Profile lists replace default lists; device keys and versions stay.
 bool factoryProfileMergeConfig(meshtastic_LocalConfig &config);
 bool factoryProfileMergeModuleConfig(meshtastic_LocalModuleConfig &moduleConfig);
 bool factoryProfileMergeChannels(meshtastic_ChannelFile &channelFile);
 bool factoryProfileMergeOwner(meshtastic_User &owner);
+
+// Re-apply the profile's modem settings (preset, custom modem, TX power, slot) after a LoRa default reset.
+bool factoryProfileMergeLoraModem(meshtastic_Config_LoRaConfig &lora);
+
+// The role the profile sets explicitly, so the caller can install that role's defaults first.
+bool factoryProfileRole(meshtastic_Config_DeviceConfig_Role &role);
+
+// False when MQTT is on but this build can't run it as set (no network, or TLS it can't do).
+bool factoryProfileMqttUsable(const meshtastic_ModuleConfig_MQTTConfig &mqtt);
 
 // Copy the profile's canned messages / ringtone over the default in `buf`. False keeps `buf`.
 bool factoryProfileCannedMessages(char *buf, size_t bufSize);
@@ -79,3 +88,8 @@ bool factoryProfileHasSplash(const meshtastic_FactoryProfile &profile);
 
 // The embedded profile's boot splash, decoded on first use and kept; nullptr when it has none.
 const meshtastic_FactoryProfile_OemSplash *factoryProfileSplash();
+
+#ifdef PIO_UNIT_TESTING
+// Read `slot` instead of the image's own (nullptr restores it) and forget the cached decision and splash.
+void factoryProfileUseSlotForTest(const uint8_t *slot);
+#endif

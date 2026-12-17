@@ -1,36 +1,54 @@
 // Factory profile slot: header checks, bounded decode, value validation and merge semantics.
 //
-// What is under test: factoryProfileDecode(), factoryProfileValidate(), factoryProfileApplyChannels(),
-// factoryProfileApplyOwner(), factoryProfileHasSplash() and factoryProfileSplash() in
-// src/mesh/FactoryProfile.cpp, the empty slot compiled into the image (factoryProfileEmbeddedSlot()),
-// and the boot-splash view the screens draw from (graphics::bootSplashFromProfile() and
-// graphics::getBootSplash() in src/graphics/BootSplash.h).
+// What is under test: factoryProfileDecode(), factoryProfileValidate(), the merges NodeDB and Channels
+// call on first boot and factory reset (factoryProfileMergeConfig(), factoryProfileMergeModuleConfig(),
+// factoryProfileMergeLoraModem(), factoryProfileMergeChannels(), factoryProfileMergeOwner(),
+// factoryProfileRole(), factoryProfileCannedMessages(), factoryProfileFixedPosition()),
+// factoryProfileMqttUsable(), factoryProfileApplyChannels(), factoryProfileApplyOwner(),
+// factoryProfileHasSplash() and factoryProfileSplash() in src/mesh/FactoryProfile.cpp, the empty slot
+// compiled into the image (factoryProfileEmbeddedSlot()), and the boot-splash view the screens draw from
+// (graphics::bootSplashFromProfile() and graphics::getBootSplash() in src/graphics/BootSplash.h).
+// The merge tests point the image's slot at a test buffer with factoryProfileUseSlotForTest().
 //
 // Why: a flasher writes this slot into a stock image, and the firmware applies it on first boot and
 // on every factory reset. The bytes come from outside the build, so every one of them is untrusted.
 // A profile must be all-or-nothing: if the header, CRC, decode, version or any value check fails,
-// the firmware keeps its own defaults. Applied profiles are a merge onto the firmware defaults, so
-// a field the writer left out must keep its default, and a field written explicitly as zero/false
-// must override a non-zero default.
+// the firmware keeps its own defaults, and it decides that once, from the slot's bytes over the stock
+// defaults, so no section lands while another is refused. Applied profiles are a merge onto the firmware
+// defaults: a field the writer left out keeps its default, and a field written explicitly as zero/false
+// overrides a non-zero default. One image goes to every device at an event, so a bad value can't be
+// fixed per device: anything that would leave a device silent, locked or off its band plan is refused.
 //
 // Regressions guarded:
 // - an empty stock slot being treated as a profile (every device would log or apply garbage)
 // - a corrupt, truncated or oversized payload being applied instead of rejected
 // - a payload from a newer format being half-applied by older firmware
-// - a shared private/public key or a malformed admin key reaching config.security, which would give
-//   every flashed device the same identity or lock it with an unusable key
+// - a shared private/public key, a version stamp, or a malformed or weak (low-order) admin key reaching
+//   config, which would give every flashed device the same identity, confuse the persistence upgrade
+//   check, or install a key nobody can authenticate with
+// - managed mode without a usable admin key, a region, TX, or PKI in the build: the device would refuse
+//   local admin with no remote path left
 // - ROUTER / ROUTER_LATE / LOST_AND_FOUND being handed out by a shared image (userPrefs forbids it too)
-// - a NodeInfo interval under the mesh-wide floor
-// - an unknown region or modem preset, a frequency slot past the region's band, or hop_limit > 7
-// - a channel with a PSK length the crypto layer cannot use
+// - a NodeInfo interval under the mesh-wide floor, or a BLE PIN that isn't six digits
+// - an unknown region or modem preset, a preset or 2.4 GHz region the radio can't use, a licensed-only
+//   region, a frequency or duty-cycle override, a custom modem outside the radio's SF/CR/bandwidth
+//   limits or wider than the region, a frequency slot past the region's band, or hop_limit > 7
+// - a channel with a PSK length the crypto layer cannot use, or the one-byte index 0 (encryption off)
 // - a fixed position off the globe
 // - a splash image whose byte count does not match its dimensions (the renderer would read past it)
 // - a splash with neither text nor image replacing the stock boot logo with a blank screen, a
 //   text-only splash handed to the renderer as an image, or a stock image showing a branded screen
 // - the merge wiping defaults the profile never mentioned, or being unable to set a field to false
+// - the decision depending on device state (a config-only reset keeps the device's key in the defaults),
+//   or the sections deciding separately, so names or channels land while the config is refused
+// - profile lists appended to the defaults' lists (overflow), explicit blanks wiping the device's key pair
+//   or version stamps, the first-boot modem reset undoing the profile's preset and slot, a profile role
+//   without its role defaults, MQTT left on where the build can't run it, or a signature policy the build
+//   can't enforce
 
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
+#include "configuration.h"
 #include "graphics/BootSplash.h"
 #include "mesh/Default.h"
 #include "mesh/FactoryProfile.h"
@@ -291,17 +309,64 @@ void test_short_admin_key_rejected()
     assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
 }
 
-void test_managed_with_admin_key_accepted_without_rejected()
+void test_managed_needs_admin_key_region_and_tx()
 {
-    auto p = baseProfile();
-    p.has_config = true;
+    // Managed mode refuses local admin, so the profile must leave a working remote PKI path from the first boot.
+    auto p = withUsLora();
     p.config.has_security = true;
     p.config.security.is_managed = true;
     buildSlot(p);
-    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh()); // no admin key
 
     p.config.security.admin_key_count = 1;
     p.config.security.admin_key[0].size = 32;
+    memset(p.config.security.admin_key[0].bytes, 0x5a, 32);
+    buildSlot(p);
+#if MESHTASTIC_EXCLUDE_PKI
+    // No PKI in the build: nobody could ever administer the device remotely
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    return;
+#endif
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    // No region: the device never makes a key pair and never transmits
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    // TX off, written explicitly (an encoder drops false): the admin never gets a session passkey back
+    p = withUsLora();
+    p.config.has_security = true;
+    p.config.security.is_managed = true;
+    p.config.security.admin_key_count = 1;
+    p.config.security.admin_key[0].size = 32;
+    memset(p.config.security.admin_key[0].bytes, 0x5a, 32);
+    const uint8_t txOff[] = {
+        (meshtastic_FactoryProfile_config_tag << 3) | 2,        4, (meshtastic_LocalConfig_lora_tag << 3) | 2, 2,
+        (meshtastic_Config_LoRaConfig_tx_enabled_tag << 3) | 0, 0};
+    buildSlot(p, txOff, sizeof(txOff));
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
+void test_weak_admin_keys_rejected()
+{
+    // CryptoEngine::setDHPublicKey() refuses these points, so an admin holding one could never authenticate.
+#if MESHTASTIC_EXCLUDE_PKI
+    TEST_IGNORE_MESSAGE("a build without PKI never uses admin keys");
+#endif
+    auto p = baseProfile();
+    p.has_config = true;
+    p.config.has_security = true;
+    p.config.security.admin_key_count = 1;
+    p.config.security.admin_key[0].size = 32;
+    memset(p.config.security.admin_key[0].bytes, 0, 32);
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh()); // all zero
+
+    p.config.security.admin_key[0].bytes[0] = 1;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh()); // the point 1
+
     memset(p.config.security.admin_key[0].bytes, 0x5a, 32);
     buildSlot(p);
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
@@ -398,6 +463,140 @@ void test_frequency_slot_without_region_rejected()
     assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
 }
 
+void test_frequency_and_duty_cycle_overrides_rejected()
+{
+    // These leave the region's band plan or airtime limit, for every device flashed from the image.
+    auto p = withUsLora();
+    p.config.lora.override_frequency = 915.0f;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    p = withUsLora();
+    p.config.lora.frequency_offset = 0.5f;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    p = withUsLora();
+    p.config.lora.override_duty_cycle = true;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
+void test_preset_must_suit_region()
+{
+    // Checked against the real region table: EU_868 has no turbo presets, US does.
+    auto p = withUsLora();
+    p.config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
+void test_licensed_region_rejected()
+{
+    // A profile can't make the owner licensed, so a ham-only region would never come on the air.
+    auto p = withUsLora();
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_ITU1_2M;
+    p.config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_TINY_FAST;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
+void test_wide_lora_region_needs_a_wide_radio()
+{
+    // RadioInterface refuses LORA_24 on a sub-GHz radio, which would leave every flashed device silent.
+    auto p = baseProfile();
+    p.has_config = true;
+    p.config.has_lora = true;
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_LORA_24;
+    buildSlot(p);
+#if defined(ARCH_PORTDUINO) || defined(USE_SX1280) || defined(USE_LR1120) || defined(USE_LR1121) || defined(USE_LR2021)
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+#else
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+#endif
+}
+
+void test_custom_modem_bounds()
+{
+    // Without a preset the radio takes these numbers as given; sf 32 would be an undefined shift in applyModemConfig().
+    auto p = withUsLora();
+    p.config.lora.use_preset = false;
+    p.config.lora.bandwidth = 125;
+    p.config.lora.spread_factor = LORA_SF_MAX;
+    p.config.lora.coding_rate = LORA_CR_MAX;
+    // use_preset=false is a zero an encoder drops, so write it explicitly after the struct
+    const uint8_t presetOff[] = {
+        (meshtastic_FactoryProfile_config_tag << 3) | 2,        4, (meshtastic_LocalConfig_lora_tag << 3) | 2, 2,
+        (meshtastic_Config_LoRaConfig_use_preset_tag << 3) | 0, 0};
+    auto build = [&]() { buildSlot(p, presetOff, sizeof(presetOff)); };
+    build();
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    p.config.lora.spread_factor = LORA_SF_MIN;
+    p.config.lora.coding_rate = LORA_CR_MIN;
+    build();
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    const struct {
+        uint32_t sf, cr, bw;
+    } bad[] = {{LORA_SF_MAX + 1, 5, 125},  {LORA_SF_MIN - 1, 5, 125},  {32, 5, 125},
+               {12, LORA_CR_MAX + 1, 125}, {12, LORA_CR_MIN - 1, 125}, {12, 5, 0}};
+    for (const auto &b : bad) {
+        p.config.lora.spread_factor = b.sf;
+        p.config.lora.coding_rate = b.cr;
+        p.config.lora.bandwidth = b.bw;
+        build();
+        assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    }
+
+    // EU_868 is 250 kHz wide: 125 kHz fits, 500 kHz doesn't
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    p.config.lora.spread_factor = 12;
+    p.config.lora.coding_rate = 5;
+    p.config.lora.bandwidth = 125;
+    build();
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    p.config.lora.bandwidth = 500;
+    build();
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
+void test_version_stamps_rejected()
+{
+    // NodeDB discards a config whose version is below its minimum, so a profile's stamp would wipe later settings.
+    auto p = baseProfile();
+    p.has_config = true;
+    p.config.version = 1;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    p = baseProfile();
+    p.has_module_config = true;
+    p.module_config.version = 1;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
+void test_bluetooth_pin_is_six_digits()
+{
+    // The nRF52 stack's setPIN() takes exactly six digits, so 1000000 would leave pairing broken.
+    auto p = baseProfile();
+    p.has_config = true;
+    p.config.has_bluetooth = true;
+    p.config.bluetooth.mode = meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN;
+    p.config.bluetooth.fixed_pin = 999999;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    p.config.bluetooth.fixed_pin = 1000000;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+}
+
 void test_channel_psk_lengths()
 {
     auto p = baseProfile();
@@ -415,6 +614,23 @@ void test_channel_psk_lengths()
         memset(p.channels[0].psk.bytes, 0x11, sizeof(p.channels[0].psk.bytes));
         buildSlot(p);
         assertStatus(c.expected, decodeFresh());
+    }
+}
+
+void test_zero_index_psk_rejected()
+{
+    // A one-byte key is an index into the default keys; index 0 turns encryption off (Channels::getKey()).
+    auto p = baseProfile();
+    p.channels_count = 1;
+    p.channels[0].psk.size = 1;
+    p.channels[0].psk.bytes[0] = 0;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    for (uint8_t index : {1, 2, 10}) {
+        p.channels[0].psk.bytes[0] = index;
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::OK, decodeFresh());
     }
 }
 
@@ -626,24 +842,22 @@ void test_merge_explicit_false_overrides_true_default()
     TEST_ASSERT_EQUAL_UINT32(3, merged.config.lora.hop_limit);
 }
 
-void test_merge_validates_the_merged_result()
+void test_validation_ignores_the_callers_prefill()
 {
-    // The profile alone is valid, but merged onto these defaults the admin keys overflow the 3-key array.
-    auto p = baseProfile();
-    p.has_config = true;
-    p.config.has_security = true;
-    p.config.security.admin_key_count = 2;
-    p.config.security.admin_key[0].size = 32;
-    p.config.security.admin_key[1].size = 32;
+    // A config-only factory reset keeps the device's own private key in the defaults the profile merges onto.
+    // The profile must be judged on its own bytes, not rejected for a key it never carried.
+    auto p = withUsLora();
     buildSlot(p);
 
     meshtastic_FactoryProfile merged = meshtastic_FactoryProfile_init_zero;
     merged.has_config = true;
     merged.config.has_security = true;
-    merged.config.security.admin_key_count = 2;
-    merged.config.security.admin_key[0].size = 32;
-    merged.config.security.admin_key[1].size = 32;
-    TEST_ASSERT_TRUE(factoryProfileDecode(slot, sizeof(slot), merged, true, err, sizeof(err)) != FactoryProfileStatus::OK);
+    merged.config.security.private_key.size = 32;
+    memset(merged.config.security.private_key.bytes, 0x42, 32);
+    assertStatus(FactoryProfileStatus::OK, factoryProfileDecode(slot, sizeof(slot), merged, true, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_UINT32(32, merged.config.security.private_key.size);
+    TEST_ASSERT_EQUAL_UINT8(0x42, merged.config.security.private_key.bytes[31]);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, merged.config.lora.region);
 }
 
 // ---- application ----
@@ -709,6 +923,286 @@ void test_embedded_merges_change_nothing_on_stock_image()
     TEST_ASSERT_EQUAL_UINT32(0, cf.channels_count);
 }
 
+// ---- merges of the image's slot (pointed at a test slot) ----
+
+meshtastic_FactoryProfile keyedUsProfile()
+{
+    auto p = withUsLora();
+    p.config.lora.channel_num = 20;
+    p.config.has_security = true;
+    p.config.security.admin_key_count = 1;
+    p.config.security.admin_key[0].size = 32;
+    memset(p.config.security.admin_key[0].bytes, 0x5a, 32);
+    return p;
+}
+
+void useSlot(const meshtastic_FactoryProfile &p)
+{
+    buildSlot(p);
+    factoryProfileUseSlotForTest(slot);
+}
+
+void test_merge_config_keeps_identity_and_version()
+{
+    // A config-only reset keeps the device's key pair in the defaults: the profile must still apply, and must
+    // not replace the key pair or the version stamp, even when it writes them as explicit blanks.
+    meshtastic_LocalConfig device = meshtastic_LocalConfig_init_zero;
+    device.version = 24;
+    device.has_security = true;
+    device.security.private_key.size = 32;
+    memset(device.security.private_key.bytes, 0x42, 32);
+    device.security.public_key.size = 32;
+    memset(device.security.public_key.bytes, 0x43, 32);
+
+    const uint8_t explicitBlanks[] = {(meshtastic_FactoryProfile_config_tag << 3) | 2,
+                                      8,
+                                      (meshtastic_LocalConfig_version_tag << 3) | 0,
+                                      0,
+                                      (meshtastic_LocalConfig_security_tag << 3) | 2,
+                                      4,
+                                      (meshtastic_Config_SecurityConfig_public_key_tag << 3) | 2,
+                                      0,
+                                      (meshtastic_Config_SecurityConfig_private_key_tag << 3) | 2,
+                                      0};
+    const struct {
+        const uint8_t *extra;
+        size_t len;
+    } variants[] = {{nullptr, 0}, {explicitBlanks, sizeof(explicitBlanks)}};
+    for (const auto &v : variants) {
+        buildSlot(keyedUsProfile(), v.extra, v.len);
+        factoryProfileUseSlotForTest(slot);
+        auto cfg = device;
+        TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+        TEST_ASSERT_EQUAL_UINT32(24, cfg.version);
+        TEST_ASSERT_EQUAL_UINT32(32, cfg.security.private_key.size);
+        TEST_ASSERT_EQUAL_UINT8(0x42, cfg.security.private_key.bytes[0]);
+        TEST_ASSERT_EQUAL_UINT32(32, cfg.security.public_key.size);
+        TEST_ASSERT_EQUAL_UINT8(0x43, cfg.security.public_key.bytes[0]);
+        TEST_ASSERT_EQUAL_UINT32(1, cfg.security.admin_key_count);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, cfg.lora.region);
+    }
+}
+
+void test_merge_profile_lists_replace_defaults()
+{
+    // Appending would overflow the 3-key array the defaults already fill, and reject the profile for it
+    meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
+    cfg.has_security = true;
+    cfg.security.admin_key_count = 3;
+    for (int i = 0; i < 3; i++) {
+        cfg.security.admin_key[i].size = 32;
+        memset(cfg.security.admin_key[i].bytes, 0x10 + i, 32);
+    }
+    auto p = keyedUsProfile();
+    p.config.security.admin_key_count = 2;
+    p.config.security.admin_key[1].size = 32;
+    memset(p.config.security.admin_key[1].bytes, 0x5b, 32);
+    useSlot(p);
+    auto withProfileKeys = cfg;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(withProfileKeys));
+    TEST_ASSERT_EQUAL_UINT32(2, withProfileKeys.security.admin_key_count);
+    TEST_ASSERT_EQUAL_UINT8(0x5a, withProfileKeys.security.admin_key[0].bytes[0]);
+    TEST_ASSERT_EQUAL_UINT8(0x5b, withProfileKeys.security.admin_key[1].bytes[0]);
+
+    // A profile with no keys keeps the defaults'
+    useSlot(withUsLora());
+    auto keepsDefaults = cfg;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(keepsDefaults));
+    TEST_ASSERT_EQUAL_UINT32(3, keepsDefaults.security.admin_key_count);
+    TEST_ASSERT_EQUAL_UINT8(0x12, keepsDefaults.security.admin_key[2].bytes[0]);
+}
+
+void test_merge_sets_fixed_position_flag()
+{
+    // NodeDB installs the profile's coordinates whenever fixed_position is on and none are stored
+    auto p = baseProfile();
+    p.has_fixed_position = true;
+    p.fixed_position.latitude_i = 397000000;
+    p.fixed_position.longitude_i = -841900000;
+    useSlot(p);
+    meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(cfg.position.fixed_position);
+
+    useSlot(baseProfile());
+    meshtastic_LocalConfig none = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(none));
+    TEST_ASSERT_FALSE(none.position.fixed_position);
+}
+
+void test_merge_signature_policy_matches_the_build()
+{
+    // A build without XEdDSA can't check signatures, so it must not report a policy that claims it does
+    // (AdminModule's set-config coerces the same way).
+    auto p = baseProfile();
+    p.has_config = true;
+    p.config.has_security = true;
+    p.config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT;
+    useSlot(p);
+    meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+#if MESHTASTIC_EXCLUDE_PKI || MESHTASTIC_EXCLUDE_XEDDSA
+    TEST_ASSERT_EQUAL(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE,
+                      cfg.security.packet_signature_policy);
+#else
+    TEST_ASSERT_EQUAL(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT,
+                      cfg.security.packet_signature_policy);
+#endif
+}
+
+void test_every_section_shares_one_decision()
+{
+    // A profile is applied whole or not at all: channels, names, messages and splash must not land
+    // while the config they belong with was refused.
+    auto p = keyedUsProfile();
+    strcpy(p.short_name, "EVT");
+    strcpy(p.canned_messages, "Hi|Bye");
+    p.has_splash = true;
+    strcpy(p.splash.text, "Event");
+    p.has_fixed_position = true;
+    p.fixed_position.latitude_i = 1;
+    p.channels_count = 1;
+    strcpy(p.channels[0].name, "Event");
+    p.channels[0].psk.size = 1;
+    p.channels[0].psk.bytes[0] = 1;
+    p.config.has_device = true;
+    p.config.device.role = meshtastic_Config_DeviceConfig_Role_TRACKER;
+
+    auto expectAll = [](bool applied) {
+        meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
+        TEST_ASSERT_EQUAL(applied, factoryProfileMergeConfig(cfg));
+        meshtastic_LocalModuleConfig mod = meshtastic_LocalModuleConfig_init_zero;
+        TEST_ASSERT_EQUAL(applied, factoryProfileMergeModuleConfig(mod));
+        meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
+        TEST_ASSERT_EQUAL(applied, factoryProfileMergeLoraModem(lora));
+        meshtastic_ChannelFile cf = meshtastic_ChannelFile_init_zero;
+        TEST_ASSERT_EQUAL(applied, factoryProfileMergeChannels(cf));
+        meshtastic_User owner = meshtastic_User_init_zero;
+        TEST_ASSERT_EQUAL(applied, factoryProfileMergeOwner(owner));
+        char buf[64] = "";
+        TEST_ASSERT_EQUAL(applied, factoryProfileCannedMessages(buf, sizeof(buf)));
+        meshtastic_Position pos = meshtastic_Position_init_zero;
+        TEST_ASSERT_EQUAL(applied, factoryProfileFixedPosition(pos));
+        meshtastic_Config_DeviceConfig_Role role;
+        TEST_ASSERT_EQUAL(applied, factoryProfileRole(role));
+        TEST_ASSERT_EQUAL(applied, factoryProfileSplash() != nullptr);
+    };
+    useSlot(p);
+    expectAll(true);
+
+    p.config.security.admin_key[0].size = 31; // one bad value, in the config section only
+    useSlot(p);
+    expectAll(false);
+}
+
+void test_lora_modem_survives_a_default_reset()
+{
+    // First boot clears the channel file, and Channels::initDefaults() then resets the modem to LONG_FAST;
+    // the profile's preset and slot must come back on top, and nothing else in lora may move.
+    useSlot(keyedUsProfile());
+    meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
+    lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868; // whatever the device holds now
+    lora.use_preset = true;
+    lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    lora.hop_limit = 5;
+    TEST_ASSERT_TRUE(factoryProfileMergeLoraModem(lora));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(20, lora.channel_num);
+    TEST_ASSERT_TRUE(lora.use_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_868, lora.region);
+    TEST_ASSERT_EQUAL_UINT32(5, lora.hop_limit);
+
+    // A custom modem must come back whole too, or the reset preset would win over the profile's numbers
+    auto custom = keyedUsProfile();
+    custom.config.lora.use_preset = false;
+    custom.config.lora.bandwidth = 125;
+    custom.config.lora.spread_factor = 10;
+    custom.config.lora.coding_rate = 6;
+    custom.config.lora.tx_power = 17;
+    const uint8_t presetOff[] = {
+        (meshtastic_FactoryProfile_config_tag << 3) | 2,        4, (meshtastic_LocalConfig_lora_tag << 3) | 2, 2,
+        (meshtastic_Config_LoRaConfig_use_preset_tag << 3) | 0, 0};
+    buildSlot(custom, presetOff, sizeof(presetOff));
+    factoryProfileUseSlotForTest(slot);
+    meshtastic_Config_LoRaConfig reset = meshtastic_Config_LoRaConfig_init_zero;
+    reset.use_preset = true;
+    reset.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    TEST_ASSERT_TRUE(factoryProfileMergeLoraModem(reset));
+    TEST_ASSERT_FALSE(reset.use_preset);
+    TEST_ASSERT_EQUAL_UINT32(125, reset.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32(10, reset.spread_factor);
+    TEST_ASSERT_EQUAL_UINT32(6, reset.coding_rate);
+    TEST_ASSERT_EQUAL_INT32(17, reset.tx_power);
+}
+
+void test_profile_role_only_when_set()
+{
+    // CLIENT is 0, which an encoder drops; written explicitly it still counts as the profile's choice.
+    useSlot(baseProfile());
+    meshtastic_Config_DeviceConfig_Role role = meshtastic_Config_DeviceConfig_Role_SENSOR;
+    TEST_ASSERT_FALSE(factoryProfileRole(role));
+
+    auto p = baseProfile();
+    const uint8_t clientRole[] = {(meshtastic_FactoryProfile_config_tag << 3) | 2,    4,
+                                  (meshtastic_LocalConfig_device_tag << 3) | 2,       2,
+                                  (meshtastic_Config_DeviceConfig_role_tag << 3) | 0, 0};
+    buildSlot(p, clientRole, sizeof(clientRole));
+    factoryProfileUseSlotForTest(slot);
+    TEST_ASSERT_TRUE(factoryProfileRole(role));
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT, role);
+
+    p.has_config = true;
+    p.config.has_device = true;
+    p.config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN;
+    useSlot(p);
+    TEST_ASSERT_TRUE(factoryProfileRole(role));
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN, role);
+}
+
+void test_module_merge_keeps_version_and_leaves_unusable_mqtt_off()
+{
+    auto p = baseProfile();
+    p.has_module_config = true;
+    p.module_config.has_mqtt = true;
+    p.module_config.mqtt.enabled = true;
+    strcpy(p.module_config.mqtt.address, "mqtt.example.org");
+    const uint8_t explicitVersion[] = {(meshtastic_FactoryProfile_module_config_tag << 3) | 2, 2,
+                                       (meshtastic_LocalModuleConfig_version_tag << 3) | 0, 0};
+    buildSlot(p, explicitVersion, sizeof(explicitVersion));
+    factoryProfileUseSlotForTest(slot);
+    meshtastic_LocalModuleConfig mod = meshtastic_LocalModuleConfig_init_zero;
+    mod.version = 24;
+    TEST_ASSERT_TRUE(factoryProfileMergeModuleConfig(mod));
+    TEST_ASSERT_EQUAL_UINT32(24, mod.version);
+    TEST_ASSERT_EQUAL(HAS_NETWORKING ? true : false, mod.mqtt.enabled);
+    TEST_ASSERT_EQUAL_STRING("mqtt.example.org", mod.mqtt.address);
+
+    // TLS on a build that can't do it would send the credentials in the clear
+    p.module_config.mqtt.tls_enabled = true;
+    useSlot(p);
+    meshtastic_LocalModuleConfig tls = meshtastic_LocalModuleConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMergeModuleConfig(tls));
+    TEST_ASSERT_EQUAL(factoryProfileMqttUsable(p.module_config.mqtt), tls.mqtt.enabled);
+}
+
+void test_mqtt_usable_rules()
+{
+    meshtastic_ModuleConfig_MQTTConfig mqtt = meshtastic_ModuleConfig_MQTTConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMqttUsable(mqtt)); // off
+    mqtt.enabled = true;
+    TEST_ASSERT_EQUAL(HAS_NETWORKING ? true : false, factoryProfileMqttUsable(mqtt));
+    mqtt.proxy_to_client_enabled = true; // the phone carries it: no network or TLS needed here
+    mqtt.tls_enabled = true;
+    TEST_ASSERT_TRUE(factoryProfileMqttUsable(mqtt));
+    mqtt.proxy_to_client_enabled = false;
+#if HAS_WIFI && __has_include(<WiFiClientSecure.h>)
+    TEST_ASSERT_TRUE(factoryProfileMqttUsable(mqtt));
+#else
+    TEST_ASSERT_FALSE(factoryProfileMqttUsable(mqtt));
+#endif
+}
+
 // ---- cross-repo contract ----
 
 // Payload produced by the web flasher's encodeFactoryProfile() (meshtastic/web-flasher
@@ -716,11 +1210,11 @@ void test_embedded_merges_change_nothing_on_stock_image()
 // types or the explicit-zero rule, this stops decoding to the same values.
 const uint8_t kFlasherPayload[] = {
     0x08, 0x01, 0x12, 0x0f, 0x48, 0x61, 0x6d, 0x76, 0x65, 0x6e, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x32, 0x30, 0x32, 0x37, 0x1a, 0x08,
-    0x48, 0x61, 0x6d, 0x20, 0x4e, 0x6f, 0x64, 0x65, 0x22, 0x03, 0x48, 0x41, 0x4d, 0x2a, 0x38, 0x32, 0x0c, 0x38, 0x01, 0x08, 0x01,
-    0x10, 0x04, 0x58, 0x14, 0x40, 0x04, 0x48, 0x00, 0x0a, 0x02, 0x08, 0x01, 0x4a, 0x24, 0x20, 0x01, 0x1a, 0x20, 0x07, 0x07, 0x07,
+    0x48, 0x61, 0x6d, 0x20, 0x4e, 0x6f, 0x64, 0x65, 0x22, 0x03, 0x48, 0x41, 0x4d, 0x2a, 0x36, 0x32, 0x0a, 0x38, 0x01, 0x08, 0x01,
+    0x10, 0x04, 0x58, 0x14, 0x40, 0x04, 0x0a, 0x02, 0x08, 0x01, 0x4a, 0x24, 0x20, 0x01, 0x1a, 0x20, 0x07, 0x07, 0x07, 0x07, 0x07,
     0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
-    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x32, 0x16, 0x0a, 0x14, 0x08, 0x01, 0x12, 0x10, 0x6d, 0x71, 0x74, 0x74, 0x2e,
-    0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x6f, 0x72, 0x67, 0x3a, 0x1e, 0x1a, 0x0a, 0x48, 0x61, 0x6d, 0x76, 0x65, 0x6e,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x32, 0x18, 0x0a, 0x16, 0x08, 0x01, 0x12, 0x10, 0x6d, 0x71, 0x74, 0x74, 0x2e, 0x65, 0x78,
+    0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x6f, 0x72, 0x67, 0x28, 0x00, 0x3a, 0x1e, 0x1a, 0x0a, 0x48, 0x61, 0x6d, 0x76, 0x65, 0x6e,
     0x74, 0x69, 0x6f, 0x6e, 0x12, 0x10, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09,
     0x09, 0x3a, 0x08, 0x1a, 0x03, 0x4f, 0x70, 0x73, 0x12, 0x01, 0x01, 0x42, 0x06, 0x48, 0x69, 0x7c, 0x42, 0x79, 0x65, 0x5a, 0x11,
     0x78, 0x3a, 0x64, 0x3d, 0x34, 0x2c, 0x6f, 0x3d, 0x35, 0x2c, 0x62, 0x3d, 0x31, 0x30, 0x30, 0x3a, 0x63, 0x4a, 0x10, 0x0a, 0x02,
@@ -737,8 +1231,10 @@ void test_flasher_encoded_profile_decodes()
     p = meshtastic_FactoryProfile_init_zero;
     p.has_config = true;
     p.config.has_lora = true;
-    p.config.lora.tx_enabled = true;             // firmware default the profile turns off explicitly
     p.config.lora.sx126x_rx_boosted_gain = true; // firmware default the profile never mentions
+    p.has_module_config = true;
+    p.module_config.has_mqtt = true;
+    p.module_config.mqtt.encryption_enabled = true; // firmware default the profile turns off explicitly
     assertStatus(FactoryProfileStatus::OK, factoryProfileDecode(slot, sizeof(slot), p, true, err, sizeof(err)));
 
     TEST_ASSERT_EQUAL_STRING("Hamvention 2027", p.name);
@@ -748,7 +1244,6 @@ void test_flasher_encoded_profile_decodes()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, p.config.lora.modem_preset);
     TEST_ASSERT_EQUAL_UINT32(20, p.config.lora.channel_num);
     TEST_ASSERT_EQUAL_UINT32(4, p.config.lora.hop_limit);
-    TEST_ASSERT_FALSE(p.config.lora.tx_enabled);
     TEST_ASSERT_TRUE(p.config.lora.sx126x_rx_boosted_gain);
     TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE, p.config.device.role);
     TEST_ASSERT_TRUE(p.config.security.is_managed);
@@ -756,6 +1251,7 @@ void test_flasher_encoded_profile_decodes()
     TEST_ASSERT_EQUAL_UINT8(7, p.config.security.admin_key[0].bytes[31]);
     TEST_ASSERT_TRUE(p.module_config.mqtt.enabled);
     TEST_ASSERT_EQUAL_STRING("mqtt.example.org", p.module_config.mqtt.address);
+    TEST_ASSERT_FALSE(p.module_config.mqtt.encryption_enabled);
     TEST_ASSERT_EQUAL_UINT32(2, p.channels_count);
     TEST_ASSERT_EQUAL_STRING("Hamvention", p.channels[0].name);
     TEST_ASSERT_EQUAL_UINT32(16, p.channels[0].psk.size);
@@ -773,7 +1269,10 @@ void test_flasher_encoded_profile_decodes()
 
 void setUp(void) {}
 
-void tearDown(void) {}
+void tearDown(void)
+{
+    factoryProfileUseSlotForTest(nullptr);
+}
 
 extern "C" {
 void setup()
@@ -797,14 +1296,23 @@ void setup()
     RUN_TEST(test_shared_private_key_rejected);
     RUN_TEST(test_shared_public_key_rejected);
     RUN_TEST(test_short_admin_key_rejected);
-    RUN_TEST(test_managed_with_admin_key_accepted_without_rejected);
+    RUN_TEST(test_managed_needs_admin_key_region_and_tx);
+    RUN_TEST(test_weak_admin_keys_rejected);
     RUN_TEST(test_router_roles_rejected_client_mute_accepted);
     RUN_TEST(test_node_info_interval_floor);
     RUN_TEST(test_unknown_enums_rejected);
     RUN_TEST(test_hop_limit_boundary);
     RUN_TEST(test_frequency_slot_boundary);
     RUN_TEST(test_frequency_slot_without_region_rejected);
+    RUN_TEST(test_frequency_and_duty_cycle_overrides_rejected);
+    RUN_TEST(test_preset_must_suit_region);
+    RUN_TEST(test_licensed_region_rejected);
+    RUN_TEST(test_wide_lora_region_needs_a_wide_radio);
+    RUN_TEST(test_custom_modem_bounds);
+    RUN_TEST(test_version_stamps_rejected);
+    RUN_TEST(test_bluetooth_pin_is_six_digits);
     RUN_TEST(test_channel_psk_lengths);
+    RUN_TEST(test_zero_index_psk_rejected);
     RUN_TEST(test_channel_position_precision_boundary);
     RUN_TEST(test_invalid_utf8_name_rejected);
     RUN_TEST(test_splash_image_size_must_match_dimensions);
@@ -817,11 +1325,20 @@ void setup()
     RUN_TEST(test_fixed_position_range);
     RUN_TEST(test_merge_keeps_defaults_the_profile_omits);
     RUN_TEST(test_merge_explicit_false_overrides_true_default);
-    RUN_TEST(test_merge_validates_the_merged_result);
+    RUN_TEST(test_validation_ignores_the_callers_prefill);
     RUN_TEST(test_apply_channels_sets_roles_and_disables_the_rest);
     RUN_TEST(test_apply_channels_without_channels_keeps_table);
     RUN_TEST(test_apply_owner_only_overrides_set_names);
     RUN_TEST(test_embedded_merges_change_nothing_on_stock_image);
+    RUN_TEST(test_merge_config_keeps_identity_and_version);
+    RUN_TEST(test_merge_profile_lists_replace_defaults);
+    RUN_TEST(test_merge_sets_fixed_position_flag);
+    RUN_TEST(test_merge_signature_policy_matches_the_build);
+    RUN_TEST(test_every_section_shares_one_decision);
+    RUN_TEST(test_lora_modem_survives_a_default_reset);
+    RUN_TEST(test_profile_role_only_when_set);
+    RUN_TEST(test_module_merge_keeps_version_and_leaves_unusable_mqtt_off);
+    RUN_TEST(test_mqtt_usable_rules);
     RUN_TEST(test_flasher_encoded_profile_decodes);
     exit(UNITY_END());
 }

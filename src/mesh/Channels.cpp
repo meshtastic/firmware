@@ -131,6 +131,8 @@ void Channels::initDefaultLoraConfig()
 #ifdef USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY
     loraConfig.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
+    // A factory profile's modem settings are defaults too: without this, first boot reverts them
+    factoryProfileMergeLoraModem(loraConfig);
 }
 
 bool Channels::ensureLicensedOperation()
