@@ -17,7 +17,11 @@ namespace
 constexpr uint32_t CHARGE_REQUEST = 0x58324348;
 constexpr uint32_t SHOW_MS = 10000;
 constexpr uint32_t BOOT_HOLD_MS = 5000;
-constexpr uint8_t CHARGER_STAT = EXP_PIN_BUTTON_PWR;
+// BQ25302 STAT: LOW = charging, OPEN = done, 1 Hz blink = fault. Steady means no edge for >1 blink half-period.
+constexpr uint32_t STAT_STEADY_MS = 1500;
+constexpr uint32_t STAT_SAMPLE_MS = 50;
+constexpr uint16_t FRAME_OK = 0xFFFF;
+constexpr uint16_t FRAME_FAULT = 0xF800;
 RTC_NOINIT_ATTR uint32_t chargeRequest;
 
 int batterySegments()
@@ -41,11 +45,11 @@ int batterySegments()
     return 0;
 }
 
-void drawBatteryFrame(LGFX_GENERIC &lcd)
+void drawBatteryFrame(LGFX_GENERIC &lcd, uint16_t color)
 {
-    lcd.fillRoundRect(100, 30, 120, 180, 8, 0xFFFF);
+    lcd.fillRoundRect(100, 30, 120, 180, 8, color);
     lcd.fillRoundRect(104, 34, 112, 172, 4, 0);
-    lcd.fillRect(138, 20, 44, 12, 0xFFFF);
+    lcd.fillRect(138, 20, 44, 12, color);
 }
 
 // Only repaint segments whose color changed; repainting the whole battery flickers.
@@ -99,7 +103,8 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
     lcd.setBrightness(0);
     lcd.setRotation(0);
     lcd.fillScreen(0);
-    drawBatteryFrame(lcd);
+    uint16_t frameColor = FRAME_OK;
+    drawBatteryFrame(lcd, frameColor);
     int32_t shownColors[4] = {-1, -1, -1, -1};
     if (!drivePin(EXP_PIN_PWR_HOLD, false))
         ESP.restart();
@@ -107,14 +112,17 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
     gpio_wakeup_enable((gpio_num_t)BUTTON_PIN, GPIO_INTR_HIGH_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 
-    bool full = false;
-    int fullSamples = 0;
     bool armed = digitalRead(BUTTON_PIN) == LOW;
     bool held = false;
-    bool bootRequested = false;
     uint32_t heldSince = 0;
     uint32_t lastStatMs = 0;
     while (true) {
+        // STAT history is stale after light sleep; restart classification.
+        int statLevel = -1;
+        int statEdges = 0;
+        uint32_t lastEdgeMs = millis();
+        bool full = false;
+        bool fault = false;
         const int frozenSegments = batterySegments();
         const uint32_t shownAt = millis();
         int previousSegments = -1;
@@ -128,30 +136,43 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
                 heldSince = millis();
                 held = true;
             }
-            if (held && pressed && Throttle::hasElapsed(heldSince, BOOT_HOLD_MS))
-                bootRequested = true;
-            if (!pressed) {
-                held = false;
-                if (bootRequested) {
-                    if (drivePin(EXP_PIN_PWR_HOLD, true))
-                        ESP.restart();
-                    bootRequested = false;
-                }
+            if (held && pressed && Throttle::hasElapsed(heldSince, BOOT_HOLD_MS)) {
+                if (drivePin(EXP_PIN_PWR_HOLD, true))
+                    ESP.restart();
+                held = false; // retry after another full hold
             }
+            if (!pressed)
+                held = false;
 
-            if (!full && Throttle::hasElapsed(lastStatMs, 1000)) {
+            if (Throttle::hasElapsed(lastStatMs, STAT_SAMPLE_MS)) {
                 lastStatMs = millis();
                 uint8_t status = 0;
-                if (readPort(0, status) && (status & (1U << CHARGER_STAT)))
-                    full = ++fullSamples >= 2;
-                else
-                    fullSamples = 0;
+                if (readPort(0, status)) {
+                    const int level = (status >> EXP_PIN_CHARGER_STAT) & 1;
+                    if (statLevel >= 0 && level != statLevel) {
+                        ++statEdges;
+                        lastEdgeMs = lastStatMs;
+                    }
+                    statLevel = level;
+                    const bool steady = Throttle::hasElapsed(lastEdgeMs, STAT_STEADY_MS);
+                    if (steady)
+                        statEdges = 0;
+                    full = steady && level;
+                    fault = !steady && statEdges >= 2;
+                }
+            }
+            if (fault != (frameColor == FRAME_FAULT)) {
+                frameColor = fault ? FRAME_FAULT : FRAME_OK;
+                drawBatteryFrame(lcd, frameColor); // repaints the interior too
+                for (int32_t &color : shownColors)
+                    color = -1;
+                previousSegments = -1;
             }
             const uint32_t elapsedMs = millis() - shownAt;
             const int frame = elapsedMs / 450;
-            const bool animating = !full && frame < 10;
+            const bool animating = !full && !fault && frame < 10;
             const int segments = full ? 4 : (animating ? (frame % 5 + 1) % 5 : frozenSegments);
-            const bool pulse = !full && !animating && (elapsedMs / 600) % 2;
+            const bool pulse = !full && !fault && !animating && (elapsedMs / 600) % 2;
             if (segments != previousSegments || pulse != previousPulse) {
                 drawBatterySegments(lcd, segments, pulse, shownColors);
                 previousSegments = segments;

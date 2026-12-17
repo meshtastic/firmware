@@ -443,7 +443,7 @@ void earlyInitVariant()
 
 #ifdef X2_POWER_KEY_UI
     if (x2ChargeModeRequested()) {
-        if (configureInput(EXP_PIN_BUTTON_PWR))
+        if (configureInput(EXP_PIN_CHARGER_STAT))
             x2RunChargeMode([](uint8_t port, uint8_t &value) { return ioExpander.readInputPort(port, value); }, configureOutput);
     }
     variantPowerOff = x2PowerOff;
@@ -464,7 +464,8 @@ void earlyInitVariant()
     keypadOk &= configureInput(EXP_PIN_BUTTON_RETURN);
 #endif
     ok &= keypadOk;
-    ok &= configureInput(EXP_PIN_BUTTON_PWR);
+    ok &= configureInput(EXP_PIN_CHARGER_STAT);
+    ok &= configureInput(EXP_PIN_USB_IN);
     ok &= configureInput(EXP_PIN_SD_DETECT);
     ok &= configureInput(EXP_PIN_IMU_INT1);
 
