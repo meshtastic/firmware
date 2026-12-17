@@ -74,7 +74,7 @@ void logLegacy(const char *level, const char *fmt, ...);
 
 // lfs.c reports a metadata pair with no valid block only through this message, then returns LFS_ERR_CORRUPT.
 // Nothing repairs it, and block allocation walks every pair, so writes keep failing until a format.
-// lfs_corrupt_dir_pair() in main-nrf52.cpp formats. The compiler folds the string compare at each call site.
+// lfs_corrupt_dir_pair() in main-nrf52.cpp flags it for a format. The compiler folds the string compare at each call site.
 extern void lfs_corrupt_dir_pair(uint32_t pair0, uint32_t pair1);
 #define LFS_ERROR(fmt, ...)                                                                                                      \
     do {                                                                                                                         \

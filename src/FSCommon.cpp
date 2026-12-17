@@ -153,15 +153,30 @@ bool renameFile(const char *pathFrom, const char *pathTo)
  *
  * @return true on success, false on failure or if no filesystem is configured.
  */
+static volatile bool corruptionReported = false;
+
+void fsReportCorruption()
+{
+    corruptionReported = true;
+}
+
+bool fsCorruptionReported()
+{
+    return corruptionReported;
+}
+
 bool fsFormat()
 {
 #ifdef FSCom
 #if defined(ARCH_PORTDUINO)
     rmDir("/prefs");
-    return FSBegin();
+    const bool formatted = FSBegin();
 #else
-    return FSCom.format();
+    const bool formatted = FSCom.format();
 #endif
+    if (formatted)
+        corruptionReported = false;
+    return formatted;
 #else
     return false;
 #endif

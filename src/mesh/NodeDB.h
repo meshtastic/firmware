@@ -366,6 +366,11 @@ class NodeDB
     bool saveToDisk(int saveWhat = SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                    SEGMENT_NODEDATABASE);
 
+    /// Format the filesystem and write every segment back from RAM, for a filesystem that can no longer be written.
+    /// Records FLASH_CORRUPTION_RECOVERABLE if the segments land again, FLASH_CORRUPTION_UNRECOVERABLE if not.
+    /// @return true if every segment was saved again
+    bool formatAndResave();
+
     /// Write node changes that were deferred, at most once a minute. Called from the main loop.
     void saveNodeDatabaseIfDirty();
 

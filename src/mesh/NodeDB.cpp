@@ -3647,6 +3647,10 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
 /// resolves means the write failure was transient, not a filesystem that needs formatting.
 static bool filesystemStillReadable()
 {
+    // Reads that avoid the damaged directory still resolve, but every allocation walks all of them
+    if (fsCorruptionReported())
+        return false;
+
     concurrency::LockGuard g(spiLock);
 
     auto dir = FSCom.open("/prefs", FILE_O_READ);
@@ -3711,33 +3715,44 @@ bool NodeDB::saveToDisk(int saveWhat)
             return false;
         }
         LOG_ERROR("Save to disk failed and the filesystem is unreadable, formatting");
-#ifdef MESHTASTIC_ENCRYPTED_STORAGE
-        // The format takes the DEK with it, and without it the resave below would land the keys in plaintext.
-        const bool lockdownWasActive = EncryptedStorage::isLockdownActive();
-#else
-        const bool lockdownWasActive = false;
-#endif
-        spiLock->lock();
-        const bool formatted = fsFormat();
-        spiLock->unlock();
-#ifdef ARCH_RP2040
-        // The five-segment resave below needs a budget of its own.
-        watchdog_update();
-#endif
-
-        // The format took every segment, not just the ones asked for, so all of them must land again.
-        if (!formatted)
-            LOG_ERROR("Filesystem format failed");
-        else if (lockdownWasActive)
-            LOG_ERROR("Lockdown DEK formatted away, not resaving in plaintext");
-        else
-            success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
-                                        SEGMENT_NODEDATABASE);
-
-        RECORD_CRITICALERROR(success ? meshtastic_CriticalErrorCode_FLASH_CORRUPTION_RECOVERABLE
-                                     : meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+        success = formatAndResave();
     }
 
+    return success;
+}
+
+bool NodeDB::formatAndResave()
+{
+    if (!powerHAL_isPowerLevelSafe()) {
+        LOG_ERROR("formatAndResave() on unsafe device power level");
+        return false;
+    }
+#ifdef MESHTASTIC_ENCRYPTED_STORAGE
+    // The format takes the DEK with it, and without it the resave below would land the keys in plaintext.
+    const bool lockdownWasActive = EncryptedStorage::isLockdownActive();
+#else
+    const bool lockdownWasActive = false;
+#endif
+    spiLock->lock();
+    const bool formatted = fsFormat();
+    spiLock->unlock();
+#ifdef ARCH_RP2040
+    // The five-segment resave below needs a budget of its own.
+    watchdog_update();
+#endif
+
+    // The format took every segment, not just the ones asked for, so all of them must land again.
+    bool success = false;
+    if (!formatted)
+        LOG_ERROR("Filesystem format failed");
+    else if (lockdownWasActive)
+        LOG_ERROR("Lockdown DEK formatted away, not resaving in plaintext");
+    else
+        success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
+                                    SEGMENT_NODEDATABASE);
+
+    RECORD_CRITICALERROR(success ? meshtastic_CriticalErrorCode_FLASH_CORRUPTION_RECOVERABLE
+                                 : meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
     return success;
 }
 

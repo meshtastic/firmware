@@ -21,6 +21,7 @@
 #include <nrfx_wdt.h>
 #include <stdio.h>
 // #include <Adafruit_USBD_Device.h>
+#include "FSCommon.h"
 #include "HardwareRNG.h"
 #include "NodeDB.h"
 #include "Power.h"
@@ -363,6 +364,30 @@ inline void reportLittleFSCorruptionOnce()
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
     }
 }
+
+// Format and write the settings back from RAM, so they survive instead of resetting to defaults. At boot this runs
+// after NodeDB has loaded whatever was still readable.
+inline void repairLittleFSIfCorrupt()
+{
+    if (!fsCorruptionReported() || !nodeDB)
+        return;
+    // Same backoff as lfs_assert(): flash that breaks again this soon is not worth the wear of another format.
+    if (formatted_this_boot && Throttle::isWithinTimespanMs(last_format_ms, MULTIPLE_CORRUPTION_DELAY_MILLIS)) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            LOG_ERROR("LittleFS corrupt again since the last format, not formatting");
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+        }
+        return;
+    }
+    LOG_WARN("LittleFS corruption detected, formatting and resaving settings");
+    // unset-sentinel-ok: formatted_this_boot carries the armed state, so 0 is a legal stamp
+    last_format_ms = Time::getMillis();
+    formatted_this_boot = true;
+    if (nodeDB->formatAndResave())
+        LOG_INFO("LittleFS format complete; settings resaved");
+}
 } // namespace
 
 void preFSBegin()
@@ -424,7 +449,8 @@ extern "C" void lfs_corrupt_dir_pair(uint32_t pair0, uint32_t pair1)
     // Pair 0/1 holds the superblock. A blank or damaged one fails the mount, and InternalFS.begin() formats then.
     if (pair0 <= 1 && pair1 <= 1)
         return;
-    lfs_assert("corrupted dir pair");
+    // LittleFS holds its lock here, so formatting now would deadlock (#5896). repairLittleFSIfCorrupt() formats.
+    fsReportCorruption();
 }
 
 // Defined by the core's InternalFileSystem, completes a pending sd_flash_write()
@@ -468,7 +494,8 @@ void nrf52Loop()
     nrfx_wdt_channel_feed(&nrfx_wdt, nrfx_wdt_channel_id_nrf52_main);
 
     checkSDEvents();
-    reportLittleFSCorruptionOnce();
+    reportLittleFSCorruptionOnce(); // First, so its once-only latch sees only a format from before this loop
+    repairLittleFSIfCorrupt();
 
     variant_nrf52LoopHook(); // Optional variant hook called each nrf52Loop();
 }

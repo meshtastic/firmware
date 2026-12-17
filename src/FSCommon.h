@@ -57,6 +57,10 @@ size_t fsUsedBytes();
 void fsInit();
 bool renameFile(const char *pathFrom, const char *pathTo);
 bool fsFormat();
+// Damage the filesystem cannot repair itself, such as a corrupt LittleFS directory pair on nRF52. It is reported
+// from inside the filesystem, which holds its own lock there, so the repair runs later. fsFormat() clears it.
+void fsReportCorruption();
+bool fsCorruptionReported();
 std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, size_t maxCount = 64, bool *wasLimited = nullptr);
 void listDir(const char *dirname, uint8_t levels, bool del = false);
 void rmDir(const char *dirname);
