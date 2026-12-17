@@ -221,7 +221,9 @@ static void onNetworkConnected()
             // Defaults
             int serverPort = 514;
             const char *serverAddr = config.network.rsyslog_server;
-            String server = String(serverAddr);
+            // Syslog keeps this pointer for every later send, so the host:port copy must outlive this function
+            static String server;
+            server = String(serverAddr);
             int delimIndex = server.indexOf(':');
             if (delimIndex > 0) {
                 String port = server.substring(delimIndex + 1, server.length());
