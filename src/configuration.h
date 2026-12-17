@@ -807,5 +807,19 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #endif // MESHTASTIC_LOCKDOWN
 
+// FCC 15.247(a)(2) digital-modulation build: the region table holds only US, offering only the 500 kHz presets.
+#if defined(USERPREFS_LORA_US_DTS_ONLY) && USERPREFS_LORA_US_DTS_ONLY
+#define LORA_US_DTS_ONLY 1
+#define LORA_US_DTS_MIN_BW_KHZ 500.0f
+#ifndef USERPREFS_CONFIG_LORA_REGION
+#define USERPREFS_CONFIG_LORA_REGION meshtastic_Config_LoRaConfig_RegionCode_US
+#endif
+#ifndef USERPREFS_LORACONFIG_MODEM_PRESET
+#define USERPREFS_LORACONFIG_MODEM_PRESET meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO
+#endif
+#else
+#define LORA_US_DTS_ONLY 0
+#endif
+
 #include "DebugConfiguration.h"
 #include "RF95Configuration.h"

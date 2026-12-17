@@ -115,6 +115,27 @@ Observable<uint32_t> RadioInterface::loraRxPacketObservable;
      override_slot,                                                                                                              \
      #name}
 
+#if LORA_US_DTS_ONLY
+// Only presets whose 6 dB bandwidth meets the 500 kHz DTS minimum. UNSET shares the profile so no
+// other preset is even "known" to this build.
+static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_US_DTS[] = {PRESET(SHORT_TURBO), PRESET(MEDIUM_TURBO),
+                                                                          PRESET(LONG_TURBO), MODEM_PRESET_END};
+const RegionProfile PROFILE_US_DTS = {PRESETS_US_DTS, 0, 0, true, false, 0, 1, 1};
+
+static constexpr bool isUsDtsPreset(meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    return preset == PRESET(SHORT_TURBO) || preset == PRESET(MEDIUM_TURBO) || preset == PRESET(LONG_TURBO);
+}
+static_assert(USERPREFS_CONFIG_LORA_REGION == meshtastic_Config_LoRaConfig_RegionCode_US,
+              "USERPREFS_LORA_US_DTS_ONLY requires USERPREFS_CONFIG_LORA_REGION to be US (or unset)");
+static_assert(isUsDtsPreset(USERPREFS_LORACONFIG_MODEM_PRESET),
+              "USERPREFS_LORA_US_DTS_ONLY requires USERPREFS_LORACONFIG_MODEM_PRESET to be a 500 kHz preset");
+
+const RegionInfo regions[] = {
+    RDEF(US, 902.0f, 928.0f, 100, 30, false, false, PROFILE_US_DTS, USERPREFS_LORACONFIG_MODEM_PRESET, 0),
+    RDEF(UNSET, 902.0f, 928.0f, 100, 30, false, false, PROFILE_US_DTS, USERPREFS_LORACONFIG_MODEM_PRESET, 0),
+};
+#else
 const RegionInfo regions[] = {
     /*
         https://link.springer.com/content/pdf/bbm%3A978-1-4842-4357-2%2F1.pdf
@@ -362,6 +383,7 @@ const RegionInfo regions[] = {
     RDEF(UNSET, 902.0f, 928.0f, 100, 30, false, false, PROFILE_UNDEF, PRESET(LONG_FAST), 0),
 
 };
+#endif
 
 const RegionInfo *myRegion;
 bool RadioInterface::uses_default_frequency_slot = true;
@@ -1363,6 +1385,19 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
     } else {
         // Clamp at the source so numFreqSlots below can never be 0 (bandwidth 0 is reachable from a crafted set_config)
         check_bw = clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
+#if LORA_US_DTS_ONLY
+        if (check_bw < LORA_US_DTS_MIN_BW_KHZ) {
+            snprintf(err_string, sizeof(err_string), "Bandwidth %.0fkHz below %.0fkHz DTS minimum", check_bw,
+                     LORA_US_DTS_MIN_BW_KHZ);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
+            if (!clamp)
+                return false;
+            loraConfig.bandwidth = bwKHzToCode(modemPresetToBwKHz(newRegion->getDefaultPreset(), newRegion->wideLora));
+            check_bw = bwCodeToKHz(loraConfig.bandwidth);
+        }
+#endif
     }
 
     // Calculate width of slots (aka channels) based on bandwidth and any spacing or padding required by the region:
@@ -1394,6 +1429,24 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
         DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
     // After any clamp above, so this is the count applyModemConfig() tunes against
     const uint32_t numFreqSlots = frequencySlotCount(loraConfig);
+
+#if LORA_US_DTS_ONLY
+    // Stock firmware trusts an override; a DTS build must keep the whole occupied channel inside the band.
+    if (loraConfig.override_frequency != 0) {
+        const float tunedMHz = loraConfig.override_frequency + loraConfig.frequency_offset;
+        const float halfBwMHz = check_bw / 2000;
+        if (tunedMHz - halfBwMHz < newRegion->freqStart || tunedMHz + halfBwMHz > newRegion->freqEnd) {
+            snprintf(err_string, sizeof(err_string), "Frequency %.3f puts %.0fkHz outside %s %.1f-%.1f", tunedMHz, check_bw,
+                     newRegion->name, newRegion->freqStart, newRegion->freqEnd);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION);
+            if (!clamp)
+                return false;
+            loraConfig.override_frequency = 0;
+        }
+    }
+#endif
 
     if (loraConfig.override_frequency == 0) {
         // Unpinned, or pinned to the slot the region rule derives anyway
