@@ -49,7 +49,8 @@ class FileTelemetryStore : public TelemetryStore<T>
     FsT &fs;
     const char *path;
     Header hdr = {};
-    bool usable = false;
+    bool usable = false;   // readable: its readings stay available, also to a RAM fallback
+    bool writable = false; // takes new readings and marks
 
     // Derived from the records on open, never persisted: a header committed per push could not
     // roll back a push that overwrote the oldest slot.
@@ -63,6 +64,16 @@ class FileTelemetryStore : public TelemetryStore<T>
     {
         concurrency::LockGuard g(spiLock);
         return fs.exists(path);
+    }
+
+    bool canOpen()
+    {
+        concurrency::LockGuard g(spiLock);
+        auto f = fs.open(path, FILE_O_READ);
+        if (!f)
+            return false;
+        f.close();
+        return true;
     }
 
     uint32_t fileSize()
@@ -79,6 +90,11 @@ class FileTelemetryStore : public TelemetryStore<T>
     bool readSlot(uint16_t slot, Record &r)
     {
         concurrency::LockGuard g(spiLock);
+        return readSlotLocked(slot, r);
+    }
+
+    bool readSlotLocked(uint16_t slot, Record &r)
+    {
         auto f = fs.open(path, FILE_O_READ);
         if (!f)
             return false;
@@ -95,9 +111,13 @@ class FileTelemetryStore : public TelemetryStore<T>
         if (!f)
             return false;
         f.seek(offsetOf(slot));
-        const bool ok = f.write((const uint8_t *)&r, sizeof(r)) == sizeof(r);
+        bool ok = f.write((const uint8_t *)&r, sizeof(r)) == sizeof(r);
         f.flush();
         f.close();
+        // Some backends (nRF52 LittleFS) report the bytes written and drop a failed commit in flush() and close():
+        // a record is stored once it reads back
+        Record back = {};
+        ok = ok && readSlotLocked(slot, back) && back.seq == r.seq && back.seqEnd == r.seqEnd;
         return ok;
     }
 
@@ -145,9 +165,12 @@ class FileTelemetryStore : public TelemetryStore<T>
     }
 
     /// Rebuild ring order from the records themselves; the oldest is the lowest sequence present.
+    /// A torn slot between valid ones stays inside the span, unreadable through at(), so indices keep matching slots
     void scanSlots()
     {
         uint32_t oldestSeq = UINT32_MAX;
+        uint16_t newest = 0;
+        bool any = false;
         head = count = 0;
         lastSeq = 0;
 
@@ -156,14 +179,18 @@ class FileTelemetryStore : public TelemetryStore<T>
             if (!readSlot(i, r) || !recordValid(r))
                 continue; // empty, or torn mid-write
 
-            count++;
-            if (r.seq > lastSeq)
+            any = true;
+            if (r.seq > lastSeq) {
                 lastSeq = r.seq;
+                newest = i;
+            }
             if (r.seq < oldestSeq) {
                 oldestSeq = r.seq;
                 head = i;
             }
         }
+        if (any)
+            count = (newest + hdr.slots - head) % hdr.slots + 1;
     }
 
   public:
@@ -173,12 +200,18 @@ class FileTelemetryStore : public TelemetryStore<T>
         if (slots == 0)
             return;
 
+        // There but unreadable is an I/O error, not a layout change: keep the file and let the caller use RAM
+        if (fileExists() && !canOpen()) {
+            LOG_ERROR("Telemetry store: cannot open %s", path);
+            return;
+        }
+
         // A different payload layout or ring size cannot be read back - start over.
         if (!fileExists() || !readHeader() || hdr.magic != MAGIC || hdr.version != VERSION || hdr.recordSize != sizeof(Record) ||
             hdr.slots != slots) {
             if (fileExists())
                 LOG_INFO("Telemetry store: %s has a different layout, recreating", path);
-            usable = create(slots);
+            usable = writable = create(slots);
             return;
         }
 
@@ -186,11 +219,11 @@ class FileTelemetryStore : public TelemetryStore<T>
         // and readSlot() would run off the end
         if (fileSize() < offsetOf(slots)) {
             LOG_WARN("Telemetry store: %s is short of its geometry, recreating", path);
-            usable = create(slots);
+            usable = writable = create(slots);
             return;
         }
 
-        usable = true;
+        usable = writable = true;
         scanSlots();
         LOG_INFO("Telemetry store: %s reopened, %u/%u readings", path, (unsigned)count, (unsigned)hdr.slots);
     }
@@ -200,7 +233,7 @@ class FileTelemetryStore : public TelemetryStore<T>
 
     bool push(const T &metrics, uint32_t time, uint32_t deltaSecs = 0) override
     {
-        if (!usable || hdr.slots == 0)
+        if (!writable || hdr.slots == 0)
             return false;
 
         Record r = {};
@@ -217,7 +250,7 @@ class FileTelemetryStore : public TelemetryStore<T>
             if (writeSlot(slot, blank))
                 scanSlots(); // that slot is gone, the rest of the ring is still good
             else
-                usable = false;
+                writable = false; // what it holds can still be read
             LOG_WARN("Telemetry store: %s slot %u write failed", path, (unsigned)slot);
             return false;
         }
@@ -234,8 +267,8 @@ class FileTelemetryStore : public TelemetryStore<T>
     }
 
     uint16_t size() const override { return usable ? count : 0; }
-    uint16_t capacity() const override { return usable ? hdr.slots : 0; }
-    bool persistent() const override { return usable; }
+    uint16_t capacity() const override { return writable ? hdr.slots : 0; }
+    bool persistent() const override { return writable; }
 
     bool at(uint16_t i, TelemetryReading<T> &out) override
     {
@@ -257,7 +290,7 @@ class FileTelemetryStore : public TelemetryStore<T>
     void markPublished(uint16_t i, TelemetryPublishChannel ch) override
     {
         TelemetryReading<T> r;
-        if (!at(i, r) || (r.publishedMask & ch))
+        if (!writable || !at(i, r) || (r.publishedMask & ch))
             return; // already marked: skip the write rather than rewrite the same byte
 
         const uint8_t mask = r.publishedMask | ch;
@@ -277,6 +310,8 @@ class FileTelemetryStore : public TelemetryStore<T>
 
     void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch) override
     {
+        if (!writable)
+            return;
         concurrency::LockGuard g(spiLock);
         auto f = fs.open(path, TELEMETRY_STORE_O_RW);
         if (!f)
@@ -301,8 +336,8 @@ class FileTelemetryStore : public TelemetryStore<T>
             LOG_WARN("Telemetry store: %s mask write failed, some readings may resend", path);
     }
 
-    /// False if the file could not be created or reopened; caller should fall back to RAM
-    bool isUsable() const { return usable; }
+    /// False if the file could not be created or reopened for writing; caller should fall back to RAM
+    bool isUsable() const { return writable; }
 
     /// Bytes of file ahead of slot 0, so a test can reach the records without restating the layout
     static constexpr uint32_t headerBytes() { return sizeof(Header); }

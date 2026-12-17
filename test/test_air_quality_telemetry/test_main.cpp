@@ -275,6 +275,44 @@ static void test_store_fileRejectsTornRecord()
     TEST_ASSERT_EQUAL_UINT32(1060U, r.time);
 }
 
+// A torn slot between valid ones keeps its index, so the newest stays last and the next push fills a free slot
+static void test_store_fileKeepsIndicesPastTornMiddleSlot()
+{
+    freshStoreFile();
+    constexpr uint32_t HEADER_BYTES = FileTelemetryStore<uint32_t>::headerBytes();
+    constexpr uint16_t SLOTS = 6;
+    {
+        FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
+        for (uint32_t v : {11U, 22U, 33U, 44U})
+            TEST_ASSERT_TRUE(s.push(v, 1000U + v));
+    }
+
+    File f = FSCom.open(STORE_PATH, FILE_O_READ);
+    TEST_ASSERT_TRUE(f);
+    const uint32_t recordBytes = (f.size() - HEADER_BYTES) / SLOTS;
+    f.close();
+
+    File w = FSCom.open(STORE_PATH, "r+");
+    TEST_ASSERT_TRUE(w);
+    w.seek(HEADER_BYTES + 2 * recordBytes - 4); // seqEnd of the second slot
+    const uint8_t garbage[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    TEST_ASSERT_EQUAL_INT(sizeof(garbage), w.write(garbage, sizeof(garbage)));
+    w.close();
+
+    FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
+    TelemetryReading<uint32_t> r;
+    TEST_ASSERT_EQUAL_UINT16(4, s.size());
+    TEST_ASSERT_FALSE(s.at(1, r));
+    TEST_ASSERT_TRUE(s.at(3, r));
+    TEST_ASSERT_EQUAL_UINT32(44U, r.metrics);
+
+    TEST_ASSERT_TRUE(s.push(55U, 1055U));
+    TEST_ASSERT_TRUE(s.at(3, r));
+    TEST_ASSERT_EQUAL_UINT32(44U, r.metrics); // not overwritten
+    TEST_ASSERT_TRUE(s.at(4, r));
+    TEST_ASSERT_EQUAL_UINT32(55U, r.metrics);
+}
+
 // Preallocated at creation, so a full store costs the same as an empty one and cannot fill the
 // filesystem later.
 static void test_store_fileDoesNotGrowWithUse()
@@ -327,6 +365,7 @@ void setup()
     RUN_TEST(test_store_fileRebuiltWhenTruncated);
     RUN_TEST(test_store_fileKeepsOrderAcrossReopenWhenFull);
     RUN_TEST(test_store_fileRejectsTornRecord);
+    RUN_TEST(test_store_fileKeepsIndicesPastTornMiddleSlot);
     RUN_TEST(test_store_fileWithoutCapacityStoresNothing);
     RUN_TEST(test_store_fileDoesNotGrowWithUse);
 #endif
