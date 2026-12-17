@@ -426,10 +426,9 @@ void NRF52Bluetooth::setup()
             // Set directly rather than with Bluefruit's setPIN(), which also turns off LE Secure Connections
             ble_opt_t opt = {};
             opt.gap_opt.passkey.p_passkey = reinterpret_cast<const uint8_t *>(pinString);
-            // The Pair QR offers this PIN only if the SoftDevice took it.
+            // The Pair QR offers this PIN only if the SoftDevice took it; one over six digits is refused here.
             fixedPin = config.bluetooth.fixed_pin;
-            fixedPinActive =
-                strlen(pinString) == BLE_GAP_PASSKEY_LEN && sd_ble_opt_set(BLE_GAP_OPT_PASSKEY, &opt) == NRF_SUCCESS;
+            fixedPinActive = strlen(pinString) == BLE_GAP_PASSKEY_LEN && sd_ble_opt_set(BLE_GAP_OPT_PASSKEY, &opt) == NRF_SUCCESS;
             if (!fixedPinActive)
                 LOG_ERROR("Bluetooth pin '%s' not set; each pairing gets a random passkey", pinString);
         } else {
