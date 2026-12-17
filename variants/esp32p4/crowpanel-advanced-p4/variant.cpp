@@ -18,17 +18,23 @@ bool stc8_battery_info_get(Stc8BatteryInfo *info)
 {
     if (!info)
         return false;
-    // The STC8 serves the battery info as sequential registers starting at
-    // STC8_REG_ADDR_BATTERY. Read one byte at a time (write the register
-    // address, then repeated-start read), mirroring the Waveshare demo's
-    // i2c_read_reg / stc8_battery_info_get.
-    uint8_t raw[sizeof(Stc8BatteryInfo)];
-    for (size_t i = 0; i < 11; i++) { // note: sizeof(raw) is 12 due to padding, but we should read only 11 bytes
+
+    // Probe presence with a standard STOP transaction before using repeated-start
+    Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
+    if (Wire.endTransmission(true) != 0) {
+        return false;
+    }
+
+    uint8_t raw[11];
+    for (size_t i = 0; i < 11; i++) {
         Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
         Wire.write(STC8_REG_ADDR_BATTERY + i);
-        Wire.endTransmission(false); // repeated start, keep the register pointer
-        if (Wire.requestFrom((int)STC8_I2C_SLAVE_DEV_ADDR, 1) != 1)
+        if (Wire.endTransmission(false) != 0 || Wire.requestFrom((int)STC8_I2C_SLAVE_DEV_ADDR, 1) != 1) {
+            // Reset nonStop/bus state if repeated-start fails mid-transfer
+            Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
+            Wire.endTransmission(true);
             return false;
+        }
         raw[i] = Wire.read();
     }
     info->adc_voltage = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
@@ -39,6 +45,11 @@ bool stc8_battery_info_get(Stc8BatteryInfo *info)
     return true;
 }
 #endif
+
+void earlyInitVariant()
+{
+    delay(50); // wait until STC8 IO expander is up
+}
 
 extern "C" void initVariant(void)
 {
