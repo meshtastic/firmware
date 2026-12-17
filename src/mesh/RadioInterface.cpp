@@ -864,8 +864,9 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * timing.slotMsec +
-           timing.processingMsec;
+    const auto contentionSlots = pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2));
+    // Both the original transmission and the ACK wait for the backend's minimum delay.
+    return 2 * (packetAirtime + timing.minDelayMsec) + contentionSlots * timing.slotMsec + timing.processingMsec;
 }
 
 /** The delay to use when we want to send something */

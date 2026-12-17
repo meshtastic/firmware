@@ -1097,28 +1097,35 @@ static void test_earlyRelay_otherRolesUnchanged()
 class FastTestRadio : public TestableRadioInterface
 {
   public:
-    RadioTiming getRadioTiming() const override { return {1, 1000, 10}; }
+    RadioTiming getRadioTiming() const override { return {1, 1000, minDelayMsec}; }
     void applyModemConfig() override { configCalls++; }
+    uint32_t minDelayMsec = 10;
     unsigned configCalls = 0;
 };
 
+// Unity can jump past local destructors on failure. Release registered observers and threads in tearDown.
+static FastTestRadio *fastRadio;
+static AirTime *idleAirTime;
+static AirTime *previousAirTime;
+
 static void test_radio_backend_timing_and_configuration()
 {
-    FastTestRadio fast;
-    RadioInterface &radio = fast;
+    fastRadio = new FastTestRadio();
+    RadioInterface &radio = *fastRadio;
     TEST_ASSERT_TRUE(radio.init());
     TEST_ASSERT_TRUE(radio.reconfigure());
-    TEST_ASSERT_EQUAL_UINT32(2, fast.configCalls);
+    TEST_ASSERT_EQUAL_UINT32(2, fastRadio->configCalls);
 
     meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
     packet.rx_snr = -20;
-    AirTime idle;
-    auto *previous = airTime;
-    airTime = &idle;
+    previousAirTime = airTime;
+    airTime = idleAirTime = new AirTime();
     const auto retry = radio.getRetransmissionMsec(&packet);
     const auto initial = radio.getTxDelayMsec();
     const auto legacyRetry = testRadio->getRetransmissionMsec(&packet);
-    airTime = previous;
+    fastRadio->minDelayMsec = 10000;
+    const auto slowRetry = radio.getRetransmissionMsec(&packet);
+    fastRadio->minDelayMsec = 10;
 
     const auto role = config.device.role;
     config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
@@ -1130,7 +1137,8 @@ static void test_radio_backend_timing_and_configuration()
     // Zero fixture airtime, idle CW=3, 8 + 16 + 32 contention slots. Default SF9/BW125 gives 26 ms.
     TEST_ASSERT_EQUAL_UINT32(4500 + 56 * 26, legacyRetry);
     TEST_ASSERT_EQUAL_UINT32(24 * 26, testRadio->getTxDelayMsecWeightedWorst(-20));
-    TEST_ASSERT_EQUAL_UINT32(1056, retry);
+    TEST_ASSERT_EQUAL_UINT32(1056 + 2 * 10, retry);
+    TEST_ASSERT_EQUAL_UINT32(1056 + 2 * 10000, slowRetry);
     TEST_ASSERT_TRUE(initial >= 10 && initial < 18);
     TEST_ASSERT_TRUE(early >= 10 && early < 16);
     TEST_ASSERT_TRUE(late >= 26 && late < 34);
@@ -1150,6 +1158,13 @@ void setUp(void)
 }
 void tearDown(void)
 {
+    delete fastRadio;
+    fastRadio = nullptr;
+    if (idleAirTime) {
+        airTime = previousAirTime;
+        delete idleAirTime;
+        idleAirTime = nullptr;
+    }
     delete testRadio;
     testRadio = nullptr;
     service = nullptr;
