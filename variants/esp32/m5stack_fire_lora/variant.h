@@ -6,15 +6,17 @@
 #define I2C_SDA 21
 #define I2C_SCL 22
 
-#define BUTTON_NEED_PULLUP
-#define BUTTON_PIN 38 // Button B (middle): next frame / select
-
-#define ALT_BUTTON_PIN 39   // Button A (left): previous frame
-#define ALT_BUTTON_ACTIVE_LOW true
-#define ALT_BUTTON_ACTIVE_PULLUP true
-#define CANCEL_BUTTON_PIN 37 // Button C (right): cancel / screen off
-#define CANCEL_BUTTON_ACTIVE_LOW true
-#define CANCEL_BUTTON_ACTIVE_PULLUP true
+// Buttons: A (left) = G39, B (middle) = G38, C (right) = G37.
+// Use the two-way rocker input driver so the 3 buttons behave as expected:
+//   left  = up / previous frame   (INPUT_BROKER_ALT_PRESS)
+//   middle short = select/validate, long = SELECT_LONG
+//   right = down / next frame     (INPUT_BROKER_USER_PRESS)
+#define INPUTDRIVER_TWO_WAY_ROCKER
+#define INPUTDRIVER_ENCODER_TYPE 2
+#define INPUTDRIVER_TWO_WAY_ROCKER_LEFT 39
+#define INPUTDRIVER_TWO_WAY_ROCKER_RIGHT 37
+#define INPUTDRIVER_TWO_WAY_ROCKER_BTN 38
+#define UPDOWN_LONG_PRESS_REPEAT_INTERVAL 150
 
 #define PIN_BUZZER 25
 
