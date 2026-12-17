@@ -11,6 +11,8 @@
  *  - the broadcast stops being cc'd to the phone, so the node's own app keeps the old status
  *  - a cleared status is never broadcast, so other nodes keep showing the old one
  *  - re-saving an unchanged status triggers a needless broadcast
+ *  - a refused send (duty cycle, no interface) drops the change, so a clear is never sent
+ *  - a save from the nRF52 BLE callback during a broadcast is lost for 12 h
  */
 
 #include "TestUtil.h"
@@ -33,6 +35,7 @@
 #include "support/AdminModuleTestShim.h"
 #include "support/MockMeshService.h"
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <pb_decode.h>
 #include <vector>
@@ -57,6 +60,13 @@ class MockRouter : public Router
   public:
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
+        if (onSend)
+            onSend();
+        if (nextResult != ERRNO_OK) {
+            // Router::send() frees the packet when it refuses it (e.g. over the duty-cycle limit)
+            packetPool.release(p);
+            return nextResult;
+        }
         sentPackets.push_back(*p);
         held.push_back(p);
         return ERRNO_OK;
@@ -71,6 +81,9 @@ class MockRouter : public Router
 
     std::vector<meshtastic_MeshPacket> sentPackets;
     std::vector<meshtastic_MeshPacket *> held;
+    ErrorCode nextResult = ERRNO_OK;
+    // Runs inside send(), standing in for a BLE write that lands while runOnce() is still on the stack
+    std::function<void()> onSend;
 };
 
 // Router::sendLocal() NAKs a broadcast when no interface is attached, so attach one that never transmits.
@@ -239,6 +252,63 @@ static void test_StatusMessage_adminUnchanged_doesNotReschedule(void)
     TEST_ASSERT_EQUAL_UINT32(bootInterval, module.threadInterval());
 }
 
+/**
+ * When the mesh refuses the broadcast (over the duty-cycle limit, or no radio interface), a clear must
+ * stay pending and be retried; it is the only time an empty status is ever sent, and the 12 h periodic
+ * run stays silent for an unset status. The phone gets no copy of a refused send, so the retry is also
+ * what finally updates it.
+ * Killed by: clearing the pending flag before the send is accepted (second run sends nothing); ignoring
+ * the send result (first run returns the 12 h interval).
+ */
+static void test_StatusMessage_refusedClear_staysPendingAndRetries(void)
+{
+    resetConfig("Old status");
+    StatusMessageModuleTestShim module;
+    statusMessageModule = &module;
+
+    adminSetStatus("");
+    mockRouter->nextResult = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
+    TEST_ASSERT_EQUAL_INT32(StatusMessageModule::kSendRetryMs, module.runOnce());
+    TEST_ASSERT_EQUAL(0, mockRouter->sentPackets.size());
+    TEST_ASSERT_NULL_MESSAGE(mockSvc->getForPhone(), "a refused send must not reach the phone");
+
+    mockRouter->nextResult = ERRNO_OK;
+    TEST_ASSERT_EQUAL_INT32(StatusMessageModule::kBroadcastIntervalMs, module.runOnce());
+    TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_STRING("", decodeStatus(mockRouter->sentPackets[0]).status);
+}
+
+/**
+ * On nRF52 a BLE write runs AdminModule in the BLE callback, so a status save can land while runOnce()
+ * is mid-broadcast. That save's reschedule() must survive: run() applies runOnce()'s return value, so
+ * returning the 12 h interval would overwrite the save's 30 s deadline, and the newer status would wait
+ * up to 12 h.
+ * Killed by: returning the 12 h interval unconditionally; clearing the pending flag after the send
+ * instead of before reading the config.
+ */
+static void test_StatusMessage_saveDuringBroadcast_staysScheduled(void)
+{
+    resetConfig(nullptr);
+    StatusMessageModuleTestShim module;
+    statusMessageModule = &module;
+
+    adminSetStatus("First");
+    bool saved = false;
+    mockRouter->onSend = [&saved] {
+        if (saved)
+            return;
+        saved = true;
+        adminSetStatus("Second");
+    };
+    TEST_ASSERT_EQUAL_INT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.runOnce());
+    TEST_ASSERT_EQUAL_STRING("First", decodeStatus(mockRouter->sentPackets[0]).status);
+
+    module.runOnce();
+    mockRouter->onSend = nullptr;
+    TEST_ASSERT_EQUAL(2, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_STRING("Second", decodeStatus(mockRouter->sentPackets[1]).status);
+}
+
 STATUS_TEST_ENTRY void setup()
 {
     delay(10);
@@ -247,6 +317,8 @@ STATUS_TEST_ENTRY void setup()
     RUN_TEST(test_StatusMessage_adminChange_broadcastsSoonToMeshAndPhone);
     RUN_TEST(test_StatusMessage_adminClear_broadcastsEmptyStatusOnce);
     RUN_TEST(test_StatusMessage_adminUnchanged_doesNotReschedule);
+    RUN_TEST(test_StatusMessage_refusedClear_staysPendingAndRetries);
+    RUN_TEST(test_StatusMessage_saveDuringBroadcast_staysScheduled);
     exit(UNITY_END());
 }
 

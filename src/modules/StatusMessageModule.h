@@ -17,7 +17,7 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
         if (moduleConfig.has_statusmessage && moduleConfig.statusmessage.node_status[0] != '\0') {
             this->setInterval(2 * 60 * 1000);
         } else {
-            this->setInterval(1000 * 12 * 60 * 60);
+            this->setInterval(kBroadcastIntervalMs);
         }
         // TODO: If we have a string, set the initial delay (15 minutes maybe)
     }
@@ -28,7 +28,14 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
      * A cleared status is broadcast once too, so other nodes drop the old one. */
     void reschedule();
 
+    static constexpr int32_t kBroadcastIntervalMs = 1000 * 12 * 60 * 60;
+    // Retry for a change whose send was refused; the TX air-util budget is a rolling hour
+    static constexpr int32_t kSendRetryMs = 5 * 60 * 1000;
+
   private:
+    // Returns whether the broadcast was handed to the mesh
+    bool sendStatus(bool hasStatus);
+
     bool broadcastPending = false;
 
   protected:
