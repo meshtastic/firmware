@@ -19,8 +19,11 @@
 #include "detect/ScanI2CTwoWire.h"
 // SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32 (tiny flash)
 // nor without batching.
-#if !defined(AIR_QUALITY_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32) && !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+#if !defined(AIR_QUALITY_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
 #define AIR_QUALITY_TELEMETRY_HISTORY_PATH "/prefs/aq_history.bin"
+#endif
+#if MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+#undef AIR_QUALITY_TELEMETRY_HISTORY_PATH
 #endif
 #ifdef AIR_QUALITY_TELEMETRY_HISTORY_PATH
 #include "FileTelemetryStore.h"

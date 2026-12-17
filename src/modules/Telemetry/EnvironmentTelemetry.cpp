@@ -165,8 +165,11 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
 #include "Sensor/AddI2CSensorTemplate.h"
 // SENSOR role keeps its readings in a file, so a batch survives reboot and deep sleep. Not on STM32 (tiny flash)
 // nor without batching.
-#if !defined(ENVIRONMENT_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32) && !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+#if !defined(ENVIRONMENT_TELEMETRY_HISTORY_PATH) && defined(FSCom) && !defined(ARCH_STM32)
 #define ENVIRONMENT_TELEMETRY_HISTORY_PATH "/prefs/env_history.bin"
+#endif
+#if MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+#undef ENVIRONMENT_TELEMETRY_HISTORY_PATH
 #endif
 #ifdef ENVIRONMENT_TELEMETRY_HISTORY_PATH
 #include "FileTelemetryStore.h"
