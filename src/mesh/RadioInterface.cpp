@@ -48,9 +48,8 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_STD[] = {
 
 // The GFSK presets need an SX126x (applyModemConfig() refuses them on other chips)
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_EU_868[] = {
-    PRESET(LONG_FAST),     PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST),
-    PRESET(SHORT_SLOW),    PRESET(SHORT_FAST), PRESET(LONG_MODERATE), PRESET(GFSK_TURBO),
-    PRESET(GFSK_FAST),     PRESET(GFSK_MEDIUM), PRESET(GFSK_LONG),   MODEM_PRESET_END};
+    PRESET(LONG_FAST),     PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST), PRESET(SHORT_SLOW), PRESET(SHORT_FAST),
+    PRESET(LONG_MODERATE), PRESET(GFSK_TURBO), PRESET(GFSK_FAST),   PRESET(GFSK_MEDIUM), PRESET(GFSK_LONG),  MODEM_PRESET_END};
 
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_UNDEF[] = {PRESET(LONG_FAST), MODEM_PRESET_END};
 
@@ -63,10 +62,10 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_TINY[] = {PRESET(T
 
 // LORA_24: the standard LoRa presets plus the SX128x FLRC/GFSK ones (applyModemConfig() refuses those on other chips)
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_24[] = {
-    PRESET(LONG_FAST),     PRESET(LONG_SLOW),   PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST),  PRESET(SHORT_SLOW),  PRESET(SHORT_FAST),
-    PRESET(LONG_MODERATE), PRESET(SHORT_TURBO), PRESET(LONG_TURBO),  PRESET(MEDIUM_TURBO), PRESET(FLRC_TURBO),  PRESET(FLRC_FAST),
-    PRESET(FLRC_MEDIUM),   PRESET(FLRC_LONG),   PRESET(GFSK_TURBO),  PRESET(GFSK_FAST),    PRESET(GFSK_MEDIUM), PRESET(GFSK_LONG),
-    MODEM_PRESET_END};
+    PRESET(LONG_FAST),  PRESET(LONG_SLOW),     PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST), PRESET(SHORT_SLOW),
+    PRESET(SHORT_FAST), PRESET(LONG_MODERATE), PRESET(SHORT_TURBO), PRESET(LONG_TURBO),  PRESET(MEDIUM_TURBO),
+    PRESET(FLRC_TURBO), PRESET(FLRC_FAST),     PRESET(FLRC_MEDIUM), PRESET(FLRC_LONG),   PRESET(GFSK_TURBO),
+    PRESET(GFSK_FAST),  PRESET(GFSK_MEDIUM),   PRESET(GFSK_LONG),   MODEM_PRESET_END};
 
 // The EU_868/EU_866/EU_N_868 trio share the 868 band but own mutually exclusive preset
 // profiles. Selecting a preset locked to a sibling swaps the region to that sibling (see
@@ -101,7 +100,7 @@ static bool isSwappableEuRegion(meshtastic_Config_LoRaConfig_RegionCode code)
 const RegionProfile PROFILE_STD = {PRESETS_STD, 0, 0, true, false, 0, 1, 1};
 const RegionProfile PROFILE_EU868 = {PRESETS_EU_868, 0, 0, false, false, 0, 1, 1};
 const RegionProfile PROFILE_24 = {PRESETS_24, 0, 0, true, false, 0, 1, 1};
-const RegionProfile PROFILE_UNDEF ={PRESETS_UNDEF, 0, 0, true, false, 0, 1, 1};
+const RegionProfile PROFILE_UNDEF = {PRESETS_UNDEF, 0, 0, true, false, 0, 1, 1};
 const RegionProfile PROFILE_LITE = {PRESETS_LITE, 0.4, 0.0375f, false, false, 0, 10, 10};
 const RegionProfile PROFILE_NARROW = {PRESETS_NARROW, 0, 0.0104f, true, false, 0, 1, 1};
 // Ham '20kHz' profile. 15.6kHz bandwidth coerced to 20kHz via padding.
@@ -939,7 +938,7 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
     //  high SNR = large CW size (Long Delay)
     //  low SNR = small CW size (Short Delay)
-    float snr = p->rx_snr;
+    float snr = getRelaySnr(p);
     const auto timing = getRadioTiming();
     uint32_t delay = timing.minDelayMsec;
     uint8_t CWsize = getCWsize(snr);
@@ -953,7 +952,7 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 
-    return delay + (isFastModem() ? FAST_MIN_TX_GAP_MSEC : 0); // as getTxDelayMsec(), for rebroadcasts
+    return delay;
 }
 
 // Node IDs and packet IDs are formatted as 0x%08x in logs, and !%08x in user-facing display.
@@ -1605,7 +1604,7 @@ void RadioInterface::applyModemConfig()
     }
     LOG_INFO("channel_num: %d", channel_num + 1);
     LOG_INFO("frequency: %f", getFreq());
-    LOG_INFO("Slot time: %u msec, preamble time: %u msec", slotTimeMsec, preambleTimeMsec);
+    LOG_INFO("Slot time: %u msec, preamble time: %u msec", getRadioTiming().slotMsec, preambleTimeMsec);
 } // end of applyModemConfig
 
 /** Slottime is the time to detect a transmission has started, consisting of:
@@ -1620,9 +1619,6 @@ uint8_t RadioInterface::getCadSymbolCount() const
 
 uint32_t RadioInterface::computeSlotTimeMsec()
 {
-    if (isFastModem())
-        return FAST_SLOT_TIME_MSEC;
-
     float sumPropagationTurnaroundMACTime = 0.2 + 0.4 + 7; // in milliseconds
     float symbolTime = pow_of_2(sf) / bw;                  // in milliseconds
 

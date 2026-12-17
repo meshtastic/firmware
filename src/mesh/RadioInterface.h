@@ -100,13 +100,8 @@ class RadioInterface
     uint8_t sf = 9;
     uint8_t cr = 5;
 
-    // FLRC/GFSK presets (SX128x). Declared before slotTimeMsec, whose initializer reads it.
+    // FLRC/GFSK presets (SX128x, SX126x). Their scheduling timing comes from RadioLibInterface::getRadioTiming().
     FastModemParams fastModem;
-    // Their packets last ~1 ms, so slots are bounded by MCU latency, not by a LoRa CAD
-    static constexpr uint32_t FAST_SLOT_TIME_MSEC = 1;
-    // A receiver must read each frame out before the next one overwrites the chip buffer
-    static constexpr uint32_t FAST_MIN_TX_GAP_MSEC = 10;
-    static constexpr uint32_t FAST_PROCESSING_TIME_MSEC = 1000;
     bool isFastModem() const { return fastModem.modulation != MODULATION_LORA; }
 
     // Fallback per-band counts for a driver that states nothing of its own. Every driver in the tree
@@ -264,6 +259,9 @@ class RadioInterface
 
     /** The worst-case SNR_based packet delay */
     [[nodiscard]] uint32_t getTxDelayMsecWeightedWorst(float snr);
+
+    /** SNR that weights a rebroadcast of p: its rx_snr, or an estimate where the modem measures none */
+    [[nodiscard]] virtual float getRelaySnr(const meshtastic_MeshPacket *p) const { return p->rx_snr; }
 
     /** Returns true if we should rebroadcast early like a ROUTER */
     [[nodiscard]] bool shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p);

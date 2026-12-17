@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FlrcFraming.h"
 #include "RadioLibInterface.h"
 
 /**
@@ -83,9 +84,7 @@ template <class T> class SX128xInterface : public RadioLibInterface
         return isFastModem() ? fastPacketTimeMsec(pl, received) : computePacketTime(lora, pl, received);
     }
 
-    float getRxSNR() override;
-
-    // FLRC frames carry at most 127 bytes, so FLRC packets get a 1-byte fragment header and are split when needed.
+    // FLRC frames carry at most 127 bytes, so FLRC packets get a fragment header and are split when needed.
     int16_t launchTransmit(size_t numbytes) override;
     uint32_t nextFrameDelayMsec() override;
     bool sendNextFrame() override;
@@ -103,8 +102,10 @@ template <class T> class SX128xInterface : public RadioLibInterface
     /** Set the CAD peak-to-noise threshold for the current sf/bw. Call after either changes. */
     void applyCadDetPeak();
 
+    /** While a split FLRC packet is part received, its gaps are not an idle channel */
+    bool awaitingFrames() override { return usesFragments() && rxFrags.expectingMore(millis()); }
+
   private:
-    static const uint8_t FLRC_MAX_FRAME = 127;
     // Bench: 16- and 24-bit FLRC preambles lost every packet at 650 kb/s CR 1/2; 32 bits worked at every rate and CR
     static const uint8_t FLRC_PREAMBLE_BITS = 32;
     static const uint8_t GFSK_PREAMBLE_BITS = 24;
@@ -112,22 +113,17 @@ template <class T> class SX128xInterface : public RadioLibInterface
     static const uint8_t FRAG_GAP_MSEC = 10;
 
     RadioModulation activeModulation = MODULATION_LORA; // modem currently programmed in the chip
-    uint8_t frameBuf[FLRC_MAX_FRAME];
+    uint8_t frameBuf[flrc::MAX_FRAME];
     size_t txFragLen = 0;
     uint8_t txFragCount = 0, txFragNext = 0, txFragTag = 0, txFragId = 0;
-    uint8_t rxFrag[MAX_LORA_PAYLOAD_LEN];
-    size_t rxFragLen = 0;
-    uint8_t rxFragTag = 0, rxFragCount = 0, rxFragNext = 0xFF, rxFragId = 0;
+    flrc::Reassembler rxFrags;
 
     /** begin() for the configured modem: LoRa, or the FLRC/GFSK preset in fastModem */
     int16_t beginModem();
     bool usesFragments() const { return fastModem.modulation == MODULATION_FLRC; }
-    size_t maxFrameLen() const { return usesFragments() ? FLRC_MAX_FRAME : MAX_LORA_PAYLOAD_LEN; }
-    // A whole packet takes a 1-byte header; each fragment of a split packet takes 2 (see launchTransmit())
-    static uint8_t fragmentCount(size_t len)
-    {
-        return len < FLRC_MAX_FRAME ? 1 : (len + FLRC_MAX_FRAME - 3) / (FLRC_MAX_FRAME - 2);
-    }
+    size_t maxFrameLen() const { return usesFragments() ? flrc::MAX_FRAME : MAX_LORA_PAYLOAD_LEN; }
+    /** How long after a fragment the next one may still arrive: the gap, one longest frame, and the gap again as slack */
+    uint32_t fragmentStaleMsec() { return 2 * FRAG_GAP_MSEC + fastPacketTimeMsec(flrc::MAX_FRAME, true); }
     int16_t transmitFragment();
     uint32_t fastPacketTimeMsec(uint32_t pl, bool received);
 

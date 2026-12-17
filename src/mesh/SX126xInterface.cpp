@@ -699,23 +699,8 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
 /** Is the channel currently active? */
 bool SX126xInterface::isChannelActive()
 {
-    if (isFastModem()) {
-        // No CAD outside LoRa: listen-before-talk on energy, plus any sync word already being received.
-        // Busy = 10 dB over the larger of the preset's sensitivity and the noise floor.
-        if (!isReceiving) {
-            startReceive();
-            delayMicroseconds(100);
-        }
-        if (isActivelyReceiving())
-            return true;
-        int32_t threshold = max((int32_t)fastModem.sensitivityDbm, (int32_t)getNoiseFloor()) + 10;
-        int16_t rssi = getCurrentRSSI();
-        if (rssi > threshold) {
-            LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
-            return true;
-        }
-        return false;
-    }
+    if (isFastModem())
+        return isFastChannelActive();
 
     // check if we can detect a LoRa preamble on the current channel.
     // NOTE: symNum is the *encoded* SET_CAD_PARAMS value, not a raw count - RADIOLIB_SX126X_CAD_ON_4_SYMB
@@ -1157,20 +1142,10 @@ bool SX126xInterface::resetAGC()
     return patched; // without the patch the reset is incomplete: retried on the next maintenance tick
 }
 
-float SX126xInterface::getRxSNR()
-{
-    if (!isFastModem())
-        return lora.getSNR();
-    // GFSK reports no SNR. Derive one from the margin over sensitivity so SNR-weighted
-    // rebroadcast delays keep working (far nodes, small margin, relay first).
-    return constrain(lora.getRSSI() - fastModem.sensitivityDbm - 20.0f, -20.0f, 10.0f);
-}
-
-/// GFSK time on air: preamble, 4-byte sync word, length byte, payload, 2-byte CRC
+/// GFSK time on air: preamble, 4-byte sync word, 8-bit length field, payload, 2-byte CRC
 uint32_t SX126xInterface::gfskPacketTimeMsec(uint32_t pl)
 {
-    uint32_t bits = GFSK_PREAMBLE_BITS + 32 + 8 + 8 * pl + 16;
-    return max((uint32_t)1, (bits + fastModem.bitrateKbps - 1) / fastModem.bitrateKbps);
+    return max((uint32_t)1, (gfskPacketTimeUs(pl, fastModem.bitrateKbps, GFSK_PREAMBLE_BITS, 8) + 999) / 1000);
 }
 
 /** Control PA mode for GC1109 FEM - CPS pin selects full PA (txon=true) or bypass mode (txon=false) */

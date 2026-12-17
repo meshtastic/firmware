@@ -448,24 +448,8 @@ template <typename T> void SX128xInterface<T>::startReceive()
 /** Is the channel currently active? */
 template <typename T> bool SX128xInterface<T>::isChannelActive()
 {
-    if (isFastModem()) {
-        // No CAD outside LoRa: listen-before-talk on energy, plus any sync word already being received.
-        // A fixed level would sit inside the noise of the wide FLRC/GFSK filters, so nodes would keep backing
-        // off on an idle channel: busy = 10 dB over the larger of the mode's sensitivity and the noise floor.
-        if (!isReceiving) {
-            startReceive();
-            delayMicroseconds(100);
-        }
-        if (isActivelyReceiving())
-            return true;
-        int32_t threshold = max((int32_t)fastModem.sensitivityDbm, (int32_t)getNoiseFloor()) + 10;
-        int16_t rssi = getCurrentRSSI();
-        if (rssi > threshold) {
-            LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
-            return true;
-        }
-        return false;
-    }
+    if (isFastModem())
+        return isFastChannelActive();
 
     // check if we can detect a LoRa preamble on the current channel.
     // symNum is the encoded SET_CAD_PARAMS value (symbol count in bits 7:5), not a raw count - pass the
@@ -540,24 +524,14 @@ template <typename T> int16_t SX128xInterface<T>::getCurrentRSSI()
     return (int16_t)round(rssi);
 }
 
-template <typename T> float SX128xInterface<T>::getRxSNR()
-{
-    if (!isFastModem())
-        return lora.getSNR();
-    // FLRC/GFSK report no SNR. Derive one from the margin over sensitivity so SNR-weighted
-    // rebroadcast delays keep working (far nodes, small margin, relay first).
-    return constrain(lora.getRSSI() - fastModem.sensitivityDbm - 20.0f, -20.0f, 10.0f);
-}
-
-// FLRC framing: byte 0 is 0x00 for a whole packet, else 1|index(2)|count-1(2)|tag(3) then the packet id's low byte, so
-// interleaved senders are told apart. Fragments are equal shares, so none falls under FLRC's 6-byte minimum.
+// FLRC framing (flrc:: in FlrcFraming.h): a 1-byte header for a whole packet, 2 bytes per fragment of a split one
 template <typename T> int16_t SX128xInterface<T>::launchTransmit(size_t numbytes)
 {
     if (!usesFragments())
         return RadioLibInterface::launchTransmit(numbytes);
 
     txFragLen = numbytes;
-    txFragCount = fragmentCount(numbytes);
+    txFragCount = flrc::fragmentCount(numbytes);
     txFragNext = 0;
     txFragTag = (txFragTag + 1) & 0x07;
     txFragId = (uint8_t)radioBuffer.header.id;
@@ -566,21 +540,10 @@ template <typename T> int16_t SX128xInterface<T>::launchTransmit(size_t numbytes
 
 template <typename T> int16_t SX128xInterface<T>::transmitFragment()
 {
-    size_t per = (txFragLen + txFragCount - 1) / txFragCount;
-    size_t off = txFragNext * per;
-    size_t len = min(per, txFragLen - off);
-    size_t hdr = 1;
-
-    if (txFragCount == 1) {
-        frameBuf[0] = 0;
-    } else {
-        frameBuf[0] = 0x80 | (txFragNext << 5) | ((txFragCount - 1) << 3) | txFragTag;
-        frameBuf[1] = txFragId;
-        hdr = 2;
-    }
-    memcpy(frameBuf + hdr, ((uint8_t *)&radioBuffer) + off, len);
+    size_t len =
+        flrc::buildFrame(frameBuf, (const uint8_t *)&radioBuffer, txFragLen, txFragCount, txFragNext, txFragTag, txFragId);
     txFragNext++;
-    return lora.startTransmit(frameBuf, len + hdr);
+    return lora.startTransmit(frameBuf, len);
 }
 
 template <typename T> uint32_t SX128xInterface<T>::nextFrameDelayMsec()
@@ -606,45 +569,17 @@ template <typename T> int SX128xInterface<T>::acceptFrame(size_t &length)
     if (!usesFragments())
         return RADIOLIB_ERR_NONE;
 
-    uint8_t *frame = (uint8_t *)&radioBuffer;
-    if (length < 2 || length > FLRC_MAX_FRAME)
-        return RADIOLIB_ERR_PACKET_TOO_LONG;
-
-    uint8_t hdr = frame[0];
-    size_t len = length - 1;
-    if (!(hdr & 0x80)) {
-        memmove(frame, frame + 1, len);
-        length = len;
+    switch (rxFrags.accept((uint8_t *)&radioBuffer, length, millis(), fragmentStaleMsec())) {
+    case flrc::Reassembler::COMPLETE:
         return RADIOLIB_ERR_NONE;
-    }
-
-    if (length < 3) {
-        rxFragNext = 0xFF;
-        return RX_FRAME_DROPPED;
-    }
-    len = length - 2; // fragments also carry the packet id byte
-    uint8_t idx = (hdr >> 5) & 0x03, count = ((hdr >> 3) & 0x03) + 1, tag = hdr & 0x07, id = frame[1];
-    if (idx == 0) {
-        rxFragTag = tag;
-        rxFragCount = count;
-        rxFragId = id;
-        rxFragNext = 0;
-        rxFragLen = 0;
-    }
-    if (idx != rxFragNext || tag != rxFragTag || count != rxFragCount || id != rxFragId || rxFragLen + len > sizeof(rxFrag)) {
-        LOG_DEBUG("Drop FLRC fragment %u/%u", idx, count);
-        rxFragNext = 0xFF;
-        return RX_FRAME_DROPPED;
-    }
-    memcpy(rxFrag + rxFragLen, frame + 2, len);
-    rxFragLen += len;
-    if (++rxFragNext < rxFragCount)
+    case flrc::Reassembler::PARTIAL:
         return RX_FRAME_PARTIAL;
-
-    memcpy(frame, rxFrag, rxFragLen);
-    length = rxFragLen;
-    rxFragNext = 0xFF;
-    return RADIOLIB_ERR_NONE;
+    case flrc::Reassembler::INVALID:
+        return RADIOLIB_ERR_PACKET_TOO_LONG;
+    default:
+        LOG_DEBUG("Drop FLRC fragment, header 0x%02x", ((uint8_t *)&radioBuffer)[0]);
+        return RX_FRAME_DROPPED;
+    }
 }
 
 /// Time on air from the SX1280 datasheet formulas (FLRC 7.3.4, GFSK 7.1), validated against measurements on hardware.
@@ -656,23 +591,18 @@ template <typename T> uint32_t SX128xInterface<T>::fastPacketTimeMsec(uint32_t p
         return 1;
     if (fastModem.modulation == MODULATION_FLRC) {
         auto frameUs = [this](uint32_t len) {
-            uint32_t uncoded = FLRC_PREAMBLE_BITS + 21 + 32 + 16;
-            uint32_t raw = (len + 2) * 8 + (fastModem.crNum == fastModem.crDen ? 0 : 6);
-            uint32_t coded = raw * fastModem.crDen / fastModem.crNum;
-            return (uncoded + coded) * 1000 / fastModem.bitrateKbps;
+            return flrc::frameTimeUs(len, fastModem.bitrateKbps, fastModem.crNum, fastModem.crDen, FLRC_PREAMBLE_BITS);
         };
         if (received) {
             us = frameUs(pl);
         } else {
-            uint8_t count = fragmentCount(pl);
-            uint32_t per = (pl + count - 1) / count;
+            uint8_t count = flrc::fragmentCount(pl);
             for (uint8_t i = 0; i < count; i++)
-                us += frameUs(min(per, pl - i * per) + (count == 1 ? 1 : 2));
+                us += frameUs(flrc::fragmentLen(pl, count, i) + (count == 1 ? 1 : 2));
             us += (count - 1) * FRAG_GAP_MSEC * 1000;
         }
     } else {
-        uint32_t bits = GFSK_PREAMBLE_BITS + 32 + 9 + 8 * pl + 16;
-        us = bits * 1000 / fastModem.bitrateKbps;
+        us = gfskPacketTimeUs(pl, fastModem.bitrateKbps, GFSK_PREAMBLE_BITS, 9);
     }
     return max((uint32_t)1, (us + 999) / 1000);
 }

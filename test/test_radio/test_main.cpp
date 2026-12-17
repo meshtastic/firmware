@@ -1140,6 +1140,49 @@ static void test_radio_backend_timing_and_configuration()
     TEST_ASSERT_EQUAL_UINT32(34, radio.getTxDelayMsecWeightedWorst(-20));
 }
 
+// A radio that runs LoRa, plus GFSK if asked: what applyModemConfig() does with a fast preset the chip cannot run
+class ModulationTestRadio : public TestableRadioInterface
+{
+  public:
+    explicit ModulationTestRadio(bool gfsk) : gfsk(gfsk) {}
+    bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || (gfsk && m == MODULATION_GFSK); }
+    bool fast() const { return isFastModem(); }
+    RadioModulation modulation() const { return fastModem.modulation; }
+    bool gfsk;
+};
+
+static void test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    initRegion();
+    const auto regionDefault = getRegion(config.lora.region)->getDefaultPreset();
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    ModulationTestRadio loraOnly(false);
+    TEST_ASSERT_TRUE(loraOnly.reconfigure());
+    TEST_ASSERT_FALSE(loraOnly.fast());
+    TEST_ASSERT_EQUAL(regionDefault, config.lora.modem_preset);
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    ModulationTestRadio sx126x(true);
+    TEST_ASSERT_TRUE(sx126x.reconfigure());
+    TEST_ASSERT_TRUE(sx126x.fast());
+    TEST_ASSERT_EQUAL(MODULATION_GFSK, sx126x.modulation());
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST, config.lora.modem_preset);
+
+    // FLRC exists only at 2.4 GHz: in a sub-GHz region even a GFSK-capable chip falls back
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_FLRC_FAST;
+    ModulationTestRadio subGhz(true);
+    TEST_ASSERT_TRUE(subGhz.reconfigure());
+    TEST_ASSERT_FALSE(subGhz.fast());
+    TEST_ASSERT_FALSE(isFastModemPreset(config.lora.modem_preset));
+
+    config.lora = saved;
+    initRegion();
+}
+
 void setUp(void)
 {
     mockMeshService = new MockMeshService();
@@ -1579,6 +1622,7 @@ void setup()
 
     UNITY_BEGIN();
     RUN_TEST(test_radio_backend_timing_and_configuration);
+    RUN_TEST(test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt);
     RUN_TEST(test_lr20x0BandClassification);
     RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);
