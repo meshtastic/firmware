@@ -247,6 +247,11 @@ static void onNetworkConnected()
         }
 #endif
         APStartupComplete = true;
+    } else if (config.network.rsyslog_server[0] && !syslog.isEnabled()) {
+        // A Wi-Fi disconnect calls syslog.disable(), but the block above only runs on the first connection after boot.
+        // Turn the syslog client back on after a reconnect; the server set at startup is kept.
+        syslog.enable();
+        LOG_INFO("Syslog client re-enabled after reconnect");
     }
 
 #if HAS_UDP_MULTICAST
