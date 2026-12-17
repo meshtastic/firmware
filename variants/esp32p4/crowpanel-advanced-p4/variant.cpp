@@ -23,7 +23,7 @@ bool stc8_battery_info_get(Stc8BatteryInfo *info)
     // address, then repeated-start read), mirroring the Waveshare demo's
     // i2c_read_reg / stc8_battery_info_get.
     uint8_t raw[sizeof(Stc8BatteryInfo)];
-    for (size_t i = 0; i < sizeof(raw); i++) {
+    for (size_t i = 0; i < 11; i++) { // note: sizeof(raw) is 12 due to padding, but we should read only 11 bytes
         Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
         Wire.write(STC8_REG_ADDR_BATTERY + i);
         Wire.endTransmission(false); // repeated start, keep the register pointer
