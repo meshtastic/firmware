@@ -3493,6 +3493,7 @@ bool NodeDB::saveNodeDatabaseToDisk()
 #ifdef FSCom
     if (xModem.isBusy()) {
         LOG_DEBUG("Defer NodeDB save: xmodem in progress");
+        nodeDatabaseDirty = true; // saveNodeDatabaseIfDirty() writes it once the transfer ends
         return true;
     }
 #endif
@@ -3774,6 +3775,15 @@ bool NodeDB::formatAndResave()
     watchdog_update();
 #endif
 
+#if USERPREFS_EVENT_MODE && defined(FSCom)
+    // Traversing the damaged directory reported the filesystem full at boot, which disabled profile saves
+    if (formatted && eventProfileStorageUnavailable) {
+        spiLock->lock();
+        eventProfileStorageUnavailable = !hasEventProfileStorageSpace(fsTotalBytes(), fsUsedBytes());
+        spiLock->unlock();
+    }
+#endif
+
     // The format took every segment, not just the ones asked for, so all of them must land again.
     bool success = false;
     if (!formatted)
@@ -3781,6 +3791,10 @@ bool NodeDB::formatAndResave()
     else
         success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                     SEGMENT_NODEDATABASE);
+#if USERPREFS_EVENT_MODE
+    if (eventProfileStorageUnavailable)
+        success = false; // The resave skipped the event config and channels
+#endif
 
     RECORD_CRITICALERROR(success ? meshtastic_CriticalErrorCode_FLASH_CORRUPTION_RECOVERABLE
                                  : meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
