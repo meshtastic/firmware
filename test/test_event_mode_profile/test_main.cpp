@@ -89,9 +89,11 @@ meshtastic_FactoryProfile usProfile()
     strcpy(p.name, "Hamvention");
     p.has_config = true;
     p.config.has_lora = true;
+    p.config.lora.has_region = true;
     p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    p.config.lora.use_preset = true;
+    p.config.lora.has_modem_preset = true;
     p.config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    p.config.lora.has_hop_limit = true;
     p.config.lora.hop_limit = 3;
     return p;
 }
@@ -216,8 +218,9 @@ void test_rejected_event_profile_leaves_event_mode_off()
     TEST_ASSERT_EQUAL(meshtastic_FirmwareEdition_VANILLA, eventMode::firmwareEdition());
 
     p = eventProfile();
-    p.config.security.private_key.size = 32; // any rejection elsewhere in the profile counts too
-    p.config.has_security = true;
+    p.config.has_device = true; // any rejection elsewhere in the profile counts too
+    p.config.device.has_role = true;
+    p.config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
     bootImage(&p);
     TEST_ASSERT_FALSE(eventMode::active());
 }

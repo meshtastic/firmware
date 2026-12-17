@@ -42,11 +42,10 @@ enum class FactoryProfileStatus : uint8_t {
 
 const char *factoryProfileStatusName(FactoryProfileStatus status);
 
-// Check the slot header and CRC, validate the payload over the stock defaults, then decode it onto `profile`.
-// With `mergeOntoExisting` the decode only overwrites fields present on the wire, so a caller can
-// pre-fill sections with the firmware defaults. Anything but OK leaves `profile` unspecified.
+// Check the slot header and CRC, decode the payload into `profile` and validate it.
+// Anything but OK leaves `profile` unspecified.
 FactoryProfileStatus factoryProfileDecode(const uint8_t *slot, size_t slotLen, meshtastic_FactoryProfile &profile,
-                                          bool mergeOntoExisting = false, char *errBuf = nullptr, size_t errLen = 0);
+                                          char *errBuf = nullptr, size_t errLen = 0);
 
 // Value checks run by factoryProfileDecode(); exposed for tests and writers.
 bool factoryProfileValidate(const meshtastic_FactoryProfile &profile, char *errBuf = nullptr, size_t errLen = 0);
@@ -61,13 +60,13 @@ void factoryProfileApplyOwner(const meshtastic_FactoryProfile &profile, meshtast
 const uint8_t *factoryProfileEmbeddedSlot();
 
 // Merge the embedded profile onto installed defaults; every section shares one accept/reject decision per boot.
-// True if applied, else the target is untouched. Profile lists replace default lists; device keys and versions stay.
+// True if applied, else the target is untouched. Only settings the profile carries change; its lists replace defaults.
 bool factoryProfileMergeConfig(meshtastic_LocalConfig &config);
 bool factoryProfileMergeModuleConfig(meshtastic_LocalModuleConfig &moduleConfig);
 bool factoryProfileMergeChannels(meshtastic_ChannelFile &channelFile);
 bool factoryProfileMergeOwner(meshtastic_User &owner);
 
-// Re-apply the profile's modem settings (preset, custom modem, TX power, slot) after a LoRa default reset.
+// Re-apply the profile's modem settings (preset, TX power, slot) after a LoRa default reset.
 bool factoryProfileMergeLoraModem(meshtastic_Config_LoRaConfig &lora);
 
 // The role the profile sets explicitly, so the caller can install that role's defaults first.
