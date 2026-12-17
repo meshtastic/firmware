@@ -118,16 +118,15 @@ namespace graphics
 #define COMPASS_ACTIVE_FRAMERATE 20
 
 // DEBUG
-#if BASEUI_HAS_GAMES
-#define NUM_EXTRA_FRAMES 4 // text message, debug frame, and the always-present games frame
-#else
-#define NUM_EXTRA_FRAMES 3 // text message and debug frame
-#endif
+// Slots for every built-in frame setFrames() can add, with room to spare. Module and favorite frames fill the rest
+// and stop when the array is full.
+#define NUM_EXTRA_FRAMES 24
 // if defined a pixel will blink to show redraws
 // #define SHOW_REDRAWS
 #define ASCII_BELL '\x07'
-// A text message frame + debug frame + all the node infos
+// The built-in frames, module frames and favorite node frames
 FrameCallback *normalFrames;
+static size_t normalFramesCapacity;
 static uint32_t targetFramerate = IDLE_FRAMERATE;
 #if GRAPHICS_TFT_COLORING_ENABLED
 static inline void prepareFrameColorRegions()
@@ -560,7 +559,8 @@ SPIClass SPI1(HSPI);
 Screen::Screen(ScanI2C::DeviceAddress address, meshtastic_Config_DisplayConfig_OledType screenType, OLEDDISPLAY_GEOMETRY geometry)
     : concurrency::OSThread("Screen"), address_found(address), model(screenType), geometry(geometry), cmdQueue(32)
 {
-    graphics::normalFrames = new FrameCallback[MAX_NUM_NODES + NUM_EXTRA_FRAMES];
+    graphics::normalFramesCapacity = MAX_NUM_NODES + NUM_EXTRA_FRAMES;
+    graphics::normalFrames = new FrameCallback[graphics::normalFramesCapacity];
 
 #if defined(USE_SH1106) || defined(USE_SH1107) || defined(USE_SH1107_128_64)
     dispdev = new SH1106Wire(address.address, -1, -1, geometry,
@@ -1621,7 +1621,7 @@ void Screen::setFrames(FrameFocus focus)
 
     for (auto i = moduleFrames.begin(); i != moduleFrames.end(); ++i) {
         // Draw the module frame, using the hack described above
-        if (*i != nullptr) {
+        if (*i != nullptr && numframes < normalFramesCapacity) {
             normalFrames[numframes] = drawModuleFrame;
 
             // Check if the module being drawn has requested focus
@@ -1660,6 +1660,8 @@ void Screen::setFrames(FrameFocus focus)
         if (!favoriteFrames.empty()) {
             fsi.positions.firstFavorite = numframes;
             for (const auto &f : favoriteFrames) {
+                if (numframes >= normalFramesCapacity)
+                    break;
                 normalFrames[numframes++] = f;
                 indicatorIcons.push_back(icon_node);
                 PUSH_FRAME_TITLE("Favorite");
