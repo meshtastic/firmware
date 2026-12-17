@@ -8,6 +8,7 @@
 #include "CryptoEngine.h"
 #include "Default.h"
 #include "FSCommon.h"
+#include "FactoryProfile.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "MessageStore.h"
@@ -828,22 +829,8 @@ NodeDB::NodeDB()
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
         config.position.gps_enabled = 0;
     }
-#ifdef USERPREFS_FIXED_GPS
-    if (myNodeInfo.reboot_count == 1) { // Check if First boot ever or after Factory Reset.
-        meshtastic_Position fixedGPS = meshtastic_Position_init_default;
-#ifdef USERPREFS_FIXED_GPS_LAT
-        fixedGPS.latitude_i = (int32_t)(USERPREFS_FIXED_GPS_LAT * 1e7);
-        fixedGPS.has_latitude_i = true;
-#endif
-#ifdef USERPREFS_FIXED_GPS_LON
-        fixedGPS.longitude_i = (int32_t)(USERPREFS_FIXED_GPS_LON * 1e7);
-        fixedGPS.has_longitude_i = true;
-#endif
-#ifdef USERPREFS_FIXED_GPS_ALT
-        fixedGPS.altitude = USERPREFS_FIXED_GPS_ALT;
-        fixedGPS.has_altitude = true;
-#endif
-#if defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON)
+    // First boot ever, or the first after a factory reset
+    auto installFixedPosition = [&](meshtastic_Position &fixedGPS) {
         fixedGPS.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
         config.has_position = true;
 #if !MESHTASTIC_EXCLUDE_POSITIONDB
@@ -861,9 +848,33 @@ NodeDB::NodeDB()
         // degraded-boot guard so an unreadable config is never overwritten with UNSET defaults.
         if (!configDecodeFailed)
             saveWhat |= SEGMENT_CONFIG;
+    };
+    (void)installFixedPosition;
+#ifdef USERPREFS_FIXED_GPS
+    if (myNodeInfo.reboot_count == 1) {
+        meshtastic_Position fixedGPS = meshtastic_Position_init_default;
+#ifdef USERPREFS_FIXED_GPS_LAT
+        fixedGPS.latitude_i = (int32_t)(USERPREFS_FIXED_GPS_LAT * 1e7);
+        fixedGPS.has_latitude_i = true;
+#endif
+#ifdef USERPREFS_FIXED_GPS_LON
+        fixedGPS.longitude_i = (int32_t)(USERPREFS_FIXED_GPS_LON * 1e7);
+        fixedGPS.has_longitude_i = true;
+#endif
+#ifdef USERPREFS_FIXED_GPS_ALT
+        fixedGPS.altitude = USERPREFS_FIXED_GPS_ALT;
+        fixedGPS.has_altitude = true;
+#endif
+#if defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON)
+        installFixedPosition(fixedGPS);
 #endif
     }
 #endif
+    if (myNodeInfo.reboot_count == 1) {
+        meshtastic_Position fixedGPS = meshtastic_Position_init_default;
+        if (factoryProfileFixedPosition(fixedGPS))
+            installFixedPosition(fixedGPS);
+    }
     sortMeshDB();
     // resetRadioConfig() above loaded config and channels, so this records the slot we booted on.
     refreshCommittedLoraSlot();
@@ -1510,6 +1521,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     initConfigIntervals();
     variantDefaultConfig();
     variantDefaultModuleConfig();
+    factoryProfileMergeConfig(config);
 }
 
 void NodeDB::initConfigIntervals()
@@ -1900,6 +1912,7 @@ void NodeDB::installDefaultModuleConfig()
 #endif // !MESHTASTIC_EXCLUDE_BEACON
 
     initModuleConfigIntervals();
+    factoryProfileMergeModuleConfig(moduleConfig);
 }
 
 void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
@@ -2435,6 +2448,8 @@ void NodeDB::installDefaultDeviceState()
 #else
     snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
 #endif
+
+    factoryProfileMergeOwner(owner);
 
     snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum()); // Default node ID now based on nodenum
     memcpy(owner.macaddr, ourMacAddr, sizeof(owner.macaddr));

@@ -1,4 +1,5 @@
 #include "Channels.h"
+#include "FactoryProfile.h"
 
 #include "CryptoEngine.h"
 #include "Default.h"
@@ -330,6 +331,10 @@ void Channels::initDefaults()
 #else
     initDefaultChannel(0);
 #endif
+    if (factoryProfileMergeChannels(channelFile)) {
+        for (pb_size_t i = 0; i < channelFile.channels_count; i++)
+            fixupChannel((ChannelIndex)i);
+    }
 }
 
 bool Channels::resolvePrimaryIndex()

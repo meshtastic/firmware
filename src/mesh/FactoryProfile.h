@@ -1,0 +1,75 @@
+#pragma once
+
+#include "mesh/generated/meshtastic/channel.pb.h"
+#include "mesh/generated/meshtastic/deviceonly.pb.h"
+#include "mesh/generated/meshtastic/factory_profile.pb.h"
+#include "mesh/generated/meshtastic/localonly.pb.h"
+#include "mesh/generated/meshtastic/mesh.pb.h"
+#include <stddef.h>
+#include <stdint.h>
+
+// Factory defaults a flasher writes into a stock image (see FactoryProfile in factory_profile.proto).
+// The slot is a fixed-size block in flash: a 32-byte header followed by the encoded FactoryProfile.
+
+#define FACTORY_PROFILE_SLOT_SIZE 6144
+#define FACTORY_PROFILE_HEADER_SIZE 32
+#define FACTORY_PROFILE_HEADER_VERSION 1
+#define FACTORY_PROFILE_FORMAT_VERSION 1
+#define FACTORY_PROFILE_MAGIC_LEN 16
+#define FACTORY_PROFILE_PAYLOAD_MAX (FACTORY_PROFILE_SLOT_SIZE - FACTORY_PROFILE_HEADER_SIZE)
+
+static_assert(meshtastic_FactoryProfile_size <= FACTORY_PROFILE_PAYLOAD_MAX, "FactoryProfile no longer fits the slot");
+
+// Header layout, little-endian:
+//   0  magic[16]       "MeshFactoryProf" + NUL
+//   16 header_version  u16, FACTORY_PROFILE_HEADER_VERSION
+//   18 header_size     u16, FACTORY_PROFILE_HEADER_SIZE
+//   20 payload_length  u32, 0 for an empty slot
+//   24 payload_crc32   u32, CRC-32 (IEEE) of the payload bytes
+//   28 reserved        u32, 0 (room for a signature reference)
+// An unfilled slot has payload_length 0 and its payload bytes all zero.
+
+enum class FactoryProfileStatus : uint8_t {
+    OK,
+    EMPTY,               // no profile written: stock behaviour
+    BAD_HEADER,          // magic, header version or header size wrong
+    BAD_LENGTH,          // payload length beyond the slot
+    BAD_CRC,             // payload corrupt
+    DECODE_FAILED,       // payload is not a FactoryProfile within this firmware's bounds
+    UNSUPPORTED_VERSION, // FactoryProfile.version is 0 or newer than this firmware understands
+    INVALID_VALUE,       // decoded, but a value is out of range or not allowed
+};
+
+const char *factoryProfileStatusName(FactoryProfileStatus status);
+
+// Check the slot header and CRC, decode the payload onto `profile` and validate it.
+// With `mergeOntoExisting` the decode only overwrites fields present on the wire, so a caller can
+// pre-fill sections with the firmware defaults. Anything but OK leaves `profile` unspecified.
+FactoryProfileStatus factoryProfileDecode(const uint8_t *slot, size_t slotLen, meshtastic_FactoryProfile &profile,
+                                          bool mergeOntoExisting = false, char *errBuf = nullptr, size_t errLen = 0);
+
+// Value checks run by factoryProfileDecode(); exposed for tests and writers.
+bool factoryProfileValidate(const meshtastic_FactoryProfile &profile, char *errBuf = nullptr, size_t errLen = 0);
+
+// Replace the channel table with the profile's channels. No-op when the profile has none.
+void factoryProfileApplyChannels(const meshtastic_FactoryProfile &profile, meshtastic_ChannelFile &channelFile);
+
+// Owner names; an empty name keeps the generated one.
+void factoryProfileApplyOwner(const meshtastic_FactoryProfile &profile, meshtastic_User &owner);
+
+// The slot compiled into this image.
+const uint8_t *factoryProfileEmbeddedSlot();
+
+// Merge the embedded profile's sections onto already-installed defaults. Each returns true if it
+// changed anything; on any failure the target is left untouched.
+bool factoryProfileMergeConfig(meshtastic_LocalConfig &config);
+bool factoryProfileMergeModuleConfig(meshtastic_LocalModuleConfig &moduleConfig);
+bool factoryProfileMergeChannels(meshtastic_ChannelFile &channelFile);
+bool factoryProfileMergeOwner(meshtastic_User &owner);
+
+// Copy the profile's canned messages / ringtone over the default in `buf`. False keeps `buf`.
+bool factoryProfileCannedMessages(char *buf, size_t bufSize);
+bool factoryProfileRingtone(char *buf, size_t bufSize);
+
+// Fill `pos` with the profile's fixed position. False when the profile has none.
+bool factoryProfileFixedPosition(meshtastic_Position &pos);
