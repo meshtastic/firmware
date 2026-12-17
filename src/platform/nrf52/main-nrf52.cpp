@@ -419,6 +419,14 @@ extern "C" void lfs_assert(const char *reason)
     NVIC_SystemReset();
 }
 
+extern "C" void lfs_corrupt_dir_pair(uint32_t pair0, uint32_t pair1)
+{
+    // Pair 0/1 holds the superblock. A blank or damaged one fails the mount, and InternalFS.begin() formats then.
+    if (pair0 <= 1 && pair1 <= 1)
+        return;
+    lfs_assert("corrupted dir pair");
+}
+
 // Defined by the core's InternalFileSystem, completes a pending sd_flash_write()
 extern "C" void flash_nrf5x_event_cb(uint32_t event);
 
