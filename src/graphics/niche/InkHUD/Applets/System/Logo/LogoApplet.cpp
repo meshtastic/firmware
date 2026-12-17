@@ -58,7 +58,11 @@ void InkHUD::LogoApplet::onRender(bool full)
     // This allows us to draw the usual Meshtastic logo at shutdown
     // The effect is similar to the two-stage userPrefs boot screen used by BaseUI
     ::graphics::BootSplash splash;
-    if (millis() < 10 * 1000UL && ::graphics::getBootSplash(splash)) {
+    bool customSplash = false;
+    if (millis() < 10 * 1000UL) {
+        customSplash = ::graphics::getBootSplash(splash);
+    }
+    if (customSplash) {
 
         // Draw the custom logo, if any. A text-only splash puts its text where the logo would be.
         int16_t textY = logoCY;
