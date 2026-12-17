@@ -890,7 +890,7 @@ uint8_t RadioInterface::getCWsize(float snr)
     // The maximum value for a LoRa SNR
     const int32_t SNR_MAX = 10;
 
-    return map(clamp(snr,SNR_MIN,SNR_MAX), SNR_MIN, SNR_MAX, CWmin, CWmax);
+    return map(clamp(snr, (float)SNR_MIN, (float)SNR_MAX), SNR_MIN, SNR_MAX, CWmin, CWmax);
     // This will make High quality signals have a high value in the 0-4 CW range.
 }
 
