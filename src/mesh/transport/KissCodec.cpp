@@ -1,4 +1,5 @@
 #include "KissCodec.h"
+#if !MESHTASTIC_EXCLUDE_KISS_CODEC
 
 namespace meshtastic::transport
 {
@@ -101,3 +102,4 @@ KissParser::Event KissParser::feed(uint8_t byte)
 }
 
 } // namespace meshtastic::transport
+#endif // !MESHTASTIC_EXCLUDE_KISS_CODEC

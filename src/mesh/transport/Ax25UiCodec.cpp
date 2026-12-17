@@ -1,4 +1,5 @@
 #include "Ax25UiCodec.h"
+#if !MESHTASTIC_EXCLUDE_AX25_UI_CODEC
 #include <cstring>
 
 namespace meshtastic::transport
@@ -132,3 +133,4 @@ Ax25UiCodec::Result Ax25UiCodec::decode(const uint8_t *input, size_t length, Fra
 }
 
 } // namespace meshtastic::transport
+#endif // !MESHTASTIC_EXCLUDE_AX25_UI_CODEC

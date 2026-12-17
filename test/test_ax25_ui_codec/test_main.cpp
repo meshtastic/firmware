@@ -12,11 +12,12 @@
 #include <Arduino.h> // Match the framework's setup()/loop() linkage.
 #endif
 
-using Codec = meshtastic::transport::Ax25UiCodec;
-using Result = Codec::Result;
-
 void setUp() {}
 void tearDown() {}
+
+#if !MESHTASTIC_EXCLUDE_AX25_UI_CODEC
+using Codec = meshtastic::transport::Ax25UiCodec;
+using Result = Codec::Result;
 
 static Codec::Address address(const char *text)
 {
@@ -177,9 +178,17 @@ void test_unsupported_wire_profiles_and_response()
     TEST_ASSERT_EQUAL(Result::Unsupported, Codec::decode(frame, written, view));
 }
 
+#else
+static void test_codec_excluded()
+{
+    TEST_IGNORE_MESSAGE("MESHTASTIC_EXCLUDE_AX25_UI_CODEC is enabled");
+}
+#endif
+
 static void runTests()
 {
     UNITY_BEGIN();
+#if !MESHTASTIC_EXCLUDE_AX25_UI_CODEC
     RUN_TEST(test_known_command_vector);
     RUN_TEST(test_callsign_padding_and_ssids);
     RUN_TEST(test_invalid_address_inputs);
@@ -188,6 +197,9 @@ static void runTests()
     RUN_TEST(test_truncated_and_oversized_frames_clear_view);
     RUN_TEST(test_malformed_addresses);
     RUN_TEST(test_unsupported_wire_profiles_and_response);
+#else
+    RUN_TEST(test_codec_excluded);
+#endif
     exit(UNITY_END());
 }
 

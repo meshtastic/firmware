@@ -1,5 +1,15 @@
 #pragma once
 
+#ifndef MESHTASTIC_EXCLUDE_KISS_CODEC
+#if defined(MESHTASTIC_MINIMIZE_BUILD) || (defined(ARDUINO) && !defined(ARCH_PORTDUINO))
+#define MESHTASTIC_EXCLUDE_KISS_CODEC 1
+#else
+#define MESHTASTIC_EXCLUDE_KISS_CODEC 0
+#endif
+#endif
+
+#if !MESHTASTIC_EXCLUDE_KISS_CODEC
+
 #include <cstddef>
 #include <cstdint>
 
@@ -45,3 +55,4 @@ class KissParser
 };
 
 } // namespace meshtastic::transport
+#endif // !MESHTASTIC_EXCLUDE_KISS_CODEC

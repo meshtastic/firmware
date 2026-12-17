@@ -11,12 +11,13 @@
 #include <Arduino.h> // Match the framework's setup()/loop() linkage.
 #endif
 
+void setUp() {}
+void tearDown() {}
+
+#if !MESHTASTIC_EXCLUDE_KISS_CODEC
 using Codec = meshtastic::transport::KissCodec;
 using Parser = meshtastic::transport::KissParser;
 using Event = Parser::Event;
-
-void setUp() {}
-void tearDown() {}
 
 void test_independent_kiss_vector()
 {
@@ -151,15 +152,26 @@ void test_random_stream_bounded_and_recovers()
     TEST_ASSERT_EQUAL(42, parser.data()[0]);
 }
 
+#else
+static void test_codec_excluded()
+{
+    TEST_IGNORE_MESSAGE("MESHTASTIC_EXCLUDE_KISS_CODEC is enabled");
+}
+#endif
+
 static void runTests()
 {
     UNITY_BEGIN();
+#if !MESHTASTIC_EXCLUDE_KISS_CODEC
     RUN_TEST(test_independent_kiss_vector);
     RUN_TEST(test_all_bytes_all_ports_every_split_and_repeated_frames);
     RUN_TEST(test_empty_delimiters_and_type_only_frame);
     RUN_TEST(test_malformed_command_escape_and_oversize_recovery);
     RUN_TEST(test_encoder_capacity_and_arguments);
     RUN_TEST(test_random_stream_bounded_and_recovers);
+#else
+    RUN_TEST(test_codec_excluded);
+#endif
     exit(UNITY_END());
 }
 
