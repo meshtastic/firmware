@@ -37,6 +37,7 @@ bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
 uint32_t x2TakeCodecLeadInMs();
 bool x2IsCharging();
+bool x2IsUsbIn();
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
@@ -51,8 +52,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BUTTON_CONFIRM GPIO_NUM_NC // EXP pin 4, active low
 #define BUTTON_RETURN GPIO_NUM_NC  // EXP pin 5 (or GPIO INPUTDRIVER_DIRECTIONALPAD_RETURN_GPIO), active low
 
-// Charge status comes from the BQ25302 STAT pin on the IO expander, not a GPIO.
+// USB_IN (P23, HIGH = USB present) and the BQ25302 STAT pin sit on the IO expander, not on GPIOs.
 #define EXT_CHRG_DETECT_FN x2IsCharging
+#define EXT_PWR_DETECT_FN x2IsUsbIn
 
 #define BUTTON_PIN 9 // Power/wake button (GPIO 9), active high
 #define BUTTON_ACTIVE_LOW false

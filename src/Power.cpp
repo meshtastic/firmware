@@ -617,6 +617,8 @@ class AnalogBatteryLevel : public HasBatteryLevel
         // sends no SOF and reads as unplugged. Boards that must spot dumb chargers need a real
         // EXT_PWR_DETECT pin.
         return HWCDC::isPlugged();
+#elif defined(EXT_PWR_DETECT_FN)
+        return EXT_PWR_DETECT_FN(); // USB sense behind an IO expander rather than a GPIO
 #endif
         return getBattVoltage() > chargingVolt;
     }

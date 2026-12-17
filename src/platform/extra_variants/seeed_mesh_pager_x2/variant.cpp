@@ -362,6 +362,12 @@ bool x2IsCharging()
     return directionalPadReadPort(0, port) && !(port & (1U << EXP_PIN_CHARGER_STAT));
 }
 
+bool x2IsUsbIn()
+{
+    uint8_t port = 0;
+    return directionalPadReadPort(2, port) && (port & (1U << (EXP_PIN_USB_IN % 8)));
+}
+
 bool readKeypadState(uint8_t &pressedKeys)
 {
     uint8_t portState = 0;
