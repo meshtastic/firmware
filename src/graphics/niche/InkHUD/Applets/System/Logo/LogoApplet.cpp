@@ -2,6 +2,7 @@
 
 #include "./LogoApplet.h"
 
+#include "graphics/BootSplash.h"
 #include "mesh/NodeDB.h"
 
 using namespace NicheGraphics;
@@ -52,39 +53,38 @@ void InkHUD::LogoApplet::onRender(bool full)
         setTextColor(WHITE);
     }
 
-#ifdef USERPREFS_OEM_IMAGE_DATA // Custom boot screen, if defined in userPrefs.jsonc
-
+    // Custom boot screen, from a flasher-written profile or userPrefs.jsonc
     // Only show the custom screen at startup
     // This allows us to draw the usual Meshtastic logo at shutdown
     // The effect is similar to the two-stage userPrefs boot screen used by BaseUI
-    if (millis() < 10 * 1000UL) {
+    ::graphics::BootSplash splash;
+    if (millis() < 10 * 1000UL && ::graphics::getBootSplash(splash)) {
 
-        // Draw the custom logo
-        const uint8_t logo[] = USERPREFS_OEM_IMAGE_DATA;
-        drawXBitmap(logoCX - (USERPREFS_OEM_IMAGE_WIDTH / 2),  //  Left
-                    logoCY - (USERPREFS_OEM_IMAGE_HEIGHT / 2), // Top
-                    logo,                                      // XBM data
-                    USERPREFS_OEM_IMAGE_WIDTH,                 // Width
-                    USERPREFS_OEM_IMAGE_HEIGHT,                // Height
-                    inverted ? WHITE : BLACK                   // Color
-        );
+        // Draw the custom logo, if any. A text-only splash puts its text where the logo would be.
+        int16_t textY = logoCY;
+        if (splash.xbm) {
+            drawXBitmap(logoCX - (splash.width / 2),  //  Left
+                        logoCY - (splash.height / 2), // Top
+                        splash.xbm,                   // XBM data
+                        splash.width,                 // Width
+                        splash.height,                // Height
+                        inverted ? WHITE : BLACK      // Color
+            );
+            textY = logoCY + (splash.height / 2) + Y(0.1); // Below the logo
+        }
 
         // Select the largest font which will still comfortably fit the custom text
         setFont(fontLarge);
-        if (getTextWidth(USERPREFS_OEM_TEXT) > 0.8 * width())
+        if (getTextWidth(splash.text) > 0.8 * width())
             setFont(fontMedium);
-        if (getTextWidth(USERPREFS_OEM_TEXT) > 0.8 * width())
+        if (getTextWidth(splash.text) > 0.8 * width())
             setFont(fontSmall);
 
-        // Draw custom text below logo
-        int16_t logoB = logoCY + (USERPREFS_OEM_IMAGE_HEIGHT / 2); // Bottom of the logo
-        printAt(X(0.5), logoB + Y(0.1), USERPREFS_OEM_TEXT, CENTER, TOP);
+        printAt(X(0.5), textY, splash.text, CENTER, splash.xbm ? TOP : MIDDLE);
 
         // Don't draw the normal boot screen, we've already drawn our custom version
         return;
     }
-
-#endif
 
     drawLogo(logoCX, logoCY, logoW, logoH, inverted ? WHITE : BLACK);
 

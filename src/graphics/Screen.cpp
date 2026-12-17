@@ -935,9 +935,8 @@ void Screen::setup()
     // Enable UTF-8 to display mapping
     dispdev->setFontTableLookupFunction(customFontTableLookup);
 
-#ifdef USERPREFS_OEM_TEXT
-    logo_timeout *= 2; // Give more time for branded boot logos
-#endif
+    if (graphics::UIRenderer::hasOEMBootScreen())
+        logo_timeout *= 2; // Give more time for branded boot logos
 
     // Configure alert frames (e.g., "Resuming..." or region name)
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Skip slow refresh
@@ -1162,8 +1161,7 @@ int32_t Screen::runOnce()
         showingBootScreen = false;
     }
 
-#ifdef USERPREFS_OEM_TEXT
-    static bool showingOEMBootScreen = true;
+    static bool showingOEMBootScreen = graphics::UIRenderer::hasOEMBootScreen();
     if (showingOEMBootScreen && Throttle::hasElapsed(serialSinceMsec, logo_timeout / 2)) {
         LOG_INFO("Switch to OEM screen...");
         // Change frames.
@@ -1176,7 +1174,6 @@ int32_t Screen::runOnce()
 #endif
         showingOEMBootScreen = false;
     }
-#endif
 
 #ifndef DISABLE_WELCOME_UNSET
     bool suppressRegionOnboard = false;

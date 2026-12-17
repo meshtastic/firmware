@@ -432,3 +432,22 @@ bool factoryProfileFixedPosition(meshtastic_Position &pos)
     pos.has_altitude = true;
     return true;
 }
+
+bool factoryProfileHasSplash(const meshtastic_FactoryProfile &profile)
+{
+    return profile.has_splash && (profile.splash.text[0] != '\0' || profile.splash.image_xbm.size > 0);
+}
+
+const meshtastic_FactoryProfile_OemSplash *factoryProfileSplash()
+{
+    // The boot screen asks on every frame: decode once and keep only the splash (about 1 KB)
+    static bool loaded = false;
+    static meshtastic_FactoryProfile_OemSplash *splash = nullptr;
+    if (!loaded) {
+        loaded = true;
+        auto profile = decodeEmbedded([](meshtastic_FactoryProfile &) {});
+        if (profile && factoryProfileHasSplash(*profile))
+            splash = new meshtastic_FactoryProfile_OemSplash(profile->splash);
+    }
+    return splash;
+}

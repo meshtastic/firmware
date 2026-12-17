@@ -1,8 +1,10 @@
 // Factory profile slot: header checks, bounded decode, value validation and merge semantics.
 //
-// What is under test: factoryProfileDecode(), factoryProfileValidate(), factoryProfileApplyChannels()
-// and factoryProfileApplyOwner() in src/mesh/FactoryProfile.cpp, plus the empty slot compiled into
-// the image (factoryProfileEmbeddedSlot()).
+// What is under test: factoryProfileDecode(), factoryProfileValidate(), factoryProfileApplyChannels(),
+// factoryProfileApplyOwner(), factoryProfileHasSplash() and factoryProfileSplash() in
+// src/mesh/FactoryProfile.cpp, the empty slot compiled into the image (factoryProfileEmbeddedSlot()),
+// and the boot-splash view the screens draw from (graphics::bootSplashFromProfile() and
+// graphics::getBootSplash() in src/graphics/BootSplash.h).
 //
 // Why: a flasher writes this slot into a stock image, and the firmware applies it on first boot and
 // on every factory reset. The bytes come from outside the build, so every one of them is untrusted.
@@ -23,10 +25,13 @@
 // - a channel with a PSK length the crypto layer cannot use
 // - a fixed position off the globe
 // - a splash image whose byte count does not match its dimensions (the renderer would read past it)
+// - a splash with neither text nor image replacing the stock boot logo with a blank screen, a
+//   text-only splash handed to the renderer as an image, or a stock image showing a branded screen
 // - the merge wiping defaults the profile never mentioned, or being unable to set a field to false
 
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
+#include "graphics/BootSplash.h"
 #include "mesh/Default.h"
 #include "mesh/FactoryProfile.h"
 #include <ErriezCRC32.h>
@@ -486,6 +491,75 @@ void test_splash_text_only_accepted()
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
+void test_has_splash_needs_text_or_image()
+{
+    // A splash with neither text nor image would swap the stock boot logo for a blank screen.
+    auto p = baseProfile();
+    TEST_ASSERT_FALSE(factoryProfileHasSplash(p));
+    p.has_splash = true;
+    p.splash.font_size = meshtastic_FactoryProfile_OemSplash_FontSize_LARGE;
+    TEST_ASSERT_FALSE(factoryProfileHasSplash(p));
+
+    strcpy(p.splash.text, "Club Net");
+    TEST_ASSERT_TRUE(factoryProfileHasSplash(p));
+    p.has_splash = false; // a splash the decoder did not see is not shown
+    TEST_ASSERT_FALSE(factoryProfileHasSplash(p));
+
+    p.has_splash = true;
+    p.splash.text[0] = '\0';
+    p.splash.image_width = 8;
+    p.splash.image_height = 1;
+    p.splash.image_xbm.size = 1;
+    TEST_ASSERT_TRUE(factoryProfileHasSplash(p));
+}
+
+void test_boot_splash_text_only_has_no_image()
+{
+    // The renderer centres the text when there is no image; a zero-size image pointer would hide that.
+    meshtastic_FactoryProfile_OemSplash s = meshtastic_FactoryProfile_OemSplash_init_zero;
+    strcpy(s.text, "Club Net");
+    s.font_size = meshtastic_FactoryProfile_OemSplash_FontSize_SMALL;
+    graphics::BootSplash out;
+    graphics::bootSplashFromProfile(s, out);
+    TEST_ASSERT_EQUAL_STRING("Club Net", out.text);
+    TEST_ASSERT_EQUAL_UINT8(0, out.fontSize);
+    TEST_ASSERT_NULL(out.xbm);
+}
+
+void test_boot_splash_carries_image_and_font()
+{
+    meshtastic_FactoryProfile_OemSplash s = meshtastic_FactoryProfile_OemSplash_init_zero;
+    strcpy(s.text, "Hamvention");
+    s.font_size = meshtastic_FactoryProfile_OemSplash_FontSize_LARGE;
+    s.image_width = 50;
+    s.image_height = 28;
+    s.image_xbm.size = 7 * 28;
+    s.image_xbm.bytes[0] = 0x81;
+    graphics::BootSplash out;
+    graphics::bootSplashFromProfile(s, out);
+    TEST_ASSERT_EQUAL_UINT8(2, out.fontSize);
+    TEST_ASSERT_EQUAL_UINT16(50, out.width);
+    TEST_ASSERT_EQUAL_UINT16(28, out.height);
+    TEST_ASSERT_EQUAL_PTR(s.image_xbm.bytes, out.xbm);
+    TEST_ASSERT_EQUAL_PTR(s.text, out.text);
+}
+
+void test_boot_splash_absent_on_stock_image()
+{
+    // The test image's slot is empty, so there is no profile splash, on every ask (each boot-screen
+    // frame asks). Without USERPREFS_OEM_* there is no branded screen and no doubled boot-logo time;
+    // with them, the userPrefs splash is what the screens get.
+    TEST_ASSERT_NULL(factoryProfileSplash());
+    TEST_ASSERT_NULL(factoryProfileSplash());
+    graphics::BootSplash out;
+#if defined(USERPREFS_OEM_TEXT) && defined(USERPREFS_OEM_IMAGE_DATA)
+    TEST_ASSERT_TRUE(graphics::getBootSplash(out));
+    TEST_ASSERT_EQUAL_STRING(USERPREFS_OEM_TEXT, out.text);
+#else
+    TEST_ASSERT_FALSE(graphics::getBootSplash(out));
+#endif
+}
+
 void test_fixed_position_range()
 {
     auto p = baseProfile();
@@ -736,6 +810,10 @@ void setup()
     RUN_TEST(test_splash_image_size_must_match_dimensions);
     RUN_TEST(test_splash_dimension_boundaries);
     RUN_TEST(test_splash_text_only_accepted);
+    RUN_TEST(test_has_splash_needs_text_or_image);
+    RUN_TEST(test_boot_splash_text_only_has_no_image);
+    RUN_TEST(test_boot_splash_carries_image_and_font);
+    RUN_TEST(test_boot_splash_absent_on_stock_image);
     RUN_TEST(test_fixed_position_range);
     RUN_TEST(test_merge_keeps_defaults_the_profile_omits);
     RUN_TEST(test_merge_explicit_false_overrides_true_default);
