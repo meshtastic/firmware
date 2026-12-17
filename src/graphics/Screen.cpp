@@ -1603,6 +1603,7 @@ void Screen::setFrames(FrameFocus focus)
 #if HAS_BLUETOOTH
     uint8_t bleAddr[6];
     if (config.bluetooth.enabled && getBluetoothAddr(bleAddr)) { // false on Linux and nRF54, which have no link to show
+        fsi.positions.pair = numframes;
         normalFrames[numframes++] = graphics::DebugRenderer::drawFrameBluetoothPair;
         indicatorIcons.push_back(icon_qr);
         PUSH_FRAME_TITLE("Pair");
@@ -1714,6 +1715,15 @@ void Screen::setFrames(FrameFocus focus)
             ui->switchToFrame(target);
         } else if (previousFramesetInfo.positions.waypoint != 255 && fsi.positions.waypoint == 255) {
             const uint8_t target = originalPosition > previousFramesetInfo.positions.waypoint
+                                       ? originalPosition - 1
+                                       : std::min<uint8_t>(originalPosition, fsi.frameCount - 1);
+            ui->switchToFrame(target);
+        } else if (previousFramesetInfo.positions.pair == 255 && fsi.positions.pair != 255) {
+            // Bluetooth toggled at runtime: shift only the pages after Pair, as for the waypoint frame
+            const uint8_t target = originalPosition >= fsi.positions.pair ? originalPosition + 1 : originalPosition;
+            ui->switchToFrame(target);
+        } else if (previousFramesetInfo.positions.pair != 255 && fsi.positions.pair == 255) {
+            const uint8_t target = originalPosition > previousFramesetInfo.positions.pair
                                        ? originalPosition - 1
                                        : std::min<uint8_t>(originalPosition, fsi.frameCount - 1);
             ui->switchToFrame(target);
