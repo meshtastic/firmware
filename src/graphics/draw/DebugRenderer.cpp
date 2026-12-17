@@ -684,11 +684,22 @@ void drawFrameBluetoothPair(OLEDDisplay *display, OLEDDisplayUiState *state, int
     static uint8_t modules[QR_ENCODE_BUFFER_SIZE(QR_ENCODE_MAX_VERSION)];
     static QrEncode qr;
     static bool valid = false;
+    const int top = getTextPositions(display)[1] + y;
+    const int availH = display->getHeight() - (top - y);
+    const int availW = display->getWidth();
+    const int avail = availH < availW ? availH : availW;
+
     char link[sizeof(cachedLink)];
-    if (hasPin)
-        snprintf(link, sizeof(link), "meshtastic://meshtastic/connections?address=x%s&pin=%06u", mac, (unsigned)pin);
-    else
-        snprintf(link, sizeof(link), "meshtastic://meshtastic/connections?address=x%s", mac);
+    snprintf(link, sizeof(link), "meshtastic://meshtastic/connections?address=x%s", mac);
+    // The PIN makes a larger symbol (version 5), which a 72x40 panel cannot fit even with a 2-module quiet zone.
+    // Without it the app asks for the PIN as usual.
+    if (hasPin) {
+        char withPin[sizeof(link)];
+        snprintf(withPin, sizeof(withPin), "%s&pin=%06u", link, (unsigned)pin);
+        const uint8_t size = qrEncodeSize(withPin);
+        if (size && size + 2 * 2 <= avail)
+            strcpy(link, withPin);
+    }
     if (!mac[0]) {
         valid = false;
         cachedLink[0] = '\0'; // Re-encode once the address is back, even if unchanged
@@ -697,7 +708,6 @@ void drawFrameBluetoothPair(OLEDDisplay *display, OLEDDisplayUiState *state, int
         valid = qrEncodeText(&qr, modules, link);
     }
 
-    const int top = getTextPositions(display)[1] + y;
     if (!valid) {
         display->drawString(x + BASEUI_BODY_LR_MARGIN, top, "No BLE address");
         return;
@@ -705,9 +715,6 @@ void drawFrameBluetoothPair(OLEDDisplay *display, OLEDDisplayUiState *state, int
 
     // Largest whole-pixel scale that fits below the header, with the spec's 4-module quiet zone,
     // or 2 modules (which phones still read) when 4 won't fit at one pixel per module
-    const int availH = display->getHeight() - (top - y);
-    const int availW = display->getWidth();
-    const int avail = availH < availW ? availH : availW;
     int quiet = 4;
     if (avail < qr.size + 2 * quiet)
         quiet = 2;

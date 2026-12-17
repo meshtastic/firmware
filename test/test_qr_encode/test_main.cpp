@@ -13,7 +13,8 @@
 //   (version 4, two blocks, filled to capacity), both mask 2 in both encoders, and both decode with zxing.
 //   Versions 1-3 and 6 and other masks are not checked module by module;
 // - picking a larger version than needed (a coarser code on 128x64 panels) or a smaller one that the
-//   data overflows, at each version's byte-mode capacity boundary;
+//   data overflows, at each version's byte-mode capacity boundary, in qrEncodeText() and in qrEncodeSize(),
+//   which the frame uses to drop the PIN where its larger symbol would not fit;
 // - writing past the module buffer instead of rejecting data longer than version 6 holds.
 #include "TestUtil.h"
 #include "graphics/QrEncode.h"
@@ -95,10 +96,12 @@ static void test_smallest_version_is_chosen_at_each_capacity_boundary()
         TEST_ASSERT_TRUE(qrEncodeText(&qr, modules, fits.c_str()));
         TEST_ASSERT_EQUAL_UINT8(v, qr.version);
         TEST_ASSERT_EQUAL_UINT8(4 * v + 17, qr.size);
+        TEST_ASSERT_EQUAL_UINT8(qr.size, qrEncodeSize(fits.c_str()));
         if (v < 6) {
             std::string over(capacity[v - 1] + 1, 'a');
             TEST_ASSERT_TRUE(qrEncodeText(&qr, modules, over.c_str()));
             TEST_ASSERT_EQUAL_UINT8(v + 1, qr.version);
+            TEST_ASSERT_EQUAL_UINT8(qr.size, qrEncodeSize(over.c_str()));
         }
     }
 }
@@ -108,6 +111,7 @@ static void test_data_beyond_version_6_is_rejected()
     QrEncode qr;
     std::string tooLong(107, 'a');
     TEST_ASSERT_FALSE(qrEncodeText(&qr, modules, tooLong.c_str()));
+    TEST_ASSERT_EQUAL_UINT8(0, qrEncodeSize(tooLong.c_str()));
 }
 
 static void test_getModule_outside_symbol_is_light()

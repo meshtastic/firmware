@@ -247,15 +247,28 @@ static void appendBits(uint8_t *buf, uint16_t *offset, uint8_t val, uint8_t leng
         buf[*offset >> 3] |= ((val >> i) & 1) << (7 - (*offset & 7));
 }
 
+// Smallest version whose data capacity holds length bytes, or 0 if none does
+static uint8_t versionFor(size_t length)
+{
+    // 4-bit mode + 8-bit count + data bytes
+    for (uint8_t v = 1; v <= QR_ENCODE_MAX_VERSION; v++)
+        if (length + 2 <= (size_t)(TOTAL_CODEWORDS[v - 1] - ECC_PER_BLOCK[v - 1] * NUM_BLOCKS[v - 1]))
+            return v;
+    return 0;
+}
+
+uint8_t qrEncodeSize(const char *text)
+{
+    const uint8_t v = versionFor(strlen(text));
+    return v ? QR_ENCODE_SIZE(v) : 0;
+}
+
 bool qrEncodeText(QrEncode *qr, uint8_t *modules, const char *text)
 {
-    size_t length = strlen(text);
-    uint8_t v = 1;
-    // 4-bit mode + 8-bit count + data bytes
-    while (length + 2 > (size_t)(TOTAL_CODEWORDS[v - 1] - ECC_PER_BLOCK[v - 1] * NUM_BLOCKS[v - 1])) {
-        if (++v > QR_ENCODE_MAX_VERSION)
-            return false;
-    }
+    const size_t length = strlen(text);
+    const uint8_t v = versionFor(length);
+    if (!v)
+        return false;
 
     uint8_t size = QR_ENCODE_SIZE(v);
     uint8_t total = TOTAL_CODEWORDS[v - 1];

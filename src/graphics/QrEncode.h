@@ -17,6 +17,8 @@ struct QrEncode {
 
 // modules must hold QR_ENCODE_BUFFER_SIZE(QR_ENCODE_MAX_VERSION) bytes; picks the smallest version that fits.
 bool qrEncodeText(QrEncode *qr, uint8_t *modules, const char *text);
+// Width in modules of the symbol qrEncodeText() would produce, without encoding; 0 if the text does not fit
+uint8_t qrEncodeSize(const char *text);
 
 // true for a dark module; false outside the symbol
 bool qrGetModule(const QrEncode *qr, uint8_t x, uint8_t y);
