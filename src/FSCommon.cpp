@@ -10,7 +10,9 @@
  */
 #include "FSCommon.h"
 #include "SPILock.h"
+#include "UptimeClock.h"
 #include "configuration.h"
+#include "mesh/Throttle.h"
 
 #if defined(ARCH_PORTDUINO)
 #include <filesystem>
@@ -154,6 +156,9 @@ bool renameFile(const char *pathFrom, const char *pathTo)
  * @return true on success, false on failure or if no filesystem is configured.
  */
 static volatile bool corruptionReported = false;
+static bool formattedThisBoot = false;
+// unset-sentinel-ok: formattedThisBoot carries the armed state, so 0 is a legal stamp
+static uint32_t lastFormatMs = 0;
 
 void fsReportCorruption()
 {
@@ -165,9 +170,27 @@ bool fsCorruptionReported()
     return corruptionReported;
 }
 
+void fsNoteFormat()
+{
+    lastFormatMs = Time::getMillis();
+    formattedThisBoot = true;
+}
+
+bool fsFormattedRecently()
+{
+    // Test the armed flag first, since elapsed-since-0 is inside the backoff after each wrap.
+    return formattedThisBoot && Throttle::isWithinTimespanMs(lastFormatMs, FS_FORMAT_BACKOFF_MS);
+}
+
+uint32_t fsLastFormatMs()
+{
+    return lastFormatMs;
+}
+
 bool fsFormat()
 {
 #ifdef FSCom
+    fsNoteFormat(); // On the attempt: a format that fails should not be retried without backoff either
 #if defined(ARCH_PORTDUINO)
     rmDir("/prefs");
     const bool formatted = FSBegin();

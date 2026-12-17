@@ -846,6 +846,10 @@ class NodeDB
     /// @return true if the save was successful
     bool saveToDiskNoRetry(int saveWhat);
 
+    /// Set once the constructor's loadFromDisk() returns. Before that, a resave would write defaults over segments
+    /// still on flash, so formatAndResave() waits.
+    bool settingsLoaded = false;
+
     bool saveChannelsToDisk();
     bool saveDeviceStateToDisk();
     bool saveNodeDatabaseToDisk();

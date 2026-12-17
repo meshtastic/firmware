@@ -54,6 +54,8 @@
 #ifdef MESHTASTIC_ENCRYPTED_STORAGE
 #include "security/EncryptedStorage.h"
 #include "security/SecureZero.h"
+// Encrypted storage is nRF52-only. main-nrf52.cpp defines this: it reboots, then formats before anything loads.
+extern "C" void lfs_assert(const char *reason);
 #endif
 
 #ifdef ARCH_ESP32
@@ -605,6 +607,7 @@ NodeDB::NodeDB()
     LOG_INFO("Init NodeDB");
     rebootObserver.observe(&notifyReboot);
     loadFromDisk();
+    settingsLoaded = true;
     cleanupMeshDB();
 
     uint32_t devicestateCRC = crc32Buffer(&devicestate, sizeof(devicestate));
@@ -3727,11 +3730,20 @@ bool NodeDB::formatAndResave()
         LOG_ERROR("formatAndResave() on unsafe device power level");
         return false;
     }
+    if (!settingsLoaded) {
+        LOG_WARN("Filesystem damaged while settings load, formatting once they have");
+        return false;
+    }
+    if (fsFormattedRecently()) {
+        LOG_ERROR("Filesystem damaged again since the last format, not formatting");
+        RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+        return false;
+    }
 #ifdef MESHTASTIC_ENCRYPTED_STORAGE
-    // The format takes the DEK with it, and without it the resave below would land the keys in plaintext.
-    const bool lockdownWasActive = EncryptedStorage::isLockdownActive();
-#else
-    const bool lockdownWasActive = false;
+    // The format takes the DEK, after which saves are plaintext, while the private key and PSKs are still in RAM.
+    // Reboot to format instead, which drops them: the node comes back with defaults.
+    if (EncryptedStorage::isLockdownActive() || EncryptedStorage::isUnlocked())
+        lfs_assert("filesystem damaged with lockdown active");
 #endif
     spiLock->lock();
     const bool formatted = fsFormat();
@@ -3745,8 +3757,6 @@ bool NodeDB::formatAndResave()
     bool success = false;
     if (!formatted)
         LOG_ERROR("Filesystem format failed");
-    else if (lockdownWasActive)
-        LOG_ERROR("Lockdown DEK formatted away, not resaving in plaintext");
     else
         success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                     SEGMENT_NODEDATABASE);
