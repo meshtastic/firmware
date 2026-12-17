@@ -1,6 +1,6 @@
 #include <cstdint>
 
-#define HAS_WIRE 0
+#define HAS_WIRE 1
 #define I2C_SDA1 45
 #define I2C_SCL1 46
 
@@ -23,6 +23,13 @@
 // bsp_stc8h1kxx.h Battery_info_t). Confirmed for the larger boards by their
 // factory firmware ("stc8 i2c register fail" / "stc8 read battery info fail"
 // strings, same bsp_i2c stack).
+//
+// I2C (not UART) holds on every hardware revision of the 7"/9"/10.1" boards:
+// the STC8's TXD/RXD (P3.1/P3.0) only reach factory-programming test pads
+// P75/P76 (via R118/R119), never the P4. On V1.0/V1.1 the STC8 hangs on the
+// 5V-side I2C1_SDA/I2C1_SCL segment; on V1.2+ its MISO/SCLK pins connect to
+// the 3.3V-side I2C1_SDA_3V3/I2C1_SCL_3V3 segment behind the BSS138 level
+// shifters (Q8/Q9). Either way the P4 sees it at 0x2F on Wire1.
 #define HAS_STC8_BATTERY
 #define STC8_I2C_SLAVE_DEV_ADDR 0x2F
 #define STC8_REG_ADDR_BATTERY 0x00
