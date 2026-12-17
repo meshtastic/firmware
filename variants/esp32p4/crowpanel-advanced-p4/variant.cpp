@@ -48,16 +48,9 @@ bool stc8_battery_info_get(Stc8BatteryInfo *info)
 
 void earlyInitVariant()
 {
-    delay(50); // wait until STC8 IO expander is up
-}
-
-extern "C" void initVariant(void)
-{
-#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_SDMMC_POWER_PIN)
-    // Ensure setLDOPower() exits early for this board family.
-    // On ESP32-P4, Arduino SPI may attempt SDMMC on-chip LDO setup when SPI uses
-    // pins that match SDMMC slot0 IOMUX pins (for example, GPIO 47/48 on p4-50).
-    // Pre-tagging BOARD_SDMMC_POWER_PIN as "SDMMC POWER" short-circuits that path.
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#if defined(CROWPANEL_ADV_P4_50) || defined(CROWPANEL_ADV_P4_V1_0)
+    // Short-circuit setLDOPower() only on P4-50 and V1.0 where VDD_IO_5 is hardwired to 3V3
     if (perimanPinIsValid(BOARD_SDMMC_POWER_PIN)) {
         pinMode(BOARD_SDMMC_POWER_PIN, OUTPUT);
         digitalWrite(BOARD_SDMMC_POWER_PIN, BOARD_SDMMC_POWER_ON_LEVEL);
@@ -68,6 +61,19 @@ extern "C" void initVariant(void)
         }
         perimanSetPinBusExtraType(BOARD_SDMMC_POWER_PIN, "SDMMC POWER");
     }
+#else
+    // V1.1 / V1.2 / V1.3: VDD_IO_5 (GPIO 39-48) is powered by internal LDO_VO4 (channel 4).
+    // Power it at 3.3 V before Wire.begin(45, 46) probes the STC8 (0x2F) and GT911 (0x5D).
+    static esp_ldo_channel_handle_t ldo_vo4_handle = nullptr;
+    if (!ldo_vo4_handle) {
+        esp_ldo_channel_config_t ldo_cfg = {
+            .chan_id = BOARD_SDMMC_POWER_CHANNEL, // 4 -> LDO_VO4
+            .voltage_mv = 3300,
+        };
+        esp_ldo_acquire_channel(&ldo_cfg, &ldo_vo4_handle);
+    }
+    delay(50); // wait until STC8 IO expander is up
+#endif
 #endif
 #ifdef AUDIO_AMP_CTRL
     pinMode(AUDIO_AMP_CTRL, OUTPUT);
