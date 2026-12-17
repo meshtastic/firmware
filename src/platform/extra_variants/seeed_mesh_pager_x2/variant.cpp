@@ -355,6 +355,13 @@ bool directionalPadReadPort(uint8_t port, uint8_t &value)
     return expanderInitialized && ioExpander.readInputPort(port, value);
 }
 
+// BQ25302 STAT is open-drain: LOW while charging, so a faulted (blinking) charger reads as charging half the time.
+bool x2IsCharging()
+{
+    uint8_t port = 0;
+    return directionalPadReadPort(0, port) && !(port & (1U << EXP_PIN_CHARGER_STAT));
+}
+
 bool readKeypadState(uint8_t &pressedKeys)
 {
     uint8_t portState = 0;

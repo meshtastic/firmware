@@ -658,6 +658,8 @@ class AnalogBatteryLevel : public HasBatteryLevel
         return digitalRead(EXT_CHRG_DETECT) == EXT_CHRG_DETECT_VALUE || isVbusIn();
 #elif defined(EXT_CHRG_DETECT)
         return digitalRead(EXT_CHRG_DETECT) == EXT_CHRG_DETECT_VALUE;
+#elif defined(EXT_CHRG_DETECT_FN)
+        return EXT_CHRG_DETECT_FN(); // charge status behind an IO expander rather than a GPIO
 #elif defined(BATTERY_CHARGING_INV)
         return !digitalRead(BATTERY_CHARGING_INV);
 #else

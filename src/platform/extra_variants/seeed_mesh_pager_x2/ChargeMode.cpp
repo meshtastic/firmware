@@ -24,27 +24,6 @@ constexpr uint16_t FRAME_OK = 0xFFFF;
 constexpr uint16_t FRAME_FAULT = 0xF800;
 RTC_NOINIT_ATTR uint32_t chargeRequest;
 
-int batterySegments()
-{
-    uint32_t totalMv = 0;
-    for (int sample = 0; sample < 8; ++sample)
-        totalMv += analogReadMilliVolts(BATTERY_PIN);
-    const uint32_t batteryMv = (totalMv / 8) * ADC_MULTIPLIER;
-    constexpr uint16_t levels[] = {4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300};
-    if (batteryMv < 2500 || batteryMv > 4600)
-        return 2;
-    for (int index = 0; index < 11; ++index) {
-        if (batteryMv >= levels[index]) {
-            if (index == 0)
-                return 3;
-            const float percent = 10.0f * (10 - index + float(batteryMv - levels[index]) / (levels[index - 1] - levels[index]));
-            const int segments = (percent * 4 + 50) / 100;
-            return segments < 4 ? segments : 3;
-        }
-    }
-    return 0;
-}
-
 void drawBatteryFrame(LGFX_GENERIC &lcd, uint16_t color)
 {
     lcd.fillRoundRect(100, 30, 120, 180, 8, color);
@@ -53,10 +32,10 @@ void drawBatteryFrame(LGFX_GENERIC &lcd, uint16_t color)
 }
 
 // Only repaint segments whose color changed; repainting the whole battery flickers.
-void drawBatterySegments(LGFX_GENERIC &lcd, int segments, bool pulse, int32_t (&shown)[4])
+void drawBatterySegments(LGFX_GENERIC &lcd, int segments, int32_t (&shown)[4])
 {
     for (int segment = 0; segment < 4; ++segment) {
-        const uint16_t color = segment < segments ? 0x07E0 : (segment == segments && pulse ? 0x03E0 : 0);
+        const uint16_t color = segment < segments ? 0x07E0 : 0;
         if (shown[segment] == color)
             continue;
         lcd.fillRoundRect(108, 167 - 43 * segment, 104, 35, 4, color);
@@ -85,10 +64,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 {
     bool ready = true;
     for (uint8_t pin : {EXP_PIN_GNSS_SLEEP_INT, EXP_PIN_SEN_EN, EXP_PIN_SD_PWR_EN, EXP_PIN_GNSS_VRTC_EN, EXP_PIN_GNSS_PWR_EN,
-                        EXP_PIN_PA_PWR_EN, EXP_PIN_LORA_RESET})
+                        EXP_PIN_PA_PWR_EN, EXP_PIN_LORA_RESET, EXP_PIN_BAT_ADC_EN})
         ready &= drivePin(pin, false);
     ready &= drivePin(EXP_PIN_BUTTON_RETURN, false);
-    ready &= drivePin(EXP_PIN_BAT_ADC_EN, true);
     ready &= drivePin(EXP_PIN_LCD_PWR_EN, true);
     ready &= drivePin(EXP_PIN_LCD_RST, false);
     delay(20);
@@ -123,10 +101,8 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
         uint32_t lastEdgeMs = millis();
         bool full = false;
         bool fault = false;
-        const int frozenSegments = batterySegments();
         const uint32_t shownAt = millis();
         int previousSegments = -1;
-        bool previousPulse = false;
         bool visible = true;
         while (visible || digitalRead(BUTTON_PIN) == HIGH) {
             const bool pressed = digitalRead(BUTTON_PIN) == HIGH;
@@ -170,13 +146,11 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
             }
             const uint32_t elapsedMs = millis() - shownAt;
             const int frame = elapsedMs / 450;
-            const bool animating = !full && !fault && frame < 10;
-            const int segments = full ? 4 : (animating ? (frame % 5 + 1) % 5 : frozenSegments);
-            const bool pulse = !full && !fault && !animating && (elapsedMs / 600) % 2;
-            if (segments != previousSegments || pulse != previousPulse) {
-                drawBatterySegments(lcd, segments, pulse, shownColors);
+            // No level shown: the ADC reads high under charge and is not a fuel gauge. Fill loop = charging.
+            const int segments = full ? 4 : (fault ? 0 : (frame % 5 + 1) % 5);
+            if (segments != previousSegments) {
+                drawBatterySegments(lcd, segments, shownColors);
                 previousSegments = segments;
-                previousPulse = pulse;
                 lcd.setBrightness(visible ? BRIGHTNESS_DEFAULT : 0);
             }
             if (visible && Throttle::hasElapsed(shownAt, SHOW_MS)) {
