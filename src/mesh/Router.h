@@ -359,7 +359,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 #endif
 };
 
-enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT };
+// DECODE_SIGNATURE_MISMATCH: a signature failed against the key we hold for the sender, or the one its NodeInfo claims.
+enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT, DECODE_SIGNATURE_MISMATCH };
 enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT, NAK_UNKNOWN_PUBKEY, NAK_NO_CHANNEL };
 
 /** FIXME - move this into a mesh packet class
@@ -384,8 +385,8 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p);
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 /** Enforce the configured XEdDSA receive policy. The caller must hold cryptLock.
- * Returns false when the packet must be dropped. */
-bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p);
+ * Returns false when the packet must be dropped; *keyMismatch says whether a signature failed against a key. */
+bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p, bool *keyMismatch = nullptr);
 #endif
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
