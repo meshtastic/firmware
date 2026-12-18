@@ -18,8 +18,9 @@ void x2RequestChargeMode();
 static void x2PowerOff();
 #endif
 
-// PowerButton.cpp; kept apart because firmware headers and AudioBoard.h both define GpioPin.
+// PowerButton.cpp and GnssRail.cpp; kept apart because firmware headers and AudioBoard.h both define GpioPin.
 void startPowerButtonMonitor();
+void x2HookGnssRail();
 
 namespace
 {
@@ -312,6 +313,11 @@ void parkPeripherals()
 
 } // namespace
 
+bool x2SetGnssRail(bool on)
+{
+    return expanderInitialized && writeExpanderPin(EXP_PIN_GNSS_PWR_EN, on);
+}
+
 void x2AudioAmpSet(bool on)
 {
     if (!expanderInitialized)
@@ -520,6 +526,8 @@ void lateInitVariant()
             // LOG_ERROR("Skipping ES8311 init because TCA6424 is not ready");
         }
     }
+
+    x2HookGnssRail();
 
     // main.cpp already called Wire1.begin() during its I2C init block.  End +
     // begin here ensures the driver starts from a clean state before the codec

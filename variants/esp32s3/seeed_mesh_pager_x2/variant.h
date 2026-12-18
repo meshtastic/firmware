@@ -153,7 +153,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define LR2021_DIO3_TCXO_VOLTAGE 3.0
 #define LR2021_DIO_AS_RF_SWITCH
 
-// GPS/GNSS - L76K (UART)
+// GPS/GNSS - Airoha AG3335 (UART)
 #define HAS_GPS 1
 #define GPS_BAUDRATE 115200
 #define GPS_TX_PIN 43          // UART1 TX
