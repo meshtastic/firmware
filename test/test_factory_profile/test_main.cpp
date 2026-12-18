@@ -32,9 +32,12 @@
 //   LocalConfig): a shared key pair would give every flashed device the same identity, a version stamp
 //   would confuse the persistence upgrade check, and frequency or duty-cycle overrides or a custom modem
 //   would take every device off its band plan
-// - managed mode without a usable admin key, a region, TX, or PKI in the build: the device would refuse
-//   local admin with no remote path left
-// - ROUTER / ROUTER_LATE / LOST_AND_FOUND being handed out by a shared image (userPrefs forbids it too)
+// - managed mode without a usable admin key, a region, TX, or PKI in the build, or with KNOWN_ONLY rebroadcast
+//   (a new device knows no admin to let through): the device would refuse local admin with no remote path left
+// - a primary channel named "admin", which AdminModule takes for the legacy admin channel, refusing every PKI
+//   admin packet on it
+// - ROUTER / ROUTER_LATE / LOST_AND_FOUND being handed out by a shared image (userPrefs forbids it too), or the
+//   deprecated ROUTER_CLIENT / REPEATER, which no client can set
 // - a NodeInfo interval under the mesh-wide floor, or a BLE PIN that isn't six digits
 // - an unknown region, modem preset, role, rebroadcast mode, GPS mode or pairing mode, a preset or
 //   2.4 GHz region the radio can't use (a region alone is judged with the stock LONG_FAST, which the radio
@@ -52,7 +55,8 @@
 // - a profile setting the merge forgets to apply, or one whose field number drifts from LocalConfig's
 // - the decision depending on device state (a config-only reset keeps the device's key in the defaults),
 //   or the sections deciding separately, so names or channels land while the config is refused
-// - profile lists appended to the defaults' lists (overflow), the first-boot modem reset undoing the
+// - profile lists appended to the defaults' lists (overflow), a default admin key left past the profile's
+//   list (AdminKeys trusts every 32-byte slot, so it would keep its access), the first-boot modem reset undoing the
 //   profile's preset, TX power and slot, a profile's preset left unused behind a build's custom modem, a
 //   profile role without its role defaults, or MQTT left on where the build can't run it
 
@@ -386,6 +390,40 @@ void test_weak_admin_keys_rejected()
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
+void test_managed_rejects_known_only_rebroadcast()
+{
+    // KNOWN_ONLY drops a packet from a sender the NodeDB lacks before decoding it (perhapsDecode() in Router.cpp),
+    // and a flashed or factory-reset device knows nobody. Managed mode refuses local admin, so nothing could ever
+    // reach AdminModule: no admin packet decodes, and no NodeInfo teaches the device who the admin is.
+#if MESHTASTIC_EXCLUDE_PKI
+    TEST_IGNORE_MESSAGE("a build without PKI refuses managed mode outright");
+#endif
+    auto p = withUsLora();
+    addAdminKey(p);
+    p.config.security.has_is_managed = true;
+    p.config.security.is_managed = true;
+    p.config.has_device = true;
+    p.config.device.has_rebroadcast_mode = true;
+    p.config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    // The other modes decode packets from strangers, the admin's included
+    for (auto mode :
+         {meshtastic_Config_DeviceConfig_RebroadcastMode_ALL, meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY,
+          meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY}) {
+        p.config.device.rebroadcast_mode = mode;
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    }
+
+    // Unmanaged, the owner keeps local admin and can change the mode later
+    p.config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
+    p.config.security.is_managed = false;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+}
+
 void test_router_roles_rejected_client_mute_accepted()
 {
     auto p = baseProfile();
@@ -403,6 +441,26 @@ void test_router_roles_rejected_client_mute_accepted()
     p.config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE;
     buildSlot(p);
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
+}
+
+void test_deprecated_roles_rejected()
+{
+    // AdminModule turns ROUTER_CLIENT and REPEATER into CLIENT on a set-config, so a profile must not store either.
+    auto p = baseProfile();
+    p.has_config = true;
+    p.config.has_device = true;
+    p.config.device.has_role = true;
+    for (auto role : {meshtastic_Config_DeviceConfig_Role_ROUTER_CLIENT, meshtastic_Config_DeviceConfig_Role_REPEATER}) {
+        p.config.device.role = role;
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    }
+    // Roles a client can still set stay accepted
+    for (auto role : {meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE, meshtastic_Config_DeviceConfig_Role_TRACKER}) {
+        p.config.device.role = role;
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    }
 }
 
 void test_node_info_interval_floor()
@@ -666,6 +724,36 @@ void test_zero_index_psk_rejected()
         buildSlot(p);
         assertStatus(FactoryProfileStatus::OK, decodeFresh());
     }
+}
+
+void test_primary_channel_named_admin_rejected()
+{
+    // PKI admin packets decode as channel 0 (perhapsDecode() in Router.cpp), and AdminModule takes a channel named
+    // "admin", in any case, for the legacy admin channel and refuses admin on it while admin_channel_enabled is off,
+    // which a profile can't turn on. That name on the primary channel would block every remote admin, and leave a
+    // managed device with no admin at all.
+    auto p = baseProfile();
+    p.channels_count = 2;
+    for (pb_size_t i = 0; i < p.channels_count; i++) {
+        p.channels[i].psk.size = 1;
+        p.channels[i].psk.bytes[0] = 1;
+    }
+    for (const char *name : {"admin", "Admin", "ADMIN"}) {
+        strcpy(p.channels[0].name, name);
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    }
+
+    // Only the exact name matches
+    strcpy(p.channels[0].name, "admins");
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    // A secondary channel may carry it: PKI admin never decodes there
+    strcpy(p.channels[0].name, "Event");
+    strcpy(p.channels[1].name, "admin");
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
 void test_channel_position_precision_boundary()
@@ -1198,6 +1286,10 @@ void test_merge_profile_lists_replace_defaults()
     TEST_ASSERT_EQUAL_UINT32(2, withProfileKeys.security.admin_key_count);
     TEST_ASSERT_EQUAL_UINT8(0x5a, withProfileKeys.security.admin_key[0].bytes[0]);
     TEST_ASSERT_EQUAL_UINT8(0x5b, withProfileKeys.security.admin_key[1].bytes[0]);
+    // The third default key is gone, not just uncounted: AdminKeys trusts any slot holding 32 bytes
+    const uint8_t zeros[32] = {};
+    TEST_ASSERT_EQUAL_UINT32(0, withProfileKeys.security.admin_key[2].size);
+    TEST_ASSERT_EQUAL_MEMORY(zeros, withProfileKeys.security.admin_key[2].bytes, sizeof(zeros));
 
     // A profile with no keys keeps the defaults', even when it carries other security settings
     auto noKeys = withUsLora();
@@ -1528,7 +1620,9 @@ void setup()
     RUN_TEST(test_short_admin_key_rejected);
     RUN_TEST(test_managed_needs_admin_key_region_and_tx);
     RUN_TEST(test_weak_admin_keys_rejected);
+    RUN_TEST(test_managed_rejects_known_only_rebroadcast);
     RUN_TEST(test_router_roles_rejected_client_mute_accepted);
+    RUN_TEST(test_deprecated_roles_rejected);
     RUN_TEST(test_node_info_interval_floor);
     RUN_TEST(test_unknown_enums_rejected);
     RUN_TEST(test_hop_limit_boundary);
@@ -1542,6 +1636,7 @@ void setup()
     RUN_TEST(test_bluetooth_pin_is_six_digits);
     RUN_TEST(test_channel_psk_lengths);
     RUN_TEST(test_zero_index_psk_rejected);
+    RUN_TEST(test_primary_channel_named_admin_rejected);
     RUN_TEST(test_channel_position_precision_boundary);
     RUN_TEST(test_invalid_utf8_name_rejected);
     RUN_TEST(test_splash_image_size_must_match_dimensions);

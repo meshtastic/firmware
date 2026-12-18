@@ -1,4 +1,5 @@
 #include "FactoryProfile.h"
+#include "Channels.h"
 #include "DebugConfiguration.h"
 #include "Default.h"
 #include "MeshTypes.h"
@@ -192,6 +193,8 @@ void applyConfig(const meshtastic_FactoryProfile_ConfigDefaults &src, meshtastic
         static_assert(sizeof(dst.security.admin_key) == sizeof(sec.admin_key), "admin key lists differ");
         // An empty list is an absent one on the wire, so it keeps the default keys
         if (sec.admin_key_count) {
+            // AdminKeys trusts every 32-byte slot, so a default key left past the list would keep its access
+            memset(dst.security.admin_key, 0, sizeof(dst.security.admin_key));
             dst.security.admin_key_count = sec.admin_key_count;
             for (pb_size_t i = 0; i < sec.admin_key_count; i++) {
                 dst.security.admin_key[i].size = sec.admin_key[i].size;
@@ -283,6 +286,10 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
                 d.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE ||
                 d.role == meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND)
                 return fail(errBuf, errLen, "device.role %d not allowed in a profile", d.role);
+            // Deprecated: AdminModule turns these into CLIENT, so no client can set them either
+            if (d.role == meshtastic_Config_DeviceConfig_Role_ROUTER_CLIENT ||
+                d.role == meshtastic_Config_DeviceConfig_Role_REPEATER)
+                return fail(errBuf, errLen, "device.role %d is deprecated", d.role);
         }
         if (d.has_rebroadcast_mode && d.rebroadcast_mode > _meshtastic_Config_DeviceConfig_RebroadcastMode_MAX)
             return fail(errBuf, errLen, "device.rebroadcast_mode %d unknown", d.rebroadcast_mode);
@@ -322,6 +329,10 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
                 return fail(errBuf, errLen, "security.is_managed needs lora.region");
             if (!lora.tx_enabled)
                 return fail(errBuf, errLen, "security.is_managed needs lora.tx_enabled");
+            // KNOWN_ONLY drops a sender the NodeDB lacks before decoding, and a new device knows no admin
+            if (c.has_device && c.device.has_rebroadcast_mode &&
+                c.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY)
+                return fail(errBuf, errLen, "security.is_managed can't use device.rebroadcast_mode KNOWN_ONLY");
         }
     }
     return true;
@@ -329,6 +340,9 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
 
 bool validateChannels(const meshtastic_FactoryProfile &p, char *errBuf, size_t errLen)
 {
+    // PKI admin decodes as channel 0, and AdminModule refuses admin on a channel named "admin" unless legacy admin is on
+    if (p.channels_count > 0 && strcasecmp(p.channels[0].name, Channels::adminChannel) == 0)
+        return fail(errBuf, errLen, "channels[0] can't be named %s: it would block PKI admin", Channels::adminChannel);
     for (pb_size_t i = 0; i < p.channels_count; i++) {
         const auto &ch = p.channels[i];
         const auto pskLen = ch.psk.size;
