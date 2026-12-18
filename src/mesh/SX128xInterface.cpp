@@ -1,6 +1,7 @@
 #if RADIOLIB_EXCLUDE_SX128X != 1
 #include "SX128xInterface.h"
 #include "Throttle.h"
+#include "airtime.h"
 #include "configuration.h"
 #include "error.h"
 #include "main.h"
@@ -186,6 +187,8 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
         int16_t err = beginModem();
         if (err == RADIOLIB_ERR_NONE)
             err = lora.setCRC(2);
+        if (err == RADIOLIB_ERR_NONE && !isFastModem())
+            err = lora.setCodingRate(cr, cr != 7); // lora.begin() leaves long interleaving off
         if (err != RADIOLIB_ERR_NONE)
             LOG_ERROR("SX128X beginModem %s%d", radioLibErr, err);
         return err;
@@ -559,6 +562,11 @@ template <typename T> bool SX128xInterface<T>::sendNextFrame()
     int16_t res = transmitFragment();
     if (res != RADIOLIB_ERR_NONE) {
         LOG_ERROR("FLRC fragment %u/%u failed, error=%d", txFragNext, txFragCount, res);
+        uint32_t us = 0; // the fragments before this one went out: log their airtime (txFragNext counts this one)
+        for (uint8_t i = 0; i + 1 < txFragNext; i++)
+            us += flrc::frameTimeUs(flrc::fragmentLen(txFragLen, txFragCount, i) + 2, fastModem.bitrateKbps, fastModem.crNum,
+                                    fastModem.crDen, FLRC_PREAMBLE_BITS);
+        airTime->logAirtime(TX_LOG, (us + 999) / 1000);
         return false;
     }
     return true;

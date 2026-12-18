@@ -114,7 +114,7 @@ class Reassembler
 
   private:
     static constexpr uint8_t NONE = 0xFF;
-    uint8_t data_[256];
+    uint8_t data_[256] = {};
     size_t len_ = 0;
     uint8_t tag_ = 0, id_ = 0, count_ = 0, next_ = NONE;
     uint32_t lastMs_ = 0, staleMs_ = 0;

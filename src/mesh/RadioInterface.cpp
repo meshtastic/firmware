@@ -1511,6 +1511,7 @@ void RadioInterface::applyModemConfig()
                       DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true));
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             loraConfig.modem_preset = newRegion->getDefaultPreset();
+            channels.onConfigChanged(); // the default channel is named after the preset, so rehash it
         }
         fastModemParams(loraConfig.modem_preset, newRegion->wideLora, fastModem);
         uint8_t newcr;
