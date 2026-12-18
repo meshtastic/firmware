@@ -328,8 +328,6 @@ constexpr const char *kAttemptSkipLine = "position sharing disabled on all chann
 class PositionModuleTestShim : public PositionModule
 {
   public:
-    using PositionModule::allocReply;
-    using PositionModule::handleReceivedProtobuf;
     using PositionModule::runOnce;
     bool requestIgnored() const { return ignoreRequest; }
 };
@@ -711,21 +709,21 @@ static void test_trySmartBroadcast_sharingOff_isQuiet()
 // Meshtastic clients that send position requests drop (ATAK itself never sends one), so the reply is airtime nobody
 // uses. A TAK tracker answers nothing and marks the request ignored, so MeshModule sends no NAK either. The CLIENT case
 // is the control: the same request still gets a POSITION_APP reply, so the check must not match every role.
+// Driven through replyOnPositionChannel(), which sets the reply precision from the position channel and calls the
+// same allocReply() that MeshModule calls for a want_response request.
 //
-// Regression guarded: deleting the TAK_TRACKER check returns a PLI; dropping its ignoreRequest leaves the request
+// Regression guarded: deleting the TAK_TRACKER check sends a PLI; dropping its ignoreRequest leaves the request
 // unignored; a check that matched every role fails the CLIENT control.
-static meshtastic_MeshPacket *receivePositionRequest()
+static void answerPositionRequest()
 {
     meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
     req.from = 0x22222222;
     req.to = kLocalNode;
-    req.channel = 0;
+    req.id = 0x5151;
     req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     req.decoded.portnum = meshtastic_PortNum_POSITION_APP;
     req.decoded.want_response = true;
-    meshtastic_Position theirs = meshtastic_Position_init_zero;
-    gateModule->handleReceivedProtobuf(req, &theirs); // sets the reply precision from the request's channel
-    return gateModule->allocReply();
+    gateModule->replyOnPositionChannel(req);
 }
 
 static void test_allocReply_takTracker_ignoresPositionRequest()
@@ -734,12 +732,9 @@ static void test_allocReply_takTracker_ignoresPositionRequest()
     setPositionSharing(true);
     config.device.role = meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
 
-    meshtastic_MeshPacket *reply = receivePositionRequest();
-    meshtastic_PortNum port = reply ? reply->decoded.portnum : meshtastic_PortNum_UNKNOWN_APP;
-    if (reply)
-        packetPool.release(reply);
+    answerPositionRequest();
 
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_PortNum_UNKNOWN_APP, port, "a TAK tracker answered a position request");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gateRouter->sentPackets.size(), "a TAK tracker answered a position request");
     TEST_ASSERT_TRUE_MESSAGE(gateModule->requestIgnored(), "the request was not marked ignored, so MeshModule NAKs it");
 }
 
@@ -748,12 +743,10 @@ static void test_allocReply_client_answersPositionRequest()
     installGateFixture();
     setPositionSharing(true);
 
-    meshtastic_MeshPacket *reply = receivePositionRequest();
-    meshtastic_PortNum port = reply ? reply->decoded.portnum : meshtastic_PortNum_UNKNOWN_APP;
-    if (reply)
-        packetPool.release(reply);
+    answerPositionRequest();
 
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_PortNum_POSITION_APP, port, "a CLIENT stopped answering position requests");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, positionSends(), "a CLIENT stopped answering position requests");
+    TEST_ASSERT_EQUAL_UINT32(0x5151, gateRouter->sentPackets[0].decoded.request_id);
     TEST_ASSERT_FALSE(gateModule->requestIgnored());
 }
 
