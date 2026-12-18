@@ -43,6 +43,9 @@
 #include <string>
 #include <unity.h>
 #include <vector>
+#include <filesystem>
+#include <cstdio>
+#include <cstdlib>
 #if ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
 #endif
@@ -752,9 +755,26 @@ static void test_allocReply_client_answersPositionRequest()
 
 void setUp(void) {}
 
+static void diagListHome(const char *when)
+{
+    const char *home = getenv("HOME");
+    if (!home)
+        return;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(home, ec); it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec)
+            break;
+        if (!it->is_regular_file(ec))
+            continue;
+        auto t = std::filesystem::last_write_time(*it, ec).time_since_epoch().count();
+        printf("DIAGFS %s %s size=%llu t=%lld\n", when, it->path().c_str(), (unsigned long long)it->file_size(ec), (long long)t);
+    }
+}
+
 void tearDown(void)
 {
     removeGateFixture();
+    diagListHome(Unity.CurrentTestName);
 }
 
 extern "C" {
