@@ -181,6 +181,9 @@ void setUp(void)
 
 void tearDown(void)
 {
+    // AdminModule passes remote admin to the client queue; free what no client drained
+    while (meshtastic_MeshPacket *queued = mockService->getForPhone())
+        packetPool.release(queued);
     service = nullptr;
     delete mockService;
     mockService = nullptr;

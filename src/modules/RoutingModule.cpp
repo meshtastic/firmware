@@ -5,6 +5,9 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#if !MESHTASTIC_EXCLUDE_ADMIN
+#include "modules/AdminModule.h"
+#endif
 
 RoutingModule *routingModule;
 
@@ -30,9 +33,17 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
     printPacket("Routing sniffing", &mp);
     router->sniffReceived(&mp, r);
 
+#if !MESHTASTIC_EXCLUDE_ADMIN
+    // AdminModule passes remote admin to the client itself, holding back a response it did not ask for
+    const bool adminDelivers = adminModule && mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+                               mp.decoded.portnum == meshtastic_PortNum_ADMIN_APP;
+#else
+    const bool adminDelivers = false;
+#endif
+
     // FIXME - move this to a non promsicious PhoneAPI module?
     // Note: we are careful not to send back packets that started with the phone back to the phone
-    if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0)) {
+    if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0) && !adminDelivers) {
         printPacket("Delivering rx packet", &mp);
         service->handleFromRadio(&mp);
     }

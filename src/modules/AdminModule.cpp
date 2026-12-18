@@ -155,7 +155,11 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
-    if (messageIsResponse(r)) {
+    const bool isResponse = messageIsResponse(r);
+    // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
+    if (mp.from != 0 && !isResponse)
+        service->handleFromRadio(&mp);
+    if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
         // local client, which PhoneAPI has already gated.
         const pb_size_t moduleConfigTag = r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag
@@ -166,6 +170,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
         LOG_TRACE("Allow admin response message");
+        if (mp.from != 0)
+            service->handleFromRadio(&mp);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the
         // mesh: RF, MQTT and UDP ingress drop it, and the source gate above rejects

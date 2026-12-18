@@ -2806,6 +2806,9 @@ void tearDown(void)
     }
 #endif
     restoreAdminRadioGlobals();
+    // AdminModule passes remote admin to the client queue; free what no client drained
+    while (meshtastic_MeshPacket *queued = mockMeshService->getForPhone())
+        packetPool.release(queued);
     service = nullptr;
     delete mockMeshService;
     mockMeshService = nullptr;
