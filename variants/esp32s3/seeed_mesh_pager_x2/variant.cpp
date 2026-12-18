@@ -146,7 +146,7 @@ bool writeExpanderPin(uint8_t pin, bool level)
 
 constexpr uint32_t AUDIO_AMP_GRACE_MS = 2000;   // keeps the amp warm between back-to-back tones
 constexpr uint32_t AUDIO_AMP_POWER_UP_MS = 600; // silence streamed after the amp rail comes up, NS4150B start-up from cold
-constexpr int AUDIO_VOLUME_DEFAULT = 87; // slider 0-100, see codecWriteVolume()
+constexpr int AUDIO_VOLUME_DEFAULT = 65; // slider 0-100, see codecWriteVolume()
 constexpr uint32_t CODEC_IDLE_MS = 30000;       // awake idle time before the ES8311 powers down
 constexpr uint32_t CODEC_BOOT_SETTLE_MS = 2000; // the first frames after a codec init are swallowed
 constexpr uint32_t CODEC_WAKE_SETTLE_MS = 500;
