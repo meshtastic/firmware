@@ -2,6 +2,7 @@
 #if HAS_SCREEN
 
 #include "graphics/EmoteRenderer.h"
+#include "graphics/fontpack/FontPacks.h"
 #include <algorithm>
 #include <cstring>
 
@@ -51,12 +52,102 @@ size_t utf8CharLen(uint8_t c)
     return 1;
 }
 
+uint32_t utf8CodePoint(const char *s, size_t len)
+{
+    if (len == 0)
+        return 0xFFFD;
+    const uint8_t c = static_cast<uint8_t>(s[0]);
+    const size_t n = utf8CharLen(c);
+    if (n > len)
+        return 0xFFFD;
+    if (n == 1)
+        return c;
+    uint32_t cp = c & (0x7F >> n);
+    for (size_t i = 1; i < n; i++)
+        cp = (cp << 6) | (static_cast<uint8_t>(s[i]) & 0x3F);
+    return cp;
+}
+
+// Characters of scripts written without spaces: a line can break next to any of them (but see canBreakBetween)
+static bool isNoSpaceScript(uint32_t cp)
+{
+    return (cp >= 0x2E80 && cp <= 0x9FFF) || // CJK radicals, punctuation, kana, Bopomofo, ideographs
+           (cp >= 0xA960 && cp <= 0xA97F) || // Hangul jamo extended-A
+           (cp >= 0xAC00 && cp <= 0xD7FF) || // Hangul syllables, jamo extended-B
+           (cp >= 0xF900 && cp <= 0xFAFF) || // CJK compatibility ideographs
+           (cp >= 0xFE30 && cp <= 0xFE4F) || // CJK compatibility forms
+           (cp >= 0xFF00 && cp <= 0xFFEF) || // halfwidth and fullwidth forms
+           (cp >= 0x20000 && cp <= 0x3FFFF); // CJK ideographs, supplementary planes
+}
+
+static bool isInList(uint32_t cp, const uint16_t *list, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (list[i] == cp)
+            return true;
+    }
+    return false;
+}
+
+// The line-breaking rules (kinsoku) and their lists are from meshtastic/firmware#12469 by mntszk (Japanese on OLED
+// displays); the same rules hold for Chinese.
+
+// Opening brackets and quotes: not at the end of a line
+static bool isNoBreakAfter(uint32_t cp)
+{
+    static const uint16_t OPENING[] = {'(',    '[',    0x2018, 0x201C, 0x3008, 0x300A, 0x300C, 0x300E,
+                                       0x3010, 0x3014, 0x3016, 0xFF08, 0xFF3B, 0xFF5B, 0xFF62};
+    return isInList(cp, OPENING, sizeof(OPENING) / sizeof(OPENING[0]));
+}
+
+// Closing brackets and quotes, punctuation, iteration marks, small kana and the long-vowel mark: not at the start of a
+// line
+static bool isNoBreakBefore(uint32_t cp)
+{
+    static const uint16_t CLOSING[] = {
+        '!', ')', ',', '.', ':', ';', '?', ']', 0x2019, 0x201D, 0x2025, 0x2026, 0x2030, 0x2103, 0x3001, 0x3002, 0x3005, 0x3009,
+        0x300B, 0x300D, 0x300F, 0x3011, 0x3015, 0x3017, 0x309B, 0x309C, 0x309D, 0x309E, 0x30FB, 0x30FC, 0x30FD, 0x30FE, 0xFF01,
+        0xFF05, 0xFF09, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF3D, 0xFF5D, 0xFF61, 0xFF63, 0xFF64, 0xFF65, 0xFF70, 0xFF9E,
+        0xFF9F,
+        // Small kana
+        0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x3095, 0x3096, 0x30A1, 0x30A3, 0x30A5,
+        0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30F5, 0x30F6};
+    if (cp >= 0xFF67 && cp <= 0xFF6F) // halfwidth small kana
+        return true;
+    return isInList(cp, CLOSING, sizeof(CLOSING) / sizeof(CLOSING[0]));
+}
+
+static bool isFullwidthAlnum(uint32_t cp)
+{
+    return (cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A);
+}
+
+bool isInvisibleModifier(uint32_t cp)
+{
+    return (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0000 && cp <= 0xE01EF);
+}
+
+bool canBreakBetween(uint32_t prev, uint32_t next)
+{
+    if (prev == 0 || !(isNoSpaceScript(prev) || isNoSpaceScript(next)))
+        return false;
+    if (isInvisibleModifier(next) || isNoBreakAfter(prev) || isNoBreakBefore(next))
+        return false;
+    return !(isFullwidthAlnum(prev) && isFullwidthAlnum(next));
+}
+
 // Bytes the UTF-8 char at s[pos] occupies, clamped to what actually remains. A truncated multi-byte
 // lead (e.g. a lone 0xF0) near the end otherwise makes a walker read past the buffer - the payload of
 // a TEXT message is opaque bytes, so such truncated sequences are attacker-reachable.
+// A character's bytes from s[pos]: one for a byte that doesn't start a whole, valid sequence, as the drawing consumes it
+// (measuring, wrapping and drawing step through a line alike)
 static inline size_t utf8CharLenClamped(const char *s, size_t pos, size_t len)
 {
-    return std::min(utf8CharLen(static_cast<uint8_t>(s[pos])), len - pos);
+    const size_t n = std::min(utf8CharLen(static_cast<uint8_t>(s[pos])), len - pos);
+    for (size_t k = 1; k < n; k++)
+        if ((static_cast<uint8_t>(s[pos + k]) & 0xC0) != 0x80)
+            return 1;
+    return n;
 }
 
 static inline bool isPossibleEmoteLead(uint8_t c)
@@ -65,8 +156,28 @@ static inline bool isPossibleEmoteLead(uint8_t c)
     return c == 0xE2 || c == 0xF0;
 }
 
+// True when the character at s[pos] is drawn from the font packs (the built-in font doesn't have it)
+static inline bool isPackCharAt(const char *s, size_t pos, size_t len, uint32_t &cp, size_t &charLen)
+{
+#if HAS_FONTPACKS
+    if (static_cast<uint8_t>(s[pos]) < 0x80)
+        return false;
+    cp = FontPacks::decodeUtf8(s + pos, len - pos, charLen);
+    return FontPacks::handles(cp);
+#else
+    (void)s, (void)pos, (void)len, (void)cp, (void)charLen;
+    return false;
+#endif
+}
+
 static inline int getUtf8ChunkWidth(OLEDDisplay *display, const char *text, size_t len)
 {
+#if HAS_FONTPACKS
+    uint32_t cp;
+    size_t charLen;
+    if (isPackCharAt(text, 0, len, cp, charLen))
+        return FontPacks::advance(cp);
+#endif
     char chunk[5] = {0, 0, 0, 0, 0};
     if (len > 4)
         len = 4;
@@ -95,6 +206,16 @@ static inline size_t ignorableModifierLenAt(const char *s, size_t pos, size_t le
     if (isSkinToneAt(s, pos, len))
         return 4;
     return 0;
+}
+
+// A modifier that is never drawn (variation selectors, skin tones, tags), for layout and drawing: the ones emote
+// matching ignores, and the others isInvisibleModifier knows (U+FE0E...), which have no glyph of their own
+static inline size_t invisibleLenAt(const char *s, size_t pos, size_t len)
+{
+    if (const size_t n = ignorableModifierLenAt(s, pos, len))
+        return n;
+    const size_t n = utf8CharLenClamped(s, pos, len);
+    return n > 1 && isInvisibleModifier(utf8CodePoint(s + pos, n)) ? n : 0;
 }
 
 const Emote *findEmoteByLabel(const char *label, const Emote *emoteSet, int emoteCount)
@@ -215,7 +336,7 @@ static LineMetrics analyzeLineInternal(OLEDDisplay *display, const char *line, s
                                        const Emote *emoteSet, int emoteCount, int emoteSpacing)
 {
     // Scan once to collect width and tallest emote for this line.
-    LineMetrics metrics{0, fallbackHeight, false};
+    LineMetrics metrics{0, fallbackHeight, false, false};
     if (!line)
         return metrics;
 
@@ -231,13 +352,17 @@ static LineMetrics analyzeLineInternal(OLEDDisplay *display, const char *line, s
             continue;
         }
 
-        const size_t skipLen = ignorableModifierLenAt(line, i, lineLen);
+        const size_t skipLen = invisibleLenAt(line, i, lineLen);
         if (skipLen) {
             i += skipLen;
             continue;
         }
 
         const size_t charLen = utf8CharLenClamped(line, i, lineLen);
+        uint32_t cp;
+        size_t packLen;
+        if (isPackCharAt(line, i, lineLen, cp, packLen))
+            metrics.hasPackGlyph = true;
         if (display)
             metrics.width += getUtf8ChunkWidth(display, line + i, charLen);
         i += charLen;
@@ -273,8 +398,8 @@ int measureStringWithEmotes(OLEDDisplay *display, const char *line, const Emote 
     return analyzeLine(display, line, 0, emoteSet, emoteCount, emoteSpacing).width;
 }
 
-static int appendTextSpanAndMeasure(OLEDDisplay *display, int cursorX, int fontY, const char *text, size_t len, bool draw,
-                                    bool fauxBold)
+static int appendTextSpanAndMeasure(OLEDDisplay *display, int cursorX, int fontY, int fontHeight, const char *text, size_t len,
+                                    bool draw, bool fauxBold)
 {
     // Draw plain-text runs in chunks so UTF-8 stays intact.
     if (!text || len == 0)
@@ -283,8 +408,32 @@ static int appendTextSpanAndMeasure(OLEDDisplay *display, int cursorX, int fontY
     char chunk[33];
     size_t pos = 0;
     while (pos < len) {
+#if HAS_FONTPACKS
+        // A character the built-in font doesn't have comes from the font packs
+        uint32_t cp;
+        size_t packLen;
+        if (isPackCharAt(text, pos, len, cp, packLen)) {
+            if (draw) {
+                if (fauxBold)
+                    FontPacks::draw(display, cursorX + 1, fontY, fontHeight, cp);
+                cursorX += FontPacks::draw(display, cursorX, fontY, fontHeight, cp);
+            } else {
+                cursorX += FontPacks::advance(cp);
+            }
+            pos += packLen;
+            continue;
+        }
+#else
+        (void)fontHeight;
+#endif
+
         size_t chunkLen = 0;
         while (pos + chunkLen < len) {
+#if HAS_FONTPACKS
+            // End the chunk before a character from the packs
+            if (chunkLen > 0 && isPackCharAt(text, pos + chunkLen, len, cp, packLen))
+                break;
+#endif
             const size_t charLen = utf8CharLenClamped(text, pos + chunkLen, len);
             if (chunkLen + charLen >= sizeof(chunk))
                 break;
@@ -349,7 +498,7 @@ size_t truncateToWidth(OLEDDisplay *display, const char *line, char *out, size_t
         }
 
         if (advance == 0) {
-            const size_t skipLen = ignorableModifierLenAt(line, i, lineLen);
+            const size_t skipLen = invisibleLenAt(line, i, lineLen);
             if (skipLen) {
                 i += skipLen;
                 cut = i;
@@ -416,7 +565,7 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const char *line, 
             continue;
         }
 
-        const size_t skipLen = ignorableModifierLenAt(line, i, lineLen);
+        const size_t skipLen = invisibleLenAt(line, i, lineLen);
         if (skipLen) {
             i += skipLen;
             continue;
@@ -438,7 +587,7 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const char *line, 
             if (fauxBold && next + 1 < lineLen && line[next] == '*' && line[next + 1] == '*')
                 break;
 
-            if (ignorableModifierLenAt(line, next, lineLen))
+            if (invisibleLenAt(line, next, lineLen))
                 break;
 
             size_t nextMatchLen = 0;
@@ -451,7 +600,7 @@ void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const char *line, 
         if (next == i)
             next += utf8CharLenClamped(line, i, lineLen);
 
-        cursorX = appendTextSpanAndMeasure(display, cursorX, fontY, line + i, next - i, true, fauxBold && inBold);
+        cursorX = appendTextSpanAndMeasure(display, cursorX, fontY, fontHeight, line + i, next - i, true, fauxBold && inBold);
         i = next;
     }
 }
