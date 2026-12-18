@@ -10,13 +10,8 @@
 static const uint8_t TX = 37;
 static const uint8_t RX = 38;
 
-#if defined(CROWPANEL_ADV_P4_50)
 static const uint8_t SDA = 45;
 static const uint8_t SCL = 46;
-#else
-static const uint8_t SDA = 45;
-static const uint8_t SCL = 46;
-#endif
 
 // Use GPIOs 36 or lower on the P4 DevKit to avoid LDO power issues with high numbered GPIOs.
 static const uint8_t SS = 30;
@@ -81,7 +76,7 @@ static const uint8_t T13 = 15;
 #if defined(CROWPANEL_ADV_P4_50)
 #define BOARD_SDMMC_SLOT 0
 // Workaround for Arduino-ESP32 P4 SPI LDO auto-config on SDMMC slot0 pins (47/48).
-// Use a valid GPIO (aligned to variant LoRa CS) and pre-tag it in initVariant()
+// Use a valid GPIO (aligned to variant LoRa CS) and pre-tag it in earlyInitVariant()
 // so setLDOPower() short-circuits.
 #define BOARD_SDMMC_POWER_PIN 30
 #else
