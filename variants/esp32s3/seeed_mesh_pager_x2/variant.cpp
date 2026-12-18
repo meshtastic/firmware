@@ -400,6 +400,19 @@ bool directionalPadReadPort(uint8_t port, uint8_t &value)
     return expanderInitialized && ioExpander.readInputPort(port, value);
 }
 
+// BQ25302 STAT is open-drain: LOW while charging, so a faulted (blinking) charger reads as charging half the time.
+bool x2IsCharging()
+{
+    uint8_t port = 0;
+    return directionalPadReadPort(0, port) && !(port & (1U << EXP_PIN_CHARGER_STAT));
+}
+
+bool x2IsUsbIn()
+{
+    uint8_t port = 0;
+    return directionalPadReadPort(2, port) && (port & (1U << (EXP_PIN_USB_IN % 8)));
+}
+
 bool readKeypadState(uint8_t &pressedKeys)
 {
     uint8_t portState = 0;
@@ -488,7 +501,7 @@ void earlyInitVariant()
 
 #ifdef X2_POWER_KEY_UI
     if (x2ChargeModeRequested()) {
-        if (configureInput(EXP_PIN_BUTTON_PWR))
+        if (configureInput(EXP_PIN_CHARGER_STAT))
             x2RunChargeMode([](uint8_t port, uint8_t &value) { return ioExpander.readInputPort(port, value); }, configureOutput);
     }
     variantPowerOff = x2PowerOff;
@@ -509,7 +522,8 @@ void earlyInitVariant()
     keypadOk &= configureInput(EXP_PIN_BUTTON_RETURN);
 #endif
     ok &= keypadOk;
-    ok &= configureInput(EXP_PIN_BUTTON_PWR);
+    ok &= configureInput(EXP_PIN_CHARGER_STAT);
+    ok &= configureInput(EXP_PIN_USB_IN);
     ok &= configureInput(EXP_PIN_SD_DETECT);
     ok &= configureInput(EXP_PIN_IMU_INT1);
 
