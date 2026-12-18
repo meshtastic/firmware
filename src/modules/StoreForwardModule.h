@@ -41,6 +41,7 @@ class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<
 
     bool busy = 0;
     uint32_t busyTo = 0;
+    uint8_t busyChannel = 0; // the only channel whose broadcasts go to busyTo; see replayChannelFor()
     char routerMessage[meshtastic_Constants_DATA_PAYLOAD_LEN] = {0};
 
     std::unique_ptr<PacketHistoryStruct[], CFreeDeleter> packetHistory;
@@ -68,8 +69,15 @@ class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<
      */
     void historyAdd(const meshtastic_MeshPacket &mp);
     void statsSend(uint32_t to);
-    void historySend(uint32_t secAgo, uint32_t to);
-    uint32_t getNumAvailablePackets(NodeNum dest, uint32_t last_time);
+    /// replayChannelFor() values beyond a channel index: every channel (our own phone), or none.
+    static constexpr uint8_t ANY_CHANNEL = 0xFF;
+    static constexpr uint8_t NO_CHANNEL = 0xFE;
+    /// The channel whose broadcasts a request may get back: the one it proved it holds the key for.
+    static uint8_t replayChannelFor(const meshtastic_MeshPacket &request);
+    static bool isReplayable(const PacketHistoryStruct &entry, NodeNum dest, uint8_t channel);
+
+    void historySend(uint32_t secAgo, uint32_t to, uint8_t channel = ANY_CHANNEL);
+    uint32_t getNumAvailablePackets(NodeNum dest, uint32_t last_time, uint8_t channel = ANY_CHANNEL);
 
     /**
      * Send our payload into the mesh

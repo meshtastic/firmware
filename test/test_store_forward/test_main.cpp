@@ -4,11 +4,17 @@
 //
 // Regression guarded: a message addressed to the requester or broadcast is counted, our own
 // outgoing copy is not, and a full ring overwrites from the start instead of growing.
+//
+// Also replayChannelFor() and the channel filter: a requester gets broadcasts only from the channel its
+// request proved it holds the key for. Without it, a request on one channel (or a PKI request, which proves
+// no channel key at all) got back every private channel's history, including this node's own broadcasts
+// PKI-encrypted to the requester. DMs addressed to the requester still go back whatever their channel.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
 #include <unity.h>
 
+#include "mesh/NodeDB.h"
 #include "modules/StoreForwardModule.h"
 
 #if defined(ARCH_PORTDUINO)
@@ -80,12 +86,53 @@ void test_historyAdd_full_ring_overwrites_from_the_start(void)
     TEST_ASSERT_EQUAL_UINT32(1, module.getNumAvailablePackets(OTHER, 0));
 }
 
+void test_replay_sends_broadcasts_only_from_the_proven_channel(void)
+{
+    StoreForwardModule module;
+    meshtastic_MeshPacket ch0 = makeText(OTHER, NODENUM_BROADCAST, 1);
+    ch0.channel = 0;
+    meshtastic_MeshPacket ch1 = makeText(OTHER, NODENUM_BROADCAST, 2);
+    ch1.channel = 1;
+    meshtastic_MeshPacket dm = makeText(OTHER, PEER, 3);
+    dm.channel = 0;
+    module.historyAdd(ch0);
+    module.historyAdd(ch1);
+    module.historyAdd(dm);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, module.getNumAvailablePackets(PEER, 0, 1), "channel 1's broadcast and the DM");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, module.getNumAvailablePackets(PEER, 0, StoreForwardModule::NO_CHANNEL),
+                                     "no proven channel: the DM only");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, module.getNumAvailablePackets(PEER, 0, StoreForwardModule::ANY_CHANNEL),
+                                     "our own phone gets every channel");
+}
+
+void test_replay_channel_is_the_one_the_request_proved(void)
+{
+    meshtastic_MeshPacket request = makeText(PEER, LOCAL, 9);
+    request.channel = 2;
+    TEST_ASSERT_EQUAL_UINT8(2, StoreForwardModule::replayChannelFor(request));
+
+    NodeDB *saved = nodeDB;
+    nodeDB = new NodeDB();
+    request.pki_encrypted = true; // decodes as channel 0, but proves no channel key
+    request.channel = 0;
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
+                                    "a PKI request from a node never heard on a channel gets no broadcasts");
+    nodeDB->getOrCreateMeshNode(PEER)->channel = 1;
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, StoreForwardModule::replayChannelFor(request),
+                                    "a PKI request gets the channel the requester was last heard on");
+    delete nodeDB;
+    nodeDB = saved;
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_historyAdd_counts_requester_and_broadcast_only);
     RUN_TEST(test_historyAdd_full_ring_overwrites_from_the_start);
+    RUN_TEST(test_replay_sends_broadcasts_only_from_the_proven_channel);
+    RUN_TEST(test_replay_channel_is_the_one_the_request_proved);
     exit(UNITY_END());
 }
 
