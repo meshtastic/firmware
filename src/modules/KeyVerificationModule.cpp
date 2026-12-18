@@ -153,6 +153,8 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
                                           sizeof(cn->payload_variant.key_verification_final.remote_longname),
                                           nodeDB->getMeshNode(currentRemoteNode));
                 cn->payload_variant.key_verification_final.isSender = false;
+                strncpy(cn->payload_variant.key_verification_final.verification_characters, message + 15,
+                        sizeof(cn->payload_variant.key_verification_final.verification_characters) - 1);
                 service->sendClientNotification(cn);
             }
 
@@ -390,6 +392,10 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
     p->priority = meshtastic_MeshPacket_Priority_HIGH;
     service->sendToMesh(p, RX_SRC_LOCAL, true);
     currentState = KEY_VERIFICATION_SENDER_AWAITING_USER;
+    // The menu builds its own copy; a node driven from a client has only this notification to show it.
+    memset(message, 0, sizeof(message));
+    snprintf(message, sizeof(message), "Verification: \n");
+    generateVerificationCode(message + 15);
     IF_SCREEN(screen->requestMenu(graphics::menuHandler::KeyVerificationFinalPrompt);)
     meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
     if (cn) {
@@ -402,9 +408,11 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
                                   sizeof(cn->payload_variant.key_verification_final.remote_longname),
                                   nodeDB->getMeshNode(currentRemoteNode));
         cn->payload_variant.key_verification_final.isSender = true;
+        strncpy(cn->payload_variant.key_verification_final.verification_characters, message + 15,
+                sizeof(cn->payload_variant.key_verification_final.verification_characters) - 1);
         service->sendClientNotification(cn);
     }
-    LOG_INFO(message);
+    LOG_INFO("%s", message);
 
     return;
 }
@@ -428,6 +436,7 @@ void KeyVerificationModule::resetToIdle()
 {
     memset(hash1, 0, 32);
     memset(hash2, 0, 32);
+    memset(message, 0, sizeof(message)); // so a later session never shows this one's code
     if (sessionFromRemote)
         lastRemoteSessionMs = Time::skipZero(Time::getMillis()); // start the cooldown when the session ends, not when it opened
     sessionFromRemote = false;
