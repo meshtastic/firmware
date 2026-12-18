@@ -664,6 +664,45 @@ void test_receiveEmptyMeshPacket(void)
     TEST_ASSERT_TRUE(mockRoutingModule->ackNacks_.empty());
 }
 
+// An MQTT PUBLISH frame as a broker sends it. topicLength is the 16-bit length field, which a hostile broker may set
+// to anything; it is followed by topic and then payload.
+static std::string mqttPublishFrame(uint16_t topicLength, const std::string &topic, const std::string &payload)
+{
+    std::string frame(1, (char)MQTTPUBLISH);
+    size_t remaining = 2 + topic.size() + payload.size();
+    do {
+        uint8_t digit = remaining % 128;
+        remaining /= 128;
+        frame += (char)(remaining ? digit | 0x80 : digit);
+    } while (remaining);
+    frame += (char)(topicLength >> 8);
+    frame += (char)(topicLength & 0xff);
+    return frame + topic + payload;
+}
+
+// A PUBLISH whose topic length field (0xFFFF) runs far past the end of the packet. PubSubClient's loop_read() once
+// added that length to the topic offset in 16 bits, so the payload offset wrapped to a small value, passed its bounds
+// checks, and the memmove that NUL-terminates the topic copied 65535 bytes within the 1024-byte receive buffer: any
+// broker the node connects to could overwrite its heap. The frame must be dropped, and the well-formed PUBLISH behind
+// it must still arrive, which shows the bytes went through the real parser.
+void test_receiveDropsPublishWithTopicLengthPastPacket(void)
+{
+    const std::string topic = "msh/2/e/test/!87654321";
+    char channel[] = "test";
+    char gateway[] = "!87654321";
+    const meshtastic_ServiceEnvelope env = {
+        .packet = const_cast<meshtastic_MeshPacket *>(&decoded), .channel_id = channel, .gateway_id = gateway};
+    uint8_t bytes[256];
+    const size_t numBytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_ServiceEnvelope_msg, &env);
+
+    pubsub->buffer_.push_back(mqttPublishFrame(0xffff, "msh", "0123456789"));
+    pubsub->buffer_.push_back(mqttPublishFrame(topic.size(), topic, std::string((const char *)bytes, numBytes)));
+
+    TEST_ASSERT_TRUE(loopUntil([] { return !mockRouter->packets_.empty(); }));
+    TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
+    TEST_ASSERT_EQUAL(decoded.id, mockRouter->packets_.front().id);
+}
+
 // Test receiving a decoded MeshPacket on a subscribed topic.
 void test_receiveDecodedProto(void)
 {
@@ -1641,6 +1680,7 @@ void setup()
     RUN_TEST(test_receiveDropsCaseMismatchedChannelName);
     RUN_TEST(test_receiveRejectsEnvelopeWithoutChannelId);
     RUN_TEST(test_receiveRejectsTruncatedEnvelope);
+    RUN_TEST(test_receiveDropsPublishWithTopicLengthPastPacket);
     RUN_TEST(test_receiveFuzzServiceEnvelope);
     RUN_TEST(test_publishTextMessageDirect);
     RUN_TEST(test_publishTextMessageWithProxy);
