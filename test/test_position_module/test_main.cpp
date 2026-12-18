@@ -38,6 +38,7 @@
 #include "mesh/TransmitHistory.h"
 #include "mesh/generated/meshtastic/atak.pb.h"
 #include "modules/PositionModule.h"
+#include "modules/RoutingModule.h"
 #include "support/MockMeshService.h"
 #include <cstring>
 #include <memory>
@@ -414,6 +415,7 @@ struct SavedGlobals {
     NodeDB *nodeDB;
     Router *router;
     MeshService *service;
+    RoutingModule *routingModule;
     AirTime *airTime;
     TransmitHistory *transmitHistory;
     uint32_t radioGeneration;
@@ -426,6 +428,7 @@ SavedGlobals saved;
 GateNodeDB *gateNodeDB = nullptr;
 RecordingRouter *gateRouter = nullptr;
 MockMeshService *gateService = nullptr;
+RoutingModule *gateRouting = nullptr; // setReplyTo() asks it for the response hop limit
 AirTime *gateAirTime = nullptr;
 PositionModuleTestShim *gateModule = nullptr;
 RecordingPrint gateLog;
@@ -451,6 +454,7 @@ void installGateFixture()
     saved.nodeDB = nodeDB;
     saved.router = router;
     saved.service = service;
+    saved.routingModule = routingModule;
     saved.airTime = airTime;
     saved.transmitHistory = transmitHistory;
     saved.radioGeneration = radioGeneration;
@@ -493,6 +497,8 @@ void installGateFixture()
     service = gateService;
     gateRouter = new RecordingRouter();
     router = gateRouter;
+    gateRouting = new RoutingModule();
+    routingModule = gateRouting;
     transmitHistory = nullptr; // nothing restored into lastGpsSend, nothing persisted
     radioGeneration = 1;       // a pending channel change: the first send must ask for replies
 
@@ -533,6 +539,9 @@ void removeGateFixture()
     while (auto *packet = gateService->getForPhone())
         gateService->releaseToPool(packet);
 
+    routingModule = saved.routingModule;
+    delete gateRouting;
+    gateRouting = nullptr;
     service = saved.service;
     delete gateService;
     gateService = nullptr;
