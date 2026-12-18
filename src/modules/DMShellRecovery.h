@@ -453,3 +453,83 @@ inline bool retransmitDue(uint32_t nowMs, uint32_t lastSentMs, uint32_t interval
 {
     return (uint32_t)(nowMs - lastSentMs) >= intervalMs;
 }
+
+/// The (peer, session id) pairs of the sessions this host has opened, so a recorded OPEN cannot start a
+/// session again. Frames are authenticated by the admin's PKI key and nothing in them is fresh, so a replayed
+/// OPEN and its INPUT frames are valid; PacketHistory's duplicate check was the only thing stopping them, and
+/// it forgets on a restart or under traffic. Clients choose a new session id for every session, so a repeat
+/// that is not a retry of the running session is a replay. The state is persisted so it survives a restart.
+class DMShellSessionLedger
+{
+  public:
+    static constexpr uint32_t CAPACITY = 1000;
+    static constexpr uint32_t MAGIC = 0x444D534C; // "DMSL"
+    static constexpr uint32_t VERSION = 1;
+
+    struct Entry {
+        uint32_t peer;
+        uint32_t sessionId;
+    };
+    /// Written to and read from disk as is.
+    struct State {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t count; ///< valid entries, up to CAPACITY
+        uint32_t next;  ///< slot the next record overwrites
+        Entry entries[CAPACITY];
+    };
+
+    DMShellSessionLedger() { clear(); }
+
+    void clear()
+    {
+        state = State{};
+        state.magic = MAGIC;
+        state.version = VERSION;
+    }
+
+    bool seen(uint32_t peer, uint32_t sessionId) const
+    {
+        for (uint32_t i = 0; i < state.count; i++) {
+            if (state.entries[i].peer == peer && state.entries[i].sessionId == sessionId)
+                return true;
+        }
+        return false;
+    }
+
+    /// Remember an opened session. Past CAPACITY the oldest is forgotten.
+    void record(uint32_t peer, uint32_t sessionId)
+    {
+        state.entries[state.next] = {peer, sessionId};
+        state.next = (state.next + 1) % CAPACITY;
+        if (state.count < CAPACITY)
+            state.count++;
+    }
+
+    const State &snapshot() const { return state; }
+
+    /// Take a state read from disk. A wrong magic, version or count leaves the ledger empty and returns false.
+    bool restore(const State &from)
+    {
+        if (from.magic != MAGIC || from.version != VERSION || from.count > CAPACITY || from.next >= CAPACITY) {
+            clear();
+            return false;
+        }
+        state = from;
+        return true;
+    }
+
+  private:
+    State state;
+};
+
+/// Whether an OPEN that classifyOpen() would start a session for is a recorded one. A session id of 0 is
+/// replaced with a random one, so it never repeats; a retry of the running session is classifyOpen()'s to
+/// answer. Any other id the ledger holds was already used by that peer, and clients never reuse one.
+inline bool isReplayedOpen(const DMShellSessionLedger &ledger, bool sessionActive, uint32_t activeSessionId, uint32_t activePeer,
+                           uint32_t openSessionId, uint32_t openFrom)
+{
+    if (openSessionId == 0 || (sessionActive && openSessionId == activeSessionId && openFrom == activePeer))
+        return false;
+    return ledger.seen(openFrom, openSessionId);
+}

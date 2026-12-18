@@ -686,6 +686,81 @@ void test_dmshell_open_with_session_id_zero_never_matches()
     TEST_ASSERT_EQUAL(DMShellOpenAction::Open, classifyOpen(true, 0, kPeer, 0, kPeer, 0));
 }
 
+// DMShellSessionLedger and isReplayedOpen(): the sessions a host has opened, kept across restarts, so a
+// recorded OPEN cannot open a shell again. DMShell frames are authenticated only by the admin's PKI key, so a
+// replayed OPEN and its INPUT frames are valid ciphertext; PacketHistory's duplicate check stopped them until a
+// restart or enough traffic made it forget, and then the recorded input ran again in a new shell. Clients
+// choose a new session id per session, so a repeat that is not a retry of the running session is refused.
+// Deleting these assertions lets a replay through again (the first two), breaks a client retrying its OPEN
+// (the third), or lets the ledger forget too early, never forget, or trust a damaged file (the rest).
+
+void test_dmshell_ledger_refuses_a_replayed_open()
+{
+    DMShellSessionLedger ledger;
+    ledger.record(kPeer, kSession);
+    TEST_ASSERT_TRUE(isReplayedOpen(ledger, false, 0, 0, kSession, kPeer));
+    // A newer session from the same admin is running; the recorded OPEN still must not preempt it.
+    TEST_ASSERT_TRUE(isReplayedOpen(ledger, true, kSession + 1, kPeer, kSession, kPeer));
+}
+
+void test_dmshell_ledger_survives_a_restart()
+{
+    DMShellSessionLedger before;
+    before.record(kPeer, kSession);
+    DMShellSessionLedger after; // a fresh process, fed what the first one wrote
+    TEST_ASSERT_TRUE(after.restore(before.snapshot()));
+    TEST_ASSERT_TRUE_MESSAGE(isReplayedOpen(after, false, 0, 0, kSession, kPeer), "a restart must not forget a used session");
+}
+
+void test_dmshell_ledger_answers_a_retry_of_the_running_session()
+{
+    DMShellSessionLedger ledger;
+    ledger.record(kPeer, kSession);
+    TEST_ASSERT_FALSE_MESSAGE(isReplayedOpen(ledger, true, kSession, kPeer, kSession, kPeer),
+                              "a client that lost OPEN_OK retries with the same id; classifyOpen() answers it");
+}
+
+void test_dmshell_ledger_allows_new_sessions()
+{
+    DMShellSessionLedger ledger;
+    ledger.record(kPeer, kSession);
+    ledger.record(kPeer, 0);
+    TEST_ASSERT_FALSE(isReplayedOpen(ledger, false, 0, 0, kSession + 1, kPeer));
+    TEST_ASSERT_FALSE_MESSAGE(isReplayedOpen(ledger, false, 0, 0, kSession, kPeer + 1), "ids are per peer");
+    TEST_ASSERT_FALSE_MESSAGE(isReplayedOpen(ledger, false, 0, 0, 0, kPeer), "id 0 gets a random id, so it never repeats");
+}
+
+void test_dmshell_ledger_forgets_the_oldest_past_capacity()
+{
+    DMShellSessionLedger ledger;
+    for (uint32_t i = 0; i < DMShellSessionLedger::CAPACITY; i++)
+        ledger.record(kPeer, kSession + i);
+    TEST_ASSERT_TRUE_MESSAGE(ledger.seen(kPeer, kSession), "a full ledger still holds its oldest session");
+    ledger.record(kPeer, kSession + DMShellSessionLedger::CAPACITY);
+    TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer, kSession), "one past capacity forgets the oldest");
+    TEST_ASSERT_TRUE(ledger.seen(kPeer, kSession + 1));
+    TEST_ASSERT_TRUE(ledger.seen(kPeer, kSession + DMShellSessionLedger::CAPACITY));
+}
+
+void test_dmshell_ledger_refuses_a_damaged_file()
+{
+    DMShellSessionLedger good;
+    good.record(kPeer, kSession);
+    DMShellSessionLedger::State state = good.snapshot();
+
+    DMShellSessionLedger::State wrongMagic = state;
+    wrongMagic.magic ^= 1;
+    DMShellSessionLedger::State tooMany = state;
+    tooMany.count = DMShellSessionLedger::CAPACITY + 1;
+    DMShellSessionLedger::State badSlot = state;
+    badSlot.next = DMShellSessionLedger::CAPACITY;
+    for (const auto *bad : {&wrongMagic, &tooMany, &badSlot}) {
+        DMShellSessionLedger ledger;
+        TEST_ASSERT_FALSE(ledger.restore(*bad));
+        TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer, kSession), "a refused file leaves the ledger empty");
+    }
+}
+
 // The server's window-shut retransmission, timed the way the client's has been since 0246db2. Round 10
 // on hardware: a bulk transfer with zero loss had 34% of its arriving frames be copies, because the
 // retransmission fired on the poll after every cursor advance, and its interval was one derived round
@@ -804,6 +879,12 @@ void setup()
     RUN_TEST(test_dmshell_open_with_a_new_session_id_still_preempts);
     RUN_TEST(test_dmshell_open_from_another_peer_still_preempts);
     RUN_TEST(test_dmshell_open_with_session_id_zero_never_matches);
+    RUN_TEST(test_dmshell_ledger_refuses_a_replayed_open);
+    RUN_TEST(test_dmshell_ledger_survives_a_restart);
+    RUN_TEST(test_dmshell_ledger_answers_a_retry_of_the_running_session);
+    RUN_TEST(test_dmshell_ledger_allows_new_sessions);
+    RUN_TEST(test_dmshell_ledger_forgets_the_oldest_past_capacity);
+    RUN_TEST(test_dmshell_ledger_refuses_a_damaged_file);
     RUN_TEST(test_dmshell_ack_latency_first_sample_is_the_estimate);
     RUN_TEST(test_dmshell_ack_latency_smooths_by_a_quarter);
     RUN_TEST(test_dmshell_ack_latency_ignores_a_zero_sample);

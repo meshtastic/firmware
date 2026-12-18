@@ -5,7 +5,9 @@
 #include "Channels.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "SafeFile.h"
 #include "Throttle.h"
+#include "concurrency/LockGuard.h"
 #include "configuration.h"
 #include "mesh/AdminKeys.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
@@ -127,6 +129,7 @@ DMShellModule::DMShellModule()
     : SinglePortModule("DMShellModule", meshtastic_PortNum_REMOTE_SHELL_APP), concurrency::OSThread("DMShell", 100)
 {
     LOG_WARN("DMShell enabled: holders of an authorized admin key can open a shell on this host");
+    loadSessionLedger();
     legacyRecovery = legacyRecoveryRequested();
     if (legacyRecovery) {
         LOG_WARN("DMShell: DMSHELL_LEGACY_RECOVERY set, replay-request damping and eviction reporting are OFF");
@@ -213,6 +216,10 @@ ProcessMessage DMShellModule::handleReceived(const meshtastic_MeshPacket &mp)
             resendFramesFrom(1);
         } else if (action == DMShellOpenAction::Ignore) {
             LOG_INFO("DMShell: late copy of OPEN for session=0x%x, peer already has OPEN_OK", session.sessionId);
+        } else if (isReplayedOpen(sessionLedger, session.active, session.sessionId, session.peer, frame.session_id,
+                                  getFrom(&mp))) {
+            LOG_WARN("DMShell: refusing OPEN that reuses session=0x%x from 0x%x", frame.session_id, getFrom(&mp));
+            sendSessionlessError("open_failed", getFrom(&mp), frame.session_id);
         } else if (!openSession(mp, frame)) {
             sendSessionlessError("open_failed", getFrom(&mp), frame.session_id);
         }
@@ -588,7 +595,38 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
     sendFrameToPeer(session.peer, newFrame, true);
 
     LOG_INFO("DMShell: opened session=0x%x peer=0x%x pid=%d", session.sessionId, session.peer, session.childPid);
+    sessionLedger.record(session.peer, session.sessionId);
+    saveSessionLedger();
     return true;
+}
+
+static constexpr const char *SESSION_LEDGER_FILE = "/prefs/dmshellSessions.bin";
+
+void DMShellModule::loadSessionLedger()
+{
+#ifdef FSCom
+    concurrency::LockGuard g(spiLock);
+    auto file = FSCom.open(SESSION_LEDGER_FILE, FILE_O_READ);
+    if (!file)
+        return;
+    static DMShellSessionLedger::State state; // 8 KB: off the stack
+    const bool readOk = file.read(reinterpret_cast<uint8_t *>(&state), sizeof(state)) == sizeof(state);
+    file.close();
+    if (!readOk || !sessionLedger.restore(state))
+        LOG_WARN("DMShell: session ledger unreadable, starting empty");
+#endif
+}
+
+void DMShellModule::saveSessionLedger() const
+{
+#ifdef FSCom
+    FSCom.mkdir("/prefs");
+    auto file = SafeFile(SESSION_LEDGER_FILE, true);
+    const auto &state = sessionLedger.snapshot();
+    const size_t written = file.write(reinterpret_cast<const uint8_t *>(&state), sizeof(state));
+    if (!file.close() || written != sizeof(state))
+        LOG_WARN("DMShell: session ledger save failed, a restart forgets this session");
+#endif
 }
 
 /// Discard output the peer has already given up on, when its input carries an interrupt.
