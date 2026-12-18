@@ -35,6 +35,8 @@ constexpr uint8_t EXP_PIN_GNSS_RST = 23;
 } // namespace meshpager_x2
 bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
+int x2GetVolume();
+bool x2SetVolume(int volume); // 0-100 (about 0.75 dB/step), applied immediately and persisted to /prefs
 uint32_t x2TakeCodecLeadInMs();
 bool x2IsCharging();
 bool x2IsUsbIn();
@@ -181,7 +183,11 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define HAS_ES7243E
 #define ES7243E_I2C_ADDR 0x14 // I2C address for ES7243E ADC Note: May conflict with BMM350 sensor in some configs
 
-// NS4150B amp rail on the expander: powered per playback with a short off-grace; the codec idles down when unused.
+// The codec volume carries the loudness range (see codecWriteVolume), so the software gain stays at unity.
+#define AUDIO_OUTPUT_GAIN 1.0f
+
+// NS4150B amp rail on the expander: powered per playback once the I2S clocks run, with a short off-grace; the codec idles down
+// when unused.
 #define AUDIO_AMP_ENABLE(on) x2AudioAmpSet(on)
 #define AUDIO_TAKE_LEAD_IN_MS() x2TakeCodecLeadInMs()
 
