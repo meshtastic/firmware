@@ -1309,6 +1309,14 @@ bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
 }
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
+// Serial and remote hardware accept only packets on their named channel, which a PKC packet (channel 0 on receipt) is not
+static bool isChannelBoundModulePacket(const meshtastic_MeshPacket *p, ChannelIndex chIndex)
+{
+    const char *name = channels.getName(chIndex);
+    return (p->decoded.portnum == meshtastic_PortNum_SERIAL_APP && strcasecmp(name, Channels::serialChannel) == 0) ||
+           (p->decoded.portnum == meshtastic_PortNum_REMOTE_HARDWARE_APP && strcasecmp(name, Channels::gpioChannel) == 0);
+}
+
 bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
 {
     // First, only PKC encrypt packets we are originating
@@ -1319,9 +1327,8 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
 #endif
            // Don't use PKC with Ham mode
            !owner.is_licensed &&
-           // Don't use PKC on 'serial' or 'gpio' channels unless explicitly requested
-           !(p->pki_encrypted != true && (strcasecmp(channels.getName(chIndex), Channels::serialChannel) == 0 ||
-                                          strcasecmp(channels.getName(chIndex), Channels::gpioChannel) == 0)) &&
+           // Serial on 'serial' and remote hardware on 'gpio' skip PKC unless explicitly requested
+           !(p->pki_encrypted != true && isChannelBoundModulePacket(p, chIndex)) &&
            // Check for valid keys and single node destination
            config.security.private_key.size == 32 && !isBroadcast(p->to) &&
            // Some portnums either make no sense to send with PKC
