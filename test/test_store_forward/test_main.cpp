@@ -35,15 +35,20 @@ meshtastic_MeshPacket makeText(NodeNum from, NodeNum to, PacketId id)
     memcpy(p.decoded.payload.bytes, "msg", 4);
     return p;
 }
-} // namespace
 
-void setUp(void)
+void configureServer()
 {
     config = meshtastic_LocalConfig_init_zero;
     moduleConfig = meshtastic_LocalModuleConfig_init_zero;
     config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
     moduleConfig.store_forward.enabled = true;
     moduleConfig.store_forward.records = 4;
+}
+} // namespace
+
+void setUp(void)
+{
+    configureServer();
 }
 
 void tearDown(void) {}
@@ -100,6 +105,7 @@ void test_localReplay_keeps_pki_encrypted_from_receipt(void)
     nodeDB = new NodeDB(); // allocDataPacket() -> Router::allocForSending() reads nodeDB->getNodeNum()
     router = new Router();
     const NodeNum us = nodeDB->getNodeNum();
+    configureServer(); // the NodeDB constructor loaded the default config: CLIENT, S&F off
 
     StoreForwardModule module;
     TEST_ASSERT_TRUE(module.isServer());
