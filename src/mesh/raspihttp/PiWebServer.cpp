@@ -64,6 +64,7 @@ mail:   marchammermann@googlemail.com
 #include "airtime.h"
 #include "graphics/Screen.h"
 #include "main.h"
+#include "mesh/WebOrigin.h"
 #include "mesh/wifi/WiFiAPClient.h"
 #include "sleep.h"
 #include <openssl/bn.h>
@@ -244,14 +245,37 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
  * Adapt the radioapi to the Webservice handleAPIv1ToRadio
  * Trigger : WebGui(SAVE)->WebServcice->phoneApi
  */
+// Refuses a page from an origin this node does not allow, before any endpoint (the WebSocket upgrade included) runs.
+static int callbackOriginGate(const struct _u_request *req, struct _u_response *res, void *)
+{
+    const char *origin = u_map_get_case(req->map_header, "Origin");
+    const char *host = u_map_get_case(req->map_header, "Host");
+    // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
+    if (webHostAllowed(host) && webOriginAllowed(origin, host))
+        return U_CALLBACK_CONTINUE;
+    LOG_WARN("Web request for host %.64s from origin %.64s refused", host ? host : "", origin ? origin : "");
+    ulfius_set_string_body_response(res, 403, "origin not allowed");
+    return U_CALLBACK_COMPLETE;
+}
+
+// Lets an allowed page from another origin read the response; callbackOriginGate has refused any other.
+static void setCorsHeaders(const struct _u_request *req, struct _u_response *res, const char *methods)
+{
+    const char *origin = u_map_get_case(req->map_header, "Origin");
+    if (origin && *origin) {
+        ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", origin);
+        ulfius_add_header_to_response(res, "Vary", "Origin");
+    }
+    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", methods);
+}
+
 int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, void *user_data)
 {
     LOG_DEBUG("handleAPIv1ToRadio web -> radio  ");
 
     ulfius_add_header_to_response(res, "Content-Type", "application/x-protobuf");
     ulfius_add_header_to_response(res, "Access-Control-Allow-Headers", "Content-Type");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", "*");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", "PUT, OPTIONS");
+    setCorsHeaders(req, res, "PUT, OPTIONS");
     ulfius_add_header_to_response(res, "X-Protobuf-Schema",
                                   "https://raw.githubusercontent.com/meshtastic/protobufs/master/meshtastic/mesh.proto");
 
@@ -291,8 +315,7 @@ int handleAPIv1FromRadio(const struct _u_request *req, struct _u_response *res, 
 
     // Status code is 200 OK by default.
     ulfius_add_header_to_response(res, "Content-Type", "application/x-protobuf");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", "*");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", "GET");
+    setCorsHeaders(req, res, "GET");
     ulfius_add_header_to_response(res, "X-Protobuf-Schema",
                                   "https://raw.githubusercontent.com/meshtastic/protobufs/master/meshtastic/mesh.proto");
 
@@ -578,7 +601,7 @@ PiWebServerThread::PiWebServerThread()
 
 void PiWebServerThread::addEndpoints(struct _u_instance *instance)
 {
-    u_map_put(instance->default_headers, "Access-Control-Allow-Origin", "*");
+    ulfius_add_endpoint_by_val(instance, "*", NULL, "/*", 0, &callbackOriginGate, NULL);
     // Maximum body size sent by the client is 1 Kb
     instance->max_post_body_size = 1024;
     ulfius_add_endpoint_by_val(instance, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);

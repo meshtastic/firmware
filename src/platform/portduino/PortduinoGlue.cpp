@@ -1601,6 +1601,7 @@ bool applyConfig(YAML::Node yamlConfig)
             portduino_config.webserverport = (yamlConfig["Webserver"]["Port"]).as<int>(-1);
             portduino_config.webserver_http_port = (yamlConfig["Webserver"]["HTTPPort"]).as<int>(-1);
             portduino_config.webserver_http_bind_all = (yamlConfig["Webserver"]["HTTPBindAll"]).as<bool>(false);
+            portduino_config.webserver_hostname = (yamlConfig["Webserver"]["Hostname"]).as<std::string>("");
             portduino_config.webserver_root_path =
                 (yamlConfig["Webserver"]["RootPath"]).as<std::string>("/usr/share/meshtasticd/web");
             portduino_config.webserver_ssl_key_path =
