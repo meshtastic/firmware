@@ -23,6 +23,17 @@
 
 using Key = TCA8418KeyboardBase::TCA8418Key;
 
+// Shift+Space switches the input mode where the font packs bring some (the T-Deck Pro's Alt+Space), and Shift+Enter stands
+// for the T-Deck Pro's mic key (the prefix of Cyrillic input's other letters); elsewhere they type nothing, as before
+#include "graphics/fontpack/FontPacks.h"
+#if HAS_FONTPACKS
+#define SHIFT_SPACE Key::STROKE_MODE
+#define SHIFT_ENTER Key::MIC
+#else
+#define SHIFT_SPACE 0x00
+#define SHIFT_ENTER 0x00
+#endif
+
 constexpr uint8_t modifierRightShiftKey = 29 - 1; // keynum -1
 constexpr uint8_t modifierRightShift = 0b0001;
 constexpr uint8_t modifierSymKey = 21 - 1;
@@ -51,7 +62,7 @@ static unsigned char TLoraPagerTapMap[_TCA8418_NUM_KEYS][3] = {{'q', 'Q', '1'},
                                                                {'j', 'J', '\''},
                                                                {'k', 'K', '"'},
                                                                {'l', 'L', '@'},
-                                                               {Key::SELECT, 0x00, Key::TAB},
+                                                               {Key::SELECT, SHIFT_ENTER, Key::TAB},
                                                                {0x00, 0x00, 0x00},
                                                                {'z', 'Z', '_'},
                                                                {'x', 'X', '$'},
@@ -62,7 +73,7 @@ static unsigned char TLoraPagerTapMap[_TCA8418_NUM_KEYS][3] = {{'q', 'Q', '1'},
                                                                {'m', 'M', '.'},
                                                                {0x00, 0x00, 0x00},
                                                                {Key::BSP, 0x00, Key::ESC},
-                                                               {' ', 0x00, Key::BL_TOGGLE}};
+                                                               {' ', SHIFT_SPACE, Key::BL_TOGGLE}};
 
 TLoraPagerKeyboard::TLoraPagerKeyboard()
     : TCA8418KeyboardBase(_TCA8418_ROWS, _TCA8418_COLS), modifierFlag(0), last_modifier_time(0), last_key(UINT8_MAX),

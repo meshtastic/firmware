@@ -346,6 +346,14 @@ int32_t KbI2cBase::runOnce()
             e.kbchar = 0x00;
             e.source = this->_originName;
             switch (nextEvent) {
+            case TCA8418KeyboardBase::MIC:
+                e.inputEvent = INPUT_BROKER_ANYKEY;
+                e.kbchar = INPUT_BROKER_MSG_MIC;
+                break;
+            case TCA8418KeyboardBase::STROKE_MODE:
+                e.inputEvent = INPUT_BROKER_ANYKEY;
+                e.kbchar = INPUT_BROKER_MSG_STROKE_MODE;
+                break;
             case TCA8418KeyboardBase::NONE:
                 e.inputEvent = INPUT_BROKER_NONE;
                 e.kbchar = 0x00;
