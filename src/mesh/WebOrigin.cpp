@@ -6,7 +6,9 @@
 #include <strings.h>
 #ifdef ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #elif defined(ARCH_ESP32) && HAS_WIFI
 #include "target_specific.h"
 #endif
@@ -129,8 +131,10 @@ bool webHostAllowed(const char *host)
 {
 #ifdef ARCH_PORTDUINO
     char hostname[256] = {0};
+#ifndef _WIN32 // Windows builds have no web server (PiWebServer needs ulfius)
     if (gethostname(hostname, sizeof(hostname) - 1) != 0)
         hostname[0] = '\0';
+#endif
     const char *names[] = {hostname, portduino_config.webserver_hostname.c_str()};
     return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #elif defined(ARCH_ESP32) && HAS_WIFI
