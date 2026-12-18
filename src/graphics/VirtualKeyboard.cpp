@@ -4,12 +4,75 @@
 #include "graphics/Screen.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
+#include "graphics/fontpack/FontPacks.h" // defines HAS_FONTPACKS
 #include "main.h"
+#include "meshUtils.h"
 #include <Arduino.h>
+#include <algorithm>
 #include <vector>
+#if HAS_FONTPACKS
+#include "WaypointUtils.h" // utf8FromCodepoint
+#include "graphics/EmoteRenderer.h"
+#include "graphics/emotes.h"
+#include "graphics/fontpack/StrokeInput.h"
+#endif
 
 namespace graphics
 {
+
+#if HAS_STROKE_INPUT
+namespace
+{
+// Columns 0 to 2 of rows 0 to 2: the stroke pad; columns 3 to 10 of the same rows: the candidates
+constexpr int kPadCols = 3;
+constexpr int kCandidateCols = 8;
+constexpr int kCandidateRows = 3;
+constexpr int kCandidatesPerPage = kCandidateRows * kCandidateCols;
+// Labels the built-in font or a CJK pack has (‹ › … aren't in either)
+const char *const kStrokes[] = {"一", "丨", "丿", "丶", "乙", "*"}; // 横 竖 撇 点 折, any: strokes 1 to 6
+const char *const kStrokePad[kCandidateRows][kPadCols] = {{"一", "丨", "丿"}, {"丶", "乙", "*"}, {"<", ">", "EN"}};
+const char *const kPunctRow[] = {"，", "。", "？", "！", "、", "：", "；", "「", "」", "～", "·"};
+} // namespace
+#endif
+
+#if HAS_HANGUL_INPUT
+namespace
+{
+// The Korean layout: the 나랏글 keys in hg_key order, three cells each, then columns 9 and 10 (the mode key, punctuation)
+constexpr int kHangulKeyCols = 3;
+constexpr int kHangulSideCol = 9;
+const char *const kHangulKeys[4][3] = {
+    {"ㄱ", "ㄴ", "ㅏㅓ"}, {"ㄹ", "ㅁ", "ㅗㅜ"}, {"ㅅ", "ㅇ", "ㅣ"}, {"획추가", "ㅡ", "쌍자음"}};
+const char *const kHangulKeysShort[3] = {"획", "ㅡ", "쌍"}; // the bottom row, on narrow screens
+const char *const kHangulSide[4] = {"", ".", ",", "?"};     // under the mode key
+// Room kept in the text for what a key may finish and what stays composed
+constexpr size_t kHangulReserve = 3 * (HG_MAX_OUT + 2);
+} // namespace
+#endif
+
+#if HAS_CYRILLIC_INPUT
+namespace
+{
+// The Cyrillic layout besides its letters (cyrillic.h): ⇧ and '.' around the third row, punctuation then the mode key
+// on the bottom one
+constexpr int kCyrShiftRow = 2, kCyrShiftCol = 0;
+constexpr int kCyrDotRow = 2, kCyrDotCol = 10;
+constexpr int kCyrModeRow = 3, kCyrModeCol = 10;
+const char *const kCyrPunct[] = {",", "?", "!", "-", "'", "\"", ":", ";", "(", ")"}; // the bottom row, columns 0 to 9
+} // namespace
+#endif
+
+namespace
+{
+// The Cyrillic mode key's label, and its first letter where it doesn't fit (a small screen's key)
+const char *const kCyrillicLabel = "Кир";
+const char *const kCyrillicLabelShort = "К";
+
+// Screens this wide or wider (the T5 E-Paper's 960 px) keep the right column's labels this far from the edge: the
+// panel's frame hides the last pixels
+constexpr int kLargeScreenWidth = 480;
+constexpr int kLargeScreenRightPad = 14;
+} // namespace
 
 VirtualKeyboard::VirtualKeyboard() : cursorRow(0), cursorCol(0), lastActivityTime(millis())
 {
@@ -17,17 +80,28 @@ VirtualKeyboard::VirtualKeyboard() : cursorRow(0), cursorCol(0), lastActivityTim
     // Set cursor to H(2, 5)
     cursorRow = 2;
     cursorCol = 5;
+#if HAS_STROKE_INPUT
+    strokesAvailable = StrokeInput::available();
+#endif
+#if HAS_HANGUL_INPUT
+    hangulAvailable = FontPacks::hasGlyph(0xAC00) && FontPacks::hasGlyph(0x3131); // 가, ㄱ
+    hg_init(&hangul);
+#endif
+#if HAS_CYRILLIC_INPUT
+    cyrillicAvailable = FontPacks::canDraw(0x0436) && FontPacks::canDraw(0x0416); // ж, Ж
+#endif
 }
 
 VirtualKeyboard::~VirtualKeyboard() {}
 
 void VirtualKeyboard::initializeKeyboard()
 {
-    // New 4 row, 11 column keyboard layout:
-    static const char LAYOUT[KEYBOARD_ROWS][KEYBOARD_COLS] = {{'1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '\b'},
-                                                              {'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '\n'},
-                                                              {'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', ' '},
-                                                              {'z', 'x', 'c', 'v', 'b', 'n', 'm', '.', ',', '?', '\x1b'}};
+    // 4 rows of 12 columns: the letters, digits and punctuation, then the action keys (BACK, ENTER, SPACE, ESC) in the
+    // last column, drawn as icons
+    static const char LAYOUT[KEYBOARD_ROWS][KEYBOARD_COLS] = {{'1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '\b'},
+                                                              {'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '@', '\n'},
+                                                              {'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', ' '},
+                                                              {'z', 'x', 'c', 'v', 'b', 'n', 'm', '.', ',', '?', '/', '\x1b'}};
 
     // Derive layout dimensions and assert they match the configured keyboard grid
     constexpr int LAYOUT_ROWS = (int)(sizeof(LAYOUT) / sizeof(LAYOUT[0]));
@@ -81,33 +155,21 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
     // Heuristic: if screen width >= 200px (e.g., 240x135), treat as wide
     const bool isWide = screenW >= 200;
 
-    // Determine last-column label max width
+    // Every column as wide as the others, the action keys' too (they're drawn as icons). Large screens keep room on the
+    // right, where a panel's frame may hide the last pixels (see kLargeScreenRightPad)
     display->setFont(FONT_SMALL);
-    const int wENTER = display->getStringWidth("ENTER");
-    int lastColLabelW = wENTER; // ENTER is usually the widest
-    // Smaller padding on very small screens to avoid excessive whitespace
-    const int lastColPad = (screenW <= 128 ? 2 : 6);
-    const int reservedLastColW = lastColLabelW + lastColPad; // reserved width for last column keys
+    const int lastColPad = screenW >= kLargeScreenWidth ? kLargeScreenRightPad : 0;
+    const int usableW = std::max((int)KEYBOARD_COLS, screenW - lastColPad);
+    const int cellW = usableW / KEYBOARD_COLS;
+    const int leftoverW = usableW - cellW * KEYBOARD_COLS; // spread over the left columns, left to right
 
-    // Always reserve width for the rightmost text column to avoid overlap on small screens
-    int cellW = 0;
-    int leftoverW = 0;
-    {
-        const int leftCols = KEYBOARD_COLS - 1; // 10 input characters
-        int usableW = screenW - reservedLastColW;
-        if (usableW < leftCols) {
-            // Guard: ensure at least 1px per left cell if labels are extremely wide (unlikely)
-            usableW = leftCols;
-        }
-        cellW = usableW / leftCols;
-        leftoverW = usableW - cellW * leftCols; // distribute extra pixels over left columns (left to right)
-    }
-
-    // Dynamic key geometry
+    // Dynamic key geometry. A mode shows its name in the header (drawInputArea), even with no header text: room is kept
+    // for it
+    const bool hasHeader = !headerText.empty() || strokeMode || hangulMode || cyrillicMode;
     int cellH = KEY_HEIGHT;
     int keyboardStartY = 0;
     if (screenH <= 64) {
-        const int headerHeight = headerText.empty() ? 0 : (FONT_HEIGHT_SMALL - 2);
+        const int headerHeight = hasHeader ? (FONT_HEIGHT_SMALL - 2) : 0;
         const int gapBelowHeader = 0;
         const int singleLineBoxHeight = FONT_HEIGHT_SMALL;
         const int gapAboveKeyboard = 0;
@@ -125,12 +187,16 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
         // Guarantee at least 2 lines of input are visible by reducing cell height minimally if needed.
         // Replicate the spacing used in drawInputArea(): headerGap=1, box-to-header gap=1, gap above keyboard=1
         display->setFont(FONT_SMALL);
-        const int headerHeight = headerText.empty() ? 0 : (FONT_HEIGHT_SMALL + 1);
+        const int headerHeight = hasHeader ? (FONT_HEIGHT_SMALL + 1) : 0;
         const int headerToBoxGap = 1;
         const int gapAboveKb = 1;
         const int minBoxHeightForTwoLines = 2 * FONT_HEIGHT_SMALL + 2; // inner 1px top/bottom
-        int maxKeyboardHeight = screenH - (offsetY + headerHeight + headerToBoxGap + minBoxHeightForTwoLines + gapAboveKb);
-        int maxCellHAllowed = maxKeyboardHeight / KEYBOARD_ROWS;
+        const int aboveBox = offsetY + headerHeight + headerToBoxGap + gapAboveKb;
+        int maxCellHAllowed = (screenH - aboveBox - minBoxHeightForTwoLines) / KEYBOARD_ROWS;
+        // Two lines would squeeze the keys under the font (Nodara: 14 px rows, a 20 px font): one line instead
+        const int minReadableH = FONT_HEIGHT_SMALL - 4;
+        if (maxCellHAllowed < minReadableH)
+            maxCellHAllowed = std::max(minReadableH, (screenH - aboveBox - (FONT_HEIGHT_SMALL + 2)) / KEYBOARD_ROWS);
         if (maxCellHAllowed < (int)KEY_HEIGHT)
             maxCellHAllowed = KEY_HEIGHT;
         if (maxCellHAllowed > 0 && cellH > maxCellHAllowed) {
@@ -166,23 +232,47 @@ void VirtualKeyboard::draw(OLEDDisplay *display, int16_t offsetX, int16_t offset
     }
     // Last column
     colX[KEYBOARD_COLS - 1] = runningX;
-    colW[KEYBOARD_COLS - 1] = reservedLastColW;
+    colW[KEYBOARD_COLS - 1] = cellW + lastColPad;
+    for (int col = 0; col < KEYBOARD_COLS; ++col) {
+        drawnColX[col] = colX[col];
+        drawnColW[col] = colW[col];
+    }
+    drawnTop = offsetY + keyboardStartY;
+    drawnRowH = cellH;
 
     // Draw keyboard grid
     for (int row = 0; row < KEYBOARD_ROWS; row++) {
         for (int col = 0; col < KEYBOARD_COLS; col++) {
             const VirtualKey &k = keyboard[row][col];
-            if (k.character != 0 || k.type != VK_CHAR) {
-                const bool isLastCol = (col == KEYBOARD_COLS - 1);
-                int x = colX[col];
-                int w = colW[col];
-                int y = offsetY + keyboardStartY + row * cellH;
-                int h = cellH;
-                bool selected = (row == cursorRow && col == cursorCol);
-                drawKey(display, k, selected, x, y, (uint8_t)w, (uint8_t)h, isLastCol);
+            const bool isLastCol = (col == KEYBOARD_COLS - 1);
+            int x = colX[col];
+            int w = colW[col];
+            int y = offsetY + keyboardStartY + row * cellH;
+            int h = cellH;
+            bool selected = row == cursorRow && col == cursorCol;
+#if HAS_HANGUL_INPUT
+            if (hangulMode && !isLastCol) {
+                // Three cells per key, then the side column
+                if (col % kHangulKeyCols != 0 && col != kHangulSideCol)
+                    continue;
+                w = (col < kHangulSideCol ? colX[col + kHangulKeyCols] : colX[KEYBOARD_COLS - 1]) - x;
+                std::string label = keyLabel(row, col);
+                if (row == 3 && col < kHangulSideCol && textWidth(display, label) > w - 2)
+                    label = kHangulKeysShort[col / kHangulKeyCols];
+                drawLabeledKey(display, label, false, selected, x, y, w, h, false);
+            } else
+#endif
+                if ((strokeMode || cyrillicMode) && !isLastCol) {
+                std::string label = keyLabel(row, col);
+                if (!label.empty())
+                    drawLabeledKey(display, label, false, selected, x, y, w, h, false);
+            } else if (k.character != 0 || k.type != VK_CHAR) {
+                drawKey(display, k, selected, x, y, w, h, isLastCol);
             }
         }
     }
+    if (popupCount > 0)
+        drawPopup(display);
 }
 
 void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16_t offsetY, int16_t keyboardStartY)
@@ -197,9 +287,24 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
     // Header uses the standard small (which may be larger on big screens)
     display->setFont(FONT_SMALL);
     int headerHeight = 0;
-    if (!headerText.empty()) {
+    std::string header = headerText;
+    if (hangulMode)
+        header += header.empty() ? "한" : "  한";
+    if (cyrillicMode)
+        header += std::string(header.empty() ? "" : "  ") + kCyrillicLabel;
+#if HAS_STROKE_INPUT
+    // Stroke mode: the strokes typed so far after the header
+    if (strokeMode) {
+        header += header.empty() ? "筆 " : "  筆 ";
+        for (int i = 0; i < StrokeInput::strokeCount(); i++) {
+            uint8_t st = StrokeInput::strokeAt(i);
+            header += (st >= 1 && st <= 6) ? kStrokes[st - 1] : "";
+        }
+    }
+#endif
+    if (!header.empty()) {
         // Draw header and reserve exact font height (plus a tighter gap) to maximize input area
-        display->drawString(offsetX + 2, offsetY, headerText.c_str());
+        drawText(display, offsetX + 2, offsetY, header);
         if (screenHeight <= 64) {
             headerHeight = FONT_HEIGHT_SMALL - 2; // 11px
         } else {
@@ -252,19 +357,21 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
         // Wrap text greedily into lines that fit maxTextWidth
         std::vector<std::string> lines;
         {
-            std::string remaining = inputText;
+            std::string remaining = shownText();
             while (!remaining.empty()) {
-                int bestLen = 0;
-                for (int len = 1; len <= (int)remaining.size(); ++len) {
-                    int w = display->getStringWidth(remaining.substr(0, len).c_str());
-                    if (w <= maxTextWidth)
-                        bestLen = len;
-                    else
+                // Whole UTF-8 characters: a CJK character is 3 bytes
+                size_t bestLen = 0;
+                size_t len = 0;
+                while (len < remaining.size()) {
+                    size_t next = utf8NextBoundary(remaining.c_str(), remaining.size(), len);
+                    if (textWidth(display, remaining.substr(0, next)) > maxTextWidth)
                         break;
+                    bestLen = next;
+                    len = next;
                 }
                 if (bestLen == 0) {
                     // At least show one character to make progress
-                    bestLen = 1;
+                    bestLen = utf8NextBoundary(remaining.c_str(), remaining.size(), 0);
                 }
                 lines.emplace_back(remaining.substr(0, bestLen));
                 remaining.erase(0, bestLen);
@@ -300,8 +407,8 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
 
         for (int i = 0; i < linesToShow; ++i) {
             const std::string &chunk = lines[startIndex + i];
-            display->drawString(textX, lineY, chunk.c_str());
-            caretX = textX + display->getStringWidth(chunk.c_str());
+            drawText(display, textX, lineY, chunk);
+            caretX = textX + textWidth(display, chunk);
             caretY = lineY;
             lineY += lineStep;
         }
@@ -327,28 +434,28 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
             display->drawVerticalLine(caretX, cursorTop, cursorH);
         }
     } else {
-        std::string displayText = inputText;
-        int textW = display->getStringWidth(displayText.c_str());
+        std::string displayText = shownText();
+        int textW = textWidth(display, displayText);
         std::string scrolled = displayText;
         if (textW > maxTextWidth) {
-            // Trim from the left until it fits
+            // Trim whole characters from the left until it fits
             while (textW > maxTextWidth && !scrolled.empty()) {
-                scrolled.erase(0, 1);
-                textW = display->getStringWidth(scrolled.c_str());
+                scrolled.erase(0, utf8NextBoundary(scrolled.c_str(), scrolled.size(), 0));
+                textW = textWidth(display, scrolled);
             }
             // Add leading ellipsis and ensure it still fits
             if (scrolled != displayText) {
                 scrolled = "..." + scrolled;
-                textW = display->getStringWidth(scrolled.c_str());
+                textW = textWidth(display, scrolled);
                 // If adding ellipsis causes overflow, trim more after the ellipsis
                 while (textW > maxTextWidth && scrolled.size() > 3) {
-                    scrolled.erase(3, 1); // remove chars after the ellipsis
-                    textW = display->getStringWidth(scrolled.c_str());
+                    scrolled.erase(3, utf8NextBoundary(scrolled.c_str() + 3, scrolled.size() - 3, 0));
+                    textW = textWidth(display, scrolled);
                 }
             }
         } else {
             // Keep textW in sync with what we draw
-            textW = display->getStringWidth(scrolled.c_str());
+            textW = textWidth(display, scrolled);
         }
 
         int textY;
@@ -370,7 +477,7 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
         }
 
         if (!scrolled.empty()) {
-            display->drawString(textX, textY, scrolled.c_str());
+            drawText(display, textX, textY, scrolled);
         }
 
         int cursorX = textX + textW;
@@ -409,21 +516,15 @@ void VirtualKeyboard::drawInputArea(OLEDDisplay *display, int16_t offsetX, int16
     }
 }
 
-void VirtualKeyboard::drawKey(OLEDDisplay *display, const VirtualKey &key, bool selected, int16_t x, int16_t y, uint8_t width,
-                              uint8_t height, bool isLastCol)
+void VirtualKeyboard::drawKey(OLEDDisplay *display, const VirtualKey &key, bool selected, int16_t x, int16_t y, int16_t width,
+                              int16_t height, bool isLastCol)
 {
-    // Draw key content
+    // The key's label, drawn by drawLabeledKey; the action keys as icons
     display->setFont(FONT_SMALL);
-    const int fontH = FONT_HEIGHT_SMALL;
-    // Build label and metrics first
     std::string keyText;
     if (key.type == VK_BACKSPACE || key.type == VK_ENTER || key.type == VK_SPACE || key.type == VK_ESC) {
-        // Keep literal text labels for the action keys on the rightmost column
-        keyText = (key.type == VK_BACKSPACE) ? "BACK"
-                  : (key.type == VK_ENTER)   ? "ENTER"
-                  : (key.type == VK_SPACE)   ? "SPACE"
-                  : (key.type == VK_ESC)     ? "ESC"
-                                             : "";
+        drawActionKey(display, key.type, selected, x, y, width, height);
+        return;
     } else {
         char c = getCharForKey(key, false);
         if (c >= 'a' && c <= 'z') {
@@ -434,34 +535,57 @@ void VirtualKeyboard::drawKey(OLEDDisplay *display, const VirtualKey &key, bool 
         if (key.type == VK_CHAR && key.character == '?') {
             keyText = "?/";
         }
+        // A mode key, when its mode is installed: ';' 筆, ',' Кир, '?' 한 (a long press still types the character)
+        const InputMode mode = letterModeKey(key);
+        if (mode != MODE_LETTERS)
+            keyText = modeLabel(mode);
     }
+    const bool isAction = (key.type == VK_BACKSPACE || key.type == VK_ENTER || key.type == VK_SPACE || key.type == VK_ESC);
+    drawLabeledKey(display, keyText, isAction, selected, x, y, width, height, isLastCol);
+}
 
-    int textWidth = display->getStringWidth(keyText.c_str());
+void VirtualKeyboard::drawLabeledKey(OLEDDisplay *display, const std::string &keyText, bool isAction, bool selected, int16_t x,
+                                     int16_t y, int16_t width, int16_t height, bool isLastCol)
+{
+    display->setFont(FONT_SMALL);
+    int fontH = FONT_HEIGHT_SMALL;
+    int labelW = textWidth(display, keyText);
+    if (!isLastCol && keyText == kCyrillicLabel && labelW > width - 2) {
+        drawLabeledKey(display, kCyrillicLabelShort, isAction, selected, x, y, width, height, isLastCol);
+        return;
+    }
+    // A word too wide for its key ("EN" on the Nodara's 20 px keys): the smaller font, where the screen's is larger
+    const bool smallFont = labelW > width - 2 && FONT_HEIGHT_SMALL > _fontHeight(FONT_SMALL_LOCAL) &&
+                           std::all_of(keyText.begin(), keyText.end(), [](char c) { return c > ' ' && c < 0x7F; });
+    if (smallFont) {
+        display->setFont(FONT_SMALL_LOCAL);
+        fontH = _fontHeight(FONT_SMALL_LOCAL);
+        labelW = display->getStringWidth(keyText.c_str());
+    }
     // Label alignment
     // - Rightmost action column: right-align text with a small right padding (~2px) so it hugs screen edge neatly.
     // - Other keys: center horizontally; use ceil-style rounding to avoid appearing left-biased on odd widths.
     int textX;
     if (isLastCol) {
-        const int rightPad = 1;
-        textX = x + width - textWidth - rightPad;
+        const int rightPad = display->getWidth() >= kLargeScreenWidth ? kLargeScreenRightPad : 1;
+        textX = x + width - labelW - rightPad;
         if (textX < x)
             textX = x; // guard
     } else {
         // Use ceil rounding for all screens (consistent with 128x64 behavior for numbers)
-        textX = x + (width - textWidth + 1) / 2;
+        textX = x + (width - labelW + 1) / 2;
     }
     int contentTop = y;
     int contentH = height;
     if (selected) {
         display->setColor(WHITE);
-        bool isAction = (key.type == VK_BACKSPACE || key.type == VK_ENTER || key.type == VK_SPACE || key.type == VK_ESC);
 
         if (display->getHeight() <= 64 && !isAction) {
             display->fillRect(x, y, width, height);
         } else if (isAction) {
             const int padX = 1;
             const int padY = 2;
-            int hlW = textWidth + padX * 2;
+            int hlW = labelW + padX * 2;
             int hlX = textX - padX;
 
             if (hlX < x) {
@@ -509,7 +633,12 @@ void VirtualKeyboard::drawKey(OLEDDisplay *display, const VirtualKey &key, bool 
 #ifdef MUZI_BASE // Correct issue with character vertical position on MUZI_BASE
     centeredTextY -= 2;
 #endif
-    display->drawString(textX, centeredTextY, keyText.c_str());
+    if (smallFont) {
+        display->drawString(textX, centeredTextY, keyText.c_str());
+        display->setFont(FONT_SMALL);
+    } else {
+        drawText(display, textX, centeredTextY, keyText);
+    }
 }
 
 char VirtualKeyboard::getCharForKey(const VirtualKey &key, bool isLongPress)
@@ -535,7 +664,11 @@ char VirtualKeyboard::getCharForKey(const VirtualKey &key, bool isLongPress)
 void VirtualKeyboard::moveCursorDelta(int dRow, int dCol)
 {
     resetTimeout();
-    // wrap around rows and cols in the 4x11 grid
+    if (popupCount > 0) { // up or down: closes the popup
+        popupCount = 0;
+        return;
+    }
+    // wrap around rows and cols in the grid
     int r = (int)cursorRow + dRow;
     int c = (int)cursorCol + dCol;
     if (r < 0)
@@ -548,6 +681,9 @@ void VirtualKeyboard::moveCursorDelta(int dRow, int dCol)
         c = 0;
     cursorRow = (uint8_t)r;
     cursorCol = (uint8_t)c;
+    // Stroke layout: not onto an empty candidate cell (nothing drawn, the cursor unseen), but the last candidate of the row
+    while (isEmptyCandidate(cursorRow, cursorCol))
+        cursorCol--;
 }
 
 void VirtualKeyboard::moveCursorUp()
@@ -561,6 +697,14 @@ void VirtualKeyboard::moveCursorDown()
 void VirtualKeyboard::moveCursorLeft()
 {
     resetTimeout();
+    if (popupCount > 0) {
+        popupIndex = (popupIndex + popupCount - 1) % popupCount;
+        return;
+    }
+    if (hangulMode) {
+        stepHangulCursor(-1);
+        return;
+    }
 
     if (cursorCol > 0) {
         cursorCol--;
@@ -573,10 +717,21 @@ void VirtualKeyboard::moveCursorLeft()
             cursorCol = KEYBOARD_COLS - 1;
         }
     }
+    // Stroke layout: over the empty candidate cells, from the action keys to the last candidate or the pad
+    while (isEmptyCandidate(cursorRow, cursorCol))
+        cursorCol--;
 }
 void VirtualKeyboard::moveCursorRight()
 {
     resetTimeout();
+    if (popupCount > 0) {
+        popupIndex = (popupIndex + 1) % popupCount;
+        return;
+    }
+    if (hangulMode) {
+        stepHangulCursor(1);
+        return;
+    }
 
     if (cursorCol < KEYBOARD_COLS - 1) {
         cursorCol++;
@@ -589,11 +744,38 @@ void VirtualKeyboard::moveCursorRight()
             cursorCol = 0;
         }
     }
+    // Stroke layout: over the empty candidate cells, from the pad or the last candidate to the action keys
+    while (isEmptyCandidate(cursorRow, cursorCol))
+        cursorCol++;
+}
+
+bool VirtualKeyboard::isEmptyCandidate(int row, int col)
+{
+#if HAS_STROKE_INPUT
+    if (!strokeMode || row >= kCandidateRows || col < kPadCols || col >= KEYBOARD_COLS - 1)
+        return false;
+    return candidatePage * kCandidatesPerPage + row * kCandidateCols + col - kPadCols >= StrokeInput::candidateCount();
+#else
+    (void)row;
+    (void)col;
+    return false;
+#endif
 }
 
 void VirtualKeyboard::handlePress()
 {
     resetTimeout(); // Reset timeout on any input activity
+    if (popupCount > 0) {
+        const uint32_t cp = popupChoices[popupIndex];
+        popupCount = 0;
+        typeChoice(cp);
+        return;
+    }
+    if (hangulMode     ? handleHangulPress(false)
+        : strokeMode   ? handleStrokePress(false)
+        : cyrillicMode ? handleCyrillicPress(false)
+                       : handleModeKey())
+        return;
 
     const VirtualKey &key = keyboard[cursorRow][cursorCol];
 
@@ -634,7 +816,14 @@ void VirtualKeyboard::handlePress()
 
 void VirtualKeyboard::handleLongPress()
 {
-    resetTimeout(); // Reset timeout on any input activity
+    resetTimeout();       // Reset timeout on any input activity
+    if (popupCount > 0) { // a long press on a choice picks it too
+        handlePress();
+        return;
+    }
+    if ((strokeMode && handleStrokePress(true)) || (hangulMode && handleHangulPress(true)) ||
+        (cyrillicMode && handleCyrillicPress(true)))
+        return;
 
     const VirtualKey &key = keyboard[cursorRow][cursorCol];
 
@@ -642,6 +831,9 @@ void VirtualKeyboard::handleLongPress()
     if (key.character == 0 && key.type == VK_CHAR) {
         return;
     }
+
+    if (key.type == VK_CHAR && key.character == '.' && openPunctuationPopup())
+        return;
 
     // For character keys, insert uppercase/alternate character
     if (key.type == VK_CHAR) {
@@ -682,16 +874,494 @@ void VirtualKeyboard::handleLongPress()
 
 void VirtualKeyboard::insertCharacter(char c)
 {
-    if (inputText.length() < 160) { // Reasonable text length limit
-        inputText += c;
-    }
+    insertText(std::string(1, c));
+}
+
+bool VirtualKeyboard::insertText(const std::string &text)
+{
+    if (inputText.length() + text.length() > kMaxTextBytes) // Reasonable text length limit
+        return false;
+    inputText += text;
+    return true;
 }
 
 void VirtualKeyboard::deleteCharacter()
 {
+    // The whole last character (a CJK character is 3 bytes)
     if (!inputText.empty()) {
-        inputText.pop_back();
+        inputText.erase(utf8PrevBoundary(inputText.c_str(), inputText.size(), inputText.size()));
     }
+}
+
+int VirtualKeyboard::textWidth(OLEDDisplay *display, const std::string &s)
+{
+#if HAS_FONTPACKS
+    return EmoteRenderer::measureStringWithEmotes(display, s);
+#else
+    return display->getStringWidth(s.c_str());
+#endif
+}
+
+void VirtualKeyboard::drawText(OLEDDisplay *display, int x, int y, const std::string &s)
+{
+#if HAS_FONTPACKS
+    EmoteRenderer::drawStringWithEmotes(display, x, y, s, FONT_HEIGHT_SMALL, emotes, numEmotes, 1, false);
+#else
+    display->drawString(x, y, s.c_str());
+#endif
+}
+
+std::string VirtualKeyboard::keyLabel(int row, int col)
+{
+    if (col >= KEYBOARD_COLS - 1)
+        return "";
+#if HAS_HANGUL_INPUT
+    if (hangulMode) {
+        if (col < kHangulSideCol)
+            return kHangulKeys[row][col / kHangulKeyCols];
+        return row == 0 ? modeLabel(MODE_LETTERS) : kHangulSide[row];
+    }
+#endif
+#if HAS_CYRILLIC_INPUT
+    if (cyrillicMode) {
+        const bool shifted = cyrillicShift != SHIFT_OFF;
+        const uint32_t cp = cy_letter(row, col);
+        if (cp)
+            return WaypointUtils::utf8FromCodepoint(shifted ? cy_upper(cp) : cp);
+        if (row == kCyrShiftRow && col == kCyrShiftCol)
+            return cyrillicShift == SHIFT_LOCKED ? "^^" : "^";
+        if (row == kCyrDotRow && col == kCyrDotCol)
+            return ".";
+        if (row == kCyrModeRow && col == kCyrModeCol)
+            return modeLabel(MODE_LETTERS);
+        return row == 3 ? kCyrPunct[col] : "";
+    }
+#endif
+#if HAS_STROKE_INPUT
+    if (!strokeMode)
+        return "";
+    if (row >= kCandidateRows)
+        return kPunctRow[col];
+    if (col < kPadCols)
+        return row == 2 && col == 2 ? modeLabel(MODE_LETTERS) : kStrokePad[row][col];
+    uint32_t cp = StrokeInput::candidateAt(candidatePage * kCandidatesPerPage + row * kCandidateCols + col - kPadCols);
+    return cp ? WaypointUtils::utf8FromCodepoint(cp) : "";
+#else
+    (void)row;
+    (void)col;
+    return "";
+#endif
+}
+
+void VirtualKeyboard::pickCandidate(int index)
+{
+#if HAS_STROKE_INPUT
+    // Only when it fits: otherwise the strokes stay, and the user can delete text to make room
+    uint32_t cp = StrokeInput::candidateAt(index);
+    if (cp && insertText(WaypointUtils::utf8FromCodepoint(cp))) {
+        StrokeInput::pickAt(index);
+        candidatePage = 0;
+        // Back to the first stroke for the next character
+        cursorRow = 0;
+        cursorCol = 0;
+    }
+#else
+    (void)index;
+#endif
+}
+
+bool VirtualKeyboard::handleStrokePress(bool isLongPress)
+{
+#if HAS_STROKE_INPUT
+    (void)isLongPress; // a long press acts as a press
+    const VirtualKey &key = keyboard[cursorRow][cursorCol];
+    if (!strokeMode)
+        return false;
+
+    const bool composing = StrokeInput::strokeCount() > 0;
+    if (cursorCol == KEYBOARD_COLS - 1) {
+        // The action keys: while strokes are typed, BACK removes one, ENTER and SPACE take the first candidate shown,
+        // ESC clears them; otherwise they act as in letter mode
+        if (!composing)
+            return false;
+        switch (key.type) {
+        case VK_BACKSPACE:
+            StrokeInput::removeStroke();
+            candidatePage = 0;
+            return true;
+        case VK_ENTER:
+        case VK_SPACE:
+            pickCandidate(candidatePage * kCandidatesPerPage);
+            return true;
+        case VK_ESC:
+            StrokeInput::reset();
+            candidatePage = 0;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    if (cursorRow >= kCandidateRows) {
+        insertText(kPunctRow[cursorCol]);
+        return true;
+    }
+    if (cursorCol >= kPadCols) {
+        pickCandidate(candidatePage * kCandidatesPerPage + cursorRow * kCandidateCols + cursorCol - kPadCols);
+        return true;
+    }
+    if (cursorRow < 2) {
+        // The pad: 一 丨 丿 over 丶 乙 *
+        static const uint8_t stroke[] = {1, 2, 3, 4, 5, StrokeInput::kAnyStroke}; // 横 竖 撇 点 折, any
+        StrokeInput::addStroke(stroke[cursorRow * kPadCols + cursorCol]);
+        candidatePage = 0;
+    } else if (cursorCol == 0) {
+        if (candidatePage > 0)
+            candidatePage--;
+    } else if (cursorCol == 1) {
+        if ((candidatePage + 1) * kCandidatesPerPage < StrokeInput::candidateCount())
+            candidatePage++;
+    } else {
+        // The mode key: back to the letters
+        enterMode(MODE_LETTERS);
+    }
+    return true;
+#else
+    (void)isLongPress;
+    return false;
+#endif
+}
+
+bool VirtualKeyboard::handleModeKey()
+{
+    const InputMode mode = letterModeKey(keyboard[cursorRow][cursorCol]);
+    if (mode == MODE_LETTERS)
+        return false;
+    enterMode(mode);
+    return true;
+}
+
+VirtualKeyboard::InputMode VirtualKeyboard::letterModeKey(const VirtualKey &key) const
+{
+    if (key.type != VK_CHAR)
+        return MODE_LETTERS;
+    if (key.character == ';' && strokesAvailable)
+        return MODE_STROKES;
+    if (key.character == ',' && cyrillicAvailable)
+        return MODE_CYRILLIC;
+    if (key.character == '?' && hangulAvailable)
+        return MODE_HANGUL;
+    return MODE_LETTERS;
+}
+
+bool VirtualKeyboard::openPunctuationPopup()
+{
+    // The punctuation the mode keys took the place of, on a long press of '.'
+    popupCount = 0;
+    if (cyrillicAvailable)
+        popupChoices[popupCount++] = ',';
+    if (hangulAvailable)
+        popupChoices[popupCount++] = '?';
+    if (popupCount == 0)
+        return false;
+    if (popupCount == 1) {
+        popupCount = 0;
+        typeChoice(popupChoices[0]);
+        return true;
+    }
+    popupIndex = 0;
+    popupRow = cursorRow;
+    popupCol = cursorCol;
+    return true;
+}
+
+const char *VirtualKeyboard::modeLabel(InputMode mode)
+{
+    return mode == MODE_STROKES ? "筆" : mode == MODE_HANGUL ? "한" : mode == MODE_CYRILLIC ? kCyrillicLabel : "EN";
+}
+
+void VirtualKeyboard::enterMode(InputMode mode)
+{
+    const InputMode from = strokeMode ? MODE_STROKES : hangulMode ? MODE_HANGUL : cyrillicMode ? MODE_CYRILLIC : MODE_LETTERS;
+    commitHangul();
+#if HAS_STROKE_INPUT
+    StrokeInput::reset();
+    strokeMode = mode == MODE_STROKES;
+#endif
+#if HAS_HANGUL_INPUT
+    hangulMode = mode == MODE_HANGUL;
+#endif
+#if HAS_CYRILLIC_INPUT
+    cyrillicMode = mode == MODE_CYRILLIC;
+#endif
+    cyrillicShift = SHIFT_OFF;
+    popupCount = 0;
+    candidatePage = 0;
+    if (mode == MODE_LETTERS) {
+        // On the mode key of the mode just left: ';' (2, 9), ',' (3, 8), '?' (3, 9)
+        cursorRow = from == MODE_STROKES ? 2 : 3;
+        cursorCol = from == MODE_CYRILLIC ? 8 : 9;
+    } else {
+        cursorRow = 0;
+        cursorCol = 0;
+    }
+}
+
+void VirtualKeyboard::commitHangul()
+{
+#if HAS_HANGUL_INPUT
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_flush(&hangul, out);
+    for (int i = 0; i < n; i++)
+        inputText += WaypointUtils::utf8FromCodepoint(out[i]);
+#endif
+}
+
+std::string VirtualKeyboard::composingText() const
+{
+    std::string text;
+#if HAS_HANGUL_INPUT
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_composing(&hangul, out);
+    for (int i = 0; i < n; i++)
+        text += WaypointUtils::utf8FromCodepoint(out[i]);
+#endif
+    return text;
+}
+
+std::string VirtualKeyboard::shownText() const
+{
+    return hangulMode ? inputText + composingText() : inputText;
+}
+
+void VirtualKeyboard::stepHangulCursor(int direction)
+{
+#if HAS_HANGUL_INPUT
+    // The keys' first cells, the side column, the action column; past the end, the next or previous row
+    static const uint8_t cols[] = {0, 3, 6, kHangulSideCol, KEYBOARD_COLS - 1};
+    const int n = sizeof(cols) / sizeof(cols[0]);
+    int i = 0;
+    while (i < n - 1 && cols[i] < cursorCol)
+        i++;
+    i += direction;
+    if (i >= n) {
+        i = 0;
+        cursorRow = (cursorRow + 1) % KEYBOARD_ROWS;
+    } else if (i < 0) {
+        i = n - 1;
+        cursorRow = (cursorRow + KEYBOARD_ROWS - 1) % KEYBOARD_ROWS;
+    }
+    cursorCol = cols[i];
+#else
+    (void)direction;
+#endif
+}
+
+bool VirtualKeyboard::handleHangulPress(bool isLongPress)
+{
+#if HAS_HANGUL_INPUT
+    if (cursorCol == KEYBOARD_COLS - 1) {
+        // The action keys: BACK removes a letter of the syllable being composed, ESC drops it; ENTER and SPACE finish
+        // it, then act as in letter mode
+        switch (keyboard[cursorRow][cursorCol].type) {
+        case VK_BACKSPACE:
+            if (isLongPress) {
+                hg_init(&hangul);
+                return false;
+            }
+            switch (hg_backspace(&hangul)) {
+            case HG_BACKSPACE_REJOINED:
+                // The syllable before is composed again (그루 → 글): it leaves the finished text
+                inputText.erase(utf8PrevBoundary(inputText.c_str(), inputText.size(), inputText.size()));
+                return true;
+            case HG_BACKSPACE_DONE:
+                return true;
+            default:
+                return false;
+            }
+        case VK_ESC:
+            if (!hg_composing_any(&hangul))
+                return false;
+            hg_init(&hangul);
+            return true;
+        default:
+            commitHangul();
+            return false;
+        }
+    }
+    if (cursorCol == kHangulSideCol) {
+        if (cursorRow == 0) {
+            enterMode(MODE_LETTERS);
+        } else {
+            commitHangul();
+            insertText(kHangulSide[cursorRow]);
+        }
+        return true;
+    }
+    // A 나랏글 key, when the text has room for it
+    if (inputText.length() + kHangulReserve > kMaxTextBytes)
+        return true;
+    uint32_t out[HG_MAX_OUT];
+    const int n = hg_press(&hangul, (hg_key)(cursorRow * 3 + cursorCol / kHangulKeyCols), out);
+    for (int i = 0; i < n; i++)
+        inputText += WaypointUtils::utf8FromCodepoint(out[i]);
+    return true;
+#else
+    (void)isLongPress;
+    return false;
+#endif
+}
+
+bool VirtualKeyboard::handleCyrillicPress(bool isLongPress)
+{
+#if HAS_CYRILLIC_INPUT
+    if (cursorCol == KEYBOARD_COLS - 1)
+        return false; // the action keys act as in letter mode
+    const uint32_t letter = cy_letter(cursorRow, cursorCol);
+    if (letter) {
+        if (!isLongPress) {
+            typeChoice(letter);
+            return true;
+        }
+        // The other letters the screen can draw as they'd be typed (after ⇧, the capital: a pack without Ґ doesn't offer
+        // it), and the top row's digit
+        uint32_t choices[CY_MAX_ALTERNATES];
+        const int n = cy_alternates(letter, cursorRow, cursorCol, choices);
+        popupCount = 0;
+        for (int i = 0; i < n && popupCount < kMaxPopup; i++) {
+            const uint32_t shown = cyrillicShift != SHIFT_OFF ? cy_upper(choices[i]) : choices[i];
+            if (shown < 0x80 || FontPacks::canDraw(shown))
+                popupChoices[popupCount++] = choices[i];
+        }
+        if (popupCount <= 1) {
+            typeChoice(popupCount == 1 ? popupChoices[0] : letter);
+            popupCount = 0;
+        } else {
+            popupIndex = 0;
+            popupRow = cursorRow;
+            popupCol = cursorCol;
+        }
+        return true;
+    }
+    if (cursorRow == kCyrShiftRow && cursorCol == kCyrShiftCol) // off, one capital, all capitals, off
+        cyrillicShift = cyrillicShift == SHIFT_OFF ? SHIFT_ONCE : cyrillicShift == SHIFT_ONCE ? SHIFT_LOCKED : SHIFT_OFF;
+    else if (cursorRow == kCyrModeRow && cursorCol == kCyrModeCol)
+        enterMode(MODE_LETTERS);
+    else
+        insertText(keyLabel(cursorRow, cursorCol)); // '.' and the bottom row's punctuation
+    return true;
+#else
+    (void)isLongPress;
+    return false;
+#endif
+}
+
+void VirtualKeyboard::drawActionKey(OLEDDisplay *display, VirtualKeyType type, bool selected, int x, int y, int w, int h)
+{
+    // Lines rather than glyphs (⌫ ↵ ␣ aren't in the built-in fonts): BACK ←, ENTER ↵, SPACE ␣, ESC as text where it
+    // fits, else ✕. Twice as thick on large screens
+    if (selected) {
+        display->setColor(WHITE);
+        display->fillRect(x, y, w, h);
+        display->setColor(BLACK);
+    } else {
+        display->setColor(WHITE);
+    }
+    display->setFont(FONT_SMALL);
+    if (type == VK_ESC && textWidth(display, "ESC") <= w - 2) {
+        drawText(display, x + (w - textWidth(display, "ESC") + 1) / 2, y + (h - FONT_HEIGHT_SMALL) / 2, "ESC");
+        display->setColor(WHITE);
+        return;
+    }
+    const int s = std::max(5, std::min({w - 4, h - 4, FONT_HEIGHT_SMALL - 2})); // the icon's square
+    const int t = s >= 16 ? 2 : 1;                                              // line thickness
+    const int left = x + (w - s) / 2, top = y + (h - s) / 2;
+    const int right = left + s - 1, bottom = top + s - 1, midY = top + s / 2;
+    const int a = std::max(2, s / 3); // arrowhead
+    auto line = [&](int x0, int y0, int x1, int y1) {
+        for (int i = 0; i < t; i++)
+            display->drawLine(x0, y0 + i, x1, y1 + i);
+    };
+    switch (type) {
+    case VK_BACKSPACE:
+        line(left, midY, right, midY);
+        line(left, midY, left + a, midY - a);
+        line(left, midY, left + a, midY + a);
+        break;
+    case VK_ENTER:
+        line(right, top + a / 2, right, midY);
+        line(left, midY, right, midY);
+        line(left, midY, left + a, midY - a);
+        line(left, midY, left + a, midY + a);
+        break;
+    case VK_SPACE: { // centered on the key's middle, as the other icons are
+        const int base = midY + a / 2;
+        line(left, base - t + 1, right, base - t + 1);
+        line(left, base - a, left, base);
+        line(right, base - a, right, base);
+        break;
+    }
+    default: // VK_ESC on a narrow key
+        line(left, top, right, bottom - t + 1);
+        line(left, bottom - t + 1, right, top);
+        break;
+    }
+    display->setColor(WHITE);
+}
+
+std::string VirtualKeyboard::choiceLabel(uint32_t cp) const
+{
+#if HAS_CYRILLIC_INPUT
+    if (cyrillicShift != SHIFT_OFF)
+        cp = cy_upper(cp);
+#endif
+    if (cp < 0x80)
+        return std::string(1, static_cast<char>(cp));
+#if HAS_FONTPACKS
+    return WaypointUtils::utf8FromCodepoint(cp);
+#else
+    return "";
+#endif
+}
+
+void VirtualKeyboard::typeChoice(uint32_t cp)
+{
+    const std::string text = choiceLabel(cp);
+    // A single ⇧ is used up by the letter it capitalised, once typed (not when the text is full)
+    if (insertText(text)) {
+#if HAS_CYRILLIC_INPUT
+        if (cy_is_lower(cp) && cyrillicShift == SHIFT_ONCE)
+            cyrillicShift = SHIFT_OFF;
+#endif
+    }
+}
+
+void VirtualKeyboard::drawPopup(OLEDDisplay *display)
+{
+    // A row of cells over the key (under it, for the top row), as wide as the widest choice, within the keyboard
+    std::string labels[kMaxPopup];
+    int cellW = drawnColW[popupCol];
+    for (int i = 0; i < popupCount; i++) {
+        labels[i] = choiceLabel(popupChoices[i]);
+        cellW = std::max(cellW, textWidth(display, labels[i]) + 4);
+    }
+    const int left = drawnColX[0];
+    const int right = drawnColX[KEYBOARD_COLS - 1] + drawnColW[KEYBOARD_COLS - 1];
+    const int totalW = cellW * popupCount;
+    int x = drawnColX[popupCol];
+    if (x + totalW > right)
+        x = right - totalW;
+    if (x < left)
+        x = left;
+    const int y = drawnTop + (popupRow > 0 ? popupRow - 1 : popupRow + 1) * drawnRowH;
+
+    display->setColor(BLACK);
+    display->fillRect(x - 1, y - 1, totalW + 2, drawnRowH + 2);
+    for (int i = 0; i < popupCount; i++) {
+        drawLabeledKey(display, labels[i], false, i == popupIndex, x + i * cellW, y, cellW, drawnRowH, false);
+    }
+    display->setColor(WHITE);
+    display->drawRect(x - 1, y - 1, totalW + 2, drawnRowH + 2);
 }
 
 void VirtualKeyboard::submitText()
