@@ -466,9 +466,11 @@ void installGateFixture()
     Time::setTestMillis(kClockBaseMs);
 
     // Start each gate test from an empty node DB. The constructor otherwise reloads the nodes.proto the previous
-    // test saved, and the node list grows across the suite until it spills to the warm tier.
+    // test saved, and the node list grows across the suite until it spills to the warm tier. The global
+    // nodeDatabase outlives each NodeDB and loadProto() leaves it untouched when the file is missing, so clear it too.
     FSCom.remove(nodeDatabaseFileName);
     FSCom.remove("/prefs/warm.dat");
+    nodeDatabase.nodes.clear();
     gateNodeDB = new GateNodeDB(); // its constructor loads the globals, so they are set afterwards
     nodeDB = gateNodeDB;
     memset(&config, 0, sizeof(config));
