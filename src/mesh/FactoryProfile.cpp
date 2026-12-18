@@ -18,6 +18,8 @@
 #include <Curve25519.h>
 #endif
 
+#if !MESHTASTIC_EXCLUDE_FACTORY_PROFILE
+
 namespace
 {
 
@@ -752,4 +754,6 @@ void factoryProfileUseSlotForTest(const uint8_t *slot)
     cachedSplash = nullptr;
     splashLoaded = false;
 }
+#endif
+
 #endif

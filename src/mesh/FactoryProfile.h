@@ -1,5 +1,6 @@
 #pragma once
 
+#include "configuration.h"
 #include "mesh/generated/meshtastic/channel.pb.h"
 #include "mesh/generated/meshtastic/deviceonly.pb.h"
 #include "mesh/generated/meshtastic/factory_profile.pb.h"
@@ -40,6 +41,53 @@ enum class FactoryProfileStatus : uint8_t {
     INVALID_VALUE,       // decoded, but a value is out of range or not allowed
 };
 
+#if MESHTASTIC_EXCLUDE_FACTORY_PROFILE
+// Builds without flash to spare leave the slot out: no profile is ever found, so stock defaults stand.
+inline bool factoryProfileMergeConfig(meshtastic_LocalConfig &)
+{
+    return false;
+}
+inline bool factoryProfileMergeModuleConfig(meshtastic_LocalModuleConfig &)
+{
+    return false;
+}
+inline bool factoryProfileMergeChannels(meshtastic_ChannelFile &)
+{
+    return false;
+}
+inline bool factoryProfileMergeOwner(meshtastic_User &)
+{
+    return false;
+}
+inline bool factoryProfileMergeLoraModem(meshtastic_Config_LoRaConfig &)
+{
+    return false;
+}
+inline bool factoryProfileRole(meshtastic_Config_DeviceConfig_Role &)
+{
+    return false;
+}
+inline bool factoryProfileCannedMessages(char *, size_t)
+{
+    return false;
+}
+inline bool factoryProfileRingtone(char *, size_t)
+{
+    return false;
+}
+inline bool factoryProfileFixedPosition(meshtastic_Position &)
+{
+    return false;
+}
+inline bool factoryProfileEventMode(meshtastic_FactoryProfile_EventMode &)
+{
+    return false;
+}
+inline const meshtastic_FactoryProfile_OemSplash *factoryProfileSplash()
+{
+    return nullptr;
+}
+#else
 const char *factoryProfileStatusName(FactoryProfileStatus status);
 
 // Check the slot header and CRC, decode the payload into `profile` and validate it.
@@ -94,4 +142,5 @@ const meshtastic_FactoryProfile_OemSplash *factoryProfileSplash();
 #ifdef PIO_UNIT_TESTING
 // Read `slot` instead of the image's own (nullptr restores it) and forget the cached decision and splash.
 void factoryProfileUseSlotForTest(const uint8_t *slot);
+#endif
 #endif
