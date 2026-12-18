@@ -32,8 +32,11 @@
 //   LocalConfig): a shared key pair would give every flashed device the same identity, a version stamp
 //   would confuse the persistence upgrade check, and frequency or duty-cycle overrides or a custom modem
 //   would take every device off its band plan
-// - managed mode without a usable admin key, a region, TX, or PKI in the build, or with KNOWN_ONLY rebroadcast
-//   (a new device knows no admin to let through): the device would refuse local admin with no remote path left
+// - managed mode without a usable admin key, a region, TX, or PKI in the build: the device would refuse local
+//   admin with no remote path left
+// - KNOWN_ONLY rebroadcast, managed or not: perhapsDecode() drops every sender the NodeDB lacks before decoding,
+//   the phone's own packets (sender 0) included, and a new device knows nobody, so it would never learn a node and
+//   would refuse every config change from its app
 // - a primary channel named "admin", which AdminModule takes for the legacy admin channel, refusing every PKI
 //   admin packet on it
 // - ROUTER / ROUTER_LATE / LOST_AND_FOUND being handed out by a shared image (userPrefs forbids it too), or the
@@ -390,38 +393,36 @@ void test_weak_admin_keys_rejected()
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
-void test_managed_rejects_known_only_rebroadcast()
+void test_known_only_rebroadcast_rejected()
 {
-    // KNOWN_ONLY drops a packet from a sender the NodeDB lacks before decoding it (perhapsDecode() in Router.cpp),
-    // and a flashed or factory-reset device knows nobody. Managed mode refuses local admin, so nothing could ever
-    // reach AdminModule: no admin packet decodes, and no NodeInfo teaches the device who the admin is.
-#if MESHTASTIC_EXCLUDE_PKI
-    TEST_IGNORE_MESSAGE("a build without PKI refuses managed mode outright");
-#endif
+    // KNOWN_ONLY drops a packet from a sender the NodeDB lacks before decoding it (perhapsDecode() in Router.cpp).
+    // A packet from the device's own app carries sender 0, which is never in the NodeDB, so it is dropped too, and a
+    // flashed or factory-reset device knows nobody. Unmanaged, the owner still can't change the mode from the app,
+    // and a factory reset brings the profile's KNOWN_ONLY back; managed, the admin is a stranger as well.
     auto p = withUsLora();
-    addAdminKey(p);
-    p.config.security.has_is_managed = true;
-    p.config.security.is_managed = true;
     p.config.has_device = true;
     p.config.device.has_rebroadcast_mode = true;
     p.config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
     buildSlot(p);
     assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
 
-    // The other modes decode packets from strangers, the admin's included
+#if !(MESHTASTIC_EXCLUDE_PKI)
+    addAdminKey(p);
+    p.config.security.has_is_managed = true;
+    p.config.security.is_managed = true;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+#endif
+
+    // The modes on either side of KNOWN_ONLY decode packets from strangers, the app's and the admin's included
     for (auto mode :
          {meshtastic_Config_DeviceConfig_RebroadcastMode_ALL, meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY,
+          meshtastic_Config_DeviceConfig_RebroadcastMode_NONE,
           meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY}) {
         p.config.device.rebroadcast_mode = mode;
         buildSlot(p);
         assertStatus(FactoryProfileStatus::OK, decodeFresh());
     }
-
-    // Unmanaged, the owner keeps local admin and can change the mode later
-    p.config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
-    p.config.security.is_managed = false;
-    buildSlot(p);
-    assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
 void test_router_roles_rejected_client_mute_accepted()
@@ -1620,7 +1621,7 @@ void setup()
     RUN_TEST(test_short_admin_key_rejected);
     RUN_TEST(test_managed_needs_admin_key_region_and_tx);
     RUN_TEST(test_weak_admin_keys_rejected);
-    RUN_TEST(test_managed_rejects_known_only_rebroadcast);
+    RUN_TEST(test_known_only_rebroadcast_rejected);
     RUN_TEST(test_router_roles_rejected_client_mute_accepted);
     RUN_TEST(test_deprecated_roles_rejected);
     RUN_TEST(test_node_info_interval_floor);

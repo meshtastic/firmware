@@ -293,6 +293,10 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
         }
         if (d.has_rebroadcast_mode && d.rebroadcast_mode > _meshtastic_Config_DeviceConfig_RebroadcastMode_MAX)
             return fail(errBuf, errLen, "device.rebroadcast_mode %d unknown", d.rebroadcast_mode);
+        // KNOWN_ONLY drops every sender the NodeDB lacks before decoding, the phone (sender 0) included,
+        // and a new device knows nobody: it would hear no one and take no config
+        if (d.has_rebroadcast_mode && d.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY)
+            return fail(errBuf, errLen, "device.rebroadcast_mode KNOWN_ONLY would leave a new device deaf");
         if (d.has_node_info_broadcast_secs && d.node_info_broadcast_secs &&
             d.node_info_broadcast_secs < min_node_info_broadcast_secs)
             return fail(errBuf, errLen, "device.node_info_broadcast_secs below %u", (unsigned)min_node_info_broadcast_secs);
@@ -329,10 +333,6 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
                 return fail(errBuf, errLen, "security.is_managed needs lora.region");
             if (!lora.tx_enabled)
                 return fail(errBuf, errLen, "security.is_managed needs lora.tx_enabled");
-            // KNOWN_ONLY drops a sender the NodeDB lacks before decoding, and a new device knows no admin
-            if (c.has_device && c.device.has_rebroadcast_mode &&
-                c.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY)
-                return fail(errBuf, errLen, "security.is_managed can't use device.rebroadcast_mode KNOWN_ONLY");
         }
     }
     return true;
