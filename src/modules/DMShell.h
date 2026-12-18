@@ -76,6 +76,7 @@ struct DMShellSession {
 
 class DMShellModule : private concurrency::OSThread, public SinglePortModule
 {
+    friend class DMShellModuleTestShim; // test/test_dmshell_recovery drives openSession() and the ledger file
 
   public:
     DMShellModule();
@@ -120,7 +121,7 @@ class DMShellModule : private concurrency::OSThread, public SinglePortModule
     bool parseFrame(const meshtastic_MeshPacket &mp, meshtastic_RemoteShell &outFrame);
     bool openSession(const meshtastic_MeshPacket &mp, const meshtastic_RemoteShell &frame);
     void loadSessionLedger();
-    void saveSessionLedger() const;
+    bool saveSessionLedger() const;
     DMShellRxDecision classifyIncomingFrame(const meshtastic_RemoteShell &frame);
     bool writeSessionInput(const meshtastic_RemoteShell &frame);
     /// Push whatever the PTY could not take last time. True once nothing is left queued.

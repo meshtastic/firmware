@@ -508,10 +508,12 @@ class DMShellSessionLedger
 
     const State &snapshot() const { return state; }
 
-    /// Take a state read from disk. A wrong magic, version or count leaves the ledger empty and returns false.
+    /// Take a state read from disk. A wrong magic, version, count or slot leaves the ledger empty and returns false.
     bool restore(const State &from)
     {
-        if (from.magic != MAGIC || from.version != VERSION || from.count > CAPACITY || from.next >= CAPACITY) {
+        // Until the ring is full, next is the count: seen() scans only the first count slots.
+        if (from.magic != MAGIC || from.version != VERSION || from.count > CAPACITY || from.next >= CAPACITY ||
+            (from.count < CAPACITY && from.next != from.count)) {
             clear();
             return false;
         }

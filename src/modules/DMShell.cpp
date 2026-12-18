@@ -499,6 +499,15 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
         closeSession("preempted", false);
     }
 
+    // Recorded on disk before the shell exists: a session the ledger loses on a restart can be replayed.
+    const uint32_t sessionId = (frame.session_id != 0) ? frame.session_id : static_cast<uint32_t>(random(1, 0x7fffffff));
+    const NodeNum peer = getFrom(&mp);
+    sessionLedger.record(peer, sessionId);
+    if (!saveSessionLedger()) {
+        LOG_ERROR("DMShell: session ledger save failed, refusing session=0x%x from 0x%x", sessionId, peer);
+        return false;
+    }
+
     int masterFd = -1;
     struct winsize ws = {};
     if (frame.rows > 0) {
@@ -557,8 +566,8 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
     }
 
     session.active = true;
-    session.sessionId = (frame.session_id != 0) ? frame.session_id : static_cast<uint32_t>(random(1, 0x7fffffff));
-    session.peer = getFrom(&mp);
+    session.sessionId = sessionId;
+    session.peer = peer;
     session.channel = mp.channel;
     session.masterFd = masterFd;
     session.childPid = childPid;
@@ -595,8 +604,6 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
     sendFrameToPeer(session.peer, newFrame, true);
 
     LOG_INFO("DMShell: opened session=0x%x peer=0x%x pid=%d", session.sessionId, session.peer, session.childPid);
-    sessionLedger.record(session.peer, session.sessionId);
-    saveSessionLedger();
     return true;
 }
 
@@ -617,15 +624,18 @@ void DMShellModule::loadSessionLedger()
 #endif
 }
 
-void DMShellModule::saveSessionLedger() const
+bool DMShellModule::saveSessionLedger() const
 {
 #ifdef FSCom
     FSCom.mkdir("/prefs");
     auto file = SafeFile(SESSION_LEDGER_FILE, true);
     const auto &state = sessionLedger.snapshot();
-    const size_t written = file.write(reinterpret_cast<const uint8_t *>(&state), sizeof(state));
-    if (!file.close() || written != sizeof(state))
-        LOG_WARN("DMShell: session ledger save failed, a restart forgets this session");
+    // Checked before close(): close() renames the .tmp over the ledger, and an unclosed one is never renamed.
+    if (file.write(reinterpret_cast<const uint8_t *>(&state), sizeof(state)) != sizeof(state))
+        return false;
+    return file.close();
+#else
+    return false;
 #endif
 }
 

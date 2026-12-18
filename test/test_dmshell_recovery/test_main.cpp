@@ -35,6 +35,11 @@
 //    acknowledgement latency rather than a derived one. Either half alone left a lossless bulk
 //    transfer with a third of its frames arriving twice.
 //
+// 6. DMShellModule::openSession() in src/modules/DMShell.cpp writes the session to the ledger file before
+//    it starts a shell, and refuses the OPEN when that write fails; saveSessionLedger() never lets a short
+//    write replace the previous file. Either way round, a restart would forget a session whose recorded
+//    OPEN and INPUT frames are still valid, and they could be replayed into a new shell.
+//
 // The regression guarded: if these assertions are deleted or relaxed, the storm comes back, and it
 // comes back invisibly - the failing session looks like a flaky radio link rather than a protocol
 // bug, which is exactly how it was originally misdiagnosed.
@@ -45,9 +50,16 @@
 // with C linkage, and nothing else this suite includes reaches a platform header, so without it
 // the definitions below are mangled and the test program does not link.
 #include "Arduino.h"
+#include "FSCommon.h"
 #include "TestUtil.h"
+#include "modules/DMShell.h"
 #include "modules/DMShellRecovery.h"
+#include <csignal>
 #include <cstdint>
+#include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unity.h>
 
 namespace
@@ -754,12 +766,134 @@ void test_dmshell_ledger_refuses_a_damaged_file()
     tooMany.count = DMShellSessionLedger::CAPACITY + 1;
     DMShellSessionLedger::State badSlot = state;
     badSlot.next = DMShellSessionLedger::CAPACITY;
-    for (const auto *bad : {&wrongMagic, &tooMany, &badSlot}) {
+    // In range, but past the filled part of a partial ring: the next record() would land in a slot seen()
+    // never scans, so that session could be replayed.
+    DMShellSessionLedger::State skippedSlot = state;
+    skippedSlot.next = state.count + 1;
+    for (const auto *bad : {&wrongMagic, &tooMany, &badSlot, &skippedSlot}) {
         DMShellSessionLedger ledger;
         TEST_ASSERT_FALSE(ledger.restore(*bad));
         TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer, kSession), "a refused file leaves the ledger empty");
     }
 }
+
+void test_dmshell_ledger_full_ring_restores_with_any_slot()
+{
+    // Once the ring has wrapped, next is wherever the oldest entry sits, so any in-range slot is valid.
+    DMShellSessionLedger full;
+    for (uint32_t i = 0; i < DMShellSessionLedger::CAPACITY + DMShellSessionLedger::CAPACITY / 2; i++)
+        full.record(kPeer, kSession + i);
+    TEST_ASSERT_NOT_EQUAL(0, full.snapshot().next);
+    DMShellSessionLedger after;
+    TEST_ASSERT_TRUE(after.restore(full.snapshot()));
+    TEST_ASSERT_TRUE(after.seen(kPeer, kSession + DMShellSessionLedger::CAPACITY));
+}
+
+#if defined(MESHTASTIC_HAS_DMSHELL) && defined(FSCom)
+// The module's own use of the ledger file. Point 6 of the header.
+class DMShellModuleTestShim : public DMShellModule
+{
+  public:
+    bool open(const meshtastic_MeshPacket &mp, const meshtastic_RemoteShell &frame) { return openSession(mp, frame); }
+    bool sessionActive() const { return session.active; }
+    DMShellSessionLedger &ledger() { return sessionLedger; }
+    bool save() const { return saveSessionLedger(); }
+    void load() { loadSessionLedger(); }
+};
+
+namespace
+{
+constexpr const char *kLedgerFile = "/prefs/dmshellSessions.bin";
+constexpr const char *kLedgerTmp = "/prefs/dmshellSessions.bin.tmp";
+
+void removeLedgerFiles()
+{
+    if (FSCom.exists(kLedgerTmp))
+        FSCom.remove(kLedgerTmp);
+    if (FSCom.exists(kLedgerFile) && !FSCom.remove(kLedgerFile)) {
+        // The save-failure case leaves a directory there. Portduino's FS::rmdir() calls unlink(), which cannot
+        // remove one, so remove it by its host path.
+        const std::string hostPath = std::string(portduinoVFS->mountpoint()) + kLedgerFile;
+        ::rmdir(hostPath.c_str());
+    }
+}
+
+DMShellModuleTestShim &shellModule()
+{
+    static DMShellModuleTestShim shim; // static: OSThread-derived (Unity longjmp skips dtors on a failed assert)
+    return shim;
+}
+} // namespace
+
+void test_dmshell_open_refused_when_the_ledger_cannot_be_saved()
+{
+    removeLedgerFiles();
+    DMShellModuleTestShim &shim = shellModule();
+    FSCom.mkdir("/prefs");
+    FSCom.mkdir(kLedgerFile); // the rename over it fails, so the save does
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = kPeer;
+    meshtastic_RemoteShell frame = meshtastic_RemoteShell_init_zero;
+    frame.op = meshtastic_RemoteShell_OpCode_OPEN;
+    frame.session_id = kSession;
+    frame.seq = kOpenSeq;
+
+    // In a child: were the failed save ignored, openSession() would fork a real shell and send OPEN_OK
+    // through a mesh this suite does not build, and the crash would not name this test.
+    int fds[2];
+    TEST_ASSERT_EQUAL(0, pipe(fds));
+    const pid_t child = fork();
+    TEST_ASSERT_NOT_EQUAL(-1, child);
+    if (child == 0) {
+        close(fds[0]);
+        const uint8_t result[2] = {shim.open(mp, frame), shim.sessionActive()};
+        const ssize_t n = write(fds[1], result, sizeof(result));
+        _exit(n == sizeof(result) ? 0 : 1);
+    }
+    close(fds[1]);
+    uint8_t result[2] = {1, 1};
+    const ssize_t n = read(fds[0], result, sizeof(result));
+    close(fds[0]);
+    int status = 0;
+    waitpid(child, &status, 0);
+    removeLedgerFiles();
+
+    TEST_ASSERT_EQUAL_MESSAGE(sizeof(result), n, "openSession() went on past a failed ledger save");
+    TEST_ASSERT_FALSE_MESSAGE(result[0], "an OPEN whose session could not be persisted must fail");
+    TEST_ASSERT_FALSE_MESSAGE(result[1], "a refused OPEN must leave no session running");
+}
+
+void test_dmshell_ledger_short_write_keeps_the_previous_file()
+{
+    removeLedgerFiles();
+    DMShellModuleTestShim &shim = shellModule();
+    shim.ledger().clear();
+    shim.ledger().record(kPeer, kSession);
+    TEST_ASSERT_TRUE(shim.save());
+
+    // A file size limit cuts the next save short. Its unwritten tail is the zeroed part of the ring, which
+    // the 8-bit readback in SafeFile::close() cannot tell from a complete file.
+    shim.ledger().record(kPeer, kSession + 1);
+    struct rlimit saved = {};
+    TEST_ASSERT_EQUAL(0, getrlimit(RLIMIT_FSIZE, &saved));
+    struct rlimit small = saved;
+    small.rlim_cur = 1024;
+    void (*savedHandler)(int) = signal(SIGXFSZ, SIG_IGN);
+    TEST_ASSERT_EQUAL(0, setrlimit(RLIMIT_FSIZE, &small));
+    const bool cutShortSaved = shim.save();
+    setrlimit(RLIMIT_FSIZE, &saved);
+    signal(SIGXFSZ, savedHandler);
+
+    shim.ledger().clear();
+    shim.load(); // what the next boot reads
+    const bool keptFirst = shim.ledger().seen(kPeer, kSession);
+    removeLedgerFiles();
+
+    TEST_ASSERT_FALSE_MESSAGE(cutShortSaved, "a short write is a failed save");
+    TEST_ASSERT_TRUE_MESSAGE(keptFirst, "a short write must not replace the previous ledger");
+}
+#endif
 
 // The server's window-shut retransmission, timed the way the client's has been since 0246db2. Round 10
 // on hardware: a bulk transfer with zero loss had 34% of its arriving frames be copies, because the
@@ -885,6 +1019,11 @@ void setup()
     RUN_TEST(test_dmshell_ledger_allows_new_sessions);
     RUN_TEST(test_dmshell_ledger_forgets_the_oldest_past_capacity);
     RUN_TEST(test_dmshell_ledger_refuses_a_damaged_file);
+    RUN_TEST(test_dmshell_ledger_full_ring_restores_with_any_slot);
+#if defined(MESHTASTIC_HAS_DMSHELL) && defined(FSCom)
+    RUN_TEST(test_dmshell_open_refused_when_the_ledger_cannot_be_saved);
+    RUN_TEST(test_dmshell_ledger_short_write_keeps_the_previous_file);
+#endif
     RUN_TEST(test_dmshell_ack_latency_first_sample_is_the_estimate);
     RUN_TEST(test_dmshell_ack_latency_smooths_by_a_quarter);
     RUN_TEST(test_dmshell_ack_latency_ignores_a_zero_sample);
