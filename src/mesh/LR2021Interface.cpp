@@ -13,6 +13,10 @@ LR2021Interface::LR2021Interface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, R
 
 bool LR2021Interface::wideLora()
 {
+#ifdef LR2021_NO_2G4
+    return false; // makes region checks reject LORA_24 where the 2.4 GHz port is unconnected
+#else
     return true;
+#endif
 }
 #endif

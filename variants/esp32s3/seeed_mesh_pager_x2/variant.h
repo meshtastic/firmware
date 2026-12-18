@@ -72,7 +72,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define I2C_SCL1 48 // I2C1: SCL
 
 // I2C0 devices: TCA6424 IO expander, YSN8900E RTC
-// I2C1 devices: ES8311, ES7243E, SHT4X, LSM6DSO, BMM350
+// I2C1 devices: ES8311, ES7243E, SPA06, LSM6DSO, BMM350
 
 // IO Expander (TCA6424)
 #define HAS_IO_EXPANDER
@@ -155,6 +155,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define LR2021_DIO3_TCXO_VOLTAGE 3.0
 #define LR2021_DIO_AS_RF_SWITCH
 
+// Only the Sub-G RF port is wired; 2.4 GHz is unconnected, so LR2021Interface::wideLora() reports false.
+#define LR2021_NO_2G4
+
 // GPS/GNSS - Airoha AG3335 (UART)
 #define HAS_GPS 1
 #define GPS_BAUDRATE 115200
@@ -181,7 +184,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define ES8311_I2C_ADDR 0x18 // I2C address for ES8311
 
 #define HAS_ES7243E
-#define ES7243E_I2C_ADDR 0x14 // I2C address for ES7243E ADC Note: May conflict with BMM350 sensor in some configs
+#define ES7243E_I2C_ADDR 0x14 // A BMM350 strapped to 0x14 would answer here too, see es7243ePowerDown()
 
 // The codec volume carries the loudness range (see codecWriteVolume), so the software gain stays at unity.
 #define AUDIO_OUTPUT_GAIN 1.0f
