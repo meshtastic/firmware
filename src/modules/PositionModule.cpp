@@ -283,7 +283,7 @@ meshtastic_MeshPacket *PositionModule::allocReply()
 {
 #ifndef MESHTASTIC_EXCLUDE_ATAK
     // A TAK tracker would answer with a TAK PLI, which the Meshtastic clients that send position requests drop.
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
+    if (false) {
         LOG_DEBUG("Skip Position reply: TAK tracker");
         ignoreRequest = true; // no reply and no NAK, as for the throttle below
         return nullptr;
