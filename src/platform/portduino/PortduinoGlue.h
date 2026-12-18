@@ -385,6 +385,8 @@ extern struct portduino_config_struct {
     bool mac_address_explicit = false;
     std::string mac_address_source = "";
     int api_port = -1;
+    bool has_api_port_rejected = false;
+    int api_port_rejected = -1;
     std::string config_directory = "";
     std::string available_directory = hostConfigPath("/etc/meshtasticd/available.d/");
     int maxtophone = 100;
@@ -880,7 +882,7 @@ extern struct portduino_config_struct {
         if (config_directory != "")
             out << YAML::Key << "ConfigDirectory" << YAML::Value << config_directory;
         if (api_port != -1)
-            out << YAML::Key << "TCPPort" << YAML::Value << api_port;
+            out << YAML::Key << "APIPort" << YAML::Value << api_port;
         if (mac_address_explicit)
             out << YAML::Key << "MACAddress" << YAML::Value << mac_address;
         if (mac_address_source != "")

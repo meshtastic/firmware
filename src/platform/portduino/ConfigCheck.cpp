@@ -1542,11 +1542,14 @@ void checkMergedConfig(const PathIndex &paths, std::vector<Finding> &findings)
                                 "1.8 (or true) for a 1.8V part, not 1800"});
 
     // loadConfig() only adopts APIPort inside this range and otherwise keeps the
-    // default without a word, so an out-of-range port silently does nothing.
-    if (portduino_config.api_port != -1 && (portduino_config.api_port <= 1023 || portduino_config.api_port >= 65536))
+    // port it already had without a word, so an out-of-range port silently does nothing.
+    if (portduino_config.has_api_port_rejected)
         findings.push_back({kWarn, merged, 0,
-                            "General.APIPort " + std::to_string(portduino_config.api_port) +
-                                " is outside 1024-65535, so it is ignored and the default port is used instead"});
+                            "General.APIPort " + std::to_string(portduino_config.api_port_rejected) +
+                                " is outside 1024-65535, so it is ignored and " +
+                                (portduino_config.api_port != -1 ? "port " + std::to_string(portduino_config.api_port)
+                                                                 : std::string("the default port")) +
+                                " is used instead"});
 
     if (portduino_config.webserverport != -1 && (portduino_config.webserverport <= 0 || portduino_config.webserverport >= 65536))
         findings.push_back({kError, merged, 0,

@@ -294,6 +294,12 @@ is the wider of the two - four pins and three mode rows, all `HIGH` - so any car
 appears as a surviving pin, a surviving mode row, or a `HIGH` that should be `LOW`.
 `--output-yaml` is what reports it: the `--check` report says no more than `set`.
 
+`general-append/` covers `General:` across files. Unlike `Lora:`, its keys are read
+one at a time, so a `config.d/` file that sets only `MaxMessageQueue` keeps the
+`MaxNodes` and `ConfigDirectory` that `config.yaml` set. Its out-of-range `APIPort`
+leaves the earlier port in place, and its `MACAddressSource` replaces the earlier
+`MACAddress`, so `--output-yaml` writes only the source.
+
 ## Peripheral sections (`MAX31865`, `LIS3DH`)
 
 Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the table in
