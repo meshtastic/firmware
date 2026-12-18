@@ -26,6 +26,7 @@
 //
 // Also allocReply() on a TAK tracker: it answers no position request (see the tests' own comment).
 
+#include "FSCommon.h"
 #include "MeshTypes.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
@@ -460,6 +461,10 @@ void installGateFixture()
     Time::resetMonotonicForTests();
     Time::setTestMillis(kClockBaseMs);
 
+    // Start each gate test from an empty node DB. The constructor otherwise reloads the nodes.proto the previous
+    // test saved, and the node list grows across the suite until it spills to the warm tier.
+    FSCom.remove(nodeDatabaseFileName);
+    FSCom.remove("/prefs/warm.dat");
     gateNodeDB = new GateNodeDB(); // its constructor loads the globals, so they are set afterwards
     nodeDB = gateNodeDB;
     memset(&config, 0, sizeof(config));
