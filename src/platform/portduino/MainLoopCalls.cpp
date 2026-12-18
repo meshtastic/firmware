@@ -22,7 +22,13 @@ bool MainLoopCalls::run(std::function<void()> fn, uint32_t timeoutMs)
 
 int32_t MainLoopCalls::runOnce()
 {
-    for (;;) {
+    // Only the calls queued before this drain: handlers queueing faster than the calls run would otherwise hold the loop.
+    size_t budget;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        budget = queue.size();
+    }
+    for (; budget > 0; budget--) {
         std::shared_ptr<Call> call;
         {
             std::lock_guard<std::mutex> guard(lock);

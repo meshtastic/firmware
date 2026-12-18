@@ -14,6 +14,8 @@
  *     RadioInterface::checkConfigRegion(), which hands its failure type to validateConfigRegion().
  *     Clients key off the type to localize or act on a notification instead of matching its
  *     text, so a path that drops it sends UNSET and the client falls back to text matching.
+ *  8. delete_file_request refusing a path with a ".." component: the refusal must reach a
+ *     want_response client as BAD_REQUEST, or the generic fallback acks it as deleted.
  */
 
 #include "Channels.h"
@@ -1091,6 +1093,29 @@ static void test_handleSetHamMode_acceptedRequestAcksSuccess()
     TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, err);
     TEST_ASSERT_EQUAL_STRING("KD2ABC//Attic Heltec", owner.long_name);
     TEST_ASSERT_TRUE(owner.is_licensed);
+    testAdmin->drainReply();
+}
+
+// On meshtasticd FSCom is the host filesystem, so delete_file_request refuses a ".." component. With no
+// reply queued that refusal fell through to the generic ACK, and the client was told Routing_Error_NONE.
+static void test_deleteFileRequest_unsafePathRepliesBadRequest()
+{
+    hamMockRouter = new HamModeMockRouter(); // allocErrorResponse() goes through the router
+    router = hamMockRouter;
+
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_delete_file_request_tag;
+    strncpy(m.delete_file_request, "../outside", sizeof(m.delete_file_request) - 1);
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = 0;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.want_response = true;
+    testAdmin->handleReceivedProtobuf(mp, &m);
+
+    meshtastic_Routing_Error err = meshtastic_Routing_Error_NONE;
+    TEST_ASSERT_TRUE_MESSAGE(decodeRoutingError(testAdmin->reply(), err), "a refused delete must queue an error reply");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_BAD_REQUEST, err);
     testAdmin->drainReply();
 }
 
@@ -2832,6 +2857,7 @@ void setup()
     RUN_TEST(test_handleSetHamMode_blankCallSignIsRejected);
     RUN_TEST(test_handleSetHamMode_blankCallSignRepliesBadRequest);
     RUN_TEST(test_handleSetHamMode_acceptedRequestAcksSuccess);
+    RUN_TEST(test_deleteFileRequest_unsafePathRepliesBadRequest);
     RUN_TEST(test_setConfig_lora24_acceptedWhenTheRouterInterfaceDoes2_4GHz);
     RUN_TEST(test_setConfig_lora24_rejectedWhenTheRouterInterfaceCannot);
     RUN_TEST(test_pkcAdminBadRequest_replyEncodes);

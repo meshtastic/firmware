@@ -11,6 +11,7 @@
 /// threads, but the PhoneAPI and everything it reaches (XModem, NodeDB, the router) belong to the main loop.
 class MainLoopCalls : public concurrency::OSThread
 {
+    friend class MainLoopCallsTestShim; // test/test_main_loop_calls reads the queue depth
   public:
     MainLoopCalls() : concurrency::OSThread("MainLoopCalls") {}
 

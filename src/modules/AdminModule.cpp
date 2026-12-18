@@ -656,6 +656,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
         if (!XModemAdapter::isValidFilename(r->delete_file_request)) {
             LOG_WARN("Refusing to delete unsafe path");
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
             break;
         }
         spiLock->lock();

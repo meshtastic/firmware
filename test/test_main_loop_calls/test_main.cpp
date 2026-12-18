@@ -9,7 +9,11 @@
 // Regressions guarded if these assertions are deleted or relaxed:
 //   - a call running on the calling thread instead of the main loop (the original race);
 //   - a call the main loop did not reach in time running later anyway, after its handler has answered 503 and returned;
-//   - a call the main loop already started being abandoned at the timeout, so the handler answers before the work ends.
+//   - a call the main loop already started being abandoned at the timeout, so the handler answers before the work ends;
+//   - one runOnce() running calls queued while it drains, so REST clients that keep queueing hold the main loop.
+//
+// Completion is read in the handler the moment run() returns: by the time the test thread looks, pumpUntil() has sat
+// in runOnce() until the call ended, so a run() that returned early would go unnoticed.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include <unity.h>
@@ -19,16 +23,30 @@
 #include <chrono>
 #include <thread>
 
-namespace
-{
-class MainLoopCallsShim : public MainLoopCalls
+class MainLoopCallsTestShim : public MainLoopCalls
 {
   public:
     using MainLoopCalls::runOnce;
+    size_t queued()
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        return queue.size();
+    }
 };
 
+namespace
+{
+/// Spin until done says stop, or give up after limitMs.
+template <typename Done> bool waitFor(Done done, int limitMs = 5000)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitMs);
+    while (!done() && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+}
+
 /// Pump the main loop until done says stop, or give up after limitMs.
-template <typename Done> void pumpUntil(MainLoopCallsShim &calls, Done done, int limitMs = 5000)
+template <typename Done> void pumpUntil(MainLoopCallsTestShim &calls, Done done, int limitMs = 5000)
 {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitMs);
     while (!done() && std::chrono::steady_clock::now() < end) {
@@ -43,32 +61,46 @@ void tearDown(void) {}
 
 void test_call_from_another_thread_runs_on_the_main_loop()
 {
-    MainLoopCallsShim calls;
+    static MainLoopCallsTestShim calls; // static: an OSThread, and a failed assert longjmps past its destructor
     const auto mainLoop = std::this_thread::get_id();
     std::thread::id ranOn;
+    std::atomic<bool> finished{false};
     std::atomic<bool> returned{false};
     bool ok = false;
+    bool finishedAtReturn = false;
 
     std::thread handler([&] {
-        ok = calls.run([&] { ranOn = std::this_thread::get_id(); }, 2000);
+        ok = calls.run(
+            [&] {
+                ranOn = std::this_thread::get_id();
+                finished = true;
+            },
+            2000);
+        finishedAtReturn = finished.load();
         returned = true;
     });
     pumpUntil(calls, [&] { return returned.load(); });
     handler.join();
 
     TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_TRUE_MESSAGE(finishedAtReturn, "run() must not return before the call has run");
     TEST_ASSERT_TRUE_MESSAGE(ranOn == mainLoop, "the call must run on the thread that runs the main loop");
 }
 
 void test_call_not_reached_in_time_never_runs()
 {
-    MainLoopCallsShim calls;
+    static MainLoopCallsTestShim calls;
     std::atomic<bool> ran{false};
     bool ok = true;
+    bool ranAtReturn = true;
 
-    std::thread handler([&] { ok = calls.run([&] { ran = true; }, 50); });
+    std::thread handler([&] {
+        ok = calls.run([&] { ran = true; }, 50);
+        ranAtReturn = ran.load();
+    });
     handler.join(); // nothing pumps the main loop meanwhile
     TEST_ASSERT_FALSE(ok);
+    TEST_ASSERT_FALSE_MESSAGE(ranAtReturn, "a call the main loop never reached cannot have run");
 
     calls.runOnce(); // the main loop gets there after the handler gave up
     TEST_ASSERT_FALSE_MESSAGE(ran.load(), "an abandoned call must not run once the handler has answered");
@@ -76,10 +108,11 @@ void test_call_not_reached_in_time_never_runs()
 
 void test_call_already_running_is_waited_for()
 {
-    MainLoopCallsShim calls;
+    static MainLoopCallsTestShim calls;
     std::atomic<bool> finished{false};
     std::atomic<bool> returned{false};
     bool ok = false;
+    bool finishedAtReturn = false;
 
     std::thread handler([&] {
         ok = calls.run(
@@ -88,13 +121,42 @@ void test_call_already_running_is_waited_for()
                 finished = true;
             },
             200);
+        finishedAtReturn = finished.load();
         returned = true;
     });
     pumpUntil(calls, [&] { return returned.load(); });
     handler.join();
 
     TEST_ASSERT_TRUE_MESSAGE(ok, "a started call must not be reported as abandoned");
-    TEST_ASSERT_TRUE_MESSAGE(finished.load(), "the handler must not return before the call finished");
+    TEST_ASSERT_TRUE_MESSAGE(finishedAtReturn, "the handler must not return before the call finished");
+}
+
+void test_call_queued_during_a_drain_waits_for_the_next_one()
+{
+    static MainLoopCallsTestShim calls;
+    std::atomic<bool> secondRan{false};
+    std::thread second;
+
+    std::thread first([&] {
+        calls.run(
+            [&] {
+                // On the main loop, mid-drain: another handler queues a call, as a REST client would.
+                second = std::thread([&] { calls.run([&] { secondRan = true; }, 5000); });
+                waitFor([&] { return calls.queued() == 1; });
+            },
+            5000);
+    });
+    const bool firstQueued = waitFor([&] { return calls.queued() == 1; });
+    calls.runOnce();
+    const bool secondRanInFirstDrain = secondRan.load();
+    calls.runOnce();
+    const bool secondRanInNextDrain = secondRan.load();
+    first.join();
+    second.join();
+
+    TEST_ASSERT_TRUE(firstQueued);
+    TEST_ASSERT_FALSE_MESSAGE(secondRanInFirstDrain, "a drain must stop at the calls queued when it started");
+    TEST_ASSERT_TRUE_MESSAGE(secondRanInNextDrain, "the call left queued runs on the next pass");
 }
 
 void setup()
@@ -104,6 +166,7 @@ void setup()
     RUN_TEST(test_call_from_another_thread_runs_on_the_main_loop);
     RUN_TEST(test_call_not_reached_in_time_never_runs);
     RUN_TEST(test_call_already_running_is_waited_for);
+    RUN_TEST(test_call_queued_during_a_drain_waits_for_the_next_one);
     exit(UNITY_END());
 }
 
