@@ -24,8 +24,7 @@
 using Key = TCA8418KeyboardBase::TCA8418Key;
 
 // Shift+Space switches the input mode where the font packs bring some (the T-Deck Pro's Alt+Space), and Shift+Enter stands
-// for the T-Deck Pro's mic key (Korean input's ㅡ, the prefix of Cyrillic input's other letters); elsewhere they type
-// nothing, as before
+// for the T-Deck Pro's mic key (the prefix of Cyrillic input's other letters); elsewhere they type nothing, as before
 #include "graphics/fontpack/FontPacks.h"
 #if HAS_FONTPACKS
 #define SHIFT_SPACE Key::STROKE_MODE

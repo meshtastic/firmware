@@ -1,4 +1,5 @@
-// Korean input with the 나랏글 (Naratgeul) keypad: 12 keys, as on Samsung phones. Plain C99, no allocation.
+// Korean input with the 나랏글 (Naratgeul) keypad: 12 keys, as on Samsung phones; and with a keyboard's 2벌식 (below).
+// Plain C99, no allocation.
 //
 //   ㄱ  ㄴ  ㅏㅓ        1  2  3
 //   ㄹ  ㅁ  ㅗㅜ        4  5  6
@@ -81,6 +82,24 @@ int hg_flush(hg_state *s, uint32_t out[HG_MAX_OUT]);
 
 // True while something is being composed
 bool hg_composing_any(const hg_state *s);
+
+// 2벌식 (Dubeolsik), the layout of Korean keyboards, for devices with one: each letter key types a letter, consonants
+// on the left, vowels on the right, Shift for ㄲ ㄸ ㅃ ㅆ ㅉ ㅒ ㅖ.
+//
+//   ㅂ ㅈ ㄷ ㄱ ㅅ ㅛ ㅕ ㅑ ㅐ ㅔ      Q W E R T Y U I O P
+//    ㅁ ㄴ ㅇ ㄹ ㅎ ㅗ ㅓ ㅏ ㅣ       A S D F G H J K L
+//     ㅋ ㅌ ㅊ ㅍ ㅠ ㅜ ㅡ          Z X C V B N M
+//
+// Syllables build as above; two vowels make a compound one (ㅗ+ㅏ ㅘ, ㅗ+ㅐ ㅙ, ㅗ+ㅣ ㅚ, ㅜ+ㅓ ㅝ, ㅜ+ㅔ ㅞ, ㅜ+ㅣ ㅟ, ㅡ+ㅣ ㅢ)
+// and backspace takes the last one away (ㅙ → ㅗ); a consonant that can't be a final (ㄸ ㅃ ㅉ), or join the one
+// before, starts the next syllable.
+
+// The letter a key types in 2벌식 (an uppercase key: with Shift), 0 for a key without one
+uint16_t hg_dubeol_letter(char key);
+
+// Applies a letter typed in 2벌식 (a Compatibility Jamo, as hg_dubeol_letter gives): the code points it finished go to
+// out, their count is returned. hg_composing, hg_backspace and hg_flush work as with the keypad
+int hg_type(hg_state *s, uint16_t letter, uint32_t out[HG_MAX_OUT]);
 
 #ifdef __cplusplus
 }

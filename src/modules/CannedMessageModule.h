@@ -91,15 +91,15 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     void pickStrokeCandidate(int i);
     void drawStrokeInput(OLEDDisplay *display, int16_t x, int16_t y);
 
-    // === Korean input (나랏글, with a Hangul font pack) ===
-    // Alt+Space: the keys printed with the phone keypad's digits type 나랏글 (never, without HAS_HANGUL_INPUT)
+    // === Korean input (2벌식, with a Hangul font pack) ===
+    // Alt+Space: the letter keys type 2벌식 (never, without HAS_HANGUL_INPUT)
     bool hangulMode = false;
     hg_state hangul{};
     String hangulShown;                              // the syllable being composed, as it stands before the cursor
     bool handleHangulInput(const InputEvent *event); // true when the event was a Korean-input key
-    bool hangulKey(hg_key key);
-    void hangulShow(const String &done); // puts what a key finished, then what's being composed, at the cursor
-    void hangulCommit();                 // the syllable being composed stays as it is
+    bool hangulLetter(uint16_t letter);              // a letter typed in 2벌식
+    void hangulShow(const String &done);             // puts what a key finished, then what's being composed, at the cursor
+    void hangulCommit();                             // the syllable being composed stays as it is
     void drawHangulInput(OLEDDisplay *display, int16_t x, int16_t y);
 
     // === Cyrillic input (ЙЦУКЕН, with a font that has Cyrillic) ===

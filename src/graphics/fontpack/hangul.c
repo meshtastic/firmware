@@ -1,4 +1,4 @@
-// Korean input with the 나랏글 (Naratgeul) keypad: see hangul.h
+// Korean input with the 나랏글 (Naratgeul) keypad and with 2벌식: see hangul.h
 #include "hangul.h"
 
 #include <string.h>
@@ -73,6 +73,18 @@ static const uint16_t vowel_parts[][2] = {{AE, A}, {YAE, YA}, {E, EO},  {YE, YEO
                                           {WI, U}, {WE, WO},  {UI, EU}, {WA, O},   {WO, U}};
 
 static const uint16_t key_letters[HG_KEY_COUNT] = {G, N, A, R, M, O, S, NG, I, 0, EU, 0};
+
+// hg_state.vowel_key for a vowel typed in 2벌식
+#define KEY_LETTER 0xFF
+
+// 2벌식: the letters of a..z, then with Shift
+static const uint16_t dubeol[26][2] = {
+    {M, M}, {YU, YU},  {CH, CH}, {NG, NG}, {D, DD}, {R, R}, {H, H},  {O, O},     {YA, YA}, {EO, EO}, {A, A}, {I, I},   {EU, EU},
+    {U, U}, {AE, YAE}, {E, YE},  {B, BB},  {G, GG}, {N, N}, {S, SS}, {YEO, YEO}, {P, P},   {J, JJ},  {T, T}, {YO, YO}, {K, K},
+};
+// Two vowels that make one in 2벌식: first, second, compound
+static const uint16_t dubeol_vowels[][3] = {{O, A, WA}, {O, AE, WAE}, {O, I, OE}, {U, EO, WO},
+                                            {U, E, WE}, {U, I, WI},   {EU, I, UI}};
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -175,6 +187,8 @@ static int finish_before_finals(hg_state *s, uint32_t out[HG_MAX_OUT])
     return 1;
 }
 
+static int start_vowel(hg_state *s, uint16_t letter, uint8_t vowel_key, uint32_t out[HG_MAX_OUT]);
+
 static int press_vowel(hg_state *s, hg_key key, uint32_t out[HG_MAX_OUT])
 {
     const uint16_t letter = key_letters[key];
@@ -204,6 +218,13 @@ static int press_vowel(hg_state *s, hg_key key, uint32_t out[HG_MAX_OUT])
         }
     }
 
+    return start_vowel(s, letter, (uint8_t)key, out);
+}
+
+// A vowel that starts a syllable: with the consonant typed before it, or the last final of the syllable before (which
+// is finished), or on its own
+static int start_vowel(hg_state *s, uint16_t letter, uint8_t vowel_key, uint32_t out[HG_MAX_OUT])
+{
     int n = 0;
     uint16_t initial = 0;
     // The syllable as it was, when its finals move to the next one: a backspace there gives it back
@@ -227,7 +248,7 @@ static int press_vowel(hg_state *s, hg_key key, uint32_t out[HG_MAX_OUT])
     s->initial = initial;
     s->vowel = letter;
     s->last = PART_VOWEL;
-    s->vowel_key = (uint8_t)key;
+    s->vowel_key = vowel_key;
     s->prev = prev;
     return n;
 }
@@ -298,9 +319,19 @@ hg_backspace_result hg_backspace(hg_state *s)
         s->final1 = 0;
         s->last = PART_VOWEL;
     } else if (s->vowel) {
-        const uint16_t part = lookup(vowel_parts, COUNT(vowel_parts), s->vowel);
+        uint16_t part = 0;
+        if (s->vowel_key == KEY_LETTER) {
+            // 2벌식: the compound vowel's first letter; a vowel typed with one key goes
+            for (int i = 0; i < COUNT(dubeol_vowels); i++)
+                if (dubeol_vowels[i][2] == s->vowel)
+                    part = dubeol_vowels[i][0];
+        } else {
+            part = lookup(vowel_parts, COUNT(vowel_parts), s->vowel);
+        }
         s->vowel = part;
-        if (part) {
+        if (part && s->vowel_key == KEY_LETTER) {
+            s->last = PART_VOWEL;
+        } else if (part) {
             s->last = PART_VOWEL;
             s->vowel_key = (uint8_t)(part == A || part == EO || part == YA || part == YEO ? HG_KEY_AEO
                                      : part == O || part == U || part == YO || part == YU ? HG_KEY_OU
@@ -327,4 +358,48 @@ hg_backspace_result hg_backspace(hg_state *s)
         return HG_BACKSPACE_NONE;
     }
     return HG_BACKSPACE_DONE;
+}
+
+uint16_t hg_dubeol_letter(char key)
+{
+    if (key >= 'a' && key <= 'z')
+        return dubeol[key - 'a'][0];
+    if (key >= 'A' && key <= 'Z')
+        return dubeol[key - 'A'][1];
+    return 0;
+}
+
+int hg_type(hg_state *s, uint16_t letter, uint32_t out[HG_MAX_OUT])
+{
+    if (letter >= A && letter <= I) {
+        // A vowel: with the one before it, a compound vowel; otherwise it starts a syllable
+        if (s->vowel && !s->final1 && s->last == PART_VOWEL) {
+            for (int i = 0; i < COUNT(dubeol_vowels); i++)
+                if (dubeol_vowels[i][0] == s->vowel && dubeol_vowels[i][1] == letter) {
+                    s->vowel = dubeol_vowels[i][2];
+                    s->vowel_key = KEY_LETTER;
+                    return 0;
+                }
+        }
+        return start_vowel(s, letter, KEY_LETTER, out);
+    }
+    if (letter < G || letter > H)
+        return 0;
+    // A consonant: the syllable's final, or a compound final with the one before; otherwise it starts a syllable
+    if (s->initial && s->vowel) {
+        if (!s->final1 && index_of(finals, COUNT(finals), letter) >= 0) {
+            s->final1 = letter;
+            s->last = PART_FINAL1;
+            return 0;
+        }
+        if (s->final1 && !s->final2 && compound(s->final1, letter)) {
+            s->final2 = letter;
+            s->last = PART_FINAL2;
+            return 0;
+        }
+    }
+    const int n = hg_flush(s, out);
+    s->initial = letter;
+    s->last = PART_INITIAL;
+    return n;
 }

@@ -57,7 +57,7 @@ static constexpr unsigned char TDeckProTapMap[_TCA8418_NUM_KEYS][4] = {
     {0x00, 0x00, 0x00},
     {0x00, 0x00, 0x00},
     {0x20, 0x00, 0x00, ALT_SPACE}, // Alt+Space: switch the input mode
-    {Key::MIC, 0x00, '0'},         // mic: Korean input's ㅡ (0 on a phone's keypad)
+    {Key::MIC, 0x00, '0'},         // mic: Cyrillic input's prefix
     {0x00, 0x00, 0x00}             // R_Shift, sym, space, mic, L_Shift
 };
 

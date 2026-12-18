@@ -16,10 +16,10 @@
 #define HAS_FONTPACKS 0
 #endif
 
-// Input methods built on the font packs: stroke input (五笔画, StrokeInput), Korean (나랏글, hangul.h) and Cyrillic
-// (cyrillic.h), all in every build; each shows only when what it needs is installed (a stroke dictionary; a pack with
-// Hangul; Cyrillic: a pack with it, or a built-in font that has it, OLED_RU/OLED_UA). A board short of flash leaves one
-// out with -DFONTPACK_INPUT_STROKES=0, -DFONTPACK_INPUT_HANGUL=0 or -DFONTPACK_INPUT_CYRILLIC=0
+// Input methods built on the font packs: stroke input (五笔画, StrokeInput), Korean (나랏글 on the on-screen keyboard, 2벌식 on a
+// keyboard; hangul.h) and Cyrillic (cyrillic.h), all in every build; each shows only when what it needs is installed (a stroke
+// dictionary; a pack with Hangul; Cyrillic: a pack with it, or a built-in font that has it, OLED_RU/OLED_UA). A board short of
+// flash leaves one out with -DFONTPACK_INPUT_STROKES=0, -DFONTPACK_INPUT_HANGUL=0 or -DFONTPACK_INPUT_CYRILLIC=0
 #ifndef FONTPACK_INPUT_STROKES
 #define FONTPACK_INPUT_STROKES 1
 #endif

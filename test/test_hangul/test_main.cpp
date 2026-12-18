@@ -154,6 +154,89 @@ void test_backspace_rejoins(void)
     check(cases, sizeof(cases) / sizeof(cases[0]));
 }
 
+// 2벌식: keys as on a keyboard (uppercase: with Shift); a space finishes the syllable and types a space, < is backspace
+static std::string type2(const char *keys)
+{
+    uint32_t cps[256];
+    int n = 0;
+    hg_state s;
+    hg_init(&s);
+    for (const char *k = keys; *k; k++) {
+        if (*k == '<') {
+            const hg_backspace_result r = hg_backspace(&s);
+            if ((r == HG_BACKSPACE_NONE || r == HG_BACKSPACE_REJOINED) && n > 0)
+                n--;
+        } else if (const uint16_t letter = hg_dubeol_letter(*k)) {
+            n += hg_type(&s, letter, cps + n);
+        } else {
+            n += hg_flush(&s, cps + n);
+            cps[n++] = (uint8_t)*k;
+        }
+    }
+    n += hg_flush(&s, cps + n);
+    std::string text;
+    for (int i = 0; i < n; i++)
+        putUtf8(text, cps[i]);
+    return text;
+}
+
+static void check2(const Case *cases, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(cases[i].text, type2(cases[i].keys).c_str(), cases[i].keys);
+}
+
+// 2벌식: words, as a Korean keyboard types them
+void test_dubeol_words(void)
+{
+    static const Case cases[] = {
+        {"gksrmf", "한글"},
+        {"dkssudgktpdy", "안녕하세요"},
+        {"ehRoqlqnf", "도깨비불"},
+        {"rkqt", "값"},
+        {"rkqtdl", "값이"},
+        {"rkqtl", "갑시"}, // the last final starts the next syllable
+        {"ekfr", "닭"},
+        {"ekfrdl", "닭이"},
+        {"ekfrl", "달기"},
+        {"dkswdk", "앉아"},
+        {"djqtdj", "없어"},
+        {"rhoscksgdk", "괜찮아"},
+        {"Tkd", "쌍"},
+        {"dkTk", "아싸"},
+        {"dPrl", "예기"},
+        {"dho", "왜"},
+        {"dml", "의"},
+        {"qnpfr", "뷁"},
+        {"dnl", "위"},
+        {"gksrmf, 1!", "한글, 1!"},
+    };
+    check2(cases, sizeof(cases) / sizeof(cases[0]));
+}
+
+// 2벌식: letters on their own, and consonants that can't be finals
+void test_dubeol_letters(void)
+{
+    static const Case cases[] = {
+        {"r", "ㄱ"},     {"rs", "ㄱㄴ"},   {"k", "ㅏ"},     {"kk", "ㅏㅏ"},    {"hk", "ㅘ"},   {"rr", "ㄱㄱ"},
+        {"dkE", "아ㄸ"}, {"dkEk", "아따"}, {"dkQ", "아ㅃ"}, {"dkW", "아ㅉ"},   {"dkR", "앆"},  {"dkT", "았"},
+        {"rkr", "각"},   {"rkrr", "각ㄱ"}, {"rkfa", "갊"},  {"rkfaz", "갊ㅋ"}, {"kr", "ㅏㄱ"},
+    };
+    check2(cases, sizeof(cases) / sizeof(cases[0]));
+}
+
+// 2벌식: backspace
+void test_dubeol_backspace(void)
+{
+    static const Case cases[] = {
+        {"dho<", "오"},        {"dhk<", "오"},       {"dhl<", "오"}, {"dnj<", "우"},  {"dnp<", "우"},
+        {"dml<", "으"},        {"do<", "ㅇ"},        {"dO<", "ㅇ"},  {"rkqt<", "갑"}, {"rkqt<<", "가"},
+        {"gksrmf<", "한그"},   {"gksrmf<<", "한ㄱ"}, {"rk <", "가"}, {"rk <<", ""},   {"ekfrl<", "닭"}, // 달기, back: both finals
+        {"gksrmfrn<", "한긁"},                                                                          // 한글구 (긁 + ㅜ), back
+    };
+    check2(cases, sizeof(cases) / sizeof(cases[0]));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -165,6 +248,9 @@ void setup()
     RUN_TEST(test_finals);
     RUN_TEST(test_backspace);
     RUN_TEST(test_backspace_rejoins);
+    RUN_TEST(test_dubeol_words);
+    RUN_TEST(test_dubeol_letters);
+    RUN_TEST(test_dubeol_backspace);
     exit(UNITY_END());
 }
 

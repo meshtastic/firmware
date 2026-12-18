@@ -1361,10 +1361,10 @@ bool CannedMessageModule::handleStrokeInput(const InputEvent *event)
 #endif
 }
 
-// Korean input (나랏글), in 한 mode (Alt+Space, handleInputModeKey): the keys printed with a phone keypad's digits type its
-// 나랏글 keys: W E R (1 2 3) ㄱ ㄴ ㅏㅓ, S D F (4 5 6) ㄹ ㅁ ㅗㅜ, Z X C (7 8 9) ㅅ ㅇ ㅣ, A (*) 획추가, mic (0) ㅡ, Q (#)
-// 쌍자음. The syllable being composed stands at the cursor; space, punctuation, Enter and the cursor keys finish it, backspace
-// removes its last letter (a held one the whole word) and Esc drops it. The other letters type nothing
+// Korean input (2벌식, the layout of Korean keyboards), in 한 mode (Alt+Space, handleInputModeKey): each letter key types
+// its letter (Q ㅂ, W ㅈ ... M ㅡ; with Shift ㄲ ㄸ ㅃ ㅆ ㅉ ㅒ ㅖ, see hangul.h). The syllable being composed stands at the
+// cursor; space, digits, punctuation, Enter and the cursor keys finish it, backspace removes its last letter (a held one
+// the whole word) and Esc drops it
 bool CannedMessageModule::handleHangulInput(const InputEvent *event)
 {
 #if HAS_HANGUL_INPUT
@@ -1380,18 +1380,10 @@ bool CannedMessageModule::handleHangulInput(const InputEvent *event)
         return false;
     }
     if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar != 0) {
-        if (event->kbchar == INPUT_BROKER_MSG_MIC)
-            return hangulKey(HG_KEY_EU);
-        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(event->kbchar)));
-        static const char kKeys[] = "wersdfzxca"; // HG_KEY_G ... HG_KEY_STROKE
-        const char *at = c ? strchr(kKeys, c) : nullptr;
-        if (at)
-            return hangulKey(static_cast<hg_key>(at - kKeys));
-        if (c == 'q')
-            return hangulKey(HG_KEY_DOUBLE);
-        if (c >= 'a' && c <= 'z')
-            return true; // the other letters type nothing in Korean
-        hangulCommit();  // space, digits, punctuation: typed as usual after the syllable
+        const uint16_t letter = event->kbchar < 0x80 ? hg_dubeol_letter(static_cast<char>(event->kbchar)) : 0;
+        if (letter)
+            return hangulLetter(letter);
+        hangulCommit(); // space, digits, punctuation: typed as usual after the syllable
         return false;
     }
     if (!hg_composing_any(&hangul))
@@ -1420,20 +1412,20 @@ bool CannedMessageModule::handleHangulInput(const InputEvent *event)
 #endif
 }
 
-bool CannedMessageModule::hangulKey(hg_key key)
+bool CannedMessageModule::hangulLetter(uint16_t letter)
 {
 #if HAS_HANGUL_INPUT
     // Room for what a key may finish and what stays composed (3 bytes each); otherwise the key does nothing
     if (freetext.length() - hangulShown.length() + 3 * (HG_MAX_OUT + 2) > maxFreetextBytes())
         return true;
     uint32_t out[HG_MAX_OUT];
-    const int n = hg_press(&hangul, key, out);
+    const int n = hg_type(&hangul, letter, out);
     String done;
     for (int i = 0; i < n; i++)
         done += WaypointUtils::utf8FromCodepoint(out[i]).c_str();
     hangulShow(done);
 #else
-    (void)key;
+    (void)letter;
 #endif
     return true;
 }
