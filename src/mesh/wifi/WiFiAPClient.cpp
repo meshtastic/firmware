@@ -184,6 +184,30 @@ bool initEthernet()
 }
 #endif
 
+// Point the syslog client at the configured server and turn it on. Runs on every connection, not only the first: a
+// Wi-Fi disconnect turns the client off, and the server setting may have changed since boot.
+static void startSyslog()
+{
+    // Defaults
+    int serverPort = 514;
+    const char *serverAddr = config.network.rsyslog_server;
+    // Syslog keeps this pointer for every later send, so the host:port copy must outlive this function
+    static String server;
+    server = String(serverAddr);
+    int delimIndex = server.indexOf(':');
+    if (delimIndex > 0) {
+        String port = server.substring(delimIndex + 1, server.length());
+        server[delimIndex] = 0;
+        serverPort = port.toInt();
+        serverAddr = server.c_str();
+    }
+    syslog.server(serverAddr, serverPort);
+    syslog.deviceHostname(getDeviceName());
+    syslog.appName("Meshtastic");
+    syslog.defaultPriority(LOGLEVEL_USER);
+    syslog.enable();
+}
+
 static void onNetworkConnected()
 {
     if (!APStartupComplete) {
@@ -218,24 +242,7 @@ static void onNetworkConnected()
 
         if (config.network.rsyslog_server[0]) {
             LOG_INFO("Start Syslog client");
-            // Defaults
-            int serverPort = 514;
-            const char *serverAddr = config.network.rsyslog_server;
-            // Syslog keeps this pointer for every later send, so the host:port copy must outlive this function
-            static String server;
-            server = String(serverAddr);
-            int delimIndex = server.indexOf(':');
-            if (delimIndex > 0) {
-                String port = server.substring(delimIndex + 1, server.length());
-                server[delimIndex] = 0;
-                serverPort = port.toInt();
-                serverAddr = server.c_str();
-            }
-            syslog.server(serverAddr, serverPort);
-            syslog.deviceHostname(getDeviceName());
-            syslog.appName("Meshtastic");
-            syslog.defaultPriority(LOGLEVEL_USER);
-            syslog.enable();
+            startSyslog();
         }
 
 #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
@@ -251,8 +258,7 @@ static void onNetworkConnected()
         APStartupComplete = true;
     } else if (config.network.rsyslog_server[0] && !syslog.isEnabled()) {
         // A Wi-Fi disconnect calls syslog.disable(), but the block above only runs on the first connection after boot.
-        // Turn the syslog client back on after a reconnect; the server set at startup is kept.
-        syslog.enable();
+        startSyslog();
         LOG_INFO("Syslog client re-enabled after reconnect");
     }
 
