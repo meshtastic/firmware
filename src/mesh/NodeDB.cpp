@@ -3752,6 +3752,11 @@ const meshtastic_NodeInfoLite *NodeDB::readNextMeshNode(uint32_t &readIndex)
 /// Given a node, return how many seconds in the past (vs now) that we last heard from it
 uint32_t sinceLastSeen(const meshtastic_NodeInfoLite *n)
 {
+    // Heard while the clock was untrusted: last_heard was not written, the arrival is an uptime stamp
+    uint32_t stamp;
+    if (nodeDB != nullptr && nodeDB->getHeardAtUptimeSecs(n->num, stamp))
+        return Time::getUptimeSecs() - stamp;
+
     uint32_t now = getTime();
 
     int delta = (int)(now - n->last_heard);

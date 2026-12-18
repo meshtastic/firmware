@@ -332,6 +332,9 @@ class NodeDB
     // Note: these two references just point into our static array we serialize to/from disk
 
   public:
+    /// Read the node's RAM arrival stamp. The boolean carries presence because uptime second 0 is valid.
+    bool getHeardAtUptimeSecs(NodeNum num, uint32_t &stamp) const;
+
     std::vector<meshtastic_NodeInfoLite> *meshNodes;
     bool updateGUI = false; // we think the gui should definitely be redrawn, screen will clear this once handled
     meshtastic_NodeInfoLite *updateGUIforNode = NULL; // if currently showing this node, we think you should update the GUI
@@ -776,9 +779,6 @@ class NodeDB
     /// addFromContact's anti-eviction stamp: a real epoch when the clock is trusted, otherwise a
     /// RAM arrival stamp that evictionRecency() honours - never a boot-relative last_heard.
     void stampContactHeardNow(meshtastic_NodeInfoLite *info);
-
-    /// Read the node's RAM arrival stamp. The boolean carries presence because uptime second 0 is valid.
-    bool getHeardAtUptimeSecs(NodeNum num, uint32_t &stamp) const;
 
     struct EvictionRecency {
         uint32_t value;
