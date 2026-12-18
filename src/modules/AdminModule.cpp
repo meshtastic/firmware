@@ -13,6 +13,7 @@
 #include "graphics/ScreenMirror.h"
 #include "input/InputBroker.h"
 #include "meshUtils.h"
+#include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <FSCommon.h>
 #include <Throttle.h>
@@ -652,6 +653,11 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
 
 #ifdef FSCom
+        // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
+        if (!XModemAdapter::isValidFilename(r->delete_file_request)) {
+            LOG_WARN("Refusing to delete unsafe path");
+            break;
+        }
         spiLock->lock();
         if (FSCom.remove(r->delete_file_request)) {
             LOG_DEBUG("Deleted file");

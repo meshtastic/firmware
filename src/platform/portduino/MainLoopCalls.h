@@ -1,0 +1,34 @@
+#pragma once
+
+#include "concurrency/OSThread.h"
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+
+/// Runs calls made on other threads on the main loop, and waits for each one. Ulfius serves the web API on its own
+/// threads, but the PhoneAPI and everything it reaches (XModem, NodeDB, the router) belong to the main loop.
+class MainLoopCalls : public concurrency::OSThread
+{
+  public:
+    MainLoopCalls() : concurrency::OSThread("MainLoopCalls") {}
+
+    /// Run fn on the main loop and block until it has run. Returns false, with fn never run, if the main loop does not
+    /// start it within timeoutMs. A call already running is waited for. fn must own everything it touches.
+    bool run(std::function<void()> fn, uint32_t timeoutMs);
+
+  protected:
+    int32_t runOnce() override;
+
+  private:
+    struct Call {
+        std::function<void()> fn;
+        bool started = false;
+        bool finished = false;
+        bool abandoned = false;
+    };
+    std::mutex lock;
+    std::condition_variable finishedCv;
+    std::deque<std::shared_ptr<Call>> queue;
+};
