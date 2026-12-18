@@ -2083,9 +2083,10 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     // sets it, on RX), so reading it here pinned nothing and left `from` as the sole check.
     bool keyValid = false;
     meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
+    const ChannelIndex channel = getEffectiveChannelIndex(&p);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     const bool haveDestKey = nodeDB->copyPublicKey(p.to, destKey);
-    keyValid = haveDestKey && wouldEncryptWithPKC(&p, p.channel, haveDestKey);
+    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey);
 #endif
 
     // One entry per request (a client sends N indexed get_channel requests, each answered once, so
@@ -2112,6 +2113,7 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
                                  ? (uint8_t)admin.get_module_config_request
                                  : 0;
     slot->keyValid = keyValid;
+    slot->channel = channel;
     if (keyValid)
         memcpy(slot->key, destKey.bytes, 32);
     else
@@ -2137,6 +2139,9 @@ bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t
         }
         // A request pinned to a PKC key must be answered over PKC by that same key.
         if (o.keyValid && (!mp.pki_encrypted || mp.public_key.size != 32 || memcmp(mp.public_key.bytes, o.key, 32) != 0))
+            continue;
+        // Any other request went out under a channel key, so only a holder of that key may answer it
+        if (!o.keyValid && (mp.pki_encrypted || mp.channel != o.channel))
             continue;
         // remote_hardware is the only module config that mutates state (the pin table), so require
         // it to answer a request for that exact subtype, not just any get_module_config_request.

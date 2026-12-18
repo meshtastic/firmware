@@ -1,7 +1,9 @@
 // Deterministic reproduction of the admin session-key behavior discussed on PR #10669
 // (ndoo's "Admin message without session_key!" report), plus the remote-vs-local redaction of
 // secret material in admin GET responses, plus the request/response pairing that decides which
-// admin responses are accepted at all, plus the origin check on local (from == 0) admin.
+// admin responses are accepted at all (a request without a pinned key binds its response to the
+// channel the request went out on), plus the PKC marking of replies to PKC admin requests, plus the
+// origin check on local (from == 0) admin.
 //
 // Drives the REAL incoming-admin path (AdminModule::handleReceivedProtobuf) with a remote
 // (from != 0) PKC-authorized set_owner, exercising the exact checkPassKey/setPassKey gate.
@@ -54,10 +56,12 @@ class MockNodeDB : public NodeDB
         numMeshNodes = 0;
     }
 
-    void addNodeWithKey(NodeNum num, const uint8_t *key)
+    // channel: the channel the node was last heard on, which a DM to it with channel 0 goes out on
+    void addNodeWithKey(NodeNum num, const uint8_t *key, uint8_t channel = 0)
     {
         meshtastic_NodeInfoLite n = meshtastic_NodeInfoLite_init_zero;
         n.num = num;
+        n.channel = channel;
         if (key) {
             n.public_key.size = 32;
             memcpy(n.public_key.bytes, key, 32);
@@ -604,6 +608,87 @@ void test_module_config_subtype_must_match(void)
     TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
 }
 
+// A request without a pinned key went out under a channel key, so its response must come back under that
+// same channel key. Matching on the cleartext header fields alone (from, the request's packet id) let
+// anyone who heard the request answer it on any channel the requester can decode, the public default
+// channel included, and have the answer shown as the remote node's real configuration.
+// Regression guarded: the channel check dropped, a PKC-encrypted response accepted for a request that
+// was not sent over PKC, and the binding taken from the packet's channel field rather than the channel
+// the request actually left on (a DM with channel 0 goes out on the destination's learned channel).
+void test_unpinned_response_must_use_the_request_channel(void)
+{
+    admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE)); // no key: unpinned, channel 0
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.channel = 1;
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "a response on another channel must not answer an unpinned request");
+
+    mp.channel = 0;
+    TEST_ASSERT_TRUE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                             "the response on the request's own channel must still be accepted");
+}
+
+void test_unpinned_response_over_pkc_is_rejected(void)
+{
+    admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE));
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.pki_encrypted = true; // decodes as channel 0, the request's channel
+    mp.public_key.size = 32;
+    memset(mp.public_key.bytes, 0x77, 32);
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "a PKC response must not answer a request that went out under a channel key");
+
+    mp.pki_encrypted = false;
+    mp.public_key.size = 0;
+    TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+}
+
+void test_unpinned_request_binds_the_destination_learned_channel(void)
+{
+    mockNodeDB->addNodeWithKey(STRANGER_NODE, nullptr, 2);                           // no key, last heard on channel 2
+    admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE)); // channel 0: goes out on 2
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.channel = 0;
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "the request left on channel 2, so channel 0 must not answer it");
+
+    mp.channel = 2;
+    TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+}
+
+// The reply to an authorized remote admin request that arrived over PKC must be marked pki_encrypted.
+// Unmarked, it is an ordinary DM: perhapsEncode may send it under a channel key, on the channel the
+// requester was last heard on, and anyone holding that key reads the reply (here the security config).
+// Both handleGetConfig() and handleReceivedProtobuf() mark it; this fails only if both stop.
+void test_pkc_admin_request_reply_is_marked_pki(void)
+{
+    mockNodeDB->addNodeWithKey(ADMIN_NODE, ADMIN_KEY, 1); // the admin was last heard on a secondary channel
+
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
+    m.get_config_request = meshtastic_AdminMessage_ConfigType_SECURITY_CONFIG;
+    meshtastic_MeshPacket mp = makeGetConfigRequest(ADMIN_NODE);
+    mp.to = LOCAL_NODE;
+    mp.id = REQUEST_ID;
+    mp.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    mp.pki_encrypted = true;
+    mp.public_key.size = 32;
+    memcpy(mp.public_key.bytes, ADMIN_KEY, 32); // an authorized admin key
+    admin->handleReceivedProtobuf(mp, &m, RX_SRC_RADIO);
+
+    meshtastic_MeshPacket *reply = admin->reply();
+    TEST_ASSERT_NOT_NULL_MESSAGE(reply, "an authorized get_config request must be answered");
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_ADMIN_APP, reply->decoded.portnum);
+    TEST_ASSERT_TRUE_MESSAGE(reply->pki_encrypted, "the reply to a PKC admin request must be marked pki_encrypted");
+    admin->drainReply();
+}
+
 // A matched request is consumed, so a node cannot replay a state-mutating response within the window.
 void test_response_is_consumed_no_replay(void)
 {
@@ -786,6 +871,10 @@ void setup()
     RUN_TEST(test_response_with_wrong_request_id_is_rejected);
     RUN_TEST(test_request_without_an_id_admits_nothing);
     RUN_TEST(test_module_config_subtype_must_match);
+    RUN_TEST(test_unpinned_response_must_use_the_request_channel);
+    RUN_TEST(test_unpinned_response_over_pkc_is_rejected);
+    RUN_TEST(test_unpinned_request_binds_the_destination_learned_channel);
+    RUN_TEST(test_pkc_admin_request_reply_is_marked_pki);
     RUN_TEST(test_response_is_consumed_no_replay);
     RUN_TEST(test_outgoing_setter_does_not_admit_responses);
     RUN_TEST(test_unsolicited_response_does_not_poison_pins);
