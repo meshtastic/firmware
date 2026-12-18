@@ -566,6 +566,11 @@ template <typename T> bool SX128xInterface<T>::sendNextFrame()
         for (uint8_t i = 0; i + 1 < txFragNext; i++)
             us += flrc::frameTimeUs(flrc::fragmentLen(txFragLen, txFragCount, i) + 2, fastModem.bitrateKbps, fastModem.crNum,
                                     fastModem.crDen, FLRC_PREAMBLE_BITS);
+        LOG_ERROR("FLRC fragment %u/%u failed, error=%d", txFragNext, txFragCount, res);
+        uint32_t us = 0; // the fragments before this one went out: log their airtime (txFragNext counts this one)
+        for (uint8_t i = 0; i + 1 < txFragNext; i++)
+            us += flrc::frameTimeUs(flrc::fragmentLen(txFragLen, txFragCount, i) + 2, fastModem.bitrateKbps, fastModem.crNum,
+                                    fastModem.crDen, FLRC_PREAMBLE_BITS);
         airTime->logAirtime(TX_LOG, (us + 999) / 1000);
         return false;
     }
