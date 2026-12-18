@@ -93,6 +93,23 @@ static ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
     return chIndex;
 }
 
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
+{
+    if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag || p->decoded.portnum != meshtastic_PortNum_WAYPOINT_APP)
+        return false;
+    meshtastic_Waypoint wp = meshtastic_Waypoint_init_default;
+    if (!pb_decode_from_bytes(p->decoded.payload.bytes, p->decoded.payload.size, &meshtastic_Waypoint_msg, &wp))
+        return false;
+    return wp.local_only;
+}
+#else
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *)
+{
+    return false;
+}
+#endif
+
 bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
 {
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
@@ -100,8 +117,10 @@ bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
         return false;
     }
     // From us, to us: never leaves the device (sendLocal delivers it locally). This is how the phone
-    // hands a GPS-less node its fix and time, so it shares nothing and must not be blocked.
-    if (isFromUs(p) && isToUs(p)) {
+    // hands a GPS-less node its fix and time, so it shares nothing and must not be blocked. A local-only
+    // waypoint never leaves either, whatever it is addressed to, and must reach the store even when a
+    // privacy zone leaves no position channel to move it to.
+    if (isFromUs(p) && (isToUs(p) || isLocalOnlyWaypoint(p))) {
         return false;
     }
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
@@ -513,6 +532,11 @@ meshtastic_QueueStatus Router::getQueueStatus()
 
 ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
+    // A local-only waypoint never leaves this device, whoever it was addressed to. Deliver it here as if sent to us, so it
+    // is stored even when aimed at another node or with no radio or in transparent mode, and never reaches send().
+    if (isFromUs(p) && isLocalOnlyWaypoint(p))
+        p->to = nodeDB->getNodeNum();
+
     if (p->to == 0) {
         LOG_ERROR("Packet received with to=0");
     }
@@ -678,6 +702,14 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
             packetPool.release(p);
             return meshtastic_Routing_Error_BAD_REQUEST;
         }
+    }
+
+    // Backstop: sendLocal() keeps local-only waypoints on this device, so one reaching here came another way and must not
+    // go out. Not ERRNO_OK: the packet is released here, and a caller told it was sent would copy freed memory.
+    if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
+        LOG_DEBUG("Hold local-only waypoint 0x%08x on this device", p->id);
+        packetPool.release(p);
+        return ERRNO_DISABLED;
     }
 
     // If the packet is not yet encrypted, do so now

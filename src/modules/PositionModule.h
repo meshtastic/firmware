@@ -90,7 +90,8 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     /** Does our periodic broadcast */
     virtual int32_t runOnce() override;
 
-    meshtastic_MeshPacket *allocAtakPli();
+    // Coordinates are passed in, already reduced to any privacy zone's precision.
+    meshtastic_MeshPacket *allocAtakPli(int32_t latitude_i, int32_t longitude_i);
 
   private:
     meshtastic_MeshPacket *allocPositionPacket(uint32_t atPrecision);
