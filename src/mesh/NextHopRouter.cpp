@@ -11,6 +11,7 @@
 #include "modules/TrafficManagementModule.h"
 #endif
 #include "NodeDB.h"
+#include "modules/RepeatScalingModule.h"
 
 #if USERPREFS_EVENT_MODE
 static void capEventRelayHops(meshtastic_MeshPacket *packet)
@@ -69,6 +70,9 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     capEventRelayHops(relay);
 #endif
     relay->relay_node = nodeDB->getLastByteOfNodeNum(getNodeNum());
+    // A frame we cannot read gets no per-hop retry here, so it goes on as a flood, not along a route.
+    // Left naming us, next_hop would make every relay after this one refuse it.
+    relay->next_hop = NO_NEXT_HOP_PREFERENCE;
     // The interface declines some packets (NODENUM_BROADCAST_NO_LORA) with ERRNO_SHOULD_RELEASE,
     // which leaves the copy ours to free. Dropping it here would leak a pool slot per opaque frame.
     ErrorCode res = Router::send(relay);
@@ -156,6 +160,7 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
             LOG_INFO("Fallback to flooding from relay_node=0x%x", p->relay_node);
             // Check if it's still in the Tx queue, if not, we have to relay it again
             if (!findInTxQueue(p->from, p->id)) {
+                ReceivedFrameScope frame(*this, p, true); // reprocessPacket() decodes p in place
                 if (reprocessPacket(p))
                     perhapsRebroadcast(p);
             }
@@ -164,6 +169,7 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
             // If repeated and not in Tx queue anymore, try relaying again, or if we are the destination, send the ACK again
             if (isRepeated) {
                 if (!findInTxQueue(p->from, p->id)) {
+                    ReceivedFrameScope frame(*this, p, true); // reprocessPacket() decodes p in place
                     if (reprocessPacket(p) && !isBlockedEventCoordinatePacket(p) && !perhapsRebroadcast(p) && isToUs(p) &&
                         p->want_ack) {
                         // A duplicate gets the answer the original got: the NAK if we refused it, else the ACK
@@ -275,6 +281,7 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                     meshtastic_MeshPacket *tosend = packetPool.allocCopy(*p); // keep a copy because we will be sending it
                     if (!tosend)
                         return true;
+                    useReceivedPayload(tosend); // forward the ciphertext as received, without re-encoding it
                     LOG_INFO("Rebroadcast msg from %x", p->relay_node);
 
                     // If exhausting hops, force hop_limit = 0 regardless of other logic
@@ -295,6 +302,9 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                         (p->next_hop == NO_NEXT_HOP_PREFERENCE) ? FloodingRouter::send(tosend) : NextHopRouter::send(tosend);
                     if (res == ERRNO_SHOULD_RELEASE)
                         packetPool.release(tosend);
+                    // Duplicates arrive encrypted; keep the portnum, but only for a copy the queue took
+                    else if (res == ERRNO_OK && repeatScalingModule)
+                        repeatScalingModule->noteScheduled(p);
 
                     return true;
                 }
@@ -330,6 +340,12 @@ std::optional<uint8_t> NextHopRouter::getNextHop(NodeNum to, uint8_t relay_node)
             LOG_INFO("Next hop 0x%x for 0x%08x stale (age/fails); flood and clear", node->next_hop, to);
             node->next_hop = NO_NEXT_HOP_PREFERENCE; // clear persisted route
             clearRouteHealth(to);                    // clear RAM health
+#if HAS_TRAFFIC_MANAGEMENT
+            // The TMM cache mirrors this hop. Left there, the fallback below would hand it straight
+            // back on the next lookup, with no health record left to age it.
+            if (trafficManagementModule)
+                trafficManagementModule->clearNextHop(to);
+#endif
             return std::nullopt;
         }
 

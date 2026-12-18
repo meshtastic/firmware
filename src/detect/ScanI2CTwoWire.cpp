@@ -1,5 +1,6 @@
 #include "ScanI2CTwoWire.h"
 #include "configuration.h"
+#include "detect/DS248XDetection.h"
 #include "detect/INA219Detection.h"
 #include "detect/ScanI2C.h"
 
@@ -141,6 +142,19 @@ uint16_t ScanI2CTwoWire::getRegisterValue(const ScanI2CTwoWire::RegisterLocation
     }
     LOG_DEBUG("Register value from 0x%x: 0x%x", registerLocation.i2cAddress.address, value);
     return value;
+}
+
+// An ADS1X15 is idle in single-shot mode (OS and MODE set). A read leaves the config on its last channel and gain and
+// Hi_thresh at 0x8000 (the driver's conversion-ready setting), so a warm reboot is recognised by that; Lo_thresh is
+// not checked, the SE050 probe below overwrites it on a missed ADS1X15
+bool ScanI2CTwoWire::isAds1x15(DeviceAddress addr) const
+{
+    const uint16_t config = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
+    if (config == 0x8583 || config == 0x8580 || config == 0xf700 || config == 0xc580)
+        return true;
+    if ((config & 0x8100) != 0x8100)
+        return false;
+    return getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x03), 2) == 0x8000;
 }
 
 // requestFrom() reports the full length for any device that ACKs, so only the per-word Sensirion
@@ -469,7 +483,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             case BBQ10_KB_ADDR:
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -719,7 +733,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
 
                     // Check status register (0xF0) for DS284X status and one-wire reset
                     registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                    if (registerValue & 0x16) { // One-wire reset after power-on
+                    if (matchesDs248xResetStatus(registerValue)) {
                         type = DS248X;
                         logFoundDevice("DS248X", (uint8_t)addr.address);
                     }
@@ -786,7 +800,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             case DS248X_ADDR_ALT3:
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -796,7 +810,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             case QMC6310U_ADDR:
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -850,7 +864,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
 
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -890,7 +904,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
 
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -997,7 +1011,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             case DFROBOT_RAIN_ADDR:
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -1008,10 +1022,11 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                 SCAN_SIMPLE_CASE(LTR390UV_ADDR, LTR390UV, "LTR390UV", (uint8_t)addr.address);
                 SCAN_SIMPLE_CASE(PCT2075_ADDR, PCT2075, "PCT2075", (uint8_t)addr.address);
                 SCAN_SIMPLE_CASE(SCD30_ADDR, SCD30, "SCD30", (uint8_t)addr.address);
+                SCAN_SIMPLE_CASE(SGP40_ADDR, SGP40, "SGP40", (uint8_t)addr.address);
             case CST328_ADDR:
                 // Check status register (0xF0) for DS284X status and one-wire reset
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xF0), 1);
-                if (registerValue & 0x16) { // One-wire reset after power-on
+                if (matchesDs248xResetStatus(registerValue)) {
                     type = DS248X;
                     logFoundDevice("DS2482-800", (uint8_t)addr.address);
                     break;
@@ -1021,14 +1036,15 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                     // T-Deck pro V1.1 new touch panel use CST3530
                     int retry = 5;
                     while (retry--) {
-                        uint8_t buffer[7];
+                        uint8_t buffer[7] = {};
                         uint8_t r_cmd[] = {0x0d0, 0x03, 0x00, 0x00};
                         i2cBus->beginTransmission(addr.address);
                         i2cBus->write(r_cmd, sizeof(r_cmd));
                         if (i2cBus->endTransmission() == 0) {
-                            i2cBus->requestFrom((int)addr.address, 7);
-                            i2cBus->readBytes(buffer, 7);
-                            if (buffer[2] == 0xCA && buffer[3] == 0xCA) {
+                            // A short read must not match: the CST3530 result is final and skips the CST226SE/CST328 check
+                            const int received = i2cBus->requestFrom((int)addr.address, 7);
+                            const int read = i2cBus->readBytes(buffer, 7);
+                            if (received == 7 && read == 7 && buffer[2] == 0xCA && buffer[3] == 0xCA) {
                                 logFoundDevice("CST3530", (uint8_t)addr.address);
                                 type = CST3530;
                                 break;
@@ -1041,6 +1057,8 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                         delay(50);
                     }
                 }
+                if (type == CST3530) // the break above only left the retry loop
+                    break;
                 registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0xAB), 1);
                 if (registerValue == 0xA9) {
                     type = CST226SE;
@@ -1160,6 +1178,16 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                 }
                 break;
 
+            case CW2217_ADDR:
+                registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x00), 1);
+                if (registerValue == 0xA0) {
+                    type = CW2217;
+                    logFoundDevice("CW2217", (uint8_t)addr.address);
+                } else {
+                    LOG_INFO("Device found at address 0x%x was not able to be enumerated", (uint8_t)addr.address);
+                }
+                break;
+
             case CGRADSENS_ADDR:
                 // Register 0x00 of the RadSens sensor contains is product identifier 0x7D
                 // Undocumented, but some devices return a product identifier of 0x7A
@@ -1175,8 +1203,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
 
             case 0x48: {
                 // Check ADS1X15 FIRST - the SE050 probe writes 5 bytes which corrupts the ADS1X15 Lo_thresh register.
-                registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
-                if (registerValue == 0x8583 || registerValue == 0x8580 || registerValue == 0xf700 || registerValue == 0xc580) {
+                if (isAds1x15(addr)) {
                     type = ADS1X15;
                     logFoundDevice("ADS1X15 ADC", (uint8_t)addr.address);
                     break;
@@ -1223,9 +1250,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
             case ADS1X15_ADDR_ALT1:
             case ADS1X15_ADDR_ALT2:
             case ADS1X15_ADDR_ALT3: {
-                // ADS1X15 default config register is 8583h
-                registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
-                if (registerValue == 0x8583 || registerValue == 0x8580 || registerValue == 0xf700) {
+                if (isAds1x15(addr)) {
                     type = ADS1X15_ALT;
                     logFoundDevice("ADS1X15_ALT", (uint8_t)addr.address);
                     break;

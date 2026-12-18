@@ -337,9 +337,9 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             break;
         }
 
-        // Hardware supports 2.4 GHz - apply the config.
-        // Fail closed: null instance is treated as incapable.
-        if (RadioLibInterface::instance && RadioLibInterface::instance->wideLora()) {
+        // Hardware supports 2.4 GHz - apply the config. Ask the active interface, which is not always a RadioLib
+        // chip (meshtasticd's transparent radio is another node's). Fail closed: no interface is incapable.
+        if (router && router->getRadioIface() && router->getRadioIface()->wideLora()) {
             LOG_DEBUG("LORA_24 requested, radio hardware supports 2.4 GHz, applying");
             handleSetConfig(r->set_config, fromOthers);
             break;
@@ -810,7 +810,7 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
         char longName[sizeof(o.long_name)];
         strncpy(longName, o.long_name, sizeof(longName));
         longName[sizeof(longName) - 1] = '\0';
-        clampLongName(longName);
+        clampLongName(longName, sizeof(longName));
         changed |= strcmp(owner.long_name, longName);
         strncpy(owner.long_name, longName, sizeof(owner.long_name));
         owner.long_name[sizeof(owner.long_name) - 1] = '\0';
@@ -871,14 +871,14 @@ static void reconcileAccelerometerThread(bool wasOn, bool nowOn, bool otherFeatu
 #ifdef MESHTASTIC_INCLUDE_INKHUD
     if (!wasOn && nowOn)
         accelerometerThread->setMotionPolling(true);
-    else if (wasOn && !nowOn && !otherFeatureOn && !accelerometerThread->providesHeading())
+    else if (wasOn && !nowOn && !otherFeatureOn && !accelerometerThread->providesHeading() && !HAS_SCREEN_AUTO_ROTATE)
         accelerometerThread->setMotionPolling(false);
 #else
     if (!wasOn && nowOn && accelerometerThread->enabled == false) {
         accelerometerThread->enabled = true;
         accelerometerThread->start();
     } else if (wasOn && !nowOn && !otherFeatureOn && accelerometerThread->enabled == true &&
-               !accelerometerThread->providesHeading()) {
+               !accelerometerThread->providesHeading() && !HAS_SCREEN_AUTO_ROTATE) { // the screen follows its turns
         accelerometerThread->disable();
     }
 #endif
@@ -1930,7 +1930,7 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     else
         strncpy(owner.long_name, p.call_sign, sizeof(owner.long_name));
     owner.long_name[sizeof(owner.long_name) - 1] = '\0';
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
     // short_name is optional per the schema, so a blank one keeps the name the node already had
     if (!isBlankName(p.short_name)) {
         strncpy(owner.short_name, p.short_name, sizeof(owner.short_name));

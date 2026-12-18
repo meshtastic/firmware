@@ -1055,6 +1055,28 @@ void NodeDB::refreshCommittedLoraSlot()
     committedSlot = currentLoraSlot().fingerprint();
 }
 
+void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp)
+{
+    // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
+    // has_rx_rssi-gated, as SimRadio omits it. Live slot, so a beacon-preset hear fails to match home.
+    if (!info || mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || mp.via_mqtt)
+        return;
+    const uint16_t slot = currentLoraSlot().fingerprint();
+    if (nodeInfoLiteHeardOnSlot(info, slot))
+        return;
+    nodeInfoLiteSetHeardSlot(info, slot);
+    // Anonymous peers are dropped at boot unless they acquire user info.
+    if (nodeInfoLiteHasUser(info))
+        nodeDatabaseDirty = true;
+}
+
+void NodeDB::noteRfHear(const meshtastic_MeshPacket &mp)
+{
+    if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag || !mp.from || mp.from == getNodeNum())
+        return;
+    stampRfHear(getMeshNode(mp.from), mp);
+}
+
 bool NodeDB::factoryReset(bool eraseBleBonds)
 {
     LOG_INFO("Factory reset");
@@ -1571,7 +1593,9 @@ void NodeDB::installDefaultModuleConfig()
     LOG_INFO("Install default ModuleConfig");
     memset(&moduleConfig, 0, sizeof(meshtastic_LocalModuleConfig));
 
-    moduleConfig.version = DEVICESTATE_CUR_VER;
+    // Fresh defaults are already opt-in: stamp the opt-in watermark so that migration, which is for
+    // upgrades, can't clear the telemetry a userPrefs build switches on below
+    moduleConfig.version = std::max<uint32_t>(DEVICESTATE_CUR_VER, POSITION_TELEMETRY_OPTIN_VER);
     moduleConfig.has_mqtt = true;
     moduleConfig.has_range_test = true;
     moduleConfig.has_serial = true;
@@ -2404,7 +2428,7 @@ void NodeDB::installDefaultDeviceState()
     snprintf(owner.long_name, sizeof(owner.long_name), "Meshtastic %04x", getNodeNum() & 0x0ffff);
 #endif
 
-    clampLongName(owner.long_name); // vendor userprefs may exceed the local cap
+    clampLongName(owner.long_name, sizeof(owner.long_name)); // vendor userprefs may exceed the local cap
 
 #ifdef USERPREFS_CONFIG_OWNER_SHORT_NAME
     snprintf(owner.short_name, sizeof(owner.short_name), (const char *)USERPREFS_CONFIG_OWNER_SHORT_NAME);
@@ -2643,9 +2667,14 @@ void NodeDB::clampLoadedLoraConfig()
     // Coerce LoRa config fields derived from presets while bootstrapping.
     // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
     if (config.has_lora && config.lora.use_preset) {
-        channels.resolvePrimaryIndex();
-        // Rename a legacy "Default" primary to "" first, or the slot is hashed from "Default" instead of the preset name
-        channels.fixupChannel(channels.getPrimaryIndex());
+        // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
+        // empty table would write getByIndex()'s shared dummy channel
+        if (channels.getNumChannels() > 0) {
+            // A table with no PRIMARY would hash whatever slot 0 holds, and the slot it picks is saved
+            channels.ensurePrimary();
+            // Rename a legacy "Default" primary to "" first, or the slot is hashed from "Default" instead of the preset name
+            channels.fixupChannel(channels.getPrimaryIndex());
+        }
         RadioInterface::clampConfigLora(config.lora);
     }
 }
@@ -2885,7 +2914,7 @@ void NodeDB::loadFromDisk()
 
     // Devicestate saved by firmware that allowed 39-byte names gets clamped on
     // first load; from here on owner never carries more than the local cap.
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
                       &config);
@@ -3039,12 +3068,15 @@ void NodeDB::loadFromDisk()
 
     state = loadProto(moduleConfigFileName, meshtastic_LocalModuleConfig_size, sizeof(meshtastic_LocalModuleConfig),
                       &meshtastic_LocalModuleConfig_msg, &moduleConfig);
+    bool moduleConfigInstalled = false;
     if (state != LoadFileResult::LOAD_SUCCESS) {
         installDefaultModuleConfig(); // Our in RAM copy might now be corrupt
+        moduleConfigInstalled = true;
     } else {
         if (moduleConfig.version < DEVICESTATE_MIN_VER) {
             LOG_WARN("moduleConfig %d is old, discard", moduleConfig.version);
             installDefaultModuleConfig();
+            moduleConfigInstalled = true;
         } else {
             LOG_INFO("Loaded saved moduleConfig v%d", moduleConfig.version);
         }
@@ -3192,6 +3224,8 @@ void NodeDB::loadFromDisk()
         optInDisableTelemetryBroadcast(moduleConfig);
         moduleConfig.version = POSITION_TELEMETRY_OPTIN_VER;
         saveToDisk(SEGMENT_MODULECONFIG);
+    } else if (moduleConfigInstalled) {
+        saveToDisk(SEGMENT_MODULECONFIG); // fresh defaults skip the migration, which used to persist them
     }
 
     if (channels.ensureLicensedOperation()) {
@@ -4188,10 +4222,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
             nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_HAS_SNR_MASK, true);
         }
 
-        // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
-        // has_rx_rssi-gated, as SimRadio omits it. Live slot, so a beacon-preset hear fails to match home.
-        if (mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && !mp.via_mqtt)
-            nodeInfoLiteSetHeardSlot(info, currentLoraSlot().fingerprint());
+        stampRfHear(info, mp);
 
         nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_VIA_MQTT_MASK,
                            mp.via_mqtt); // Store if we received this packet via MQTT
@@ -5043,6 +5074,8 @@ bool NodeDB::createNewIdentity()
     }
 
     myNodeInfo.my_node_num = newNodeNum;
+    // Our last NodeInfo went out under the old number, so it must not hold back the one announcing the new number.
+    TransmitHistory::getInstance()->forget(meshtastic_PortNum_NODEINFO_APP);
 
     // The number has moved, so the caller must persist it whatever happens next. Returning false here
     // would leave the new key saved against the old number, which is the break this exists to prevent.
@@ -5138,8 +5171,9 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
             spiLock->unlock();
         }
         meshtastic_BackupPreferences backup = meshtastic_BackupPreferences_init_zero;
-        success = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
-                            &meshtastic_BackupPreferences_msg, &backup);
+        const auto loadResult = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
+                                          &meshtastic_BackupPreferences_msg, &backup);
+        success = loadResult == LoadFileResult::LOAD_SUCCESS;
         if (success) {
             if (restoreWhat & SEGMENT_CONFIG) {
                 config = backup.config;

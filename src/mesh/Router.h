@@ -66,6 +66,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     std::unique_ptr<RadioInterface> iface = nullptr;
 
   public:
+    using PacketHistory::wasHeardFromSender;
+
+  public:
     /**
      * Constructor
      *
@@ -128,6 +131,12 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     {
         (void)p;
         return meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
+    }
+
+    /// Router::send()'s hard duty-cycle gate: admits up to the whole duty cycle (exposed for tests).
+    static bool airUtilAllowsTx(float hourlyTxPercent, float effectiveDutyCycle)
+    {
+        return !(hourlyTxPercent > effectiveDutyCycle);
     }
 
     /**
@@ -201,6 +210,34 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     bool shouldDecrementHopLimit(const meshtastic_MeshPacket *p);
 
     /**
+     * Makes a packet as it arrived over the air (still encrypted) the frame a relay forwards from, for this
+     * object's lifetime. Pass copy when the caller is about to decode that packet in place.
+     */
+    class ReceivedFrameScope
+    {
+      public:
+        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false);
+        ~ReceivedFrameScope();
+        ReceivedFrameScope(const ReceivedFrameScope &) = delete;
+        ReceivedFrameScope &operator=(const ReceivedFrameScope &) = delete;
+
+      private:
+        Router &scopedRouter;
+        const meshtastic_MeshPacket *previous;
+        meshtastic_MeshPacket *owned = nullptr;
+    };
+
+    /**
+     * Give a relay copy the payload exactly as it was received, so send() forwards that ciphertext instead of
+     * re-encoding and re-encrypting the decoded packet. The copy stays decoded, to be encoded by send(), when the
+     * received frame is not available for this packet or its payload was updated after decoding.
+     */
+    void useReceivedPayload(meshtastic_MeshPacket *relay) const;
+
+    /// The received frame set by ReceivedFrameScope, or nullptr outside one.
+    const meshtastic_MeshPacket *receivedFrame = nullptr;
+
+    /**
      * Every (non duplicate) packet this node receives will be passed through this method.  This allows subclasses to
      * update routing tables etc... based on what we overhear (even for messages not destined to our node)
      */
@@ -211,6 +248,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
                     bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
+
+    /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id). */
+    void nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err);
 
   private:
     /**
@@ -251,6 +291,16 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     static constexpr uint8_t opaqueUplinkCapacity = 8;
     OpaqueUplink opaqueUplinkSeen[opaqueUplinkCapacity] = {};
     uint8_t opaqueUplinkNext = 0;
+
+    /// (from, id) of the undecodable frames the gate answered, so that a later copy of one is not answered again.
+    /// The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop that copy.
+    struct UndecodableAnswer {
+        NodeNum from;
+        PacketId id;
+    };
+    static constexpr uint8_t undecodableAnswerCapacity = 8;
+    UndecodableAnswer undecodableAnswered[undecodableAnswerCapacity] = {};
+    uint8_t undecodableAnswerNext = 0;
 
     /**
      * Route a packet addressed to us (or a local broadcast we loop back) into handleReceived().
@@ -310,7 +360,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 };
 
 enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT };
-enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT };
+enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT, NAK_UNKNOWN_PUBKEY, NAK_NO_CHANNEL };
 
 /** FIXME - move this into a mesh packet class
  * Remove any encryption and decode the protobufs inside this packet (if necessary).
@@ -349,6 +399,16 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p);
  */
 bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey);
 #endif
+
+/** An encrypted unicast to us on channel 0 whose sender's key we hold in no tier the decryptor reads. */
+bool isPkiFromUnknownKey(const meshtastic_MeshPacket *p);
+
+/** Such a frame that asked for an answer and whose sender we may answer: answered with PKI_UNKNOWN_PUBKEY. */
+bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p);
+
+/** The same frame from a sender whose key we do hold, asking for an answer: one side's key is stale. Answered with
+ * NO_CHANNEL. */
+bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p);
 
 extern Router *router;
 

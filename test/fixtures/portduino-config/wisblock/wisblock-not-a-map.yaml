@@ -1,0 +1,2 @@
+# FAULT: WisBlock given as a carrier name instead of a map. Expect an ERROR, and exit 1.
+WisBlock: rak6421
