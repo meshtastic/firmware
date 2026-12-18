@@ -294,7 +294,6 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
                     // node, a different wire format with no top-level signed flag to carry.
                     p->xeddsa_signed = this->packetHistory[i].xeddsa_signed;
                     // Without it the phone files a PKI DM as a channel DM. The key is not kept: clients read only the flag.
-                    p->pki_encrypted = this->packetHistory[i].pki_encrypted;
                 } else {
                     meshtastic_StoreAndForward sf = meshtastic_StoreAndForward_init_zero;
                     sf.which_variant = meshtastic_StoreAndForward_text_tag;
