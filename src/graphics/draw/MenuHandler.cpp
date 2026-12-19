@@ -43,6 +43,10 @@
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/EnvironmentTelemetry.h"
 #endif
+#include "modules/Telemetry/TelemetryScreen.h"
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+#include "modules/Telemetry/AirQualityTelemetry.h"
+#endif
 #include "modules/TraceRouteModule.h"
 #include "modules/WaypointModule.h"
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
@@ -1738,24 +1742,76 @@ void menuHandler::radarBearingsMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
+namespace
+{
+// The telemetry screens share their menus: Source and Show Metric. Only one is open at a time,
+// so the option arrays are shared too.
+enum TelemetryMenuOption { TelemetryBack, TelemetrySource, TelemetryShowMetric };
+
+[[maybe_unused]] void telemetryMenuOptions(BannerOverlayOptions &options, const char *title)
+{
+    static const char *optionsArray[] = {"Back", "Source", "Show Metric"};
+    static int optionsEnumArray[] = {TelemetryBack, TelemetrySource, TelemetryShowMetric};
+    options.message = title;
+    options.optionsArrayPtr = optionsArray;
+    options.optionsEnumPtr = optionsEnumArray;
+    options.optionsCount = 3;
+}
+
+// Option i+1 is Source i; 0 is Back
+[[maybe_unused]] void telemetrySourceOptions(BannerOverlayOptions &options, telemetryscreen::Source current)
+{
+    static const char *optionsArray[] = {"Back", "This Node", "Mesh", "Favorite Nodes Only"};
+    static int optionsEnumArray[] = {0, 1, 2, 3};
+    options.message = "Source";
+    options.optionsArrayPtr = optionsArray;
+    options.optionsEnumPtr = optionsEnumArray;
+    options.optionsCount = 4;
+    options.InitialSelected = (int)current + 1;
+}
+
+// Back, Auto, then only what the shown reading carries, so a metric this node has no sensor for is
+// never offered. An option's value is its metric id + 1; 0 is Back. names[] is indexed by metric id.
+template <typename Metric>
+[[maybe_unused]] void telemetryMetricOptions(BannerOverlayOptions &options, const char *const *names,
+                                             const std::vector<Metric> &available, Metric current)
+{
+    static const char *optionsArray[16];
+    static int optionsEnumArray[16];
+    int count = 0;
+    optionsArray[count] = "Back";
+    optionsEnumArray[count++] = 0;
+    optionsArray[count] = names[0];
+    optionsEnumArray[count++] = 1;
+    for (Metric metric : available)
+        if (count < 16) {
+            optionsArray[count] = names[(int)metric];
+            optionsEnumArray[count++] = (int)metric + 1;
+        }
+    options.message = "Show Metric";
+    options.optionsArrayPtr = optionsArray;
+    options.optionsEnumPtr = optionsEnumArray;
+    options.optionsCount = count;
+    options.InitialSelected = 1; // Auto, unless the current choice is listed
+    for (int i = 2; i < count; i++)
+        if (optionsEnumArray[i] == (int)current + 1)
+            options.InitialSelected = i;
+}
+} // namespace
+
 void menuHandler::environmentTelemetryMenu()
 {
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
-    enum optionsNumbers { Back, Source, enumEnd };
-
-    static const char *optionsArray[] = {"Back", "Source"};
-    static int optionsEnumArray[] = {Back, Source};
-
     BannerOverlayOptions bannerOptions;
-    bannerOptions.message = "Environment";
-    bannerOptions.optionsArrayPtr = optionsArray;
-    bannerOptions.optionsEnumPtr = optionsEnumArray;
-    bannerOptions.optionsCount = enumEnd;
+    telemetryMenuOptions(bannerOptions, "Environment");
     bannerOptions.bannerCallback = [](int selected) -> void {
-        if (selected == Source) {
+        if (selected == TelemetrySource)
             menuQueue = EnvironmentTelemetrySourceMenu;
-            screen->runNow();
-        }
+        else if (selected == TelemetryShowMetric)
+            menuQueue = EnvironmentTelemetryMetricMenu;
+        else
+            return;
+        screen->runNow();
     };
     screen->showOverlayBanner(bannerOptions);
 #endif
@@ -1764,44 +1820,88 @@ void menuHandler::environmentTelemetryMenu()
 void menuHandler::environmentTelemetrySourceMenu()
 {
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
-    enum optionsNumbers { Back, LocalSensor, Mesh, FavoritesOnly, enumEnd };
-    static const char *optionsArray[enumEnd] = {"Back", "Local Sensor", "Mesh", "Favorite Nodes Only"};
-    static int optionsEnumArray[enumEnd] = {Back, LocalSensor, Mesh, FavoritesOnly};
-
     BannerOverlayOptions bannerOptions;
-    bannerOptions.message = "Source";
-    bannerOptions.optionsArrayPtr = optionsArray;
-    bannerOptions.optionsEnumPtr = optionsEnumArray;
-    bannerOptions.optionsCount = enumEnd;
-
-    switch (EnvironmentTelemetryModule::getDisplaySource()) {
-    case EnvironmentTelemetryModule::DisplaySource::LocalSensor:
-        bannerOptions.InitialSelected = LocalSensor;
-        break;
-    case EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly:
-        bannerOptions.InitialSelected = FavoritesOnly;
-        break;
-    case EnvironmentTelemetryModule::DisplaySource::Mesh:
-    default:
-        bannerOptions.InitialSelected = Mesh;
-        break;
-    }
-
+    telemetrySourceOptions(bannerOptions, EnvironmentTelemetryModule::getDisplaySource());
     bannerOptions.bannerCallback = [](int selected) -> void {
-        if (selected == Back) {
+        if (selected == 0)
             menuQueue = EnvironmentTelemetryMenu;
-            screen->runNow();
+        else
+            EnvironmentTelemetryModule::setDisplaySource((telemetryscreen::Source)(selected - 1));
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
+}
+
+void menuHandler::environmentTelemetryMetricMenu()
+{
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+    using Metric = EnvironmentTelemetryModule::DisplayMetric;
+    static const char *const names[] = {"Auto",    "Temperature", "Humidity",    "Pressure", "IAQ",   "Voltage",
+                                        "Current", "Light",       "White Light", "Weight",   "Level", "Radiation"};
+    BannerOverlayOptions bannerOptions;
+    telemetryMetricOptions(bannerOptions, names,
+                           environmentTelemetryModule ? environmentTelemetryModule->availableMetrics() : std::vector<Metric>(),
+                           EnvironmentTelemetryModule::getDisplayMetric());
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 0)
+            menuQueue = EnvironmentTelemetryMenu;
+        else
+            EnvironmentTelemetryModule::setDisplayMetric((Metric)(selected - 1));
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
+}
+
+void menuHandler::airQualityTelemetryMenu()
+{
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+    BannerOverlayOptions bannerOptions;
+    telemetryMenuOptions(bannerOptions, "Air Quality");
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == TelemetrySource)
+            menuQueue = AirQualityTelemetrySourceMenu;
+        else if (selected == TelemetryShowMetric)
+            menuQueue = AirQualityTelemetryMetricMenu;
+        else
             return;
-        }
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
+}
 
-        if (selected == LocalSensor) {
-            EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::LocalSensor);
-        } else if (selected == Mesh) {
-            EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::Mesh);
-        } else if (selected == FavoritesOnly) {
-            EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
-        }
+void menuHandler::airQualityTelemetrySourceMenu()
+{
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+    BannerOverlayOptions bannerOptions;
+    telemetrySourceOptions(bannerOptions, AirQualityTelemetryModule::getDisplaySource());
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 0)
+            menuQueue = AirQualityTelemetryMenu;
+        else
+            AirQualityTelemetryModule::setDisplaySource((telemetryscreen::Source)(selected - 1));
+        screen->runNow();
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
+}
 
+void menuHandler::airQualityTelemetryMetricMenu()
+{
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+    using Metric = AirQualityTelemetryModule::DisplayMetric;
+    static const char *const names[] = {"Auto", "PM2.5", "PM10", "PM1", "CO2", "VOC", "NOx", "HCHO", "Temperature", "Humidity"};
+    BannerOverlayOptions bannerOptions;
+    telemetryMetricOptions(bannerOptions, names,
+                           airQualityTelemetryModule ? airQualityTelemetryModule->availableMetrics() : std::vector<Metric>(),
+                           AirQualityTelemetryModule::getDisplayMetric());
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 0)
+            menuQueue = AirQualityTelemetryMenu;
+        else
+            AirQualityTelemetryModule::setDisplayMetric((Metric)(selected - 1));
         screen->runNow();
     };
     screen->showOverlayBanner(bannerOptions);
@@ -3715,6 +3815,18 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case EnvironmentTelemetrySourceMenu:
         environmentTelemetrySourceMenu();
+        break;
+    case EnvironmentTelemetryMetricMenu:
+        environmentTelemetryMetricMenu();
+        break;
+    case AirQualityTelemetryMenu:
+        airQualityTelemetryMenu();
+        break;
+    case AirQualityTelemetrySourceMenu:
+        airQualityTelemetrySourceMenu();
+        break;
+    case AirQualityTelemetryMetricMenu:
+        airQualityTelemetryMetricMenu();
         break;
     case WifiToggleMenu:
         wifiToggleMenu();

@@ -110,8 +110,6 @@ void setUp(void)
     service = mockService;
     deviceProbe = new DeviceProbe();
     environmentProbe = new EnvironmentProbe();
-    // The requester is no favorite, so the sensor screen keeps no copy of its packet: the module never frees one.
-    EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
 }
 
 void tearDown(void)
