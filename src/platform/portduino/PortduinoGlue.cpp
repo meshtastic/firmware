@@ -7,6 +7,7 @@
 #include "target_specific.h"
 
 #include "ConfigCheck.h"
+#include "FSCommon.h"
 #include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include "SHA256.h"
@@ -666,7 +667,8 @@ void portduinoSetup()
         } catch (...) {
             std::cout << "autoconf: Could not locate CH341 device" << std::endl;
         }
-        // Try Pi HAT+
+#ifdef __linux__
+        // Try Pi HAT+. Only Linux exposes the device tree.
         if (strlen(autoconf_product) < 6) {
             std::cout << "autoconf: Looking for Pi HAT+..." << std::endl;
             if (access("/proc/device-tree/hat/vendor", R_OK) == 0) {
@@ -739,6 +741,7 @@ void portduinoSetup()
                 std::cout << "autoconf: Could not locate Pi HAT+ at /proc/device-tree/hat" << std::endl;
             }
         }
+#endif
         // attempt to load autoconf data from an EEPROM on 0x50
         //      RAK6421-13300-S1:aabbcc123456:5ba85807d92138b7519cfb60460573af:3061e8d8
         // <model string>:mac address :<16 random unique bytes in hexidecimal> : crc32
@@ -854,7 +857,9 @@ void portduinoSetup()
                     std::cerr << "autoconf: Found unknown RAK product " << autoconf_product << std::endl;
                     exit(EXIT_FAILURE);
                 }
-                if (access((portduino_config.available_directory + product_config).c_str(), R_OK) != 0) {
+                // The name comes from the device, so check it before using it as a path.
+                if (!isValidFilename(product_config.c_str()) ||
+                    access((portduino_config.available_directory + product_config).c_str(), R_OK) != 0) {
                     std::cerr << "autoconf: Unable to find config for " << autoconf_product << "(tried " << product_config << ")"
                               << std::endl;
                     exit(EXIT_FAILURE);
