@@ -11,6 +11,16 @@
 #include <string.h>
 #include <windows.h>
 
+// Must come first: it makes the headers below define their GUIDs and property keys here.
+#include <initguid.h>
+
+#include <cfgmgr32.h>
+#include <devpkey.h>
+#include <winioctl.h>
+
+#include <usbiodef.h>
+#include <usbioctl.h>
+
 // Pins are the CH341's D0-D7: CS 0, Reset 2, SCK 3, MOSI 5, IRQ 6, MISO 7.
 // CH341Set_D5_D0 reaches only the outputs; D6/D7 are read via CH341GetInput.
 #define CH341_MAX_OUTPUT_PIN 5
@@ -107,6 +117,64 @@ static bool load_dll(void)
     return true;
 }
 
+// Returns the number of bytes read, 0 on failure.
+static size_t read_descriptor(HANDLE hub, ULONG port, UCHAR type, UCHAR index, void *out, size_t len)
+{
+    union {
+        USB_DESCRIPTOR_REQUEST request;
+        UCHAR raw[sizeof(USB_DESCRIPTOR_REQUEST) + UCHAR_MAX];
+    } buf;
+    const DWORD header = sizeof(buf.request);
+    DWORD got = 0;
+
+    if (len > UCHAR_MAX)
+        return 0;
+    memset(&buf, 0, sizeof(buf));
+    buf.request.ConnectionIndex = port;
+    buf.request.SetupPacket.wValue = (USHORT)(type << 8 | index);
+    buf.request.SetupPacket.wLength = (USHORT)len;
+    if (!DeviceIoControl(hub, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, &buf, header + (DWORD)len, &buf, header + (DWORD)len,
+                         &got, NULL) ||
+        got <= header)
+        return 0;
+    memcpy(out, buf.raw + header, got - header);
+    return got - header;
+}
+
+// Meshtastic sticks keep their name as plain ASCII with a device ID behind it. Windows discards that as a
+// malformed string descriptor, so ask the parent hub for the raw bytes, which is what libusb returns on Linux.
+static bool read_product_string(const char *device_name, char *out, size_t len)
+{
+    WCHAR path[MAX_PATH];
+    WCHAR id[MAX_DEVICE_ID_LEN];
+    DEVPROPTYPE type;
+    DEVINST device, parent;
+    ULONG port = 0;
+    ULONG size = sizeof(id);
+
+    if (!MultiByteToWideChar(CP_ACP, 0, device_name, -1, path, MAX_PATH) ||
+        CM_Get_Device_Interface_PropertyW(path, &DEVPKEY_Device_InstanceId, &type, (PBYTE)id, &size, 0) != CR_SUCCESS ||
+        CM_Locate_DevNodeW(&device, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return false;
+    size = sizeof(port);
+    if (CM_Get_DevNode_Registry_PropertyW(device, CM_DRP_ADDRESS, NULL, &port, &size, 0) != CR_SUCCESS ||
+        CM_Get_Parent(&parent, device, 0) != CR_SUCCESS ||
+        CM_Get_Device_IDW(parent, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS ||
+        CM_Get_Device_Interface_ListW((LPGUID)&GUID_DEVINTERFACE_USB_HUB, id, path, MAX_PATH,
+                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+        return false;
+
+    HANDLE hub = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (hub == INVALID_HANDLE_VALUE)
+        return false;
+    USB_DEVICE_DESCRIPTOR desc;
+    const bool ok = read_descriptor(hub, port, USB_DEVICE_DESCRIPTOR_TYPE, 0, &desc, sizeof(desc)) == sizeof(desc) &&
+                    desc.iProduct != 0 &&
+                    read_descriptor(hub, port, USB_STRING_DESCRIPTOR_TYPE, desc.iProduct, out, len) > 0;
+    CloseHandle(hub);
+    return ok;
+}
+
 static int32_t apply_pins(void)
 {
     if (!ch341.set_d5_d0(ch341_index, pin_dir_out, pin_state))
@@ -148,15 +216,13 @@ int32_t pinedio_init(struct pinedio_inst *inst, void *driver)
     pin_state = 0;
 
     // CH341DLL exposes no USB serial string. Leaving it empty is safe: on Windows
-    // getMacAddr() uses the host adapter, and the device name stands in for the product.
+    // getMacAddr() uses the host adapter. The device path stands in for an unreadable product name.
     inst->serial_number[0] = '\0';
-    inst->product_string[0] = '\0';
+    memset(inst->product_string, 0, sizeof(inst->product_string));
     if (ch341.get_device_name) {
         const char *name = (const char *)ch341.get_device_name(ch341_index);
-        if (name) {
+        if (name && !read_product_string(name, inst->product_string, sizeof(inst->product_string) - 1))
             strncpy(inst->product_string, name, sizeof(inst->product_string) - 1);
-            inst->product_string[sizeof(inst->product_string) - 1] = '\0';
-        }
     }
     return 0;
 }
