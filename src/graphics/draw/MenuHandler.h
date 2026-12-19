@@ -154,8 +154,12 @@ class menuHandler
     static void LoRaFEMLNAToggleMenu();
 #endif
 
-    // Lifted out of its banner-callback lambda so it is reachable without a Screen. The lambda only
-    // ever runs via screen->showOverlayBanner(), which is why nothing here was unit-testable.
+    // Config actions, lifted out of their banner-callback lambdas so they are reachable without a
+    // Screen. The lambdas only ever run via screen->showOverlayBanner(), which is why none of this
+    // was unit-testable before. Each owns the whole decision: which segment to persist, whether
+    // the radio needs reconfiguring, and whether a reboot is required.
+    static bool toggleTelemetryScreen(bool &flag, const char *moduleName = nullptr, bool moduleBuilt = false);
+    static void setSmartPositionEnabled(bool enabled);
     static void toggleNodeMuted(uint32_t nodeNum); // uint32_t, matching pickedNodeNum above
 
     // Preset a region selection should leave installed. `lora` is the config as it stands *before*
