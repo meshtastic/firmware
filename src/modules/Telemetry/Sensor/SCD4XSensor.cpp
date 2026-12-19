@@ -83,7 +83,7 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
         return false;
     }
 
-    uint16_t co2, error;
+    uint16_t co2 = 0, error = SCD4X_NO_ERROR;
     float temperature, humidity;
 
 #ifdef SCD4X_I2C_CLOCK_SPEED
