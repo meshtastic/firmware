@@ -403,8 +403,7 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
 
     // Any node that reports often enough earns an AQI, our own included: the NowCast's own
     // data-sufficiency gate decides that. Appended last so existing slots do not reshuffle.
-    const int16_t aqi =
-        airquality::aqiFromPm25(pm25History.concentration(getFrom(lastMeasurementPacket), getValidTime(RTCQualityDevice)));
+    const int16_t aqi = airquality::aqiFromPm25(pm25History.concentration(getFrom(lastMeasurementPacket), Time::getUptimeSecs()));
     if (aqi != airquality::kAqiUnavailable) {
         String aqiStr = "AQI: " + String(aqi);
         if (graphics::currentResolution == graphics::ScreenResolution::High) {
@@ -483,13 +482,11 @@ bool AirQualityTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPack
         if (t->variant.air_quality_metrics.has_pm_voc_idx || t->variant.air_quality_metrics.has_pm_nox_idx)
             LOG_INFO("VOC=%.0f, NOx=%.0f", t->variant.air_quality_metrics.pm_voc_idx, t->variant.air_quality_metrics.pm_nox_idx);
 #endif
-        // Bucket by our own clock, not the sender's: concentration() is asked with our clock, and
-        // a peer with a bad RTC would otherwise drop its samples into the wrong hours.
-        if (t->variant.air_quality_metrics.has_pm25_standard) {
-            const uint32_t now = getValidTime(RTCQualityDevice);
-            if (now)
-                pm25History.add(getFrom(&mp), now, (float)t->variant.air_quality_metrics.pm25_standard);
-        }
+        // Bucket by our own uptime, not the sender's clock: concentration() is asked with it, a peer
+        // with a bad RTC would otherwise drop its samples into the wrong hours, and a node without a
+        // clock (no GPS fix, no phone) still gets an AQI.
+        if (t->variant.air_quality_metrics.has_pm25_standard)
+            pm25History.add(getFrom(&mp), Time::getUptimeSecs(), (float)t->variant.air_quality_metrics.pm25_standard);
 
         // release previous packet before occupying a new spot
         if (lastMeasurementPacket != nullptr)
@@ -522,11 +519,8 @@ bool AirQualityTelemetryModule::getAirQualityTelemetry(meshtastic_Telemetry *m)
 
     // Feed the NowCast so the screen can show an AQI. EPA's index is defined on a 24-hour
     // average, and NowCast is its sanctioned real-time surrogate; a single reading is neither.
-    if (valid && hasSensor && m->variant.air_quality_metrics.has_pm25_standard) {
-        const uint32_t now = getValidTime(RTCQualityDevice);
-        if (now)
-            pm25History.add(nodeDB->getNodeNum(), now, (float)m->variant.air_quality_metrics.pm25_standard);
-    }
+    if (valid && hasSensor && m->variant.air_quality_metrics.has_pm25_standard)
+        pm25History.add(nodeDB->getNodeNum(), Time::getUptimeSecs(), (float)m->variant.air_quality_metrics.pm25_standard);
 
     return valid && hasSensor;
 }
