@@ -1,0 +1,22 @@
+# WisBlock core connector signals to nRF52840 Arduino pins (P0.n = n, P1.n = 32 + n).
+Host:
+  Header: wisblock-core
+  Buses:
+    I2C1: Wire
+    SPI: SPI1
+    UART1: Serial1
+  Pins:
+    SW1: 33
+    LED1: 35
+    LED2: 36
+    LED3: 2
+    AIN0: 5
+    AIN1: 31
+    SPI_CS: 26
+    IO1: 17
+    IO2: 34
+    IO3: 21
+    IO4: 4
+    IO5: 9
+    IO6: 10
+    IO7: 28

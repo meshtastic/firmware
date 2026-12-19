@@ -809,3 +809,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "DebugConfiguration.h"
 #include "RF95Configuration.h"
+
+#if defined(ARCH_ESP32) && defined(WISBLOCK_SPI_PORT)
+#include "platform/esp32/WisBlockSPI.h"
+#endif

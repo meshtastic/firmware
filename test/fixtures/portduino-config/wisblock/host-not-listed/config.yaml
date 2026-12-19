@@ -1,0 +1,8 @@
+# ERROR: a module whose WisBlock.Hosts leaves out raspberry-pi. Expect it refused by name.
+General:
+  AvailableDirectory: ./available/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    SensorSlotC: other-host

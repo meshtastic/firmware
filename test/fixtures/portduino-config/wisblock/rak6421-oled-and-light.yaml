@@ -1,0 +1,11 @@
+# CLEAN. A radio in IO extension slot 2, the RAK1921 OLED on the I2C header and a RAK1903 in sensor
+# slot C, whose INT ties both slot GPIO lines. Expect /dev/i2c-1 and no findings.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot2: RAK13300
+    I2CHeader: RAK1921
+    SensorSlotC: RAK1903

@@ -336,6 +336,12 @@ files that ship rather than copies, and are run from there.
 | `wisblock/rak6421-setting-wired-by-slot.yaml` | A slot-wired line, an unknown setting, an absent section and `Lora.Module`; refused. |
 | `wisblock/wisblock-not-a-map.yaml`            | `WisBlock` given as a scalar; refused without a crash.                               |
 | `wisblock/rak6421-empty-lora-map.yaml`        | An empty `Lora: {}` beside the placement is not a conflict; clean.                   |
+| `wisblock/unrouted-signal/`                   | A module naming AIN0, which the carrier does not route; warned and left out.         |
+| `wisblock/reserves-not-a-list/`               | A module whose `WisBlock.Reserves` is one name, not a list; refused.                 |
+| `wisblock/host-not-listed/`                   | A module whose `WisBlock.Hosts` leaves out raspberry-pi; refused.                    |
+| `wisblock/rak6421-eink-not-supported.yaml`    | A RAK14000, limited to MCU builds by `WisBlock.Targets`; refused.                    |
+| `wisblock/rak6421-oled-and-light.yaml`        | RAK1921 on the I2C header and RAK1903 in slot C beside a slot 2 radio; clean.        |
+| `wisblock/rak6421-int-on-both-lines.yaml`     | RAK1903 in slot C ties GPIO22, the slot 1 radio IRQ; refused.                        |
 | `wisblock/rak6421-module-path.yaml`           | A module name holding a path; refused before any file is read.                       |
 | `wisblock/rak6421-no-slots.yaml`              | Every slot commented out; warned.                                                    |
 | `wisblock/rak6421-two-placements/`            | A placement in config.yaml and another in config.d; refused.                         |

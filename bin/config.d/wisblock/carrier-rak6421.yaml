@@ -73,3 +73,7 @@ Carrier:
       UART: UART0
       GPIO1: 18
       GPIO2: 16
+
+    I2CHeader:
+      Type: i2c
+      I2C: I2C1

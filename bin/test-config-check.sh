@@ -752,6 +752,20 @@ assert "a WisBlock value that is not a map is refused" 1 wisblock/wisblock-not-a
 assert "an empty Lora mapping next to the placement is not a second source" 0 wisblock/rak6421-empty-lora-map.yaml check \
 	"!as well as by the WisBlock modules" \
 	"Configuration looks good."
+assert "a slot signal the carrier does not route is left out" 0 wisblock/unrouted-signal/config.yaml yaml \
+	"IOExtSlot2.AIN0 is not connected" \
+	"INT1:" \
+	"!INT2"
+assert "a module Reserves that is not a list is refused" 1 wisblock/reserves-not-a-list/config.yaml check \
+	"one-line: WisBlock.Reserves must be a list"
+assert "a module limited to other hosts is refused" 1 wisblock/host-not-listed/config.yaml check \
+	"other-host in SensorSlotC: other-host is not supported on host raspberry-pi"
+assert "a module limited to MCU builds is refused" 1 wisblock/rak6421-eink-not-supported.yaml check \
+	"RAK14000 in IOExtSlot1: RAK14000 is not supported in a meshtasticd build"
+assert "an OLED header module and a light sensor resolve" 0 wisblock/rak6421-oled-and-light.yaml check \
+	"Configuration looks good."
+assert "a sensor INT tied to both slot lines claims both" 1 wisblock/rak6421-int-on-both-lines.yaml check \
+	"GPIO22 is wired to more than one signal in use: RAK13300 IOExtSlot1.IO6, RAK1903 SensorSlotC.GPIO1"
 assert "two WisBlock placements are refused" 1 wisblock/rak6421-two-placements/config.yaml check \
 	"WisBlock is set in" \
 	"keep one placement"

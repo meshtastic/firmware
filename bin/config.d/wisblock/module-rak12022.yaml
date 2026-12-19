@@ -1,5 +1,12 @@
 WisBlock:
   Type: io
+  Provides: [environment]
+  Libraries: [Adafruit MAX31865 library]
+  Settings: [MAX31865.Wires]
+  Macros:
+    MAX31865_CS: MAX31865.spidev
+    MAX31865_SPI: Bus.SPI
+    MAX31865_WIRES: MAX31865.Wires
 
 MAX31865:
   spidev: SPI_CS
