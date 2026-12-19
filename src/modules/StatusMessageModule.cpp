@@ -4,29 +4,53 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "ProtobufModule.h"
+#include "airtime.h"
 
 StatusMessageModule *statusMessageModule;
 
 int32_t StatusMessageModule::runOnce()
 {
-    if (moduleConfig.has_statusmessage && moduleConfig.statusmessage.node_status[0] != '\0') {
-        // create and send message with the status message set
-        meshtastic_StatusMessage ourStatus = meshtastic_StatusMessage_init_zero;
-        strncpy(ourStatus.status, moduleConfig.statusmessage.node_status, sizeof(ourStatus.status));
-        ourStatus.status[sizeof(ourStatus.status) - 1] = '\0'; // ensure null termination
-        meshtastic_MeshPacket *p = allocDataPacket();
-        if (!p)
-            return 1000 * 12 * 60 * 60;
-        p->decoded.payload.size = pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes),
-                                                     meshtastic_StatusMessage_fields, &ourStatus);
-        p->to = NODENUM_BROADCAST;
-        p->decoded.want_response = false;
-        p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
-        p->channel = 0;
-        service->sendToMesh(p);
+    // Taken before reading the config, so a save from the nRF52 BLE callback mid-run stays pending
+    const bool pending = broadcastPending;
+    broadcastPending = false;
+    const bool hasStatus = moduleConfig.has_statusmessage && moduleConfig.statusmessage.node_status[0] != '\0';
+    if ((hasStatus || pending) && !sendStatus(hasStatus) && pending) {
+        // A change (and a clear, which is sent only once) must not wait for the next 12 h broadcast
+        broadcastPending = true;
+        return kSendRetryMs;
     }
 
-    return 1000 * 12 * 60 * 60;
+    // run() applies our return value, which would undo a mid-run reschedule()'s setIntervalFromNow()
+    return broadcastPending ? MESHMODULE_MIN_BROADCAST_DELAY_MS : kBroadcastIntervalMs;
+}
+
+bool StatusMessageModule::sendStatus(bool hasStatus)
+{
+    if (!airTime->isTxAllowedAirUtil())
+        return false;
+    meshtastic_StatusMessage ourStatus = meshtastic_StatusMessage_init_zero; // empty after a clear
+    if (hasStatus)
+        strncpy(ourStatus.status, moduleConfig.statusmessage.node_status, sizeof(ourStatus.status));
+    ourStatus.status[sizeof(ourStatus.status) - 1] = '\0'; // ensure null termination
+    meshtastic_MeshPacket *p = allocDataPacket();
+    if (!p)
+        return false;
+    p->decoded.payload.size = pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes),
+                                                 meshtastic_StatusMessage_fields, &ourStatus);
+    p->to = NODENUM_BROADCAST;
+    p->decoded.want_response = false;
+    p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
+    p->channel = 0;
+    // cc the phone: our own broadcast is the only way a connected client learns of a remote admin change.
+    // A refused send (duty cycle, no interface) gives the phone no copy either.
+    return service->sendToMesh(p, RX_SRC_LOCAL, true) == ERRNO_OK;
+}
+
+void StatusMessageModule::reschedule()
+{
+    // The delay coalesces quick successive edits into one broadcast
+    broadcastPending = true;
+    setIntervalFromNow(MESHMODULE_MIN_BROADCAST_DELAY_MS);
 }
 
 ProcessMessage StatusMessageModule::handleReceived(const meshtastic_MeshPacket &mp)

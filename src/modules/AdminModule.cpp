@@ -48,6 +48,9 @@
 #if !MESHTASTIC_EXCLUDE_BEACON
 #include "modules/MeshBeaconModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_STATUS
+#include "modules/StatusMessageModule.h"
+#endif
 
 #if !MESHTASTIC_EXCLUDE_MQTT
 #include "mqtt/MQTT.h"
@@ -1396,12 +1399,22 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
         moduleConfig.has_paxcounter = true;
         moduleConfig.paxcounter = c.payload_variant.paxcounter;
         break;
-    case meshtastic_ModuleConfig_statusmessage_tag:
+    case meshtastic_ModuleConfig_statusmessage_tag: {
         LOG_INFO("Set module config: StatusMessage");
+        const bool changed = strncmp(moduleConfig.statusmessage.node_status, c.payload_variant.statusmessage.node_status,
+                                     sizeof(moduleConfig.statusmessage.node_status)) != 0;
         moduleConfig.has_statusmessage = true;
         moduleConfig.statusmessage = c.payload_variant.statusmessage;
         shouldReboot = false;
+#if !MESHTASTIC_EXCLUDE_STATUS
+        // Otherwise the mesh and our own client wait up to 12 h for the periodic broadcast
+        if (changed && statusMessageModule)
+            statusMessageModule->reschedule();
+#else
+        (void)changed;
+#endif
         break;
+    }
     case meshtastic_ModuleConfig_traffic_management_tag:
         LOG_INFO("Set module config: Traffic Management");
         moduleConfig.has_traffic_management = true;
