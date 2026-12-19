@@ -741,8 +741,9 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     state = SENXX_IDLE;
     status = 1;
 
-    // Load state
-    loadState();
+    // No saved mode yet: a SEN6X only reports VOC/NOx in continuous mode, so default to it
+    if (!loadState() && isSen6xFamily() && hasVOC)
+        oneShotMode = false;
 
     // Check if it is time to do a cleaning / whether the saved VOC state is still usable.
     // This needs a real clock; if we don't have one yet (typical right after boot, before
