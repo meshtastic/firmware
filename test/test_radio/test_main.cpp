@@ -16,6 +16,7 @@
 #include "Router.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
+#include "airtime.h"
 #include "memory/MemAudit.h"
 #include <string.h>
 #include <unity.h>
@@ -770,6 +771,8 @@ class TestableRadioLibInterface : public RadioLibInterface
     bool preambleHoldPeekablePublic() { return preambleHoldPeekable(); }
     void setPreambleLength(uint16_t len) { preambleLength = len; }
     bool receiveDetectedPublic(uint16_t irq) { return receiveDetected(irq, kFakeHeaderValid, kFakePreambleDetected); }
+    uint32_t computeTransmitDelayMsecPublic(meshtastic_MeshPacket *p) { return computeTransmitDelayMsec(p); }
+    uint32_t slotTimeMsecPublic() const { return slotTimeMsec; }
 
     // Chip IRQ masks, as each driver passes its own to receiveDetected()
     static constexpr uint16_t kFakeHeaderValid = 1 << 1;
@@ -1522,6 +1525,174 @@ static void test_cadHandoffRxEnded_falseWithoutAHandoff()
     delete radioIf;
 }
 
+// RadioLibInterface::computeTransmitDelayMsec() in src/mesh/RadioLibInterface.cpp:
+// UDP-sourced relays arrive with rx_snr=0 and rx_rssi=0, so without explicit staggering they
+// fall into the local-origin TX delay bucket instead of waiting one packet airtime plus
+// role/SNR rebroadcast backoff behind overlapping LoRa peers.
+// Regressions guarded:
+//   - UDP relays colliding on the first slot or jumping ahead of ROUTERs as a CLIENT.
+//   - Zero-cost favorite ROUTER UDP relays (hopsAway == 0) skipping the airtime stagger.
+//   - Local-origin packets or LoRa-sourced relays picking up the UDP packetTime offset.
+struct ScopedTxDelayFixture
+{
+    NodeDB *savedNodeDB;
+    AirTime *savedAirTime;
+    Router *savedRouter;
+    meshtastic_Config_DeviceConfig_Role savedRole;
+    NodeNum savedNodeNum;
+    EarlyRelayNodeDB db;
+    AirTime testAirTime;
+
+    ScopedTxDelayFixture(meshtastic_Config_DeviceConfig_Role role, NodeNum localNodeNum)
+        : savedNodeDB(nodeDB), savedAirTime(airTime), savedRouter(router), savedRole(config.device.role),
+          savedNodeNum(myNodeInfo.my_node_num)
+    {
+        nodeDB = &db;
+        airTime = &testAirTime;
+        router = nullptr;
+        config.device.role = role;
+        myNodeInfo.my_node_num = localNodeNum;
+    }
+
+    ~ScopedTxDelayFixture()
+    {
+        myNodeInfo.my_node_num = savedNodeNum;
+        config.device.role = savedRole;
+        router = savedRouter;
+        airTime = savedAirTime;
+        nodeDB = savedNodeDB;
+    }
+};
+
+static meshtastic_MeshPacket makeDelayTestPacket(NodeNum from, meshtastic_MeshPacket_TransportMechanism transport, float snr,
+                                                 int32_t rssi, uint8_t hopStart, uint8_t hopLimit)
+{
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.from = from;
+    p.to = NODENUM_BROADCAST;
+    p.id = 0xCAFEBABE;
+    p.transport_mechanism = transport;
+    p.rx_snr = snr;
+    p.rx_rssi = rssi;
+    p.hop_start = hopStart;
+    p.hop_limit = hopLimit;
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    p.encrypted.size = 16;
+    return p;
+}
+
+static void test_txDelay_udpRelayRouterStaggersByPacketTime()
+{
+    ScopedTxDelayFixture fix(meshtastic_Config_DeviceConfig_Role_ROUTER, 0xDEADBEEF);
+    auto *radioIf = makeTestableRadioLibInterface();
+    radioIf->packetTimeMs = 500;
+    const uint32_t slot = radioIf->slotTimeMsecPublic();
+    TEST_ASSERT_GREATER_THAN_UINT32(0, slot);
+
+    meshtastic_MeshPacket p = makeDelayTestPacket(
+        0x11111111, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP, 0.0f, 0, 3, 2);
+    for (int i = 0; i < 20; i++) {
+        uint32_t delay = radioIf->computeTransmitDelayMsecPublic(&p);
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT32(500, delay);
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(500 + 11 * slot, delay);
+    }
+
+    delete radioIf;
+}
+
+static void test_txDelay_udpRelayClientUsesClientWindowPlusPacketTime()
+{
+    ScopedTxDelayFixture fix(meshtastic_Config_DeviceConfig_Role_CLIENT, 0xDEADBEEF);
+    auto *radioIf = makeTestableRadioLibInterface();
+    radioIf->packetTimeMs = 500;
+    const uint32_t slot = radioIf->slotTimeMsecPublic();
+    TEST_ASSERT_GREATER_THAN_UINT32(0, slot);
+
+    meshtastic_MeshPacket p = makeDelayTestPacket(
+        0x11111111, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP, 0.0f, 0, 3, 2);
+    for (int i = 0; i < 20; i++) {
+        uint32_t delay = radioIf->computeTransmitDelayMsecPublic(&p);
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT32(500 + 16 * slot, delay);
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(500 + 79 * slot, delay);
+    }
+
+    delete radioIf;
+}
+
+static void test_txDelay_udpRelayZeroCostFavoriteRouterStillStaggers()
+{
+    ScopedTxDelayFixture fix(meshtastic_Config_DeviceConfig_Role_ROUTER, 0xDEADBEEF);
+    auto *radioIf = makeTestableRadioLibInterface();
+    radioIf->packetTimeMs = 500;
+    const uint32_t slot = radioIf->slotTimeMsecPublic();
+    TEST_ASSERT_GREATER_THAN_UINT32(0, slot);
+
+    meshtastic_MeshPacket p = makeDelayTestPacket(
+        0x11111111, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP, 0.0f, 0, 3, 3);
+    for (int i = 0; i < 20; i++) {
+        uint32_t delay = radioIf->computeTransmitDelayMsecPublic(&p);
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT32(500, delay);
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(500 + 11 * slot, delay);
+    }
+
+    delete radioIf;
+}
+
+static void test_txDelay_localPacketSkipsUdpStagger()
+{
+    ScopedTxDelayFixture fix(meshtastic_Config_DeviceConfig_Role_CLIENT, 0xDEADBEEF);
+    auto *radioIf = makeTestableRadioLibInterface();
+    const uint32_t slot = radioIf->slotTimeMsecPublic();
+    TEST_ASSERT_GREATER_THAN_UINT32(0, slot);
+    radioIf->packetTimeMs = 20 * slot + 1000;
+
+    meshtastic_MeshPacket p = makeDelayTestPacket(
+        0xDEADBEEF, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL, 0.0f, 0, 3, 3);
+    for (int i = 0; i < 20; i++) {
+        uint32_t delay = radioIf->computeTransmitDelayMsecPublic(&p);
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(7 * slot, delay);
+        TEST_ASSERT_LESS_THAN_UINT32(radioIf->packetTimeMs, delay);
+    }
+
+    delete radioIf;
+}
+
+static void test_txDelay_loraRelaySkipsUdpPacketTimeOffset()
+{
+    ScopedTxDelayFixture fix(meshtastic_Config_DeviceConfig_Role_ROUTER, 0xDEADBEEF);
+    auto *radioIf = makeTestableRadioLibInterface();
+    const uint32_t slot = radioIf->slotTimeMsecPublic();
+    TEST_ASSERT_GREATER_THAN_UINT32(0, slot);
+    radioIf->packetTimeMs = 20 * slot + 1000;
+
+    meshtastic_MeshPacket p = makeDelayTestPacket(
+        0x11111111, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA, 5.0f, -70, 3, 2);
+    for (int i = 0; i < 20; i++) {
+        uint32_t delay = radioIf->computeTransmitDelayMsecPublic(&p);
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(13 * slot, delay);
+        TEST_ASSERT_LESS_THAN_UINT32(radioIf->packetTimeMs, delay);
+    }
+
+    delete radioIf;
+}
+
+static void test_txDelay_udpRelayRespectsExplicitTxAfter()
+{
+    Time::setTestMillis(10000);
+    ScopedTxDelayFixture fix(meshtastic_Config_DeviceConfig_Role_ROUTER_LATE, 0xDEADBEEF);
+    auto *radioIf = makeTestableRadioLibInterface();
+    radioIf->packetTimeMs = 500;
+
+    meshtastic_MeshPacket p = makeDelayTestPacket(
+        0x11111111, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP, 0.0f, 0, 3, 2);
+    p.tx_after = Time::timerEndsAtMillis(4321);
+
+    TEST_ASSERT_EQUAL_UINT32(4321, radioIf->computeTransmitDelayMsecPublic(&p));
+
+    delete radioIf;
+    Time::useRealClock();
+}
+
 void setup()
 {
     delay(10);
@@ -1599,6 +1770,12 @@ void setup()
     RUN_TEST(test_preambleHoldPeekable_onlyOnceTheHeaderWasDue);
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);
     RUN_TEST(test_preambleHoldPeekable_aNewHoldForgetsTheOldHeader);
+    RUN_TEST(test_txDelay_udpRelayRouterStaggersByPacketTime);
+    RUN_TEST(test_txDelay_udpRelayClientUsesClientWindowPlusPacketTime);
+    RUN_TEST(test_txDelay_udpRelayZeroCostFavoriteRouterStillStaggers);
+    RUN_TEST(test_txDelay_localPacketSkipsUdpStagger);
+    RUN_TEST(test_txDelay_loraRelaySkipsUdpPacketTimeOffset);
+    RUN_TEST(test_txDelay_udpRelayRespectsExplicitTxAfter);
     exit(UNITY_END());
 }
 
