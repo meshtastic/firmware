@@ -1,10 +1,14 @@
 #include "kbI2cBase.h"
+#include "NodeDB.h"
+#include "Throttle.h"
 #include "configuration.h"
 #include "detect/ScanI2C.h"
 #include "detect/ScanI2CTwoWire.h"
+#include <algorithm>
 
 #if defined(T_DECK_PRO)
 #include "TDeckProKeyboard.h"
+#include "main.h"
 #elif defined(T_LORA_PAGER)
 #include "TLoraPagerKeyboard.h"
 #elif defined(M5STACK_CARDPUTER_ADV)
@@ -23,6 +27,27 @@
 
 extern ScanI2C::DeviceAddress cardkb_found;
 extern uint8_t kb_model;
+
+#if defined(T_DECK_PRO)
+// KB_INT falls when the TCA8418 queues a key event; the poll is only a fallback for an edge that never came
+static constexpr uint32_t TCA_FALLBACK_POLL_MS = 1000;
+static KbI2cBase *tcaInterruptThread = nullptr;
+static uint32_t lastTcaReadMs = 0;
+static bool tcaRecheck = false; // INT_STAT showed new events right after the last drain
+
+static void IRAM_ATTR tcaKeyboardInterrupt()
+{
+    if (tcaInterruptThread) {
+        tcaInterruptThread->setIntervalFromNow(0);
+        // The main loop may already be asleep until its next scheduled thread: wake it, or the key waits for that
+        BaseType_t higherWake = 0;
+        concurrency::mainDelay.interruptFromISR(&higherWake);
+        runASAP = true;
+    }
+}
+#endif
+
+static constexpr uint32_t KEYBOARD_LIGHT_TYPING_MS = 3000;
 
 KbI2cBase::KbI2cBase(const char *name)
     : concurrency::OSThread(name),
@@ -110,6 +135,14 @@ int32_t KbI2cBase::runOnce()
         default:
             i2cBus = 0;
         }
+#if defined(T_DECK_PRO)
+        if (i2cBus && cardkb_found.address == TCA8418_KB_ADDR) {
+            tcaInterruptThread = this;
+            attachInterrupt(digitalPinToInterrupt(KB_INT), tcaKeyboardInterrupt, FALLING);
+            lsObserver.observe(&notifyLightSleep);
+            lsEndObserver.observe(&notifyLightSleepEnd);
+        }
+#endif
     }
 
     switch (kb_model) {
@@ -117,6 +150,19 @@ int32_t KbI2cBase::runOnce()
         int keyCount = Q10keyboard.keyCount();
         while (keyCount--) {
             const BBQ10Keyboard::KeyEvent key = Q10keyboard.keyEvent();
+            if (key.key == 0x08 && key.state == BBQ10Keyboard::StatePress)
+                q10SkipBackspaceRelease = false; // a new press starts clean, in case the last release was lost
+            else if (key.key == 0x08 && key.state == BBQ10Keyboard::StateLongPress)
+                q10Backspace.press();
+            else if (key.key != 0x08 && key.state == BBQ10Keyboard::StatePress)
+                q10SkipBackspaceRelease |= q10Backspace.release(); // another key ends the hold, in case its release was lost
+            // A hold that repeated has already deleted words: its release must not delete a character as well
+            if (key.key == 0x08 && key.state == BBQ10Keyboard::StateRelease) {
+                const bool skip = q10Backspace.release() || q10SkipBackspaceRelease;
+                q10SkipBackspaceRelease = false;
+                if (skip)
+                    continue;
+            }
             if ((key.key != 0x00) && (key.state == BBQ10Keyboard::StateRelease)) {
                 InputEvent e = {};
                 e.inputEvent = INPUT_BROKER_NONE;
@@ -208,9 +254,14 @@ int32_t KbI2cBase::runOnce()
 
                 if (e.inputEvent != INPUT_BROKER_NONE) {
                     this->notifyObservers(&e);
+                    if (key.key != 0x13) // SYM alone is a modifier, not typing
+                        keyboardLightTyped();
                 }
             }
         }
+        // After the drain: a release or another key read just now ends the hold before it repeats
+        if (q10Backspace.due())
+            notifyDeleteWord();
         break;
     }
     case 0x37: { // MPR121
@@ -277,9 +328,15 @@ int32_t KbI2cBase::runOnce()
         break;
     }
     case 0x84: { // Adafruit TCA8418
-#if defined(T_DECK_PRO) && defined(MESHTASTIC_INCLUDE_INKHUD)
-        if (::digitalRead(KB_INT) == HIGH && !TCAKeyboard->hasEvent())
+        TCAKeyboard->repeatHeldKey();
+#if defined(T_DECK_PRO)
+        // KB_INT high with nothing queued means no key; the fallback poll reads the FIFO anyway, in case an edge was missed
+        const bool recheck = tcaRecheck;
+        tcaRecheck = false;
+        if (!recheck && ::digitalRead(KB_INT) == HIGH && !TCAKeyboard->hasEvent() &&
+            !Throttle::hasElapsed(lastTcaReadMs, TCA_FALLBACK_POLL_MS))
             break;
+        lastTcaReadMs = millis();
 #endif
         TCAKeyboard->trigger();
         InputEvent e = {};
@@ -317,6 +374,10 @@ int32_t KbI2cBase::runOnce()
                 e.inputEvent = INPUT_BROKER_BACK;
                 e.kbchar = 0x08;
                 break;
+            case TCA8418KeyboardBase::DELETE_WORD:
+                e.inputEvent = INPUT_BROKER_ANYKEY;
+                e.kbchar = INPUT_BROKER_MSG_DELETE_WORD;
+                break;
             case TCA8418KeyboardBase::SELECT:
                 e.inputEvent = INPUT_BROKER_SELECT;
                 e.kbchar = 0x00;
@@ -345,8 +406,8 @@ int32_t KbI2cBase::runOnce()
 #if defined(T_DECK_PRO) && defined(MESHTASTIC_INCLUDE_INKHUD)
                 e.inputEvent = INPUT_BROKER_ALT_PRESS;
 #else
-                e.inputEvent = INPUT_BROKER_ANYKEY;
-                e.kbchar = INPUT_BROKER_MSG_BLUETOOTH_TOGGLE;
+                keyboardLightShortcut();
+                e.inputEvent = INPUT_BROKER_NONE;
 #endif
                 break;
             case TCA8418KeyboardBase::TAB:
@@ -386,10 +447,17 @@ int32_t KbI2cBase::runOnce()
             if (e.inputEvent != INPUT_BROKER_NONE) {
                 // LOG_DEBUG("TCA8418 Notifying: %i Char: %c", e.inputEvent, e.kbchar);
                 this->notifyObservers(&e);
+                keyboardLightTyped();
             }
             TCAKeyboard->trigger();
         }
+        // The chip keeps KB_INT low until its FIFO is empty, so this must follow the drain; a key that lands meanwhile
+        // leaves the line low, and the 20 ms poll below picks it up
         TCAKeyboard->clearInt();
+#if defined(T_DECK_PRO)
+        // Per the datasheet, read INT_STAT again after clearing: events may have come in during the drain
+        tcaRecheck = TCAKeyboard->keyEventPending();
+#endif
         break;
     }
     case 0x02: {
@@ -647,9 +715,9 @@ int32_t KbI2cBase::runOnce()
             e.inputEvent = INPUT_BROKER_BACK;
             e.kbchar = 0;
             break;
-        case 0x89: // Del (long press)
+        case 0x89: // Del (long press): the editor deletes a word, anything else still sees Back
             e.inputEvent = INPUT_BROKER_BACK;
-            e.kbchar = 0;
+            e.kbchar = INPUT_BROKER_MSG_DELETE_WORD;
             break;
         case 0x88: // Invalid key value
             e.inputEvent = INPUT_BROKER_ANYKEY;
@@ -668,6 +736,7 @@ int32_t KbI2cBase::runOnce()
         if (e.inputEvent != INPUT_BROKER_NONE) {
             // LOG_DEBUG("STC8H companion-MCU keypad key event: 0x%02x", c);
             this->notifyObservers(&e);
+            keyboardLightTyped();
         }
 
         break;
@@ -676,18 +745,169 @@ int32_t KbI2cBase::runOnce()
     default:
         LOG_WARN("Unknown kb_model 0x%02x", kb_model);
     }
-#if defined(T_DECK_PRO) && defined(MESHTASTIC_INCLUDE_INKHUD)
-    return 20; // Drain the ten-event FIFO before fast typing can overflow it.
-#elif defined(MESHTASTIC_INCLUDE_INKHUD)
-    return 100; // CardKB hands out one key per read, so 300 ms makes typing crawl
+    // A running keyboard-light countdown ends on time, not at the next poll; a held key raises no interrupt, so its
+    // repeats need a wake of their own
+    const uint32_t dueMs = std::min({updateKeyboardLight(), TCAKeyboard->heldKeyDueMs(), q10Backspace.dueInMs()});
+#if defined(T_DECK_PRO)
+    // KB_INT wakes the thread for the onboard TCA8418 only; another keyboard (CardKB) keeps the plain poll below
+    if (tcaInterruptThread == this) {
+        // Keep draining while the chip still holds keys, otherwise only the fallback poll
+        if (tcaRecheck)
+            return 0;
+        // Set here, not returned: an edge during runOnce() sets 0 from the ISR, which a returned value would overwrite
+        const uint32_t idle = std::min(TCA_FALLBACK_POLL_MS, dueMs);
+        setIntervalFromNow(idle);
+        if (::digitalRead(KB_INT) == LOW)
+            setIntervalFromNow(std::min<uint32_t>(idle, 20));
+        return RUN_SAME;
+    }
+#endif
+#if defined(MESHTASTIC_INCLUDE_INKHUD)
+    return std::min<uint32_t>(100, dueMs); // CardKB hands out one key per read, so 300 ms makes typing crawl
 #else
-    return 300;
+    return std::min<uint32_t>(300, dueMs);
 #endif
 }
 
+void KbI2cBase::notifyDeleteWord()
+{
+    InputEvent e = {};
+    e.inputEvent = INPUT_BROKER_ANYKEY;
+    e.kbchar = INPUT_BROKER_MSG_DELETE_WORD;
+    e.source = this->_originName;
+    this->notifyObservers(&e);
+    keyboardLightTyped(); // a held Backspace sends nothing else until its release
+}
+
+#if defined(T_DECK_PRO)
+int KbI2cBase::beforeLightSleep(void *unused)
+{
+    detachInterrupt(digitalPinToInterrupt(KB_INT));
+    return 0;
+}
+
+int KbI2cBase::afterLightSleep(esp_sleep_wakeup_cause_t cause)
+{
+    attachInterrupt(digitalPinToInterrupt(KB_INT), tcaKeyboardInterrupt, FALLING);
+    setIntervalFromNow(0); // a key that woke the board fell before the ISR was back
+    return 0;
+}
+#endif
+
 void KbI2cBase::toggleBacklight(bool on)
 {
-#if defined(T_LORA_PAGER) || defined(T_DECK_PRO)
+#if defined(T_DECK_PRO) && defined(MESHTASTIC_INCLUDE_INKHUD)
     TCAKeyboard->setBacklight(on);
+#else
+    screenOn = on;
+    updateKeyboardLight();
 #endif
+}
+
+bool KbI2cBase::hasKeyboardLight() const
+{
+#ifdef MESHTASTIC_INCLUDE_INKHUD
+    return false; // InkHUD drives the T-Deck Pro's lights itself
+#else
+    if (!i2cBus)
+        return false;
+    switch (kb_model) {
+    case 0x11: // BB Q10
+        return true;
+#if defined(T_DECK_PRO) || defined(T_LORA_PAGER)
+    case 0x84: // the other TCA8418 keyboards have no light
+        return true;
+#endif
+#if defined(ELECROW_ThinkNode_M9) && defined(KB_LED)
+    case 0x12:
+        return true;
+#endif
+    default:
+        return false;
+    }
+#endif
+}
+
+void KbI2cBase::driveKeyboardLight(bool on)
+{
+    switch (kb_model) {
+    case 0x11:
+        Q10keyboard.setBacklight(on ? 1.0f : 0.0f);
+        break;
+    case 0x84:
+        TCAKeyboard->setBacklight(on);
+        break;
+#if defined(ELECROW_ThinkNode_M9)
+    case 0x12:
+        Stc8HKeyBoard.set_keyboard_blight(on);
+        break;
+#endif
+    default:
+        break;
+    }
+}
+
+// Only delivered keys count as typing: a modifier lighting it would make the Alt of Alt+B turn it straight off
+void KbI2cBase::keyboardLightTyped()
+{
+    if (uiconfig.keyboard_backlight != meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING || !hasKeyboardLight())
+        return;
+    typingLit = true;
+    lastTypingMs = millis();
+    updateKeyboardLight();
+}
+
+// Alt+B: switch between On and Off and save it; in WHILE_TYPING, light it as a key press would, or turn it off early.
+// In On, a light with brightness levels steps through them before turning off.
+void KbI2cBase::keyboardLightShortcut()
+{
+    if (!hasKeyboardLight())
+        return;
+    switch (uiconfig.keyboard_backlight) {
+    case meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING:
+        typingLit = !keyboardLit;
+        lastTypingMs = millis();
+        break;
+    case meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON:
+        if (keyboardLit && kb_model == 0x84 && TCAKeyboard->nextBacklightLevel()) {
+            driveKeyboardLight(true);
+            return;
+        }
+        uiconfig.keyboard_backlight = meshtastic_DeviceUIConfig_KeyboardBacklightMode_OFF;
+        nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
+        break;
+    default:
+        uiconfig.keyboard_backlight = meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON;
+        nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
+        break;
+    }
+    updateKeyboardLight();
+}
+
+uint32_t KbI2cBase::updateKeyboardLight()
+{
+    if (!hasKeyboardLight())
+        return UINT32_MAX;
+
+    bool lit = false;
+    uint32_t dueMs = UINT32_MAX;
+    switch (uiconfig.keyboard_backlight) {
+    case meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON:
+        lit = screenOn;
+        break;
+    case meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING:
+        if (typingLit && Throttle::hasElapsed(lastTypingMs, KEYBOARD_LIGHT_TYPING_MS))
+            typingLit = false;
+        lit = screenOn && typingLit;
+        if (typingLit)
+            dueMs = Throttle::remainingMs(lastTypingMs, KEYBOARD_LIGHT_TYPING_MS);
+        break;
+    default:
+        break;
+    }
+    if (lit != keyboardLit) {
+        driveKeyboardLight(lit);
+        keyboardLit = lit;
+    }
+    return dueMs;
 }
