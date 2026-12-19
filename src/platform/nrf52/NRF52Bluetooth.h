@@ -13,6 +13,9 @@ class NRF52Bluetooth : BluetoothApi
     void clearBonds();
     bool isConnected();
     int getRssi();
+    // The PIN the next pairing asks for, if known before it starts: a fixed PIN only, since in RANDOM_PIN mode
+    // the SoftDevice picks one per pairing. False otherwise, and before setup().
+    bool getPasskey(uint32_t *pin);
     void sendLog(const uint8_t *logMessage, size_t length);
 
   private:
