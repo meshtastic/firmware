@@ -860,12 +860,13 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
                           : p->encrypted.size + MESHTASTIC_HEADER_LENGTH;
     uint32_t packetAirtime = getPacketTime(numbytes + sizeof(PacketHeader));
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
-    // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
+    const auto timing = getRadioTiming();
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotTimeMsec +
-           PROCESSING_TIME_MSEC;
+    const auto contentionSlots = pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2));
+    // Both the original transmission and the ACK wait for the backend's minimum delay.
+    return 2 * (packetAirtime + timing.minDelayMsec) + contentionSlots * timing.slotMsec + timing.processingMsec;
 }
 
 /** The delay to use when we want to send something */
@@ -876,8 +877,8 @@ uint32_t RadioInterface::getTxDelayMsec()
     current channel utilization. */
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, pow_of_2(CWsize)) * slotTimeMsec;
+    const auto timing = getRadioTiming();
+    return timing.minDelayMsec + random(0, pow_of_2(CWsize)) * timing.slotMsec;
 }
 
 /** The CW size to use when calculating SNR_based delays */
@@ -896,8 +897,8 @@ uint8_t RadioInterface::getCWsize(float snr)
 uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
     uint8_t CWsize = getCWsize(snr);
-    // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax * slotTimeMsec) + pow_of_2(CWsize) * slotTimeMsec;
+    const auto timing = getRadioTiming();
+    return timing.minDelayMsec + (2 * CWmax + pow_of_2(CWsize)) * timing.slotMsec;
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -926,15 +927,16 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
     //  high SNR = large CW size (Long Delay)
     //  low SNR = small CW size (Short Delay)
     float snr = p->rx_snr;
-    uint32_t delay = 0;
+    const auto timing = getRadioTiming();
+    uint32_t delay = timing.minDelayMsec;
     uint8_t CWsize = getCWsize(snr);
     // LOG_DEBUG("rx_snr of %f so setting CWsize to:%d", snr, CWsize);
     if (shouldRebroadcastEarlyLikeRouter(p)) {
-        delay = random(0, 2 * CWsize) * slotTimeMsec;
+        delay += random(0, 2 * CWsize) * timing.slotMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
     } else {
-        // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(0, pow_of_2(CWsize)) * slotTimeMsec;
+        // offset the maximum delay for routers: (2 * CWmax * timing.slotMsec)
+        delay += (2 * CWmax * timing.slotMsec) + random(0, pow_of_2(CWsize)) * timing.slotMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 

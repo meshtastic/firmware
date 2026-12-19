@@ -122,6 +122,15 @@ class RadioInterface
     meshtastic_MeshPacket *sendingPacket = NULL; // The packet we are currently sending
     uint32_t lastTxStart = 0L;
 
+    struct RadioTiming {
+        uint32_t slotMsec;
+        uint32_t processingMsec; // Retry allowance in addition to airtime and contention
+        uint32_t minDelayMsec;   // Added once to each scheduled transmission
+    };
+
+    // Read per decision so a modem change takes effect without caching a second set of timings.
+    virtual RadioTiming getRadioTiming() const { return {slotTimeMsec, PROCESSING_TIME_MSEC, 0}; }
+
     uint32_t computeSlotTimeMsec();
 
     /** Time on air for totalPacketLen bytes at the current modem settings, for radios that can't ask RadioLib. */
@@ -363,7 +372,7 @@ class RadioInterface
      *
      * These parameters will be pull from the channelSettings global
      */
-    void applyModemConfig();
+    virtual void applyModemConfig();
 
     /// Return 0 if sleep is okay. A non-NULL argument means the radio is about to be powered
     /// down (deep sleep / shutdown), see doPreflightSleep()
