@@ -3,15 +3,17 @@
 //
 // The servers used to send Access-Control-Allow-Origin: * on the PhoneAPI, so any web page the operator
 // opened could drive the node as a local admin client and read its private key and channel PSKs back.
-// They now refuse a browser request whose Origin is neither the configured one
-// (NetworkConfig.web_allowed_origin, or the hosted client https://client.meshtastic.org when that is empty)
-// nor the node's own (scheme://<Host>). A request without an Origin header is not from a cross-site page
-// and stays allowed, so the phone apps, the CLI and curl are unaffected.
+// They now refuse a browser request whose Origin is not a hosted web client (https://*.meshtastic.org),
+// the one extra origin an operator may configure (NetworkConfig.web_allowed_origin, e.g. a self-hosted
+// client), or the node's own (scheme://<Host>). A request without an Origin header is not from a cross-site
+// page and stays allowed, so the phone apps, the CLI and curl are unaffected.
 //
 // What each group guards against if its assertions are deleted or relaxed:
 //   - no Origin: native clients locked out of the HTTP API.
-//   - default and replacement: the hosted client broken by default, or a set origin failing to lock it out.
-//   - exact match: a look-alike origin (prefix, suffix, other scheme or port) treated as the allowed one.
+//   - hosted clients: client., app., aether. and their snapshots broken, by default or once an operator
+//     configures a self-hosted client; or a look-alike of meshtastic.org (other scheme, port or domain) let in.
+//   - configured origin: a self-hosted client refused, or a look-alike of it (prefix, suffix, other scheme
+//     or port) treated as the allowed one.
 //   - own origin: the node's own web UI refused, or a non-web scheme or other port taken for it.
 //   - "null": a sandboxed frame or file: page let in by a setting that happens to read "null".
 //   - host: webHostAllowed() is what stops DNS rebinding, where a page on a name the attacker controls is
@@ -44,18 +46,44 @@ void test_request_without_origin_is_allowed()
     TEST_ASSERT_TRUE(webOriginAllowed(nullptr, nullptr));
 }
 
-void test_empty_setting_allows_only_the_hosted_client()
+static const char *const kHostedClients[] = {
+    "https://client.meshtastic.org",          "https://app.meshtastic.org",
+    "https://app-snapshot.meshtastic.org",    "https://aether.meshtastic.org",
+    "https://aether-snapshot.meshtastic.org", "HTTPS://App.Meshtastic.ORG",
+};
+
+void test_empty_setting_allows_the_hosted_clients()
 {
-    TEST_ASSERT_TRUE(webOriginAllowed(WEB_DEFAULT_ALLOWED_ORIGIN, "192.168.1.5"));
+    for (const char *origin : kHostedClients)
+        TEST_ASSERT_TRUE_MESSAGE(webOriginAllowed(origin, "192.168.1.5"), origin);
     TEST_ASSERT_FALSE(webOriginAllowed("https://evil.example", "192.168.1.5"));
 }
 
-void test_set_origin_replaces_the_hosted_client()
+void test_set_origin_adds_to_the_hosted_clients()
 {
     setAllowedOrigin("https://mesh.example.org");
     TEST_ASSERT_TRUE(webOriginAllowed("https://mesh.example.org", "192.168.1.5"));
-    TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed(WEB_DEFAULT_ALLOWED_ORIGIN, "192.168.1.5"),
-                              "a set origin must lock the hosted client out, not add to it");
+    for (const char *origin : kHostedClients)
+        TEST_ASSERT_TRUE_MESSAGE(webOriginAllowed(origin, "192.168.1.5"),
+                                 "a self-hosted client must not lock out the hosted ones");
+    TEST_ASSERT_FALSE(webOriginAllowed("https://other.example.org", "192.168.1.5"));
+}
+
+void test_only_hosted_clients_on_meshtastic_org_match()
+{
+    const char *const lookalikes[] = {
+        "http://app.meshtastic.org",               // other scheme
+        "https://app.meshtastic.org:8443",         // other port
+        "https://meshtastic.org",                  // the domain itself is not a web client
+        "https://evilmeshtastic.org",              // other domain ending the same way
+        "https://app.meshtastic.org.evil.example", // hosted origin as a prefix
+        "https://.meshtastic.org",                 // empty name
+        "https://app.meshtastic.org/",             // not an origin
+        "https://evil.example/.meshtastic.org",    // a path, not a host
+        "https://evil.example@app.meshtastic.org", // userinfo, never in an origin
+    };
+    for (const char *origin : lookalikes)
+        TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed(origin, "192.168.1.5"), origin);
 }
 
 void test_set_origin_ignores_case_and_a_trailing_slash()
@@ -64,14 +92,15 @@ void test_set_origin_ignores_case_and_a_trailing_slash()
     TEST_ASSERT_TRUE(webOriginAllowed("https://mesh.example.org", "192.168.1.5"));
 }
 
-void test_only_the_exact_origin_matches()
+void test_only_the_exact_configured_origin_matches()
 {
+    setAllowedOrigin("https://mesh.example.org");
     const char *const lookalikes[] = {
-        "https://client.meshtastic.org.evil.example", // allowed origin as a prefix
-        "https://client.meshtastic.or",               // allowed origin minus its last character
-        "http://client.meshtastic.org",               // other scheme
-        "https://client.meshtastic.org:8443",         // other port
-        "https://evilclient.meshtastic.org",          // other host ending the same way
+        "https://mesh.example.org.evil.example", // configured origin as a prefix
+        "https://mesh.example.or",               // configured origin minus its last character
+        "http://mesh.example.org",               // other scheme
+        "https://mesh.example.org:8443",         // other port
+        "https://evilmesh.example.org",          // other host ending the same way
     };
     for (const char *origin : lookalikes)
         TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed(origin, "192.168.1.5"), origin);
@@ -100,9 +129,10 @@ void test_null_origin_is_never_allowed()
 void test_explicit_allowed_argument_is_used_as_given()
 {
     TEST_ASSERT_TRUE(webOriginAllowed("https://a.example", "192.168.1.5", "https://a.example"));
-    TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed(WEB_DEFAULT_ALLOWED_ORIGIN, "192.168.1.5", ""),
-                              "an empty allowed origin admits only the node's own pages");
-    TEST_ASSERT_FALSE(webOriginAllowed(WEB_DEFAULT_ALLOWED_ORIGIN, "192.168.1.5", nullptr));
+    TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed("https://a.example", "192.168.1.5", ""),
+                              "an empty allowed origin adds nothing to the hosted clients and the node's own pages");
+    TEST_ASSERT_FALSE(webOriginAllowed("https://a.example", "192.168.1.5", nullptr));
+    TEST_ASSERT_TRUE(webOriginAllowed("https://app.meshtastic.org", "192.168.1.5", nullptr));
 }
 
 void test_full_ipv6_origin_with_port_fits_the_setting()
@@ -161,10 +191,11 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_request_without_origin_is_allowed);
-    RUN_TEST(test_empty_setting_allows_only_the_hosted_client);
-    RUN_TEST(test_set_origin_replaces_the_hosted_client);
+    RUN_TEST(test_empty_setting_allows_the_hosted_clients);
+    RUN_TEST(test_set_origin_adds_to_the_hosted_clients);
+    RUN_TEST(test_only_hosted_clients_on_meshtastic_org_match);
     RUN_TEST(test_set_origin_ignores_case_and_a_trailing_slash);
-    RUN_TEST(test_only_the_exact_origin_matches);
+    RUN_TEST(test_only_the_exact_configured_origin_matches);
     RUN_TEST(test_own_origin_is_allowed_for_web_schemes);
     RUN_TEST(test_null_origin_is_never_allowed);
     RUN_TEST(test_explicit_allowed_argument_is_used_as_given);

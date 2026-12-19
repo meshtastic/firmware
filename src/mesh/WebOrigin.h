@@ -2,14 +2,15 @@
 
 #include <stddef.h>
 
-/// The browser origin the web API allows when NetworkConfig.web_allowed_origin is empty: the hosted web client.
-#define WEB_DEFAULT_ALLOWED_ORIGIN "https://client.meshtastic.org"
+/// The hosted web clients are always allowed: https://<name>.meshtastic.org on the default port.
+#define WEB_HOSTED_ORIGIN_DOMAIN ".meshtastic.org"
 
 /// Whether a request with this Origin and Host header may use the web API. No Origin means no cross-site page sent it.
-/// Otherwise the origin must be `allowed` (case-insensitive, a trailing '/' ignored) or the node's own: scheme://<Host>.
+/// Otherwise the origin must be a hosted web client, `allowed` (case-insensitive, a trailing '/' ignored), or the
+/// node's own: scheme://<Host>.
 bool webOriginAllowed(const char *origin, const char *host, const char *allowed);
 
-/// webOriginAllowed() against config.network.web_allowed_origin, or WEB_DEFAULT_ALLOWED_ORIGIN when that is empty.
+/// webOriginAllowed() with config.network.web_allowed_origin as the one extra origin.
 bool webOriginAllowed(const char *origin, const char *host);
 
 /// Whether a Host header names this node: an IP literal, "localhost", or one of ownNames, each also with ".local".

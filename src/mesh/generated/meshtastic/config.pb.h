@@ -585,8 +585,8 @@ typedef struct _meshtastic_Config_NetworkConfig {
     uint32_t enabled_protocols;
     /* Enable/Disable ipv6 support */
     bool ipv6_enabled;
-    /* The one browser origin, as scheme://host[:port], allowed to use the web API from another site.
- Empty allows https://client.meshtastic.org. The node's own web pages are always allowed. */
+    /* One more browser origin, as scheme://host[:port], allowed to use the web API from another site, such as a
+ self-hosted web client. The node's own web pages and the https://<name>.meshtastic.org web clients are always allowed. */
     char web_allowed_origin[65];
 } meshtastic_Config_NetworkConfig;
 

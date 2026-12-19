@@ -37,6 +37,25 @@ static bool isOwnOrigin(const char *origin, const char *host)
     return webScheme && strcasecmp(authority, host) == 0;
 }
 
+// https://<label>[.<label>...].meshtastic.org with no port: the hosted web clients (client., app., aether. ...).
+static bool isHostedClientOrigin(const char *origin)
+{
+    static const char scheme[] = "https://";
+    if (strncasecmp(origin, scheme, sizeof(scheme) - 1) != 0)
+        return false;
+    const char *name = origin + sizeof(scheme) - 1;
+    const size_t nameLen = strlen(name), domainLen = strlen(WEB_HOSTED_ORIGIN_DOMAIN);
+    if (nameLen <= domainLen || strcasecmp(name + nameLen - domainLen, WEB_HOSTED_ORIGIN_DOMAIN) != 0)
+        return false;
+    const size_t labelsLen = nameLen - domainLen;
+    if (name[0] == '.' || name[labelsLen - 1] == '.')
+        return false;
+    for (size_t i = 0; i < labelsLen; i++)
+        if (!isalnum((unsigned char)name[i]) && name[i] != '-' && name[i] != '.')
+            return false;
+    return true;
+}
+
 bool webOriginAllowed(const char *origin, const char *host, const char *allowed)
 {
     if (!origin || !*origin)
@@ -44,13 +63,12 @@ bool webOriginAllowed(const char *origin, const char *host, const char *allowed)
     // A sandboxed frame or file: page sends the literal origin "null", which no setting may match.
     if (strcmp(origin, "null") == 0)
         return false;
-    return isOwnOrigin(origin, host) || (allowed && sameOrigin(origin, allowed));
+    return isOwnOrigin(origin, host) || isHostedClientOrigin(origin) || (allowed && sameOrigin(origin, allowed));
 }
 
 bool webOriginAllowed(const char *origin, const char *host)
 {
-    const char *configured = config.network.web_allowed_origin;
-    return webOriginAllowed(origin, host, *configured ? configured : WEB_DEFAULT_ALLOWED_ORIGIN);
+    return webOriginAllowed(origin, host, config.network.web_allowed_origin);
 }
 
 // Dotted-quad IPv4, each part 0-255.
