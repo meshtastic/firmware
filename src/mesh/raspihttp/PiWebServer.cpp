@@ -246,14 +246,14 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
  * Trigger : WebGui(SAVE)->WebServcice->phoneApi
  */
 // Refuses a page from an origin this node does not allow, before any endpoint (the WebSocket upgrade included) runs.
-// user_data is the instance's scheme, so a page on http://<node> cannot drive the HTTPS API (or the reverse).
+// user_data is the instance's scheme, so a page on http://<node> cannot drive the HTTPS API.
 static int callbackOriginGate(const struct _u_request *req, struct _u_response *res, void *user_data)
 {
     const char *origin = u_map_get_case(req->map_header, "Origin");
     const char *host = u_map_get_case(req->map_header, "Host");
     // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
     // IGNORE, not CONTINUE, leaves callback_position at 0, which callback_static_file needs to serve a file.
-    if (webHostAllowed(host) && webOriginAllowed(origin, host, static_cast<const char *>(user_data)))
+    if (webHostAllowed(host) && webOriginAllowed(origin, host, strcmp(static_cast<const char *>(user_data), "https") == 0))
         return U_CALLBACK_IGNORE;
     LOG_WARN("Web request for host %.64s from origin %.64s refused", host ? host : "", origin ? origin : "");
     ulfius_set_string_body_response(res, 403, "origin not allowed");

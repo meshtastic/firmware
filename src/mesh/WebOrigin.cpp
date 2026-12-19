@@ -22,8 +22,8 @@ static bool sameOrigin(const char *origin, const char *configured)
     return len > 0 && strlen(origin) == len && strncasecmp(origin, configured, len) == 0;
 }
 
-// The node's own pages: the origin's authority is the Host the request was sent to, over ownScheme if given.
-static bool isOwnOrigin(const char *origin, const char *host, const char *ownScheme)
+// The node's own pages: the origin's authority is the Host the request was sent to, over https if it came over TLS.
+static bool isOwnOrigin(const char *origin, const char *host, bool overTls)
 {
     if (!host || !*host)
         return false;
@@ -32,11 +32,9 @@ static bool isOwnOrigin(const char *origin, const char *host, const char *ownSch
         return false;
     authority += 3;
     const size_t schemeLen = authority - origin;
-    const bool webScheme =
-        (schemeLen == 7 && strncasecmp(origin, "http://", 7) == 0) || (schemeLen == 8 && strncasecmp(origin, "https://", 8) == 0);
-    if (ownScheme && (schemeLen != strlen(ownScheme) + 3 || strncasecmp(origin, ownScheme, schemeLen - 3) != 0))
-        return false;
-    return webScheme && strcasecmp(authority, host) == 0;
+    const bool https = schemeLen == 8 && strncasecmp(origin, "https://", 8) == 0;
+    const bool http = schemeLen == 7 && strncasecmp(origin, "http://", 7) == 0;
+    return (https || (http && !overTls)) && strcasecmp(authority, host) == 0;
 }
 
 // https://<label>[.<label>...].meshtastic.org with no port: the hosted web clients (client., app., aether. ...).
@@ -58,19 +56,19 @@ static bool isHostedClientOrigin(const char *origin)
     return true;
 }
 
-bool webOriginAllowed(const char *origin, const char *host, const char *allowed, const char *ownScheme)
+bool webOriginAllowed(const char *origin, const char *host, const char *allowed, bool overTls)
 {
     if (!origin || !*origin)
         return true;
     // A sandboxed frame or file: page sends the literal origin "null", which no setting may match.
     if (strcmp(origin, "null") == 0)
         return false;
-    return isOwnOrigin(origin, host, ownScheme) || isHostedClientOrigin(origin) || (allowed && sameOrigin(origin, allowed));
+    return isOwnOrigin(origin, host, overTls) || isHostedClientOrigin(origin) || (allowed && sameOrigin(origin, allowed));
 }
 
-bool webOriginAllowed(const char *origin, const char *host, const char *ownScheme)
+bool webOriginAllowed(const char *origin, const char *host, bool overTls)
 {
-    return webOriginAllowed(origin, host, config.network.web_allowed_origin, ownScheme);
+    return webOriginAllowed(origin, host, config.network.web_allowed_origin, overTls);
 }
 
 // Dotted-quad IPv4, each part 0-255.
