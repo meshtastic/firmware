@@ -117,6 +117,7 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
         uint8_t moduleConfigType;   // for get_module_config_request: which ModuleConfigType we asked
         uint8_t key[32];            // pinned destination key when the request goes out over PKC
         bool keyValid;
+        ChannelIndex channel; // without a pinned key, the channel the request went out on, which the response must use
     };
     OutstandingAdminRequest outstandingAdminRequests[kOutstandingAdminRequests] = {};
 
