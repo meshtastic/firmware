@@ -1,0 +1,8 @@
+# CLEAN. The packaged config.yaml keeps Module: auto while config.d holds the WisBlock placement
+# with RAK13300 uncommented for IO extension slot 2. Expect spidev0.1 and no conflict with
+# config.yaml, since config.d overrides it.
+Lora:
+  Module: auto
+General:
+  AvailableDirectory: ../../../../../bin/config.d/
+  ConfigDirectory: ./config.d/

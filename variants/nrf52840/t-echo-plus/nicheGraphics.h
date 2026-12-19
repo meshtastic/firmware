@@ -2,7 +2,7 @@
 
 #include "configuration.h"
 
-#ifdef MESHTASTIC_INCLUDE_NICHE_GRAPHICS
+#ifdef MESHTASTIC_INCLUDE_INKHUD
 
 #include "graphics/niche/Drivers/Backlight/LatchingBacklight.h"
 #include "graphics/niche/Drivers/EInk/GDEY0154D67.h"
@@ -29,9 +29,9 @@ void setupNicheGraphics()
     InkHUD::InkHUD *inkhud = InkHUD::InkHUD::getInstance();
     inkhud->setDriver(driver);
     inkhud->setDisplayResilience(20, 1.5);
-    InkHUD::Applet::fontLarge = FREESANS_12PT_WIN1252;
-    InkHUD::Applet::fontMedium = FREESANS_9PT_WIN1252;
-    InkHUD::Applet::fontSmall = FREESANS_6PT_WIN1252;
+    InkHUD::Applet::fontLarge = FREESANS_12PT;
+    InkHUD::Applet::fontMedium = FREESANS_9PT;
+    InkHUD::Applet::fontSmall = FREESANS_6PT;
     inkhud->persistence->settings.userTiles.maxCount = 2;
     inkhud->persistence->settings.rotation = 3;
     inkhud->persistence->settings.optionalFeatures.batteryIcon = true;
@@ -69,6 +69,28 @@ void setupNicheGraphics()
     buttons->setHandlerShortPress(1, [backlight]() { backlight->off(); });
 
     buttons->start();
+}
+
+#elif defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS)
+
+#include "graphics/BaseUIEInkDisplay.h"
+#include "graphics/eink/Panels/GDEY0154D67.h"
+
+class TEchoPlusPanel : public NicheGraphics::Panels::GDEY0154D67
+{
+  public:
+    uint8_t rotation() const override { return 3; }
+};
+
+void setupNicheGraphics() {}
+
+NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI()
+{
+    TEchoPlusPanel panel; // SPI1 and the PIN_EINK_* pins from variant.h
+    auto *display = new NicheGraphics::BaseUIEInkDisplay(panel.create(), panel.rotation());
+    // The same limit as InkHUD on this board
+    display->setDisplayResilience(20);
+    return display;
 }
 
 #endif

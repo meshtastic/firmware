@@ -87,9 +87,9 @@ int32_t HealthTelemetryModule::runOnce()
             if (transmitHistory)
                 transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_HEALTH_TELEMETRY);
         } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
-                   (service->isToPhoneQueueEmpty())) {
+                   (service->hasToPhoneRoomForTelemetry())) {
             // Just send to phone when it's not our time to send to mesh yet
-            // Only send while queue is empty (phone assumed connected)
+            // Only while the to-phone queue has room (a client is draining it)
             sendTelemetry(NODENUM_BROADCAST, true);
             lastSentToPhone = Time::skipZero(Time::getMillis());
         }

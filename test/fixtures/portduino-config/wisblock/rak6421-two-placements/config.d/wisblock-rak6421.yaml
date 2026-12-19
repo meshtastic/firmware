@@ -1,0 +1,5 @@
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot2: RAK13300

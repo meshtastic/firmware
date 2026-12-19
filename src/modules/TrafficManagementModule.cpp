@@ -34,15 +34,18 @@ namespace
 
 constexpr uint32_t kMaintenanceIntervalMs = 60 * 1000UL; // Cache cleanup interval
 
+#if MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
 // NodeInfo direct response: role-enforced hop ceilings (respond when hopsAway <= threshold);
-// config can only tighten them. nodeinfo_direct_response must also be enabled.
-constexpr uint32_t kRouterDefaultMaxHops = 3; // Routers: max 3 hops (can set lower via config)
+// config can only tighten them, and a non-zero nodeinfo_direct_response_max_hops turns the feature on.
+constexpr uint32_t kRouterDefaultMaxHops = 1; // Routers: one hop out (can set lower via config)
 constexpr uint32_t kClientDefaultMaxHops = 0; // Clients: direct only (cannot increase)
 
 // Staleness window: never spoof a reply for a node not actually heard within it, or a cached
 // entry would be served indefinitely for a long-gone node while the genuine request is
 // suppressed. The cache path enforces the same 6 h in ticks (kNodeInfoMaxServeAgeTicks, header).
 constexpr uint32_t kNodeInfoMaxServeAgeSecs = 6UL * 60UL * 60UL; // 6 h (NodeDB fallback path)
+
+#endif // MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
 
 /// Convert seconds to milliseconds with overflow protection.
 uint32_t secsToMs(uint32_t secs)
@@ -1069,14 +1072,14 @@ uint8_t TrafficManagementModule::computePositionFingerprint(int32_t lat_truncate
 
 /// Runs BEFORE RoutingModule in callModules(): STOP fully consumes the packet (no rebroadcast),
 /// ignoreRequest suppresses the default NAK for want_response packets, and exhaustRequested
-/// (set by alterReceived) makes perhapsRebroadcast() force hop_limit=0 on the relayed copy.
+/// makes perhapsRebroadcast() force hop_limit=0 on the relayed copy.
 ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
     if (!moduleConfig.has_traffic_management)
         return ProcessMessage::CONTINUE;
 
     ignoreRequest = false;
-    exhaustRequested = false; // Reset per-packet; may be set by alterReceived() below
+    exhaustRequested = false; // Reset per-packet
     exhaustRequestedFrom = 0;
     exhaustRequestedId = 0;
     incrementStat(&stats.packets_inspected);
@@ -1102,11 +1105,12 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
         return ProcessMessage::CONTINUE;
     }
 
-    // A known signer's NodeInfo arriving unsigned is unauthenticated and must not drive any
-    // cache or identity write below. isKnownXeddsaSigner covers the warm tier too - a forged
-    // unsigned NodeInfo carrying a warm-evicted signer's real (public!) key passes the key pin.
+    // An unsigned NodeInfo NodeDB would refuse must not drive any cache or identity write below
+    // either. The signer check covers the warm tier too - a forged unsigned NodeInfo carrying a
+    // warm-evicted signer's real (public!) key passes the key pin.
     const bool isNodeInfo = mp.decoded.portnum == meshtastic_PortNum_NODEINFO_APP;
-    const bool unauthenticatedSigner = isNodeInfo && !mp.xeddsa_signed && nodeDB && nodeDB->isKnownXeddsaSigner(getFrom(&mp));
+    const bool unauthenticatedSigner =
+        isNodeInfo && nodeDB && nodeDB->refusesUnsignedIdentity(getFrom(&mp), mp.channel, mp.xeddsa_signed);
 
     // Learn NodeInfo payloads into the dedicated NodeInfo cache, and refresh the tier-3
     // role cache for any node we already track (keeps the dedup role exception current).
@@ -1115,17 +1119,21 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
         updateCachedRoleFromNodeInfo(mp);
     }
 
+#if MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
     // -------------------------------------------------------------------------
     // NodeInfo Direct Response
     // -------------------------------------------------------------------------
     // Answer a unicast NodeInfo request for a known node straight from cache: STOP keeps the
     // request from being rebroadcast, and the reply goes back to the requestor with hop_limit=0.
+    // A signed request is forwarded instead: its sender signs, so it may require a signed reply,
+    // and only the target holds the key to sign one.
 
     if (cfg.nodeinfo_direct_response_max_hops > 0 && mp.decoded.portnum == meshtastic_PortNum_NODEINFO_APP &&
-        mp.decoded.want_response && !isBroadcast(mp.to) && !isToUs(&mp) && !isFromUs(&mp)) {
+        mp.decoded.want_response && !isBroadcast(mp.to) && !isToUs(&mp) && !isFromUs(&mp) &&
+        mp.decoded.xeddsa_signature.size == 0) {
         if (shouldRespondToNodeInfo(&mp, true)) {
-            // Unicast NodeInfo is never signed, so a known signer's identity claim here is
-            // unauthenticated: don't overwrite its stored name. The cached response is unaffected.
+            // This request is unsigned, so a known signer's identity claim here is unauthenticated:
+            // don't overwrite its stored name. The cached response is unaffected.
             meshtastic_User requester = meshtastic_User_init_zero;
             if (!unauthenticatedSigner &&
                 pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, &meshtastic_User_msg, &requester)) {
@@ -1140,6 +1148,7 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
             return ProcessMessage::STOP; // Consumed - request will not be forwarded
         }
     }
+#endif // MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
 
     // -------------------------------------------------------------------------
     // Position Deduplication
@@ -1180,52 +1189,6 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
     }
 
     return ProcessMessage::CONTINUE;
-}
-
-void TrafficManagementModule::alterReceived(meshtastic_MeshPacket &mp)
-{
-    if (!moduleConfig.has_traffic_management)
-        return;
-
-    if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
-        return;
-
-    if (isFromUs(&mp))
-        return;
-
-    // exhaust_hop_telemetry / exhaust_hop_position / router_preserve_hops: shelved until the
-    // right heuristics are clearer; exhaustRequested stays false and rebroadcast is normal.
-
-    const bool isPosition = mp.decoded.portnum == meshtastic_PortNum_POSITION_APP;
-
-    // -------------------------------------------------------------------------
-    // Relayed Position Precision Clamp
-    // -------------------------------------------------------------------------
-    // Never forward more-precise coordinates than the channel is configured to carry
-    // (chanPrec==0 = sharing disabled on channel: skip). Ham mode is exempt; lost-and-found
-    // is not. Compile USERPREFS_TMM_APPLY_TO_PRIVATE_CHANNELS to extend to private channels.
-    if (!owner.is_licensed && isPosition && isBroadcast(mp.to)) {
-#ifdef USERPREFS_TMM_APPLY_TO_PRIVATE_CHANNELS
-        const bool shouldClamp = true;
-#else
-        const bool shouldClamp = channels.isWellKnownChannel(mp.channel);
-#endif
-        if (shouldClamp) {
-            const uint32_t chanPrec = getPositionPrecisionForChannel(mp.channel);
-            if (chanPrec > 0) {
-                meshtastic_Position pos = meshtastic_Position_init_default;
-                if (pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, &meshtastic_Position_msg, &pos)) {
-                    const uint32_t packetPrec = pos.precision_bits > 0 ? pos.precision_bits : 32u;
-                    if (packetPrec > chanPrec) {
-                        applyPositionPrecision(pos, chanPrec);
-                        mp.decoded.payload.size = pb_encode_to_bytes(mp.decoded.payload.bytes, sizeof(mp.decoded.payload.bytes),
-                                                                     &meshtastic_Position_msg, &pos);
-                        logAction("clamp", &mp, "precision");
-                    }
-                }
-            }
-        }
-    }
 }
 
 // =============================================================================
@@ -1363,9 +1326,13 @@ bool TrafficManagementModule::shouldDropPosition(const meshtastic_MeshPacket *p,
     const int32_t lat_truncated = truncateCoordinate(pos->latitude_i, precision);
     const int32_t lon_truncated = truncateCoordinate(pos->longitude_i, precision);
     const uint8_t fingerprint = computePositionFingerprint(lat_truncated, lon_truncated, precision);
-    // Drop gate uses the RAW configured interval: 0 means "dedup disabled". The 5 h default
+    // Drop gate uses the RAW configured interval: 0 means "dedup disabled". The 6 h default
     // is only for TTL sizing - feeding it here would silently defeat that contract.
     uint32_t minIntervalMs = secsToMs(moduleConfig.traffic_management.position_min_interval_secs);
+    // Sender floor must clear the tick-quantised receiver window, else stationary refreshes are pure airtime.
+    static_assert(default_position_stationary_broadcast_secs * 1000UL >=
+                      default_traffic_mgmt_position_min_interval_secs * 1000UL + kPosTimeTickMs,
+                  "stationary broadcast floor must exceed the position dedup window by one dedup tick");
 
     bool isNew = false;
     concurrency::LockGuard guard(&cacheLock);
@@ -1421,13 +1388,24 @@ bool TrafficManagementModule::shouldDropPosition(const meshtastic_MeshPacket *p,
 #endif
 }
 
+#if MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
 bool TrafficManagementModule::shouldRespondToNodeInfo(const meshtastic_MeshPacket *p, bool sendResponse)
 {
     // Caller already verified: nodeinfo_direct_response, portnum, want_response,
     // !isBroadcast, !isToUs, !isFromUs
 
-    if (!isMinHopsFromRequestor(p))
+    int8_t hopsAway = 0;
+    if (!isWithinMaxHopsOfRequestor(p, hopsAway))
         return false;
+
+    // A request that crossed a hop but names no relayer is anomalous: we cannot corroborate the
+    // path it took. Leave it for the genuine target rather than consume it on a guess.
+    // NO_RELAY_NODE is 0, so a relayer whose node number ends in 0x00 reads the same here.
+    if (hopsAway > 0 && p->relay_node == NO_RELAY_NODE) {
+        TM_LOG_DEBUG("NodeInfo request from 0x%08x is %d hops out with no relayer, not responding", getFrom(p),
+                     static_cast<int>(hopsAway));
+        return false;
+    }
 
     meshtastic_User cachedUser = meshtastic_User_init_zero;
     bool hasCachedUser = false;
@@ -1563,17 +1541,18 @@ bool TrafficManagementModule::shouldRespondToNodeInfo(const meshtastic_MeshPacke
                      static_cast<unsigned>(cachedSourceChannel), static_cast<unsigned>(p->channel));
     }
 
-    // Spoof the sender as the target node so the requestor sees a valid NodeInfo response.
-    // hop_limit=0 ensures this reply travels only one hop (direct to requestor).
+    // Spoof the sender as the target node so the requestor sees a valid NodeInfo response, and
+    // grant exactly the hops the request spent reaching us so the reply can get back.
     reply->from = p->to;
     reply->to = getFrom(p);
     reply->channel = p->channel;
     reply->decoded.request_id = p->id;
-    reply->hop_limit = 0;
-    // hop_start=0 is set explicitly because Router::send() only sets it for isFromUs(),
+    reply->hop_limit = (hopsAway > 0) ? static_cast<uint8_t>(hopsAway) : 0;
+    // hop_start is set explicitly because Router::send() only sets it for isFromUs(),
     // and our spoofed from means isFromUs() is false.
-    reply->hop_start = 0;
-    reply->next_hop = nodeDB->getLastByteOfNodeNum(getFrom(p));
+    reply->hop_start = reply->hop_limit;
+    // next_hop is deliberately left unset: NextHopRouter::sendWithNextHop() overwrites it from the
+    // NodeDB route (with staleness and unique-neighbour checks, else flooding) on the way out.
     reply->priority = meshtastic_MeshPacket_Priority_DEFAULT;
 
     service->sendToMesh(reply);
@@ -1632,9 +1611,9 @@ bool TrafficManagementModule::directResponseAllowed(NodeNum requester, NodeNum t
     return true;
 }
 
-bool TrafficManagementModule::isMinHopsFromRequestor(const meshtastic_MeshPacket *p) const
+bool TrafficManagementModule::isWithinMaxHopsOfRequestor(const meshtastic_MeshPacket *p, int8_t &hopsAway) const
 {
-    int8_t hopsAway = getHopsAway(*p, -1);
+    hopsAway = getHopsAway(*p, -1);
     if (hopsAway < 0)
         return false;
 
@@ -1656,6 +1635,7 @@ bool TrafficManagementModule::isMinHopsFromRequestor(const meshtastic_MeshPacket
                  isRouter, result ? "respond" : "skip");
     return result;
 }
+#endif // MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
 
 bool TrafficManagementModule::isRateLimited(NodeNum from, uint32_t nowMs)
 {

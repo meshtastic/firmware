@@ -75,10 +75,13 @@ class MeshModule
     static bool replyPortMatches(meshtastic_PortNum modulePort, const meshtastic_MeshPacket &mp);
 
     /** For use only by MeshService
+     * The packet is const: modules must not rewrite a packet, so a relay can forward it as received.
+     * TraceRouteModule::updateRoute() is the one exception, called by the Router before dispatch.
      */
-    static void callModules(meshtastic_MeshPacket &mp, RxSource src = RX_SRC_RADIO);
+    static void callModules(const meshtastic_MeshPacket &mp, RxSource src = RX_SRC_RADIO);
 
     static std::vector<MeshModule *> GetMeshModulesWithUIFrames(int startIndex);
+    static bool isLoaded(const char *moduleName);
     static void observeUIEvents(Observer<const UIFrameEvent *> *observer);
     static AdminMessageHandleResult handleAdminMessageForAllModules(const meshtastic_MeshPacket &mp,
                                                                     meshtastic_AdminMessage *request,
@@ -138,6 +141,9 @@ class MeshModule
      */
     static const meshtastic_MeshPacket *currentRequest;
 
+    /// Where currentRequest came from. Only meaningful while currentRequest points at the packet being handled.
+    static RxSource currentRequestSource;
+
     // We keep track of the number of modules that send a periodic broadcast to schedule them spaced out over time
     static uint8_t numPeriodicModules;
 
@@ -166,11 +172,6 @@ class MeshModule
     it
     */
     virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) { return ProcessMessage::CONTINUE; }
-
-    /** Called to change a particular incoming message
-        This allows the module to change the message before it is passed through the rest of the call-chain.
-    */
-    virtual void alterReceived(meshtastic_MeshPacket &mp) {}
 
     /** Messages can be received that have the want_response bit set.  If set, this callback will be invoked
      * so that subclasses can (optionally) send a response back to the original sender.
@@ -219,7 +220,7 @@ class MeshModule
     bool _requestingFocus = false;
     void requestFocus() { _requestingFocus = true; }
 #else
-    void requestFocus(){}; // No-op
+    void requestFocus() {}; // No-op
 #endif
 
   private:
