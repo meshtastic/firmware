@@ -1437,8 +1437,6 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     // resolves a secondary channel's key against the primary, so it must see the post-update primaryIndex;
     // running the clamp first could evaluate secondaries against the previous primary and skip the clamp/warning.
     channels.onConfigChanged(); // tell the radios about this change
-    // A channel proved under the old settings must be proved again.
-    nodeDB->forgetChannelProofs();
 
     // Persist the public-key precision clamp for all channels that may be affected (e.g. secondaries
     // that inherit a now-public primary key) and warn the client once if anything was coarsened.
