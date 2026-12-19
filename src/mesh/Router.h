@@ -24,6 +24,10 @@ bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p);
 bool coerceCoordinatePacketToPositionChannel(meshtastic_MeshPacket *p);
 bool willUsePki(const meshtastic_MeshPacket *p);
 
+/// The channel index an outgoing packet is encrypted with: a DM from us with channel 0 that is not marked
+/// pki_encrypted goes out on the channel its destination was last heard on.
+ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p);
+
 /// rx_time/has_rx_time for "now": a real epoch when the clock is trustworthy, else a
 /// Time::getUptimeSecs() placeholder with valid=false. Uptime seconds are monotonic, so
 /// reconciliation against a later epoch is exact at any age.
