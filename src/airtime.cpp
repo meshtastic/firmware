@@ -194,13 +194,26 @@ void AirTime::Windows::syncNow(const Held &held)
     // Fold one reading per crossed bucket, each before that bucket is cleared, so one delayed sync
     // lands where the same number of 10 s syncs would have. Bounded: clearing every slot empties it.
     const uint32_t steppedUtilPeriods = std::min<uint32_t>(elapsedUtilPeriods, CHANNEL_UTILIZATION_SLOTS);
+    // A radio report is judged fresh at each bucket's own boundary, not at the time of this sync.
     for (uint32_t i = 1; i <= steppedUtilPeriods; i++) {
-        foldChannelUtil(channelUtilizationPercentRaw(held), 1, held);
+        const uint32_t boundarySecs = ((oldSecSinceBoot / 10) + i) * 10;
+        foldChannelUtil(radioReportFreshAt(boundarySecs, held) ? radioChannelUtil : localChannelUtilizationPercent(held), 1,
+                        held);
         this->channelUtilization[((oldSecSinceBoot / 10) + i) % CHANNEL_UTILIZATION_SLOTS] = 0;
     }
     // Anything past a full window is elapsed time against an already-empty ring, so it folds as
-    // idle in closed form rather than looping over a sleep that may have lasted days.
-    foldChannelUtil(0.0f, elapsedUtilPeriods - steppedUtilPeriods, held);
+    // idle in closed form rather than looping over a sleep that may have lasted days - except the
+    // boundaries a radio report still covers, which fold that report.
+    const uint32_t tailPeriods = elapsedUtilPeriods - steppedUtilPeriods;
+    uint32_t reportedTail = 0;
+    if (hasRadioReport) {
+        // Boundaries k = steppedUtilPeriods+1.. lie at ((old/10)+k)*10; the report covers those up to its age limit.
+        const int64_t lastCovered =
+            (int64_t)((radioReportSecs + (uint64_t)RADIO_REPORT_MAX_AGE_SECS) / 10) - (int64_t)(oldSecSinceBoot / 10);
+        reportedTail = (uint32_t)std::max<int64_t>(0, std::min<int64_t>(lastCovered - steppedUtilPeriods, tailPeriods));
+    }
+    foldChannelUtil(radioChannelUtil, reportedTail, held);
+    foldChannelUtil(0.0f, tailPeriods - reportedTail, held);
 
     // TX utilization is a rolling 60-minute view used by duty-cycle checks.
     uint32_t elapsedUtilTXPeriods = (this->secSinceBoot / 60) - (oldSecSinceBoot / 60);
@@ -236,7 +249,22 @@ bool AirTime::Windows::airtimeReport(reportTypes reportType, uint32_t *out, size
     return true;
 }
 
-float AirTime::Windows::channelUtilizationPercentRaw(const Held &)
+bool AirTime::Windows::radioReportFreshAt(uint32_t secs, const Held &) const
+{
+    return hasRadioReport && secs - radioReportSecs <= RADIO_REPORT_MAX_AGE_SECS;
+}
+
+bool AirTime::Windows::radioReportFresh(const Held &held) const
+{
+    return radioReportFreshAt(secSinceBoot, held);
+}
+
+float AirTime::Windows::channelUtilizationPercentRaw(const Held &held)
+{
+    return radioReportFresh(held) ? radioChannelUtil : localChannelUtilizationPercent(held);
+}
+
+float AirTime::Windows::localChannelUtilizationPercent(const Held &)
 {
     const uint32_t sum = windowSum(this->channelUtilization, CHANNEL_UTILIZATION_PERIODS, CHANNEL_UTILIZATION_SLOTS,
                                    CHANUTIL_PERIOD_MS, this->secSinceBoot / 10, phaseMs(10));
@@ -287,8 +315,10 @@ float AirTime::Windows::smoothedChannelUtilizationPercent(const Held &held)
     return hasChannelUtilSample ? channelUtilAvg : channelUtilizationPercentRaw(held);
 }
 
-uint32_t AirTime::Windows::utilizationTXMsec(const Held &)
+uint32_t AirTime::Windows::utilizationTXMsec(const Held &held)
 {
+    if (radioReportFresh(held))
+        return (uint32_t)(radioTxUtil * (MS_IN_HOUR / 100.0f)); // the radio's own figure, as utilizationTXPercent() reports
     return windowSum(this->utilizationTX, MINUTES_IN_HOUR, TXUTIL_SLOTS, TXUTIL_PERIOD_MS, this->secSinceBoot / SECONDS_IN_MINUTE,
                      phaseMs(SECONDS_IN_MINUTE));
 }
@@ -297,6 +327,8 @@ float AirTime::Windows::utilizationTXPercent(const Held &held)
 {
     // Duty-cycle checks use this value, so keep it current even outside the periodic thread.
     syncNow(held);
+    if (radioReportFresh(held))
+        return radioTxUtil;
 
     return (float(utilizationTXMsec(held)) / float(MS_IN_HOUR)) * 100;
 }
@@ -445,6 +477,22 @@ bool AirTime::isRoutineBroadcastAllowed()
         return false;
     }
     return true;
+}
+
+void AirTime::reportRadioUtilization(float channelUtilPercent, float txUtilPercent)
+{
+    Held held(this);
+    w.syncNow(held);
+    w.hasRadioReport = true;
+    w.radioReportSecs = w.secSinceBoot;
+    w.radioChannelUtil = channelUtilPercent;
+    w.radioTxUtil = txUtilPercent;
+}
+
+void AirTime::clearRadioUtilization()
+{
+    Held held(this);
+    w.hasRadioReport = false;
 }
 
 bool AirTime::wouldExceedDutyCycle(uint32_t proposedMs, float dutyCycle)

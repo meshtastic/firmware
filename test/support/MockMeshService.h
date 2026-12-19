@@ -11,10 +11,12 @@ class MockMeshService : public MeshService
     void sendClientNotification(meshtastic_ClientNotification *n) override
     {
         notificationCount++;
+        lastType = n->type;
         strncpy(lastMessage, n->message, sizeof(lastMessage) - 1);
         releaseClientNotificationToPool(n);
     }
 
     uint32_t notificationCount = 0;
+    int lastType = 0;
     char lastMessage[sizeof(meshtastic_ClientNotification::message)] = {0};
 };

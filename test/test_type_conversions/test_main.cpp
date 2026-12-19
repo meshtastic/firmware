@@ -1,10 +1,20 @@
 // Tests for src/mesh/TypeConversions.cpp covering:
 //   - bitfield bit collapse on store + extraction round-trip
 //   - long_name / short_name truncation at the storage boundaries (wire User
-//     stays 40 wide for decoding legacy senders; NodeInfoLite stores 25 / 5)
+//     stays 40 wide for decoding legacy senders; NodeInfoLite stores 25 / 5),
+//     including dropping a multi-byte UTF-8 character cut by the 24-byte cap.
+//     Regression guarded: a valid emoji or accented character near the cap
+//     becoming trailing '?' bytes in the node list instead of being dropped.
 //   - wire-level decode acceptance of legacy 39-byte long_names
 //   - public_key / hw_model / role pass-through
 //   - thin vs bundled NodeInfo emission
+//   - altitude presence through PositionLite (ConvertToPositionLite / ConvertToPosition /
+//     ConvertToNodeInfo). PositionLite has no has_altitude, so every reader treats a stored 0
+//     as "no altitude". The store side therefore writes 0 only for an absent altitude and
+//     writes a real 0 m reading as 1 m. Regressions guarded: a sea-level node losing its
+//     altitude on reboot restore and in the phone's node list; and a stale value left in
+//     `altitude` after has_altitude was cleared (the GPS keeps its last reading) coming back
+//     as present.
 //
 // All exercised via the explicit-args overload of ConvertToNodeInfo so we don't
 // touch the global nodeDB pointer (which isn't initialized in this test env).
@@ -111,29 +121,30 @@ void test_long_name_round_trip_to_wire(void)
     TEST_ASSERT_EQUAL_STRING(in.long_name, out.long_name);
 }
 
-void test_long_name_truncated_utf8_boundary_sanitized(void)
+void test_long_name_truncated_utf8_boundary_drops_4byte_emoji(void)
 {
-    // Suffix the 24th byte with the start of a 4-byte emoji; truncation should
-    // leave the dangling bytes for sanitizeUtf8 to replace with '?'.
-    char input[40] = {0};
-    memset(input, 'a', 22);              // 22 ASCII
-    input[22] = static_cast<char>(0xF0); // emoji lead byte at position 22
-    input[23] = static_cast<char>(0x9F); // continuation
-    input[24] = static_cast<char>(0xA4); // continuation - past the cap
-    input[25] = static_cast<char>(0x96); // continuation - past the cap
-    input[26] = '\0';
+    // Issue example: 21 ASCII bytes then a 4-byte emoji straddling the 24-byte boundary
+    char input[40] = "OASIS Netrunner Fijo \xF0\x9F\x93\xA1";
     meshtastic_NodeInfoLite lite = meshtastic_NodeInfoLite_init_default;
     meshtastic_User u = makeUser(input, "u8");
     TypeConversions::CopyUserToNodeInfoLite(&lite, u);
-    // 24 bytes survive plus NUL. sanitizeUtf8 should have turned the dangling
-    // multi-byte head into '?' since its continuation bytes were chopped.
-    TEST_ASSERT_EQUAL_INT(24, (int)strlen(lite.long_name));
-    for (int i = 0; i < 22; ++i)
-        TEST_ASSERT_EQUAL_INT('a', lite.long_name[i]);
-    // The 4-byte sequence got truncated mid-codepoint; sanitizeUtf8 replaces
-    // any invalid lead/continuation byte with '?'.
-    TEST_ASSERT_EQUAL_INT('?', lite.long_name[22]);
-    TEST_ASSERT_EQUAL_INT('?', lite.long_name[23]);
+    TEST_ASSERT_EQUAL_INT(21, (int)strlen(lite.long_name));
+    TEST_ASSERT_EQUAL_STRING("OASIS Netrunner Fijo ", lite.long_name);
+}
+
+void test_long_name_truncated_utf8_boundary_drops_2byte_character(void)
+{
+    // 23 ASCII then C3 A9 (é) straddling the 24-byte boundary
+    char input[40] = {0};
+    memset(input, 'a', 23);
+    input[23] = static_cast<char>(0xC3);
+    input[24] = static_cast<char>(0xA9);
+    input[25] = '\0';
+    meshtastic_NodeInfoLite lite = meshtastic_NodeInfoLite_init_default;
+    meshtastic_User u = makeUser(input, "u8");
+    TypeConversions::CopyUserToNodeInfoLite(&lite, u);
+    TEST_ASSERT_EQUAL_INT(23, (int)strlen(lite.long_name));
+    TEST_ASSERT_EQUAL_STRING("aaaaaaaaaaaaaaaaaaaaaaa", lite.long_name);
 }
 
 // ---------- wire decode width (decode-liberal, store-narrow) ------------------
@@ -415,6 +426,61 @@ void test_convert_to_node_info_user_only_when_has_user_bit_set(void)
     TEST_ASSERT_EQUAL_STRING("!00000001", info2.user.id);
 }
 
+// ---------- altitude presence through PositionLite ---------------------------
+
+static meshtastic_Position positionWithAltitude(bool present, int32_t altitude)
+{
+    meshtastic_Position p = meshtastic_Position_init_default;
+    p.latitude_i = 374200000;
+    p.longitude_i = -1221000000;
+    p.has_altitude = present;
+    p.altitude = altitude;
+    return p;
+}
+
+void test_position_lite_altitude_zero_reading_survives_round_trip(void)
+{
+    const meshtastic_PositionLite lite = TypeConversions::ConvertToPositionLite(positionWithAltitude(true, 0));
+    TEST_ASSERT_EQUAL_INT32(1, lite.altitude);
+
+    const meshtastic_Position restored = TypeConversions::ConvertToPosition(lite);
+    TEST_ASSERT_TRUE(restored.has_altitude);
+    TEST_ASSERT_EQUAL_INT32(1, restored.altitude);
+
+    meshtastic_NodeInfoLite node = meshtastic_NodeInfoLite_init_default;
+    node.num = 0xAA;
+    const meshtastic_NodeInfo info = TypeConversions::ConvertToNodeInfo(&node, &lite, nullptr);
+    TEST_ASSERT_TRUE(info.position.has_altitude);
+    TEST_ASSERT_EQUAL_INT32(1, info.position.altitude);
+}
+
+// The GPS clears has_altitude when the receiver stops reporting it but leaves its last reading in `altitude`.
+void test_position_lite_absent_altitude_stays_absent(void)
+{
+    const meshtastic_PositionLite lite = TypeConversions::ConvertToPositionLite(positionWithAltitude(false, 545));
+    TEST_ASSERT_EQUAL_INT32(0, lite.altitude);
+
+    const meshtastic_Position restored = TypeConversions::ConvertToPosition(lite);
+    TEST_ASSERT_FALSE(restored.has_altitude);
+
+    meshtastic_NodeInfoLite node = meshtastic_NodeInfoLite_init_default;
+    node.num = 0xAA;
+    const meshtastic_NodeInfo info = TypeConversions::ConvertToNodeInfo(&node, &lite, nullptr);
+    TEST_ASSERT_FALSE(info.position.has_altitude);
+}
+
+void test_position_lite_nonzero_altitude_passes_through(void)
+{
+    const int32_t altitudes[] = {545, 1, -1, -28};
+    for (int32_t altitude : altitudes) {
+        const meshtastic_PositionLite lite = TypeConversions::ConvertToPositionLite(positionWithAltitude(true, altitude));
+        TEST_ASSERT_EQUAL_INT32(altitude, lite.altitude);
+        const meshtastic_Position restored = TypeConversions::ConvertToPosition(lite);
+        TEST_ASSERT_TRUE(restored.has_altitude);
+        TEST_ASSERT_EQUAL_INT32(altitude, restored.altitude);
+    }
+}
+
 // Regression for UnitConversions::displaySafeFloat: drop non-finite values and clamp magnitude so a
 // crafted telemetry float can't overflow Arduino String(float)'s fixed char[33].
 static void test_displaySafeFloat_bounds_and_finiteness()
@@ -486,7 +552,8 @@ void setup()
     RUN_TEST(test_long_name_exact_24_fits);
     RUN_TEST(test_long_name_truncates_when_too_long);
     RUN_TEST(test_long_name_round_trip_to_wire);
-    RUN_TEST(test_long_name_truncated_utf8_boundary_sanitized);
+    RUN_TEST(test_long_name_truncated_utf8_boundary_drops_4byte_emoji);
+    RUN_TEST(test_long_name_truncated_utf8_boundary_drops_2byte_character);
     RUN_TEST(test_wire_decode_accepts_legacy_39_byte_long_name);
     RUN_TEST(test_wire_decode_rejects_name_beyond_wire_limit);
     RUN_TEST(test_short_name_passes_through);
@@ -506,6 +573,9 @@ void setup()
     RUN_TEST(test_convert_to_node_info_extracts_bitfield_bools);
     RUN_TEST(test_convert_to_node_info_extracts_bitfield_bools_none_set);
     RUN_TEST(test_convert_to_node_info_user_only_when_has_user_bit_set);
+    RUN_TEST(test_position_lite_altitude_zero_reading_survives_round_trip);
+    RUN_TEST(test_position_lite_absent_altitude_stays_absent);
+    RUN_TEST(test_position_lite_nonzero_altitude_passes_through);
     RUN_TEST(test_displaySafeFloat_bounds_and_finiteness);
     RUN_TEST(test_parseDecimalFloat_matches_strtof_for_plain_decimals);
     exit(UNITY_END());

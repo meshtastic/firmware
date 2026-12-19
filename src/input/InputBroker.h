@@ -4,12 +4,6 @@
 #include "concurrency/OSThread.h"
 #include "freertosinc.h"
 
-#ifdef InputBrokerDebug
-#define LOG_INPUT(...) LOG_DEBUG(__VA_ARGS__)
-#else
-#define LOG_INPUT(...)
-#endif
-
 enum input_broker_event {
     INPUT_BROKER_NONE = 0,
     INPUT_BROKER_SELECT = 10,
@@ -49,6 +43,7 @@ enum input_broker_event {
 #define INPUT_BROKER_MSG_BLUETOOTH_TOGGLE 0xAA
 #define INPUT_BROKER_MSG_TAB 0x09
 #define INPUT_BROKER_MSG_EMOTE_LIST 0x8F
+#define INPUT_BROKER_MSG_DELETE_WORD 0x17 // Ctrl+W: delete the word before the cursor
 
 // Which physical joystick/gamepad button produced an event, carried in InputEvent::kbchar
 // beside the action it is mapped to. Several buttons may share one action, so this is what
@@ -92,6 +87,32 @@ constexpr bool isJoyStartButton(unsigned char kbchar)
     return kbchar == joyButtonToKbchar(0x129) || kbchar == joyButtonToKbchar(0x13b);
 }
 
+#ifdef ARCH_PORTDUINO
+#include <string>
+// Translate a config.yaml action name (lowercase) into a broker event, for the gamepad drivers'
+// button maps. Returns INPUT_BROKER_NONE for unknown names so a typo simply leaves a button unmapped.
+inline input_broker_event inputBrokerEventFromAction(const std::string &action)
+{
+    if (action == "select")
+        return INPUT_BROKER_SELECT;
+    if (action == "cancel")
+        return INPUT_BROKER_CANCEL;
+    if (action == "back")
+        return INPUT_BROKER_BACK;
+    if (action == "up")
+        return INPUT_BROKER_UP;
+    if (action == "down")
+        return INPUT_BROKER_DOWN;
+    if (action == "left")
+        return INPUT_BROKER_LEFT;
+    if (action == "right")
+        return INPUT_BROKER_RIGHT;
+    if (action == "user" || action == "userpress")
+        return INPUT_BROKER_USER_PRESS;
+    return INPUT_BROKER_NONE;
+}
+#endif
+
 typedef struct _InputEvent {
     const char *source;
     input_broker_event inputEvent;
@@ -123,11 +144,15 @@ class InputBroker : public Observable<const InputEvent *>
     void processInputEventQueue();
 #endif
     void Init();
+    /// True if an input event arrived within the last ms
+    bool hadInputWithinMs(uint32_t ms) const;
 
   protected:
     int handleInputEvent(const InputEvent *event);
 
   private:
+    bool hasInput = false;
+    uint32_t lastInputMs = 0;
 #if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
     QueueHandle_t inputEventQueue;
     QueueHandle_t pollSoonQueue;
