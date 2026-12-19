@@ -87,6 +87,7 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
     preambleLength = 12; // 12 is the default for this chip, 32 does not RX at all
 
+    programmedTxPowerValid = false; // begin() resets the chip
     int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
     // \todo Display actual typename of the adapter, not just `SX128x`
     LOG_INFO("SX128x init result %d", res);
@@ -132,6 +133,7 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 #endif
 
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
         // to avoid the TCXO startup time on each TX/RX transition.
         const int16_t xoscRes = lora.setStandbyXOSC(true);
@@ -143,6 +145,18 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX128x re-init failed %s%d", radioLibErr, res);
     return res == RADIOLIB_ERR_NONE;
+}
+
+template <typename T> int8_t SX128xInterface<T>::clipChipOutputPower(int8_t targetDbm)
+{
+    int8_t clipped = targetDbm;
+    lora.checkOutputPower(targetDbm, &clipped);
+    return clipped;
+}
+
+template <typename T> int16_t SX128xInterface<T>::applyRuntimeTxPower(int8_t targetDbm)
+{
+    return lora.setOutputPower(targetDbm);
 }
 
 template <typename T> int16_t SX128xInterface<T>::programModemParams()
@@ -186,11 +200,12 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
 
     limitPower(SX128X_MAX_POWER);
 
-    err = lora.setOutputPower(power);
+    err = applyRuntimeTxPower(power);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128X setOutputPower(%d) %s%d", power, radioLibErr, err);
         return err;
     }
+    noteProgrammedTxPower(power);
 
     return RADIOLIB_ERR_NONE;
 }

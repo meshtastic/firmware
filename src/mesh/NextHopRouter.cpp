@@ -57,7 +57,15 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     // routing-isolated seen-set. Genuine originator (re)transmissions (hop_start == hop_limit) are
     // always relayed so reliable opaque unicast still propagates (mirrors FloodingRouter's isRepeated).
     const bool isOriginatorTx = p->hop_start > 0 && p->hop_start == p->hop_limit;
-    if (opaqueWasSeenRecently(getFrom(p), p->id) && !isOriginatorTx) {
+    bool wasDirect = false;
+    if (opaqueWasSeenRecently(getFrom(p), p->id, isOriginatorTx, &wasDirect) && !isOriginatorTx) {
+        if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE &&
+            p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA) {
+            if (wasDirect)
+                iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+            else
+                iface->clampToFillInWindow(getFrom(p), p->id, /*reducedPower=*/true);
+        }
         LOG_TRACE("Drop duplicate opaque relay from 0x%08x id 0x%08x", getFrom(p), p->id);
         return false;
     }
@@ -85,16 +93,30 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
 // ring; otherwise records it (round-robin eviction) and returns false. A separate table from
 // PacketHistory on purpose: opaque frames must never influence routing/ACK/next-hop. No timestamps -
 // a stale (from,id) can't false-match a later packet because ids are effectively random.
-bool NextHopRouter::opaqueWasSeenRecently(NodeNum from, PacketId id)
+bool NextHopRouter::opaqueWasSeenRecently(NodeNum from, PacketId id, bool isDirect, bool *wasDirectOut)
 {
     for (uint8_t i = 0; i < OPAQUE_SEEN_MAX; i++) {
-        if (opaqueSeen[i].sender == from && opaqueSeen[i].id == id)
+        if (opaqueSeen[i].sender == from && opaqueSeen[i].id == id) {
+            const uint32_t bit = 1UL << i;
+            if (isDirect)
+                opaqueHeardFromSenderMask |= bit;
+            if (wasDirectOut)
+                *wasDirectOut = (opaqueHeardFromSenderMask & bit) != 0;
             return true;
+        }
     }
     // Not seen: record it, overwriting the oldest-written slot (FIFO). Empty slots hold id 0, which a
     // real entry never has (relayOpaquePacket drops id 0), so they simply never match above.
-    opaqueSeen[opaqueSeenNext].sender = from;
-    opaqueSeen[opaqueSeenNext].id = id;
+    const uint8_t slot = opaqueSeenNext;
+    const uint32_t bit = 1UL << slot;
+    opaqueSeen[slot].sender = from;
+    opaqueSeen[slot].id = id;
+    if (isDirect)
+        opaqueHeardFromSenderMask |= bit;
+    else
+        opaqueHeardFromSenderMask &= ~bit;
+    if (wasDirectOut)
+        *wasDirectOut = isDirect;
     opaqueSeenNext = (uint8_t)((opaqueSeenNext + 1) % OPAQUE_SEEN_MAX);
     return false;
 }

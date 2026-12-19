@@ -14,15 +14,16 @@ class MeshPacketQueue
 
     /** Replace a lower priority package in the queue with 'mp' (provided there are lower pri packages). Return true if replaced.
      */
-    bool replaceLowerPriorityPacket(meshtastic_MeshPacket *mp);
+    bool replaceLowerPriorityPacket(meshtastic_MeshPacket *mp, meshtastic_MeshPacket **evicted = nullptr);
 
   public:
     explicit MeshPacketQueue(size_t _maxLen);
 
     /** enqueue a packet, return false if full
      * @param dropped Optional pointer to a bool that will be set to true if a packet was dropped
+     * @param evicted Optional out-pointer receiving any lower-priority packet evicted to make room (caller must release it)
      */
-    bool enqueue(meshtastic_MeshPacket *p, bool *dropped = nullptr);
+    bool enqueue(meshtastic_MeshPacket *p, bool *dropped = nullptr, meshtastic_MeshPacket **evicted = nullptr);
 
     /** return true if the queue is empty */
     bool empty();

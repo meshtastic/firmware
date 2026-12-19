@@ -67,11 +67,15 @@ void fixPriority(meshtastic_MeshPacket *p)
 }
 
 /** enqueue a packet, return false if full */
-bool MeshPacketQueue::enqueue(meshtastic_MeshPacket *p, bool *dropped)
+bool MeshPacketQueue::enqueue(meshtastic_MeshPacket *p, bool *dropped, meshtastic_MeshPacket **evicted)
 {
+    if (evicted) {
+        *evicted = nullptr;
+    }
+
     // no space - try to replace a lower priority packet in the queue
     if (queue.size() >= maxLen) {
-        bool replaced = replaceLowerPriorityPacket(p);
+        bool replaced = replaceLowerPriorityPacket(p, evicted);
         if (!replaced) {
             LOG_WARN("TX queue is full, and there is no lower-priority packet available to evict in favour of 0x%08x", p->id);
         }
@@ -151,11 +155,18 @@ bool MeshPacketQueue::find(const NodeNum from, const PacketId id)
  * Attempt to find a lower-priority packet in the queue and replace it with the provided one.
  * @return True if the replacement succeeded, false otherwise
  */
-bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
+bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p, meshtastic_MeshPacket **evicted)
 {
     if (queue.empty()) {
         return false; // No packets to replace
     }
+
+    auto releaseVictim = [&](meshtastic_MeshPacket *victim) {
+        if (evicted)
+            *evicted = victim;
+        else
+            packetPool.release(victim);
+    };
 
     const uint32_t now = Time::getMillis();
     auto *backPacket = queue.back();
@@ -193,7 +204,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
                      victim->id, dt, p->id);
         }
         queue.erase(overdueIt);
-        packetPool.release(victim);
+        releaseVictim(victim);
         enqueue(p);
         return true;
     }
@@ -204,7 +215,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
         LOG_WARN("Dropping late packet 0x%08x to make room in the TX queue for higher-priority packet 0x%08x", backPacket->id,
                  p->id);
         queue.pop_back();
-        packetPool.release(backPacket);
+        releaseVictim(backPacket);
         enqueue(p);
         return true;
     }
@@ -213,7 +224,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
     if (!backPacket->tx_after && backPacket->priority < p->priority) {
         LOG_WARN("Dropping packet 0x%08x to make room in the TX queue for higher-priority packet 0x%08x", backPacket->id, p->id);
         queue.pop_back();
-        packetPool.release(backPacket);
+        releaseVictim(backPacket);
         enqueue(p);
         return true;
     }
@@ -227,7 +238,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
             LOG_WARN("Dropping non-late packet 0x%08x to make room in the TX queue for higher-priority packet 0x%08x",
                      refPacket->id, p->id);
             queue.erase(it);
-            packetPool.release(refPacket);
+            releaseVictim(refPacket);
             enqueue(p);
             return true;
         }

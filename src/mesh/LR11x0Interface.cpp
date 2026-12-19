@@ -4,6 +4,7 @@
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include <algorithm>
 
 // A variant may define LR11X0_UPDATE_FIRMWARE_TO to a Semtech transceiver firmware version (e.g. 0x0402) to
 // bake that image in and update the radio on first boot. Every supported image is 61320 words, so this costs
@@ -20,7 +21,6 @@
 // Note: RadioLib ships lr1110_transceiver_0308.h but has no selector for it in LR11x0_firmware.h.
 #error "LR11X0_UPDATE_FIRMWARE_TO must be one of 0x0307, 0x0401, 0x0402"
 #endif
-#include <algorithm>
 #include <modules/LR11x0/LR11x0_firmware.h>
 
 namespace
@@ -229,11 +229,14 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     resolvedTcxoVoltage = attemptVoltage;
 
-    if (res == RADIOLIB_ERR_NONE && resolvedTcxoVoltage > 0) {
-        // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
-        // to avoid the TCXO startup time on each TX/RX transition.
-        const int16_t xoscRes = lora.setStandbyXOSC(true);
-        LOG_DEBUG("Keep TCXO on in standby, result: %d", xoscRes);
+    if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
+        if (resolvedTcxoVoltage > 0) {
+            // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
+            // to avoid the TCXO startup time on each TX/RX transition.
+            const int16_t xoscRes = lora.setStandbyXOSC(true);
+            LOG_DEBUG("Keep TCXO on in standby, result: %d", xoscRes);
+        }
     }
 
     // \todo Display actual typename of the adapter, not just `LR11x0`
@@ -252,8 +255,10 @@ template <typename T> bool LR11x0Interface<T>::init()
             if (upd == RADIOLIB_ERR_NONE) {
                 LOG_INFO("LR1110 firmware recovery OK, re-init radio");
                 res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
-                if (res == RADIOLIB_ERR_NONE)
+                if (res == RADIOLIB_ERR_NONE) {
                     resolvedTcxoVoltage = tcxoVoltage;
+                    noteProgrammedTxPower(power);
+                }
             } else {
                 LOG_ERROR("LR1110 firmware recovery FAILED %s%d - reboot to retry", radioLibErr, upd);
             }
@@ -356,6 +361,7 @@ template <typename T> bool LR11x0Interface<T>::init()
     }
 
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         boundBusyWait();
         startReceive(); // start receiving
     }
@@ -363,15 +369,33 @@ template <typename T> bool LR11x0Interface<T>::init()
     return res == RADIOLIB_ERR_NONE;
 }
 
-template <typename T> int16_t LR11x0Interface<T>::applyOutputPower()
+template <typename T> int8_t LR11x0Interface<T>::clipChipOutputPower(int8_t targetDbm)
+{
+    // LR1120::checkOutputPower() uses cached highFreq before setFrequency()/begin(), so derive bounds from getFreq()
+    if (wideLora() && (getFreq() > 1000.0f)) {
+        return std::clamp<int8_t>(targetDbm, -18, 13);
+    }
+#ifdef LR11X0_FORCE_HP_PA
+    return std::clamp<int8_t>(targetDbm, -9, 22);
+#else
+    return std::clamp<int8_t>(targetDbm, -17, 22);
+#endif
+}
+
+template <typename T> int16_t LR11x0Interface<T>::applyRuntimeTxPower(int8_t targetDbm)
 {
 #ifdef LR11X0_FORCE_HP_PA
     // The board reaches its sub-GHz antenna only through the high-power PA, but RadioLib picks the
     // low-power PA at 14 dBm and below. The high-power PA's lower limit is -9 dBm.
-    return lora.setOutputPower(power < -9 ? (int8_t)-9 : power, true);
+    return lora.setOutputPower(targetDbm < -9 ? (int8_t)-9 : targetDbm, true);
 #else
-    return lora.setOutputPower(power);
+    return lora.setOutputPower(targetDbm);
 #endif
+}
+
+template <typename T> int16_t LR11x0Interface<T>::applyOutputPower()
+{
+    return applyRuntimeTxPower(power);
 }
 
 template <typename T> int16_t LR11x0Interface<T>::programModemParams()
@@ -401,12 +425,6 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
-        limitPower(LR1120_MAX_POWER);
-    } else {
-        limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
-    }
-
     err = lora.setPreambleLength(preambleLength);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setPreambleLength(%u) %s%d", preambleLength, radioLibErr, err);
@@ -419,11 +437,18 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+        limitPower(LR1120_MAX_POWER);
+    } else {
+        limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
+    }
+
     err = applyOutputPower();
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setOutputPower(%d) %s%d", power, radioLibErr, err);
         return err;
     }
+    noteProgrammedTxPower(power);
 
     // Apply RX gain mode - valid in STDBY, matches resetAGC() pattern
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
@@ -444,8 +469,10 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
     }
 
     rxArmedContinuous = false; // begin() resets the chip
+    programmedTxPowerValid = false;
     int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, resolvedTcxoVoltage);
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         // begin() reset the delay to RadioLib's default
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
         res = lora.setCRC(2);

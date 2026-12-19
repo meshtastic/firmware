@@ -6,14 +6,13 @@
 // too early.
 
 #include "Channels.h"
+#include "Default.h"
 #include "DisplayFormatters.h"
 #include "LR20x0Band.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
-#include "NodeDB.h"
 #include "RadioInterface.h"
 #include "RadioLibInterface.h"
-#include "Router.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include "memory/MemAudit.h"
@@ -91,6 +90,12 @@ class TestableRadioInterface : public RadioInterface
     size_t beginSendingPublic(meshtastic_MeshPacket *p) { return beginSending(p); }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
     void clearSendingPacketForTest() { sendingPacket = nullptr; }
+
+    int8_t (*clipFn)(int8_t) = nullptr;
+    int8_t clipChipOutputPower(int8_t targetDbm) override { return clipFn ? clipFn(targetDbm) : targetDbm; }
+    void limitPowerForTest(int8_t loraMaxPower) { limitPower(loraMaxPower); }
+    int8_t getPower() const { return power; }
+    int8_t getFillInPower() const { return fillInPower; }
 
     // Override reconfigure to call the base which invokes applyModemConfig()
     bool reconfigure() override { return RadioInterface::reconfigure(); }
@@ -961,135 +966,191 @@ static void test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble()
     delete radioIf;
 }
 
-// shouldRebroadcastEarlyLikeRouter(): CLIENT_BASE relays a favorite's packet early only when it heard the favorite directly
-static constexpr NodeNum EARLY_FAVORITE = 0xb1ac0074;
-static constexpr NodeNum EARLY_STRANGER = 0x12345678;
-
-class EarlyRelayNodeDB : public NodeDB
+// shouldRebroadcastEarlyLikeRouter(): only ROUTER rebroadcasts early; CLIENT_BASE uses normal client contention on first RX
+static void test_earlyRelay_clientBaseNeverEarlyLikeRouter()
 {
-  public:
-    meshtastic_NodeInfoLite *getMeshNode(NodeNum n) override
-    {
-        if (n == EARLY_FAVORITE)
-            return &favorite;
-        if (n == EARLY_STRANGER)
-            return &stranger;
-        return nullptr;
-    }
-    meshtastic_NodeInfoLite favorite = makeNode(EARLY_FAVORITE, true);
-    meshtastic_NodeInfoLite stranger = makeNode(EARLY_STRANGER, false);
-
-  private:
-    static meshtastic_NodeInfoLite makeNode(NodeNum num, bool favorite)
-    {
-        meshtastic_NodeInfoLite n = meshtastic_NodeInfoLite_init_zero;
-        n.num = num;
-        if (favorite)
-            n.bitfield |= NODEINFO_BITFIELD_IS_FAVORITE_MASK;
-        return n;
-    }
-};
-
-// Records the copies we heard in the packet history, the way FloodingRouter::shouldFilterReceived does
-class EarlyRelayRouter : public Router
-{
-  public:
-    void hear(NodeNum from, PacketId id, uint8_t hopStart, uint8_t hopLimit)
-    {
-        meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-        p.from = from;
-        p.to = NODENUM_BROADCAST;
-        p.id = id;
-        p.hop_start = hopStart;
-        p.hop_limit = hopLimit;
-        p.relay_node = hopLimit == hopStart ? (from & 0xFF) : 0x55; // the sender itself, or some relayer
-        wasSeenRecently(&p);
-    }
-};
-
-static constexpr PacketId EARLY_PACKET_ID = 0x1234;
-
-// heard: the hop_limit of each copy that reached us, in order. queuedHopLimit/queuedHopStart: our relay copy's
-// hops, the same hop_start unless given.
-static bool earlyRelayFor(meshtastic_Config_DeviceConfig_Role role, NodeNum from, uint8_t hopStart,
-                          std::initializer_list<uint8_t> heard, uint8_t queuedHopLimit, int queuedHopStart = -1)
-{
-    EarlyRelayNodeDB db;
-    NodeDB *savedNodeDB = nodeDB;
-    Router *savedRouter = router;
     const meshtastic_Config_DeviceConfig_Role savedRole = config.device.role;
-    nodeDB = &db;
-    config.device.role = role;
-
-    EarlyRelayRouter history;
-    for (uint8_t hopLimit : heard)
-        history.hear(from, EARLY_PACKET_ID, hopStart, hopLimit);
-    router = &history;
-
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-    p.from = from;
+    p.from = 0x12345678;
     p.to = NODENUM_BROADCAST;
-    p.id = EARLY_PACKET_ID;
-    p.hop_start = queuedHopStart < 0 ? hopStart : queuedHopStart;
-    p.hop_limit = queuedHopLimit;
-    const bool early = testRadio->shouldRebroadcastEarlyLikeRouter(&p);
+    p.id = 0x1234;
+    p.hop_start = 7;
+    p.hop_limit = 6;
 
-    router = savedRouter;
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    TEST_ASSERT_FALSE(testRadio->shouldRebroadcastEarlyLikeRouter(&p));
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    TEST_ASSERT_FALSE(testRadio->shouldRebroadcastEarlyLikeRouter(&p));
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+    TEST_ASSERT_FALSE(testRadio->shouldRebroadcastEarlyLikeRouter(&p));
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    TEST_ASSERT_TRUE(testRadio->shouldRebroadcastEarlyLikeRouter(&p));
+
     config.device.role = savedRole;
-    nodeDB = savedNodeDB;
-    return early;
 }
 
-static void test_earlyRelay_clientBaseDirectFavorite()
+static int8_t clipSx1262Power(int8_t targetDbm)
 {
-    TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6));
-    // A later relayed copy must not erase that the sender was heard
-    TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7, 6}, 6));
+    if (targetDbm < -9)
+        return -9;
+    if (targetDbm > 22)
+        return 22;
+    return targetDbm;
 }
 
-static void test_earlyRelay_clientBaseFavoriteViaRelayIsLate()
+static int8_t clipRf95PaBoostPower(int8_t targetDbm)
 {
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {6}, 5));
+    if (targetDbm == 20)
+        return 20;
+    if (targetDbm < 2)
+        return 2;
+    if (targetDbm > 17)
+        return 17;
+    return targetDbm;
 }
 
-// A favorite router's relay keeps its hop_limit, so our copy has one hop used up, as if heard directly
-static void test_earlyRelay_clientBaseFavoriteViaFavoriteRouterIsLate()
+// limitPower(): pre-computes fillInPower as USERPREFS_CLIENT_BASE_FILLIN_ATTENUATION_DB below the final clipped TX power,
+// clamped to each radio chip's valid output bounds and bounded above by nominal `power`.
+static void test_limitPower_fillInAttenuation_standardAndStationG3()
 {
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {6}, 6));
+    const auto savedTxPower = config.lora.tx_power;
+    const bool savedLicensed = devicestate.owner.is_licensed;
+    devicestate.owner.is_licensed = false;
+    testRadio->reconfigure();
+
+    config.lora.tx_power = 30;
+    testRadio->clipFn = clipSx1262Power;
+    testRadio->limitPowerForTest(22);
+    TEST_ASSERT_EQUAL_INT8(22, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(22 - USERPREFS_CLIENT_BASE_FILLIN_ATTENUATION_DB, testRadio->getFillInPower());
+
+    // Station G3 PA cap (19 dBm drive): nominal stays 19, fill-in drops 6 dB to 13
+    testRadio->limitPowerForTest(19);
+    TEST_ASSERT_EQUAL_INT8(19, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(19 - USERPREFS_CLIENT_BASE_FILLIN_ATTENUATION_DB, testRadio->getFillInPower());
+
+    config.lora.tx_power = savedTxPower;
+    devicestate.owner.is_licensed = savedLicensed;
 }
 
-// Event mode caps the relay copy's hops: a relayed 7/6 copy is queued as 4/2, a direct 7/7 one as 5/2
-static void test_earlyRelay_clientBaseEventModeCappedCopy()
+static void test_limitPower_lowTxPower_and_chipFloorClipping()
 {
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {6}, 2, 4));
-    TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 2, 5));
+    const auto savedTxPower = config.lora.tx_power;
+    const bool savedLicensed = devicestate.owner.is_licensed;
+    devicestate.owner.is_licensed = false;
+    testRadio->reconfigure();
+
+    // SX1262 accepts -1 dBm natively when tx_power = 5 dBm
+    config.lora.tx_power = 5;
+    testRadio->clipFn = clipSx1262Power;
+    testRadio->limitPowerForTest(22);
+    TEST_ASSERT_EQUAL_INT8(5, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(-1, testRadio->getFillInPower());
+
+    // SX1262 floor (-9 dBm) clips ultra-low targets without wrapping or exceeding `power`
+    config.lora.tx_power = -8;
+    testRadio->limitPowerForTest(22);
+    TEST_ASSERT_EQUAL_INT8(-8, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(-9, testRadio->getFillInPower());
+    TEST_ASSERT_TRUE(testRadio->getFillInPower() <= testRadio->getPower());
+
+    // RF95 PA_BOOST (+2 dBm floor, 18..19 dBm gap)
+    testRadio->clipFn = clipRf95PaBoostPower;
+    config.lora.tx_power = 5;
+    testRadio->limitPowerForTest(20);
+    TEST_ASSERT_EQUAL_INT8(5, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(2, testRadio->getFillInPower());
+
+    config.lora.tx_power = 2;
+    testRadio->limitPowerForTest(20);
+    TEST_ASSERT_EQUAL_INT8(2, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(2, testRadio->getFillInPower());
+
+    config.lora.tx_power = 19;
+    testRadio->limitPowerForTest(20);
+    TEST_ASSERT_EQUAL_INT8(17, testRadio->getPower());
+    TEST_ASSERT_EQUAL_INT8(11, testRadio->getFillInPower());
+
+    config.lora.tx_power = savedTxPower;
+    devicestate.owner.is_licensed = savedLicensed;
 }
 
-static void test_earlyRelay_clientBaseFavoriteHeardDirectlyAfterRelayIsEarly()
+static void test_fillInTag_lifecycle_and_slotReuse()
 {
-    TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {6, 7}, 5));
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    p->from = 0x11223344;
+    p->id = 0xAABB0001;
+
+    bool reduced = false;
+    TEST_ASSERT_FALSE(testRadio->isFillInPacket(p, &reduced));
+
+    testRadio->markFillInPacket(p, true);
+    TEST_ASSERT_TRUE(testRadio->isFillInPacket(p, &reduced));
+    TEST_ASSERT_TRUE(reduced);
+
+    // Same pointer reused by packetPool for another PacketId without prior clear must not match
+    p->id = 0xAABB0002;
+    TEST_ASSERT_FALSE(testRadio->isFillInPacket(p, &reduced));
+
+    p->id = 0xAABB0001;
+    testRadio->clearFillInPacket(p);
+    TEST_ASSERT_FALSE(testRadio->isFillInPacket(p, &reduced));
+
+    packetPool.release(p);
 }
 
-static void test_earlyRelay_clientBaseNotInHistoryIsLate()
+static void test_clampToFillInWindow_updatesHopFieldsAndTag()
 {
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {}, 6));
-}
+    const auto savedRegion = config.lora.region;
+    const bool savedTxEnabled = config.lora.tx_enabled;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.tx_enabled = true;
 
-static void test_earlyRelay_clientBaseDirectStrangerIsLate()
-{
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_STRANGER, 7, {7}, 6));
-}
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 100;
+    const int32_t liveBefore = packetPoolLiveBytes();
 
-static void test_earlyRelay_clientBaseLegacyNoHopStartIsLate()
-{
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 0, {3}, 2));
-}
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    p->from = 0x12345678;
+    p->to = NODENUM_BROADCAST;
+    p->id = 0x55667788;
+    p->hop_start = 4;
+    p->hop_limit = 2; // already decremented by perhapsRebroadcast (1 hop to outdoor, 2 hops total)
+    p->rx_snr = 5.0f;
+    p->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    p->encrypted.size = 8;
 
-static void test_earlyRelay_otherRolesUnchanged()
-{
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT, EARLY_FAVORITE, 7, {7}, 6));
-    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER_LATE, EARLY_FAVORITE, 7, {7}, 6));
-    TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER, EARLY_STRANGER, 7, {5}, 4));
+    TEST_ASSERT_EQUAL(ERRNO_OK, radioIf->send(p));
+    radioIf->clampToFillInWindow(p->from, p->id, /*reducedPower=*/true);
+
+    bool reduced = false;
+    TEST_ASSERT_TRUE(radioIf->findInTxQueue(p->from, p->id));
+    TEST_ASSERT_EQUAL_UINT8(0, p->hop_limit);
+    TEST_ASSERT_EQUAL_UINT8(2, p->hop_start);
+    TEST_ASSERT_NOT_EQUAL(0, p->tx_after);
+    TEST_ASSERT_TRUE(radioIf->isFillInPacket(p, &reduced));
+    TEST_ASSERT_TRUE(reduced);
+
+    // Upgraded indirect copy tightens hop_start in-place without un-clamping hop_limit or reduced power
+    TEST_ASSERT_TRUE(radioIf->updatePendingFillInHopStart(p->from, p->id, 1));
+    TEST_ASSERT_EQUAL_UINT8(1, p->hop_start);
+    TEST_ASSERT_EQUAL_UINT8(0, p->hop_limit);
+    TEST_ASSERT_TRUE(radioIf->isFillInPacket(p, &reduced));
+    TEST_ASSERT_TRUE(reduced);
+
+    TEST_ASSERT_TRUE(radioIf->cancelSending(p->from, p->id));
+    TEST_ASSERT_FALSE(radioIf->isFillInPacket(p));
+    TEST_ASSERT_EQUAL_INT32(liveBefore, packetPoolLiveBytes());
+
+    delete radioIf;
+    config.lora.region = savedRegion;
+    config.lora.tx_enabled = savedTxEnabled;
 }
 
 void setUp(void)
@@ -1531,15 +1592,11 @@ void setup()
 
     UNITY_BEGIN();
     RUN_TEST(test_lr20x0BandClassification);
-    RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
-    RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);
-    RUN_TEST(test_earlyRelay_clientBaseFavoriteViaFavoriteRouterIsLate);
-    RUN_TEST(test_earlyRelay_clientBaseEventModeCappedCopy);
-    RUN_TEST(test_earlyRelay_clientBaseFavoriteHeardDirectlyAfterRelayIsEarly);
-    RUN_TEST(test_earlyRelay_clientBaseNotInHistoryIsLate);
-    RUN_TEST(test_earlyRelay_clientBaseDirectStrangerIsLate);
-    RUN_TEST(test_earlyRelay_clientBaseLegacyNoHopStartIsLate);
-    RUN_TEST(test_earlyRelay_otherRolesUnchanged);
+    RUN_TEST(test_earlyRelay_clientBaseNeverEarlyLikeRouter);
+    RUN_TEST(test_limitPower_fillInAttenuation_standardAndStationG3);
+    RUN_TEST(test_limitPower_lowTxPower_and_chipFloorClipping);
+    RUN_TEST(test_fillInTag_lifecycle_and_slotReuse);
+    RUN_TEST(test_clampToFillInWindow_updatesHopFieldsAndTag);
     RUN_TEST(test_lr20x0CustomLfPaBandCoversOnly500To1000MHz);
     RUN_TEST(test_lr20x0BandHopDetection);
     RUN_TEST(test_lr20x0ReconfigurePathSelection);
