@@ -391,6 +391,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) override;
 
+    /** Like cancelSending(), but only if the queued packet is addressed to `to` */
+    virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
 
@@ -425,6 +428,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     bool randomBytes(uint8_t *buffer, size_t length);
 
   private:
+    /** Release a packet taken out of txQueue by a cancel; returns whether one was taken */
+    bool releaseCancelled(meshtastic_MeshPacket *p, PacketId id);
+
     uint8_t getNoiseFloorSampleCountInternal() const;
     int32_t getAverageNoiseFloorInternal() const;
 
