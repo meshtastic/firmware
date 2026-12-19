@@ -496,7 +496,7 @@ void test_pinned_request_keeps_its_key_after_an_unpinned_request(void)
     mockNodeDB->addNodeWithKey(STRANGER_NODE, nullptr);
 
     meshtastic_AdminMessage cfg = meshtastic_AdminMessage_init_zero;
-    cfg.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
+    cfg.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag; // DEVICE_CONFIG (0)
     admin->noteOutgoingAdminRequest(makeOutgoingRequest(QUERIED_NODE, cfg));
 
     meshtastic_AdminMessage own = meshtastic_AdminMessage_init_zero;
@@ -506,13 +506,15 @@ void test_pinned_request_keeps_its_key_after_an_unpinned_request(void)
     meshtastic_AdminMessage m;
     meshtastic_MeshPacket resp = makeModuleConfigResponse(QUERIED_NODE, m); // pki off by default
 
-    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, 0),
-                              "an unpinned request must not relax an earlier request's key pin");
+    TEST_ASSERT_FALSE_MESSAGE(
+        admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, meshtastic_Config_device_tag),
+        "an unpinned request must not relax an earlier request's key pin");
 
     resp.pki_encrypted = true;
     resp.public_key.size = 32;
     memcpy(resp.public_key.bytes, QUERIED_KEY, 32);
-    TEST_ASSERT_TRUE(admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, 0));
+    TEST_ASSERT_TRUE(
+        admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, meshtastic_Config_device_tag));
 }
 
 // The pin is taken from the destination's stored NodeDB key - the key perhapsEncode will encrypt

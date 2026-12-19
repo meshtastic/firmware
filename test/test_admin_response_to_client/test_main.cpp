@@ -12,10 +12,10 @@
 //
 // Regression guarded: RoutingModule forwarding remote admin again (an unsolicited response, unicast or
 // broadcast, reaches the client), AdminModule not forwarding a solicited response (remote admin from
-// the client stops working), a remote admin request no longer reaching the client, and admin to or from
-// a node known to be unlicensed reaching a licensed client, which RoutingModule withholds for every port. AdminModule
-// registers after RoutingModule here, the reverse of setupModules(), so these also hold whichever of the
-// two sees the packet first.
+// the client stops working), a config response of another type than requested reaching the client, a remote admin request no
+// longer reaching the client, and admin to or from a node known to be unlicensed reaching a licensed client, which RoutingModule
+// withholds for every port. AdminModule registers after RoutingModule here, the reverse of setupModules(), so these also hold
+// whichever of the two sees the packet first.
 
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -35,6 +35,9 @@ static constexpr PacketId REMOTE_REQUEST_ID = 0x5E2A0005;
 static constexpr PacketId UNLICENSED_REQUEST_ID = 0x5E2A0006;
 static constexpr PacketId UNLICENSED_RESPONSE_ID = 0x5E2A0007;
 static constexpr PacketId OUR_UNLICENSED_REQUEST_ID = 0x0A0A2008;
+static constexpr PacketId WRONG_TYPE_ID = 0x5E2A0009;
+static constexpr PacketId OUR_TYPED_REQUEST_ID = 0x0A0A200A;
+static constexpr PacketId RIGHT_TYPE_ID = 0x5E2A000B;
 
 static AdminModuleTestShim *admin = nullptr;
 
@@ -128,6 +131,21 @@ void test_solicited_admin_response_reaches_client(void)
     TEST_ASSERT_EQUAL_MESSAGE(1, adminFramesOnPhone(SOLICITED_ID), "the answer to our own request must reach the client once");
 }
 
+// The client takes a get_config_response as the section it asked for. One of another type, even with our
+// request's id, must not reach it, nor use up the request: the right answer that follows still arrives.
+void test_config_response_of_another_type_does_not_reach_client(void)
+{
+    noteOurConfigRequest(OUR_TYPED_REQUEST_ID); // SECURITY_CONFIG
+    meshtastic_AdminMessage lora = meshtastic_AdminMessage_init_zero;
+    lora.which_payload_variant = meshtastic_AdminMessage_get_config_response_tag;
+    lora.get_config_response.which_payload_variant = meshtastic_Config_lora_tag;
+
+    runPipelineIngress(makeAdminFrame(LOCAL_NODE, WRONG_TYPE_ID, lora, OUR_TYPED_REQUEST_ID));
+    TEST_ASSERT_EQUAL_MESSAGE(0, adminFramesOnPhone(WRONG_TYPE_ID), "a LoRa config answering a security config request");
+    runPipelineIngress(makeAdminFrame(LOCAL_NODE, RIGHT_TYPE_ID, makeConfigResponse(), OUR_TYPED_REQUEST_ID));
+    TEST_ASSERT_EQUAL_MESSAGE(1, adminFramesOnPhone(RIGHT_TYPE_ID), "the matching response after it");
+}
+
 // A remote admin request still reaches the client, as it did before admin delivery moved to AdminModule.
 void test_remote_admin_request_still_reaches_client(void)
 {
@@ -167,6 +185,7 @@ void setup()
     RUN_TEST(test_unsolicited_admin_response_does_not_reach_client);
     RUN_TEST(test_unsolicited_broadcast_admin_response_does_not_reach_client);
     RUN_TEST(test_solicited_admin_response_reaches_client);
+    RUN_TEST(test_config_response_of_another_type_does_not_reach_client);
     RUN_TEST(test_remote_admin_request_still_reaches_client);
     RUN_TEST(test_licensed_client_gets_no_admin_from_an_unlicensed_node);
     const int result = UNITY_END();
