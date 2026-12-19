@@ -23,6 +23,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "modules/RoutingModule.h"
 #ifdef ARCH_NRF52
 #include "main.h"
 #endif
@@ -157,7 +158,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
     const bool isResponse = messageIsResponse(r);
     // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
-    if (mp.from != 0 && !isResponse)
+    const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);
+    if (toClient && !isResponse)
         service->handleFromRadio(&mp);
     if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
@@ -170,7 +172,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
         LOG_TRACE("Allow admin response message");
-        if (mp.from != 0)
+        if (toClient)
             service->handleFromRadio(&mp);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the

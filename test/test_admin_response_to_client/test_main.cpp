@@ -12,7 +12,8 @@
 //
 // Regression guarded: RoutingModule forwarding remote admin again (an unsolicited response, unicast or
 // broadcast, reaches the client), AdminModule not forwarding a solicited response (remote admin from
-// the client stops working), and a remote admin request no longer reaching the client. AdminModule
+// the client stops working), a remote admin request no longer reaching the client, and admin to or from
+// a node known to be unlicensed reaching a licensed client, which RoutingModule withholds for every port. AdminModule
 // registers after RoutingModule here, the reverse of setupModules(), so these also hold whichever of the
 // two sees the packet first.
 
@@ -31,6 +32,9 @@ static constexpr PacketId UNSOLICITED_BROADCAST_ID = 0x5E2A0002;
 static constexpr PacketId SOLICITED_ID = 0x5E2A0003;
 static constexpr PacketId OUR_REQUEST_ID = 0x0A0A2004;
 static constexpr PacketId REMOTE_REQUEST_ID = 0x5E2A0005;
+static constexpr PacketId UNLICENSED_REQUEST_ID = 0x5E2A0006;
+static constexpr PacketId UNLICENSED_RESPONSE_ID = 0x5E2A0007;
+static constexpr PacketId OUR_UNLICENSED_REQUEST_ID = 0x0A0A2008;
 
 static AdminModuleTestShim *admin = nullptr;
 
@@ -71,6 +75,22 @@ static meshtastic_AdminMessage makeConfigResponse()
     return m;
 }
 
+// The client's get_config request to REMOTE_NODE, noted as MeshService::handleToRadio does on its way out.
+static void noteOurConfigRequest(PacketId id)
+{
+    meshtastic_AdminMessage req = meshtastic_AdminMessage_init_zero;
+    req.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
+    req.get_config_request = meshtastic_AdminMessage_ConfigType_SECURITY_CONFIG;
+    meshtastic_MeshPacket out = meshtastic_MeshPacket_init_zero;
+    out.to = REMOTE_NODE;
+    out.id = id;
+    out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    out.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    out.decoded.payload.size =
+        pb_encode_to_bytes(out.decoded.payload.bytes, sizeof(out.decoded.payload.bytes), &meshtastic_AdminMessage_msg, &req);
+    admin->noteOutgoingAdminRequest(out);
+}
+
 // Drain the phone queue and count the ADMIN_APP frames from REMOTE_NODE carrying `id`.
 static int adminFramesOnPhone(PacketId id)
 {
@@ -102,17 +122,7 @@ void test_unsolicited_broadcast_admin_response_does_not_reach_client(void)
 // from the client would stop working (and the tests above would pass if nothing were ever delivered).
 void test_solicited_admin_response_reaches_client(void)
 {
-    meshtastic_AdminMessage req = meshtastic_AdminMessage_init_zero;
-    req.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
-    req.get_config_request = meshtastic_AdminMessage_ConfigType_SECURITY_CONFIG;
-    meshtastic_MeshPacket out = meshtastic_MeshPacket_init_zero;
-    out.to = REMOTE_NODE;
-    out.id = OUR_REQUEST_ID;
-    out.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    out.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
-    out.decoded.payload.size =
-        pb_encode_to_bytes(out.decoded.payload.bytes, sizeof(out.decoded.payload.bytes), &meshtastic_AdminMessage_msg, &req);
-    admin->noteOutgoingAdminRequest(out); // as MeshService::handleToRadio does for the client's request
+    noteOurConfigRequest(OUR_REQUEST_ID);
 
     runPipelineIngress(makeAdminFrame(LOCAL_NODE, SOLICITED_ID, makeConfigResponse(), OUR_REQUEST_ID));
     TEST_ASSERT_EQUAL_MESSAGE(1, adminFramesOnPhone(SOLICITED_ID), "the answer to our own request must reach the client once");
@@ -128,6 +138,27 @@ void test_remote_admin_request_still_reaches_client(void)
     TEST_ASSERT_EQUAL(1, adminFramesOnPhone(REMOTE_REQUEST_ID));
 }
 
+// In licensed (ham) mode RoutingModule passes nothing to or from a node known to be unlicensed to the
+// client (RoutingModule::isUnlicensedTraffic()). Remote admin now reaches the client through AdminModule
+// instead, so it must apply the same rule, to a request and to a response we asked for alike, or moving
+// delivery there quietly dropped the filter for admin traffic.
+void test_licensed_client_gets_no_admin_from_an_unlicensed_node(void)
+{
+    markOurselvesLicensed();
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->markLicenseStatus(REMOTE_NODE, false);
+
+    meshtastic_AdminMessage req = meshtastic_AdminMessage_init_zero;
+    req.which_payload_variant = meshtastic_AdminMessage_get_owner_request_tag;
+    req.get_owner_request = true;
+    runPipelineIngress(makeAdminFrame(LOCAL_NODE, UNLICENSED_REQUEST_ID, req));
+    TEST_ASSERT_EQUAL_MESSAGE(0, adminFramesOnPhone(UNLICENSED_REQUEST_ID), "a request from an unlicensed node");
+
+    noteOurConfigRequest(OUR_UNLICENSED_REQUEST_ID);
+    runPipelineIngress(makeAdminFrame(LOCAL_NODE, UNLICENSED_RESPONSE_ID, makeConfigResponse(), OUR_UNLICENSED_REQUEST_ID));
+    TEST_ASSERT_EQUAL_MESSAGE(0, adminFramesOnPhone(UNLICENSED_RESPONSE_ID), "a solicited response from an unlicensed node");
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -137,6 +168,7 @@ void setup()
     RUN_TEST(test_unsolicited_broadcast_admin_response_does_not_reach_client);
     RUN_TEST(test_solicited_admin_response_reaches_client);
     RUN_TEST(test_remote_admin_request_still_reaches_client);
+    RUN_TEST(test_licensed_client_gets_no_admin_from_an_unlicensed_node);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);

@@ -22,8 +22,7 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
             return false;
         if (!nodeInfoLiteHasUser(nodeDB->getMeshNode(mp.from)) && !nodeInfoLiteHasUser(nodeDB->getMeshNode(mp.to)))
             return false;
-    } else if (owner.is_licensed && ((nodeDB->getLicenseStatus(mp.from) == UserLicenseStatus::NotLicensed) ||
-                                     (nodeDB->getLicenseStatus(mp.to) == UserLicenseStatus::NotLicensed))) {
+    } else if (isUnlicensedTraffic(mp)) {
         // Don't let licensed users to rebroadcast packets to or from unlicensed users
         // If we know they are in-fact unlicensed
         LOG_DEBUG("Packet to or from unlicensed user, ignoring packet");
@@ -49,6 +48,12 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
     }
 
     return false; // Let others look at this message also if they want
+}
+
+bool RoutingModule::isUnlicensedTraffic(const meshtastic_MeshPacket &mp)
+{
+    return owner.is_licensed && (nodeDB->getLicenseStatus(mp.from) == UserLicenseStatus::NotLicensed ||
+                                 nodeDB->getLicenseStatus(mp.to) == UserLicenseStatus::NotLicensed);
 }
 
 meshtastic_MeshPacket *RoutingModule::allocReply()
