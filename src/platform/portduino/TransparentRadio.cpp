@@ -208,6 +208,9 @@ int32_t TransparentRadio::runOnce()
         revalidate();
     }
 
+    if (state == State::Ready && Throttle::hasElapsed(lastStatsPollMs, STATS_POLL_INTERVAL_MS))
+        requestDeviceStats();
+
     if (link->isOpen() && Throttle::hasElapsed(lastWriteMs, HEARTBEAT_INTERVAL_MS))
         sendHeartbeat();
 
@@ -217,6 +220,10 @@ int32_t TransparentRadio::runOnce()
 
 void TransparentRadio::setState(State next)
 {
+    if (next == State::Ready && state != State::Ready)
+        lastStatsPollMs = Time::getMillis();
+    else if (next != State::Ready && state == State::Ready && airTime)
+        airTime->clearRadioUtilization(); // gone, rebooted or swapped: its figures no longer describe our air
     state = next;
     bootTextBytes = 0;
     if (next != State::Ready)
@@ -389,6 +396,8 @@ void TransparentRadio::handleFromRadio()
                 deliverReceived(p);
         } else if (p.decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
             handleAdminReply(p);
+        } else if (p.decoded.portnum == meshtastic_PortNum_TELEMETRY_APP) {
+            handleDeviceTelemetry(p);
         }
         break;
     }
@@ -526,7 +535,49 @@ void TransparentRadio::handleAdminReply(const meshtastic_MeshPacket &p)
     LOG_INFO("Transparent radio: %s ready", link->describe().c_str());
 }
 
+/// The device's local stats carry both airtime percentages and its receive/transmit counters. Until it answers,
+/// its unsolicited DeviceMetrics (about once a minute, while its queue to us is empty) serve the same purpose.
+void TransparentRadio::handleDeviceTelemetry(const meshtastic_MeshPacket &p)
+{
+    // Only the confirmed device's own telemetry: it decodes nothing it hears, and before Ready it may still be a normal node.
+    if (state != State::Ready || p.from != deviceNodeNum)
+        return;
+    meshtastic_Telemetry t = meshtastic_Telemetry_init_zero;
+    if (!pb_decode_from_bytes(p.decoded.payload.bytes, p.decoded.payload.size, &meshtastic_Telemetry_msg, &t))
+        return;
+    if (t.which_variant == meshtastic_Telemetry_local_stats_tag) {
+        const meshtastic_LocalStats &s = t.variant.local_stats;
+        if (airTime)
+            airTime->reportRadioUtilization(s.channel_utilization, s.air_util_tx);
+        LOG_DEBUG("Transparent radio: device stats ch_util=%.2f air_util_tx=%.2f rx=%u rx_bad=%u tx=%u tx_dropped=%u "
+                  "noise_floor=%d",
+                  s.channel_utilization, s.air_util_tx, s.num_packets_rx, s.num_packets_rx_bad, s.num_packets_tx,
+                  (unsigned)s.num_tx_dropped, (int)s.noise_floor);
+    } else if (t.which_variant == meshtastic_Telemetry_device_metrics_tag) {
+        const meshtastic_DeviceMetrics &m = t.variant.device_metrics;
+        if (!m.has_channel_utilization || !m.has_air_util_tx)
+            return;
+        if (airTime)
+            airTime->reportRadioUtilization(m.channel_utilization, m.air_util_tx);
+        LOG_DEBUG("Transparent radio: device metrics ch_util=%.2f air_util_tx=%.2f", m.channel_utilization, m.air_util_tx);
+    }
+}
+
+bool TransparentRadio::requestDeviceStats()
+{
+    lastStatsPollMs = Time::getMillis();
+    meshtastic_Telemetry request = meshtastic_Telemetry_init_zero;
+    request.which_variant = meshtastic_Telemetry_local_stats_tag;
+    return sendToDevice(meshtastic_PortNum_TELEMETRY_APP, &meshtastic_Telemetry_msg, &request, true);
+}
+
 bool TransparentRadio::sendAdmin(const meshtastic_AdminMessage &msg, bool wantResponse, PacketId *idOut)
+{
+    return sendToDevice(meshtastic_PortNum_ADMIN_APP, &meshtastic_AdminMessage_msg, &msg, wantResponse, idOut);
+}
+
+bool TransparentRadio::sendToDevice(meshtastic_PortNum port, const pb_msgdesc_t *fields, const void *msg, bool wantResponse,
+                                    PacketId *idOut)
 {
     toRadio = meshtastic_ToRadio_init_zero;
     toRadio.which_payload_variant = meshtastic_ToRadio_packet_tag;
@@ -534,10 +585,9 @@ bool TransparentRadio::sendAdmin(const meshtastic_AdminMessage &msg, bool wantRe
     p.to = deviceNodeNum;
     p.id = generatePacketId();
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-    p.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    p.decoded.portnum = port;
     p.decoded.want_response = wantResponse;
-    p.decoded.payload.size =
-        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_AdminMessage_msg, &msg);
+    p.decoded.payload.size = pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), fields, msg);
     if (idOut)
         *idOut = p.id;
     return writeToRadio();
