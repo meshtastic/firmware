@@ -1,7 +1,7 @@
 {
   "build": {
     "arduino": {
-      "ldscript": "nrf54l15_s145_v9.ld"
+      "ldscript": "nrf54l15_s145_v10.ld"
     },
     "core": "nRF5",
     "cpu": "cortex-m33",
@@ -15,8 +15,10 @@
     "softdevice": {
       "sd_flags": "-DS145",
       "sd_name": "s145",
-      "sd_version": "9.0.0",
-      "sd_fwid": "0x3024"
+      "sd_version": "10.0.1",
+      "sd_fwid": "0x310D",
+      "sd_family": "nrf54l",
+      "sd_soc": "nrf54l15"
     },
     "bootloader": {
       "settings_addr": "0x14F000"
@@ -26,18 +28,17 @@
   "debug": {
     "default_tools": ["jlink"],
     "jlink_device": "nRF54L15_xxAA",
-    "onboard_tools": ["cmsis-dap", "jlink"]
+    "onboard_tools": ["jlink"]
   },
   "frameworks": ["arduino"],
   "name": "MakerDiary Connect Kit nRF54L15",
   "upload": {
-    "maximum_ram_size": 172928,
-    "maximum_size": 1371136,
+    "maximum_ram_size": 243072,
+    "maximum_size": 1306624,
     "speed": 115200,
     "protocol": "nrfutil",
-    "protocols": ["jlink", "nrfjprog", "cmsis-dap", "nrfutil", "pyocd"],
-    "require_upload_port": true,
-    "wait_for_upload_port": true
+    "protocols": ["jlink", "nrfjprog", "nrfutil", "pyocd"],
+    "require_upload_port": true
   },
   "url": "https://makerdiary.com/products/nrf54l15-connectkit",
   "vendor": "Nordic"
