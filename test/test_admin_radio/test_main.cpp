@@ -39,6 +39,8 @@
 #include "meshtastic/config.pb.h"
 #include "support/AdminModuleTestShim.h"
 
+extern meshtastic_Channel dummyChannel; // Channels.cpp: what getByIndex() returns for an out-of-range index
+
 // Every client notification the AdminModule emits flows through sendClientNotification();
 // capture each formatted message so the warning/coalescing tests can assert on the exact
 // set of messages produced by a sequence of admin messages. This shadows test/support/MockMeshService.h's
@@ -58,6 +60,23 @@ class MockMeshService : public MeshService
 };
 
 static MockMeshService *mockMeshService;
+
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+#include "PowerMon.h"
+#include "gps/GPS.h"
+
+// GPS's constructor is private; GPS.h befriends this name for the native tests. enablePin is what createGps() would bind;
+// setPowerState() writes through it.
+class GpsTestShim : public GPS
+{
+  public:
+    GpsTestShim() { enablePin = &pin; }
+
+  private:
+    GpioVirtPin pin;
+};
+static bool installedPowerMon = false; // setPowerState() also reports through powerMon, which boot normally creates
+#endif
 
 // -----------------------------------------------------------------------
 // getRegion() tests
@@ -358,6 +377,112 @@ static void test_clampLoadedLoraConfig_legacyDefaultPrimaryGetsThePresetSlot()
     TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
     TEST_ASSERT_EQUAL_UINT32(presetSlot,
                              RadioInterface::resolveFrequencySlot(config.lora, channelFile.channels[0].settings.name));
+}
+
+// Channels::ensurePrimary() restores a PRIMARY when the saved table has none. The boot-time clamp must call it
+// first: the clamp and the radio take the primary's name for the slot, and without a PRIMARY that is whatever
+// name slot 0 holds.
+static void test_clampLoadedLoraConfig_noPrimaryRestoresTheDefaultBeforeHashing()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    channelFile.channels[0].role = meshtastic_Channel_Role_DISABLED;
+    strncpy(channelFile.channels[0].settings.name, "A", sizeof(channelFile.channels[0].settings.name));
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    meshtastic_Config_LoRaConfig unset = config.lora;
+    const uint32_t presetSlot = RadioInterface::resolveFrequencySlot(unset, "");
+    config.lora.channel_num = 200; // more than US LongFast's 104 slots
+
+    nodeDB->clampLoadedLoraConfig();
+
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_EQUAL_UINT32(presetSlot,
+                             RadioInterface::resolveFrequencySlot(config.lora, channelFile.channels[0].settings.name));
+}
+
+// A SECONDARY at the stale primary slot is promoted with its own key, not replaced by the default:
+// replacing it would silently move the node to the public default channel.
+static void test_onConfigChanged_noPrimaryPromotesTheSecondaryWithItsKey()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(ch.settings.name, "private", sizeof(ch.settings.name));
+    ch.settings.psk.size = 16;
+    memset(ch.settings.psk.bytes, 0x5A, ch.settings.psk.size);
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_EQUAL_STRING("private", ch.settings.name);
+    TEST_ASSERT_EQUAL(16, ch.settings.psk.size);
+    TEST_ASSERT_EQUAL_HEX8(0x5A, ch.settings.psk.bytes[0]);
+}
+
+// A SECONDARY with no settings must get the default, not be promoted: fixupChannel() disables a settings-less
+// slot, so promoting it would leave the table with no PRIMARY again.
+static void test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    ch.has_settings = false;
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_TRUE(ch.has_settings);
+    TEST_ASSERT_EQUAL(1, ch.settings.psk.size); // the default PSK index
+}
+
+// On a fresh install the boot-time clamp runs before initDefaults() fills the channel table. Restoring or fixing
+// up slot 0 of the empty table writes getByIndex()'s shared dummy channel instead; with the default key in it,
+// every out-of-range channel index resolves to a key, and setCrypto() reads hashes[] past its end
+// (test_packet_signing's test_C13 caught this under AddressSanitizer).
+static void test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone()
+{
+    dummyChannel = meshtastic_Channel_init_zero;
+    dummyChannel.index = -1;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+
+    nodeDB->clampLoadedLoraConfig();
+
+    TEST_ASSERT_EQUAL(0, channelFile.channels_count);
+    TEST_ASSERT_FALSE(dummyChannel.has_settings);
+    TEST_ASSERT_EQUAL(0, dummyChannel.settings.psk.size);
+    TEST_ASSERT_LESS_THAN(0, channels.getKey(MAX_NUM_CHANNELS).length);
+}
+
+// The default channel restored in place of a disabled slot is not an AEAD channel. A use_aead left on that slot
+// would put 0xAE into its hash, so default-channel peers would no longer match it.
+static void test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_DISABLED;
+    ch.settings.use_aead = true;
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_FALSE(ch.settings.use_aead);
+    TEST_ASSERT_FALSE(channels.isAEADEnabled(0));
 }
 
 static void test_clampConfigLora_customBwTooWideClampedToDefaultBw()
@@ -1184,6 +1309,60 @@ static void test_handleSetConfig_persistsUnlicensedFirstRegionIdentity()
     TEST_ASSERT_EQUAL_UINT32(crc32Buffer(config.security.public_key.bytes, config.security.public_key.size),
                              nodeDB->getNodeNum());
 }
+
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+// Puts the node on oldRegion with a GPS that is installed but disabled, saves a LoRa config for newRegion/newPreset through
+// handleSetConfig, and returns whether the GPS came back on. A disabled GPS is what both the unset-region hold and a failed
+// boot probe leave behind, so the save cannot tell them apart except by the old region.
+static bool gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode oldRegion,
+                                    meshtastic_Config_LoRaConfig_RegionCode newRegion,
+                                    meshtastic_Config_LoRaConfig_ModemPreset newPreset)
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = oldRegion;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    initRegion();
+
+    if (!powerMon) {
+        powerMonInit();
+        installedPowerMon = true;
+    }
+    gps.reset(new GpsTestShim());
+    gps->disable();
+    TEST_ASSERT_FALSE_MESSAGE(gps->isEnabled(), "precondition: the GPS starts disabled");
+
+    testAdmin->deferSaves();
+    testAdmin->handleSetConfig(makeLoraSetConfig(newRegion, true, newPreset), false);
+    return gps->isEnabled();
+}
+
+// Under test: the GPS re-enable in AdminModule::handleSetConfig's LoRa branch.
+// Why: a LoRa save may bring back the GPS that an unset region held off, but a GPS that the boot probe gave up on is
+// disabled too, and re-enabling it re-runs the probe, which busy-waits in the main loop and starves the radio thread.
+// Regression guarded: every LoRa save, preset changes included, re-enabled a disabled GPS.
+static void test_handleSetConfig_firstRegionBringsBackTheGps()
+{
+    TEST_ASSERT_TRUE(gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode_UNSET,
+                                             meshtastic_Config_LoRaConfig_RegionCode_US,
+                                             meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST));
+}
+
+static void test_handleSetConfig_presetChangeLeavesADisabledGpsOff()
+{
+    TEST_ASSERT_FALSE(gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST));
+}
+
+static void test_handleSetConfig_regionChangeLeavesADisabledGpsOff()
+{
+    TEST_ASSERT_FALSE(gpsEnabledAfterLoraSave(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_RegionCode_EU_868,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST));
+}
+#endif
 
 static void test_handleSetConfig_fromOthers_invalidPresetRejected()
 {
@@ -2618,6 +2797,14 @@ void setUp(void)
 }
 void tearDown(void)
 {
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+    gps.reset();
+    if (installedPowerMon) {
+        delete powerMon;
+        powerMon = nullptr;
+        installedPowerMon = false;
+    }
+#endif
     restoreAdminRadioGlobals();
     service = nullptr;
     delete mockMeshService;
@@ -2651,6 +2838,11 @@ void setup()
     RUN_TEST(test_pkcAdminBackupPreferencesReply_encodes);
     RUN_TEST(test_handleSetConfig_persistsLicensedFirstRegionIdentity);
     RUN_TEST(test_handleSetConfig_persistsUnlicensedFirstRegionIdentity);
+#if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
+    RUN_TEST(test_handleSetConfig_firstRegionBringsBackTheGps);
+    RUN_TEST(test_handleSetConfig_presetChangeLeavesADisabledGpsOff);
+    RUN_TEST(test_handleSetConfig_regionChangeLeavesADisabledGpsOff);
+#endif
     RUN_TEST(test_bootDefense_sanitizesStaleLicensedChannelsOnce);
     RUN_TEST(test_restorePreferences_sanitizesLicensedBackupBeforeReturn);
     RUN_TEST(test_getRegion_returnsCorrectRegion_US);
@@ -2680,6 +2872,11 @@ void setup()
 
     // clampConfigLora()
     RUN_TEST(test_clampLoadedLoraConfig_legacyDefaultPrimaryGetsThePresetSlot);
+    RUN_TEST(test_clampLoadedLoraConfig_noPrimaryRestoresTheDefaultBeforeHashing);
+    RUN_TEST(test_onConfigChanged_noPrimaryPromotesTheSecondaryWithItsKey);
+    RUN_TEST(test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault);
+    RUN_TEST(test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone);
+    RUN_TEST(test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead);
     RUN_TEST(test_clampConfigLora_customBwTooWideClampedToDefaultBw);
     RUN_TEST(test_clampConfigLora_customBwValidLeftUnchanged);
     RUN_TEST(test_clampConfigLora_bogusPresetOnUnsetClampedToLongFast);

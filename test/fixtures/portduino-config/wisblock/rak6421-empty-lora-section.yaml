@@ -1,0 +1,11 @@
+# CLEAN. The config-dist.yaml layout with Module: auto commented out, leaving an empty Lora: next
+# to the placement. Expect no "as well as by the WisBlock modules" error.
+Lora:
+
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot2: RAK13300
