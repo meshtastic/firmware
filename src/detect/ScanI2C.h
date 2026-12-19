@@ -116,6 +116,7 @@ class ScanI2C
         LP5814,
         ES8311,
         ES7243E,
+        INA228,
         BMM350,
         LSM6DSOX,
         CW2217,
