@@ -100,15 +100,22 @@ class ReClockI2C
 class ReClockI2CGuard
 {
   public:
-    ReClockI2CGuard(ReClockI2C &reClock, uint32_t desiredClock) : reClock(reClock), previousClock(reClock.setClock(desiredClock))
+    ReClockI2CGuard(ReClockI2C &reClock, uint32_t desiredClock)
+        : reClock(reClock), desiredClock(desiredClock), previousClock(reClock.setClock(desiredClock))
     {
     }
-    ~ReClockI2CGuard() { reClock.restoreClock(previousClock); }
+    // Sticky: once a slower device has lowered the bus, never raise it back
+    ~ReClockI2CGuard()
+    {
+        if (previousClock < desiredClock)
+            reClock.restoreClock(previousClock);
+    }
     ReClockI2CGuard(const ReClockI2CGuard &) = delete;
     ReClockI2CGuard &operator=(const ReClockI2CGuard &) = delete;
 
   private:
     ReClockI2C &reClock;
+    uint32_t desiredClock;
     uint32_t previousClock;
 };
 
