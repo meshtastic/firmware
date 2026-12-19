@@ -1173,6 +1173,56 @@ void test_receiveDropsPkiNotToUsWithOnlySenderKnown(void)
     TEST_ASSERT_TRUE(mockRouter->packets_.empty());
 }
 
+// Primary has downlink disabled; only a secondary admits the PKI topic.
+static void setupPrimaryDownlinkOffSecondaryOn()
+{
+    channelFile.channels[0].settings.downlink_enabled = false;
+    channelFile.channels[1] = meshtastic_Channel{
+        .index = 1,
+        .has_settings = true,
+        .settings = {.name = "second", .downlink_enabled = true},
+        .role = meshtastic_Channel_Role_SECONDARY,
+    };
+    channelFile.channels_count = 2;
+    channels.onConfigChanged();
+}
+
+// A decoded envelope on the PKI topic is stamped onto the primary channel. A broadcast there must not
+// ride a secondary channel's downlink into a primary channel that has downlink disabled.
+void test_receiveDropsDecodedBroadcastOnPkiTopic(void)
+{
+    setupPrimaryDownlinkOffSecondaryOn();
+    meshtastic_MeshPacket d = decoded;
+    d.to = NODENUM_BROADCAST;
+
+    unitTest->publish(&d, "!87654321", "PKI");
+
+    TEST_ASSERT_TRUE(mockRouter->packets_.empty());
+}
+
+// Same for a decoded packet addressed to some other node.
+void test_receiveDropsDecodedNotToUsOnPkiTopic(void)
+{
+    setupPrimaryDownlinkOffSecondaryOn();
+    mockNodeDB->emptyNode.bitfield |= NODEINFO_BITFIELD_HAS_USER_MASK; // both endpoints known
+
+    unitTest->publish(&decoded, "!87654321", "PKI"); // to=2
+
+    TEST_ASSERT_TRUE(mockRouter->packets_.empty());
+}
+
+// A plaintext direct message to us (what an unencrypted gateway uplinks on the PKI topic) is still accepted.
+void test_receiveAcceptsDecodedToUsOnPkiTopic(void)
+{
+    setupPrimaryDownlinkOffSecondaryOn();
+    meshtastic_MeshPacket d = decoded;
+    d.to = myNodeInfo.my_node_num;
+
+    unitTest->publish(&d, "!87654321", "PKI");
+
+    TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
+}
+
 // An envelope naming a channel we do not have is dropped, even though getByName falls back to
 // the primary channel - the case-sensitive global-id recheck must refuse the substitution.
 void test_receiveDropsUnknownChannelName(void)
@@ -1637,6 +1687,9 @@ void setup()
     RUN_TEST(test_receiveDropsPkiNotToUsWithUnknownEndpoints);
     RUN_TEST(test_receiveAcceptsPkiNotToUsWithKnownEndpoints);
     RUN_TEST(test_receiveDropsPkiNotToUsWithOnlySenderKnown);
+    RUN_TEST(test_receiveDropsDecodedBroadcastOnPkiTopic);
+    RUN_TEST(test_receiveDropsDecodedNotToUsOnPkiTopic);
+    RUN_TEST(test_receiveAcceptsDecodedToUsOnPkiTopic);
     RUN_TEST(test_receiveDropsUnknownChannelName);
     RUN_TEST(test_receiveDropsCaseMismatchedChannelName);
     RUN_TEST(test_receiveRejectsEnvelopeWithoutChannelId);
