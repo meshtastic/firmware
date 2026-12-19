@@ -18,6 +18,8 @@ class DeviceTelemetryModule : private concurrency::OSThread,
         : concurrency::OSThread("DeviceTelemetry"),
           ProtobufModule("DeviceTelemetry", meshtastic_PortNum_TELEMETRY_APP, &meshtastic_Telemetry_msg)
     {
+        // Promiscuous: learn from telemetry unicast between other nodes that we relay or overhear.
+        isPromiscuous = true;
         nodeStatusObserver.observe(&nodeStatus->onNewStatus);
         // The framework start delay (30s + 15s per periodic module) exists to let NodeInfo
         // go out first, but a power-saving SENSOR node deep-sleeps ~18s after boot - long
