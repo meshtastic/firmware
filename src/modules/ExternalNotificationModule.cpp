@@ -24,6 +24,7 @@
 #include "configuration.h"
 #include "gps/RTC.h"
 #include "main.h"
+#include "mesh/FactoryProfile.h"
 #include "mesh/Throttle.h"
 #include "mesh/generated/meshtastic/rtttl.pb.h"
 #include <Arduino.h>
@@ -387,6 +388,7 @@ ExternalNotificationModule::ExternalNotificationModule()
             memset(rtttlConfig.ringtone, 0, sizeof(rtttlConfig.ringtone));
             // The default ringtone is always loaded from userPrefs.jsonc
             strncpy(rtttlConfig.ringtone, USERPREFS_RINGTONE_RTTTL, sizeof(rtttlConfig.ringtone));
+            factoryProfileRingtone(rtttlConfig.ringtone, sizeof(rtttlConfig.ringtone));
         }
 #endif
 

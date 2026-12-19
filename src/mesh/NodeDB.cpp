@@ -7,7 +7,9 @@
 #include "Channels.h"
 #include "CryptoEngine.h"
 #include "Default.h"
+#include "EventMode.h"
 #include "FSCommon.h"
+#include "FactoryProfile.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "MessageStore.h"
@@ -626,11 +628,7 @@ NodeDB::NodeDB()
 
     // likewise the edition: it lives in persisted devicestate, so a vanilla install must
     // overwrite the previous event build's value. Before the CRC compare, so the change persists.
-#ifdef USERPREFS_FIRMWARE_EDITION
-    myNodeInfo.firmware_edition = USERPREFS_FIRMWARE_EDITION;
-#else
-    myNodeInfo.firmware_edition = meshtastic_FirmwareEdition_VANILLA;
-#endif
+    myNodeInfo.firmware_edition = eventMode::firmwareEdition();
     const NodeNum savedNodeNum = myNodeInfo.my_node_num;
     pickNewNodeNum();
     // Leaving a reserved number strands our saved self row under it; drop it before it becomes a phantom node.
@@ -828,8 +826,30 @@ NodeDB::NodeDB()
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
         config.position.gps_enabled = 0;
     }
+    // First boot ever, or the first after a factory reset
+    auto installFixedPosition = [&](meshtastic_Position &fixedGPS) {
+        fixedGPS.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
+        config.has_position = true;
+#if !MESHTASTIC_EXCLUDE_POSITIONDB
+        {
+            concurrency::LockGuard guard(&satelliteMutex);
+            nodePositions[getNodeNum()] = TypeConversions::ConvertToPositionLite(fixedGPS);
+        }
+        // nodePositions is a member map, so the nodeDatabase CRC compare above cannot see this write -
+        // and it has already run. Flag the segment or the fixed position is only persisted by chance.
+        saveWhat |= SEGMENT_NODEDATABASE;
+#endif
+        setLocalPosition(fixedGPS);
+        const bool configChanges = !config.position.fixed_position;
+        config.position.fixed_position = true;
+        // Same for config, whose CRC compare also ran before this block. Keep that compare's
+        // degraded-boot guard so an unreadable config is never overwritten with UNSET defaults.
+        if (configChanges && !configDecodeFailed)
+            saveWhat |= SEGMENT_CONFIG;
+    };
+    (void)installFixedPosition;
 #ifdef USERPREFS_FIXED_GPS
-    if (myNodeInfo.reboot_count == 1) { // Check if First boot ever or after Factory Reset.
+    if (myNodeInfo.reboot_count == 1) {
         meshtastic_Position fixedGPS = meshtastic_Position_init_default;
 #ifdef USERPREFS_FIXED_GPS_LAT
         fixedGPS.latitude_i = (int32_t)(USERPREFS_FIXED_GPS_LAT * 1e7);
@@ -844,26 +864,19 @@ NodeDB::NodeDB()
         fixedGPS.has_altitude = true;
 #endif
 #if defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON)
-        fixedGPS.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
-        config.has_position = true;
-#if !MESHTASTIC_EXCLUDE_POSITIONDB
-        {
-            concurrency::LockGuard guard(&satelliteMutex);
-            nodePositions[getNodeNum()] = TypeConversions::ConvertToPositionLite(fixedGPS);
-        }
-        // nodePositions is a member map, so the nodeDatabase CRC compare above cannot see this write -
-        // and it has already run. Flag the segment or the fixed position is only persisted by chance.
-        saveWhat |= SEGMENT_NODEDATABASE;
-#endif
-        setLocalPosition(fixedGPS);
-        config.position.fixed_position = true;
-        // Same for config, whose CRC compare also ran before this block. Keep that compare's
-        // degraded-boot guard so an unreadable config is never overwritten with UNSET defaults.
-        if (!configDecodeFailed)
-            saveWhat |= SEGMENT_CONFIG;
+        installFixedPosition(fixedGPS);
 #endif
     }
 #endif
+    // The profile's position is a factory default: its config merge sets fixed_position, so install the
+    // coordinates whenever this node has none stored (first boot or reset, any platform, new identity)
+    meshtastic_PositionLite storedFixed;
+    if (config.position.fixed_position &&
+        !(copyNodePosition(getNodeNum(), storedFixed) && (storedFixed.latitude_i != 0 || storedFixed.longitude_i != 0))) {
+        meshtastic_Position fixedGPS = meshtastic_Position_init_default;
+        if (factoryProfileFixedPosition(fixedGPS))
+            installFixedPosition(fixedGPS);
+    }
     sortMeshDB();
     // resetRadioConfig() above loaded config and channels, so this records the slot we booted on.
     refreshCommittedLoraSlot();
@@ -1273,11 +1286,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     config.lora.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
 
-#if USERPREFS_EVENT_MODE
-    config.lora.hop_limit = Default::eventModeHopLimit;
-#else
-    config.lora.hop_limit = HOP_RELIABLE;
-#endif
+    config.lora.hop_limit = eventMode::active() ? eventMode::hopLimit() : HOP_RELIABLE;
 #ifdef USERPREFS_CONFIG_LORA_IGNORE_MQTT
     config.lora.ignore_mqtt = USERPREFS_CONFIG_LORA_IGNORE_MQTT;
 #else
@@ -1510,6 +1519,11 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     initConfigIntervals();
     variantDefaultConfig();
     variantDefaultModuleConfig();
+    // A role the profile picks gets that role's defaults first, as a client's role change does
+    meshtastic_Config_DeviceConfig_Role profileRole;
+    if (factoryProfileRole(profileRole))
+        installRoleDefaults(profileRole);
+    factoryProfileMergeConfig(config);
 }
 
 void NodeDB::initConfigIntervals()
@@ -1900,27 +1914,25 @@ void NodeDB::installDefaultModuleConfig()
 #endif // !MESHTASTIC_EXCLUDE_BEACON
 
     initModuleConfigIntervals();
+    meshtastic_Config_DeviceConfig_Role profileRole;
+    if (factoryProfileRole(profileRole))
+        installRoleModuleDefaults(profileRole);
+    factoryProfileMergeModuleConfig(moduleConfig);
 }
 
 void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
 {
     if (role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
         initConfigIntervals();
-        initModuleConfigIntervals();
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
         config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
     } else if (role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
     } else if (role == meshtastic_Config_DeviceConfig_Role_SENSOR) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
-        moduleConfig.telemetry.environment_measurement_enabled = true;
-        moduleConfig.telemetry.environment_update_interval = 300;
     } else if (role == meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND) {
         config.position.position_broadcast_smart_enabled = false;
         config.position.position_broadcast_secs = 300; // Every 5 minutes
@@ -1932,11 +1944,9 @@ void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
         config.position.position_flags =
             (meshtastic_Config_PositionConfig_PositionFlags_ALTITUDE | meshtastic_Config_PositionConfig_PositionFlags_SPEED |
              meshtastic_Config_PositionConfig_PositionFlags_HEADING | meshtastic_Config_PositionConfig_PositionFlags_DOP);
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
     } else if (role == meshtastic_Config_DeviceConfig_Role_TRACKER) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
     } else if (role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
@@ -1949,12 +1959,31 @@ void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
         config.position.position_flags =
             (meshtastic_Config_PositionConfig_PositionFlags_ALTITUDE | meshtastic_Config_PositionConfig_PositionFlags_SPEED |
              meshtastic_Config_PositionConfig_PositionFlags_HEADING | meshtastic_Config_PositionConfig_PositionFlags_DOP);
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
     } else if (role == meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN) {
         config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY;
         config.device.node_info_broadcast_secs = MAX_INTERVAL;
         config.position.position_broadcast_smart_enabled = false;
         config.position.position_broadcast_secs = MAX_INTERVAL;
+    }
+    installRoleModuleDefaults(role);
+}
+
+void NodeDB::installRoleModuleDefaults(meshtastic_Config_DeviceConfig_Role role)
+{
+    if (role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
+        initModuleConfigIntervals();
+        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
+        moduleConfig.telemetry.device_update_interval = ONE_DAY;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_SENSOR) {
+        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
+        moduleConfig.telemetry.environment_measurement_enabled = true;
+        moduleConfig.telemetry.environment_update_interval = 300;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_TAK || role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
+        moduleConfig.telemetry.device_update_interval = ONE_DAY;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_TRACKER) {
+        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
+    } else if (role == meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN) {
         moduleConfig.neighbor_info.update_interval = MAX_INTERVAL;
         moduleConfig.telemetry.device_update_interval = MAX_INTERVAL;
         moduleConfig.telemetry.environment_update_interval = MAX_INTERVAL;
@@ -2436,6 +2465,8 @@ void NodeDB::installDefaultDeviceState()
     snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
 #endif
 
+    factoryProfileMergeOwner(owner);
+
     snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum()); // Default node ID now based on nodenum
     memcpy(owner.macaddr, ourMacAddr, sizeof(owner.macaddr));
     owner.has_is_unmessagable = true;
@@ -2696,39 +2727,41 @@ void NodeDB::loadFromDisk()
     configDecodeFailed = false;
     configLoadComplete = false;
 
-#if !USERPREFS_EVENT_MODE
+    const bool inEventMode = eventMode::active();
+    selectRadioProfileStorage(inEventMode);
 #ifdef FSCom
-    const char *eventProfileFiles[] = {EVENT_CONFIG_FILE_NAME, EVENT_CHANNEL_FILE_NAME, EVENT_BACKUP_FILE_NAME};
-    spiLock->lock();
-    for (const char *filename : eventProfileFiles) {
-        if (FSCom.exists(filename) && !FSCom.remove(filename))
-            LOG_WARN("Can't remove stale event profile file %s", filename);
+    if (!inEventMode) {
+        const char *eventProfileFiles[] = {EVENT_CONFIG_FILE_NAME, EVENT_CHANNEL_FILE_NAME, EVENT_BACKUP_FILE_NAME};
+        spiLock->lock();
+        for (const char *filename : eventProfileFiles) {
+            if (FSCom.exists(filename) && !FSCom.remove(filename))
+                LOG_WARN("Can't remove stale event profile file %s", filename);
+        }
+        spiLock->unlock();
     }
-    spiLock->unlock();
-#endif
 #endif
 
-#if USERPREFS_EVENT_MODE
     // Seed only a missing event config; never overwrite normal files after a corrupt event config.
     bool eventConfigMissing = false;
     eventProfileStorageUnavailable = false;
 #ifdef FSCom
-    spiLock->lock();
-    eventConfigMissing = !FSCom.exists(configFileName);
-    if (eventConfigMissing) {
-        const size_t totalBytes = fsTotalBytes();
-        const size_t usedBytes = fsUsedBytes();
-        eventProfileStorageUnavailable = !hasEventProfileStorageSpace(totalBytes, usedBytes);
-        if (eventProfileStorageUnavailable) {
-            LOG_ERROR("Event profile needs %u bytes free; only %u available. Changes won't persist",
-                      static_cast<unsigned>(EVENT_PROFILE_STORAGE_RESERVATION_BYTES),
-                      static_cast<unsigned>(totalBytes >= usedBytes ? totalBytes - usedBytes : 0));
+    if (inEventMode) {
+        spiLock->lock();
+        eventConfigMissing = !FSCom.exists(configFileName);
+        if (eventConfigMissing) {
+            const size_t totalBytes = fsTotalBytes();
+            const size_t usedBytes = fsUsedBytes();
+            eventProfileStorageUnavailable = !hasEventProfileStorageSpace(totalBytes, usedBytes);
+            if (eventProfileStorageUnavailable) {
+                LOG_ERROR("Event profile needs %u bytes free; only %u available. Changes won't persist",
+                          static_cast<unsigned>(EVENT_PROFILE_STORAGE_RESERVATION_BYTES),
+                          static_cast<unsigned>(totalBytes >= usedBytes ? totalBytes - usedBytes : 0));
+            }
         }
+        spiLock->unlock();
     }
-    spiLock->unlock();
 #endif
     bool initializedEventConfig = false;
-#endif
 
     meshtastic_Config_SecurityConfig backupSecurity = meshtastic_Config_SecurityConfig_init_zero;
 
@@ -2918,8 +2951,7 @@ void NodeDB::loadFromDisk()
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
                       &config);
-#if USERPREFS_EVENT_MODE
-    if (eventConfigMissing && state != LoadFileResult::LOAD_SUCCESS) {
+    if (inEventMode && eventConfigMissing && state != LoadFileResult::LOAD_SUCCESS) {
         const LoadFileResult eventConfigState = state;
         const LoadFileResult standardConfigState =
             loadProto(STANDARD_CONFIG_FILE_NAME, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
@@ -2942,7 +2974,6 @@ void NodeDB::loadFromDisk()
             state = standardConfigState == LoadFileResult::DECODE_FAILED ? LoadFileResult::DECODE_FAILED : eventConfigState;
         }
     }
-#endif
     if (state == LoadFileResult::DECODE_FAILED) {
         // Config file present but undecodable this boot (corruption / torn write / transient decrypt fail).
         // loadProto() already zeroed `config`, so the keypair is gone from RAM; minting a new one would change
@@ -2999,14 +3030,19 @@ void NodeDB::loadFromDisk()
     config.lora.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
 
-#if USERPREFS_EVENT_MODE
+    // Nobody is a router in event mode, including a role carried over from the normal config
+    if (inEventMode && (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+                        config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE)) {
+        LOG_WARN("Event mode: role %d becomes CLIENT", config.device.role);
+        config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    }
+
     if (initializedEventConfig) {
         // This is the first durable event-profile write.  A failed write is
         // safe: normal files remain untouched and the next event boot retries.
         if (!saveToDisk(SEGMENT_CONFIG))
             LOG_ERROR("Can't persist initial event config");
     }
-#endif
 
     if (backupSecurity.private_key.size > 0) {
         LOG_DEBUG("Restore security config backup");
@@ -3149,41 +3185,37 @@ void NodeDB::loadFromDisk()
             }
         }
 
-        // Backups are outside saveToDisk(), but can contain radio profile PSKs. Only event builds
-        // introduce a second backup file, so leave normal-firmware backup handling unchanged.
-#if USERPREFS_EVENT_MODE
+        // Backups are outside saveToDisk(), but can contain radio profile PSKs. Only event mode
+        // introduces a second backup file, so leave normal-firmware backup handling unchanged.
 #ifdef FSCom
-        spiLock->lock();
-        const bool activeBackupExists = FSCom.exists(backupFileName);
-        spiLock->unlock();
-        if (activeBackupExists && !EncryptedStorage::isEncrypted(backupFileName)) {
-            LOG_INFO("Migrating %s to encrypted storage", backupFileName);
-            if (!EncryptedStorage::migrateFile(backupFileName)) {
-                LOG_ERROR("Can't migrate %s to encrypted storage", backupFileName);
-                storageCorruptThisLoad = true;
-            }
-        }
-#endif
-#endif
-
-        // Event firmware keeps the normal radio profile inactive, so migrate it separately.
-#if USERPREFS_EVENT_MODE
-#ifdef FSCom
-        const char *inactiveRadioProfileFiles[] = {STANDARD_CONFIG_FILE_NAME, STANDARD_CHANNEL_FILE_NAME,
-                                                   STANDARD_BACKUP_FILE_NAME};
-        for (const char *fn : inactiveRadioProfileFiles) {
+        if (inEventMode) {
             spiLock->lock();
-            const bool exists = FSCom.exists(fn);
+            const bool activeBackupExists = FSCom.exists(backupFileName);
             spiLock->unlock();
-            if (exists && !EncryptedStorage::isEncrypted(fn)) {
-                LOG_INFO("Migrating inactive radio profile %s to encrypted storage", fn);
-                if (!EncryptedStorage::migrateFile(fn)) {
-                    LOG_ERROR("Can't migrate %s to encrypted storage", fn);
+            if (activeBackupExists && !EncryptedStorage::isEncrypted(backupFileName)) {
+                LOG_INFO("Migrating %s to encrypted storage", backupFileName);
+                if (!EncryptedStorage::migrateFile(backupFileName)) {
+                    LOG_ERROR("Can't migrate %s to encrypted storage", backupFileName);
                     storageCorruptThisLoad = true;
                 }
             }
+
+            // Event mode keeps the normal radio profile inactive, so migrate it separately.
+            const char *inactiveRadioProfileFiles[] = {STANDARD_CONFIG_FILE_NAME, STANDARD_CHANNEL_FILE_NAME,
+                                                       STANDARD_BACKUP_FILE_NAME};
+            for (const char *fn : inactiveRadioProfileFiles) {
+                spiLock->lock();
+                const bool exists = FSCom.exists(fn);
+                spiLock->unlock();
+                if (exists && !EncryptedStorage::isEncrypted(fn)) {
+                    LOG_INFO("Migrating inactive radio profile %s to encrypted storage", fn);
+                    if (!EncryptedStorage::migrateFile(fn)) {
+                        LOG_ERROR("Can't migrate %s to encrypted storage", fn);
+                        storageCorruptThisLoad = true;
+                    }
+                }
+            }
         }
-#endif
 #endif
     }
 #endif
@@ -3578,8 +3610,7 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
     spiLock->unlock();
 #endif
 
-#if USERPREFS_EVENT_MODE
-    if (eventProfileStorageUnavailable) {
+    if (eventMode::active() && eventProfileStorageUnavailable) {
         if (saveWhat & SEGMENT_CONFIG) {
             LOG_WARN("Skip event config write: insufficient profile storage at boot");
             saveWhat &= ~SEGMENT_CONFIG;
@@ -3589,7 +3620,6 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
             saveWhat &= ~SEGMENT_CHANNELS;
         }
     }
-#endif
 
     if (saveWhat & SEGMENT_CONFIG) {
         config.has_device = true;

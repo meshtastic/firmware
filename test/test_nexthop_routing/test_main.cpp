@@ -1460,8 +1460,8 @@ void test_event_mode_hop_behavior(void)
     p.hop_limit = HOP_MAX;
 
     TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&p));
-    TEST_ASSERT_EQUAL_UINT8(Default::eventModeRelayHopLimit, mockIface->lastHopLimit);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Default::eventModeRelayHopLimit + 1), mockIface->lastHopStart);
+    TEST_ASSERT_EQUAL_UINT8(eventMode::relayHopLimit(), mockIface->lastHopLimit);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(eventMode::relayHopLimit() + 1), mockIface->lastHopStart);
 
     config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
     p = makeRebroadcastCandidate(NODENUM_BROADCAST);
@@ -1469,15 +1469,15 @@ void test_event_mode_hop_behavior(void)
     p.hop_limit = HOP_MAX;
 
     TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p));
-    TEST_ASSERT_EQUAL_UINT8(Default::eventModeRelayHopLimit, mockIface->lastHopLimit);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Default::eventModeRelayHopLimit + 1), mockIface->lastHopStart);
+    TEST_ASSERT_EQUAL_UINT8(eventMode::relayHopLimit(), mockIface->lastHopLimit);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(eventMode::relayHopLimit() + 1), mockIface->lastHopStart);
 
     p = makeRebroadcastCandidate(NODENUM_BROADCAST);
     p.hop_start = 0;
     p.hop_limit = HOP_MAX;
 
     TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p));
-    TEST_ASSERT_EQUAL_UINT8(Default::eventModeRelayHopLimit, mockIface->lastHopLimit);
+    TEST_ASSERT_EQUAL_UINT8(eventMode::relayHopLimit(), mockIface->lastHopLimit);
     TEST_ASSERT_EQUAL_UINT8(0, mockIface->lastHopStart);
 }
 #endif

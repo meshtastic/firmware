@@ -1,8 +1,10 @@
 #include "Channels.h"
+#include "FactoryProfile.h"
 
 #include "CryptoEngine.h"
 #include "Default.h"
 #include "DisplayFormatters.h"
+#include "EventMode.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
 #include "configuration.h"
@@ -130,6 +132,8 @@ void Channels::initDefaultLoraConfig()
 #ifdef USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY
     loraConfig.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
+    // A factory profile's modem settings are defaults too: without this, first boot reverts them
+    factoryProfileMergeLoraModem(loraConfig);
 }
 
 bool Channels::ensureLicensedOperation()
@@ -330,6 +334,10 @@ void Channels::initDefaults()
 #else
     initDefaultChannel(0);
 #endif
+    if (factoryProfileMergeChannels(channelFile)) {
+        for (pb_size_t i = 0; i < channelFile.channels_count; i++)
+            fixupChannel((ChannelIndex)i);
+    }
 }
 
 bool Channels::resolvePrimaryIndex()
@@ -423,9 +431,9 @@ void Channels::setChannel(const meshtastic_Channel &c)
 
 bool Channels::anyMqttEnabled()
 {
-#if USERPREFS_EVENT_MODE && !MESHTASTIC_EXCLUDE_MQTT
+#if !MESHTASTIC_EXCLUDE_MQTT
     // Don't publish messages on the public MQTT broker if we are in event mode
-    if (mqtt && mqtt->isUsingDefaultServer() && mqtt->isUsingDefaultRootTopic()) {
+    if (eventMode::active() && mqtt && mqtt->isUsingDefaultServer() && mqtt->isUsingDefaultRootTopic()) {
         return false;
     }
 #endif
