@@ -1,4 +1,5 @@
 #include "MainLoopCalls.h"
+#include <algorithm>
 #include <chrono>
 
 // How often the main loop looks for calls: the latency a web request adds.
@@ -16,7 +17,8 @@ bool MainLoopCalls::run(std::function<void()> fn, uint32_t timeoutMs)
         finishedCv.wait(guard, [&] { return call->finished; });
         return true;
     }
-    call->abandoned = true; // runOnce() drops it unrun
+    // Never started, so still queued: drop it now, releasing what fn captured, rather than when a drain reaches it.
+    queue.erase(std::find(queue.begin(), queue.end(), call));
     return false;
 }
 
@@ -32,8 +34,6 @@ int32_t MainLoopCalls::runOnce()
         std::shared_ptr<Call> call;
         {
             std::lock_guard<std::mutex> guard(lock);
-            while (!queue.empty() && queue.front()->abandoned)
-                queue.pop_front();
             if (queue.empty())
                 break;
             call = queue.front();

@@ -27,7 +27,6 @@ class MainLoopCalls : public concurrency::OSThread
         std::function<void()> fn;
         bool started = false;
         bool finished = false;
-        bool abandoned = false;
     };
     std::mutex lock;
     std::condition_variable finishedCv;

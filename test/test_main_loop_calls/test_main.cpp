@@ -9,6 +9,7 @@
 // Regressions guarded if these assertions are deleted or relaxed:
 //   - a call running on the calling thread instead of the main loop (the original race);
 //   - a call the main loop did not reach in time running later anyway, after its handler has answered 503 and returned;
+//   - a call that timed out staying queued, holding its request body or response buffer until a drain reaches it;
 //   - a call the main loop already started being abandoned at the timeout, so the handler answers before the work ends;
 //   - one runOnce() running calls queued while it drains, so REST clients that keep queueing hold the main loop.
 //
@@ -93,14 +94,17 @@ void test_call_not_reached_in_time_never_runs()
     std::atomic<bool> ran{false};
     bool ok = true;
     bool ranAtReturn = true;
+    auto captured = std::make_shared<int>(0); // stands in for a request body the call owns
 
-    std::thread handler([&] {
-        ok = calls.run([&] { ran = true; }, 50);
+    std::thread handler([&, captured] {
+        ok = calls.run([&ran, captured] { ran = true; }, 50);
         ranAtReturn = ran.load();
     });
     handler.join(); // nothing pumps the main loop meanwhile
     TEST_ASSERT_FALSE(ok);
     TEST_ASSERT_FALSE_MESSAGE(ranAtReturn, "a call the main loop never reached cannot have run");
+    TEST_ASSERT_EQUAL_MESSAGE(0, calls.queued(), "a call that timed out must leave the queue at once");
+    TEST_ASSERT_EQUAL_MESSAGE(1, captured.use_count(), "a call that timed out must release what it captured");
 
     calls.runOnce(); // the main loop gets there after the handler gave up
     TEST_ASSERT_FALSE_MESSAGE(ran.load(), "an abandoned call must not run once the handler has answered");
