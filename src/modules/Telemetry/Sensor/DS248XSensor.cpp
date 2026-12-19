@@ -57,8 +57,7 @@ void DS248XSensor::printROM(const uint8_t *rom)
 
 bool DS248XSensor::searchROM(uint8_t *rom)
 {
-    return resetAndSearchOneWire([this]() { return ds248x.OneWireSearchReset(); },
-                                 [this, rom]() { return ds248x.OneWireSearch(rom); });
+    return resetAndSearchOneWire(ds248x, rom);
 }
 
 bool DS248XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)

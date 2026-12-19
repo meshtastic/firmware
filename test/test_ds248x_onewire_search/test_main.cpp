@@ -18,14 +18,14 @@ void tearDown(void) {}
 class StatefulOneWireSearch
 {
   public:
-    bool resetSearch()
+    bool OneWireSearchReset()
     {
         resetCount++;
         lastDeviceFlag = false;
         return true;
     }
 
-    bool search(bool devicePresent)
+    bool OneWireSearch(uint8_t *rom)
     {
         searchCount++;
         if (lastDeviceFlag) {
@@ -35,12 +35,14 @@ class StatefulOneWireSearch
         if (!devicePresent) {
             return false;
         }
+        rom[0] = 0x28;
         lastDeviceFlag = true;
         return true;
     }
 
     void leaveSearchExhausted() { lastDeviceFlag = true; }
 
+    bool devicePresent = false;
     uint8_t resetCount = 0;
     uint8_t searchCount = 0;
 
@@ -50,8 +52,9 @@ class StatefulOneWireSearch
 
 static bool scanChannel(StatefulOneWireSearch &driver, bool devicePresent)
 {
-    return resetAndSearchOneWire([&driver]() { return driver.resetSearch(); },
-                                 [&driver, devicePresent]() { return driver.search(devicePresent); });
+    uint8_t rom[8] = {};
+    driver.devicePresent = devicePresent;
+    return resetAndSearchOneWire(driver, rom);
 }
 
 void test_shared_search_state_does_not_skip_odd_channels()
