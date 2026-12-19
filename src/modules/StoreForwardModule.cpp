@@ -208,6 +208,7 @@ void StoreForwardModule::historyAdd(const meshtastic_MeshPacket &mp)
     // unsigned. Not meaningful for the non-local (StoreAndForward-protobuf-wrapped, relayed to
     // another S&F client node) branch below, so only restored there - see preparePayload().
     this->packetHistory[this->packetHistoryTotalCount].xeddsa_signed = mp.xeddsa_signed;
+    this->packetHistory[this->packetHistoryTotalCount].pki_encrypted = mp.pki_encrypted;
     this->packetHistory[this->packetHistoryTotalCount].payload_size = p.payload.size;
     this->packetHistory[this->packetHistoryTotalCount].rx_rssi = mp.rx_rssi;
     this->packetHistory[this->packetHistoryTotalCount].has_rx_rssi = mp.has_rx_rssi;
@@ -292,6 +293,8 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
                     // payload in a meshtastic_StoreAndForward protobuf for another S&F client
                     // node, a different wire format with no top-level signed flag to carry.
                     p->xeddsa_signed = this->packetHistory[i].xeddsa_signed;
+                    // Without it the phone files a PKI DM as a channel DM. The key is not kept: clients read only the flag.
+                    p->pki_encrypted = this->packetHistory[i].pki_encrypted;
                 } else {
                     meshtastic_StoreAndForward sf = meshtastic_StoreAndForward_init_zero;
                     sf.which_variant = meshtastic_StoreAndForward_text_tag;
