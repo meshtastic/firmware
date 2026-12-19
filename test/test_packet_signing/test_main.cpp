@@ -2508,7 +2508,7 @@ void test_C27_pki_dm_from_a_stale_key_is_answered_with_no_channel(void)
 
 // C28-C30: a signature that fails against the key we hold is relayed as opaque traffic, not dropped
 // (Router.cpp passesRoutingAuthGate, DECODE_SIGNATURE_MISMATCH). Our key may be one an attacker planted
-// after a NodeInfo flood rolled the real one out of NodeDB (GHSA-2g3g). Dropping then black-holes that
+// after a NodeInfo flood rolled the real one out of NodeDB. Dropping then black-holes that
 // node's signed traffic at every poisoned relay, including the signed NodeInfo that carries its true key,
 // so nodes beyond the relay never learn it. Relayed opaquely, the original bytes reach nodes holding the
 // right key, which verify it themselves; the relay still delivers, remembers and answers nothing.
@@ -2555,7 +2555,7 @@ void test_C28_signature_failing_our_key_is_relayed_opaquely(void)
     const uint32_t lastHeard = mockNodeDB->getMeshNode(REMOTE_NODE)->last_heard;
 
     meshtastic_MeshPacket wire = makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, 0xC2800028);
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY), gateVerdict(wire));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY), gateVerdict(wire));
 
     moduleConfig.mqtt.enabled = true;
     runPipelineIngress(wire);
@@ -2611,12 +2611,12 @@ void test_C30_only_key_dependent_signature_failures_relay_opaquely(void)
     const NodeNum signer = crc32Buffer(pub, sizeof(pub));
     mockNodeDB->addNode(signer);
     mockNodeDB->setPublicKey(signer, pub);
-    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY),
                               gateVerdict(makeSignedNodeInfoBroadcast(signer, otherPub, 0xC3000030)),
                               "a NodeInfo claiming a key other than ours must relay opaquely");
 
     // A first-contact NodeInfo whose key does not hash to the sender (A16's shape): we hold no key.
-    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY),
                               gateVerdict(makeSignedNodeInfoBroadcast(signer ^ 1, pub, 0xC3010030)),
                               "an invalid first-contact NodeInfo must relay opaquely");
 
@@ -2634,6 +2634,38 @@ void test_C30_only_key_dependent_signature_failures_relay_opaquely(void)
     memset(malformed.decoded.xeddsa_signature.bytes, 0x5C, malformed.decoded.xeddsa_signature.size);
     TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::REJECT), gateVerdict(channelEncode(malformed)),
                               "a malformed signature must stay a reject");
+}
+
+// C31: a signature mismatch decrypted on one of our channels, so it is not a PKI DM whatever channel hash it
+// carries. perhapsUplinkOpaquePki() (Router.cpp) takes a hash of 0 to mean PKI and would publish such a packet
+// under the PKI topic, skipping the channel's uplink setting and the sender's MQTT consent bit. The mismatch
+// verdict keeps it to the LoRa relay. Deleting these assertions lets a packet whose signature we could not
+// verify reach the broker through a channel that happens to hash to 0.
+void test_C31_signature_mismatch_on_a_zero_hash_channel_is_not_uplinked_as_pki(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE);
+    moduleConfig.mqtt.enabled = true;
+    moduleConfig.mqtt.encryption_enabled = true;
+    strcpy(moduleConfig.mqtt.root, "msh");
+    meshtastic_ChannelSettings &primary = channels.getByIndex(0).settings;
+    primary.uplink_enabled = true;
+    // Name the primary so its hash is 0, the hash a PKI DM carries. A second character of 0 leaves "A" alone,
+    // which is then the key's own hash.
+    const int16_t keyHash = channels.hashFor(0, "");
+    primary.name[0] = 'A';
+    primary.name[1] = static_cast<char>(keyHash ^ 'A');
+    primary.name[2] = '\0';
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL_MESSAGE(0, channels.getHash(0), "fixture needs a primary channel whose hash is 0");
+
+    storePlantedKey(REMOTE_NODE);
+    meshtastic_MeshPacket wire = makeSignedWirePacket(REMOTE_NODE, REMOTE_NODE + 1, 0xC3100031);
+    TEST_ASSERT_EQUAL(0, wire.channel);
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY), gateVerdict(wire));
+
+    runPipelineIngress(wire);
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the mismatch is still relayed over LoRa");
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineMqtt->queueSize(), "a signature mismatch must not be uplinked as a PKI DM");
 }
 
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
@@ -3225,6 +3257,7 @@ void setup()
     RUN_TEST(test_C28_signature_failing_our_key_is_relayed_opaquely);
     RUN_TEST(test_C29_signature_failing_our_key_to_or_from_us_is_rejected);
     RUN_TEST(test_C30_only_key_dependent_signature_failures_relay_opaquely);
+    RUN_TEST(test_C31_signature_mismatch_on_a_zero_hash_channel_is_not_uplinked_as_pki);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

@@ -933,9 +933,9 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
     }
     if (state == DecodeState::DECODE_SIGNATURE_MISMATCH) {
         // Our key may be a planted one, so relay as opaque for nodes holding the right key; deliver nothing.
-        // To or from us it stays rejected, keeping forged senders off the ACK path.
-        if (!isToUs(p) && !isFromUs(p))
-            return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
+        // To or from us it stays rejected, keeping forged senders off the ACK path, as does a blocked event coordinate.
+        if (!isToUs(p) && !isFromUs(p) && !isBlockedEventCoordinatePacket(&authCandidate))
+            return RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY;
         LOG_WARN("Packet rejected by signature policy");
         return RoutingAuthVerdict::REJECT;
     }
@@ -1971,7 +1971,8 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         packetPool.release(p);
         return;
     }
-    if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY) {
+    if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY ||
+        authVerdict == RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY) {
         // A packet we originated but cannot decrypt (a PKI DM we sent, overheard being rebroadcast)
         // is opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit
         // ACK that marks a DM "Delivered to mesh" never fires. The ACK is header-only (from/id), so
@@ -1979,7 +1980,8 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         if (isFromUs(p))
             perhapsGenerateImplicitAckForOwnOverheard(p);
         relayOpaquePacket(p);
-        perhapsUplinkOpaquePki(p);
+        if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY)
+            perhapsUplinkOpaquePki(p);
         packetPool.release(p);
         return;
     }

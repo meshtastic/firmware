@@ -219,7 +219,10 @@ void SimRadio::startSend(meshtastic_MeshPacket *txp)
     // decrypt them as if they had arrived over the air (see unpackAndReceive()).
     bool carryEncrypted = p->pki_encrypted;
     if (!carryEncrypted) {
-        perhapsDecode(p);
+        // Decode a copy: a packet that decrypts but fails its signature check goes on as the original ciphertext.
+        meshtastic_MeshPacket decoded = *p;
+        if (perhapsDecode(&decoded) == DecodeState::DECODE_SUCCESS)
+            *p = decoded;
         // Channel packets we couldn't decrypt (e.g. relaying an unknown channel) are carried too.
         carryEncrypted = (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag);
     }

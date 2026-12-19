@@ -361,7 +361,15 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 
 // DECODE_SIGNATURE_MISMATCH: a signature failed against the key we hold for the sender, or the one its NodeInfo claims.
 enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT, DECODE_SIGNATURE_MISMATCH };
-enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT, NAK_UNKNOWN_PUBKEY, NAK_NO_CHANNEL };
+// SIGNATURE_MISMATCH_RELAY_ONLY: relay as OPAQUE_RELAY_ONLY, but it decrypted on a channel, so it is never uplinked as PKI.
+enum class RoutingAuthVerdict {
+    ACCEPT,
+    OPAQUE_RELAY_ONLY,
+    REJECT,
+    NAK_UNKNOWN_PUBKEY,
+    NAK_NO_CHANNEL,
+    SIGNATURE_MISMATCH_RELAY_ONLY
+};
 
 /** FIXME - move this into a mesh packet class
  * Remove any encryption and decode the protobufs inside this packet (if necessary).
