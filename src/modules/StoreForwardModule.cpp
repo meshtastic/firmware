@@ -176,6 +176,7 @@ meshtastic_MeshPacket *StoreForwardModule::getForPhone()
             if (histSize) {
                 this->busy = true;
                 this->busyTo = to;
+                this->busyChannel = ANY_CHANNEL; // our own phone gets every channel, also when runOnce() sends it
             } else {
                 return nullptr;
             }
