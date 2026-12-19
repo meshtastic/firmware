@@ -152,7 +152,9 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
 
         if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA) {
             rxDupe++;
-            stopRetransmission(p->from, p->id);
+            // Our own copy stops retries only via the implicit ACK path; a forged dupe header must not.
+            if (!isFromUs(p))
+                stopRetransmission(p->from, p->id);
         }
 
         // If it was a fallback to flooding, try to relay again
@@ -400,6 +402,35 @@ PendingPacket *NextHopRouter::findPendingPacket(GlobalPacketId key)
         return NULL;
 }
 
+void NextHopRouter::noteWireForm(const meshtastic_MeshPacket *p)
+{
+    if (p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        return;
+    // p->from for origin safety: Router::send() has replaced a phone-originated 0 with our own node number.
+    PendingPacket *rec = findPendingPacket(p->from, p->id);
+    if (!rec || !rec->wire.empty())
+        return; // Retries resend the first frame (allocRetryCopy), so a relay of any attempt carries these bytes
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+    // An encoded traceroute we originated keeps the header match; a phone-supplied encrypted one is
+    // recognised after decoding its recorded frame in tier 2 instead.
+    if (rec->packet && rec->packet->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+        rec->packet->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
+        return;
+#endif
+    rec->wire.assign(p->encrypted.bytes, p->encrypted.bytes + p->encrypted.size);
+    rec->wireChannel = p->channel;
+    rec->wirePki = p->pki_encrypted;
+}
+
+meshtastic_MeshPacket *NextHopRouter::allocRetryCopy(const PendingPacket &p)
+{
+    // The pending packet stays decoded: the final NAK needs its local channel index, not the wire's channel byte
+    meshtastic_MeshPacket *copy = packetPool.allocCopy(*p.packet);
+    if (copy && !p.wire.empty())
+        useEncodedPayload(copy, p.wire.data(), p.wire.size(), p.wireChannel, p.wirePki);
+    return copy;
+}
+
 /**
  * Stop any retransmissions we are doing of the specified node/packet ID pair
  */
@@ -538,7 +569,7 @@ int32_t NextHopRouter::doRetransmissions()
                             trafficManagementModule->clearNextHop(p.packet->to);
                         }
 #endif
-                        if (auto *copy = packetPool.allocCopy(*p.packet)) {
+                        if (auto *copy = allocRetryCopy(p)) {
                             if (FloodingRouter::send(copy) == ERRNO_SHOULD_RELEASE)
                                 packetPool.release(copy);
                         }
@@ -555,18 +586,18 @@ int32_t NextHopRouter::doRetransmissions()
                             meshtastic_NodeInfoLite *sentTo = nodeDB->getMeshNode(p.packet->to);
                             if (sentTo)
                                 sentTo->next_hop = NO_NEXT_HOP_PREFERENCE;
-                            if (auto *copy = packetPool.allocCopy(*p.packet)) {
+                            if (auto *copy = allocRetryCopy(p)) {
                                 if (FloodingRouter::send(copy) == ERRNO_SHOULD_RELEASE)
                                     packetPool.release(copy);
                             }
                         } else {
-                            if (auto *copy = packetPool.allocCopy(*p.packet)) {
+                            if (auto *copy = allocRetryCopy(p)) {
                                 if (sendWithNextHop(copy, false) == ERRNO_SHOULD_RELEASE)
                                     packetPool.release(copy);
                             }
                         }
 #else
-                        if (auto *copy = packetPool.allocCopy(*p.packet)) {
+                        if (auto *copy = allocRetryCopy(p)) {
                             if (sendWithNextHop(copy, false) == ERRNO_SHOULD_RELEASE)
                                 packetPool.release(copy);
                         }
@@ -575,7 +606,7 @@ int32_t NextHopRouter::doRetransmissions()
                 } else {
                     // Note: we call the superclass version because we don't want to have our version of send() add a new
                     // retransmission record
-                    if (auto *copy = packetPool.allocCopy(*p.packet)) {
+                    if (auto *copy = allocRetryCopy(p)) {
                         if (FloodingRouter::send(copy) == ERRNO_SHOULD_RELEASE)
                             packetPool.release(copy);
                     }

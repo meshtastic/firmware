@@ -9,6 +9,7 @@
 #include "mesh-pb-constants.h"
 #include "modules/NodeInfoModule.h"
 #include "modules/RoutingModule.h"
+#include <cstring>
 
 // ReliableRouter::ReliableRouter() {}
 
@@ -63,7 +64,54 @@ ErrorCode ReliableRouter::send(meshtastic_MeshPacket *p)
     return result;
 }
 
-void ReliableRouter::perhapsGenerateImplicitAckForOwnOverheard(const meshtastic_MeshPacket *p)
+static bool sameMessage(const meshtastic_Data &a, const meshtastic_Data &b)
+{
+    return a.portnum == b.portnum && a.payload.size == b.payload.size &&
+           memcmp(a.payload.bytes, b.payload.bytes, a.payload.size) == 0 && a.want_response == b.want_response &&
+           a.dest == b.dest && a.source == b.source && a.request_id == b.request_id && a.reply_id == b.reply_id &&
+           a.emoji == b.emoji;
+}
+
+bool ReliableRouter::sameContentAsRecorded(const PendingPacket &old, const meshtastic_MeshPacket &p, uint8_t &channelIndex)
+{
+    meshtastic_Data heard = {};
+    uint8_t heardChannel = 0;
+    meshtastic_MeshPacket scratch = p;
+    if (!authenticatedDataFor(p, heard, heardChannel)) {
+        // The MQTT task can replace the cache slot; decode a copy instead, reusing one scratch packet.
+        if (perhapsDecode(&scratch) != DecodeState::DECODE_SUCCESS)
+            return false;
+        heard = scratch.decoded;
+        heardChannel = scratch.channel;
+    }
+
+    // Reuse the scratch packet for our recorded frame without receive policy: our own frame needs no
+    // signature check and must leave NodeDB signer state untouched.
+    scratch = *old.packet;
+    if (old.wire.size() > sizeof(scratch.encrypted.bytes))
+        return false;
+    scratch.from = getFrom(old.packet);
+    scratch.channel = old.wireChannel;
+    scratch.pki_encrypted = old.wirePki;
+    scratch.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    memcpy(scratch.encrypted.bytes, old.wire.data(), old.wire.size());
+    scratch.encrypted.size = old.wire.size();
+    scratch.xeddsa_signed = false;
+    if (perhapsDecode(&scratch, false) != DecodeState::DECODE_SUCCESS)
+        return false;
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+    if (scratch.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP) {
+        channelIndex = scratch.channel;
+        return true;
+    }
+#endif
+    if (heardChannel != scratch.channel || !sameMessage(heard, scratch.decoded))
+        return false;
+    channelIndex = heardChannel;
+    return true;
+}
+
+void ReliableRouter::perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p)
 {
     // Note: do not use getFrom() here, because we want to ignore messages sent from phone
     if (p->from != getNodeNum())
@@ -73,21 +121,35 @@ void ReliableRouter::perhapsGenerateImplicitAckForOwnOverheard(const meshtastic_
 
     // We are seeing someone rebroadcast one of our transmissions. If this is the first time we saw
     // this, cancel any retransmissions we have queued up and generate an internal ack for the
-    // original sending process. Header-only (from/id), so it works even for a packet we cannot
-    // decrypt - notably a PKI DM we originated, which is opaque to us when overheard.
+    // original sending process. Works for a packet we cannot decrypt - notably a PKI DM we
+    // originated, which is opaque to us when overheard - because the exact-frame check needs no decode.
 
     // This "optimization", does save lots of airtime. For DMs, you also get a real ACK back
     // from the intended recipient.
-    auto key = GlobalPacketId(getFrom(p), p->id);
+    // p->from for origin safety: the guard above accepted only our own address, and a received frame
+    // never carries 0 (the radio drops sender==0), so this is the sender as heard, not a client's claim.
+    auto key = GlobalPacketId(p->from, p->id);
     auto old = findPendingPacket(key);
     if (old) {
+        // Exact recorded frame first; re-encoded channel traffic is accepted only when its decoded
+        // content matches our recorded frame; everything else with our cleartext header is ignored.
+        const bool encryptedCopy = p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag;
+        const bool recorded = !old->wire.empty();
+        const bool exact = recorded && encryptedCopy && p->encrypted.size == old->wire.size() &&
+                           memcmp(p->encrypted.bytes, old->wire.data(), old->wire.size()) == 0;
+        uint8_t ackChannel = old->packet->channel;
+        if (recorded && encryptedCopy && !exact && (old->wirePki || !sameContentAsRecorded(*old, *p, ackChannel))) {
+            // Attacker-triggerable at will, so DEBUG: a flood of these is the check working, not a fault.
+            LOG_DEBUG("Overheard 0x%08x with our header but not our message, ignore", p->id);
+            return;
+        }
         LOG_DEBUG("Generate implicit ack");
         // NOTE: we do NOT check p->wantAck here because p is the INCOMING rebroadcast and that packet is not expected to be
         // marked as wantAck
         // Pass the overheard rebroadcast as the relay source so the ack carries the relaying node's id
         // and the RSSI/SNR we heard it at.
         // The ack also carries the copy's transport, so sniffReceived() stops the retries only for a LoRa copy.
-        sendAckNak(meshtastic_Routing_Error_NONE, getFrom(p), p->id, old->packet->channel, 0, false, p);
+        sendAckNak(meshtastic_Routing_Error_NONE, getFrom(p), p->id, ackChannel, 0, false, p);
     } else {
         LOG_DEBUG("Didn't find pending packet");
     }
@@ -95,7 +157,7 @@ void ReliableRouter::perhapsGenerateImplicitAckForOwnOverheard(const meshtastic_
 
 bool ReliableRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
 {
-    perhapsGenerateImplicitAckForOwnOverheard(p);
+    perhapsAckOurRelayedPacket(p);
 
     /* At this point we have already deleted the pending retransmission if this packet was an (implicit) ACK to it.
        Now for all other pending retransmissions, we have to add the airtime of this received packet to the retransmission timer,
@@ -235,7 +297,7 @@ bool ReliableRouter::ackProofPermitsAction(const meshtastic_MeshPacket *p, Packe
     // all forces a DH. With it, only ids we genuinely have outstanding can, and only while pending.
     //
     // The cost of that gate: a relay's rebroadcast of our own DM already cleared this entry via
-    // perhapsGenerateImplicitAckForOwnOverheard, so on most multi-hop DMs the peer's genuine proof
+    // perhapsAckOurRelayedPacket, so on most multi-hop DMs the peer's genuine proof
     // arrives after the entry is gone and reads ABSENT. Do not "fix" that by dropping the gate - it
     // is the DoS guard. Checking the proof before the echo clears the entry, or keeping a short-lived
     // record of completed sends to verify against, is the shape of a real fix.

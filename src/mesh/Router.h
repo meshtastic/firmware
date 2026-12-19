@@ -194,12 +194,14 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     virtual bool relayOpaquePacket(const meshtastic_MeshPacket *) { return false; }
 
     /**
-     * Generate the implicit ACK for our own transmission overheard being rebroadcast, using header
-     * fields only (from/id). Split out of shouldFilterReceived() so it can also run when the auth
-     * gate short-circuits a packet we cannot decrypt (a PKI DM we originated is opaque to us, so
-     * without this the client never sees "Delivered to mesh" for DMs).
+     * ACK our own pending packet when we overhear it being relayed: (from/id), then our recorded frame
+     * or, for re-encoded channel traffic, the same decoded message. Split out so it also runs when the
+     * auth gate short-circuits a packet we cannot decrypt (a PKI DM we originated).
      */
-    virtual void perhapsGenerateImplicitAckForOwnOverheard(const meshtastic_MeshPacket *) {}
+    virtual void perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *) {}
+
+    /** Called by send() with each encrypted frame we transmit, so a retransmitting router can record its wire form. */
+    virtual void noteWireForm(const meshtastic_MeshPacket *) {}
 
     /**
      * Determine if hop_limit should be decremented for a relay operation.
@@ -237,6 +239,16 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * received frame is not available for this packet or its payload was updated after decoding.
      */
     void useReceivedPayload(meshtastic_MeshPacket *relay) const;
+
+    /// Swap p's decoded payload for an already encoded frame, so send() transmits those bytes instead of re-encoding.
+    static void useEncodedPayload(meshtastic_MeshPacket *p, const pb_byte_t *bytes, pb_size_t size, uint8_t channel,
+                                  bool pkiEncrypted);
+
+    /**
+     * The decoded Data and channel index the auth gate authenticated for p, copied from the cache
+     * when it still matches p. False on a miss (the MQTT task can replace the slot).
+     */
+    bool authenticatedDataFor(const meshtastic_MeshPacket &p, meshtastic_Data &data, uint8_t &channelIndex);
 
     /// The received frame set by ReceivedFrameScope, or nullptr outside one.
     const meshtastic_MeshPacket *receivedFrame = nullptr;
@@ -368,10 +380,11 @@ enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT, NAK_UNKNOWN_P
 
 /** FIXME - move this into a mesh packet class
  * Remove any encryption and decode the protobufs inside this packet (if necessary).
+ * authenticate=false skips receive signature policy and NodeDB signer updates for our own recorded frame.
  *
  * @return true for success, false for corrupt packet.
  */
-DecodeState perhapsDecode(meshtastic_MeshPacket *p);
+DecodeState perhapsDecode(meshtastic_MeshPacket *p, bool authenticate = true);
 
 /** Apply receive authentication before routing state mutation; unknown-channel packets may remain opaque relay-only. */
 RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p);
