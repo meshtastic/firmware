@@ -510,9 +510,9 @@ std::vector<telemetryscreen::Row> environmentRows(meshtastic_EnvironmentMetrics 
         rows.push_back(envRow(EnvMetric::IAQ, "IAQ", String(e.iaq), ""));
         rows.back().caption = airquality::iaqBandLabelShort(airquality::iaqBand(e.iaq));
     }
-    if (e.voltage != 0)
+    if (e.has_voltage)
         rows.push_back(envRow(EnvMetric::Voltage, "Volt", String(e.voltage, 1), "V"));
-    if (e.current != 0)
+    if (e.has_current)
         rows.push_back(envRow(EnvMetric::Current, "Curr", String(e.current, 0), "mA"));
     if (e.lux != 0)
         rows.push_back(envRow(EnvMetric::Light, "Light", String(e.lux, 0), "lx"));
@@ -543,18 +543,20 @@ std::vector<EnvironmentTelemetryModule::DisplayMetric> EnvironmentTelemetryModul
 void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
     uint32_t atMs;
-    const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs);
+    bool isLocal;
+    const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs, &isLocal);
     meshtastic_Telemetry telemetry;
     const bool decoded = decodeEnvironment(packet, telemetry);
     const std::vector<telemetryscreen::Row> rows =
         decoded ? environmentRows(telemetry.variant.environment_metrics) : std::vector<telemetryscreen::Row>();
 
     // === IAQ alert: banner above 150, buzzer above 200 ===
-    // Only our own reading may touch the alert state. In Mesh display mode this frame also
+    // Only our own sensor's reading may touch the alert state. In Mesh display mode this frame also
     // draws remote nodes, and letting a remote one re-arm the ladder would replay the banner
-    // and buzzer for local air that has not recovered.
+    // and buzzer for local air that has not recovered. Each sample alerts at most once, so a
+    // last-known reading kept on screen after a failed read cannot repeat it.
     const auto &m = telemetry.variant.environment_metrics;
-    if (decoded && m.has_iaq && getFrom(packet) == nodeDB->getNodeNum()) {
+    if (decoded && m.has_iaq && isLocal && atMs != lastAlertSampleMs) {
         const airquality::IaqBand band = airquality::iaqBand(m.iaq);
         const uint8_t alertBand = m.iaq > 150 ? (uint8_t)band - (uint8_t)airquality::IaqBand::LightlyPolluted : 0;
         if (!alertBand) {
@@ -571,6 +573,7 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
                     playLongBeep();
                 lastAlertMs = Time::skipZero(Time::getMillis());
                 lastAlertBand = alertBand;
+                lastAlertSampleMs = atMs;
             }
         }
     }

@@ -467,7 +467,10 @@ bool AirQualityTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPack
         if (t->variant.air_quality_metrics.has_pm_voc_idx || t->variant.air_quality_metrics.has_pm_nox_idx)
             LOG_INFO("VOC=%.0f, NOx=%.0f", t->variant.air_quality_metrics.pm_voc_idx, t->variant.air_quality_metrics.pm_nox_idx);
 #endif
-        readings.storeRemote(mp);
+        // A request sets the variant with no fields: it is not a reading, so it must not replace the shown one
+        static const meshtastic_AirQualityMetrics empty = meshtastic_AirQualityMetrics_init_zero;
+        if (memcmp(&t->variant.air_quality_metrics, &empty, sizeof(empty)) != 0)
+            readings.storeRemote(mp);
     }
 
     return false; // Let others look at this message also if they want

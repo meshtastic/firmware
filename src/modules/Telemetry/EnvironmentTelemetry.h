@@ -110,6 +110,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     // reachable from a test and the band can gate escalation.
     uint32_t lastAlertMs = 0;
     uint8_t lastAlertBand = 0;
+    uint32_t lastAlertSampleMs = 0; // arrival of the sample that raised the last alert
     static constexpr uint32_t IAQ_ALERT_COOLDOWN_MS = 60 * 1000;
     bool immediateSendRequested = false;
     uint32_t immediateSendRequestedAtMs = 0;
