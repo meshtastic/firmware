@@ -42,7 +42,8 @@ class MQTT : private concurrency::OSThread
      * Note: for messages we are forwarding on the mesh that we can't find the channel for (because we don't have the keys), we
      * can not forward those messages to the cloud - because no way to find a global channel ID.
      */
-    void onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex);
+    void onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex,
+                bool disallowDefaultServer = false);
 
     bool isConnectedDirectly();
 
@@ -56,7 +57,7 @@ class MQTT : private concurrency::OSThread
 
     void start() { setIntervalFromNow(0); };
 
-    bool isUsingDefaultServer() { return isConfiguredForDefaultServer; }
+    bool isUsingDefaultServer();
     bool isUsingDefaultRootTopic() { return isConfiguredForDefaultRootTopic; }
 
     /** Point the root topic at the current region on the default broker. Returns true if it rewrote it. */
@@ -69,6 +70,7 @@ class MQTT : private concurrency::OSThread
     struct QueueEntry {
         std::string topic;
         std::basic_string<uint8_t> envBytes; // binary/pb_encode_to_bytes ServiceEnvelope
+        bool disallowDefaultServer = false;
     };
     PointerQueue<QueueEntry> mqttQueue;
 

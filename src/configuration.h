@@ -119,6 +119,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 #endif
 
+// Uplink every seen decodable channel packet copy to MQTT (including duplicates and overheard
+// rebroadcasts of our own packets) when connected to a non-default MQTT broker.
+#ifndef USERPREFS_MQTT_UPLINK_ALL_SEEN
+#define USERPREFS_MQTT_UPLINK_ALL_SEEN 0
+#endif
+
 /// Convert a preprocessor name into a quoted string
 #define xstr(s) ystr(s)
 #define ystr(s) #s
