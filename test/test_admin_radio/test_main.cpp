@@ -14,6 +14,8 @@
  *     RadioInterface::checkConfigRegion(), which hands its failure type to validateConfigRegion().
  *     Clients key off the type to localize or act on a notification instead of matching its
  *     text, so a path that drops it sends UNSET and the client falls back to text matching.
+ *  8. delete_file_request refusing a path with a ".." component: the refusal must reach a
+ *     want_response client as BAD_REQUEST, or the generic fallback acks it as deleted.
  */
 
 #include "Channels.h"
@@ -1094,6 +1096,29 @@ static void test_handleSetHamMode_acceptedRequestAcksSuccess()
     testAdmin->drainReply();
 }
 
+// On meshtasticd FSCom is the host filesystem, so delete_file_request refuses a ".." component. With no
+// reply queued that refusal fell through to the generic ACK, and the client was told Routing_Error_NONE.
+static void test_deleteFileRequest_unsafePathRepliesBadRequest()
+{
+    hamMockRouter = new HamModeMockRouter(); // allocErrorResponse() goes through the router
+    router = hamMockRouter;
+
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_delete_file_request_tag;
+    strncpy(m.delete_file_request, "../outside", sizeof(m.delete_file_request) - 1);
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = 0;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.want_response = true;
+    testAdmin->handleReceivedProtobuf(mp, &m);
+
+    meshtastic_Routing_Error err = meshtastic_Routing_Error_NONE;
+    TEST_ASSERT_TRUE_MESSAGE(decodeRoutingError(testAdmin->reply(), err), "a refused delete must queue an error reply");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_BAD_REQUEST, err);
+    testAdmin->drainReply();
+}
+
 // The LORA_24 gate in handleReceivedProtobuf must ask the interface the router actually holds. It used
 // to ask RadioLibInterface::instance, which is null for any interface that is not a local RadioLib chip
 // (meshtasticd's transparent radio drives another node's chip), so LORA_24 was refused there even when
@@ -1212,6 +1237,66 @@ static void test_pkcAdminBackupPreferencesReply_encodes()
     m.which_payload_variant = meshtastic_AdminMessage_backup_preferences_tag;
     m.backup_preferences = meshtastic_AdminMessage_BackupLocation_FLASH;
     expectPkcAdminRoutingReplyEncodes(m);
+}
+
+// The legacy admin channel authorizes whoever holds its PSK. A PKI DM decodes as channel index 0, so with the
+// primary channel named "admin" the name check used to accept a PKI DM from any key, ahead of the admin-key check,
+// and that node could read and change the configuration. The name now counts only for channel-encrypted packets.
+static meshtastic_Routing_Error remoteOwnerRequestOnAdminPrimary(bool pkiEncrypted, bool &adminReply)
+{
+    static constexpr NodeNum REMOTE = 0x0C0C0C0C;
+    myNodeInfo.my_node_num = 0x0A0A0A0A;
+    channels.initDefaults();
+    strncpy(channels.getByIndex(0).settings.name, Channels::adminChannel, sizeof(channels.getByIndex(0).settings.name) - 1);
+    channels.onConfigChanged();
+    config.security.admin_channel_enabled = true;
+    config.security.admin_key_count = 1;
+    config.security.admin_key[0].size = 32;
+    memset(config.security.admin_key[0].bytes, 0xAA, 32);
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = REMOTE;
+    mp.to = myNodeInfo.my_node_num;
+    mp.id = 0x5252;
+    mp.channel = 0;
+    mp.pki_encrypted = pkiEncrypted;
+    if (pkiEncrypted) {
+        mp.public_key.size = 32;
+        memset(mp.public_key.bytes, 0xCC, 32); // not the admin key
+    }
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.want_response = true;
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_get_owner_request_tag;
+    m.get_owner_request = true;
+    testAdmin->handleReceivedProtobuf(mp, &m);
+
+    meshtastic_MeshPacket *reply = testAdmin->reply();
+    TEST_ASSERT_NOT_NULL_MESSAGE(reply, "the request must be answered");
+    adminReply = reply->decoded.portnum == meshtastic_PortNum_ADMIN_APP;
+    meshtastic_Routing_Error err = meshtastic_Routing_Error_NONE;
+    if (!adminReply)
+        TEST_ASSERT_TRUE(decodeRoutingError(reply, err));
+    testAdmin->drainReply();
+    config.security.admin_channel_enabled = false;
+    channels.initDefaults(); // later tests expect the default primary name
+    channels.onConfigChanged();
+    return err;
+}
+
+static void test_adminChannelName_doesNotAuthorizeAPkiDm()
+{
+    bool adminReply = true;
+    const meshtastic_Routing_Error err = remoteOwnerRequestOnAdminPrimary(true, adminReply);
+    TEST_ASSERT_FALSE_MESSAGE(adminReply, "a PKI DM from a key that is not an admin key must not be served");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_ADMIN_PUBLIC_KEY_UNAUTHORIZED, err);
+}
+
+static void test_adminChannelName_stillAuthorizesChannelTraffic()
+{
+    bool adminReply = false;
+    remoteOwnerRequestOnAdminPrimary(false, adminReply);
+    TEST_ASSERT_TRUE_MESSAGE(adminReply, "legacy admin over the channel keeps working");
 }
 
 static void test_bootDefense_sanitizesStaleLicensedChannelsOnce()
@@ -2832,10 +2917,13 @@ void setup()
     RUN_TEST(test_handleSetHamMode_blankCallSignIsRejected);
     RUN_TEST(test_handleSetHamMode_blankCallSignRepliesBadRequest);
     RUN_TEST(test_handleSetHamMode_acceptedRequestAcksSuccess);
+    RUN_TEST(test_deleteFileRequest_unsafePathRepliesBadRequest);
     RUN_TEST(test_setConfig_lora24_acceptedWhenTheRouterInterfaceDoes2_4GHz);
     RUN_TEST(test_setConfig_lora24_rejectedWhenTheRouterInterfaceCannot);
     RUN_TEST(test_pkcAdminBadRequest_replyEncodes);
     RUN_TEST(test_pkcAdminBackupPreferencesReply_encodes);
+    RUN_TEST(test_adminChannelName_doesNotAuthorizeAPkiDm);
+    RUN_TEST(test_adminChannelName_stillAuthorizesChannelTraffic);
     RUN_TEST(test_handleSetConfig_persistsLicensedFirstRegionIdentity);
     RUN_TEST(test_handleSetConfig_persistsUnlicensedFirstRegionIdentity);
 #if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
