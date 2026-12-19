@@ -95,7 +95,7 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     void purgeAll();
 
     /// True when perhapsRebroadcast() must force hop_limit=0 for this packet, regardless of
-    /// router_preserve_hops or favorite-node logic (set by alterReceived()).
+    /// router_preserve_hops or favorite-node logic.
     bool shouldExhaustHops(const meshtastic_MeshPacket &mp) const
     {
         return exhaustRequested && exhaustRequestedFrom == getFrom(&mp) && exhaustRequestedId == mp.id;
@@ -116,8 +116,6 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override;
     /// Promiscuous: this module inspects every packet.
     bool wantPacket(const meshtastic_MeshPacket *p) override { return true; }
-    /// Mutate relayed packets in place (position precision clamp).
-    void alterReceived(meshtastic_MeshPacket &mp) override;
     /// 60 s maintenance sweep: expire timed state, saturate tick stamps, reconcile with NodeDB.
     int32_t runOnce() override;
     /// Clear all per-node traffic state (protected for test shims).
@@ -299,8 +297,8 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
 
     meshtastic_TrafficManagementStats stats;
 
-    // Set during alterReceived() when the packet's hops should be exhausted; checked by
-    // perhapsRebroadcast() for the matching packet key. Reset at start of handleReceived().
+    // Set when the packet's hops should be exhausted; checked by perhapsRebroadcast() for the
+    // matching packet key. Reset at start of handleReceived().
     bool exhaustRequested = false;
     NodeNum exhaustRequestedFrom = 0;
     PacketId exhaustRequestedId = 0;
@@ -367,6 +365,7 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
 
     /// True when this position broadcast duplicates the sender's last one within the dedup window.
     bool shouldDropPosition(const meshtastic_MeshPacket *p, const meshtastic_Position *pos, uint32_t nowMs);
+#if MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
     /// Decide (and with sendResponse, emit) a spoofed direct NodeInfo reply for a unicast request.
     bool shouldRespondToNodeInfo(const meshtastic_MeshPacket *p, bool sendResponse);
 
@@ -393,7 +392,10 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     static DirectResponseThrottleEntry *directResponseSlot(DirectResponseThrottleEntry *table, NodeNum key, uint32_t nowMs,
                                                            uint32_t windowMs);
     /// True when the requestor is within the role-clamped hop limit for direct responses.
-    bool isMinHopsFromRequestor(const meshtastic_MeshPacket *p) const;
+    /// Writes the requestor's hop distance to `hopsAway`, which is negative when unknown.
+    bool isWithinMaxHopsOfRequestor(const meshtastic_MeshPacket *p, int8_t &hopsAway) const;
+#endif // MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
+
     /// True when `from` exceeded the configured packet budget for the current rate window.
     bool isRateLimited(NodeNum from, uint32_t nowMs);
     /// True when `p`'s sender exceeded the undecodable-packet threshold for the current window.

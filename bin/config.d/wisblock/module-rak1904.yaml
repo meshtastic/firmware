@@ -1,0 +1,9 @@
+WisBlock:
+  Type: sensor
+
+I2C:
+  I2CDevice: I2C
+
+LIS3DH:
+  INT1: GPIO2
+  INT2: GPIO1
