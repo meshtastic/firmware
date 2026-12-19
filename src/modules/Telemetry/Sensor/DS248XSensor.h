@@ -71,6 +71,7 @@ class DS248XSensor : public TelemetrySensor
     ReClockI2C reClockI2C;
 #endif
     void printROM(const uint8_t *rom);
+    bool searchROM(uint8_t *rom);
     bool isValidROM(const uint8_t *rom);
     float readTemperatureROM(const uint8_t *rom);
     bool readTemperatureChannel(uint8_t channel);
