@@ -326,15 +326,16 @@ template <typename T> bool LR11x0Interface<T>::init()
     bool dioAsRfSwitch = true;
 #elif defined(ARCH_PORTDUINO)
     bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
-    if (dioAsRfSwitch)
-        buildRfSwitchTable(rfswitch_dio_pins, rfswitch_table, RFSW_MODE_COUNT + 1, lr11x0_switch_dio_nums,
-                           lr11x0_switch_dio_consts, sizeof(lr11x0_switch_dio_nums) / sizeof(lr11x0_switch_dio_nums[0]),
-                           lr11x0_rfswitch_mode_map);
 #else
     bool dioAsRfSwitch = false;
 #endif
 
     if (dioAsRfSwitch) {
+#if defined(ARCH_PORTDUINO) && !defined(LR11X0_DIO_AS_RF_SWITCH)
+        buildRfSwitchTable(rfswitch_dio_pins, rfswitch_table, RFSW_MODE_COUNT + 1, lr11x0_switch_dio_nums,
+                           lr11x0_switch_dio_consts, sizeof(lr11x0_switch_dio_nums) / sizeof(lr11x0_switch_dio_nums[0]),
+                           lr11x0_rfswitch_mode_map);
+#endif
         lora.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
         LOG_DEBUG_RADIO("Set DIO RF switch");
     }

@@ -137,12 +137,12 @@ class SX126xInterface : public RadioLibInterface
     bool rxClobberCheck = false;
     uint8_t rxClobberBase = 0;
     size_t rxClobberLen = 0;
-    uint8_t rxClobberBytes[256];
+    uint8_t rxClobberBytes[256] = {};
     /** A payload written during its backoff: its length (0 if none), packet id, offset and bytes */
     size_t earlyStagedLen = 0;
     uint32_t earlyStagedId = 0;
     uint8_t earlyStagedBase = 0;
-    uint8_t earlyStagedBytes[256];
+    uint8_t earlyStagedBytes[256] = {};
 
     /** Where a payload of this length goes while RX runs: just behind RX's write point */
     uint8_t txStageBase(size_t numbytes) const;

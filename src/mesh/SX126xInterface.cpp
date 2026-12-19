@@ -456,12 +456,12 @@ int16_t SX126xInterface::trySetStandby()
         LOG_DEBUG("SX126x standby reported a stale command timeout, retry %s%d", radioLibErr, err);
     }
 
-    if (err != RADIOLIB_ERR_NONE)
+    if (err != RADIOLIB_ERR_NONE) {
         LOG_DEBUG_RADIO("SX126x standby %s%d", radioLibErr, err);
 #ifdef ARCH_PORTDUINO
-    if (err != RADIOLIB_ERR_NONE)
         portduino_status.LoRa_in_error = true;
 #endif
+    }
     isReceiving = false; // If we were receiving, not any more
     activeReceiveStart = 0;
     rxArmedContinuous = false;

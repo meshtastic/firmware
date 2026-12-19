@@ -232,21 +232,21 @@ void InputBroker::Init()
         LOG_DEBUG("Use GPIO%02d for button", portduino_config.userButtonPin.pin);
         UserButtonThread = new ButtonThread("UserButton");
         if (screen) {
-            ButtonConfig config;
-            config.pinNumber = (uint8_t)portduino_config.userButtonPin.pin;
-            config.activeLow = true;
-            config.activePullup = true;
-            config.pullupSense = INPUT_PULLUP;
-            config.intRoutine = []() {
+            ButtonConfig buttonConfig;
+            buttonConfig.pinNumber = (uint8_t)portduino_config.userButtonPin.pin;
+            buttonConfig.activeLow = true;
+            buttonConfig.activePullup = true;
+            buttonConfig.pullupSense = INPUT_PULLUP;
+            buttonConfig.intRoutine = []() {
                 UserButtonThread->userButton.tick();
                 UserButtonThread->setIntervalFromNow(0);
                 runASAP = true;
                 BaseType_t higherWake = 0;
                 concurrency::mainDelay.interruptFromISR(&higherWake);
             };
-            config.singlePress = INPUT_BROKER_USER_PRESS;
-            config.longPress = INPUT_BROKER_SELECT;
-            UserButtonThread->initButton(config);
+            buttonConfig.singlePress = INPUT_BROKER_USER_PRESS;
+            buttonConfig.longPress = INPUT_BROKER_SELECT;
+            UserButtonThread->initButton(buttonConfig);
         }
     }
 #endif
