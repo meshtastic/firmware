@@ -61,7 +61,7 @@ typedef enum _meshtastic_AdminMessage_ModuleConfigType {
     meshtastic_AdminMessage_ModuleConfigType_EXTNOTIF_CONFIG = 2,
     /* TODO: REPLACE */
     meshtastic_AdminMessage_ModuleConfigType_STOREFORWARD_CONFIG = 3,
-    /* TODO: REPLACE */
+    /* Deprecated in 2.8: the Range Test module is compiled out of every firmware target. */
     meshtastic_AdminMessage_ModuleConfigType_RANGETEST_CONFIG = 4,
     /* TODO: REPLACE */
     meshtastic_AdminMessage_ModuleConfigType_TELEMETRY_CONFIG = 5,
