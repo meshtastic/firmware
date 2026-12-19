@@ -497,13 +497,29 @@ class DMShellSessionLedger
         return false;
     }
 
+    /// What record() changed, so a record that could not be saved can be taken back.
+    struct Undo {
+        Entry overwritten;
+        uint32_t count;
+    };
+
     /// Remember an opened session. Past CAPACITY the oldest is forgotten.
-    void record(uint32_t peer, uint32_t sessionId)
+    Undo record(uint32_t peer, uint32_t sessionId)
     {
+        const Undo undo = {state.entries[state.next], state.count};
         state.entries[state.next] = {peer, sessionId};
         state.next = (state.next + 1) % CAPACITY;
         if (state.count < CAPACITY)
             state.count++;
+        return undo;
+    }
+
+    /// Take back the latest record(), restoring the entry it overwrote.
+    void unrecord(const Undo &undo)
+    {
+        state.next = (state.next + CAPACITY - 1) % CAPACITY;
+        state.entries[state.next] = undo.overwritten;
+        state.count = undo.count;
     }
 
     const State &snapshot() const { return state; }

@@ -502,8 +502,9 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
     // Recorded on disk before the shell exists: a session the ledger loses on a restart can be replayed.
     const uint32_t sessionId = (frame.session_id != 0) ? frame.session_id : static_cast<uint32_t>(random(1, 0x7fffffff));
     const NodeNum peer = getFrom(&mp);
-    sessionLedger.record(peer, sessionId);
+    const DMShellSessionLedger::Undo undo = sessionLedger.record(peer, sessionId);
     if (!saveSessionLedger()) {
+        sessionLedger.unrecord(undo); // a retry of this OPEN is not a replay, and the oldest entry stays
         LOG_ERROR("DMShell: session ledger save failed, refusing session=0x%x from 0x%x", sessionId, peer);
         return false;
     }

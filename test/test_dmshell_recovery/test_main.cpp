@@ -704,7 +704,8 @@ void test_dmshell_open_with_session_id_zero_never_matches()
 // restart or enough traffic made it forget, and then the recorded input ran again in a new shell. Clients
 // choose a new session id per session, so a repeat that is not a retry of the running session is refused.
 // Deleting these assertions lets a replay through again (the first two), breaks a client retrying its OPEN
-// (the third), or lets the ledger forget too early, never forget, or trust a damaged file (the rest).
+// (the third), lets the ledger forget too early, never forget, or trust a damaged file, or leaves a record
+// that could not be saved in RAM, where it refuses the retry and has pushed out the oldest entry (the rest).
 
 void test_dmshell_ledger_refuses_a_replayed_open()
 {
@@ -789,6 +790,22 @@ void test_dmshell_ledger_full_ring_restores_with_any_slot()
     TEST_ASSERT_TRUE(after.seen(kPeer, kSession + DMShellSessionLedger::CAPACITY));
 }
 
+void test_dmshell_ledger_unrecord_restores_a_full_ring()
+{
+    DMShellSessionLedger ledger;
+    for (uint32_t i = 0; i < DMShellSessionLedger::CAPACITY; i++)
+        ledger.record(kPeer, kSession + i);
+    const DMShellSessionLedger::State before = ledger.snapshot();
+
+    const DMShellSessionLedger::Undo undo = ledger.record(kPeer + 1, kSession); // the one the save lost
+    ledger.unrecord(undo);
+
+    TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer + 1, kSession), "a record taken back must not refuse a retry");
+    TEST_ASSERT_TRUE_MESSAGE(ledger.seen(kPeer, kSession), "taking a record back must restore the entry it pushed out");
+    TEST_ASSERT_EQUAL(before.count, ledger.snapshot().count);
+    TEST_ASSERT_EQUAL(before.next, ledger.snapshot().next);
+}
+
 #if defined(MESHTASTIC_HAS_DMSHELL) && defined(FSCom)
 // The module's own use of the ledger file. Point 6 of the header.
 class DMShellModuleTestShim : public DMShellModule
@@ -829,6 +846,7 @@ void test_dmshell_open_refused_when_the_ledger_cannot_be_saved()
 {
     removeLedgerFiles();
     DMShellModuleTestShim &shim = shellModule();
+    shim.ledger().clear();
     FSCom.mkdir("/prefs");
     FSCom.mkdir(kLedgerFile); // the rename over it fails, so the save does
 
@@ -847,12 +865,13 @@ void test_dmshell_open_refused_when_the_ledger_cannot_be_saved()
     TEST_ASSERT_NOT_EQUAL(-1, child);
     if (child == 0) {
         close(fds[0]);
-        const uint8_t result[2] = {shim.open(mp, frame), shim.sessionActive()};
+        const bool opened = shim.open(mp, frame);
+        const uint8_t result[3] = {opened, shim.sessionActive(), shim.ledger().seen(kPeer, kSession)};
         const ssize_t n = write(fds[1], result, sizeof(result));
         _exit(n == sizeof(result) ? 0 : 1);
     }
     close(fds[1]);
-    uint8_t result[2] = {1, 1};
+    uint8_t result[3] = {1, 1, 1};
     const ssize_t n = read(fds[0], result, sizeof(result));
     close(fds[0]);
     int status = 0;
@@ -862,6 +881,7 @@ void test_dmshell_open_refused_when_the_ledger_cannot_be_saved()
     TEST_ASSERT_EQUAL_MESSAGE(sizeof(result), n, "openSession() went on past a failed ledger save");
     TEST_ASSERT_FALSE_MESSAGE(result[0], "an OPEN whose session could not be persisted must fail");
     TEST_ASSERT_FALSE_MESSAGE(result[1], "a refused OPEN must leave no session running");
+    TEST_ASSERT_FALSE_MESSAGE(result[2], "an OPEN refused for a failed save must not stay recorded, or its retry is a replay");
 }
 
 void test_dmshell_ledger_short_write_keeps_the_previous_file()
@@ -1020,6 +1040,7 @@ void setup()
     RUN_TEST(test_dmshell_ledger_forgets_the_oldest_past_capacity);
     RUN_TEST(test_dmshell_ledger_refuses_a_damaged_file);
     RUN_TEST(test_dmshell_ledger_full_ring_restores_with_any_slot);
+    RUN_TEST(test_dmshell_ledger_unrecord_restores_a_full_ring);
 #if defined(MESHTASTIC_HAS_DMSHELL) && defined(FSCom)
     RUN_TEST(test_dmshell_open_refused_when_the_ledger_cannot_be_saved);
     RUN_TEST(test_dmshell_ledger_short_write_keeps_the_previous_file);
