@@ -14,7 +14,15 @@
 #include <malloc.h>
 #include <unistd.h> // sbrk
 
-#if defined(ARCH_STM32)
+#if defined(ARCH_AMBIQ)
+// The core's _sbrk() grows the heap from end up to the main stack
+static uint32_t sbrkHeadroom()
+{
+    extern char __StackLimit[];
+    char *heap_end = (char *)sbrk(0);
+    return __StackLimit > heap_end ? (uint32_t)(__StackLimit - heap_end) : 0;
+}
+#elif defined(ARCH_STM32)
 // Returns the uncommitted sbrk headroom: addressable space between the current heap
 // break and the stack pointer that has not yet been committed to the arena.
 static uint32_t sbrkHeadroom()
@@ -92,7 +100,7 @@ uint32_t MemGet::getFreeHeap()
     return dbgHeapFree();
 #elif defined(ARCH_RP2040)
     return rp2040.getFreeHeap();
-#elif defined(MESHTASTIC_DYNAMIC_SBRK_HEAP) // Currently: ARCH_STM32WL
+#elif defined(MESHTASTIC_DYNAMIC_SBRK_HEAP) // Currently: ARCH_STM32WL and ARCH_AMBIQ
     struct mallinfo m = mallinfo();
     return m.fordblks + sbrkHeadroom(); // Free space within arena + uncommitted sbrk headroom
 #else
@@ -113,7 +121,7 @@ uint32_t MemGet::getHeapSize()
     return dbgHeapTotal();
 #elif defined(ARCH_RP2040)
     return rp2040.getTotalHeap();
-#elif defined(MESHTASTIC_DYNAMIC_SBRK_HEAP) // Currently: ARCH_STM32WL
+#elif defined(MESHTASTIC_DYNAMIC_SBRK_HEAP) // Currently: ARCH_STM32WL and ARCH_AMBIQ
     struct mallinfo m = mallinfo();
     return m.arena + sbrkHeadroom(); // Non-mmapped space allocated + uncommitted sbrk headroom
 #else

@@ -77,6 +77,10 @@ NimbleBluetooth *nimbleBluetooth = nullptr;
 NRF52Bluetooth *nrf52Bluetooth = nullptr;
 #endif
 
+#if defined(ARCH_AMBIQ) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+AmbiqBluetooth *ambiqBluetooth = nullptr;
+#endif
+
 #ifdef MESHTASTIC_LINUX_BLE
 LinuxBluetooth *linuxBluetooth = nullptr;
 #endif
@@ -867,6 +871,10 @@ void setup()
 
 #ifdef ARCH_STM32WL
     stm32wlSetup();
+#endif
+
+#ifdef ARCH_AMBIQ
+    ambiqSetup();
 #endif
 
     // We do this as early as possible because this loads preferences from flash

@@ -40,8 +40,8 @@ using namespace STM32_LittleFS_Namespace;
 #define FILE_O_READ "r"
 #endif
 
-#if defined(ARCH_NRF52)
-// NRF52 version
+#if defined(ARCH_NRF52) || defined(ARCH_AMBIQ)
+// NRF52 version, also the API of the Ambiq core
 #include "InternalFileSystem.h"
 #define FSCom InternalFS
 #define FSBegin() FSCom.begin() // InternalFS formats on failure

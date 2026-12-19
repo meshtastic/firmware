@@ -51,7 +51,7 @@ void LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
 #if defined(ARDUINO_ARCH_ESP32)
     spi->transferBytes(out, in, len);
 #else
-    spi->transfer(out, in, len); // on nRF52 one EasyDMA transfer, not one per byte
+    spi->transfer(out, in, len); // one EasyDMA transfer on nRF52, up to 32 bytes per IO master command on Ambiq
 #endif
 }
 #endif
