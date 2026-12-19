@@ -3419,7 +3419,7 @@ bool NodeDB::saveProto(const char *filename, size_t protoSize, const pb_msgdesc_
         okay = true;
     }
 
-    bool writeSucceeded = f.close();
+    bool writeSucceeded = f.close(okay);
 
     if (!okay || !writeSucceeded) {
         LOG_ERROR("Can't write prefs");
@@ -3522,8 +3522,11 @@ bool NodeDB::saveNodeDatabaseToDisk()
         } disarm{*this};
 
         size_t nodeDatabaseSize;
-        pb_get_encoded_size(&nodeDatabaseSize, meshtastic_NodeDatabase_fields, &nodeDatabase);
-        ok = saveProto(nodeDatabaseFileName, nodeDatabaseSize, &meshtastic_NodeDatabase_msg, &nodeDatabase, false);
+        ok = pb_get_encoded_size(&nodeDatabaseSize, meshtastic_NodeDatabase_fields, &nodeDatabase);
+        if (ok)
+            ok = saveProto(nodeDatabaseFileName, nodeDatabaseSize, &meshtastic_NodeDatabase_msg, &nodeDatabase, false);
+        else
+            LOG_ERROR("Could not size node database");
     }
     if (ok)
         nodeDatabaseDirty = false;
@@ -5198,7 +5201,10 @@ bool NodeDB::backupPreferences(meshtastic_AdminMessage_BackupLocation location)
         backup.owner = owner;
 
         size_t backupSize;
-        pb_get_encoded_size(&backupSize, meshtastic_BackupPreferences_fields, &backup);
+        if (!pb_get_encoded_size(&backupSize, meshtastic_BackupPreferences_fields, &backup)) {
+            LOG_ERROR("Could not size preference backup");
+            return false;
+        }
 
         spiLock->lock();
         FSCom.mkdir("/backups");
