@@ -86,6 +86,8 @@ class GPSStatus : public Status
 
     uint32_t getHeading() const { return p.ground_track; }
 
+    uint32_t getGroundSpeed() const { return p.ground_speed; }
+
     uint32_t getNumSatellites() const { return p.sats_in_view; }
 
     /// Return millis() when the last GPS fix occurred (0 = never)
