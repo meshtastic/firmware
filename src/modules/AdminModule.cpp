@@ -47,6 +47,9 @@
 #if !MESHTASTIC_EXCLUDE_BEACON
 #include "modules/MeshBeaconModule.h"
 #endif
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+#include "modules/StoreForwardModule.h"
+#endif
 
 #if !MESHTASTIC_EXCLUDE_MQTT
 #include "mqtt/MQTT.h"
@@ -1468,9 +1471,17 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     // resolves a secondary channel's key against the primary, so it must see the post-update primaryIndex;
     // running the clamp first could evaluate secondaries against the previous primary and skip the clamp/warning.
     channels.onConfigChanged(); // tell the radios about this change
+    int saveWhat = SEGMENT_CHANNELS;
     for (ChannelIndex i = 0; i < slots; i++) {
-        if (!sameChannelSlot(before[i], channelSlotIdentity(i)))
-            nodeDB->forgetChannelProof(i);
+        if (sameChannelSlot(before[i], channelSlotIdentity(i)))
+            continue;
+        // Saved with the new key: after a hard reset the new key must not load beside the old proof.
+        if (nodeDB->forgetChannelProof(i))
+            saveWhat |= SEGMENT_NODEDATABASE;
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+        if (storeForwardModule)
+            storeForwardModule->forgetChannel(i);
+#endif
     }
 
     // Persist the public-key precision clamp for all channels that may be affected (e.g. secondaries
@@ -1489,7 +1500,7 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     if (clamped)
         sendWarning(meshtastic_ClientNotification_NotificationType_PUBLIC_CHANNEL_POSITION_PRECISION_REDUCED,
                     publicChannelPrecisionMessage);
-    saveChanges(SEGMENT_CHANNELS, false);
+    saveChanges(saveWhat, false);
     warnOnChannelSet(channels.getByIndex(cc.index)); // passes the saved channel
     // Inside an edit transaction the queued warnings are flushed once at commit; otherwise emit now.
     if (!hasOpenEditTransaction)

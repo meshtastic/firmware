@@ -3956,15 +3956,19 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
     notifyObservers(true);
 }
 
-void NodeDB::forgetChannelProof(uint8_t channelIndex)
+bool NodeDB::forgetChannelProof(uint8_t channelIndex)
 {
+    bool forgot = false;
     for (int i = 0; i < numMeshNodes; i++) {
         meshtastic_NodeInfoLite &n = meshNodes->at(i);
         if (n.channel == channelIndex && nodeInfoLiteChannelProven(&n)) {
             n.bitfield &= ~NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
-            nodeDatabaseDirty = true;
+            forgot = true;
         }
     }
+    if (forgot)
+        nodeDatabaseDirty = true;
+    return forgot;
 }
 
 /**

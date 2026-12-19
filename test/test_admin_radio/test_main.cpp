@@ -2327,7 +2327,9 @@ static void usePresetLongFast()
 // that slot's key only while the slot is unchanged. StoreForwardModule::replayChannelFor() replays a slot's
 // broadcasts to a PKI history request from a node proven on it, so without the reset a node that held the old
 // key keeps getting the history of a slot rekeyed to shut it out. A secondary without a PSK uses the primary's
-// key, so rekeying the primary moves it too. Saving a slot unchanged must keep every proof.
+// key, so rekeying the primary moves it too. Saving a slot unchanged must keep every proof. The cleared proof is
+// saved with the channels: the node database alone is written up to a minute later, so a hard reset in between
+// would load the new key beside the old proof.
 static void provenOn(NodeNum num, uint8_t channel)
 {
     meshtastic_NodeInfoLite *n = nodeDB->getOrCreateMeshNode(num);
@@ -2356,9 +2358,12 @@ static void test_set_channel_change_forgets_the_slots_channel_proof()
 
     sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
     TEST_ASSERT_TRUE_MESSAGE(proven(ON_TEAM), "saving a slot unchanged keeps its proof");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "no proof lost, no node database write");
 
     sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", OTHER_KEY, sizeof(OTHER_KEY)));
     TEST_ASSERT_FALSE_MESSAGE(proven(ON_TEAM), "a rekeyed slot's nodes must prove it again");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "the cleared proof must be saved with the new key");
     TEST_ASSERT_TRUE_MESSAGE(proven(ON_PRIMARY), "other slots keep their proof");
     TEST_ASSERT_TRUE(proven(ON_BORROW));
 

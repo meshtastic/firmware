@@ -420,7 +420,8 @@ class NodeDB
                     bool pkiEncrypted = false);
 
     /// A channel slot's key or name changed: its holders proved the old one, so their channel no longer counts.
-    void forgetChannelProof(uint8_t channelIndex);
+    /// @return true if any node lost its proof, so the node database needs saving.
+    bool forgetChannelProof(uint8_t channelIndex);
 
     /*
      * Sets a node either favorite or unfavorite. Returns true if the node ends

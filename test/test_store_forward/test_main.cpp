@@ -11,6 +11,8 @@
 // PKI-encrypted to the requester. DMs addressed to the requester still go back whatever their channel.
 // A node row's channel counts only with NODEINFO_BITFIELD_CHANNEL_PROVEN set: rows made from a PKI NodeInfo,
 // a shared contact or key verification carry a default 0 that would otherwise hand over the primary channel.
+// forgetChannel() ends a replay limited to a slot whose key or name changed: the requester proved the old one, and
+// without it broadcasts stored on the slot after the change kept going out until the replay ran dry.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
@@ -20,6 +22,20 @@
 #include "modules/StoreForwardModule.h"
 
 #if defined(ARCH_PORTDUINO)
+
+// Stands in for historySend() and getForPhone(), which also send over the mesh. Outside the anonymous namespace:
+// StoreForwardModule names it a friend.
+class StoreForwardModuleTestShim : public StoreForwardModule
+{
+  public:
+    void replaying(NodeNum to, uint8_t channel)
+    {
+        busy = true;
+        busyTo = to;
+        busyChannel = channel;
+    }
+    bool isReplaying() const { return busy; }
+};
 
 namespace
 {
@@ -136,6 +152,20 @@ void test_replay_channel_is_the_one_the_request_proved(void)
     nodeDB = saved;
 }
 
+void test_slot_change_stops_a_replay_limited_to_it(void)
+{
+    StoreForwardModuleTestShim module;
+    module.replaying(PEER, 1);
+    module.forgetChannel(2);
+    TEST_ASSERT_TRUE_MESSAGE(module.isReplaying(), "another slot's change leaves it running");
+    module.forgetChannel(1);
+    TEST_ASSERT_FALSE_MESSAGE(module.isReplaying(), "a replay on a changed slot must stop");
+
+    module.replaying(LOCAL, StoreForwardModule::ANY_CHANNEL);
+    module.forgetChannel(1);
+    TEST_ASSERT_TRUE_MESSAGE(module.isReplaying(), "our own phone's replay is not limited to a slot");
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -144,6 +174,7 @@ void setup()
     RUN_TEST(test_historyAdd_full_ring_overwrites_from_the_start);
     RUN_TEST(test_replay_sends_broadcasts_only_from_the_proven_channel);
     RUN_TEST(test_replay_channel_is_the_one_the_request_proved);
+    RUN_TEST(test_slot_change_stops_a_replay_limited_to_it);
     exit(UNITY_END());
 }
 
