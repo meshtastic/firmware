@@ -5,6 +5,7 @@
 #pragma once
 
 #include "BaseTelemetryModule.h"
+#include "TelemetryScreen.h"
 
 #ifndef ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE
 #define ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE 0
@@ -30,10 +31,21 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
                                                                                  &EnvironmentTelemetryModule::handleStatusUpdate);
 
   public:
-    enum class DisplaySource : uint8_t {
-        LocalSensor = 0,
-        Mesh = 1,
-        FavoriteNodesOnly = 2,
+    using DisplaySource = telemetryscreen::Source;
+    // The reading drawn large on the screen; Auto picks the temperature
+    enum class DisplayMetric : uint8_t {
+        Auto = 0,
+        Temperature,
+        Humidity,
+        Pressure,
+        IAQ,
+        Voltage,
+        Current,
+        Light,
+        WhiteLight,
+        Weight,
+        Level,
+        Radiation
     };
 
     EnvironmentTelemetryModule()
@@ -42,13 +54,16 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     {
         environmentTelemetryModule = this;
         (void)getDisplaySource();
-        lastMeasurementPacket = nullptr;
         nodeStatusObserver.observe(&nodeStatus->onNewStatus);
         setIntervalFromNow(10 * 1000);
     }
     virtual bool wantUIFrame() override;
     static DisplaySource getDisplaySource();
     static void setDisplaySource(DisplaySource source);
+    static DisplayMetric getDisplayMetric();
+    static void setDisplayMetric(DisplayMetric metric);
+    // Metrics present in the reading the frame shows now, in list order
+    std::vector<DisplayMetric> availableMetrics() const;
     bool ownsFrame(const MeshModule *module) const { return module == this; }
 #if !HAS_SCREEN
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
@@ -87,12 +102,8 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     void i2cScanFinished(ScanI2C *i2cScanner);
 
   private:
-    void clearMeasurementPacket();
-    bool refreshLocalMeasurementPacket();
+    // Live local values for the "this node" source, read at most once a second
     void refreshDisplayedMeasurement();
-    bool shouldDisplayLocalMeasurement() const;
-    bool shouldKeepCurrentRemoteDisplay() const;
-    bool shouldDisplayRemoteNode(NodeNum nodeNum) const;
 
     bool firstTime = 1;
     // IAQ banner state. Members rather than a function-local static so the cooldown is
@@ -102,7 +113,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     static constexpr uint32_t IAQ_ALERT_COOLDOWN_MS = 60 * 1000;
     bool immediateSendRequested = false;
     uint32_t immediateSendRequestedAtMs = 0;
-    meshtastic_MeshPacket *lastMeasurementPacket;
+    telemetryscreen::Readings readings;
     uint32_t lastLocalDisplayRefreshMs = 0;
     uint32_t sendToPhoneIntervalMs = SECONDS_IN_MINUTE * 1000; // Send to phone every minute
     uint32_t lastSentToPhone = 0;
