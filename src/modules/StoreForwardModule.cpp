@@ -132,14 +132,6 @@ void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to, uint8_t chann
     setIntervalFromNow(this->packetTimeMax); // Delay start of sending payloads
 }
 
-void StoreForwardModule::forgetChannel(uint8_t channel)
-{
-    if (this->busy && this->busyChannel == channel) {
-        this->busy = false;
-        this->requestCount = 0;
-    }
-}
-
 /**
  * Returns the number of available packets in the message history for a specified destination node.
  *
@@ -184,7 +176,6 @@ meshtastic_MeshPacket *StoreForwardModule::getForPhone()
             if (histSize) {
                 this->busy = true;
                 this->busyTo = to;
-                this->busyChannel = ANY_CHANNEL; // every channel, so no slot change stops it
             } else {
                 return nullptr;
             }
