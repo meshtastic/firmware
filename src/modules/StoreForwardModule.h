@@ -34,7 +34,7 @@ struct PacketHistoryStruct {
 
 class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<meshtastic_StoreAndForward>
 {
-    friend class StoreForwardModuleTestShim; // test/test_store_forward stands in for a replay in progress
+    friend class StoreForwardModuleTestShim; // test/test_admin_radio stands in for a replay in progress
     // packetHistory is allocated with ps_calloc / calloc, so it must be released with free(),
     // not delete[].
     struct CFreeDeleter {
