@@ -188,7 +188,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
 #endif
-    } else if (strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+    } else if (!mp.pki_encrypted && strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+        // Channel-encrypted only: a PKI DM decodes as channel 0, so a primary named "admin" would let any keyed node in.
         if (!config.security.admin_channel_enabled) {
             LOG_INFO("Ignore admin channel, legacy admin disabled");
             myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
