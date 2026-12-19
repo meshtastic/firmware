@@ -420,7 +420,7 @@ class NodeDB
                     bool pkiEncrypted = false);
 
     /// The channel settings changed: a stored channel was proved under the old ones, so none counts until proved again.
-    /// @return true if any node lost its proof, so the node database needs saving.
+    /// @return true if the node database needs saving: a proof cleared now, or one cleared earlier not yet on disk.
     bool forgetChannelProofs();
 
     /*

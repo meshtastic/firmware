@@ -3966,7 +3966,7 @@ bool NodeDB::forgetChannelProofs()
     }
     if (forgot)
         nodeDatabaseDirty = true;
-    return forgot;
+    return nodeDatabaseDirty; // also an earlier clear a busy XModem kept off disk
 }
 
 /**

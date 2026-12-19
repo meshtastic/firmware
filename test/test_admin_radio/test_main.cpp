@@ -2329,9 +2329,17 @@ static void usePresetLongFast()
 // broadcasts to a PKI history request from a node proven on it, so without the reset a node that held the old key
 // keeps getting the history of a channel rekeyed to shut it out. The cleared proofs are saved with the channels:
 // the node database alone is written up to a minute later, so a hard reset in between would load the new key beside
-// the old proof. Once nothing is proven, a further channel write adds no node database write. A history replay in
+// the old proof. A clear an earlier save left off disk (XModem defers the node database write) is saved with the
+// next channel write even when that write finds nothing left to clear; with nothing pending, it adds no node
+// database write. A history replay in
 // progress stops as well: its requester proved the old channels, and it would go on to send broadcasts stored
 // under the new ones.
+class NodeDBTestShim // NodeDB names it a friend
+{
+  public:
+    static void setDirty(bool dirty) { nodeDB->nodeDatabaseDirty = dirty; }
+};
+
 class StoreForwardModuleTestShim : public StoreForwardModule // StoreForwardModule names it a friend
 {
   public:
@@ -2362,8 +2370,13 @@ static void test_set_channel_forgets_every_channel_proof()
     TEST_ASSERT_FALSE_MESSAGE(nodeInfoLiteChannelProven(nodeDB->getMeshNode(PEER)), "a channel change must clear proofs");
     TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
                                   "the cleared proofs must be saved with the channels");
+    NodeDBTestShim::setDirty(true); // as if XModem had deferred that write
     sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
-    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "no proof left to clear, no node database write");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "a clear not yet on disk must be saved with the next channel write");
+    NodeDBTestShim::setDirty(false);
+    sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "nothing pending, no node database write");
 }
 
 static void test_warn_singleChannel_variantName_oneSpecificMessage()
