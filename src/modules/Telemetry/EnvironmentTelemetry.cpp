@@ -409,14 +409,26 @@ void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
 #endif
 }
 
+uint32_t EnvironmentTelemetryModule::msUntilNextSend()
+{
+    const uint32_t intervalMs = Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.environment_update_interval,
+                                                                        default_telemetry_broadcast_interval_secs, numOnlineNodes,
+                                                                        TrafficType::TELEMETRY);
+    const uint32_t lastTelemetry =
+        transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY) : 0;
+    return lastTelemetry ? Throttle::remainingMs(lastTelemetry, intervalMs) : 0;
+}
+
 int32_t EnvironmentTelemetryModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
-        sleepOnNextExecution = false;
         uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.environment_update_interval,
                                                                    default_telemetry_broadcast_interval_secs);
+        if (!readyForSharedSleep(nightyNightMs, nightyNightMs))
+            return PREFLIGHT_SLEEP_RETRY_MS;
+        sleepOnNextExecution = false;
         LOG_DEBUG("Sleep %ims until next send", nightyNightMs);
         doDeepSleep(nightyNightMs, true, false);
     }
@@ -467,6 +479,8 @@ int32_t EnvironmentTelemetryModule::runOnce()
         }
         // it's possible to have this module enabled, only for displaying values on the screen.
         // therefore, we should only enable the sensor loop if measurement is also enabled
+        if (result != UINT32_MAX && isPowerSavingSensor())
+            registerForSharedSleep();
         return result == UINT32_MAX ? disable() : setStartDelay();
     } else {
         // if we somehow got to a second run of this module with measurement disabled, then just wait forever
