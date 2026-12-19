@@ -144,11 +144,15 @@ class InputBroker : public Observable<const InputEvent *>
     void processInputEventQueue();
 #endif
     void Init();
+    /// True if an input event arrived within the last ms
+    bool hadInputWithinMs(uint32_t ms) const;
 
   protected:
     int handleInputEvent(const InputEvent *event);
 
   private:
+    bool hasInput = false;
+    uint32_t lastInputMs = 0;
 #if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
     QueueHandle_t inputEventQueue;
     QueueHandle_t pollSoonQueue;
