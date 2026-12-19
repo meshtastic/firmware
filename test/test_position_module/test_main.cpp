@@ -26,6 +26,7 @@
 //
 // Also allocReply() on a TAK tracker: it answers no position request (see the tests' own comment).
 
+#include "FSCommon.h"
 #include "MeshTypes.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
@@ -37,6 +38,7 @@
 #include "mesh/TransmitHistory.h"
 #include "mesh/generated/meshtastic/atak.pb.h"
 #include "modules/PositionModule.h"
+#include "modules/RoutingModule.h"
 #include "support/MockMeshService.h"
 #include <cstring>
 #include <memory>
@@ -413,6 +415,7 @@ struct SavedGlobals {
     NodeDB *nodeDB;
     Router *router;
     MeshService *service;
+    RoutingModule *routingModule;
     AirTime *airTime;
     TransmitHistory *transmitHistory;
     uint32_t radioGeneration;
@@ -425,6 +428,7 @@ SavedGlobals saved;
 GateNodeDB *gateNodeDB = nullptr;
 RecordingRouter *gateRouter = nullptr;
 MockMeshService *gateService = nullptr;
+RoutingModule *gateRouting = nullptr; // setReplyTo() asks it for the response hop limit
 AirTime *gateAirTime = nullptr;
 PositionModuleTestShim *gateModule = nullptr;
 RecordingPrint gateLog;
@@ -450,6 +454,7 @@ void installGateFixture()
     saved.nodeDB = nodeDB;
     saved.router = router;
     saved.service = service;
+    saved.routingModule = routingModule;
     saved.airTime = airTime;
     saved.transmitHistory = transmitHistory;
     saved.radioGeneration = radioGeneration;
@@ -460,6 +465,12 @@ void installGateFixture()
     Time::resetMonotonicForTests();
     Time::setTestMillis(kClockBaseMs);
 
+    // Start each gate test from an empty node DB. The constructor otherwise reloads the nodes.proto the previous
+    // test saved, and the node list grows across the suite until it spills to the warm tier. The global
+    // nodeDatabase outlives each NodeDB and loadProto() leaves it untouched when the file is missing, so clear it too.
+    FSCom.remove(nodeDatabaseFileName);
+    FSCom.remove("/prefs/warm.dat");
+    nodeDatabase.nodes.clear();
     gateNodeDB = new GateNodeDB(); // its constructor loads the globals, so they are set afterwards
     nodeDB = gateNodeDB;
     memset(&config, 0, sizeof(config));
@@ -488,6 +499,8 @@ void installGateFixture()
     service = gateService;
     gateRouter = new RecordingRouter();
     router = gateRouter;
+    gateRouting = new RoutingModule();
+    routingModule = gateRouting;
     transmitHistory = nullptr; // nothing restored into lastGpsSend, nothing persisted
     radioGeneration = 1;       // a pending channel change: the first send must ask for replies
 
@@ -528,6 +541,9 @@ void removeGateFixture()
     while (auto *packet = gateService->getForPhone())
         gateService->releaseToPool(packet);
 
+    routingModule = saved.routingModule;
+    delete gateRouting;
+    gateRouting = nullptr;
     service = saved.service;
     delete gateService;
     gateService = nullptr;
