@@ -192,6 +192,8 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     int handleDestinationSelectionInput(const InputEvent *event, bool isUp, bool isDown, bool isSelect);
     bool handleMessageSelectorInput(const InputEvent *event, bool isUp, bool isDown, bool isSelect);
     bool handleFreeTextInput(const InputEvent *event);
+    // Moves the compose destination to the next (step > 0) or previous enabled channel (wheel, trackball, arrows)
+    void cycleFreetextChannel(int step);
 #if HAS_TOUCHSCREEN && !defined(USE_VIRTUAL_KEYBOARD)
     // The freetext position under a tap, from the text laid out as drawFrame() draws it.
     unsigned int freetextIndexAt(OLEDDisplay *display, int16_t tapX, int16_t tapY);

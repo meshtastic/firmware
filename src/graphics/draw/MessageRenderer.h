@@ -35,6 +35,9 @@ const std::vector<uint32_t> &getSeenPeers();
 
 void clearThreadRegistries();
 
+// Messages received on a channel since its thread (or the all-messages view) was last shown
+uint8_t getUnreadCount(uint8_t channelIndex);
+
 // Text and emote rendering
 void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount);
 
