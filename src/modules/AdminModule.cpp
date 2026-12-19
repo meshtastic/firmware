@@ -47,6 +47,9 @@
 #if !MESHTASTIC_EXCLUDE_BEACON
 #include "modules/MeshBeaconModule.h"
 #endif
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+#include "modules/StoreForwardModule.h"
+#endif
 
 #if !MESHTASTIC_EXCLUDE_MQTT
 #include "mqtt/MQTT.h"
@@ -1437,8 +1440,15 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     // resolves a secondary channel's key against the primary, so it must see the post-update primaryIndex;
     // running the clamp first could evaluate secondaries against the previous primary and skip the clamp/warning.
     channels.onConfigChanged(); // tell the radios about this change
-    // A channel proved under the old settings must be proved again.
-    nodeDB->forgetChannelProofs();
+    // A channel proved under the old settings must be proved again. Saved with the channels, so a hard reset
+    // cannot load the new ones beside the old proofs.
+    int saveWhat = SEGMENT_CHANNELS;
+    if (nodeDB->forgetChannelProofs())
+        saveWhat |= SEGMENT_NODEDATABASE;
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+    if (storeForwardModule)
+        storeForwardModule->stopReplay(); // it would go on to send broadcasts stored under the new settings
+#endif
 
     // Persist the public-key precision clamp for all channels that may be affected (e.g. secondaries
     // that inherit a now-public primary key) and warn the client once if anything was coarsened.
@@ -1456,7 +1466,7 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     if (clamped)
         sendWarning(meshtastic_ClientNotification_NotificationType_PUBLIC_CHANNEL_POSITION_PRECISION_REDUCED,
                     publicChannelPrecisionMessage);
-    saveChanges(SEGMENT_CHANNELS, false);
+    saveChanges(saveWhat, false);
     warnOnChannelSet(channels.getByIndex(cc.index)); // passes the saved channel
     // Inside an edit transaction the queued warnings are flushed once at commit; otherwise emit now.
     if (!hasOpenEditTransaction)
