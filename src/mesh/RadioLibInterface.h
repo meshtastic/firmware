@@ -113,7 +113,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
   protected:
     /// Used as our notification from the ISR
-    enum PendingISR { ISR_NONE = 0, ISR_RX, ISR_TX, TRANSMIT_DELAY_COMPLETED, ISR_POLL_TICK };
+    enum PendingISR { ISR_NONE = 0, ISR_RX, ISR_TX, TRANSMIT_DELAY_COMPLETED, ISR_POLL_TICK, NEXT_FRAME };
 
     /**
      * Raw ISR handler that just calls our polymorphic method
@@ -453,6 +453,12 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Detach the sent packet and undo its pre-TX switch; the caller re-arms RX, then finishSentPacket(). */
     meshtastic_MeshPacket *handleTransmitInterrupt();
 
+    /** Everything that follows the last frame of a transmission: release it, listen, schedule the next one */
+    void onTransmitDone();
+
+    /** A follow-up frame failed to start: drop the packet without counting it as sent, listen, schedule the next one */
+    void onTransmitFailed();
+
     /** A frame the readout task took out of the radio, and what addReceiveMetadata() would have read with it */
     struct CapturedRxInfo {
         int32_t rssi;
@@ -514,6 +520,65 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** Put radioBuffer's first numbytes on air; a subclass may launch a payload it staged during the scan */
     virtual int16_t launchTransmit(size_t numbytes);
+
+    // A radio whose frames are shorter than a packet (SX128x FLRC: 127 bytes) launches the first frame in
+    // launchTransmit() and the rest through these, and reassembles what it receives in acceptFrame().
+
+    /** On TX done: ms to wait before the next frame of the current packet, or 0 if the packet is complete */
+    virtual uint32_t nextFrameDelayMsec() { return 0; }
+
+    /** Start the next frame of the current packet; false if there is none or it failed */
+    virtual bool sendNextFrame() { return false; }
+
+    /** Idle time between the frames of the packet last sent, counted in getPacketTime() but not as transmitted airtime */
+    virtual uint32_t lastTxIdleMsec() { return 0; }
+
+    /// acceptFrame() result: a fragment was stored, the packet is not complete yet
+    static const int RX_FRAME_PARTIAL = 1;
+
+    /// acceptFrame() result: the frame fits no packet being reassembled and was discarded
+    static const int RX_FRAME_DROPPED = 2;
+
+    /** A frame read into radioBuffer: turn it into a packet in place (updating length), or return RX_FRAME_PARTIAL */
+    virtual int acceptFrame(size_t &length) { return RADIOLIB_ERR_NONE; }
+
+    /** SNR to report for the frame just read. FLRC/GFSK measure none, so their packets carry 0, as any packet without
+     *  a measured SNR does; their relay weighting uses getRelaySnr() instead. */
+    float getRxSNR() { return isFastModem() ? 0 : iface->getSNR(); }
+
+    /** FLRC/GFSK channel sense (there is no CAD outside LoRa): busy while a frame or the rest of a split packet is
+     *  being received, or while the RSSI is 10 dB over the larger of the preset's sensitivity and the noise floor. */
+    bool isFastChannelActive();
+
+    /** A packet is part received and more of its frames are due: the gaps between them are not an idle channel */
+    virtual bool awaitingFrames() { return false; }
+
+    /** End of our last transmission (0 = none yet), for the radio's minimum gap between transmissions */
+    uint32_t lastTxEndMsec = 0;
+    void noteTxEnd();
+    /** How much of getRadioTiming().minDelayMsec is still to run since our last transmission ended */
+    uint32_t minTxGapRemainingMsec(uint32_t now) const;
+
+    // FLRC/GFSK frames last ~1 ms, so slots are bounded by MCU latency, not by a LoRa CAD
+    static constexpr uint32_t FAST_SLOT_TIME_MSEC = 1;
+    // A receiver must read each frame out before the next one overwrites the chip buffer
+    static constexpr uint32_t FAST_MIN_TX_GAP_MSEC = 10;
+    static constexpr uint32_t FAST_PROCESSING_TIME_MSEC = 1000;
+
+    RadioTiming getRadioTiming() const override
+    {
+        return isFastModem() ? RadioTiming{FAST_SLOT_TIME_MSEC, FAST_PROCESSING_TIME_MSEC, FAST_MIN_TX_GAP_MSEC}
+                             : RadioInterface::getRadioTiming();
+    }
+
+    /** FLRC/GFSK: the margin of the packet's RSSI over the preset's sensitivity, mapped onto the LoRa SNR range, so
+     *  far nodes (small margin) still relay first. Only weights the relay delay; never reported as rx_snr. */
+    float getRelaySnr(const meshtastic_MeshPacket *p) const override
+    {
+        if (!isFastModem())
+            return RadioInterface::getRelaySnr(p);
+        return constrain((float)p->rx_rssi - fastModem.sensitivityDbm - 20.0f, -20.0f, 10.0f);
+    }
 
     /** The packet the running channel scan is clearing the way for, so the scan can stage it; null otherwise */
     meshtastic_MeshPacket *scanForTx = nullptr;

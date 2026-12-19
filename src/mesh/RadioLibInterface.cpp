@@ -589,24 +589,24 @@ void RadioLibInterface::onNotify(uint32_t notification)
         notify(ISR_RX, false);
 
     switch (notification) {
-    case ISR_TX: {
-        // The chip is deaf in standby until startReceive(), so the airtime log and printPacket() wait until after it.
-        meshtastic_MeshPacket *sent;
-        {
-            // The detach and the re-arm are one sequence: a readout between them would clear the flags the arm
-            // sets up, and the hook's pre-stage switch must not land mid-readout either. The adopt below needs it
-            // too: inside it the readout task cannot be partway through the re-arm it is taking over.
-            RadioSequence seq(this);
-            sent = handleTransmitInterrupt(); // radio already back on the home config
-            // Let the hooks pre-stage the radio for the NEXT queued packet. Not required for correctness -
-            // TRANSMIT_DELAY_COMPLETED asks again before the scan, which is where the answer is acted on -
-            // but it keeps the post-TX listen window on the channel we are about to transmit on.
-            (void)RadioTxHooks::beforeTransmit(this, txQueue.getFront());
-            if (!adoptReceiveArmedFromIsr())
-                startReceive();
+    case ISR_TX:
+        if (const uint32_t wait = nextFrameDelayMsec()) {
+            notifyLater(wait, NEXT_FRAME, true); // sendingPacket stays set, so nothing else is sent meanwhile
+            break;
         }
-        setTransmitDelay();
-        finishSentPacket(sent); // outside the lock: it only logs airtime and prints
+        onTransmitDone();
+        break;
+    case NEXT_FRAME: {
+        bool sent;
+        {
+            RadioSequence seq(this);
+            sent = sendNextFrame();
+        }
+        if (sent) {
+            enableInterrupt(isrTxLevel0);
+            break;
+        }
+        onTransmitFailed();
         break;
     }
     case ISR_RX: {
@@ -680,6 +680,10 @@ void RadioLibInterface::onNotify(uint32_t notification)
                 if (txp->tx_after && !Throttle::deadlinePassedAt(now, txp->tx_after)) {
                     // There's still some delay pending on this packet, so resume waiting for it to elapse
                     notifyLater(txp->tx_after - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+                } else if (const uint32_t gap = minTxGapRemainingMsec(now)) {
+                    // The backoff already holds the radio's minimum delay, but a packet whose tx_after was set long
+                    // ago would otherwise leave right behind our last frame: keep the gap a receiver needs
+                    notifyLater(gap, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
                 } else if (const RadioTxHook::PreTxAction action = RadioTxHooks::beforeTransmit(this, txp);
                            action == RadioTxHook::PRETX_DROP) {
                     // A module refuses this packet on the radio config we are holding: drop it rather
@@ -727,6 +731,77 @@ void RadioLibInterface::onNotify(uint32_t notification)
     default:
         assert(0); // We expected to receive a valid notification from the ISR
     }
+}
+
+void RadioLibInterface::onTransmitDone()
+{
+    // The chip is deaf in standby until startReceive(), so the airtime log and printPacket() wait until after it.
+    meshtastic_MeshPacket *sent;
+    {
+        // Detach and re-arm are one sequence: a readout between them would clear the flags the arm sets up,
+        // and the adopt below must not run while the readout task is partway through its own re-arm.
+        RadioSequence seq(this);
+        sent = handleTransmitInterrupt(); // radio already back on the home config
+        // Let the hooks pre-stage the radio for the NEXT queued packet. Not required for correctness -
+        // TRANSMIT_DELAY_COMPLETED asks again before the scan, which is where the answer is acted on -
+        // but it keeps the post-TX listen window on the channel we are about to transmit on.
+        (void)RadioTxHooks::beforeTransmit(this, txQueue.getFront());
+        if (!adoptReceiveArmedFromIsr())
+            startReceive();
+    }
+    noteTxEnd();
+    setTransmitDelay();
+    finishSentPacket(sent); // outside the lock: it only logs airtime and prints
+}
+
+void RadioLibInterface::noteTxEnd()
+{
+    const uint32_t now = Time::getMillis();
+    lastTxEndMsec = now ? now : 1;
+}
+
+uint32_t RadioLibInterface::minTxGapRemainingMsec(uint32_t now) const
+{
+    const uint32_t minGap = getRadioTiming().minDelayMsec;
+    if (!minGap || !lastTxEndMsec)
+        return 0;
+    const uint32_t since = now - lastTxEndMsec;
+    return since < minGap ? minGap - since : 0;
+}
+
+bool RadioLibInterface::isFastChannelActive()
+{
+    // A fixed level would sit inside the noise of the wide FLRC/GFSK filters, so nodes would keep backing off on an
+    // idle channel; hence the margin over the larger of the preset's sensitivity and the measured noise floor.
+    if (!isReceiving) {
+        startReceive();
+        delayMicroseconds(100);
+    }
+    if (isActivelyReceiving() || awaitingFrames())
+        return true;
+    int32_t threshold = max((int32_t)fastModem.sensitivityDbm, (int32_t)getNoiseFloor()) + 10;
+    int16_t rssi = getCurrentRSSI();
+    if (rssi > threshold) {
+        LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
+        return true;
+    }
+    return false;
+}
+
+void RadioLibInterface::onTransmitFailed()
+{
+    // A follow-up frame did not start, so the receiver cannot reassemble the packet: release it, not counted as sent
+    meshtastic_MeshPacket *failed;
+    {
+        RadioSequence seq(this);
+        failed = detachSentPacket();
+        powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn);
+        startReceive();
+    }
+    noteTxEnd();
+    setTransmitDelay();
+    if (failed)
+        packetPool.release(failed);
 }
 
 void RadioLibInterface::setTransmitDelay(bool allowShorten)
@@ -809,7 +884,7 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
                 packetPool.release(p);
             return;
         }
-        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(getRelaySnr(p)));
         bool dropped = false;
         if (txQueue.enqueue(p, &dropped)) {
             LOG_TRACE("Move queued packet to late rebroadcast window %ums from now", (uint32_t)(p->tx_after - millis()));
@@ -872,7 +947,8 @@ void RadioLibInterface::finishSentPacket(meshtastic_MeshPacket *p)
         return;
     // Packet has been sent, count it toward our TX airtime utilization.
     uint32_t xmitMsec = getPacketTime(p);
-    airTime->logAirtime(TX_LOG, xmitMsec);
+    const uint32_t idleMsec = lastTxIdleMsec(); // the gaps between frames are not airtime
+    airTime->logAirtime(TX_LOG, xmitMsec > idleMsec ? xmitMsec - idleMsec : xmitMsec);
 
     txGood++;
     if (!isFromUs(p))
@@ -981,6 +1057,14 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         rxBad++;
         airTime->logAirtime(RX_ALL_LOG, rxMsec);
         return;
+    }
+    if (state == RADIOLIB_ERR_NONE) {
+        state = acceptFrame(length);
+        if (state == RX_FRAME_PARTIAL || state == RX_FRAME_DROPPED) {
+            // A stored fragment is a well-formed reception, like the packet's last frame; one that fits no packet is not
+            airTime->logAirtime(state == RX_FRAME_PARTIAL ? RX_LOG : RX_ALL_LOG, rxMsec);
+            return;
+        }
     }
     if (state != RADIOLIB_ERR_NONE) {
         // Log PacketHeader similar to RadioInterface::printPacket so we can try to match RX errors to other packets in the logs.
@@ -1464,7 +1548,7 @@ void RadioLibInterface::readOutFromTask()
         // to judge - which is why this belongs to the reader.
         clearReadIrqs();
     }
-    f.info.snr = iface->getSNR();
+    f.info.snr = getRxSNR();
     f.info.rssi = rssiAtAntenna(lround(iface->getRSSI()));
     f.info.len = (uint16_t)len;
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a

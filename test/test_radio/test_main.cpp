@@ -546,12 +546,15 @@ static void test_regionPresetMap_matchesRegionTable()
             bool selectable =
                 r->supportsPreset(grp.presets[p]) || RadioInterface::regionSwapForPreset(code, grp.presets[p]) != nullptr;
             TEST_ASSERT_TRUE(selectable);
+            TEST_ASSERT_FALSE(isFastModemPreset(grp.presets[p])); // FLRC/GFSK presets are never advertised to clients
         }
 
         // The region's own enforced presets must all be advertised (advertised is a
         // superset of the enforced list, never a subset).
         const meshtastic_Config_LoRaConfig_ModemPreset *enforced = r->getAvailablePresets();
         for (size_t e = 0; e < r->getNumPresets(); e++) {
+            if (isFastModemPreset(enforced[e]))
+                continue; // FLRC/GFSK presets are selectable by number only and deliberately not advertised
             bool advertised = false;
             for (pb_size_t p = 0; p < grp.presets_count; p++)
                 if (grp.presets[p] == enforced[e])
@@ -1092,6 +1095,94 @@ static void test_earlyRelay_otherRolesUnchanged()
     TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER, EARLY_STRANGER, 7, {5}, 4));
 }
 
+// Exercise the shared scheduler with the short slots and turnaround gap used by fast modems.
+// Fixed bounds catch a missed gap on one relay path without depending on the random seed.
+class FastTestRadio : public TestableRadioInterface
+{
+  public:
+    RadioTiming getRadioTiming() const override { return {1, 1000, 10}; }
+    void applyModemConfig() override { configCalls++; }
+    unsigned configCalls = 0;
+};
+
+static void test_radio_backend_timing_and_configuration()
+{
+    FastTestRadio fast;
+    RadioInterface &radio = fast;
+    TEST_ASSERT_TRUE(radio.init());
+    TEST_ASSERT_TRUE(radio.reconfigure());
+    TEST_ASSERT_EQUAL_UINT32(2, fast.configCalls);
+
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.rx_snr = -20;
+    AirTime idle;
+    auto *previous = airTime;
+    airTime = &idle;
+    const auto retry = radio.getRetransmissionMsec(&packet);
+    const auto initial = radio.getTxDelayMsec();
+    const auto legacyRetry = testRadio->getRetransmissionMsec(&packet);
+    airTime = previous;
+
+    const auto role = config.device.role;
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    const auto early = radio.getTxDelayMsecWeighted(&packet);
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    const auto late = radio.getTxDelayMsecWeighted(&packet);
+    config.device.role = role;
+
+    // Zero fixture airtime, idle CW=3, 8 + 16 + 32 contention slots. Default SF9/BW125 gives 26 ms.
+    TEST_ASSERT_EQUAL_UINT32(4500 + 56 * 26, legacyRetry);
+    TEST_ASSERT_EQUAL_UINT32(24 * 26, testRadio->getTxDelayMsecWeightedWorst(-20));
+    TEST_ASSERT_EQUAL_UINT32(1056, retry);
+    TEST_ASSERT_TRUE(initial >= 10 && initial < 18);
+    TEST_ASSERT_TRUE(early >= 10 && early < 16);
+    TEST_ASSERT_TRUE(late >= 26 && late < 34);
+    TEST_ASSERT_EQUAL_UINT32(34, radio.getTxDelayMsecWeightedWorst(-20));
+}
+
+// A radio that runs LoRa, plus GFSK if asked: what applyModemConfig() does with a fast preset the chip cannot run
+class ModulationTestRadio : public TestableRadioInterface
+{
+  public:
+    explicit ModulationTestRadio(bool gfsk) : gfsk(gfsk) {}
+    bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || (gfsk && m == MODULATION_GFSK); }
+    bool fast() const { return isFastModem(); }
+    RadioModulation modulation() const { return fastModem.modulation; }
+    bool gfsk;
+};
+
+static void test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    initRegion();
+    const auto regionDefault = getRegion(config.lora.region)->getDefaultPreset();
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    ModulationTestRadio loraOnly(false);
+    TEST_ASSERT_TRUE(loraOnly.reconfigure());
+    TEST_ASSERT_FALSE(loraOnly.fast());
+    TEST_ASSERT_EQUAL(regionDefault, config.lora.modem_preset);
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    ModulationTestRadio sx126x(true);
+    TEST_ASSERT_TRUE(sx126x.reconfigure());
+    TEST_ASSERT_TRUE(sx126x.fast());
+    TEST_ASSERT_EQUAL(MODULATION_GFSK, sx126x.modulation());
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST, config.lora.modem_preset);
+
+    // FLRC exists only at 2.4 GHz: in a sub-GHz region even a GFSK-capable chip falls back
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_FLRC_FAST;
+    ModulationTestRadio subGhz(true);
+    TEST_ASSERT_TRUE(subGhz.reconfigure());
+    TEST_ASSERT_FALSE(subGhz.fast());
+    TEST_ASSERT_FALSE(isFastModemPreset(config.lora.modem_preset));
+
+    config.lora = saved;
+    initRegion();
+}
+
 void setUp(void)
 {
     mockMeshService = new MockMeshService();
@@ -1530,6 +1621,8 @@ void setup()
     initializeTestEnvironment();
 
     UNITY_BEGIN();
+    RUN_TEST(test_radio_backend_timing_and_configuration);
+    RUN_TEST(test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt);
     RUN_TEST(test_lr20x0BandClassification);
     RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);

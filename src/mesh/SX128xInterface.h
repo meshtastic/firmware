@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FlrcFraming.h"
 #include "RadioLibInterface.h"
 
 /**
@@ -21,6 +22,8 @@ template <class T> class SX128xInterface : public RadioLibInterface
 
     /// SX128x is a 2.4 GHz-only chip; it cannot tune sub-GHz regions
     virtual bool supportsSubGhz() override { return false; }
+
+    bool supportsModulation(RadioModulation m) override { return true; }
 
     /// Apply any radio provisioning changes
     /// Make sure the Driver is properly configured before calling init().
@@ -76,7 +79,17 @@ template <class T> class SX128xInterface : public RadioLibInterface
 
     virtual void setStandby() override;
 
-    uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
+    uint32_t getPacketTime(uint32_t pl, bool received) override
+    {
+        return isFastModem() ? fastPacketTimeMsec(pl, received) : computePacketTime(lora, pl, received);
+    }
+
+    // FLRC frames carry at most 127 bytes, so FLRC packets get a fragment header and are split when needed.
+    int16_t launchTransmit(size_t numbytes) override;
+    uint32_t nextFrameDelayMsec() override;
+    bool sendNextFrame() override;
+    uint32_t lastTxIdleMsec() override { return usesFragments() && txFragCount > 1 ? (txFragCount - 1) * FRAG_GAP_MSEC : 0; }
+    int acceptFrame(size_t &length) override;
 
     bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
     {
@@ -89,7 +102,31 @@ template <class T> class SX128xInterface : public RadioLibInterface
     /** Set the CAD peak-to-noise threshold for the current sf/bw. Call after either changes. */
     void applyCadDetPeak();
 
+    /** While a split FLRC packet is part received, its gaps are not an idle channel */
+    bool awaitingFrames() override { return usesFragments() && rxFrags.expectingMore(millis()); }
+
   private:
+    // Bench: 16- and 24-bit FLRC preambles lost every packet at 650 kb/s CR 1/2; 32 bits worked at every rate and CR
+    static const uint8_t FLRC_PREAMBLE_BITS = 32;
+    static const uint8_t GFSK_PREAMBLE_BITS = 24;
+    // A receiver must read a fragment out before the next one overwrites the SX128x buffer
+    static const uint8_t FRAG_GAP_MSEC = 10;
+
+    RadioModulation activeModulation = MODULATION_LORA; // modem currently programmed in the chip
+    uint8_t frameBuf[flrc::MAX_FRAME];
+    size_t txFragLen = 0;
+    uint8_t txFragCount = 0, txFragNext = 0, txFragTag = 0, txFragId = 0;
+    flrc::Reassembler rxFrags;
+
+    /** begin() for the configured modem: LoRa, or the FLRC/GFSK preset in fastModem */
+    int16_t beginModem();
+    bool usesFragments() const { return fastModem.modulation == MODULATION_FLRC; }
+    size_t maxFrameLen() const { return usesFragments() ? flrc::MAX_FRAME : MAX_LORA_PAYLOAD_LEN; }
+    /** How long after a fragment the next one may still arrive: the gap, one longest frame, and the gap again as slack */
+    uint32_t fragmentStaleMsec() { return 2 * FRAG_GAP_MSEC + fastPacketTimeMsec(flrc::MAX_FRAME, true); }
+    int16_t transmitFragment();
+    uint32_t fastPacketTimeMsec(uint32_t pl, bool received);
+
     /** Program all modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
     int16_t programModemParams();
 
