@@ -44,10 +44,12 @@ struct PendingPacket {
     /** Initial remaining retry count, used to detect whether a retry has fired. */
     uint8_t initialNumRetransmissions = 0;
 
-    /** Ciphertext of our first PKI frame for this packet, resent unchanged by every retry; empty for channel traffic. */
+    /** Wire form of our first frame for this packet, resent unchanged by every retry; empty when none was recorded. */
     std::vector<uint8_t> wire;
     /** The channel byte that frame carried on the air. */
     uint8_t wireChannel = 0;
+    /** Whether that recorded frame was PKI-encrypted. */
+    bool wirePki = false;
 
     PendingPacket() {}
     explicit PendingPacket(meshtastic_MeshPacket *p, uint8_t numRetransmissions);
@@ -176,11 +178,10 @@ class NextHopRouter : public FloodingRouter
     PendingPacket *findPendingPacket(NodeNum from, PacketId id) { return findPendingPacket(GlobalPacketId(from, id)); }
     PendingPacket *findPendingPacket(GlobalPacketId p);
 
-    /** Router::send() hands us the encoded form of a packet we are retransmitting: for a PKI frame, record
-     *  its ciphertext, which is then the exact payload an overheard relay of ours must carry. */
+    /** Router::send() hands us each frame we transmit: record the first one for a pending packet we originated. */
     void noteWireForm(const meshtastic_MeshPacket *p) override;
 
-    /** A copy of p's packet to send as the next attempt: for a PKI DM, carrying the frame noteWireForm() recorded. */
+    /** A copy of p's packet to send as the next attempt, carrying the frame noteWireForm() recorded when present. */
     meshtastic_MeshPacket *allocRetryCopy(const PendingPacket &p);
 
     /**

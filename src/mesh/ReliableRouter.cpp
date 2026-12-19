@@ -9,6 +9,7 @@
 #include "mesh-pb-constants.h"
 #include "modules/NodeInfoModule.h"
 #include "modules/RoutingModule.h"
+#include <cstring>
 
 // ReliableRouter::ReliableRouter() {}
 
@@ -63,6 +64,53 @@ ErrorCode ReliableRouter::send(meshtastic_MeshPacket *p)
     return result;
 }
 
+static bool sameMessage(const meshtastic_Data &a, const meshtastic_Data &b)
+{
+    return a.portnum == b.portnum && a.payload.size == b.payload.size &&
+           memcmp(a.payload.bytes, b.payload.bytes, a.payload.size) == 0 && a.want_response == b.want_response &&
+           a.dest == b.dest && a.source == b.source && a.request_id == b.request_id && a.reply_id == b.reply_id &&
+           a.emoji == b.emoji;
+}
+
+bool ReliableRouter::sameContentAsRecorded(const PendingPacket &old, const meshtastic_MeshPacket &p, uint8_t &channelIndex)
+{
+    meshtastic_Data heard = {};
+    uint8_t heardChannel = 0;
+    meshtastic_MeshPacket scratch = p;
+    if (!authenticatedDataFor(p, heard, heardChannel)) {
+        // The MQTT task can replace the cache slot; decode a copy instead, reusing one scratch packet.
+        if (perhapsDecode(&scratch) != DecodeState::DECODE_SUCCESS)
+            return false;
+        heard = scratch.decoded;
+        heardChannel = scratch.channel;
+    }
+
+    // Reuse the scratch packet for our recorded frame without receive policy: our own frame needs no
+    // signature check and must leave NodeDB signer state untouched.
+    scratch = *old.packet;
+    if (old.wire.size() > sizeof(scratch.encrypted.bytes))
+        return false;
+    scratch.from = getFrom(old.packet);
+    scratch.channel = old.wireChannel;
+    scratch.pki_encrypted = old.wirePki;
+    scratch.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    memcpy(scratch.encrypted.bytes, old.wire.data(), old.wire.size());
+    scratch.encrypted.size = old.wire.size();
+    scratch.xeddsa_signed = false;
+    if (perhapsDecode(&scratch, false) != DecodeState::DECODE_SUCCESS)
+        return false;
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+    if (scratch.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP) {
+        channelIndex = scratch.channel;
+        return true;
+    }
+#endif
+    if (heardChannel != scratch.channel || !sameMessage(heard, scratch.decoded))
+        return false;
+    channelIndex = heardChannel;
+    return true;
+}
+
 void ReliableRouter::perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p)
 {
     // Note: do not use getFrom() here, because we want to ignore messages sent from phone
@@ -74,7 +122,7 @@ void ReliableRouter::perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p)
     // We are seeing someone rebroadcast one of our transmissions. If this is the first time we saw
     // this, cancel any retransmissions we have queued up and generate an internal ack for the
     // original sending process. Works for a packet we cannot decrypt - notably a PKI DM we
-    // originated, which is opaque to us when overheard - because the check below needs no decode.
+    // originated, which is opaque to us when overheard - because the exact-frame check needs no decode.
 
     // This "optimization", does save lots of airtime. For DMs, you also get a real ACK back
     // from the intended recipient.
@@ -83,13 +131,16 @@ void ReliableRouter::perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p)
     auto key = GlobalPacketId(p->from, p->id);
     auto old = findPendingPacket(key);
     if (old) {
-        // The header is cleartext anyone can copy. For a PKI DM send() recorded the ciphertext, which no
-        // relay can alter, so an encrypted copy must carry those exact bytes; channel traffic keeps the
-        // header match, as a traceroute relay or older firmware may legitimately re-encode what it forwards.
-        if (!old->wire.empty() && p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag &&
-            (p->encrypted.size != old->wire.size() || memcmp(p->encrypted.bytes, old->wire.data(), old->wire.size()) != 0)) {
+        // Exact recorded frame first; re-encoded channel traffic is accepted only when its decoded
+        // content matches our recorded frame; everything else with our cleartext header is ignored.
+        const bool encryptedCopy = p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag;
+        const bool recorded = !old->wire.empty();
+        const bool exact = recorded && encryptedCopy && p->encrypted.size == old->wire.size() &&
+                           memcmp(p->encrypted.bytes, old->wire.data(), old->wire.size()) == 0;
+        uint8_t ackChannel = old->packet->channel;
+        if (recorded && encryptedCopy && !exact && (old->wirePki || !sameContentAsRecorded(*old, *p, ackChannel))) {
             // Attacker-triggerable at will, so DEBUG: a flood of these is the check working, not a fault.
-            LOG_DEBUG("Overheard 0x%08x with our header but not our bytes, ignore", p->id);
+            LOG_DEBUG("Overheard 0x%08x with our header but not our message, ignore", p->id);
             return;
         }
         LOG_DEBUG("Generate implicit ack");
@@ -98,7 +149,7 @@ void ReliableRouter::perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p)
         // Pass the overheard rebroadcast as the relay source so the ack carries the relaying node's id
         // and the RSSI/SNR we heard it at.
         // The ack also carries the copy's transport, so sniffReceived() stops the retries only for a LoRa copy.
-        sendAckNak(meshtastic_Routing_Error_NONE, getFrom(p), p->id, old->packet->channel, 0, false, p);
+        sendAckNak(meshtastic_Routing_Error_NONE, getFrom(p), p->id, ackChannel, 0, false, p);
     } else {
         LOG_DEBUG("Didn't find pending packet");
     }

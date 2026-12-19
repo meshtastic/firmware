@@ -705,8 +705,6 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
             abortSendAndNak(encodeResult, p);
             return encodeResult; // FIXME - this isn't a valid ErrorCode
         }
-        if (isFromUs(p))
-            noteWireForm(p); // for a PKI frame, the bytes an overheard relay must carry
 #if !MESHTASTIC_EXCLUDE_MQTT
         // Only publish to MQTT if we're the original transmitter of the packet
         if (moduleConfig.mqtt.enabled && isFromUs(p) && mqtt && p_decoded) {
@@ -730,6 +728,9 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         packetPool.release(p);
         return meshtastic_Routing_Error_TOO_LARGE;
     }
+
+    if (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag && isFromUs(p))
+        noteWireForm(p);
 
     assert(iface); // This should have been detected already in sendLocal (or we just received a packet from outside)
     return iface->send(p);
@@ -963,6 +964,19 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
     return RoutingAuthVerdict::ACCEPT;
 }
 
+bool Router::authenticatedDataFor(const meshtastic_MeshPacket &p, meshtastic_Data &data, uint8_t &channelIndex)
+{
+    if (!routingAuthCacheLock)
+        return false;
+    concurrency::LockGuard guard(routingAuthCacheLock);
+    if (!routingAuthCache.valid || routingAuthCache.policy != config.security.packet_signature_policy ||
+        memcmp(&routingAuthCache.wire, &p, sizeof(p)) != 0)
+        return false;
+    data = routingAuthCache.authenticated.decoded;
+    channelIndex = routingAuthCache.authenticated.channel;
+    return true;
+}
+
 #if !(MESHTASTIC_EXCLUDE_PKI)
 // The fallback costs three X25519 ops before the AEAD tag is checked. Budget is global because p->from is
 // attacker-controlled; successful runs refund, and their key is then persisted for the fast path.
@@ -1017,7 +1031,7 @@ static void adminKeyFallbackRefund()
 }
 #endif
 
-DecodeState perhapsDecode(meshtastic_MeshPacket *p)
+DecodeState perhapsDecode(meshtastic_MeshPacket *p, bool authenticate)
 {
     concurrency::LockGuard g(cryptLock);
 
@@ -1192,8 +1206,10 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Run before merging local-only bitfield state into the decoded Data.
-        if (!checkXeddsaReceivePolicy(p))
+        if (authenticate && !checkXeddsaReceivePolicy(p))
             return DecodeState::DECODE_POLICY_REJECT;
+#else
+        (void)authenticate;
 #endif
 
         if (p->decoded.has_bitfield)
@@ -1965,10 +1981,9 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         return;
     }
     if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY) {
-        // A packet we originated but cannot decrypt (a PKI DM we sent, overheard being rebroadcast)
-        // is opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit
-        // ACK that marks a DM "Delivered to mesh" never fires. It needs no decode - header plus the
-        // ciphertext we sent - so generate it here from the still-encrypted packet before opaque relay.
+        // A packet we originated but cannot decrypt (notably a PKI DM overheard being rebroadcast) is
+        // opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit ACK
+        // never fires. The recorded frame check needs no decode of the copy, so run it here first.
         if (isFromUs(p))
             perhapsAckOurRelayedPacket(p);
         relayOpaquePacket(p);

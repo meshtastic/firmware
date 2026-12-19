@@ -152,7 +152,9 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
 
         if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA) {
             rxDupe++;
-            stopRetransmission(p->from, p->id);
+            // Our own copy stops retries only via the implicit ACK path; a forged dupe header must not.
+            if (!isFromUs(p))
+                stopRetransmission(p->from, p->id);
         }
 
         // If it was a fallback to flooding, try to relay again
@@ -405,17 +407,22 @@ PendingPacket *NextHopRouter::findPendingPacket(GlobalPacketId key)
 
 void NextHopRouter::noteWireForm(const meshtastic_MeshPacket *p)
 {
-    // Only a PKI payload is bound to the exact bytes: a traceroute relay, or one on firmware that predates
-    // forwarding the received ciphertext, re-encodes channel traffic, so that keeps the header-only ACK.
-    if (p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag || !p->pki_encrypted)
+    if (p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
         return;
-    // p->from for origin safety: by here Router::send() has replaced a phone-originated 0 with our own
-    // node number, so this is an address we set, not one a client chose. Before that line, use getFrom().
+    // p->from for origin safety: Router::send() has replaced a phone-originated 0 with our own node number.
     PendingPacket *rec = findPendingPacket(p->from, p->id);
     if (!rec || !rec->wire.empty())
         return; // Retries resend the first frame (allocRetryCopy), so a relay of any attempt carries these bytes
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+    // An encoded traceroute we originated keeps the header match; a phone-supplied encrypted one is
+    // recognised after decoding its recorded frame in tier 2 instead.
+    if (rec->packet && rec->packet->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+        rec->packet->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
+        return;
+#endif
     rec->wire.assign(p->encrypted.bytes, p->encrypted.bytes + p->encrypted.size);
     rec->wireChannel = p->channel;
+    rec->wirePki = p->pki_encrypted;
 }
 
 meshtastic_MeshPacket *NextHopRouter::allocRetryCopy(const PendingPacket &p)
@@ -423,7 +430,7 @@ meshtastic_MeshPacket *NextHopRouter::allocRetryCopy(const PendingPacket &p)
     // The pending packet stays decoded: the final NAK needs its local channel index, not the wire's channel byte
     meshtastic_MeshPacket *copy = packetPool.allocCopy(*p.packet);
     if (copy && !p.wire.empty())
-        useEncodedPayload(copy, p.wire.data(), p.wire.size(), p.wireChannel, true);
+        useEncodedPayload(copy, p.wire.data(), p.wire.size(), p.wireChannel, p.wirePki);
     return copy;
 }
 

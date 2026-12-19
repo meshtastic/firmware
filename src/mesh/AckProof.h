@@ -35,10 +35,10 @@
  *    retransmission cancel. Authentication without confidentiality is the point.
  *  - This does NOT protect the retransmission loop, and must not be described as if it does.
  *    ReliableRouter::perhapsAckOurRelayedPacket clears a pending retransmission on any overheard
- *    rebroadcast of our own (from, id) - for a PKI DM it also needs our exact ciphertext, but no key
- *    either way, and it fires even on a PKI DM we cannot read. Replaying the originator's own ciphertext stops their retries more
- *    cheaply than forging an ack, so no ack authentication of any kind closes that path. The one
- *    property on offer here is the receipt.
+ *    rebroadcast carrying the frame we sent (exact bytes, or for channel traffic the same decoded
+ *    message); it needs no key either way, and fires even on a PKI DM we cannot read. Replaying the
+ *    originator's own frame stops their retries more cheaply than forging an ack, so no ack
+ *    authentication of any kind closes that path. The one property on offer here is the receipt.
  *  - Only the original sender can verify. A relay cannot, so a forged ack still propagates and
  *    still cancels intermediates' retransmissions; the endpoint just stops believing it.
  *  - "From the actual recipient" is only true because the caller checks it. The MAC proves the

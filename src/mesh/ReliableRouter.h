@@ -35,12 +35,18 @@ class ReliableRouter : public NextHopRouter
     virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) override;
 
     /**
-     * Implicit ACK for our own packet overheard being relayed: (from,id) match, and for a PKI DM the exact
-     * ciphertext send() recorded. Needs no decode, so it runs from the opaque short-circuit too.
+     * Implicit ACK for our own packet overheard being relayed: exact recorded frame, or the same decoded
+     * message when a channel relay re-encoded it. Runs from the opaque short-circuit too.
      */
     virtual void perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p) override;
 
   private:
+    /**
+     * Does the copy the auth gate decoded carry the same message as the frame noteWireForm() recorded?
+     * On a match, channelIndex is the local channel index the recorded frame decoded on.
+     */
+    bool sameContentAsRecorded(const PendingPacket &old, const meshtastic_MeshPacket &p, uint8_t &channelIndex);
+
     /**
      * Should this packet be ACKed with a want_ack for reliable delivery?
      */

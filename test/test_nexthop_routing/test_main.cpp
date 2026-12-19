@@ -318,6 +318,13 @@ class ReliableRouterTestShim : public ReliableRouter
         ReliableRouter::sniffReceived(p, routing);
     }
 
+    size_t pendingWireSizeForTest(NodeNum from, PacketId id)
+    {
+        PendingPacket *entry = findPendingPacket(from, id);
+        TEST_ASSERT_NOT_NULL(entry);
+        return entry->wire.size();
+    }
+
     void implicitAckForTest(const meshtastic_MeshPacket *p) { perhapsAckOurRelayedPacket(p); }
 
     void clearPendingForTest()
@@ -1172,14 +1179,14 @@ void test_implicit_ack_for_opaque_own_packet(void)
     reliableShim->clearPendingForTest();
 }
 
-// A retry is the pending copy sent again through Router::send(), so it must be encoded again: the same
-// channel hash in the header byte as the first frame, not the index the copy was queued with. A retry
-// carrying the index is undecodable to every neighbour.
+// A retry resends the recorded first frame instead of re-encoding it: the same channel hash in the header
+// byte, not the index the pending copy was queued with. A retry carrying the index is undecodable.
 void test_retry_frame_carries_the_same_channel_hash_as_the_first(void)
 {
     auto original = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
     const auto first = seedViaSend(original);
     TEST_ASSERT_NOT_EQUAL(1, first.channel); // fixture: the hash must differ from the index for this to prove anything
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, reliableShim->pendingWireSizeForTest(kLocalNode, original.id));
 
     reliableShim->makeRetryDue(kLocalNode, original.id);
     reliableShim->runDueRetries();
@@ -1189,7 +1196,7 @@ void test_retry_frame_carries_the_same_channel_hash_as_the_first(void)
     TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, retry.which_payload_variant);
     TEST_ASSERT_EQUAL_UINT8(first.channel, retry.channel);
     TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
-    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size); // same key, same nonce
+    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size);
     TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
 
     reliableShim->clearPendingForTest();
