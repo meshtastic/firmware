@@ -852,6 +852,7 @@ uint32_t RadioInterface::computeTimeOnAirMsec(uint32_t pl) const
     return tPacket * 1000;
 }
 
+
 /** The delay to use for retransmitting dropped packets */
 uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
 {
@@ -862,10 +863,9 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
     // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
     float channelUtil = airTime->channelUtilizationPercent();
-    uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotTimeMsec +
-           PROCESSING_TIME_MSEC;
+    uint8_t CWsize = map(channelUtil, 0, 100, CWmax, 2*CWmax);  //Changed from 3-8 to 4-8 with the changes to CWmin and CWmax.  CWmin = 0/CWmax = 4 now.
+    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range (in this case, the end of the third bracket out of the five brackets).  4*CWmax to get same 16 range.
+    return 2 * packetAirtime + (pow_of_2(CWsize) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec + PROCESSING_TIME_MSEC;  
 }
 
 /** The delay to use when we want to send something */
@@ -877,7 +877,8 @@ uint32_t RadioInterface::getTxDelayMsec()
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, pow_of_2(CWsize)) * slotTimeMsec;
+    return ((4 * CWmax) + random(CWsize * RebroadcastBracket, (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0))) * slotTimeMsec;
+    //Changes rebroadcast delay to the new rebroadcast window brackets.
 }
 
 /** The CW size to use when calculating SNR_based delays */
@@ -889,15 +890,17 @@ uint8_t RadioInterface::getCWsize(float snr)
     // The maximum value for a LoRa SNR
     const int32_t SNR_MAX = 10;
 
-    return map(snr, SNR_MIN, SNR_MAX, CWmin, CWmax);
+    return map(clamp(snr, (float)SNR_MIN, (float)SNR_MAX), SNR_MIN, SNR_MAX, CWmin, CWmax);
+    // This will make High quality signals have a high value in the 0-4 CW range.
 }
 
 /** The worst-case SNR_based packet delay */
 uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
     uint8_t CWsize = getCWsize(snr);
-    // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax * slotTimeMsec) + pow_of_2(CWsize) * slotTimeMsec;
+    // offset the maximum delay for routers: (4 * CWmax * slotTimeMsec)
+    return (4 * CWmax + (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0)) * slotTimeMsec;
+    // Worst weight changed with change to rebroadcast delay slot
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -923,18 +926,22 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 /** The delay to use when we want to flood a message */
 uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
-    //  high SNR = large CW size (Long Delay)
-    //  low SNR = small CW size (Short Delay)
+    //  high SNR = large CW size that has beginning unusable
+    //  low SNR = large CW size that has full range usable
     float snr = p->rx_snr;
     uint32_t delay = 0;
     uint8_t CWsize = getCWsize(snr);
     // LOG_DEBUG("rx_snr of %f so setting CWsize to:%d", snr, CWsize);
     if (shouldRebroadcastEarlyLikeRouter(p)) {
-        delay = random(0, 2 * CWsize) * slotTimeMsec;
-        LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
+        //Updated for new CWmin and CWmax.  Changes rebroadcast time slots from 0-5/0-15 to 0-7/8-15.  This reduces collision as minimum rebroadcast slots is now 8 instead of 6.
+        //It also removes closer routers from the crowded early rebroadcast slots which further reduces collision.  It creates stronger rebroadcast probability ratios for nodes further away.
+        delay = random(2 * CWsize, + 2 * (CWsize + CWmax)) * slotTimeMsec;
+        LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(0, pow_of_2(CWsize)) * slotTimeMsec;
+        delay = ((4 * CWmax) + random(CWsize * RebroadcastBracket, (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0))) * slotTimeMsec;
+        //Reduces collision by having ranges with at least 32 rebroadcast slots.  Keeps crowded early slots less crowded by moving closer nodes to later slots.
+        //Gives better priority to further nodes by keeping them in a seperate brackets.
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 

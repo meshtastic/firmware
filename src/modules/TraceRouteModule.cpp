@@ -702,6 +702,9 @@ void TraceRouteModule::launch(NodeNum node)
         LOG_INFO("TraceRoute first init");
     }
 
+    if (initialized && runState == TRACEROUTE_STATE_TRACKING) return;
+    //Silently prevents a new trace route from starting during an existing one
+
     unsigned long now = Time::stampMillis();
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
         unsigned long wait = (cooldownMs - (now - lastTraceRouteTime)) / 1000;
