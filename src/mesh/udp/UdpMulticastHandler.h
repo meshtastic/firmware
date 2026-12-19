@@ -97,10 +97,8 @@ class UdpMulticastHandler final : private concurrency::OSThread
     int32_t runOnce() override
     {
         static uint8_t datagram[meshtastic_MeshPacket_size];
-        size_t len = 0;
-        while (rxQueue.pop(datagram, len))
-            handleDatagram(datagram, len);
-        return UDP_RX_POLL_MS;
+        rxQueue.drain(datagram, [this](const uint8_t *data, size_t len) { handleDatagram(data, len); });
+        return UDP_RX_POLL_MS; // anything left over waits for the next poll
     }
 
     // On the main loop: decode and hand to the router.

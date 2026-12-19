@@ -10,7 +10,8 @@
 //   - datagrams reordered or lost on the way to the main loop;
 //   - a full queue overwriting datagrams it already holds instead of refusing the new one;
 //   - a datagram longer than a slot written past it;
-//   - pushes from another thread corrupting or losing entries while the main loop drains.
+//   - pushes from another thread corrupting or losing entries while the main loop drains;
+//   - one drain() running for as long as datagrams keep arriving, so a LAN flood holds the main loop.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include <unity.h>
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -83,15 +85,18 @@ void test_pushes_from_another_thread_arrive_in_order()
 {
     Queue q;
     constexpr uint32_t kCount = 1000;
+    std::atomic<bool> cancelled{false};
     std::thread producer([&] {
-        for (uint32_t i = 0; i < kCount; i++) {
+        for (uint32_t i = 0; i < kCount && !cancelled; i++) {
             uint8_t data[sizeof(i)];
             memcpy(data, &i, sizeof(i));
-            while (!q.push(data, sizeof(data)))
+            while (!q.push(data, sizeof(data)) && !cancelled)
                 std::this_thread::yield(); // full: the main loop has not drained yet
         }
     });
+    // Asserted only after the join: a failed assertion longjmps out, and the producer must not outlive q.
     uint32_t expected = 0;
+    bool inOrder = true;
     uint8_t out[kMaxLen];
     size_t len = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -101,13 +106,42 @@ void test_pushes_from_another_thread_arrive_in_order()
             continue;
         }
         uint32_t value = 0;
-        TEST_ASSERT_EQUAL(sizeof(value), len);
-        memcpy(&value, out, sizeof(value));
-        TEST_ASSERT_EQUAL_UINT32(expected, value);
+        if (len == sizeof(value))
+            memcpy(&value, out, sizeof(value));
+        if (len != sizeof(value) || value != expected) {
+            inOrder = false;
+            break;
+        }
         expected++;
     }
+    cancelled = true; // a consumer that stopped early would otherwise leave the producer retrying a full queue
     producer.join();
+    TEST_ASSERT_TRUE_MESSAGE(inOrder, "a datagram arrived corrupted or out of order");
     TEST_ASSERT_EQUAL_UINT32(kCount, expected);
+}
+
+void test_drain_stops_after_one_queue_full()
+{
+    // Each datagram handled lets another arrive, as a flood would while the main loop decodes.
+    Queue q;
+    uint8_t next = 0;
+    for (; next < kSlots; next++)
+        TEST_ASSERT_TRUE(pushByte(q, next));
+    uint8_t out[kMaxLen];
+    std::vector<uint8_t> handled;
+    const size_t count = q.drain(out, [&](const uint8_t *data, size_t) {
+        handled.push_back(data[0]);
+        if (next < 3 * kSlots) // bounded, so a drain without its cap still ends
+            pushByte(q, next++);
+    });
+
+    TEST_ASSERT_EQUAL_MESSAGE(kSlots, count, "one drain must stop after a queue's worth of datagrams");
+    TEST_ASSERT_EQUAL(kSlots, handled.size());
+    for (uint8_t i = 0; i < kSlots; i++)
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(i, handled[i], "the drain takes the oldest first");
+    size_t len = 0;
+    TEST_ASSERT_TRUE_MESSAGE(q.pop(out, len), "what arrived during the drain stays queued for the next poll");
+    TEST_ASSERT_EQUAL_UINT8(kSlots, out[0]);
 }
 
 void setup()
@@ -118,6 +152,7 @@ void setup()
     RUN_TEST(test_full_queue_refuses_newer_and_keeps_older);
     RUN_TEST(test_too_long_datagram_is_refused);
     RUN_TEST(test_pushes_from_another_thread_arrive_in_order);
+    RUN_TEST(test_drain_stops_after_one_queue_full);
     exit(UNITY_END());
 }
 

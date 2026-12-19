@@ -40,6 +40,19 @@ template <size_t Slots, size_t MaxLen> class UdpRxQueue
         return true;
     }
 
+    /// On the main loop: passes up to Slots datagrams to fn(data, len), oldest first, and returns how many. Bounded so
+    /// a receiving task that refills the queue as fast as fn empties it cannot hold the main loop.
+    template <typename Fn> size_t drain(uint8_t *out, Fn &&fn)
+    {
+        size_t handled = 0;
+        size_t len = 0;
+        while (handled < Slots && pop(out, len)) {
+            fn(out, len);
+            handled++;
+        }
+        return handled;
+    }
+
   private:
     struct Slot {
         size_t len;
