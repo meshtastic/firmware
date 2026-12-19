@@ -2,15 +2,16 @@
 // buzzerShouldAlert for an active alert, but per-packet buzzer effects must not use that latched state.
 //
 // PR #12356 requires one ringtone start per alert, with repeats only while nag_timeout is active.
-// Regression guarded: a muted non-bell message arriving mid-alert restarted the melody and extended
-// the nag cycle; bell packets must still alert through mute.
+// Pins the observable alert and nag state in ExternalNotificationModule::handleReceived()
+// (src/modules/ExternalNotificationModule.cpp), guarding PR #12356 against a muted mid-alert
+// message restarting the ringtone or extending the nag cycle while preserving bell exemption.
 
+#include "Arduino.h"
 #include "MeshTypes.h"
 #include "TestUtil.h"
 #include <cstring>
 #include <unity.h>
 
-#include "UptimeClock.h"
 #include "configuration.h"
 #include "mesh/Channels.h"
 #include "mesh/MeshService.h"
@@ -23,8 +24,7 @@ namespace
 constexpr NodeNum LOCAL_NODE = 0x11111111;
 constexpr NodeNum SENDER = 0x22222222;
 constexpr uint32_t kOriginalNagCycleCutoff = 50000;
-constexpr uint32_t kExpectedNagCycleCutoff = 31000;
-constexpr uint32_t kNowMs = 1000;
+constexpr uint32_t kNagTimeoutSeconds = 30;
 constexpr uint8_t kAsciiBell = 7;
 
 class ExternalNotificationProbe : public ExternalNotificationModule
@@ -68,11 +68,20 @@ void setPrimaryMuted(bool muted)
 
 void prepareActiveAlert(bool buzzerOutputOn)
 {
-    Time::setTestMillis(kNowMs);
     probe->buzzerShouldAlert = true;
     probe->isNagging = true;
     probe->nagCycleCutoff = kOriginalNagCycleCutoff;
     probe->setExternalState(2, buzzerOutputOn);
+}
+
+void receiveAndAssertNagCycleArmed(const meshtastic_MeshPacket &packet)
+{
+    const uint32_t startMs = millis();
+    probe->handleReceived(packet);
+    const uint32_t endMs = millis();
+    const uint32_t nagDurationMs = moduleConfig.external_notification.nag_timeout * 1000UL;
+    const uint32_t armedAtMs = probe->nagCycleCutoff - nagDurationMs;
+    TEST_ASSERT_TRUE(static_cast<uint32_t>(armedAtMs - startMs) <= static_cast<uint32_t>(endMs - startMs));
 }
 } // namespace
 
@@ -81,6 +90,8 @@ void setUp(void)
     memset(&config, 0, sizeof(config));
     memset(&moduleConfig, 0, sizeof(moduleConfig));
     memset(&channelFile, 0, sizeof(channelFile));
+    channels.initDefaults();
+    channels.onConfigChanged();
     myNodeInfo.my_node_num = LOCAL_NODE;
 
     testNodeDB = new NodeDB();
@@ -90,6 +101,9 @@ void setUp(void)
     mockService = new MockMeshService();
     service = mockService;
 
+    memset(&config, 0, sizeof(config));
+    memset(&moduleConfig, 0, sizeof(moduleConfig));
+    memset(&channelFile, 0, sizeof(channelFile));
     channels.initDefaults();
     channels.onConfigChanged();
 
@@ -97,7 +111,7 @@ void setUp(void)
     moduleConfig.external_notification.enabled = true;
     moduleConfig.external_notification.alert_message_buzzer = true;
     moduleConfig.external_notification.alert_bell_buzzer = true;
-    moduleConfig.external_notification.nag_timeout = 30;
+    moduleConfig.external_notification.nag_timeout = kNagTimeoutSeconds;
 
     probe = new ExternalNotificationProbe();
     externalNotificationModule = probe;
@@ -114,7 +128,6 @@ void tearDown(void)
     nodeDB = nullptr;
     delete testNodeDB;
     testNodeDB = nullptr;
-    Time::useRealClock();
 }
 
 void test_muted_non_bell_message_keeps_active_alert_without_rearming()
@@ -138,11 +151,10 @@ void test_unmuted_message_triggers_buzzer_and_arms_nag_cycle()
 
     const meshtastic_MeshPacket packet = makeMessage(false);
     TEST_ASSERT_FALSE(isMutedForPacket(packet));
-    probe->handleReceived(packet);
+    receiveAndAssertNagCycleArmed(packet);
 
     TEST_ASSERT_TRUE(probe->buzzerShouldAlert);
     TEST_ASSERT_TRUE(probe->isNagging);
-    TEST_ASSERT_EQUAL_UINT32(kExpectedNagCycleCutoff, probe->nagCycleCutoff);
     TEST_ASSERT_TRUE(probe->getExternal(2));
 }
 
@@ -153,11 +165,10 @@ void test_muted_bell_message_still_triggers_buzzer()
 
     const meshtastic_MeshPacket packet = makeMessage(true);
     TEST_ASSERT_TRUE(isMutedForPacket(packet));
-    probe->handleReceived(packet);
+    receiveAndAssertNagCycleArmed(packet);
 
     TEST_ASSERT_TRUE(probe->buzzerShouldAlert);
     TEST_ASSERT_TRUE(probe->isNagging);
-    TEST_ASSERT_EQUAL_UINT32(kExpectedNagCycleCutoff, probe->nagCycleCutoff);
     TEST_ASSERT_TRUE(probe->getExternal(2));
 }
 
