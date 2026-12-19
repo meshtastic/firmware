@@ -1,14 +1,18 @@
 // StoreForwardModule's history buffer, the part the module owns before the phone or a
 // STORE_FORWARD request reads it. NodeDB, routing and the mesh path are covered elsewhere;
-// this suite only pins historyAdd()'s admission and getNumAvailablePackets()'s filters.
+// this suite pins historyAdd()'s admission, getNumAvailablePackets()'s filters, and what the
+// local replay to our own phone carries over from the packet as it was received.
 //
 // Regression guarded: a message addressed to the requester or broadcast is counted, our own
-// outgoing copy is not, and a full ring overwrites from the start instead of growing.
+// outgoing copy is not, a full ring overwrites from the start instead of growing, and a DM that
+// arrived PKI-encrypted reaches our phone still marked pki_encrypted.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
 #include <unity.h>
 
+#include "mesh/NodeDB.h"
+#include "mesh/Router.h"
 #include "modules/StoreForwardModule.h"
 
 #if defined(ARCH_PORTDUINO)
@@ -31,15 +35,20 @@ meshtastic_MeshPacket makeText(NodeNum from, NodeNum to, PacketId id)
     memcpy(p.decoded.payload.bytes, "msg", 4);
     return p;
 }
-} // namespace
 
-void setUp(void)
+void configureServer()
 {
     config = meshtastic_LocalConfig_init_zero;
     moduleConfig = meshtastic_LocalModuleConfig_init_zero;
     config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
     moduleConfig.store_forward.enabled = true;
     moduleConfig.store_forward.records = 4;
+}
+} // namespace
+
+void setUp(void)
+{
+    configureServer();
 }
 
 void tearDown(void) {}
@@ -80,12 +89,58 @@ void test_historyAdd_full_ring_overwrites_from_the_start(void)
     TEST_ASSERT_EQUAL_UINT32(1, module.getNumAvailablePackets(OTHER, 0));
 }
 
+// On an ESP32 S&F server, MeshService::sendToPhone() drops incoming text and the attached phone
+// gets it from this history instead: getForPhone() -> preparePayload(us, 0, local=true) builds a
+// fresh packet from the stored record. The phone files a DM by pki_encrypted (Android puts it in
+// the PKI conversation only when it is set), so a record that drops the flag turns every PKI DM
+// into an unauthenticated channel DM in a second chat - issue #12594. The channel DM is the
+// control: the flag must come from the record, not be set on every replay.
+//
+// Regression guarded: deleting the store in historyAdd() or the restore in preparePayload()
+// fails the first assertion; restoring `true` unconditionally fails the second.
+void test_localReplay_keeps_pki_encrypted_from_receipt(void)
+{
+    NodeDB *savedNodeDB = nodeDB;
+    Router *savedRouter = router;
+    nodeDB = new NodeDB(); // allocDataPacket() -> Router::allocForSending() reads nodeDB->getNodeNum()
+    router = new Router();
+    const NodeNum us = nodeDB->getNodeNum();
+    configureServer(); // the NodeDB constructor loaded the default config: CLIENT, S&F off
+
+    StoreForwardModule module;
+    TEST_ASSERT_TRUE(module.isServer());
+
+    auto pkiDm = makeText(PEER, us, 0x2001);
+    pkiDm.pki_encrypted = true;
+    auto channelDm = makeText(OTHER, us, 0x2002);
+    module.historyAdd(pkiDm);
+    module.historyAdd(channelDm);
+
+    meshtastic_MeshPacket *first = module.preparePayload(us, 0, true);
+    TEST_ASSERT_NOT_NULL(first);
+    TEST_ASSERT_EQUAL_HEX32(0x2001, first->id);
+    TEST_ASSERT_TRUE_MESSAGE(first->pki_encrypted, "a PKI DM replayed to our phone lost pki_encrypted");
+    packetPool.release(first);
+
+    meshtastic_MeshPacket *second = module.preparePayload(us, 0, true);
+    TEST_ASSERT_NOT_NULL(second);
+    TEST_ASSERT_EQUAL_HEX32(0x2002, second->id);
+    TEST_ASSERT_FALSE_MESSAGE(second->pki_encrypted, "a channel DM replayed to our phone was marked pki_encrypted");
+    packetPool.release(second);
+
+    delete router;
+    router = savedRouter;
+    delete nodeDB;
+    nodeDB = savedNodeDB;
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_historyAdd_counts_requester_and_broadcast_only);
     RUN_TEST(test_historyAdd_full_ring_overwrites_from_the_start);
+    RUN_TEST(test_localReplay_keeps_pki_encrypted_from_receipt);
     exit(UNITY_END());
 }
 
