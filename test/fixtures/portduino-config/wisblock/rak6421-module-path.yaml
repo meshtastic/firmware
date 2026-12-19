@@ -1,0 +1,9 @@
+# FAULT: a module name that walks out of the definitions directory. Expect an ERROR that it is not
+# a name, and no attempt to read a file, and exit 1.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: ../wisblock/module-rak13300

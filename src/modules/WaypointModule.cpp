@@ -170,7 +170,7 @@ ProcessMessage WaypointModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
     auto &p = mp.decoded;
-    LOG_INFO("Received waypoint msg from=0x%08x, id=0x%08x, msg=%.*s", mp.from, mp.id, p.payload.size, p.payload.bytes);
+    LOG_INFO("Received waypoint msg from=0x%08x, id=0x%08x, payloadlen=%u", mp.from, mp.id, p.payload.size);
 #endif
 #if MESHTASTIC_EXCLUDE_WAYPOINT
     (void)mp;

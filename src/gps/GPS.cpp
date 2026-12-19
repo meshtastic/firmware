@@ -894,6 +894,7 @@ bool GPS::verifyCachedProbePresence()
         break;
     case GNSS_MODEL_MTK_L76B:
         cachedProbeModelName = "L76B";
+        [[fallthrough]];
     case GNSS_MODEL_MTK_PA1010D:
         if (cachedProbeModel == GNSS_MODEL_MTK_PA1010D)
             cachedProbeModelName = "PA1010D";
@@ -1476,6 +1477,16 @@ void GPS::writePinStandby(bool standby)
     // Write and log
     pinMode(PIN_GPS_STANDBY, OUTPUT);
     digitalWrite(PIN_GPS_STANDBY, val);
+
+#if defined(GPS_STANDBY_HOLDS_PPS_LOW) && defined(PIN_GPS_PPS)
+    // Release the PPS line before waking the receiver; hold it low once it is in standby.
+    if (standby) {
+        pinMode(PIN_GPS_PPS, OUTPUT);
+        digitalWrite(PIN_GPS_PPS, LOW);
+    } else {
+        pinMode(PIN_GPS_PPS, INPUT);
+    }
+#endif
 
     // Enter backup mode on PA1010D; TODO: may be applicable to other MTK GPS too
     if (IS_ONE_OF(gnssModel, GNSS_MODEL_MTK_PA1010D)) {

@@ -75,6 +75,7 @@ class Screen
     void setOn(bool) {}
     void doDeepSleep() {}
     void forceDisplay(bool forceUiUpdate = false) {}
+    void requestQuarterTurns(uint8_t) {}
     void startFirmwareUpdateScreen() {}
     void increaseBrightness() {}
     void decreaseBrightness() {}
@@ -139,6 +140,7 @@ class Screen
 #include "input/InputBroker.h"
 #include "mesh/MeshModule.h"
 #include "modules/AdminModule.h"
+#include "power/PowerBank.h"
 #include <string>
 #include <vector>
 
@@ -234,6 +236,10 @@ class Screen : public concurrency::OSThread
         CallbackObserver<Screen, const InputEvent *>(this, &Screen::handleInputEvent);
     CallbackObserver<Screen, AdminModule_ObserverData *> adminMessageObserver =
         CallbackObserver<Screen, AdminModule_ObserverData *>(this, &Screen::handleAdminMessage);
+#if HAS_POWERBANK
+    CallbackObserver<Screen, const PowerBank *> powerBankObserver =
+        CallbackObserver<Screen, const PowerBank *>(this, &Screen::handlePowerBankAttention);
+#endif
 
   public:
     OLEDDisplay *getDisplayDevice() { return dispdev; }
@@ -708,10 +714,17 @@ class Screen : public concurrency::OSThread
     int handleStatusUpdate(const meshtastic::Status *arg);
     int handleUIFrameEvent(const UIFrameEvent *arg);
     int handleInputEvent(const InputEvent *arg);
+#if HAS_POWERBANK
+    int handlePowerBankAttention(const PowerBank *bank);
+#endif
     int handleAdminMessage(AdminModule_ObserverData *arg);
 
     /// Used to force (super slow) eink displays to draw critical frames
     void forceDisplay(bool forceUiUpdate = false);
+
+    /// Turn the picture by quarter turns clockwise from the build's orientation (0 to 3), as the device was turned: the
+    /// accelerometer's request, applied between frames (HAS_SCREEN_AUTO_ROTATE builds; ignored by the others)
+    void requestQuarterTurns(uint8_t turns) { pendingQuarterTurns = turns & 3; }
 
     /// Draws our SSL cert screen during boot (called from WebServer)
     void setSSLFrames();
@@ -745,6 +758,8 @@ class Screen : public concurrency::OSThread
     uint16_t displayHeight = 0;
 
   private:
+    std::atomic<int8_t> pendingQuarterTurns{-1}; // -1: no request
+    void applyQuarterTurns();
     // nullptr for every build with no modal module, which is why the three sites are unchanged.
     const MeshModule *modalModule = nullptr;
 
@@ -814,6 +829,7 @@ class Screen : public concurrency::OSThread
             uint8_t firstFavorite = 255;
             uint8_t lastFavorite = 255;
             uint8_t lora = 255;
+            uint8_t powerBank = 255;
         } positions;
 
         uint8_t frameCount = 0;
