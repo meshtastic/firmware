@@ -16,6 +16,8 @@
 // Signal update interval of each periodic mode (datasheet 3.5.1, 3.8.1)
 #define SCD4X_PERIOD_MS 5000
 #define SCD4X_LOW_POWER_PERIOD_MS 30000
+// Power mode set by admin, so it outlives a reboot like the measurement it applies to
+#define SCD4X_STATE_FILE "/prefs/scd4x.dat"
 
 class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
 {
@@ -86,6 +88,8 @@ class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
     uint16_t initCo2 = 0;
     float initTemperature = 0, initHumidity = 0;
     bool initReadingFresh();
+    void loadPowerMode();
+    void savePowerMode();
 
   public:
     SCD4XSensor();
