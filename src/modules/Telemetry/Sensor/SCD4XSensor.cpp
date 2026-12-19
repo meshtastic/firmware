@@ -28,6 +28,12 @@ bool SCD4XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     // From SCD4X library
     delay(30);
 
+    if (keepRunningMeasurement()) {
+        status = 1;
+        initI2CSensor();
+        return true;
+    }
+
     // Stop periodic measurement
     if (!stopMeasurement()) {
         return false;
@@ -71,10 +77,13 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (state != SCD4X_MEASUREMENT) {
         LOG_ERROR("%s: Not in measurement mode", sensorName);
+        // A failed restart is never retried by the scheduler (low-power mode does not sleep): retry it here
+        if (state == SCD4X_IDLE && startMeasurement())
+            co2MeasureStarted = millis();
         return false;
     }
 
-    uint16_t co2, error;
+    uint16_t co2 = 0, error = SCD4X_NO_ERROR;
     float temperature, humidity;
 
 #ifdef SCD4X_I2C_CLOCK_SPEED
@@ -84,6 +93,23 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     bool dataReady = false;
     uint8_t dataReadyTries = 0;
+
+    // The reading taken at init stands in until the sensor has a newer one, for one update interval at most. A failed
+    // query counts as no newer data
+    if (hasInitReading) {
+        if (initReadingFresh() && (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR || !dataReady)) {
+            hasInitReading = false;
+            measurement->variant.air_quality_metrics.has_co2_temperature = true;
+            measurement->variant.air_quality_metrics.has_co2_humidity = true;
+            measurement->variant.air_quality_metrics.has_co2 = true;
+            measurement->variant.air_quality_metrics.co2_temperature = initTemperature;
+            measurement->variant.air_quality_metrics.co2_humidity = initHumidity;
+            measurement->variant.air_quality_metrics.co2 = initCo2;
+            return true;
+        }
+        hasInitReading = false;
+        dataReady = false;
+    }
 
     while (!dataReady && (dataReadyTries < SCD4X_MAX_RETRIES)) {
         error = scd4x.getDataReadyStatus(dataReady);
@@ -96,8 +122,16 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (error != SCD4X_NO_ERROR || !dataReady) {
         LOG_ERROR("SCD4X: Data is not ready");
+        if (keptAtInit) {
+            // The kept measurement was not running after all: start it the full way
+            keptAtInit = false;
+            stopMeasurement();
+            if (startMeasurement())
+                co2MeasureStarted = millis();
+        }
         return false;
     }
+    keptAtInit = false;
 
     error = scd4x.readMeasurement(co2, temperature, humidity);
 
@@ -160,6 +194,25 @@ bool SCD4XSensor::performFRC(uint32_t targetCO2)
 
     LOG_INFO("%s: FRC done. Correction output: %u", sensorName, (uint16_t)(frcCorr - 0x8000));
 
+    return true;
+}
+
+bool SCD4XSensor::keepRunningMeasurement()
+{
+    // Still measuring from before a reboot or deep sleep: keep it, so its readings carry on without a restart and the
+    // ~35 s wait for the first one. Only commands allowed in idle and periodic mode (datasheet 3.5): new data means it is
+    // measuring, and is read now since a read empties it
+    bool dataReady = false;
+    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR)
+        return false;
+    if (dataReady && scd4x.readMeasurement(initCo2, initTemperature, initHumidity) == SCD4X_NO_ERROR && initCo2 > 0) {
+        hasInitReading = true;
+        initReadingAt = millis();
+    }
+    LOG_INFO("%s: kept measuring", sensorName);
+    state = SCD4X_MEASUREMENT;
+    keptAtInit = !dataReady;                        // no data yet: unconfirmed until a read gets some
+    co2MeasureStarted = millis() - SCD4X_WARMUP_MS; // already past its first reading
     return true;
 }
 
@@ -714,8 +767,15 @@ int32_t SCD4XSensor::wakeUpTimeMs()
     return SCD4X_WARMUP_MS;
 }
 
+bool SCD4XSensor::initReadingFresh()
+{
+    return hasInitReading && millis() - initReadingAt < (lowPower ? SCD4X_LOW_POWER_PERIOD_MS : SCD4X_PERIOD_MS);
+}
+
 int32_t SCD4XSensor::pendingForReadyMs()
 {
+    if (initReadingFresh())
+        return 0;
     uint32_t sinceCO2MeasureStarted = millis() - co2MeasureStarted;
     LOG_DEBUG("%s: Since measure started: %ums", sensorName, sinceCO2MeasureStarted);
 

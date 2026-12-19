@@ -9,10 +9,13 @@
 #include "gps/RTC.h"
 #include <SensirionI2cScd4x.h>
 
-// Max speed 400kHz
-#define SCD4X_I2C_CLOCK_SPEED 400000
+// Max speed 400kHz, but the first command after a change from 100kHz is often refused: stay at 100kHz
+#define SCD4X_I2C_CLOCK_SPEED 100000
 #define SCD4X_WARMUP_MS 5000
 #define SCD4X_MAX_RETRIES 3
+// Signal update interval of each periodic mode (datasheet 3.5.1, 3.8.1)
+#define SCD4X_PERIOD_MS 5000
+#define SCD4X_LOW_POWER_PERIOD_MS 30000
 
 class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
 {
@@ -33,6 +36,7 @@ class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
     bool setAmbientPressure(uint32_t ambientPressure);
     bool factoryReset();
     bool setPowerMode(bool _lowPower);
+    bool keepRunningMeasurement();
     bool startMeasurement();
     bool stopMeasurement();
 
@@ -76,6 +80,12 @@ class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
     // millis()-based, not wall-clock: this only measures in-session warmup elapsed time,
     // and getTime() can jump discontinuously when RTC quality improves mid-session.
     uint32_t co2MeasureStarted = 0;
+    bool keptAtInit = false;     // measurement kept from before the boot, unconfirmed until a read gets data
+    bool hasInitReading = false; // read at init to tell a running measurement apart, served until newer data
+    uint32_t initReadingAt = 0;
+    uint16_t initCo2 = 0;
+    float initTemperature = 0, initHumidity = 0;
+    bool initReadingFresh();
 
   public:
     SCD4XSensor();
