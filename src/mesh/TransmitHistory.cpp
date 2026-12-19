@@ -1,6 +1,7 @@
 #include "TransmitHistory.h"
 #include "FSCommon.h"
 #include "SPILock.h"
+#include "UptimeClock.h"
 #include "gps/RTC.h"
 #include <Throttle.h>
 
@@ -32,6 +33,7 @@ TransmitHistory::StoredTimestamp TransmitHistory::decodeLegacyTimestamp(uint32_t
 
 void TransmitHistory::loadFromDisk()
 {
+    dirty = false;
     spiLock->lock();
     auto file = FSCom.open(FILENAME, FILE_O_READ);
     if (file) {
@@ -41,12 +43,14 @@ void TransmitHistory::loadFromDisk()
             for (uint8_t i = 0; i < header.count; i++) {
                 if (header.version == 1) {
                     LegacyEntry entry{};
-                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0) {
+                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0 &&
+                        !skipForgotten(entry.key)) {
                         history[entry.key] = decodeLegacyTimestamp(entry.epochSeconds);
                     }
                 } else {
                     Entry entry{};
-                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0) {
+                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0 &&
+                        !skipForgotten(entry.key)) {
                         history[entry.key] = makeStoredTimestamp(entry.epochSeconds, entry.flags);
                         // Do NOT seed lastMillis here.
                         //
@@ -76,12 +80,37 @@ void TransmitHistory::loadFromDisk()
         LOG_INFO("TransmitHistory: no history file found, starting fresh");
     }
     spiLock->unlock();
-    dirty = false;
+    loaded = true;
+    forgottenBeforeLoad.clear();
+    if (dirty) // an entry was forgotten before the load: rewrite the file without it
+        saveToDisk();
+}
+
+bool TransmitHistory::skipForgotten(uint16_t key)
+{
+    if (forgottenBeforeLoad.count(key) == 0)
+        return false;
+    dirty = true;
+    return true;
+}
+
+void TransmitHistory::forget(uint16_t key)
+{
+    lastMillis.erase(key);
+    const bool hadEntry = history.erase(key) > 0;
+    if (!loaded) {
+        forgottenBeforeLoad.insert(key);
+        return;
+    }
+    if (hadEntry) {
+        dirty = true;
+        saveToDisk();
+    }
 }
 
 void TransmitHistory::setLastSentToMesh(uint16_t key)
 {
-    lastMillis[key] = millis();
+    lastMillis[key] = Time::skipZero(Time::getMillis());
     uint32_t now = getTime();
     if (now >= 2) {
         const uint8_t flags = (getRTCQuality() == RTCQualityNone) ? ENTRY_FLAG_BOOT_RELATIVE : ENTRY_FLAG_NONE;
@@ -94,7 +123,7 @@ void TransmitHistory::setLastSentToMesh(uint16_t key)
         // after boot so a crash-reboot loop can't avoid persisting.
         if (lastDiskSave == 0 || !Throttle::isWithinTimespanMs(lastDiskSave, SAVE_INTERVAL_MS)) {
             if (saveToDisk()) {
-                lastDiskSave = millis();
+                lastDiskSave = Time::skipZero(Time::getMillis());
             }
         }
     }
@@ -151,7 +180,7 @@ uint32_t TransmitHistory::getLastSentAbsoluteMillis(uint32_t storedEpoch) const
         return 0;
     }
 
-    return millis() - msAgo;
+    return Time::skipZero(Time::getMillis() - msAgo);
 }
 
 uint32_t TransmitHistory::getLastSentBootRelativeMillis(uint32_t storedSeconds) const
@@ -167,7 +196,7 @@ uint32_t TransmitHistory::getLastSentBootRelativeMillis(uint32_t storedSeconds) 
         if (secondsAgo > BOOT_RELATIVE_RECOVERY_WINDOW_SEC) {
             return 0;
         }
-        return millis() - (secondsAgo * 1000);
+        return Time::skipZero(Time::getMillis() - (secondsAgo * 1000));
     }
 
     uint32_t secondsAhead = storedSeconds - now;
@@ -175,7 +204,7 @@ uint32_t TransmitHistory::getLastSentBootRelativeMillis(uint32_t storedSeconds) 
         return 0;
     }
 
-    return millis();
+    return Time::skipZero(Time::getMillis());
 }
 
 uint32_t TransmitHistory::getLastSentToMeshMillis(uint16_t key) const
@@ -199,11 +228,41 @@ uint32_t TransmitHistory::getLastSentToMeshMillis(uint16_t key) const
     // so the reconstructed age is preserved across wraparound:
     // - recent reboot, 5 min ago   -> (millis() - lastMs) == 300000, still throttled
     // - long reboot, 30 min ago    -> (millis() - lastMs) == 1800000, allowed
+    if ((it->second.flags & ENTRY_FLAG_AGE_AT_BOOT) != 0) {
+        return getLastSentAgeAtBootMillis(it->second.seconds);
+    }
+
     if ((it->second.flags & ENTRY_FLAG_BOOT_RELATIVE) != 0) {
         return getLastSentBootRelativeMillis(it->second.seconds);
     }
 
     return getLastSentAbsoluteMillis(it->second.seconds);
+}
+
+uint32_t TransmitHistory::getLastSentAgeAtBootMillis(uint32_t ageAtBoot)
+{
+    if (ageAtBoot > 86400) {
+        return 0;
+    }
+    // millis() counts from boot, so the send was ageAtBoot before millis() == 0
+    return Time::skipZero(0U - ageAtBoot * 1000U);
+}
+
+bool TransmitHistory::saveToDiskBeforeSleep(uint32_t sleepMs)
+{
+    const uint32_t nowMs = Time::getMillis();
+    for (auto &[key, stored] : history) {
+        if ((stored.flags & (ENTRY_FLAG_BOOT_RELATIVE | ENTRY_FLAG_AGE_AT_BOOT)) == 0) {
+            continue;
+        }
+        const uint32_t lastMs = getLastSentToMeshMillis(key);
+        if (lastMs == 0) {
+            continue;
+        }
+        stored = makeStoredTimestamp((nowMs - lastMs) / 1000 + sleepMs / 1000, ENTRY_FLAG_AGE_AT_BOOT);
+        dirty = true;
+    }
+    return saveToDisk();
 }
 
 bool TransmitHistory::saveToDisk()
@@ -286,7 +345,7 @@ void TransmitHistory::loadFromDisk() {}
 
 void TransmitHistory::setLastSentToMesh(uint16_t key)
 {
-    lastMillis[key] = millis();
+    lastMillis[key] = Time::skipZero(Time::getMillis());
 }
 
 uint32_t TransmitHistory::getLastSentToMeshEpoch(uint16_t key) const
@@ -309,6 +368,11 @@ void TransmitHistory::clear()
 {
     history.clear();
     lastMillis.clear();
+}
+
+void TransmitHistory::forget(uint16_t key)
+{
+    lastMillis.erase(key);
 }
 
 #endif

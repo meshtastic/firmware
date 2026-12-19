@@ -33,6 +33,7 @@ class EInk : private concurrency::OSThread
     void await();                                                  // Wait for an in-progress update to complete before proceeding
     bool supports(UpdateTypes type);                               // Can display perform a certain update type
     bool busy() { return updateRunning; }                          // Display able to update right now?
+    bool lastUpdateFailed() const { return updateFailed; }         // Did the last finished update fail?
 
     const uint16_t width; // Public so that NicheGraphics implementations can access. Safe because const.
     const uint16_t height;
@@ -41,6 +42,7 @@ class EInk : private concurrency::OSThread
     void beginPolling(uint32_t interval, uint32_t expectedDuration); // Begin checking repeatedly if update finished
     virtual bool isUpdateDone() = 0;                                 // Check once if update finished
     virtual void finalizeUpdate() {}                                 // Run any post-update code
+    virtual void onUpdateFailed() {}                                 // Run when an update fails, during or after update()
     bool failed = false;                                             // If an error occurred during update
 
   private:
@@ -48,6 +50,7 @@ class EInk : private concurrency::OSThread
 
     const UpdateTypes supportedUpdateTypes; // Capabilities of a derived display class
     bool updateRunning = false;             // see EInk::busy()
+    bool updateFailed = false;              // see EInk::lastUpdateFailed()
     uint32_t pollingInterval = 0;           // How often to check if update complete (ms)
     uint32_t pollingBegunAt = 0;            // To timeout during polling
 };

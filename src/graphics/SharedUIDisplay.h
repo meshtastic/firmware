@@ -21,7 +21,7 @@ namespace graphics
 #define textSixthLine (textFifthLine + (FONT_HEIGHT_SMALL - 5))
 
 // Consistent Line Spacing for devices like T114 and TEcho/ThinkNode M1 of devices
-#define textFirstLine_medium (FONT_HEIGHT_SMALL + 1)
+#define textFirstLine_medium (FONT_HEIGHT_SMALL + 1 + BASEUI_HEADER_MARGIN)
 #define textSecondLine_medium (textFirstLine_medium + FONT_HEIGHT_SMALL)
 #define textThirdLine_medium (textSecondLine_medium + FONT_HEIGHT_SMALL)
 #define textFourthLine_medium (textThirdLine_medium + FONT_HEIGHT_SMALL)
@@ -35,6 +35,22 @@ namespace graphics
 #define textFourthLine_large (textThirdLine_large + (FONT_HEIGHT_SMALL + 5))
 #define textFifthLine_large (textFourthLine_large + (FONT_HEIGHT_SMALL + 5))
 #define textSixthLine_large (textFifthLine_large + (FONT_HEIGHT_SMALL + 5))
+
+#ifndef BASEUI_HEADER_MARGIN
+#define BASEUI_HEADER_MARGIN 0
+#endif
+#ifndef BASEUI_HEADER_LR_MARGIN
+#define BASEUI_HEADER_LR_MARGIN 0
+#endif
+#ifndef BASEUI_BODY_LR_MARGIN
+#define BASEUI_BODY_LR_MARGIN 0
+#endif
+#ifndef BASEUI_BELOW_HEADER_MARGIN
+#define BASEUI_BELOW_HEADER_MARGIN 0
+#endif
+#ifndef ROUNDED_SCREEN
+#define ROUNDED_SCREEN false
+#endif
 
 // Quick screen access
 #define SCREEN_WIDTH display->getWidth()
@@ -57,7 +73,8 @@ void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const char *ti
                       uint16_t title_color_override = 0);
 
 // Shared battery/time/mail header
-void drawCommonFooter(OLEDDisplay *display, int16_t x, int16_t y);
+// wipe=false omits the black band behind the icon.
+void drawCommonFooter(OLEDDisplay *display, int16_t x, int16_t y, bool wipe = true);
 
 // Inline so non-compact boards fold this to a constant false at every call site, cost-free.
 static inline bool isCompactPanel(OLEDDisplay *display)

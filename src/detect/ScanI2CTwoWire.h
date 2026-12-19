@@ -55,7 +55,9 @@ class ScanI2CTwoWire : public ScanI2C
 
     uint16_t getRegisterValue(const RegisterLocation &, ResponseWidth, bool) const;
 
-    bool i2cCommandResponseLength(DeviceAddress addr, uint16_t command, uint8_t expectedLength) const;
+    bool sensirionResponseValid(DeviceAddress addr, uint16_t command, uint8_t expectedLength) const;
+
+    bool isAds1x15(DeviceAddress addr) const;
 
     DeviceType probeOLED(ScanI2C::DeviceAddress) const;
 
