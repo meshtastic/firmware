@@ -848,7 +848,7 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             } else
 #endif
             {
-                fromRadioScratch.config.payload_variant.lora = config.lora;
+                fromRadioScratch.config.payload_variant.lora = RadioInterface::loraConfigToReport(); // never borrowed RF
             }
             break;
         case meshtastic_Config_bluetooth_tag:

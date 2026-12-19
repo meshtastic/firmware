@@ -1521,7 +1521,7 @@ void AdminModule::handleGetConfig(const meshtastic_MeshPacket &req, const uint32
         case meshtastic_AdminMessage_ConfigType_LORA_CONFIG:
             LOG_INFO("Get config: LoRa");
             res.get_config_response.which_payload_variant = meshtastic_Config_lora_tag;
-            res.get_config_response.payload_variant.lora = config.lora;
+            res.get_config_response.payload_variant.lora = RadioInterface::loraConfigToReport(); // never borrowed RF
             break;
         case meshtastic_AdminMessage_ConfigType_BLUETOOTH_CONFIG:
             LOG_INFO("Get config: Bluetooth");
