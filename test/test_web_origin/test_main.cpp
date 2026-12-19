@@ -14,7 +14,9 @@
 //     configures a self-hosted client; or a look-alike of meshtastic.org (other scheme, port or domain) let in.
 //   - configured origin: a self-hosted client refused, or a look-alike of it (prefix, suffix, other scheme
 //     or port) treated as the allowed one.
-//   - own origin: the node's own web UI refused, or a non-web scheme or other port taken for it.
+//   - own origin: the node's own web UI refused, or a non-web scheme or other port taken for it. A server that
+//     knows the scheme a request arrived over (meshtasticd's HTTPS and plain instances) passes it, so a page an
+//     on-path attacker serves at http://<node> cannot drive the HTTPS-only API.
 //   - "null": a sandboxed frame or file: page let in by a setting that happens to read "null".
 //   - host: webHostAllowed() is what stops DNS rebinding, where a page on a name the attacker controls is
 //     pointed at the node's address and then counts as the node's own origin. Without it any web page could
@@ -119,6 +121,17 @@ void test_own_origin_is_allowed_for_web_schemes()
     TEST_ASSERT_FALSE(webOriginAllowed("http://192.168.1.5", nullptr));
 }
 
+void test_own_origin_must_match_the_scheme_the_request_used()
+{
+    TEST_ASSERT_TRUE(webOriginAllowed("https://192.168.1.5", "192.168.1.5", "https"));
+    TEST_ASSERT_TRUE(webOriginAllowed("HTTP://192.168.1.5", "192.168.1.5", "http"));
+    TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed("http://192.168.1.5", "192.168.1.5", "https"),
+                              "a page on http://<node> must not drive the HTTPS API");
+    TEST_ASSERT_FALSE(webOriginAllowed("https://192.168.1.5", "192.168.1.5", "http"));
+    TEST_ASSERT_TRUE_MESSAGE(webOriginAllowed("https://app.meshtastic.org", "192.168.1.5", "http"),
+                             "the scheme applies to the node's own origin only");
+}
+
 void test_null_origin_is_never_allowed()
 {
     setAllowedOrigin("null");
@@ -128,11 +141,11 @@ void test_null_origin_is_never_allowed()
 
 void test_explicit_allowed_argument_is_used_as_given()
 {
-    TEST_ASSERT_TRUE(webOriginAllowed("https://a.example", "192.168.1.5", "https://a.example"));
-    TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed("https://a.example", "192.168.1.5", ""),
+    TEST_ASSERT_TRUE(webOriginAllowed("https://a.example", "192.168.1.5", "https://a.example", nullptr));
+    TEST_ASSERT_FALSE_MESSAGE(webOriginAllowed("https://a.example", "192.168.1.5", "", nullptr),
                               "an empty allowed origin adds nothing to the hosted clients and the node's own pages");
-    TEST_ASSERT_FALSE(webOriginAllowed("https://a.example", "192.168.1.5", nullptr));
-    TEST_ASSERT_TRUE(webOriginAllowed("https://app.meshtastic.org", "192.168.1.5", nullptr));
+    TEST_ASSERT_FALSE(webOriginAllowed("https://a.example", "192.168.1.5", nullptr, nullptr));
+    TEST_ASSERT_TRUE(webOriginAllowed("https://app.meshtastic.org", "192.168.1.5", nullptr, nullptr));
 }
 
 void test_full_ipv6_origin_with_port_fits_the_setting()
@@ -198,6 +211,7 @@ void setup()
     RUN_TEST(test_only_the_exact_configured_origin_matches);
     RUN_TEST(test_own_origin_is_allowed_for_web_schemes);
     RUN_TEST(test_null_origin_is_never_allowed);
+    RUN_TEST(test_own_origin_must_match_the_scheme_the_request_used);
     RUN_TEST(test_explicit_allowed_argument_is_used_as_given);
     RUN_TEST(test_full_ipv6_origin_with_port_fits_the_setting);
     RUN_TEST(test_host_addresses_and_localhost_are_allowed);

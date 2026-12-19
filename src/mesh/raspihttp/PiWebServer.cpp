@@ -246,13 +246,14 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
  * Trigger : WebGui(SAVE)->WebServcice->phoneApi
  */
 // Refuses a page from an origin this node does not allow, before any endpoint (the WebSocket upgrade included) runs.
-static int callbackOriginGate(const struct _u_request *req, struct _u_response *res, void *)
+// user_data is the instance's scheme, so a page on http://<node> cannot drive the HTTPS API (or the reverse).
+static int callbackOriginGate(const struct _u_request *req, struct _u_response *res, void *user_data)
 {
     const char *origin = u_map_get_case(req->map_header, "Origin");
     const char *host = u_map_get_case(req->map_header, "Host");
     // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
     // IGNORE, not CONTINUE, leaves callback_position at 0, which callback_static_file needs to serve a file.
-    if (webHostAllowed(host) && webOriginAllowed(origin, host))
+    if (webHostAllowed(host) && webOriginAllowed(origin, host, static_cast<const char *>(user_data)))
         return U_CALLBACK_IGNORE;
     LOG_WARN("Web request for host %.64s from origin %.64s refused", host ? host : "", origin ? origin : "");
     ulfius_set_string_body_response(res, 403, "origin not allowed");
@@ -564,7 +565,7 @@ PiWebServerThread::PiWebServerThread()
         configWeb.url_prefix = "";
         configWeb.rootPath = strdup(portduinoVFS->mountpoint());
 
-        addEndpoints(&instanceWeb);
+        addEndpoints(&instanceWeb, "https");
 
         // thats for serving without SSL
         // retssl = ulfius_start_framework(&instanceWeb);
@@ -588,7 +589,7 @@ PiWebServerThread::PiWebServerThread()
         plainBindAddress.sin_addr.s_addr = htonl(bindAll ? INADDR_ANY : INADDR_LOOPBACK);
         if (plainPort > 0 && ulfius_init_instance(&instanceWebPlain, plainPort, &plainBindAddress, DEFAULT_REALM) == U_OK) {
             plainInstanceReady = true;
-            addEndpoints(&instanceWebPlain);
+            addEndpoints(&instanceWebPlain, "http");
             if (ulfius_start_framework(&instanceWebPlain) == U_OK)
                 LOG_INFO("Web Server framework started without TLS on %s port: %i ", bindAll ? "all interfaces" : "loopback",
                          plainPort);
@@ -600,9 +601,9 @@ PiWebServerThread::PiWebServerThread()
     }
 }
 
-void PiWebServerThread::addEndpoints(struct _u_instance *instance)
+void PiWebServerThread::addEndpoints(struct _u_instance *instance, const char *scheme)
 {
-    ulfius_add_endpoint_by_val(instance, "*", NULL, "/*", 0, &callbackOriginGate, NULL);
+    ulfius_add_endpoint_by_val(instance, "*", NULL, "/*", 0, &callbackOriginGate, const_cast<char *>(scheme));
     // Maximum body size sent by the client is 1 Kb
     instance->max_post_body_size = 1024;
     ulfius_add_endpoint_by_val(instance, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
