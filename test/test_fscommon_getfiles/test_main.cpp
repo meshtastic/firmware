@@ -223,6 +223,27 @@ void test_release_files_manifest_frees_capacity(void)
     TEST_ASSERT_EQUAL_size_t(0, manifest.capacity());
 }
 
+// getFiles() reserves room for maxCount entries before the walk (64 x 232 B, ~15 KB), and PhoneAPI keeps
+// the result from want_config until STATE_SEND_FILEMANIFEST, after the whole NodeDB. A Station G1 (no
+// PSRAM) rebooted mid-handshake with MQTT on while holding that reservation for 19 files (#12753), so
+// the result must carry no unused capacity. Fails if the trim after collectFiles() is removed.
+void test_getfiles_returns_no_unused_capacity(void)
+{
+    for (int i = 0; i < 5; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "%s/trim%d.txt", kRoot, i);
+        makeFile(p, 4);
+    }
+
+    auto files = getFiles(kRoot, 1, 64, nullptr);
+    TEST_ASSERT_EQUAL_size_t(5, files.size());
+    TEST_ASSERT_EQUAL_size_t(5, files.capacity());
+
+    // An empty walk holds nothing at all.
+    auto none = getFiles("/test_getfiles_does_not_exist", 3, 64, nullptr);
+    TEST_ASSERT_EQUAL_size_t(0, none.capacity());
+}
+
 #endif // FSCom
 
 void setup()
@@ -240,6 +261,7 @@ void setup()
     RUN_TEST(test_getfiles_skips_dot_entries);
     RUN_TEST(test_getfiles_reports_sizes);
     RUN_TEST(test_getfiles_missing_dir_is_empty);
+    RUN_TEST(test_getfiles_returns_no_unused_capacity);
 #endif
     exit(UNITY_END());
 }

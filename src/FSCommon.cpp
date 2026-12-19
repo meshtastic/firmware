@@ -349,6 +349,18 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
     }
     filenames.reserve(reservedCount);
     collectFiles(dirname, levels, maxCount, filenames, wasLimited);
+    // PhoneAPI holds this for the whole handshake: return the unused (up to ~15 KB) reservation, probing
+    // first as above and keeping the oversized vector if the exact copy will not fit (#12753).
+    if (filenames.empty()) {
+        std::vector<meshtastic_FileInfo>().swap(filenames);
+    } else if (filenames.capacity() > filenames.size()) {
+        void *probe = malloc(filenames.size() * sizeof(meshtastic_FileInfo));
+        if (probe) {
+            *static_cast<volatile char *>(probe) = 0;
+            free(probe);
+            std::vector<meshtastic_FileInfo>(filenames.begin(), filenames.end()).swap(filenames);
+        }
+    }
 #endif
     return filenames;
 }
