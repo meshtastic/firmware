@@ -3812,6 +3812,11 @@ const meshtastic_NodeInfoLite *NodeDB::readNextMeshNode(uint32_t &readIndex)
 /// Given a node, return how many seconds in the past (vs now) that we last heard from it
 uint32_t sinceLastSeen(const meshtastic_NodeInfoLite *n)
 {
+    // Heard while the clock was untrusted: last_heard was not written, the arrival is an uptime stamp
+    uint32_t stamp;
+    if (nodeDB != nullptr && nodeDB->getHeardAtUptimeSecs(n->num, stamp))
+        return Time::getUptimeSecs() - stamp;
+
     uint32_t now = getTime();
 
     int delta = (int)(now - n->last_heard);
@@ -4260,9 +4265,10 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
         }
 
         // Gate on has_rx_time, not truthiness - rx_time may hold an uptime-seconds placeholder.
-        if (mp.has_rx_time)
+        if (mp.has_rx_time) {
             info->last_heard = mp.rx_time;
-        else
+            forgetHeardAt(info->num); // an older untrusted stamp would otherwise outrank it in sinceLastSeen()
+        } else
             // rx_time is the arrival instant in uptime seconds. It goes to the RAM sidecar, not
             // last_heard, which only ever holds a real epoch or 0.
             recordHeardWhileClockUntrusted(getFrom(&mp), mp.rx_time);
@@ -4771,6 +4777,13 @@ void NodeDB::recordHeardWhileClockUntrusted(NodeNum num, uint32_t heardAtUptime)
     victim->heardAtUptimeSecs = heardAtUptime;
 }
 
+void NodeDB::forgetHeardAt(NodeNum num)
+{
+    for (auto &h : heardAt)
+        if (h.num == num)
+            h = {};
+}
+
 bool NodeDB::getHeardAtUptimeSecs(NodeNum num, uint32_t &stamp) const
 {
     for (const auto &h : heardAt) {
@@ -4799,10 +4812,12 @@ bool NodeDB::evictionRecencyOlder(EvictionRecency candidate, EvictionRecency inc
 void NodeDB::stampContactHeardNow(meshtastic_NodeInfoLite *info)
 {
     const uint32_t nowEpoch = getValidTime(RTCQualityFromNet);
-    if (nowEpoch)
+    if (nowEpoch) {
         info->last_heard = nowEpoch;
-    else
+        forgetHeardAt(info->num);
+    } else {
         recordHeardWhileClockUntrusted(info->num, Time::getUptimeSecs());
+    }
 }
 
 void NodeDB::backfillHeardAt()

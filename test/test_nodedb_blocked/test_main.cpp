@@ -13,6 +13,8 @@
 // The migration demotes overflow into the warm tier, so these tests need it.
 #if WARM_NODE_COUNT > 0
 
+#include "UptimeClock.h"
+#include "gps/RTC.h"
 #include "mesh/NodeDB.h"
 #if defined(ARCH_PORTDUINO)
 #include "platform/portduino/PortduinoGlue.h"
@@ -257,6 +259,16 @@ static void test_eviction_prefersCurrentBootStampOverPost2038Epoch(void)
     TEST_ASSERT_NOT_NULL(db->getMeshNode(heardThisBoot));
 }
 
+// A node heard while the clock is untrusted is aged from its uptime stamp, not from last_heard.
+static void test_sinceLastSeen_usesUptimeStampWhileClockUntrusted(void)
+{
+    constexpr NodeNum heard = 0x70000010;
+    db->push(heard, getTime() - 3600, false, false, /*withUser=*/true, /*withKey=*/true);
+    db->stampUntrusted(heard, Time::getUptimeSecs());
+
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, sinceLastSeen(db->getMeshNode(heard)));
+}
+
 // Ignored handling: an ignored node survives eviction (like a favourite), and is
 // never purged by cleanupMeshDB even with no user info (a block set by bare ID).
 static void test_ignored_survivesEvictionAndCleanup(void)
@@ -445,6 +457,7 @@ NDB_TEST_ENTRY void setup()
     RUN_TEST(test_migration_dropsShortKeyOnDemotion);
     RUN_TEST(test_eviction_preservesFavorite);
     RUN_TEST(test_eviction_prefersCurrentBootStampOverPost2038Epoch);
+    RUN_TEST(test_sinceLastSeen_usesUptimeStampWhileClockUntrusted);
     RUN_TEST(test_ignored_survivesEvictionAndCleanup);
     RUN_TEST(test_protectedCap_refusesBeyondLimit);
     RUN_TEST(test_removeNodeByNum_absentNodeOnFullDb);
