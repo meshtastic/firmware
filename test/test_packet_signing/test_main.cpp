@@ -6,7 +6,7 @@
 // no production changes); later groups exercise routing order and policy helpers directly.
 //
 // The policy contract pinned here:
-//   - Compatible (the default) never signs; Balanced and Strict sign broadcasts, and NodeInfo and
+//   - Compatible signs only licensed remote admin. Balanced and Strict sign broadcasts, and NodeInfo and
 //     position even when unicast. Ham mode, which has no PKI, also signs the unicasts PKI would cover;
 //     its acks carry an ack proof instead.
 //   - A signed NodeInfo must claim the key that signed it, and that key must hash to the sender.
@@ -448,30 +448,6 @@ void test_A1_valid_signature_accepted_and_learns_signer(void)
     TEST_ASSERT_TRUE_MESSAGE(remoteSignerBit(), "verified signature must set the signer bit");
 }
 
-// Compatible signs directed admin even when it sends unsigned NodeInfo. Balanced must still
-// accept that identity update, while preserving signer history learned from other traffic.
-void test_admin_signature_preserves_balanced_identity_policy(void)
-{
-    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED);
-    owner.is_licensed = true;
-    channels.ensureLicensedOperation();
-    uint8_t pub[32], priv[32];
-    crypto->generateKeyPair(pub, priv);
-    mockNodeDB->addNode(REMOTE_NODE);
-    mockNodeDB->setPublicKey(REMOTE_NODE, pub);
-
-    for (bool priorSigner : {false, true}) {
-        mockNodeDB->setSignerBit(REMOTE_NODE, priorSigner);
-        auto admin = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
-        signWithCurrentKey(&admin);
-        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
-        TEST_ASSERT_TRUE(admin.xeddsa_signed);
-        TEST_ASSERT_EQUAL(sizeof(pub), admin.public_key.size);
-        TEST_ASSERT_EQUAL_UINT8_ARRAY(pub, admin.public_key.bytes, sizeof(pub));
-        TEST_ASSERT_EQUAL(priorSigner, mockNodeDB->refusesUnsignedIdentity(REMOTE_NODE, 0, false));
-    }
-}
-
 // A2: a tampered signature from a known key -> dropped.
 void test_A2_bad_signature_dropped(void)
 {
@@ -800,6 +776,36 @@ static meshtastic_MeshPacket makeSignedNodeInfo(NodeNum from, const uint8_t *adv
         pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_User_msg, &user);
     signWithCurrentKey(&p);
     return p;
+}
+
+// Compatible signs directed admin even when it sends unsigned NodeInfo. Balanced must still
+// accept that identity update, while preserving signer history learned from other traffic.
+void test_admin_signature_preserves_balanced_identity_policy(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED);
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    const NodeNum signer = crc32Buffer(pub, sizeof(pub));
+    mockNodeDB->addNode(signer);
+    mockNodeDB->setPublicKey(signer, pub);
+
+    for (bool priorSigner : {false, true}) {
+        if (priorSigner) {
+            auto identity = makeSignedNodeInfo(signer, pub);
+            TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&identity));
+            TEST_ASSERT_TRUE(identity.xeddsa_signed);
+        }
+        TEST_ASSERT_EQUAL(priorSigner, mockNodeDB->refusesUnsignedIdentity(signer, 0, false));
+        auto admin = makeDecoded(signer, LOCAL_NODE, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        signWithCurrentKey(&admin);
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_TRUE(admin.xeddsa_signed);
+        TEST_ASSERT_EQUAL(sizeof(pub), admin.public_key.size);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(pub, admin.public_key.bytes, sizeof(pub));
+        TEST_ASSERT_EQUAL(priorSigner, mockNodeDB->refusesUnsignedIdentity(signer, 0, false));
+    }
 }
 
 // A21: signed by the stored key, but advertising a different key -> dropped, signer not learned.
@@ -1340,7 +1346,7 @@ void test_B17_ack_on_a_usable_channel_stays_on_the_channel(void)
     TEST_ASSERT_FALSE_MESSAGE(ack.pki_encrypted, "a sendable ack must stay readable to relays");
 }
 
-// B18: Compatible never signs. It is the default, and a signature costs 66 bytes of airtime on
+// B18: Compatible skips signing ordinary traffic. A signature costs 66 bytes of airtime on
 // every broadcast - the overhead a crowded mesh cannot afford - for receivers that by default do
 // not require one. A signature here means Compatible started paying that cost again.
 void test_B18_compatible_does_not_sign(void)
