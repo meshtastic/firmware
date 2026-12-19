@@ -10,6 +10,7 @@
 #include "mesh/api/WiFiServerAPI.h"
 #include "target_specific.h"
 #include <WiFi.h>
+#include <atomic>
 
 #if HAS_ETHERNET && defined(ARCH_ESP32)
 #include <ETH.h>
@@ -184,10 +185,21 @@ bool initEthernet()
 }
 #endif
 
-// Point the syslog client at the configured server and turn it on. Runs on every connection, not only the first: a
-// Wi-Fi disconnect turns the client off, and the server setting may have changed since boot.
-static void startSyslog()
+// Point the syslog client at the configured server and turn it on, if it is off. Runs on every connection, not only the
+// first: a Wi-Fi disconnect turns the client off, and the server setting may have changed since boot. Returns true if it
+// set up the client.
+static bool startSyslog()
 {
+    // onNetworkConnected() runs from the Wi-Fi event task (GOT_IP) and from reconnectWiFi() on the main loop, so two
+    // callers can get here at once after a reconnect. Let one in; the other returns. The setup only runs while the client
+    // is off, when sends return early.
+    static std::atomic<uint32_t> busy{0};
+    if (busy.exchange(1))
+        return false;
+    if (syslog.isEnabled()) {
+        busy = 0;
+        return false;
+    }
     // Defaults
     int serverPort = 514;
     const char *serverAddr = config.network.rsyslog_server;
@@ -206,6 +218,8 @@ static void startSyslog()
     syslog.appName("Meshtastic");
     syslog.defaultPriority(LOGLEVEL_USER);
     syslog.enable();
+    busy = 0;
+    return true;
 }
 
 static void onNetworkConnected()
@@ -258,8 +272,8 @@ static void onNetworkConnected()
         APStartupComplete = true;
     } else if (config.network.rsyslog_server[0] && !syslog.isEnabled()) {
         // A Wi-Fi disconnect calls syslog.disable(), but the block above only runs on the first connection after boot.
-        startSyslog();
-        LOG_INFO("Syslog client re-enabled after reconnect");
+        if (startSyslog())
+            LOG_INFO("Syslog client re-enabled after reconnect");
     }
 
 #if HAS_UDP_MULTICAST
