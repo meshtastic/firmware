@@ -110,6 +110,9 @@ int32_t KbI2cBase::runOnce()
             if (cardkb_found.address == TCA8418_KB_ADDR) {
                 TCAKeyboard->begin(TCA8418_KB_ADDR, i2cBus);
             }
+            if (kb_model == 0x13) {
+                keiMeshKeypad.begin(cardkb_found.address, i2cBus);
+            }
             break;
 #endif
         case ScanI2C::WIRE:
@@ -129,6 +132,9 @@ int32_t KbI2cBase::runOnce()
             }
             if (cardkb_found.address == TCA8418_KB_ADDR) {
                 TCAKeyboard->begin(TCA8418_KB_ADDR, &Wire);
+            }
+            if (kb_model == 0x13) {
+                keiMeshKeypad.begin(cardkb_found.address, &Wire);
             }
             break;
         case ScanI2C::NO_I2C:
@@ -642,6 +648,47 @@ int32_t KbI2cBase::runOnce()
             }
         }
         break;
+    }
+    case 0x13: { // KeiMesh multi-tap keypad
+        // One key per poll: a banner keeps only the latest event until it redraws (30 fps), so a burst would drop keys
+        uint8_t key;
+        if (keiMeshKeypad.readKey(key)) {
+            InputEvent e = {};
+            e.source = this->_originName;
+            switch (key) {
+            case 0x08: // Backspace
+                e.inputEvent = INPUT_BROKER_BACK;
+                break;
+            case 0x0d: // Enter
+                e.inputEvent = INPUT_BROKER_SELECT;
+                break;
+            case 0x1b: // ESC
+                e.inputEvent = INPUT_BROKER_CANCEL;
+                break;
+            case 0xb4:
+                e.inputEvent = INPUT_BROKER_LEFT;
+                break;
+            case 0xb5:
+                e.inputEvent = INPUT_BROKER_UP;
+                break;
+            case 0xb6:
+                e.inputEvent = INPUT_BROKER_DOWN;
+                break;
+            case 0xb7:
+                e.inputEvent = INPUT_BROKER_RIGHT;
+                break;
+            default:
+                if (key >= 0x20 && key < 0x7f) {
+                    e.inputEvent = INPUT_BROKER_ANYKEY;
+                    e.kbchar = key;
+                }
+                break;
+            }
+            if (e.inputEvent != INPUT_BROKER_NONE)
+                this->notifyObservers(&e);
+        }
+        // Multi-tap replaces the previous character, so slow polling makes cycling lag
+        return 50;
     }
 #if defined(ELECROW_ThinkNode_M9)
     case 0x12: { // STC8H companion-MCU keypad (ThinkNode-M9)
