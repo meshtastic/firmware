@@ -17,6 +17,7 @@
 //   - A bad or malformed signature drops the packet in every mode.
 //   - Balanced and Strict refuse an unsigned identity update from a known signer, except on an
 //     AES-CCM channel (NodeDB::refusesUnsignedIdentity); Compatible accepts it.
+//   - A PKI NodeInfo updates the identity but not the node's stored channel: it proves no channel key.
 //   - An encrypted unicast from a sender whose key we do not hold is answered with PKI_UNKNOWN_PUBKEY, once per
 //     sender and id, and nothing else; every other undecodable frame is dropped silently.
 // The regressions guarded are both directions of each rule: signatures spent where they buy nothing
@@ -2561,6 +2562,36 @@ void test_N7_unsigned_unicast_nodeinfo_from_nonsigner_changes_name(void)
                                      "non-signer identity learning must be unaffected");
 }
 
+// N14: the channel stored for a node (NodeInfoLite::channel) is the one we reply to it on, and
+// StoreForwardModule::replayChannelFor() replays a PKI history request's broadcasts from it. Only a
+// channel-encrypted NodeInfo proves the sender holds that channel's key. A PKI NodeInfo decodes as
+// channel 0 whatever the sender holds, so if it were learned, any key holder could point its stored
+// channel at a private primary channel and get that channel's history back from a store-and-forward server.
+void test_N14_pki_nodeinfo_keeps_the_stored_channel(void)
+{
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->getMeshNode(REMOTE_NODE)->channel = 2;
+
+    NodeInfoTestShim shim;
+    meshtastic_MeshPacket mp = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_NODEINFO_APP, SMALL_PAYLOAD);
+    mp.pki_encrypted = true; // decoded as channel 0
+    meshtastic_User user = meshtastic_User_init_zero;
+    user.is_licensed = owner.is_licensed;
+    strcpy(user.long_name, "Renamed");
+
+    TEST_ASSERT_FALSE(shim.handleReceivedProtobuf(mp, &user));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("Renamed", mockNodeDB->longName(REMOTE_NODE), "the identity update itself still lands");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, mockNodeDB->getMeshNode(REMOTE_NODE)->channel,
+                                    "a PKI NodeInfo must not change the stored channel");
+
+    // Control: the same NodeInfo heard on channel 1 does move it.
+    mp.pki_encrypted = false;
+    mp.channel = 1;
+    TEST_ASSERT_FALSE(shim.handleReceivedProtobuf(mp, &user));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, mockNodeDB->getMeshNode(REMOTE_NODE)->channel,
+                                    "a channel-encrypted NodeInfo sets the stored channel");
+}
+
 // ---------------------------------------------------------------------------
 // N8-N11: the 12h reply-suppression window.
 //
@@ -3095,6 +3126,7 @@ void setup()
     RUN_TEST(test_N5_unsigned_unicast_nodeinfo_from_signer_does_not_change_name);
     RUN_TEST(test_N6_signed_unicast_nodeinfo_from_signer_changes_name);
     RUN_TEST(test_N7_unsigned_unicast_nodeinfo_from_nonsigner_changes_name);
+    RUN_TEST(test_N14_pki_nodeinfo_keeps_the_stored_channel);
     RUN_TEST(test_N8_second_request_inside_the_window_is_suppressed);
     RUN_TEST(test_N9_request_after_the_window_is_answered);
     RUN_TEST(test_N10_stale_stamp_does_not_alias_after_a_full_wrap);
