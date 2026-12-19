@@ -895,7 +895,7 @@ static void test_broadcaster_runOnce_airtimeHeld_backsOffThenSends(void)
     moduleConfig.mesh_beacon.broadcast_interval_secs = 48 * 3600;
     strncpy(moduleConfig.mesh_beacon.broadcast_message, "held", sizeof(moduleConfig.mesh_beacon.broadcast_message) - 1);
     testAirTime->logAirtime(TX_LOG, 10 * 60 * 1000); // 10 minutes of TX in the last hour
-    TEST_ASSERT_FALSE(testAirTime->isTxAllowedAirUtil());
+    TEST_ASSERT_FALSE(testAirTime->isRoutineBroadcastAllowed());
 
     MeshBeaconBroadcastModuleTestShim bcast;
     const int32_t expected[] = {5, 10, 20, 40, 60, 60};

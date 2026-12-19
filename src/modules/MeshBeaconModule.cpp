@@ -833,7 +833,7 @@ int32_t MeshBeaconBroadcastModule::runOnce()
         // broadcast within the interval, even across a reboot. 0 = never sent → send now.
         uint32_t lastSent = transmitHistory ? transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_MESH_BEACON_APP) : 0;
         const uint32_t remainingMs = lastSent == 0 ? 0 : Throttle::remainingMs(lastSent, intervalMs);
-        if (remainingMs == 0 && !airTime->isTxAllowedAirUtil()) {
+        if (remainingMs == 0 && !airTime->isRoutineBroadcastAllowed()) {
             // The TX budget is a rolling hour, so a due beacon rechecks within it rather than a full interval later
             airtimeRetryMs = airtimeRetryMs == 0 ? kAirtimeRetryMinMs : std::min(airtimeRetryMs * 2, kAirtimeRetryMaxMs);
             nextRunMs = airtimeRetryMs;
