@@ -44,6 +44,10 @@ static bool moduleConfigIsCompiledOut(pb_size_t tag)
     if (tag == meshtastic_ModuleConfig_mesh_beacon_tag)
         return true;
 #endif
+#if MESHTASTIC_EXCLUDE_ROUTER_RETIREMENT
+    if (tag == meshtastic_ModuleConfig_router_retirement_tag)
+        return true;
+#endif
     return false;
 }
 
@@ -81,7 +85,7 @@ static bool decodeResponseTagFromReply(meshtastic_MeshPacket *reply, pb_size_t &
 
 // The proto guarantees the two enumerations stay in step; the sweeps below rely on it to pair a
 // ModuleConfigType with its submessage tag without a lookup table.
-static_assert(moduleConfigTypeCount == meshtastic_ModuleConfig_mesh_beacon_tag,
+static_assert(moduleConfigTypeCount == meshtastic_ModuleConfig_router_retirement_tag,
               "ModuleConfigType and ModuleConfig submessage tags are no longer 1:1");
 
 // The full lifecycle per submessage: admin set -> encode (what saveToDisk writes) -> decode into the

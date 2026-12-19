@@ -55,6 +55,9 @@
 #if HAS_VARIABLE_HOPS
 #include "modules/HopScalingModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_ROUTER_RETIREMENT
+#include "modules/RouterRetirementModule.h"
+#endif
 #if !MESHTASTIC_EXCLUDE_REPEATSCALING
 #include "modules/RepeatScalingModule.h"
 #endif
@@ -179,6 +182,9 @@ void setupModules()
 
 #if HAS_VARIABLE_HOPS
     hopScalingModule = new HopScalingModule();
+#endif
+#if !MESHTASTIC_EXCLUDE_ROUTER_RETIREMENT
+    routerRetirementModule = new RouterRetirementModule();
 #endif
 
 #if !MESHTASTIC_EXCLUDE_REPEATSCALING
