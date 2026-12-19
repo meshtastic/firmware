@@ -11,7 +11,9 @@
 //   - a call the main loop did not reach in time running later anyway, after its handler has answered 503 and returned;
 //   - a call that timed out staying queued, holding its request body or response buffer until a drain reaches it;
 //   - a call the main loop already started being abandoned at the timeout, so the handler answers before the work ends;
-//   - one runOnce() running calls queued while it drains, so REST clients that keep queueing hold the main loop.
+//   - one runOnce() running calls queued while it drains, so REST clients that keep queueing hold the main loop;
+//   - the same through a call that times out mid-drain: counting the calls present at the start, rather than cutting
+//     off by arrival, let a later arrival take the timed-out call's place in that drain.
 //
 // Completion is read in the handler the moment run() returns: by the time the test thread looks, pumpUntil() has sat
 // in runOnce() until the call ended, so a run() that returned early would go unnoticed.
@@ -163,6 +165,42 @@ void test_call_queued_during_a_drain_waits_for_the_next_one()
     TEST_ASSERT_TRUE_MESSAGE(secondRanInNextDrain, "the call left queued runs on the next pass");
 }
 
+void test_call_timing_out_mid_drain_does_not_admit_a_later_one()
+{
+    static MainLoopCallsTestShim calls;
+    std::atomic<bool> laterRan{false};
+    std::atomic<bool> slowReturned{false};
+    std::thread later;
+
+    std::thread first([&] {
+        calls.run(
+            [&] {
+                // Mid-drain: the second call times out and leaves the queue, then a third one arrives.
+                waitFor([&] { return slowReturned.load(); });
+                later = std::thread([&] { calls.run([&] { laterRan = true; }, 5000); });
+                waitFor([&] { return calls.queued() == 1; });
+            },
+            5000);
+    });
+    waitFor([&] { return calls.queued() == 1; });
+    std::thread slow([&] {
+        calls.run([] {}, 300);
+        slowReturned = true;
+    });
+    const bool bothQueued = waitFor([&] { return calls.queued() == 2; });
+    calls.runOnce();
+    const bool laterRanInFirstDrain = laterRan.load();
+    calls.runOnce();
+    const bool laterRanInNextDrain = laterRan.load();
+    first.join();
+    slow.join();
+    later.join();
+
+    TEST_ASSERT_TRUE(bothQueued);
+    TEST_ASSERT_FALSE_MESSAGE(laterRanInFirstDrain, "a call arriving mid-drain must wait even when one timed out");
+    TEST_ASSERT_TRUE_MESSAGE(laterRanInNextDrain, "the call left queued runs on the next pass");
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -171,6 +209,7 @@ void setup()
     RUN_TEST(test_call_not_reached_in_time_never_runs);
     RUN_TEST(test_call_already_running_is_waited_for);
     RUN_TEST(test_call_queued_during_a_drain_waits_for_the_next_one);
+    RUN_TEST(test_call_timing_out_mid_drain_does_not_admit_a_later_one);
     exit(UNITY_END());
 }
 

@@ -25,10 +25,12 @@ class MainLoopCalls : public concurrency::OSThread
   private:
     struct Call {
         std::function<void()> fn;
+        uint64_t seq; // order of arrival; a drain runs only the calls that arrived before it began
         bool started = false;
         bool finished = false;
     };
     std::mutex lock;
     std::condition_variable finishedCv;
     std::deque<std::shared_ptr<Call>> queue;
+    uint64_t nextSeq = 0;
 };
