@@ -1,0 +1,10 @@
+# FAULT: LIS3DH INT1 on GPIO16, which is the radio IRQ. Expect an ERROR naming LIS3DH.INT1 and
+# Lora.IRQ, and exit 1 from --check and from a normal boot.
+Lora:
+  Module: sx1262
+  spidev: spidev0.0
+  IRQ: 16
+  Busy: 20
+  Reset: 18
+LIS3DH:
+  INT1: 16
