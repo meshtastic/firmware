@@ -46,3 +46,9 @@ void operator delete[](void *ptr)
 {
     rtos_free(ptr);
 }
+
+// main() never returns, so a static destructor can never run; skip registering them and let LTO drop the dead code
+extern "C" int __aeabi_atexit(void *, void (*)(void *), void *)
+{
+    return 0;
+}
