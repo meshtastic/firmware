@@ -329,6 +329,9 @@ __attribute__((noinline)) void lateInitVariant() {}
 __attribute__((noinline)) void earlyInitVariant() __attribute__((weak));
 __attribute__((noinline)) void earlyInitVariant() {}
 
+__attribute__((noinline)) void setupI2CVariant() __attribute__((weak));
+__attribute__((noinline)) void setupI2CVariant() {}
+
 // NRF52 (and probably other platforms) can report when system is in power failure mode
 // (eg. too low battery voltage) and operating it is unsafe (data corruption, bootloops, etc).
 // For example NRF52 will prevent any flash writes in that case automatically
@@ -608,6 +611,7 @@ void setup()
 #elif defined(I2C_SDA) && !defined(ARCH_RP2040)
     LOG_INFO("Starting Bus with (SDA) %d and (SCL) %d: ", I2C_SDA, I2C_SCL);
     Wire.begin(I2C_SDA, I2C_SCL);
+    setupI2CVariant();
 #elif defined(ARCH_PORTDUINO)
     if (portduino_config.i2cdev != "") {
         LOG_INFO("Use %s as I2C device", portduino_config.i2cdev.c_str());
