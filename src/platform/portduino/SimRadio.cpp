@@ -135,7 +135,16 @@ bool SimRadio::isChannelActive()
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
 bool SimRadio::cancelSending(NodeNum from, PacketId id)
 {
-    auto p = txQueue.remove(from, id);
+    return releaseCancelled(txQueue.remove(from, id), id);
+}
+
+bool SimRadio::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
+}
+
+bool SimRadio::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
+{
     if (p)
         packetPool.release(p); // free the packet we just removed
 
