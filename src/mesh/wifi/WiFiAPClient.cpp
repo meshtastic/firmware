@@ -202,16 +202,15 @@ static bool startSyslog()
     }
     // Defaults
     int serverPort = 514;
-    const char *serverAddr = config.network.rsyslog_server;
-    // Syslog keeps this pointer for every later send, so the host:port copy must outlive this function
-    static String server;
-    server = String(serverAddr);
-    int delimIndex = server.indexOf(':');
-    if (delimIndex > 0) {
-        String port = server.substring(delimIndex + 1, server.length());
-        server[delimIndex] = 0;
-        serverPort = port.toInt();
-        serverAddr = server.c_str();
+    // Syslog keeps a pointer to the host name for every later send, so the copy lives in a fixed buffer that is never
+    // freed: a send still running when a reconnect rewrites it can read a half-written name, but not freed memory.
+    static char serverAddr[sizeof(config.network.rsyslog_server)];
+    strncpy(serverAddr, config.network.rsyslog_server, sizeof(serverAddr) - 1);
+    serverAddr[sizeof(serverAddr) - 1] = '\0';
+    char *delim = strchr(serverAddr, ':');
+    if (delim && delim != serverAddr) {
+        *delim = '\0';
+        serverPort = atoi(delim + 1);
     }
     syslog.server(serverAddr, serverPort);
     syslog.deviceHostname(getDeviceName());
