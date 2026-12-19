@@ -2738,18 +2738,19 @@ void test_L3_factory_config_reset_preserves_valid_identity_private_key(void)
     TEST_ASSERT_EQUAL_UINT8_ARRAY(publicKey, config.security.public_key.bytes, sizeof(publicKey));
 }
 
+static const uint8_t LOW_ENTROPY_PUBLIC_KEY[32] = {
+    0xac, 0xaf, 0x8c, 0x1c, 0x3c, 0x1c, 0x37, 0xac, 0x4f, 0x03, 0xa1, 0xe9, 0xfc, 0x37, 0x23, 0x29,
+    0xc8, 0xa3, 0x5d, 0x7f, 0x05, 0x26, 0xeb, 0x00, 0xbd, 0x26, 0xb8, 0x2e, 0xb1, 0x94, 0x7d, 0x24,
+};
+
 void test_L4_licensed_low_entropy_identity_is_regenerated(void)
 {
-    static const uint8_t compromisedPublicKey[32] = {
-        0xac, 0xaf, 0x8c, 0x1c, 0x3c, 0x1c, 0x37, 0xac, 0x4f, 0x03, 0xa1, 0xe9, 0xfc, 0x37, 0x23, 0x29,
-        0xc8, 0xa3, 0x5d, 0x7f, 0x05, 0x26, 0xeb, 0x00, 0xbd, 0x26, 0xb8, 0x2e, 0xb1, 0x94, 0x7d, 0x24,
-    };
     owner.is_licensed = true;
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
     config.security.private_key.size = 32;
     memset(config.security.private_key.bytes, 0xA5, 32);
     config.security.public_key.size = 32;
-    memcpy(config.security.public_key.bytes, compromisedPublicKey, sizeof(compromisedPublicKey));
+    memcpy(config.security.public_key.bytes, LOW_ENTROPY_PUBLIC_KEY, sizeof(LOW_ENTROPY_PUBLIC_KEY));
     TEST_ASSERT_TRUE(mockNodeDB->checkLowEntropyPublicKey(config.security.public_key));
 
     uint8_t oldPrivateKey[32];
@@ -2758,6 +2759,123 @@ void test_L4_licensed_low_entropy_identity_is_regenerated(void)
     TEST_ASSERT_TRUE(mockNodeDB->keyIsLowEntropy);
     TEST_ASSERT_FALSE(mockNodeDB->checkLowEntropyPublicKey(config.security.public_key));
     TEST_ASSERT_FALSE(memcmp(oldPrivateKey, config.security.private_key.bytes, sizeof(oldPrivateKey)) == 0);
+}
+
+static const uint8_t MIGRATION_PRIVATE_KEY[32] = {
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+};
+static const uint8_t MIGRATION_PUBLIC_KEY[32] = {
+    0x79, 0xa6, 0x31, 0xee, 0xde, 0x1b, 0xf9, 0xc9, 0x8f, 0x12, 0x03, 0x2c, 0xde, 0xad, 0xd0, 0xe7,
+    0xa0, 0x79, 0x39, 0x8f, 0xc7, 0x86, 0xb8, 0x8c, 0xc8, 0x46, 0xec, 0x89, 0xaf, 0x85, 0xa5, 0x1a,
+};
+static constexpr NodeNum MIGRATION_KEY_NODE = 0x186efe2f;
+
+class CapturingMeshService : public MockMeshService
+{
+  public:
+    void sendClientNotification(meshtastic_ClientNotification *n) override
+    {
+        strncpy(lastMessage, n->message, sizeof(lastMessage) - 1);
+        lastLevel = n->level;
+        lastType = n->type;
+        MockMeshService::sendClientNotification(n);
+    }
+
+    char lastMessage[sizeof(meshtastic_ClientNotification::message)] = {};
+    meshtastic_LogRecord_Level lastLevel = meshtastic_LogRecord_Level_UNSET;
+    meshtastic_ClientNotification_NotificationType lastType = meshtastic_ClientNotification_NotificationType_UNSET;
+};
+
+static void installMigrationKeypair()
+{
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.security.private_key.size = 32;
+    memcpy(config.security.private_key.bytes, MIGRATION_PRIVATE_KEY, sizeof(MIGRATION_PRIVATE_KEY));
+    config.security.public_key.size = 32;
+    memcpy(config.security.public_key.bytes, MIGRATION_PUBLIC_KEY, sizeof(MIGRATION_PUBLIC_KEY));
+}
+
+void test_L5_existing_key_node_num_move_notifies_unlicensed_owner(void)
+{
+    installMigrationKeypair();
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair());
+    TEST_ASSERT_EQUAL_HEX32(MIGRATION_KEY_NODE, myNodeInfo.my_node_num);
+    TEST_ASSERT_TRUE(mockNodeDB->identityMigrationPending);
+    TEST_ASSERT_EQUAL_HEX32(LOCAL_NODE, mockNodeDB->identityMovedFrom);
+    TEST_ASSERT_FALSE(mockNodeDB->licensedIdentityMigrationPending);
+
+    CapturingMeshService capture;
+    service = &capture;
+    TEST_ASSERT_TRUE(mockNodeDB->notifyPendingIdentityMigration());
+    TEST_ASSERT_EQUAL(1, capture.notificationCount);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capture.lastLevel);
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_UNSET, capture.lastType);
+    TEST_ASSERT_EQUAL_STRING("Node number changed from !0a0a0a0a to !186efe2f. Since 2.8 it is derived from the public key. "
+                             "Update MQTT topics and integrations that use the old number.",
+                             capture.lastMessage);
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
+    TEST_ASSERT_FALSE(mockNodeDB->notifyPendingIdentityMigration());
+    TEST_ASSERT_EQUAL(1, capture.notificationCount);
+    service = pipelineService;
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair());
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
+}
+
+void test_L6_fresh_keypair_does_not_notify_identity_migration(void)
+{
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair());
+    TEST_ASSERT_NOT_EQUAL(LOCAL_NODE, myNodeInfo.my_node_num);
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
+    TEST_ASSERT_FALSE(mockNodeDB->notifyPendingIdentityMigration());
+}
+
+void test_L7_unchanged_node_num_does_not_notify_identity_migration(void)
+{
+    installMigrationKeypair();
+    myNodeInfo.my_node_num = MIGRATION_KEY_NODE;
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair());
+    TEST_ASSERT_EQUAL_HEX32(MIGRATION_KEY_NODE, myNodeInfo.my_node_num);
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
+}
+
+void test_L8_licensed_owner_keeps_only_licensed_migration_notice(void)
+{
+    owner.is_licensed = true;
+    installMigrationKeypair();
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair());
+    TEST_ASSERT_EQUAL_HEX32(MIGRATION_KEY_NODE, myNodeInfo.my_node_num);
+    TEST_ASSERT_TRUE(mockNodeDB->licensedIdentityMigrationPending);
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
+}
+
+void test_L9_low_entropy_stored_key_does_not_notify_identity_migration(void)
+{
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.security.private_key.size = 32;
+    memset(config.security.private_key.bytes, 0xA5, 32);
+    config.security.public_key.size = 32;
+    memcpy(config.security.public_key.bytes, LOW_ENTROPY_PUBLIC_KEY, sizeof(LOW_ENTROPY_PUBLIC_KEY));
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair());
+    TEST_ASSERT_TRUE(mockNodeDB->keyIsLowEntropy);
+    TEST_ASSERT_NOT_EQUAL(LOCAL_NODE, myNodeInfo.my_node_num);
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
+}
+
+void test_L10_provided_private_key_does_not_notify_identity_migration(void)
+{
+    installMigrationKeypair();
+
+    TEST_ASSERT_TRUE(mockNodeDB->generateCryptoKeyPair(MIGRATION_PRIVATE_KEY));
+    TEST_ASSERT_EQUAL_HEX32(MIGRATION_KEY_NODE, myNodeInfo.my_node_num);
+    TEST_ASSERT_FALSE(mockNodeDB->identityMigrationPending);
 }
 
 // ===========================================================================
@@ -3105,6 +3223,12 @@ void setup()
     RUN_TEST(test_L2_licensed_identity_key_is_generated_and_preserved);
     RUN_TEST(test_L3_factory_config_reset_preserves_valid_identity_private_key);
     RUN_TEST(test_L4_licensed_low_entropy_identity_is_regenerated);
+    RUN_TEST(test_L5_existing_key_node_num_move_notifies_unlicensed_owner);
+    RUN_TEST(test_L6_fresh_keypair_does_not_notify_identity_migration);
+    RUN_TEST(test_L7_unchanged_node_num_does_not_notify_identity_migration);
+    RUN_TEST(test_L8_licensed_owner_keeps_only_licensed_migration_notice);
+    RUN_TEST(test_L9_low_entropy_stored_key_does_not_notify_identity_migration);
+    RUN_TEST(test_L10_provided_private_key_does_not_notify_identity_migration);
 
     printf("\n=== Group E: decoded-ingress policy ===\n");
     RUN_TEST(test_E1_decoded_unsigned_broadcast_from_signer_accepted);
