@@ -84,6 +84,8 @@ class BaseTelemetryModule
                                     ownIntervalMs, sleepMs)) {
             if (waitStarting)
                 LOG_DEBUG("Deep sleep waits for another telemetry module to send");
+            // The peer's packet needs its own radio-drain budget once it is queued
+            preflightSleepDeferrals = 0;
             return false;
         }
         sharedSleepWaitStartMs = 0;
