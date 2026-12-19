@@ -82,6 +82,7 @@ bool NodeDB::migrateLegacyNodeDatabase()
     const NodeNum self = getNodeNum();
     // Satellites go only to the MAX_SATELLITE_NODES freshest legacy peers plus self wherever it sits,
     // so the upgrade boot holds at most the cap plus self; node 0 and broadcast never rank or take a slot.
+    // Userless peers that cleanupMeshDB() drops this same boot still rank, so a one-off upgrade can lose an older peer's payload.
     [[maybe_unused]] auto usableKey = [](NodeNum n) { return n != 0 && !isBroadcast(n); };
     [[maybe_unused]] auto freshestFor = [&](auto hasPayload) {
         std::vector<uint32_t> heard;
