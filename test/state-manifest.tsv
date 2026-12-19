@@ -47,6 +47,7 @@
 #
 # suite	flags	reason
 test_admin_radio	writes=config.proto,module.proto,device.proto,channels.proto,nodes.proto,warm.dat,Messages_default.msgs errors=400	per-test NodeDB fixture, and the admin handlers under test persist config, channels and node metadata
+test_admin_response_to_client	writes=config.proto,module.proto,device.proto,channels.proto,nodes.proto	the ingress harness builds a NodeDB (isFromUs needs nodeDB->getNodeNum()), whose constructor persists a default set when the prefs directory is empty
 test_admin_session_repro	writes=config.proto,module.proto,device.proto,channels.proto,nodes.proto	constructs a NodeDB, whose constructor persists a default set when the prefs directory is empty
 test_atak_geochat	writes=config.proto,module.proto,device.proto,channels.proto,nodes.proto	constructs a NodeDB (the GeoChat sender uid reads nodeDB->getNodeNum()), whose constructor persists a default set when the prefs directory is empty
 test_device_telemetry_request	writes=config.proto,module.proto,device.proto,channels.proto,nodes.proto	constructs a NodeDB to hold the requester's stored device metrics
