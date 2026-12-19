@@ -289,7 +289,7 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state)
 }
 
 // A kernel SPI transfer is capped by the spidev module's `bufsiz` parameter (4096 by default).
-// A write larger than that fails deep inside the driver with a bare -EMSGSIZE, so check up front.
+// A write larger than that fails deep inside the driver with a bare -EMSGSIZE, so warn up front.
 static void checkSpidevBufsiz()
 {
     if (portduino_config.display_spi_dev == "" || portduino_config.displayWidth == 0 || portduino_config.displayHeight == 0) {
@@ -313,11 +313,11 @@ static void checkSpidevBufsiz()
     }
 
     if (bufsiz < kSpidevMinBufsiz) {
-        std::cerr << "SPI display " << portduino_config.displayWidth << "x" << portduino_config.displayHeight
-                  << " needs a spidev buffer of at least " << kSpidevMinBufsiz << " bytes, but "
-                  << "/sys/module/spidev/parameters/bufsiz is " << bufsiz << "." << std::endl;
+        std::cerr << "Warning: SPI display " << portduino_config.displayWidth << "x" << portduino_config.displayHeight
+                  << " wants a spidev buffer of at least " << kSpidevMinBufsiz << " bytes, but "
+                  << "/sys/module/spidev/parameters/bufsiz is " << bufsiz << ". The buffer is below " << kSpidevMinBufsiz
+                  << " bytes, so SPI display writes may fail with EMSGSIZE." << std::endl;
         std::cerr << spidevBufsizAdvice(kSpidevMinBufsiz) << std::endl;
-        exit(EXIT_FAILURE);
     }
 }
 

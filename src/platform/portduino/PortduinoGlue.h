@@ -56,8 +56,8 @@ inline const std::unordered_map<std::string, std::string> configProducts = {
     {"RAK6421-13300-S1", "lora-RAK6421-13300-slot1.yaml"},
     {"RAK6421-13300-S2", "lora-RAK6421-13300-slot2.yaml"}};
 
-// Largest single SPI write LovyanGFX 1.2.28 issues (Bus_SPI chunks to a 512-byte scratch buffer);
-// 4096 is the mainline spidev default, so a stock kernel always meets it.
+// LovyanGFX >= 1.2.27 (94c4f4e5b) chunks SPI writes; largest single transfer 288 B (writeDataRepeat, 18-bit panel).
+// 512 is that function's scratch buffer, kept as headroom; 4096 is the mainline spidev default.
 constexpr long kSpidevMinBufsiz = 512;
 
 inline std::string spidevBufsizAdvice(long required)

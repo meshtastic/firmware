@@ -78,7 +78,7 @@ void checkSpiNode(const std::string &key, const std::string &path, std::vector<F
 #endif
 }
 
-// Mirrors the startup guard in PortduinoGlue.cpp, which exits when bufsiz is below the minimum.
+// Mirrors the startup warning in PortduinoGlue.cpp for a bufsiz below the minimum.
 void checkSpidevBufsiz(std::vector<Finding> &findings)
 {
 #if defined(__linux__)
@@ -92,9 +92,10 @@ void checkSpidevBufsiz(std::vector<Finding> &findings)
         return;
     }
     if (bufsiz < kSpidevMinBufsiz)
-        findings.push_back({kError, kMerged, 0,
+        findings.push_back({kWarn, kMerged, 0,
                             "The spidev buffer is " + std::to_string(bufsiz) + " bytes, below the " +
-                                std::to_string(kSpidevMinBufsiz) + " an SPI panel needs, so meshtasticd exits at startup. " +
+                                std::to_string(kSpidevMinBufsiz) +
+                                " an SPI panel wants, so SPI display writes larger than the buffer fail with EMSGSIZE. " +
                                 spidevBufsizAdvice(kSpidevMinBufsiz)});
 #else
     (void)findings;
