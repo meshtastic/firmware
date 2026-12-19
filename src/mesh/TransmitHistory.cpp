@@ -33,6 +33,7 @@ TransmitHistory::StoredTimestamp TransmitHistory::decodeLegacyTimestamp(uint32_t
 
 void TransmitHistory::loadFromDisk()
 {
+    dirty = false;
     spiLock->lock();
     auto file = FSCom.open(FILENAME, FILE_O_READ);
     if (file) {
@@ -42,12 +43,14 @@ void TransmitHistory::loadFromDisk()
             for (uint8_t i = 0; i < header.count; i++) {
                 if (header.version == 1) {
                     LegacyEntry entry{};
-                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0) {
+                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0 &&
+                        !skipForgotten(entry.key)) {
                         history[entry.key] = decodeLegacyTimestamp(entry.epochSeconds);
                     }
                 } else {
                     Entry entry{};
-                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0) {
+                    if (file.read((uint8_t *)&entry, sizeof(entry)) == sizeof(entry) && entry.epochSeconds > 0 &&
+                        !skipForgotten(entry.key)) {
                         history[entry.key] = makeStoredTimestamp(entry.epochSeconds, entry.flags);
                         // Do NOT seed lastMillis here.
                         //
@@ -77,7 +80,32 @@ void TransmitHistory::loadFromDisk()
         LOG_INFO("TransmitHistory: no history file found, starting fresh");
     }
     spiLock->unlock();
-    dirty = false;
+    loaded = true;
+    forgottenBeforeLoad.clear();
+    if (dirty) // an entry was forgotten before the load: rewrite the file without it
+        saveToDisk();
+}
+
+bool TransmitHistory::skipForgotten(uint16_t key)
+{
+    if (forgottenBeforeLoad.count(key) == 0)
+        return false;
+    dirty = true;
+    return true;
+}
+
+void TransmitHistory::forget(uint16_t key)
+{
+    lastMillis.erase(key);
+    const bool hadEntry = history.erase(key) > 0;
+    if (!loaded) {
+        forgottenBeforeLoad.insert(key);
+        return;
+    }
+    if (hadEntry) {
+        dirty = true;
+        saveToDisk();
+    }
 }
 
 void TransmitHistory::setLastSentToMesh(uint16_t key)
@@ -340,6 +368,11 @@ void TransmitHistory::clear()
 {
     history.clear();
     lastMillis.clear();
+}
+
+void TransmitHistory::forget(uint16_t key)
+{
+    lastMillis.erase(key);
 }
 
 #endif

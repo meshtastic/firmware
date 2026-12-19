@@ -128,6 +128,9 @@ extern std::ofstream JSONFile;
 extern std::unique_ptr<Ch341Hal> ch341Hal;
 int initGPIOPin(int pinNum, const std::string &gpioChipname, int line);
 bool loadConfig(const char *configPath);
+#ifndef ARCH_PORTDUINO_WASM
+bool applyConfig(YAML::Node yamlConfig);
+#endif
 
 // Admin keys past the three that fit config.security are also tried by Router's admin-key decrypt
 // fallback, so the list is capped to keep that per-packet cost bounded.
@@ -143,8 +146,16 @@ bool MAC_from_string(std::string mac_str, uint8_t *dmac);
 int spiHostFromDevicePath(const std::string &devicePath);
 #ifndef ARCH_PORTDUINO_WASM
 void readGPIOFromYaml(YAML::Node sourceNode, pinMapping &destPin, int pinDefault = RADIOLIB_NC);
+void peripheralsEmit(YAML::Emitter &out);
 // A node number written as `0xea618fb4`, `!a28e145b`, or decimal. Shared by loadConfig and --check.
 bool nodeNumberFromYaml(const YAML::Node &node, uint32_t &out);
+#endif
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+/// Route SIGTERM (systemctl stop) into the normal shutdown path; a second SIGTERM kills outright.
+void installTerminationHandler();
+/// True once, on the first poll after a SIGTERM arrived.
+bool takeTerminationRequest();
 #endif
 // A command that outlives its limit is killed, along with anything it started, so a hung script
 // stalls the main loop for at most this long.
@@ -532,6 +543,8 @@ extern struct portduino_config_struct {
             out << YAML::Key << "I2CDevice" << YAML::Value << i2cdev;
             out << YAML::EndMap; // I2C
         }
+
+        peripheralsEmit(out);
 
         // Display
         if (displayPanel != no_screen) {
