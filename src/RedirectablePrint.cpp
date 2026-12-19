@@ -6,6 +6,7 @@
 #include "main.h"
 #include "memGet.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include "meshUtils.h"
 #include <assert.h>
 #include <cstring>
 #include <memory>
@@ -254,6 +255,7 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
             meshtastic_LogRecord logRecord = meshtastic_LogRecord_init_zero;
             logRecord.level = getLogLevel(logLevel);
             vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
+            sanitizeUtf8(logRecord.message, sizeof(logRecord.message)); // nanopb refuses to encode invalid UTF-8
             if (thread)
                 strlcpy(logRecord.source, thread->ThreadName.c_str(), sizeof(logRecord.source));
             logRecord.time = getValidTime(RTCQuality::RTCQualityDevice, true);
@@ -338,6 +340,12 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
         return;
     }
 
+#ifdef HAS_FREE_RTOS
+    // inDebugPrint is not recursive: a line logged by the log sinks themselves would wait on its own task forever
+    if (debugPrintOwner != nullptr && debugPrintOwner == xTaskGetCurrentTaskHandle())
+        return;
+#endif
+
     // Append \n here rather than in every call site. A usual-length format is copied on the stack, so logging needs no
     // heap; an out-of-memory report depends on that. Sized small: some tasks run with well under 1 KB of stack free.
     size_t len = strlen(format);
@@ -354,6 +362,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
 
 #ifdef HAS_FREE_RTOS
     if (inDebugPrint != nullptr && xSemaphoreTake(inDebugPrint, portMAX_DELAY) == pdTRUE) {
+        debugPrintOwner = xTaskGetCurrentTaskHandle();
 #else
     if (!inDebugPrint) {
         inDebugPrint = true;
@@ -376,6 +385,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
 
         va_end(arg);
 #ifdef HAS_FREE_RTOS
+        debugPrintOwner = nullptr;
         xSemaphoreGive(inDebugPrint);
 #else
         inDebugPrint = false;

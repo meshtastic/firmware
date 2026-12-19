@@ -1,0 +1,39 @@
+WisBlock:
+  Type: io
+
+Lora:
+  Module: sx1262
+  spidev: SPI_CS
+  IRQ: IO6
+  Reset: IO4
+  Busy: IO5
+  Enable_Pins:
+    - IO2
+    - IO3
+  DIO3_TCXO_VOLTAGE: true
+  DIO2_AS_RF_SWITCH: true
+  TX_GAIN_LORA:
+    [
+      9,
+      9,
+      10,
+      11,
+      9,
+      8,
+      9,
+      10,
+      10,
+      10,
+      11,
+      12,
+      12,
+      12,
+      12,
+      12,
+      12,
+      12,
+      12,
+      10,
+      9,
+      8,
+    ]

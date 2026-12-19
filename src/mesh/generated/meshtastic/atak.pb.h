@@ -543,6 +543,67 @@ typedef enum _meshtastic_SensorFov_SensorType {
     meshtastic_SensorFov_SensorType_SensorType_Other = 6
 } meshtastic_SensorFov_SensorType;
 
+/* What the reported object is. */
+typedef enum _meshtastic_TAKDetection_Kind {
+    meshtastic_TAKDetection_Kind_Kind_Unspecified = 0, /* kind not stated */
+    meshtastic_TAKDetection_Kind_Kind_Uas = 1, /* uncrewed aircraft */
+    meshtastic_TAKDetection_Kind_Kind_UasOperator = 2, /* operator or control-station position */
+    meshtastic_TAKDetection_Kind_Kind_UasHome = 3, /* takeoff or home point */
+    meshtastic_TAKDetection_Kind_Kind_Person = 4, /* a person */
+    meshtastic_TAKDetection_Kind_Kind_Vehicle = 5, /* a vehicle */
+    meshtastic_TAKDetection_Kind_Kind_Other = 6 /* any other object */
+} meshtastic_TAKDetection_Kind;
+
+/* Kind of sensing behind a report. Values are bits: `sources` is their
+ bitwise OR. */
+typedef enum _meshtastic_TAKDetection_Source {
+    meshtastic_TAKDetection_Source_Source_Unspecified = 0, /* no source stated */
+    meshtastic_TAKDetection_Source_Source_RemoteId = 1, /* Remote ID broadcast (ASTM F3411) */
+    meshtastic_TAKDetection_Source_Source_Rf = 2, /* any other RF emission */
+    meshtastic_TAKDetection_Source_Source_Acoustic = 4, /* sound */
+    meshtastic_TAKDetection_Source_Source_Radar = 8, /* radar return */
+    meshtastic_TAKDetection_Source_Source_Optical = 16, /* visible or infrared imaging */
+    meshtastic_TAKDetection_Source_Source_Thermal = 32, /* PIR or thermopile */
+    meshtastic_TAKDetection_Source_Source_Seismic = 64, /* ground vibration */
+    meshtastic_TAKDetection_Source_Source_Magnetic = 128 /* magnetic field change */
+} meshtastic_TAKDetection_Source;
+
+/* Where the reported track is in its life cycle. */
+typedef enum _meshtastic_TAKDetection_State {
+    meshtastic_TAKDetection_State_State_Unspecified = 0, /* state not stated */
+    meshtastic_TAKDetection_State_State_New = 1, /* first report of the object */
+    meshtastic_TAKDetection_State_State_Active = 2, /* updated from a fresh measurement */
+    meshtastic_TAKDetection_State_State_Coasting = 3, /* no fresh measurement; position predicted */
+    meshtastic_TAKDetection_State_State_Lost = 4 /* final update; receivers may remove the object */
+} meshtastic_TAKDetection_State;
+
+/* How the distance between the object and the reporting sensor is changing. */
+typedef enum _meshtastic_TAKDetection_Trend {
+    meshtastic_TAKDetection_Trend_Trend_Unspecified = 0, /* trend not stated */
+    meshtastic_TAKDetection_Trend_Trend_Closing = 1, /* distance shrinking */
+    meshtastic_TAKDetection_Trend_Trend_Steady = 2, /* distance holding */
+    meshtastic_TAKDetection_Trend_Trend_Opening = 3 /* distance growing */
+} meshtastic_TAKDetection_Trend;
+
+/* Type of uas_id. Values match the ASTM F3411 UAS ID types. */
+typedef enum _meshtastic_TAKDetection_UasIdType {
+    meshtastic_TAKDetection_UasIdType_UasIdType_Unspecified = 0, /* no ID type */
+    meshtastic_TAKDetection_UasIdType_UasIdType_SerialNumber = 1, /* ANSI/CTA-2063-A serial number */
+    meshtastic_TAKDetection_UasIdType_UasIdType_CaaRegistration = 2, /* civil aviation authority registration ID */
+    meshtastic_TAKDetection_UasIdType_UasIdType_UtmAssigned = 3, /* UTM-assigned UUID */
+    meshtastic_TAKDetection_UasIdType_UasIdType_SpecificSession = 4 /* specific session ID */
+} meshtastic_TAKDetection_UasIdType;
+
+/* Operational status of the UAS. Values match the ASTM F3411 operational
+ status. */
+typedef enum _meshtastic_TAKDetection_UasStatus {
+    meshtastic_TAKDetection_UasStatus_UasStatus_Unspecified = 0, /* status undeclared */
+    meshtastic_TAKDetection_UasStatus_UasStatus_Ground = 1, /* on the ground */
+    meshtastic_TAKDetection_UasStatus_UasStatus_Airborne = 2, /* in flight */
+    meshtastic_TAKDetection_UasStatus_UasStatus_Emergency = 3, /* emergency declared */
+    meshtastic_TAKDetection_UasStatus_UasStatus_SystemFailure = 4 /* Remote ID system failure */
+} meshtastic_TAKDetection_UasStatus;
+
 /* Struct definitions */
 /* ATAK GeoChat message */
 typedef struct _meshtastic_GeoChat {
@@ -1086,6 +1147,48 @@ typedef struct _meshtastic_SensorFov {
     pb_callback_t model;
 } meshtastic_SensorFov;
 
+typedef PB_BYTES_ARRAY_T(20) meshtastic_TAKDetection_uas_id_t;
+/* Metadata for an event reporting an object found by a passive sensor: an
+ uncrewed aircraft (UAS), its operator or home point, a person or a vehicle.
+
+ Attaches to any TAKPacketV2, like TAKEnvironment and SensorFov. The event
+ still carries the object's position, CoT type and links. Affiliation is not
+ encoded here: the CoT type carries it, and the producer chooses it.
+
+ Carries no identifier except the UAS ID that Remote ID broadcasts. */
+typedef struct _meshtastic_TAKDetection {
+    /* What the reported object is. */
+    meshtastic_TAKDetection_Kind kind;
+    /* Kinds of sensing behind this report: a bitwise OR of Source values.
+ 0 = not stated. */
+    uint32_t sources;
+    /* Producer's confidence in the report, in percent (0-100). 0 = unknown. */
+    uint32_t confidence;
+    /* Where the track is in its life cycle. */
+    meshtastic_TAKDetection_State state;
+    /* Whether the object is closing on or opening from the reporting sensor. */
+    meshtastic_TAKDetection_Trend trend;
+    /* Number of objects this event stands for. 0 = one. */
+    uint32_t count;
+    /* True when the event's point is the reporting sensor, because the
+ object's position is unknown. */
+    bool sensor_anchored;
+    /* Horizontal position uncertainty in meters, the CoT point's `ce`.
+ 0 = unknown. */
+    uint32_t cep_m;
+    /* Calibrated received power at the reporting sensor, in dBm. 0 = unknown. */
+    int32_t rssi_dbm;
+    /* UAS ID from a Remote ID broadcast, at most 20 bytes. A serial number or
+ CAA registration (see uas_id_type) is ASCII text without the broadcast's
+ trailing NUL fill; any other ID type carries the field's bytes as
+ broadcast. Set only when kind is Kind_Uas. */
+    meshtastic_TAKDetection_uas_id_t uas_id;
+    /* Type of uas_id. */
+    meshtastic_TAKDetection_UasIdType uas_id_type;
+    /* Operational status from a Remote ID broadcast. */
+    meshtastic_TAKDetection_UasStatus uas_status;
+} meshtastic_TAKDetection;
+
 /* TAKTALK chat message payload (CoT type m-t-t).
 
  TAKTALK is an ATAK plugin for voice + text team messaging. The voice
@@ -1417,6 +1520,30 @@ extern "C" {
 #define _meshtastic_SensorFov_SensorType_MAX meshtastic_SensorFov_SensorType_SensorType_Other
 #define _meshtastic_SensorFov_SensorType_ARRAYSIZE ((meshtastic_SensorFov_SensorType)(meshtastic_SensorFov_SensorType_SensorType_Other+1))
 
+#define _meshtastic_TAKDetection_Kind_MIN meshtastic_TAKDetection_Kind_Kind_Unspecified
+#define _meshtastic_TAKDetection_Kind_MAX meshtastic_TAKDetection_Kind_Kind_Other
+#define _meshtastic_TAKDetection_Kind_ARRAYSIZE ((meshtastic_TAKDetection_Kind)(meshtastic_TAKDetection_Kind_Kind_Other+1))
+
+#define _meshtastic_TAKDetection_Source_MIN meshtastic_TAKDetection_Source_Source_Unspecified
+#define _meshtastic_TAKDetection_Source_MAX meshtastic_TAKDetection_Source_Source_Magnetic
+#define _meshtastic_TAKDetection_Source_ARRAYSIZE ((meshtastic_TAKDetection_Source)(meshtastic_TAKDetection_Source_Source_Magnetic+1))
+
+#define _meshtastic_TAKDetection_State_MIN meshtastic_TAKDetection_State_State_Unspecified
+#define _meshtastic_TAKDetection_State_MAX meshtastic_TAKDetection_State_State_Lost
+#define _meshtastic_TAKDetection_State_ARRAYSIZE ((meshtastic_TAKDetection_State)(meshtastic_TAKDetection_State_State_Lost+1))
+
+#define _meshtastic_TAKDetection_Trend_MIN meshtastic_TAKDetection_Trend_Trend_Unspecified
+#define _meshtastic_TAKDetection_Trend_MAX meshtastic_TAKDetection_Trend_Trend_Opening
+#define _meshtastic_TAKDetection_Trend_ARRAYSIZE ((meshtastic_TAKDetection_Trend)(meshtastic_TAKDetection_Trend_Trend_Opening+1))
+
+#define _meshtastic_TAKDetection_UasIdType_MIN meshtastic_TAKDetection_UasIdType_UasIdType_Unspecified
+#define _meshtastic_TAKDetection_UasIdType_MAX meshtastic_TAKDetection_UasIdType_UasIdType_SpecificSession
+#define _meshtastic_TAKDetection_UasIdType_ARRAYSIZE ((meshtastic_TAKDetection_UasIdType)(meshtastic_TAKDetection_UasIdType_UasIdType_SpecificSession+1))
+
+#define _meshtastic_TAKDetection_UasStatus_MIN meshtastic_TAKDetection_UasStatus_UasStatus_Unspecified
+#define _meshtastic_TAKDetection_UasStatus_MAX meshtastic_TAKDetection_UasStatus_UasStatus_SystemFailure
+#define _meshtastic_TAKDetection_UasStatus_ARRAYSIZE ((meshtastic_TAKDetection_UasStatus)(meshtastic_TAKDetection_UasStatus_UasStatus_SystemFailure+1))
+
 
 #define meshtastic_GeoChat_receipt_type_ENUMTYPE meshtastic_GeoChat_ReceiptType
 
@@ -1455,6 +1582,12 @@ extern "C" {
 
 #define meshtastic_SensorFov_type_ENUMTYPE meshtastic_SensorFov_SensorType
 
+#define meshtastic_TAKDetection_kind_ENUMTYPE meshtastic_TAKDetection_Kind
+#define meshtastic_TAKDetection_state_ENUMTYPE meshtastic_TAKDetection_State
+#define meshtastic_TAKDetection_trend_ENUMTYPE meshtastic_TAKDetection_Trend
+#define meshtastic_TAKDetection_uas_id_type_ENUMTYPE meshtastic_TAKDetection_UasIdType
+#define meshtastic_TAKDetection_uas_status_ENUMTYPE meshtastic_TAKDetection_UasStatus
+
 
 
 
@@ -1489,6 +1622,7 @@ extern "C" {
 #define meshtastic_TaskRequest_init_default      {"", "", "", _meshtastic_TaskRequest_Priority_MIN, _meshtastic_TaskRequest_Status_MIN, ""}
 #define meshtastic_TAKEnvironment_init_default   {0, 0, 0}
 #define meshtastic_SensorFov_init_default        {_meshtastic_SensorFov_SensorType_MIN, 0, false, 0, 0, 0, 0, 0, {{NULL}, NULL}}
+#define meshtastic_TAKDetection_init_default     {_meshtastic_TAKDetection_Kind_MIN, 0, 0, _meshtastic_TAKDetection_State_MIN, _meshtastic_TAKDetection_Trend_MIN, 0, 0, 0, 0, {0, {0}}, _meshtastic_TAKDetection_UasIdType_MIN, _meshtastic_TAKDetection_UasStatus_MIN}
 #define meshtastic_TakTalkMessage_init_default   {{{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}}
 #define meshtastic_TakTalkRoomData_init_default  {{{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}}
 #define meshtastic_VoiceProfile_init_default     {{{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}}
@@ -1515,6 +1649,7 @@ extern "C" {
 #define meshtastic_TaskRequest_init_zero         {"", "", "", _meshtastic_TaskRequest_Priority_MIN, _meshtastic_TaskRequest_Status_MIN, ""}
 #define meshtastic_TAKEnvironment_init_zero      {0, 0, 0}
 #define meshtastic_SensorFov_init_zero           {_meshtastic_SensorFov_SensorType_MIN, 0, false, 0, 0, 0, 0, 0, {{NULL}, NULL}}
+#define meshtastic_TAKDetection_init_zero        {_meshtastic_TAKDetection_Kind_MIN, 0, 0, _meshtastic_TAKDetection_State_MIN, _meshtastic_TAKDetection_Trend_MIN, 0, 0, 0, 0, {0, {0}}, _meshtastic_TAKDetection_UasIdType_MIN, _meshtastic_TAKDetection_UasStatus_MIN}
 #define meshtastic_TakTalkMessage_init_zero      {{{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, 0, {{NULL}, NULL}}
 #define meshtastic_TakTalkRoomData_init_zero     {{{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}}
 #define meshtastic_VoiceProfile_init_zero        {{{NULL}, NULL}, {{NULL}, NULL}, {{NULL}, NULL}}
@@ -1662,6 +1797,18 @@ extern "C" {
 #define meshtastic_SensorFov_elevation_deg_tag   6
 #define meshtastic_SensorFov_roll_deg_tag        7
 #define meshtastic_SensorFov_model_tag           8
+#define meshtastic_TAKDetection_kind_tag         1
+#define meshtastic_TAKDetection_sources_tag      2
+#define meshtastic_TAKDetection_confidence_tag   3
+#define meshtastic_TAKDetection_state_tag        4
+#define meshtastic_TAKDetection_trend_tag        5
+#define meshtastic_TAKDetection_count_tag        6
+#define meshtastic_TAKDetection_sensor_anchored_tag 7
+#define meshtastic_TAKDetection_cep_m_tag        8
+#define meshtastic_TAKDetection_rssi_dbm_tag     9
+#define meshtastic_TAKDetection_uas_id_tag       10
+#define meshtastic_TAKDetection_uas_id_type_tag  11
+#define meshtastic_TAKDetection_uas_status_tag   12
 #define meshtastic_TakTalkMessage_text_tag       1
 #define meshtastic_TakTalkMessage_chatroom_id_tag 2
 #define meshtastic_TakTalkMessage_lang_tag       3
@@ -1945,6 +2092,22 @@ X(a, CALLBACK, SINGULAR, STRING,   model,             8)
 #define meshtastic_SensorFov_CALLBACK pb_default_field_callback
 #define meshtastic_SensorFov_DEFAULT NULL
 
+#define meshtastic_TAKDetection_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UENUM,    kind,              1) \
+X(a, STATIC,   SINGULAR, UINT32,   sources,           2) \
+X(a, STATIC,   SINGULAR, UINT32,   confidence,        3) \
+X(a, STATIC,   SINGULAR, UENUM,    state,             4) \
+X(a, STATIC,   SINGULAR, UENUM,    trend,             5) \
+X(a, STATIC,   SINGULAR, UINT32,   count,             6) \
+X(a, STATIC,   SINGULAR, BOOL,     sensor_anchored,   7) \
+X(a, STATIC,   SINGULAR, UINT32,   cep_m,             8) \
+X(a, STATIC,   SINGULAR, SINT32,   rssi_dbm,          9) \
+X(a, STATIC,   SINGULAR, BYTES,    uas_id,           10) \
+X(a, STATIC,   SINGULAR, UENUM,    uas_id_type,      11) \
+X(a, STATIC,   SINGULAR, UENUM,    uas_status,       12)
+#define meshtastic_TAKDetection_CALLBACK NULL
+#define meshtastic_TAKDetection_DEFAULT NULL
+
 #define meshtastic_TakTalkMessage_FIELDLIST(X, a) \
 X(a, CALLBACK, SINGULAR, STRING,   text,              1) \
 X(a, CALLBACK, SINGULAR, STRING,   chatroom_id,       2) \
@@ -2067,6 +2230,7 @@ extern const pb_msgdesc_t meshtastic_EmergencyAlert_msg;
 extern const pb_msgdesc_t meshtastic_TaskRequest_msg;
 extern const pb_msgdesc_t meshtastic_TAKEnvironment_msg;
 extern const pb_msgdesc_t meshtastic_SensorFov_msg;
+extern const pb_msgdesc_t meshtastic_TAKDetection_msg;
 extern const pb_msgdesc_t meshtastic_TakTalkMessage_msg;
 extern const pb_msgdesc_t meshtastic_TakTalkRoomData_msg;
 extern const pb_msgdesc_t meshtastic_VoiceProfile_msg;
@@ -2095,6 +2259,7 @@ extern const pb_msgdesc_t meshtastic_TAKPacketV2_msg;
 #define meshtastic_TaskRequest_fields &meshtastic_TaskRequest_msg
 #define meshtastic_TAKEnvironment_fields &meshtastic_TAKEnvironment_msg
 #define meshtastic_SensorFov_fields &meshtastic_SensorFov_msg
+#define meshtastic_TAKDetection_fields &meshtastic_TAKDetection_msg
 #define meshtastic_TakTalkMessage_fields &meshtastic_TakTalkMessage_msg
 #define meshtastic_TakTalkRoomData_fields &meshtastic_TakTalkRoomData_msg
 #define meshtastic_VoiceProfile_fields &meshtastic_VoiceProfile_msg
@@ -2129,6 +2294,7 @@ extern const pb_msgdesc_t meshtastic_TAKPacketV2_msg;
 #define meshtastic_Route_Link_size               83
 #define meshtastic_Route_size                    1379
 #define meshtastic_Status_size                   3
+#define meshtastic_TAKDetection_size             64
 #define meshtastic_TAKEnvironment_size           18
 #define meshtastic_TaskRequest_size              132
 

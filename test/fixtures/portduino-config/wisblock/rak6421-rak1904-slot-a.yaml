@@ -1,0 +1,10 @@
+# CLEAN. A RAK1904 in sensor slot A and a RAK13300 in IO extension slot 2. Expect LIS3DH INT1 on
+# GPIO6 and INT2 on GPIO12 (header pins 31 and 32) next to the radio, with no findings.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot2: RAK13300
+    SensorSlotA: RAK1904
