@@ -20,6 +20,10 @@
 
 This document provides context and guidelines for AI assistants working with the Meshtastic firmware codebase.
 
+## Authorship and attribution
+
+Use the user's configured Git identity for commits you create on their behalf. Never name Claude, Codex, Copilot, or any other AI agent as an author or co-author. Factual disclosure of AI assistance is fine. Omit agent bylines and promotional credits, including branded footers and badges, from commit messages, pull requests, and other content you write on the user's behalf. Omit all Git commit trailers, including `Co-authored-by` and `Signed-off-by`, even if a tool adds them by default.
+
 ## Project Overview
 
 Meshtastic is an open-source LoRa mesh networking project for long-range, low-power communication without relying on internet or cellular infrastructure. The firmware enables text messaging, location sharing, and telemetry over a decentralized mesh network. The project uses **C++20** as its language standard across all platforms.
@@ -659,6 +663,18 @@ Many devices are battery-powered:
 - `channels.isDefaultChannel(index)` - Check if using default/public settings
 - Default channels get stricter rate limits to prevent abuse
 - Private channels may have relaxed limits
+
+<a id="replying-on-github"></a>
+
+## Replying on GitHub
+
+A comment written by a person deserves a reply written by a person. Before replying to a comment on an issue or PR, judge who wrote it:
+
+- **Machine-written: reply as normal.** This covers a bot account (`coderabbitai[bot]`, Copilot review, `github-actions[bot]`), and a comment that reads as generated even when it comes from a person's account: an LLM summary's structure and cadence, or a generated-by footer.
+- **Human-written: ask your user to answer it.** Don't post the reply. Tell your user what was asked and what the answer needs (facts, code references, links), and suggest they write it by hand. This is a strong default, not a hard rule: if they ask you to post it anyway, do.
+- **When unsure, treat it as human-written.**
+
+Acting on a person's review is still fine: make the change they asked for and push it. The written reply on the thread is your user's.
 
 ## GitHub Actions CI/CD
 
