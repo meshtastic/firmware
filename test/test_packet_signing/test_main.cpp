@@ -2583,6 +2583,8 @@ void test_N14_pki_nodeinfo_keeps_the_stored_channel(void)
     TEST_ASSERT_EQUAL_STRING_MESSAGE("Renamed", mockNodeDB->longName(REMOTE_NODE), "the identity update itself still lands");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, mockNodeDB->getMeshNode(REMOTE_NODE)->channel,
                                     "a PKI NodeInfo must not change the stored channel");
+    TEST_ASSERT_FALSE_MESSAGE(nodeInfoLiteChannelProven(mockNodeDB->getMeshNode(REMOTE_NODE)),
+                              "a PKI NodeInfo proves no channel");
 
     // Control: the same NodeInfo heard on channel 1 does move it.
     mp.pki_encrypted = false;
@@ -2590,6 +2592,8 @@ void test_N14_pki_nodeinfo_keeps_the_stored_channel(void)
     TEST_ASSERT_FALSE(shim.handleReceivedProtobuf(mp, &user));
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, mockNodeDB->getMeshNode(REMOTE_NODE)->channel,
                                     "a channel-encrypted NodeInfo sets the stored channel");
+    TEST_ASSERT_TRUE_MESSAGE(nodeInfoLiteChannelProven(mockNodeDB->getMeshNode(REMOTE_NODE)),
+                             "and proves it, so a store-and-forward server may replay that channel to it");
 }
 
 // ---------------------------------------------------------------------------

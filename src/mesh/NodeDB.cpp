@@ -3956,6 +3956,17 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
     notifyObservers(true);
 }
 
+void NodeDB::forgetChannelProof(uint8_t channelIndex)
+{
+    for (int i = 0; i < numMeshNodes; i++) {
+        meshtastic_NodeInfoLite &n = meshNodes->at(i);
+        if (n.channel == channelIndex && nodeInfoLiteChannelProven(&n)) {
+            n.bitfield &= ~NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+            nodeDatabaseDirty = true;
+        }
+    }
+}
+
 /**
  * Update the node database with a new contact
  */
@@ -4131,13 +4142,16 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
         (memcmp(before.short_name, info->short_name, sizeof(info->short_name)) != 0) || (before.hw_model != info->hw_model) ||
         (before.role != info->role) || (before.public_key.size != info->public_key.size) ||
         (info->public_key.size > 0 && memcmp(before.public_key.bytes, info->public_key.bytes, info->public_key.size) != 0) ||
-        (before.bitfield != info->bitfield) || (learnChannel && info->channel != channelIndex);
+        (before.bitfield != info->bitfield) ||
+        (learnChannel && (info->channel != channelIndex || !nodeInfoLiteChannelProven(info)));
 
     if (info->public_key.size == 32) {
         printBytes("Saved Pubkey: ", info->public_key.bytes, 32);
     }
-    if (learnChannel)
+    if (learnChannel) {
         info->channel = channelIndex; // Set channel we need to use to reach this node
+        info->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+    }
     LOG_DEBUG("Update changed=%d user %s/%s, id=0x%08x, channel=%d", changed, info->long_name, info->short_name, nodeId,
               info->channel);
 

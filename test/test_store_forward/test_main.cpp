@@ -9,6 +9,8 @@
 // request proved it holds the key for. Without it, a request on one channel (or a PKI request, which proves
 // no channel key at all) got back every private channel's history, including this node's own broadcasts
 // PKI-encrypted to the requester. DMs addressed to the requester still go back whatever their channel.
+// A node row's channel counts only with NODEINFO_BITFIELD_CHANNEL_PROVEN set: rows made from a PKI NodeInfo,
+// a shared contact or key verification carry a default 0 that would otherwise hand over the primary channel.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
@@ -118,9 +120,18 @@ void test_replay_channel_is_the_one_the_request_proved(void)
     request.channel = 0;
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
                                     "a PKI request from a node never heard on a channel gets no broadcasts");
-    nodeDB->getOrCreateMeshNode(PEER)->channel = 1;
+    meshtastic_NodeInfoLite *peer = nodeDB->getOrCreateMeshNode(PEER);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
+                                    "a row with the default channel 0 and no proof gets no broadcasts");
+    peer->channel = 1;
+    peer->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, StoreForwardModule::replayChannelFor(request),
                                     "a PKI request gets the channel the requester was last heard on");
+    nodeDB->forgetChannelProof(2);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, StoreForwardModule::replayChannelFor(request), "another slot's change keeps it");
+    nodeDB->forgetChannelProof(1);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
+                                    "once its slot changes, the old proof counts for nothing");
     delete nodeDB;
     nodeDB = saved;
 }

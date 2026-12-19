@@ -419,6 +419,9 @@ class NodeDB
     bool updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex = 0, bool xeddsaSigned = false,
                     bool pkiEncrypted = false);
 
+    /// A channel slot's key or name changed: its holders proved the old one, so their channel no longer counts.
+    void forgetChannelProof(uint8_t channelIndex);
+
     /*
      * Sets a node either favorite or unfavorite. Returns true if the node ends
      * up in the requested state; false if the node is unknown or favouriting
@@ -928,9 +931,17 @@ extern uint32_t error_address;
 #define NODEINFO_BITFIELD_HEARD_SLOT_SHIFT 12
 #define NODEINFO_BITFIELD_HEARD_SLOT_BITS 12
 #define NODEINFO_BITFIELD_HEARD_SLOT_MASK (((1u << NODEINFO_BITFIELD_HEARD_SLOT_BITS) - 1) << NODEINFO_BITFIELD_HEARD_SLOT_SHIFT)
-// Bits 24..31 reserved for future single-bit flags.
+// Set when channel was learned from channel-encrypted traffic, which took that slot's key. Clear: the
+// channel is only the default 0, predates this bit (PKI NodeInfo used to set 0), or the slot changed since.
+#define NODEINFO_BITFIELD_CHANNEL_PROVEN_SHIFT 24
+#define NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK (1u << NODEINFO_BITFIELD_CHANNEL_PROVEN_SHIFT)
+// Bits 25..31 reserved for future single-bit flags.
 
 // Convenience accessors so call sites read like the old struct fields.
+inline bool nodeInfoLiteChannelProven(const meshtastic_NodeInfoLite *n)
+{
+    return n && (n->bitfield & NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK);
+}
 inline bool nodeInfoLiteHasUser(const meshtastic_NodeInfoLite *n)
 {
     return n && (n->bitfield & NODEINFO_BITFIELD_HAS_USER_MASK);

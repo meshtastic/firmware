@@ -104,7 +104,7 @@ uint8_t StoreForwardModule::replayChannelFor(const meshtastic_MeshPacket &reques
         return request.channel; // decoding it took that channel's key
     // A PKI request proves no channel key: use the channel we last decoded the requester's NodeInfo on.
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(getFrom(&request));
-    return node ? node->channel : NO_CHANNEL;
+    return nodeInfoLiteChannelProven(node) ? node->channel : NO_CHANNEL;
 }
 
 void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to, uint8_t channel)
