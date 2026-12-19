@@ -103,6 +103,12 @@ static bool refusesDirectMessage(NodeNum dest)
     return true;
 }
 
+static bool canShowTransientBanner()
+{
+    return !graphics::NotificationRenderer::pauseBanner && !graphics::NotificationRenderer::isMenuShowing() &&
+           graphics::NotificationRenderer::current_notification_type != graphics::notificationTypeEnum::text_input;
+}
+
 void CannedMessageModule::LaunchWithDestination(NodeNum newDest, uint8_t newChannel)
 {
     if (refusesDirectMessage(newDest == 0 ? NODENUM_BROADCAST : newDest)) {
@@ -114,11 +120,12 @@ void CannedMessageModule::LaunchWithDestination(NodeNum newDest, uint8_t newChan
 
     // Do NOT override explicit broadcast replies
 
-    if (newDest == 0) {
-        dest = NODENUM_BROADCAST;
-    } else {
-        dest = newDest;
+    const NodeNum targetDest = (newDest == 0) ? NODENUM_BROADCAST : newDest;
+    if (targetDest != dest || newChannel != channel) {
+        this->freetext = "";
+        this->cursor = 0;
     }
+    dest = targetDest;
     channel = newChannel;
 
     lastDest = dest;
@@ -158,9 +165,10 @@ bool CannedMessageModule::showOnScreenKeyboard()
     } else {
         snprintf(headerBuffer, sizeof(headerBuffer), "To: @%s", getNodeName(this->dest));
     }
-    screen->showTextInput(headerBuffer, "", 300000, [this](const std::string &text) {
+    screen->showTextInput(headerBuffer, this->freetext.c_str(), 300000, [this](const std::string &text) {
         if (!text.empty()) {
             this->freetext = text.c_str();
+            this->cursor = this->freetext.length();
             this->payload = CANNED_MESSAGE_RUN_STATE_FREETEXT;
             updateState(CANNED_MESSAGE_RUN_STATE_SENDING_ACTIVE);
             currentMessageIndex = -1;
@@ -209,11 +217,12 @@ void CannedMessageModule::LaunchFreetextWithDestination(NodeNum newDest, uint8_t
 
     // Do NOT override explicit broadcast replies
 
-    if (newDest == 0) {
-        dest = NODENUM_BROADCAST;
-    } else {
-        dest = newDest;
+    const NodeNum targetDest = (newDest == 0) ? NODENUM_BROADCAST : newDest;
+    if (targetDest != dest || newChannel != channel) {
+        this->freetext = "";
+        this->cursor = 0;
     }
+    dest = targetDest;
     channel = newChannel;
 
     lastDest = dest;
@@ -357,8 +366,8 @@ void CannedMessageModule::updateDestinationSelectionList()
     bool nodesChanged = (numMeshNodes != lastNumMeshNodes);
     lastNumMeshNodes = numMeshNodes;
 
-    // Early exit if nothing changed
-    if (searchQuery == lastSearchQuery && !nodesChanged)
+    // Early exit if nothing changed (never skip populating an empty destination list)
+    if (searchQuery == lastSearchQuery && !nodesChanged && (!activeChannelIndices.empty() || !filteredNodes.empty()))
         return;
     lastSearchQuery = searchQuery;
     needsUpdate = false;
@@ -547,7 +556,15 @@ int CannedMessageModule::handleInputEvent(const InputEvent *event)
         return 0;
     }
 
-    // Tab key: Always allow switching between canned/destination screens
+    if (pendingResend || runState == CANNED_MESSAGE_RUN_STATE_SENDING_ACTIVE) {
+        return 1;
+    }
+
+    if (runState == CANNED_MESSAGE_RUN_STATE_DISABLED) {
+        return 0;
+    }
+
+    // Tab key: Allow switching between composer and destination screens
     if (event->kbchar == INPUT_BROKER_MSG_TAB && handleTabSwitch(event))
         return 1;
 
@@ -578,10 +595,6 @@ int CannedMessageModule::handleInputEvent(const InputEvent *event)
         return handleFreeTextInput(event); // All allowed input for this state
 
     // Virtual keyboard mode: Show virtual keyboard and handle input
-
-    // If sending, block all input except global/system (handled above)
-    case CANNED_MESSAGE_RUN_STATE_SENDING_ACTIVE:
-        return 1;
 
     // If sending, block all input except global/system (handled above)
     case CANNED_MESSAGE_RUN_STATE_EMOTE_PICKER:
@@ -665,6 +678,10 @@ bool CannedMessageModule::handleTabSwitch(const InputEvent *event)
     const cannedMessageModuleRunState targetState = (runState == CANNED_MESSAGE_RUN_STATE_DESTINATION_SELECTION)
                                                         ? CANNED_MESSAGE_RUN_STATE_FREETEXT
                                                         : CANNED_MESSAGE_RUN_STATE_DESTINATION_SELECTION;
+
+    destPickerFromFreetext =
+        (targetState == CANNED_MESSAGE_RUN_STATE_DESTINATION_SELECTION && runState == CANNED_MESSAGE_RUN_STATE_FREETEXT);
+    returnToCannedList = false;
 
     destIndex = 0;
     scrollIndex = 0;
@@ -756,6 +773,8 @@ int CannedMessageModule::handleDestinationSelectionInput(const InputEvent *event
 
     // SELECT
     if (isSelect) {
+        const NodeNum prevDest = dest;
+        const ChannelIndex prevChannel = channel;
         if (destIndex < static_cast<int>(activeChannelIndices.size())) {
             dest = NODENUM_BROADCAST;
             channel = activeChannelIndices[destIndex];
@@ -776,6 +795,11 @@ int CannedMessageModule::handleDestinationSelectionInput(const InputEvent *event
                 }
             }
         }
+        if (!destPickerFromFreetext && (dest != prevDest || channel != prevChannel)) {
+            this->freetext = "";
+            this->cursor = 0;
+        }
+        destPickerFromFreetext = false;
 
         updateState(returnToCannedList ? CANNED_MESSAGE_RUN_STATE_ACTIVE : CANNED_MESSAGE_RUN_STATE_FREETEXT, true);
         returnToCannedList = false;
@@ -787,6 +811,7 @@ int CannedMessageModule::handleDestinationSelectionInput(const InputEvent *event
     if (event->inputEvent == INPUT_BROKER_CANCEL || event->inputEvent == INPUT_BROKER_ALT_LONG) {
         updateState(returnToCannedList ? CANNED_MESSAGE_RUN_STATE_ACTIVE : CANNED_MESSAGE_RUN_STATE_FREETEXT, true);
         returnToCannedList = false;
+        destPickerFromFreetext = false;
         searchQuery = "";
 
         // UIFrameEvent e;
@@ -845,6 +870,7 @@ bool CannedMessageModule::handleMessageSelectorInput(const InputEvent *event, bo
         // [Select Destination] triggers destination selection UI
         if (strcmp(current, "[Select Destination]") == 0) {
             returnToCannedList = true;
+            destPickerFromFreetext = false;
             updateState(CANNED_MESSAGE_RUN_STATE_DESTINATION_SELECTION, true);
             destIndex = 0;
             scrollIndex = 0;
@@ -1161,12 +1187,145 @@ int CannedMessageModule::handleEmotePickerInput(const InputEvent *event)
     return 0;
 }
 
-void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const char *message, bool wantReplies)
+bool CannedMessageModule::canResendTo(NodeNum targetDest, ChannelIndex targetChannel) const
+{
+    if (isSendingOrDisabled() || config.lora.transparent_mode) {
+        return false;
+    }
+
+    auto isEnabledChannel = [](ChannelIndex chIndex) {
+        if (chIndex >= MAX_NUM_CHANNELS || chIndex >= channels.getNumChannels()) {
+            return false;
+        }
+        const meshtastic_Channel &ch = channels.getByIndex(chIndex);
+        return ch.has_settings && ch.role != meshtastic_Channel_Role_DISABLED;
+    };
+
+    if (targetDest == NODENUM_BROADCAST_NO_LORA) {
+        return false;
+    }
+    const NodeNum normalized = (targetDest == 0) ? NODENUM_BROADCAST : targetDest;
+    if (normalized == NODENUM_BROADCAST) {
+        return isEnabledChannel(targetChannel);
+    }
+
+    if (!allowsDirectMessages() || (nodeDB && normalized == nodeDB->getNodeNum())) {
+        return false;
+    }
+
+    const bool forcedPki = nodeDB && sendsAsPki(normalized);
+    const ChannelIndex sentChannel = (targetChannel < MAX_NUM_CHANNELS) ? targetChannel : 0;
+    // Match Router::sendLocal() + Router::perhapsEncode(): when sendText() does not force PKI,
+    // channel 0 resolves through the peer's stored node channel before PKC/channel selection.
+    ChannelIndex effectiveChannel = sentChannel;
+    if (!forcedPki && effectiveChannel == 0 && nodeDB) {
+        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(normalized);
+        if (node && node->channel) {
+            effectiveChannel = node->channel;
+        }
+    }
+
+#if !(MESHTASTIC_EXCLUDE_PKI)
+    bool specialNonPkiChannel = false;
+    if (!forcedPki && effectiveChannel < MAX_NUM_CHANNELS && effectiveChannel < channels.getNumChannels()) {
+        const char *chName = channels.getName(effectiveChannel);
+        specialNonPkiChannel = strcasecmp(chName, Channels::serialChannel) == 0 || strcasecmp(chName, Channels::gpioChannel) == 0;
+    }
+
+    const bool routerUsesPkc =
+#if ARCH_PORTDUINO
+        !portduino_config.force_simradio &&
+#endif
+        !owner.is_licensed && config.security.private_key.size == 32 && !specialNonPkiChannel;
+
+    if (routerUsesPkc) {
+        meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
+        return nodeDB && nodeDB->copyPublicKey(normalized, destKey);
+    }
+#endif
+
+    // Non-PKI path (Ham mode, missing local private key, MESHTASTIC_EXCLUDE_PKI, force_simradio, or serial/gpio
+    // channel): Router::perhapsEncode() rejects any packet with p->pki_encrypted == true (PKI_FAILED).
+    if (forcedPki) {
+        return false;
+    }
+
+    return targetChannel < MAX_NUM_CHANNELS && isEnabledChannel(effectiveChannel);
+}
+
+void CannedMessageModule::resendText(NodeNum targetDest, ChannelIndex targetChannel, const char *message, uint32_t sourceSeq)
+{
+    if (!message || !*message || isSendingOrDisabled()) {
+        return;
+    }
+
+    const NodeNum normalized = (targetDest == 0) ? NODENUM_BROADCAST : targetDest;
+    if (refusesDirectMessage(normalized)) {
+        pendingDmRefusal = true;
+        setIntervalFromNow(0);
+        return;
+    }
+
+    if (!canResendTo(normalized, targetChannel)) {
+        return;
+    }
+
+    size_t len = strnlen(message, MAX_MESSAGE_SIZE - 1);
+    // Strip any incomplete or RFC 3629-invalid trailing UTF-8 sequence even when message is already
+    // NUL-terminated at MAX_MESSAGE_SIZE - 1 (e.g. a clipped history record), keeping valid codepoints.
+    size_t i = len;
+    while (i > 0 && (static_cast<unsigned char>(message[i - 1]) & 0xC0) == 0x80) {
+        --i;
+    }
+    if (i == 0) {
+        len = 0;
+    } else {
+        const size_t leadIdx = i - 1;
+        const unsigned char lead = static_cast<unsigned char>(message[leadIdx]);
+        size_t expectedLen = 0;
+        if (lead <= 0x7F) {
+            expectedLen = 1;
+        } else if (lead >= 0xC2 && lead <= 0xDF) {
+            expectedLen = 2;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            expectedLen = 3;
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            expectedLen = 4;
+        }
+        const size_t actualLen = len - leadIdx;
+        bool validSuffix = (expectedLen > 0 && actualLen >= expectedLen);
+        if (validSuffix && expectedLen >= 3) {
+            const unsigned char b1 = static_cast<unsigned char>(message[leadIdx + 1]);
+            if ((lead == 0xE0 && b1 < 0xA0) || (lead == 0xED && b1 > 0x9F) || (lead == 0xF0 && b1 < 0x90) ||
+                (lead == 0xF4 && b1 > 0x8F)) {
+                validSuffix = false;
+            }
+        }
+        if (!validSuffix) {
+            len = leadIdx;
+        } else if (actualLen > expectedLen) {
+            len = leadIdx + expectedLen;
+        }
+    }
+    if (len == 0) {
+        return;
+    }
+
+    this->pendingResendDest = normalized;
+    this->pendingResendChannel = (targetChannel < MAX_NUM_CHANNELS) ? targetChannel : 0;
+    this->pendingResendSourceSeq = sourceSeq;
+    this->pendingResendText.assign(message, len);
+    this->pendingResend = true;
+    // Defer to the next cooperative runOnce() tick so NotificationRenderer::resetBanner() unwinds first.
+    this->setIntervalFromNow(0);
+}
+
+bool CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const char *message, bool wantReplies)
 {
     if (refusesDirectMessage(dest)) {
-        if (screen)
+        if (screen && canShowTransientBanner())
             screen->showSimpleBanner(NO_DMS_BANNER, 2000);
-        return;
+        return false;
     }
 
     lastDest = dest;
@@ -1175,7 +1334,7 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
 
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
-        return;
+        return false;
     p->to = dest;
     p->channel = channel;
     p->want_ack = true;
@@ -1194,7 +1353,7 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
     if (AtakPluginModule::sendsTextAsGeoChat()) {
         if (!AtakPluginModule::setGeoChatPayload(p, message, textLen, &textLen)) {
             packetPool.release(p);
-            return;
+            return false;
         }
     } else
 #endif
@@ -1212,19 +1371,26 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
         }
     }
 
-    // Track this packet’s request ID for matching ACKs. Only now: a failed build above must leave
-    // the previous packet's ACK context whole.
+    // Send to mesh before updating ACK tracking so a synchronous Router::abortSendAndNak()
+    // cannot hit handleReceived() with the new packet ID while lastSentMessageSeq still points
+    // to a previous message. Only ERRNO_OK / ERRNO_SHOULD_RELEASE mean the router accepted p.
+    const PacketId sentPacketId = p->id;
+    const ErrorCode sendResult = service->sendToMesh(p, RX_SRC_LOCAL, true);
+    if (sendResult != ERRNO_OK && sendResult != ERRNO_SHOULD_RELEASE) {
+        if (screen && canShowTransientBanner()) {
+            screen->showSimpleBanner("Send failed", 2000);
+        }
+        return false;
+    }
+
+    // Track this packet's request ID for matching ACKs. Only now: a failed build or send above
+    // must leave the previous packet's ACK context whole.
     this->lastSentNode = dest;
     this->incoming = dest;
-    this->lastRequestId = p->id;
+    this->lastRequestId = sentPacketId;
 
-    this->waitingForAck = true;
-
-    // Send to mesh (PKI-encrypted if conditions above matched)
-    service->sendToMesh(p, RX_SRC_LOCAL, true);
-
-    // Show banner immediately
-    if (screen) {
+    // Show banner immediately unless an interactive overlay (e.g. menu, keyboard, BLE pairing PIN) owns the screen
+    if (screen && canShowTransientBanner()) {
         graphics::BannerOverlayOptions opts;
         opts.message = "Sending...";
         opts.durationMs = 2000;
@@ -1263,8 +1429,11 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
         }
     }
     sm.ackStatus = AckStatus::NONE;
+    sm.requestId = sentPacketId;
 
     messageStore.addLiveMessage(std::move(sm));
+    this->waitingForAck = messageStore.hasAwaitingAck();
+    this->resendCompletionPending = false;
 
     // Auto-switch thread view on outgoing message
     if (sm.type == MessageType::BROADCAST) {
@@ -1282,13 +1451,14 @@ void CannedMessageModule::sendText(NodeNum dest, ChannelIndex channel, const cha
     UIFrameEvent e;
     e.action = UIFrameEvent::Action::SWITCH_TO_TEXTMESSAGE;
     notifyObservers(&e);
+    return true;
 }
 
 int32_t CannedMessageModule::runOnce()
 {
     if (this->pendingDmRefusal) {
         this->pendingDmRefusal = false;
-        if (screen)
+        if (screen && canShowTransientBanner())
             screen->showSimpleBanner(NO_DMS_BANNER, 2000);
     }
 
@@ -1298,6 +1468,33 @@ int32_t CannedMessageModule::runOnce()
         this->pendingOskLaunch = false;
         if (showOnScreenKeyboard())
             return INT32_MAX; // the text input callback drives everything from here
+    }
+
+    if (this->pendingResend) {
+        this->pendingResend = false;
+        const NodeNum resendDest = this->pendingResendDest;
+        const ChannelIndex resendChannel = this->pendingResendChannel;
+        const uint32_t resendSourceSeq = this->pendingResendSourceSeq;
+        this->pendingResendSourceSeq = 0;
+        std::string resendBody;
+        resendBody.swap(this->pendingResendText);
+        if (this->runState != CANNED_MESSAGE_RUN_STATE_DISABLED && !resendBody.empty()) {
+            if (resendSourceSeq != 0) {
+                const StoredMessage *source = messageStore.findBySeq(resendSourceSeq);
+                if (!source || (source->ackStatus != AckStatus::NACKED && source->ackStatus != AckStatus::TIMEOUT)) {
+                    return INT32_MAX;
+                }
+            }
+            if (sendText(resendDest, resendChannel, resendBody.c_str(), true)) {
+                // Clear sendText()'s wantReplies payload so the 2s completion tick transitions
+                // straight to INACTIVE without emitting REGENERATE_FRAMESET or clearing a retained draft.
+                this->payload = 0;
+                this->currentMessageIndex = -1;
+                this->resendCompletionPending = true;
+                return 2000;
+            }
+        }
+        return INT32_MAX;
     }
 
     if (this->runState == CANNED_MESSAGE_RUN_STATE_DESTINATION_SELECTION && needsUpdate) {
@@ -1326,13 +1523,18 @@ int32_t CannedMessageModule::runOnce()
         // Virtual keyboard message sending case - text was not empty
         if (this->freetext.length() > 0) {
             LOG_INFO("Delayed vkbd send: '%s'", this->freetext.c_str());
-            sendText(this->dest, this->channel, this->freetext.c_str(), true);
-
-            // Clean up virtual keyboard after sending
+            // Clean up virtual keyboard before sending so sendText()'s "Sending..." or "Send failed" banner stays visible
             if (graphics::NotificationRenderer::virtualKeyboard) {
                 LOG_INFO("Vkbd cleanup after send");
                 graphics::OnScreenKeyboardModule::instance().stop(false);
                 graphics::NotificationRenderer::resetBanner();
+            }
+
+            if (!sendText(this->dest, this->channel, this->freetext.c_str(), true)) {
+                // Keep the user's draft in freetext and leave the failure banner visible
+                this->payload = 0;
+                this->updateState(CANNED_MESSAGE_RUN_STATE_INACTIVE);
+                return INT32_MAX;
             }
 
             // Clear payload to indicate virtual keyboard processing is complete
@@ -1365,12 +1567,15 @@ int32_t CannedMessageModule::runOnce()
         this->cursor = 0;
         this->notifyObservers(&e);
     }
-    // Handle SENDING_ACTIVE state transition after virtual keyboard message
+    // Handle SENDING_ACTIVE state transition after virtual keyboard or historical resend
     else if (this->runState == CANNED_MESSAGE_RUN_STATE_SENDING_ACTIVE && this->payload == 0) {
         this->updateState(CANNED_MESSAGE_RUN_STATE_INACTIVE);
         this->currentMessageIndex = -1;
-        this->freetext = "";
-        this->cursor = 0;
+        if (!this->resendCompletionPending) {
+            this->freetext = "";
+            this->cursor = 0;
+        }
+        this->resendCompletionPending = false;
         return INT32_MAX;
     } else if (((this->runState == CANNED_MESSAGE_RUN_STATE_ACTIVE) || (this->runState == CANNED_MESSAGE_RUN_STATE_FREETEXT)) &&
                !Throttle::isWithinTimespanMs(this->lastTouchMillis, INACTIVATE_AFTER_MS)) {
@@ -1396,7 +1601,13 @@ int32_t CannedMessageModule::runOnce()
             this->updateState(CANNED_MESSAGE_RUN_STATE_INACTIVE);
         } else if (this->payload == CANNED_MESSAGE_RUN_STATE_FREETEXT) {
             if (this->freetext.length() > 0) {
-                sendText(this->dest, this->channel, this->freetext.c_str(), true);
+                if (!sendText(this->dest, this->channel, this->freetext.c_str(), true)) {
+                    // Keep the user's draft in freetext and leave the failure banner visible; clear payload
+                    // so FREETEXT does not interpret CANNED_MESSAGE_RUN_STATE_FREETEXT (9) as INPUT_BROKER_MSG_TAB.
+                    this->payload = 0;
+                    this->updateState(CANNED_MESSAGE_RUN_STATE_FREETEXT, true);
+                    return INT32_MAX;
+                }
 
                 // Clean up state but *don’t* deactivate yet
                 this->currentMessageIndex = -1;
@@ -1825,6 +2036,9 @@ void CannedMessageModule::drawEnterIcon(OLEDDisplay *display, int x, int y, floa
 // This prevents the left & right keys being used for nav. between screen frames during text entry.
 bool CannedMessageModule::interceptingKeyboardInput()
 {
+    if (pendingResend) {
+        return true;
+    }
     switch (runState) {
     case CANNED_MESSAGE_RUN_STATE_DISABLED:
     case CANNED_MESSAGE_RUN_STATE_INACTIVE:
@@ -2318,76 +2532,78 @@ static const char *getSignalGrade(float snr, int32_t rssi, float snrLimit, int &
     }
 }
 
+bool CannedMessageModule::hasTrackedAckInterest() const
+{
+    return messageStore.hasTrackedAckInterest();
+}
+
 ProcessMessage CannedMessageModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
-    // Only process routing ACK/NACK packets that are responses to our own outbound
-    if (mp.decoded.portnum == meshtastic_PortNum_ROUTING_APP && waitingForAck && mp.to == nodeDB->getNodeNum() &&
-        mp.decoded.request_id == this->lastRequestId) // only ACKs for our last sent packet
-    {
-        if (mp.decoded.request_id != 0) {
-            // Decode the routing response
+    // Only process routing ACK/NACK packets that are responses to our tracked outbound sends in MessageStore
+    if (mp.decoded.portnum == meshtastic_PortNum_ROUTING_APP && mp.to == nodeDB->getNodeNum() && mp.decoded.request_id != 0) {
+        const StoredMessage *trackedMsg = messageStore.findTrackedByRequestId(mp.decoded.request_id);
+        if (trackedMsg) {
+            // Decode the routing response and require an explicit error_reason variant
             meshtastic_Routing decoded = meshtastic_Routing_init_default;
-            pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, meshtastic_Routing_fields, &decoded);
+            if (!pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, meshtastic_Routing_fields, &decoded) ||
+                decoded.which_variant != meshtastic_Routing_error_reason_tag) {
+                return ProcessMessage::CONTINUE;
+            }
 
-            // Determine ACK/NACK status
-            bool isAck = (decoded.error_reason == meshtastic_Routing_Error_NONE);
-            bool isFromDest = (mp.from == this->lastSentNode);
-            bool wasBroadcast = (this->lastSentNode == NODENUM_BROADCAST);
+            // Copy row metadata before mutating MessageStore
+            const uint32_t trackedSeq = trackedMsg->seq;
+            const NodeNum trackedDest = trackedMsg->dest;
+            const ChannelIndex trackedChannel = trackedMsg->channelIndex;
+            const bool awaitingResult = (trackedMsg->ackStatus == AckStatus::NONE || trackedMsg->ackStatus == AckStatus::RELAYED);
+
+            // Determine ACK/NACK status against the matched send's original destination & channel
+            const bool isAck = (decoded.error_reason == meshtastic_Routing_Error_NONE);
+            const bool wasBroadcast = (trackedDest == NODENUM_BROADCAST);
+            const bool isFromDest = (mp.from == trackedDest);
+
+            // A late valid delivery ACK after an earlier NAK retires that exact failed row without
+            // disturbing a newer active send's UI banner or ACK state.
+            if (!awaitingResult) {
+                if (isAck && (wasBroadcast || isFromDest)) {
+                    messageStore.updateAckStatusBySeq(trackedSeq, AckStatus::ACKED);
+                }
+                return ProcessMessage::CONTINUE;
+            }
 
             // Identify the responding node
-            if (wasBroadcast && mp.from != nodeDB->getNodeNum()) {
-                this->incoming = mp.from; // relayed by another node
-            } else {
-                this->incoming = this->lastSentNode; // direct reply
-            }
+            const NodeNum bannerNode = (wasBroadcast && mp.from != nodeDB->getNodeNum()) ? mp.from : trackedDest;
+            this->incoming = bannerNode;
 
-            // Final ACK/NACK logic
-            if (wasBroadcast) {
-                // Any ACK counts for broadcast
-                this->ack = isAck;
-                waitingForAck = false;
-            } else if (isFromDest) {
-                // Only ACK from destination counts as final
-                this->ack = isAck;
-                waitingForAck = false;
+            // Final ACK/NACK logic for this tracked send
+            AckStatus newStatus = AckStatus::NACKED;
+            if ((wasBroadcast || isFromDest) && isAck) {
+                this->ack = true;
+                newStatus = AckStatus::ACKED;
             } else if (isAck) {
-                // A relay ACK is not a delivery, so stay in waitingForAck. Clearing it here makes the
-                // guard at the top reject the destination's own ACK and this stays RELAYED for good.
+                // A relay ACK is not a delivery, so stay awaitingResult for the destination's final ACK/NACK.
                 this->ack = false;
+                newStatus = AckStatus::RELAYED;
             } else {
-                // Explicit failure
+                // Explicit failure: keep requestId on the row so a late valid delivery ACK can still retire it.
                 this->ack = false;
-                waitingForAck = false;
+                newStatus = AckStatus::NACKED;
             }
 
-            // Update last sent StoredMessage with ACK/NACK/RELAYED result
-            if (!messageStore.getMessages().empty()) {
-                StoredMessage &last = const_cast<StoredMessage &>(messageStore.getMessages().back());
-                if (last.sender == nodeDB->getNodeNum()) { // only update our own messages
-                    if (wasBroadcast && isAck) {
-                        last.ackStatus = AckStatus::ACKED;
-                    } else if (isFromDest && isAck) {
-                        last.ackStatus = AckStatus::ACKED;
-                    } else if (!isFromDest && isAck) {
-                        last.ackStatus = AckStatus::RELAYED;
-                    } else {
-                        last.ackStatus = AckStatus::NACKED;
-                    }
-                }
-            }
+            messageStore.updateAckStatusBySeq(trackedSeq, newStatus);
+            this->waitingForAck = messageStore.hasAwaitingAck();
 
             // Capture radio metrics
             this->lastRxRssi = mp.rx_rssi;
             this->lastRxSnr = mp.rx_snr;
 
-            // Show overlay banner
-            if (screen) {
+            // Show overlay banner using the matched send's destination & channel, without replacing an open menu/picker/keyboard
+            if (screen && canShowTransientBanner()) {
                 auto *display = screen->getDisplayDevice();
                 graphics::BannerOverlayOptions opts;
                 static char buf[128];
 
-                const char *channelName = channels.getName(this->channel);
-                const char *src = getNodeName(this->incoming);
+                const char *channelName = channels.getName(trackedChannel);
+                const char *src = getNodeName(bannerNode);
                 char nodeName[48];
                 strncpy(nodeName, src, sizeof(nodeName) - 1);
                 nodeName[sizeof(nodeName) - 1] = '\0';
@@ -2411,7 +2627,7 @@ ProcessMessage CannedMessageModule::handleReceived(const meshtastic_MeshPacket &
                 const char *qualityLabel = getSignalGrade(this->lastRxSnr, this->lastRxRssi, snrLimit, bars);
 
                 if (this->ack) {
-                    if (this->lastSentNode == NODENUM_BROADCAST) {
+                    if (wasBroadcast) {
                         snprintf(buf, sizeof(buf), "Message sent to\n#%s\n\nSignal: %s",
                                  (channelName && channelName[0]) ? channelName : "unknown", qualityLabel);
                     } else {
@@ -2423,7 +2639,7 @@ ProcessMessage CannedMessageModule::handleReceived(const meshtastic_MeshPacket &
                     snprintf(buf, sizeof(buf), "DM Relayed\n(Status Unknown)\n%s\n\nSignal: %s",
                              nodeName[0] ? nodeName : "unknown", qualityLabel);
                 } else {
-                    if (this->lastSentNode == NODENUM_BROADCAST) {
+                    if (wasBroadcast) {
                         snprintf(buf, sizeof(buf), "Message failed to\n#%s",
                                  (channelName && channelName[0]) ? channelName : "unknown");
                     } else {
