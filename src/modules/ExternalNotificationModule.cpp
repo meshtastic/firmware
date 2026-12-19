@@ -474,11 +474,12 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
             // Alert GPIO Buzzer when receiving a bell = alertBellBuzzer: true
             // Alert GPIO Buzzer when receiving a message = alertMessageBuzzer: true
             // If you are already buzzing, keep going
-            buzzerShouldAlert =
-                buzzerShouldAlert || (canBuzz() && ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
-                                                    (moduleConfig.external_notification.alert_message_buzzer && !is_muted)));
+            const bool buzzerPacketShouldAlert =
+                canBuzz() && ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
+                              (moduleConfig.external_notification.alert_message_buzzer && !is_muted));
+            buzzerShouldAlert = buzzerShouldAlert || buzzerPacketShouldAlert;
 
-            if (genericShouldAlert || vibraShouldAlert || buzzerShouldAlert) {
+            if (genericShouldAlert || vibraShouldAlert || buzzerPacketShouldAlert) {
                 armNagCycle();
             }
 
@@ -495,7 +496,7 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
                 triggerVibraOutput();
             }
 
-            if (buzzerShouldAlert) {
+            if (buzzerPacketShouldAlert) {
                 LOG_INFO("externalNotificationModule - Buzzer alert");
                 if (buzzerModeIsDirectOnly && !isDmToUs && !containsBell) {
                     LOG_INFO("Buzzer suppressed: mode DIRECT_MSG_ONLY");
