@@ -2121,6 +2121,18 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     LOG_DEBUG("Admin request sent to 0x%08x, expect response", p.to);
 }
 
+// Slots with the same hash, mode and key decode the same frames, and perhapsDecode reports the lowest of them.
+static bool sameChannelKey(ChannelIndex a, ChannelIndex b)
+{
+    if (a == b)
+        return true;
+    if (a >= channels.getNumChannels() || b >= channels.getNumChannels() || channels.getHash(a) != channels.getHash(b) ||
+        channels.isAEADEnabled(a) != channels.isAEADEnabled(b))
+        return false;
+    const CryptoKey ka = channels.getKey(a), kb = channels.getKey(b);
+    return ka.length >= 0 && ka.length == kb.length && memcmp(ka.bytes, kb.bytes, ka.length) == 0;
+}
+
 bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag)
 {
     // Scan every entry: several requests for the same variant may differ only in pinning, and an
@@ -2141,7 +2153,7 @@ bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t
         if (o.keyValid && (!mp.pki_encrypted || mp.public_key.size != 32 || memcmp(mp.public_key.bytes, o.key, 32) != 0))
             continue;
         // Any other request went out under a channel key, so only a holder of that key may answer it
-        if (!o.keyValid && (mp.pki_encrypted || mp.channel != o.channel))
+        if (!o.keyValid && (mp.pki_encrypted || !sameChannelKey(mp.channel, o.channel)))
             continue;
         // remote_hardware is the only module config that mutates state (the pin table), so require
         // it to answer a request for that exact subtype, not just any get_module_config_request.

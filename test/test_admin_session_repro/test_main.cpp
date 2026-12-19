@@ -2,8 +2,8 @@
 // (ndoo's "Admin message without session_key!" report), plus the remote-vs-local redaction of
 // secret material in admin GET responses, plus the request/response pairing that decides which
 // admin responses are accepted at all (a request without a pinned key binds its response to the
-// channel the request went out on), plus the PKC marking of replies to PKC admin requests, plus the
-// origin check on local (from == 0) admin.
+// channel the request went out on, or a slot with the same hash and key), plus the PKC marking of replies to PKC admin requests,
+// plus the origin check on local (from == 0) admin.
 //
 // Drives the REAL incoming-admin path (AdminModule::handleReceivedProtobuf) with a remote
 // (from != 0) PKC-authorized set_owner, exercising the exact checkPassKey/setPassKey gate.
@@ -179,6 +179,7 @@ void setUp(void)
     owner = meshtastic_User_init_zero;
     strncpy(owner.long_name, "Original", sizeof(owner.long_name) - 1);
 
+    channelFile = meshtastic_ChannelFile_init_zero; // initDefaults() keeps any secondary a test configured
     channels.initDefaults();
     channels.onConfigChanged();
 }
@@ -662,6 +663,55 @@ void test_unpinned_request_binds_the_destination_learned_channel(void)
     TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
 }
 
+static void setSecondaryChannel(ChannelIndex index, const char *name, const uint8_t (&psk)[16])
+{
+    meshtastic_Channel c = meshtastic_Channel_init_zero;
+    c.index = index;
+    c.role = meshtastic_Channel_Role_SECONDARY;
+    c.has_settings = true;
+    strncpy(c.settings.name, name, sizeof(c.settings.name) - 1);
+    c.settings.psk.size = sizeof(psk);
+    memcpy(c.settings.psk.bytes, psk, sizeof(psk));
+    channels.setChannel(c);
+}
+
+// Two enabled slots with the same name and key decode the same frames, and perhapsDecode attributes a
+// frame to the lowest of them, so the genuine response to a request sent on slot 2 arrives as slot 1.
+// Requiring the exact index dropped it. The binding is to the key, so an equivalent slot must answer,
+// but a slot that only shares the 1-byte hash must not: anyone can pick a key that collides with it.
+// Regression guarded: the exact-index comparison back (the slot-1 response rejected), or a hash-only
+// comparison (the slot-3 response, same hash and different key, accepted).
+void test_unpinned_response_on_an_equivalent_channel_slot_is_accepted(void)
+{
+    const uint8_t key[16] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+    uint8_t collidingKey[16];
+    memcpy(collidingKey, key, sizeof(key));
+    collidingKey[0] = key[1]; // two bytes swapped: the same XOR hash, a different key
+    collidingKey[1] = key[0];
+    setSecondaryChannel(1, "ops", key);
+    setSecondaryChannel(2, "ops", key);
+    setSecondaryChannel(3, "ops", collidingKey);
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL_INT16(channels.getHash(1), channels.getHash(2));
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(channels.getHash(1), channels.getHash(3), "slot 3 must collide on the hash alone");
+
+    meshtastic_MeshPacket request = makeOutgoingModuleConfigRequest(STRANGER_NODE);
+    request.channel = 2; // sent explicitly on slot 2
+    admin->noteOutgoingAdminRequest(request);
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.channel = 3;
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "a slot sharing only the hash must not answer the request");
+    mp.channel = 0;
+    TEST_ASSERT_FALSE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+
+    mp.channel = 1;
+    TEST_ASSERT_TRUE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                             "a slot with the same key and hash decodes the same reply and must answer it");
+}
+
 // The reply to an authorized remote admin request that arrived over PKC must be marked pki_encrypted.
 // Unmarked, it is an ordinary DM: perhapsEncode may send it under a channel key, on the channel the
 // requester was last heard on, and anyone holding that key reads the reply (here the security config).
@@ -874,6 +924,7 @@ void setup()
     RUN_TEST(test_unpinned_response_must_use_the_request_channel);
     RUN_TEST(test_unpinned_response_over_pkc_is_rejected);
     RUN_TEST(test_unpinned_request_binds_the_destination_learned_channel);
+    RUN_TEST(test_unpinned_response_on_an_equivalent_channel_slot_is_accepted);
     RUN_TEST(test_pkc_admin_request_reply_is_marked_pki);
     RUN_TEST(test_response_is_consumed_no_replay);
     RUN_TEST(test_outgoing_setter_does_not_admit_responses);
