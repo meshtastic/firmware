@@ -2323,6 +2323,55 @@ static void usePresetLongFast()
     owner.is_licensed = false;
 }
 
+// handleSetChannel() and NodeDB::forgetChannelProof(): a node's stored channel counts as proof that it holds
+// that slot's key only while the slot is unchanged. StoreForwardModule::replayChannelFor() replays a slot's
+// broadcasts to a PKI history request from a node proven on it, so without the reset a node that held the old
+// key keeps getting the history of a slot rekeyed to shut it out. A secondary without a PSK uses the primary's
+// key, so rekeying the primary moves it too. Saving a slot unchanged must keep every proof. The cleared proof is
+// saved with the channels: the node database alone is written up to a minute later, so a hard reset in between
+// would load the new key beside the old proof.
+static void provenOn(NodeNum num, uint8_t channel)
+{
+    meshtastic_NodeInfoLite *n = nodeDB->getOrCreateMeshNode(num);
+    n->channel = channel;
+    // Favorite: this suite's NodeDB is full, and the next new node would evict a never-heard one.
+    n->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK | NODEINFO_BITFIELD_IS_FAVORITE_MASK;
+}
+
+static bool proven(NodeNum num)
+{
+    return nodeInfoLiteChannelProven(nodeDB->getMeshNode(num));
+}
+
+static void test_set_channel_change_forgets_the_slots_channel_proof()
+{
+    usePresetLongFast();
+    channels.initDefaults(); // every slot present, so each is compared
+    static const uint8_t OTHER_KEY[] = {0x43, 0x18};
+    constexpr NodeNum ON_PRIMARY = 0x0A0A0A0A, ON_TEAM = 0x0B0B0B0B, ON_BORROW = 0x0C0C0C0C;
+    sendSetChannel(makeChannel(0, meshtastic_Channel_Role_PRIMARY, "", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "borrow", nullptr, 0)); // the primary's key
+    provenOn(ON_PRIMARY, 0);
+    provenOn(ON_TEAM, 1);
+    provenOn(ON_BORROW, 2);
+
+    sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    TEST_ASSERT_TRUE_MESSAGE(proven(ON_TEAM), "saving a slot unchanged keeps its proof");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "no proof lost, no node database write");
+
+    sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", OTHER_KEY, sizeof(OTHER_KEY)));
+    TEST_ASSERT_FALSE_MESSAGE(proven(ON_TEAM), "a rekeyed slot's nodes must prove it again");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "the cleared proof must be saved with the new key");
+    TEST_ASSERT_TRUE_MESSAGE(proven(ON_PRIMARY), "other slots keep their proof");
+    TEST_ASSERT_TRUE(proven(ON_BORROW));
+
+    sendSetChannel(makeChannel(0, meshtastic_Channel_Role_PRIMARY, "", OTHER_KEY, sizeof(OTHER_KEY)));
+    TEST_ASSERT_FALSE(proven(ON_PRIMARY));
+    TEST_ASSERT_FALSE_MESSAGE(proven(ON_BORROW), "a secondary using the primary's key changes with it");
+}
+
 static void test_warn_singleChannel_variantName_oneSpecificMessage()
 {
     usePresetLongFast();
@@ -2942,6 +2991,7 @@ void setup()
     RUN_TEST(test_handleSetConfig_unsettingRegionKeepsPreset);
 
     // Channel-configuration warning + coalescing
+    RUN_TEST(test_set_channel_change_forgets_the_slots_channel_proof);
     RUN_TEST(test_warn_singleChannel_variantName_oneSpecificMessage);
     RUN_TEST(test_warn_singleChannel_nameAndPsk_collapsedToCatchAll);
     RUN_TEST(test_warn_cleanChannel_noMessage);
