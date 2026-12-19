@@ -748,14 +748,18 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
             if (p->xeddsa_signed) {
                 memcpy(p->public_key.bytes, senderKey.bytes, 32);
                 p->public_key.size = 32;
-                // Learn this node as a signer, so Balanced and Strict refuse its unsigned identity updates.
-                // A warm-tier key must be re-admitted before setting the signer bit; otherwise that
-                // protection is forgotten as soon as the node is evicted from the hot store.
-                if (!node)
-                    node = nodeDB->getOrCreateMeshNode(p->from);
-                if (!node)
-                    return false;
-                nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_HAS_XEDDSA_SIGNED_MASK, true);
+                // Compatible signs directed admin even when NodeInfo is unsigned. Keep the verified
+                // key for authorization without changing the sender's identity signing history.
+                const bool directedAdmin =
+                    p->decoded.portnum == meshtastic_PortNum_ADMIN_APP && p->to != 0 && !isBroadcast(p->to);
+                if (!directedAdmin) {
+                    // Re-admit a warm-tier signer before recording its identity policy.
+                    if (!node)
+                        node = nodeDB->getOrCreateMeshNode(p->from);
+                    if (!node)
+                        return false;
+                    nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_HAS_XEDDSA_SIGNED_MASK, true);
+                }
                 LOG_TRACE("Verified XEdDSA signature from 0x%08x", p->from);
             } else {
                 LOG_WARN("XEdDSA signature verify failed from 0x%08x, drop", p->from);
@@ -1251,27 +1255,32 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             // stale/garbage signature transmitted by a non-signing build would hard-fail
             // verification at every XEdDSA-enabled receiver that knows our key.
             p->decoded.xeddsa_signature.size = 0;
+            // Licensed remote admin requires a signature on both requests and replies, even in Compatible.
+            const bool licensedAdmin = owner.is_licensed && p->decoded.portnum == meshtastic_PortNum_ADMIN_APP && p->to != 0 &&
+                                       !isToUs(p) && !isBroadcast(p->to);
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
-            // Compatible never signs, and an AES-CCM channel's tag already authenticates the packet.
-            // NodeInfo and position are signed even when unicast: they are PKI-excluded, so a signature is their
-            // only authentication, and a NodeInfo carries the key a peer will use for PKI. Ham mode has no PKI, so
-            // it signs the unicasts PKI would otherwise cover; an ack carries its ack proof instead (AckProof.h).
-            // A traceroute is never signed: every hop rewrites it. Use the exact encoded size: signing then
-            // failing TOO_LARGE would break packets deliverable unsigned.
+            // Ordinary traffic follows policy. Ham mode signs unicasts in place of PKI except for acks,
+            // which carry an ack proof. Traceroutes are rewritten at every hop.
             const bool signingPolicy = config.security.packet_signature_policy !=
                                        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
             const bool hamInPlaceOfPki = owner.is_licensed && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP;
             const bool signableDestination = hamInPlaceOfPki || isBroadcast(p->to) ||
                                              p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
                                              p->decoded.portnum == meshtastic_PortNum_POSITION_APP;
-            if (signingPolicy && !channels.isAEADEnabled(p->channel) && !p->pki_encrypted && signableDestination &&
-                p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && signedDataFits(&p->decoded)) {
-                if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
+            const bool optionalSign =
+                signingPolicy && signableDestination && p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP;
+            if ((licensedAdmin || optionalSign) && !channels.isAEADEnabled(p->channel) && !p->pki_encrypted) {
+                if (!signedDataFits(&p->decoded)) {
+                    if (licensedAdmin)
+                        return meshtastic_Routing_Error_TOO_LARGE;
+                } else if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
                     p->decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
                     LOG_TRACE("XEdDSA signed packet 0x%08x", p->id);
                 }
             }
 #endif
+            if (licensedAdmin && !p->decoded.xeddsa_signature.size)
+                return meshtastic_Routing_Error_PKI_FAILED;
         }
 
         size_t numbytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p->decoded);

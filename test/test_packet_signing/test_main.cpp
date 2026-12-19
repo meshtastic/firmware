@@ -6,7 +6,7 @@
 // no production changes); later groups exercise routing order and policy helpers directly.
 //
 // The policy contract pinned here:
-//   - Compatible (the default) never signs; Balanced and Strict sign broadcasts, and NodeInfo and
+//   - Compatible signs only licensed remote admin. Balanced and Strict sign broadcasts, and NodeInfo and
 //     position even when unicast. Ham mode, which has no PKI, also signs the unicasts PKI would cover;
 //     its acks carry an ack proof instead.
 //   - A signed NodeInfo must claim the key that signed it, and that key must hash to the sender.
@@ -778,6 +778,36 @@ static meshtastic_MeshPacket makeSignedNodeInfo(NodeNum from, const uint8_t *adv
     return p;
 }
 
+// Compatible signs directed admin even when it sends unsigned NodeInfo. Balanced must still
+// accept that identity update, while preserving signer history learned from other traffic.
+void test_admin_signature_preserves_balanced_identity_policy(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED);
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    const NodeNum signer = crc32Buffer(pub, sizeof(pub));
+    mockNodeDB->addNode(signer);
+    mockNodeDB->setPublicKey(signer, pub);
+
+    for (bool priorSigner : {false, true}) {
+        if (priorSigner) {
+            auto identity = makeSignedNodeInfo(signer, pub);
+            TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&identity));
+            TEST_ASSERT_TRUE(identity.xeddsa_signed);
+        }
+        TEST_ASSERT_EQUAL(priorSigner, mockNodeDB->refusesUnsignedIdentity(signer, 0, false));
+        auto admin = makeDecoded(signer, LOCAL_NODE, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        signWithCurrentKey(&admin);
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_TRUE(admin.xeddsa_signed);
+        TEST_ASSERT_EQUAL(sizeof(pub), admin.public_key.size);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(pub, admin.public_key.bytes, sizeof(pub));
+        TEST_ASSERT_EQUAL(priorSigner, mockNodeDB->refusesUnsignedIdentity(signer, 0, false));
+    }
+}
+
 // A21: signed by the stored key, but advertising a different key -> dropped, signer not learned.
 void test_A21_signed_nodeinfo_advertising_another_key_dropped(void)
 {
@@ -1099,6 +1129,46 @@ void test_B10_licensed_oversized_unicast_remains_unsigned(void)
     TEST_ASSERT_EQUAL(0, p.decoded.xeddsa_signature.size);
 }
 
+// Compatible normally sends unsigned packets. A licensed remote admin exchange needs both
+// directions signed without opting ordinary traffic or local configuration into signing.
+void test_licensed_compatible_signs_only_remote_admin(void)
+{
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, pub);
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE);
+
+    for (bool reply : {false, true}) {
+        auto admin = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        admin.decoded.want_response = !reply;
+        admin.decoded.request_id = reply ? 42 : 0;
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_TRUE(admin.xeddsa_signed);
+        TEST_ASSERT_FALSE(admin.pki_encrypted);
+    }
+
+    auto text = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&text));
+    TEST_ASSERT_EQUAL(0, text.decoded.xeddsa_signature.size);
+    for (NodeNum dest : {LOCAL_NODE, NODENUM_BROADCAST}) {
+        auto admin = makeDecoded(LOCAL_NODE, dest, meshtastic_PortNum_ADMIN_APP, SMALL_PAYLOAD);
+        TEST_ASSERT_EQUAL(DECODE_SUCCESS, roundTrip(&admin));
+        TEST_ASSERT_EQUAL(0, admin.decoded.xeddsa_signature.size);
+    }
+}
+
+// A receiver cannot use an unsigned admin request. Report the size error to the sender instead.
+void test_licensed_remote_admin_requires_room_for_signature(void)
+{
+    owner.is_licensed = true;
+    channels.ensureLicensedOperation();
+    auto admin = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_ADMIN_APP, OVERSIZED_PAYLOAD);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_TOO_LARGE, perhapsEncode(&admin));
+}
+
 void test_B11_normal_unicast_still_uses_pki(void)
 {
     uint8_t localPub[32], localPriv[32], remotePub[32], remotePriv[32];
@@ -1276,7 +1346,7 @@ void test_B17_ack_on_a_usable_channel_stays_on_the_channel(void)
     TEST_ASSERT_FALSE_MESSAGE(ack.pki_encrypted, "a sendable ack must stay readable to relays");
 }
 
-// B18: Compatible never signs. It is the default, and a signature costs 66 bytes of airtime on
+// B18: Compatible skips signing ordinary traffic. A signature costs 66 bytes of airtime on
 // every broadcast - the overhead a crowded mesh cannot afford - for receivers that by default do
 // not require one. A signature here means Compatible started paying that cost again.
 void test_B18_compatible_does_not_sign(void)
@@ -2670,6 +2740,7 @@ void setup()
 
     printf("\n=== Group A: receive-side accept/reject ===\n");
     RUN_TEST(test_A1_valid_signature_accepted_and_learns_signer);
+    RUN_TEST(test_admin_signature_preserves_balanced_identity_policy);
     RUN_TEST(test_A2_bad_signature_dropped);
     RUN_TEST(test_A3_signed_no_pubkey_accepted_unverified);
     RUN_TEST(test_A4_balanced_accepts_unsigned_broadcast_from_signer);
@@ -2708,6 +2779,8 @@ void setup()
     RUN_TEST(test_B8_licensed_broadcast_and_unicast_are_signed);
     RUN_TEST(test_B9_licensed_unicast_never_uses_pki_encryption);
     RUN_TEST(test_B10_licensed_oversized_unicast_remains_unsigned);
+    RUN_TEST(test_licensed_compatible_signs_only_remote_admin);
+    RUN_TEST(test_licensed_remote_admin_requires_room_for_signature);
     RUN_TEST(test_B11_normal_unicast_still_uses_pki);
     RUN_TEST(test_B12_licensed_receiver_does_not_decrypt_pki);
     RUN_TEST(test_B13_licensed_port_and_destination_signing_matrix);
