@@ -23,6 +23,8 @@
 // again (including when the on period only ever saw busy-channel ticks or a direct
 // sendOurPosition() from AdminModule), and a router refusal being treated as sent. The log lines are read through
 // console->setDestination() at the info log level; sends are what the router was handed.
+//
+// Also allocReply() on a TAK tracker: it answers no position request (see the tests' own comment).
 
 #include "MeshTypes.h"
 #include "TestUtil.h"
@@ -327,6 +329,7 @@ class PositionModuleTestShim : public PositionModule
 {
   public:
     using PositionModule::runOnce;
+    bool requestIgnored() const { return ignoreRequest; }
 };
 
 class GateNodeDB : public NodeDB
@@ -702,6 +705,51 @@ static void test_trySmartBroadcast_sharingOff_isQuiet()
     TEST_ASSERT_EQUAL_UINT32(1, positionSends());
 }
 
+// allocReply() answering a position request. A TAK tracker would answer with a TAK PLI on ATAK_PLUGIN_V2, which the
+// Meshtastic clients that send position requests drop (ATAK itself never sends one), so the reply is airtime nobody
+// uses. A TAK tracker answers nothing and marks the request ignored, so MeshModule sends no NAK either. The CLIENT case
+// is the control: the same request still gets a POSITION_APP reply, so the check must not match every role.
+// Driven through replyOnPositionChannel(), which sets the reply precision from the position channel and calls the
+// same allocReply() that MeshModule calls for a want_response request.
+//
+// Regression guarded: deleting the TAK_TRACKER check sends a PLI; dropping its ignoreRequest leaves the request
+// unignored; a check that matched every role fails the CLIENT control.
+static void answerPositionRequest()
+{
+    meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
+    req.from = 0x22222222;
+    req.to = kLocalNode;
+    req.id = 0x5151;
+    req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    req.decoded.portnum = meshtastic_PortNum_POSITION_APP;
+    req.decoded.want_response = true;
+    gateModule->replyOnPositionChannel(req);
+}
+
+static void test_allocReply_takTracker_ignoresPositionRequest()
+{
+    installGateFixture();
+    setPositionSharing(true);
+    config.device.role = meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
+
+    answerPositionRequest();
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gateRouter->sentPackets.size(), "a TAK tracker answered a position request");
+    TEST_ASSERT_TRUE_MESSAGE(gateModule->requestIgnored(), "the request was not marked ignored, so MeshModule NAKs it");
+}
+
+static void test_allocReply_client_answersPositionRequest()
+{
+    installGateFixture();
+    setPositionSharing(true);
+
+    answerPositionRequest();
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, positionSends(), "a CLIENT stopped answering position requests");
+    TEST_ASSERT_EQUAL_UINT32(0x5151, gateRouter->sentPackets[0].decoded.request_id);
+    TEST_ASSERT_FALSE(gateModule->requestIgnored());
+}
+
 void setUp(void) {}
 
 void tearDown(void)
@@ -742,6 +790,8 @@ void setup()
     RUN_TEST(test_runOnce_sharingOff_skipsQuietlyAfterOneNotice);
     RUN_TEST(test_runOnce_optInAfterSkips_nextTickSendsWithReplies);
     RUN_TEST(test_runOnce_sharingOnThenOff_noticeReturnsOnce);
+    RUN_TEST(test_allocReply_takTracker_ignoresPositionRequest);
+    RUN_TEST(test_allocReply_client_answersPositionRequest);
     RUN_TEST(test_runOnce_sharingOnOnlyWhileChannelBusy_noticeStillReturns);
     RUN_TEST(test_directSendWhileSharing_reArmsNotice);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);
