@@ -1,0 +1,3 @@
+# A General section without MaxNodes: the value from config.yaml is kept.
+General:
+  MaxMessageQueue: 50

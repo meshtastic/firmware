@@ -1,0 +1,7 @@
+# config.yaml sets MaxNodes; config.d/ adds a General section that only sets MaxMessageQueue.
+# Both must survive: --output-yaml writes MaxNodes from here and MaxMessageQueue from config.d/.
+General:
+  ConfigDirectory: config.d/
+  MaxNodes: 500
+Lora:
+  Module: sim

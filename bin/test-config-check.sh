@@ -671,6 +671,11 @@ assert "rfswitch tables across files: last one wins" 0 rfswitch-last-wins/config
 assert "a later rfswitch table replaces the earlier one" 0 rfswitch-replace/config.yaml yaml \
 	"pins: [DIO5, DIO6]" \
 	"MODE_RX: [LOW, LOW]"
+# A config.d file with a General section keeps the General keys it does not name.
+assert "General keys survive a later file that omits them" 0 general-append/config.yaml yaml \
+	"MaxNodes: 500" \
+	"MaxMessageQueue: 50" \
+	"ConfigDirectory: config.d/"
 
 echo
 echo "Peripheral sections:"
