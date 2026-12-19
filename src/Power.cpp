@@ -313,6 +313,43 @@ class HasBatteryLevel
 };
 #endif
 
+#ifdef HAS_STC8_BATTERY
+/**
+ * Battery level reported by the STC8H1Kxx companion MCU on the CrowPanel
+ * Advanced P4 (5"). The STC8 measures the pack with its own ADC and serves
+ * voltage (mV), state of charge (%) and charge state from sequential I2C
+ * registers (slave 0x2F on Wire1). See the Waveshare bsp_stc8h1kxx demo for
+ * the protocol. Values are cached by runOnce(); the getters read the cache.
+ */
+class Stc8BatteryLevel : public HasBatteryLevel
+{
+  public:
+    /**
+     * Pull the latest battery info from the STC8 into the cache. Returns
+     * false on I2C failure, in which case the previous values are kept.
+     */
+    bool runOnce() { return stc8_battery_info_get(&info); }
+
+    virtual int getBatteryPercent() override { return info.bat_level; }
+
+    virtual uint16_t getBattVoltage() override { return info.bat_voltage; }
+
+    virtual bool isBatteryConnect() override { return info.bat_voltage > 0; }
+
+    virtual bool isVbusIn() override { return info.bat_state != STC8_BAT_CHARGE_NO_CHARGE; }
+
+    virtual bool isCharging() override
+    {
+        return info.bat_state == STC8_BAT_CHARGE_CHARGING || info.bat_state == STC8_BAT_CHARGE_FULLY_CHARGED;
+    }
+
+  private:
+    Stc8BatteryInfo info = {};
+};
+
+Stc8BatteryLevel stc8BatteryLevel;
+#endif
+
 bool pmu_irq = false;
 
 Power *power;
@@ -1010,6 +1047,8 @@ bool Power::setup()
 #endif
     } else if (powerBankInit()) {
         found = true;
+    } else if (stc8BatteryInit()) {
+        found = true;
     } else if (analogInit()) {
         found = true;
     } else {
@@ -1184,6 +1223,11 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
 // TODO(girts): move this and other axp stuff to power.h/power.cpp.
 void Power::readPowerStatus()
 {
+#ifdef HAS_STC8_BATTERY
+    // Refresh the cached STC8 battery info before consuming it; adopt the STC8 if its boot probe failed
+    if (stc8BatteryLevel.runOnce() && (!batteryLevel || batteryLevel == &analogLevel))
+        batteryLevel = &stc8BatteryLevel;
+#endif
     int32_t batteryVoltageMv = -1; // Assume unknown
     int8_t batteryChargePercent = -1;
     OptionalBool usbPowered = OptUnknown;
@@ -2461,6 +2505,29 @@ bool Power::serialBatteryInit()
  * If this device has no serial battery level sensor, don't try to use it.
  */
 bool Power::serialBatteryInit()
+{
+    return false;
+}
+#endif
+
+#ifdef HAS_STC8_BATTERY
+/**
+ * Init the STC8H1Kxx companion-MCU battery monitor
+ */
+bool Power::stc8BatteryInit()
+{
+    bool result = stc8BatteryLevel.runOnce();
+    LOG_DEBUG("Power::stc8BatteryInit STC8 battery monitor is %s", result ? "ready" : "not ready yet");
+    if (!result)
+        return false;
+    batteryLevel = &stc8BatteryLevel;
+    return true;
+}
+#else
+/**
+ * If this device has no STC8 battery monitor, don't try to use it.
+ */
+bool Power::stc8BatteryInit()
 {
     return false;
 }

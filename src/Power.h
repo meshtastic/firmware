@@ -136,6 +136,8 @@ class Power : public concurrency::OSThread
     bool meshSolarInit();
     /// Setup a serial battery sensor
     bool serialBatteryInit();
+    /// Setup the STC8H1Kxx companion-MCU battery monitor (CrowPanel Advanced P4)
+    bool stc8BatteryInit();
     /// Setup a power-bank controller as the battery source
     bool powerBankInit();
 #ifdef HAS_ADS1115
