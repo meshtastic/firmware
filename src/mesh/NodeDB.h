@@ -366,6 +366,16 @@ class NodeDB
     bool saveToDisk(int saveWhat = SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                    SEGMENT_NODEDATABASE);
 
+    /// Format the filesystem and write every segment back from RAM, for a filesystem that can no longer be written.
+    /// Records FLASH_CORRUPTION_RECOVERABLE if the segments land again, FLASH_CORRUPTION_UNRECOVERABLE if not.
+    /// @return true if every segment was saved again
+    bool formatAndResave();
+
+    /// Why formatAndResave() would not format now. LOW_POWER, FILE_TRANSFER and SETTINGS_LOADING clear on their own;
+    /// CONFIG_UNDECODED lasts the boot, RECENT_FORMAT the format backoff.
+    enum class FormatBlock : uint8_t { NONE, LOW_POWER, FILE_TRANSFER, SETTINGS_LOADING, CONFIG_UNDECODED, RECENT_FORMAT };
+    FormatBlock formatBlock() const;
+
     /// Write node changes that were deferred, at most once a minute. Called from the main loop.
     void saveNodeDatabaseIfDirty();
 
@@ -840,6 +850,10 @@ class NodeDB
     /// write to flash
     /// @return true if the save was successful
     bool saveToDiskNoRetry(int saveWhat);
+
+    /// Set once the constructor's loadFromDisk() returns. Before that, a resave would write defaults over segments
+    /// still on flash, so formatAndResave() waits.
+    bool settingsLoaded = false;
 
     bool saveChannelsToDisk();
     bool saveDeviceStateToDisk();
