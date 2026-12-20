@@ -304,12 +304,14 @@ bool SENXXSensor::idle(bool checkState)
     // starting the measure mode
 
     if (checkState) {
-        // If the stabilisation period is not passed for a model with a VOC sensor, don't go to idle
-        if (hasVOC) {
+        // SEN6X has no RHT/Gas-only mode: in one-shot it stops after each read and its VOC algorithm restarts every
+        // time, so the state never converges and is not worth keeping (the accepted cost of one-shot on a SEN6X)
+        if (hasVOC && !(isSen6xFamily() && oneShotMode)) {
             // Get VOC state before going to idle mode
             vocValid = false;
             if (vocStateFromSensor()) {
                 vocValid = vocStateValid();
+                LOG_DEBUG("%s: VOC state read to save (valid %d)", sensorName, vocValid);
                 // Check if we have time, and store it
                 uint32_t now; // If time is RTCQualityNone, it will return zero
                 now = getValidTime(RTCQuality::RTCQualityDevice);
@@ -317,10 +319,6 @@ bool SENXXSensor::idle(bool checkState)
                 if (now) {
                     vocTime = now;
                 }
-            }
-
-            if (!(vocStateStable() && vocValid)) {
-                return true;
             }
         }
         // Save state and prefs (on all models)
@@ -334,10 +332,6 @@ bool SENXXSensor::idle(bool checkState)
     // SEN6X has no low-power "RHT/Gas only" mode - it must always fully stop.
     // Within SEN5X, models without gas sensing (SEN50) also fully stop; SEN54/SEN55
     // instead switch to the RHT/Gas-only mode to keep the VOC engine warm.
-    // TODO - Decide if for variants with VOC/NOx sensor, the device will be kept on to avoid messing
-    // up with the engine. In principle, since we are giving the VOC state, the algorithm should work fine,
-    // however, from tests, we don't see the same.
-    // Recommendation: if it has VOC / NOx, suggest NOT to use oneShot mode
     if (isSen6xFamily() || !hasVOC) {
         if (!sendCommand(SENXX_STOP_MEASUREMENT)) {
             LOG_ERROR("%s: Error stopping measurement", sensorName);
@@ -442,6 +436,7 @@ bool SENXXSensor::loadState()
     spiLock->lock();
     auto file = FSCom.open(senXXStateFileName, FILE_O_READ);
     bool okay = false;
+    stateFilePresent = file || FSCom.exists(senXXStateFileName);
     if (file) {
         bool decoded;
         uint32_t lastCleaningTime = 0;
@@ -606,8 +601,8 @@ void SENXXSensor::reconcileTimeDependentState(uint32_t now)
         saveState();
     }
 
-    // Restore the saved VOC state only if it is valid and recent
-    if (hasVOC && vocValid && vocStateRecent(now)) {
+    // Restore the saved VOC state only if it is valid and recent, and the gas engine was not kept running
+    if (hasVOC && !gasEngineKept && vocValid && vocStateRecent(now)) {
         vocStateToSensor();
     }
 }
@@ -654,12 +649,6 @@ uint32_t SENXXSensor::wakeUpInternal()
     return SENXX_PM_WARMUP_MS_1;
 }
 
-bool SENXXSensor::vocStateStable()
-{
-    uint32_t sinceFirstMeasureStarted = (millis() - rhtGasMeasureStarted) / 1000;
-    return sinceFirstMeasureStarted > SENXX_VOC_STATE_WARMUP_S;
-}
-
 bool SENXXSensor::startCleaning()
 {
     // Note: we only should enter here if we have a valid RTC with at least
@@ -704,6 +693,12 @@ void SENXXSensor::finishCleaning()
         saveState();
     }
 
+    if (!oneShotMode) {
+        // Continuous mode keeps measuring, so idle() leaves the state alone: hand back to the read cycle
+        pmMeasureStarted = millis();
+        pnThresholdPolled = false;
+        state = SENXX_MEASUREMENT;
+    }
     idle();
 }
 
@@ -721,15 +716,23 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
     delay(50); // without this there is an error on the deviceReset function
 
-    if (!sendCommand(SENXX_RESET)) {
-        LOG_ERROR("%s: error resetting device", sensorName);
-        return false;
-    }
-    delay(200); // From Sensirion Datasheet
-
     if (!findModel()) {
         LOG_ERROR("%s: error finding sensor model", sensorName);
         return false;
+    }
+
+    // A sensor still measuring from before a reboot (e.g. deep sleep) is kept running: a reset would restart
+    // the VOC/NOx algorithms
+    SENXXState running = runningMode();
+    gasEngineKept = hasVOC && running != SENXX_IDLE;
+    if (running == SENXX_IDLE) {
+        if (!sendCommand(SENXX_RESET)) {
+            LOG_ERROR("%s: error resetting device", sensorName);
+            return false;
+        }
+        delay(200); // From Sensirion Datasheet
+    } else {
+        LOG_INFO("%s: kept running (%s)", sensorName, running == SENXX_RHTGAS_ONLY ? "RHT/Gas only" : "measuring");
     }
 
     // Check the firmware version
@@ -745,8 +748,9 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     state = SENXX_IDLE;
     status = 1;
 
-    // Load state
-    loadState();
+    // No saved mode yet: a SEN6X only reports VOC/NOx in continuous mode, so default to it
+    if (!loadState() && !stateFilePresent && isSen6xFamily() && hasVOC)
+        oneShotMode = false;
 
     // Check if it is time to do a cleaning / whether the saved VOC state is still usable.
     // This needs a real clock; if we don't have one yet (typical right after boot, before
@@ -762,13 +766,40 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     // If reconcileTimeDependentState() just started a cleaning cycle, leave state as
     // SENXX_CLEANING - idle(false) would send SENXX_STOP_MEASUREMENT and clobber it
     // mid-cycle. pendingForReadyMs() will poll it to completion once the scheduler starts.
-    rhtGasMeasureStarted = millis();
+    warnGasInOneShot();
     if (state != SENXX_CLEANING) {
-        idle(false);
+        if (running == SENXX_MEASUREMENT && !oneShotMode) {
+            // Continuous mode: PM is already warm
+            state = SENXX_MEASUREMENT;
+            pmMeasureStarted = millis() - SENXX_PM_WARMUP_MS_2;
+        } else if (running == SENXX_RHTGAS_ONLY && oneShotMode) {
+            state = SENXX_RHTGAS_ONLY;
+        } else {
+            idle(false);
+        }
     }
 
     initI2CSensor();
     return true;
+}
+
+SENXXSensor::SENXXState SENXXSensor::runningMode()
+{
+    // Measured values are only readable while measuring; PM is unknown in RHT/Gas-only mode. Retried, so a
+    // transient I2C error does not reset a running sensor
+    bool read = false;
+    for (uint8_t attempt = 0; attempt < 3 && !(read = readValues()); attempt++)
+        delay(20);
+    if (!read) {
+        return SENXX_IDLE;
+    }
+    if (senxxmeasurement.pM2p5 != UINT16_MAX) {
+        return SENXX_MEASUREMENT;
+    }
+    if (senxxmeasurement.humidity != FLT_MAX) {
+        return SENXX_RHTGAS_ONLY;
+    }
+    return SENXX_IDLE;
 }
 
 bool SENXXSensor::readValues()
@@ -1174,12 +1205,13 @@ bool SENXXSensor::getMetrics(meshtastic_Telemetry *measurement)
             }
         }
 
-        if (hasVOC && senxxmeasurement.vocIndex != FLT_MAX) {
+        // VOC/NOx indexes range 1-500; 0 means the gas algorithm has no output yet
+        if (hasVOC && senxxmeasurement.vocIndex != FLT_MAX && senxxmeasurement.vocIndex >= 1) {
             measurement->variant.air_quality_metrics.has_pm_voc_idx = true;
             measurement->variant.air_quality_metrics.pm_voc_idx = senxxmeasurement.vocIndex;
         }
 
-        if (hasNOx && senxxmeasurement.noxIndex != FLT_MAX) {
+        if (hasNOx && senxxmeasurement.noxIndex != FLT_MAX && senxxmeasurement.noxIndex >= 1) {
             measurement->variant.air_quality_metrics.has_pm_nox_idx = true;
             measurement->variant.air_quality_metrics.pm_nox_idx = senxxmeasurement.noxIndex;
         }
@@ -1421,6 +1453,15 @@ void SENXXSensor::setMode(bool setOneShot)
 {
     oneShotMode = setOneShot;
     LOG_INFO("%s: %s mode", sensorName, oneShotMode ? "One shot" : "Continuous");
+    warnGasInOneShot();
+}
+
+void SENXXSensor::warnGasInOneShot()
+{
+    // SEN6X has no RHT/Gas-only mode: stopping it between reads restarts the VOC/NOx algorithms
+    if (isSen6xFamily() && hasVOC && oneShotMode)
+        LOG_WARN("%s: one-shot mode stops the sensor between reads, VOC/NOx are not reported. Use continuous mode for them",
+                 sensorName);
 }
 
 AdminMessageHandleResult SENXXSensor::handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,
