@@ -4014,6 +4014,21 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
     notifyObservers(true);
 }
 
+bool NodeDB::forgetChannelProof(uint8_t channelIndex)
+{
+    bool forgot = false;
+    for (int i = 0; i < numMeshNodes; i++) {
+        meshtastic_NodeInfoLite &n = meshNodes->at(i);
+        if (n.channel == channelIndex && nodeInfoLiteChannelProven(&n)) {
+            n.bitfield &= ~NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+            forgot = true;
+        }
+    }
+    if (forgot)
+        nodeDatabaseDirty = true;
+    return forgot;
+}
+
 /**
  * Update the node database with a new contact
  */
@@ -4122,7 +4137,7 @@ int NodeDB::onReboot(void *)
 
 /** Update user info and channel for this node based on received user data
  */
-bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned)
+bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned, bool pkiEncrypted)
 {
     // Checked before getOrCreateMeshNode so a refusal cannot evict.
     if (refusesUnsignedIdentity(nodeId, channelIndex, xeddsaSigned)) {
@@ -4180,6 +4195,8 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
     // Always ensure user.id is derived from nodeId, regardless of what was received
     snprintf(p.id, sizeof(p.id), "!%08x", nodeId);
 
+    // Only channel-encrypted traffic proves the channel we reach this node on; never learn our own.
+    const bool learnChannel = nodeId != getNodeNum() && !pkiEncrypted;
     meshtastic_NodeInfoLite before = *info;
     TypeConversions::CopyUserToNodeInfoLite(info, p);
     bool changed =
@@ -4187,13 +4204,16 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
         (memcmp(before.short_name, info->short_name, sizeof(info->short_name)) != 0) || (before.hw_model != info->hw_model) ||
         (before.role != info->role) || (before.public_key.size != info->public_key.size) ||
         (info->public_key.size > 0 && memcmp(before.public_key.bytes, info->public_key.bytes, info->public_key.size) != 0) ||
-        (before.bitfield != info->bitfield) || (info->channel != channelIndex);
+        (before.bitfield != info->bitfield) ||
+        (learnChannel && (info->channel != channelIndex || !nodeInfoLiteChannelProven(info)));
 
     if (info->public_key.size == 32) {
         printBytes("Saved Pubkey: ", info->public_key.bytes, 32);
     }
-    if (nodeId != getNodeNum())
-        info->channel = channelIndex; // Set channel we need to use to reach this node (but don't set our own channel)
+    if (learnChannel) {
+        info->channel = channelIndex; // Set channel we need to use to reach this node
+        info->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+    }
     LOG_DEBUG("Update changed=%d user %s/%s, id=0x%08x, channel=%d", changed, info->long_name, info->short_name, nodeId,
               info->channel);
 
