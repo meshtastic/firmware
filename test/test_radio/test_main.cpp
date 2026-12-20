@@ -1,9 +1,13 @@
-// RadioInterface/RadioLibInterface configuration and receive-state helpers.
+// RadioInterface/RadioLibInterface configuration, receive-state, and early-relay helpers.
 //
-// Why: modem parameters, slot selection and stale-IRQ handling decide whether the radio
-// hears and transmits on the right channel.
-// Regression guarded: a preset clamp, a slot formula, or a stale RX flag re-arming a frame
-// too early.
+// Why: modem parameters, slot selection, and stale-IRQ handling decide whether the radio hears
+// and transmits on the right channel; RadioInterface::shouldRebroadcastEarlyLikeRouter() in
+// src/mesh/RadioInterface.cpp decides whether CLIENT_BASE jumps into the early ROUTER contention
+// window for a directly heard favorited sender while excluding infrastructure roles (ROUTER,
+// ROUTER_LATE, CLIENT_BASE) favorited for Zero-Cost Hops.
+// Regressions guarded: a preset clamp, a slot formula, a stale RX flag re-arming a frame too
+// early, or roof CLIENT_BASE nodes dogpiling the early ROUTER window on packets originated by a
+// favorited hilltop infrastructure node.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -961,7 +965,13 @@ static void test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble()
     delete radioIf;
 }
 
-// shouldRebroadcastEarlyLikeRouter(): CLIENT_BASE relays a favorite's packet early only when it heard the favorite directly
+// RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp:
+// CLIENT_BASE relays a directly heard non-infrastructure favorite early so a favorite that only
+// hears the base gets its implicit ACK in time. Infrastructure roles (ROUTER, ROUTER_LATE,
+// CLIENT_BASE) are excluded because operators favorite them for Zero-Cost Hops, and pulling them
+// into the early window causes roof CLIENT_BASE nodes to dogpile their originated packets.
+// EarlyRelayNodeDB deliberately leaves NODEINFO_BITFIELD_HAS_USER_MASK unset so these cases also
+// pin reading sender->role directly rather than getNodeRole() (which falls back to CLIENT).
 static constexpr NodeNum EARLY_FAVORITE = 0xb1ac0074;
 static constexpr NodeNum EARLY_STRANGER = 0x12345678;
 
@@ -1012,9 +1022,11 @@ static constexpr PacketId EARLY_PACKET_ID = 0x1234;
 // heard: the hop_limit of each copy that reached us, in order. queuedHopLimit/queuedHopStart: our relay copy's
 // hops, the same hop_start unless given.
 static bool earlyRelayFor(meshtastic_Config_DeviceConfig_Role role, NodeNum from, uint8_t hopStart,
-                          std::initializer_list<uint8_t> heard, uint8_t queuedHopLimit, int queuedHopStart = -1)
+                          std::initializer_list<uint8_t> heard, uint8_t queuedHopLimit, int queuedHopStart = -1,
+                          meshtastic_Config_DeviceConfig_Role favoriteRole = meshtastic_Config_DeviceConfig_Role_CLIENT)
 {
     EarlyRelayNodeDB db;
+    db.favorite.role = favoriteRole;
     NodeDB *savedNodeDB = nodeDB;
     Router *savedRouter = router;
     const meshtastic_Config_DeviceConfig_Role savedRole = config.device.role;
@@ -1090,6 +1102,24 @@ static void test_earlyRelay_otherRolesUnchanged()
     TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT, EARLY_FAVORITE, 7, {7}, 6));
     TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER_LATE, EARLY_FAVORITE, 7, {7}, 6));
     TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER, EARLY_STRANGER, 7, {5}, 4));
+}
+
+static void test_earlyRelay_clientBaseDirectFavoriteRouterIsLate()
+{
+    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
+                                    meshtastic_Config_DeviceConfig_Role_ROUTER));
+}
+
+static void test_earlyRelay_clientBaseDirectFavoriteRouterLateIsLate()
+{
+    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
+                                    meshtastic_Config_DeviceConfig_Role_ROUTER_LATE));
+}
+
+static void test_earlyRelay_clientBaseDirectFavoriteClientBaseIsLate()
+{
+    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
+                                    meshtastic_Config_DeviceConfig_Role_CLIENT_BASE));
 }
 
 void setUp(void)
@@ -1540,6 +1570,9 @@ void setup()
     RUN_TEST(test_earlyRelay_clientBaseDirectStrangerIsLate);
     RUN_TEST(test_earlyRelay_clientBaseLegacyNoHopStartIsLate);
     RUN_TEST(test_earlyRelay_otherRolesUnchanged);
+    RUN_TEST(test_earlyRelay_clientBaseDirectFavoriteRouterIsLate);
+    RUN_TEST(test_earlyRelay_clientBaseDirectFavoriteRouterLateIsLate);
+    RUN_TEST(test_earlyRelay_clientBaseDirectFavoriteClientBaseIsLate);
     RUN_TEST(test_lr20x0CustomLfPaBandCoversOnly500To1000MHz);
     RUN_TEST(test_lr20x0BandHopDetection);
     RUN_TEST(test_lr20x0ReconfigurePathSelection);
