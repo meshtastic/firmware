@@ -2420,7 +2420,8 @@ static void provenOn(NodeNum num, uint8_t channel)
     meshtastic_NodeInfoLite *n = nodeDB->getOrCreateMeshNode(num);
     n->channel = channel;
     // Favorite: this suite's NodeDB is full, and the next new node would evict a never-heard one.
-    n->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK | NODEINFO_BITFIELD_IS_FAVORITE_MASK;
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
 }
 
 static bool proven(NodeNum num)

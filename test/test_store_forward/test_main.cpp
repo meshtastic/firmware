@@ -148,7 +148,7 @@ void test_replay_channel_is_the_one_the_request_proved(void)
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
                                     "a row with the default channel 0 and no proof gets no broadcasts");
     peer->channel = 1;
-    peer->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+    nodeInfoLiteSetBit(peer, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, StoreForwardModule::replayChannelFor(request),
                                     "a PKI request gets the channel the requester was last heard on");
     nodeDB->forgetChannelProof(2);
