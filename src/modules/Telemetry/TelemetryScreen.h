@@ -6,6 +6,12 @@
 #include <initializer_list>
 #include <vector>
 
+// The screen code shared by the environment and air quality telemetry frames, left out with both modules
+#define HAS_TELEMETRY_SCREEN                                                                                                     \
+    (HAS_TELEMETRY && HAS_SENSOR && (!MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR || !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR))
+
+#if HAS_TELEMETRY_SCREEN
+
 class OLEDDisplay;
 
 // Shared layout and display-source handling for the telemetry screens (environment, air quality)
@@ -61,3 +67,5 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
 #endif
 
 } // namespace telemetryscreen
+
+#endif

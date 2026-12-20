@@ -1742,6 +1742,7 @@ void menuHandler::radarBearingsMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
+#if HAS_TELEMETRY_SCREEN
 namespace
 {
 // The telemetry screens share their menus: Source and Show Metric. Only one is open at a time,
@@ -1798,6 +1799,7 @@ template <typename Metric>
             options.InitialSelected = i;
 }
 } // namespace
+#endif
 
 void menuHandler::environmentTelemetryMenu()
 {

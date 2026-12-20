@@ -1,11 +1,15 @@
 #include "TelemetryScreen.h"
+
+#if HAS_TELEMETRY_SCREEN
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "Router.h"
 
 #if HAS_SCREEN
+#include "graphics/Screen.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
+#include "graphics/draw/ClockRenderer.h"
 #include <OLEDDisplay.h>
 #endif
 
@@ -81,6 +85,55 @@ String agoString(uint32_t secs)
 {
     return secs < 60 ? String(secs) + "s" : secs < 3600 ? String(secs / 60) + "m" : String(secs / 3600) + "h";
 }
+
+// A value the clock's segmented digits can draw: digits, a point, a minus
+bool segmentable(const String &v)
+{
+    if (v.length() == 0)
+        return false;
+    for (size_t i = 0; i < v.length(); i++)
+        if (!isDigit(v[i]) && v[i] != '.' && v[i] != '-')
+            return false;
+    return true;
+}
+
+// Below this the segments are a pixel thick and read worse than the font
+#define SEGMENT_MIN_SCALE 0.6f
+
+int segmentedHeight(float scale)
+{
+    return (int)(SEGMENT_WIDTH * scale) * 2 + (int)(SEGMENT_HEIGHT * scale) * 3 + 8;
+}
+
+int segmentedCharWidth(char c, float scale)
+{
+    const int segH = SEGMENT_HEIGHT * scale;
+    const int segW = SEGMENT_WIDTH * scale;
+    return c == '.' ? segH + 4 : c == '-' ? segW + 6 : segH * 2 + segW + 6;
+}
+
+int segmentedWidth(const String &v, float scale)
+{
+    int w = 0;
+    for (size_t i = 0; i < v.length(); i++)
+        w += segmentedCharWidth(v[i], scale);
+    return w;
+}
+
+void drawSegmented(OLEDDisplay *display, int x, int y, const String &v, float scale)
+{
+    const int segW = SEGMENT_WIDTH * scale, segH = SEGMENT_HEIGHT * scale, h = segmentedHeight(scale);
+    for (size_t i = 0; i < v.length(); i++) {
+        const char c = v[i];
+        if (c == '.')
+            display->fillRect(x, y + h - segH, segH, segH);
+        else if (c == '-')
+            display->fillRect(x + 2, y + (h - segH) / 2, segW, segH);
+        else
+            graphics::ClockRenderer::drawSegmentedDisplayCharacter(display, x, y, c - '0', scale);
+        x += segmentedCharWidth(c, scale);
+    }
+}
 } // namespace
 
 void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const char *sender, uint32_t atMs,
@@ -119,14 +172,24 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         maxRows++;
     const size_t pages = (rows.size() + maxRows - 1) / maxRows;
     const size_t first = (millis() / 4000 % pages) * maxRows;
-    const int colW = SCREEN_WIDTH * 45 / 100;
+    // Wide screens have room for the units in the list and draw the selected value in large segmented digits
+    const bool wide = graphics::currentResolution == graphics::ScreenResolution::High;
+    const int colW = SCREEN_WIDTH * (wide ? 56 : 45) / 100;
+    int unitW = 0;
+    if (wide)
+        for (size_t i = first; i < rows.size() && i < first + maxRows; i++)
+            unitW = max(unitW, (int)display->getStringWidth(rows[i].unit));
+    // Units end clear of the selection marker
+    const int valueRight = x + colW - (unitW ? unitW + 11 : 5);
 
     for (size_t i = first; i < rows.size() && i < first + maxRows; i++) {
         const int rowY = lines[firstLine + (i - first)];
         display->setTextAlignment(TEXT_ALIGN_LEFT);
         display->drawString(x, rowY, rows[i].label);
+        if (unitW)
+            display->drawString(valueRight + 3, rowY, rows[i].unit);
         display->setTextAlignment(TEXT_ALIGN_RIGHT);
-        display->drawString(x + colW - 5, rowY, rows[i].value);
+        display->drawString(valueRight, rowY, rows[i].value);
         if ((int)i == selected) {
             const int midY = rowY + FONT_HEIGHT_SMALL / 2;
             display->fillTriangle(x + colW - 3, midY - 3, x + colW - 3, midY + 3, x + colW, midY);
@@ -143,6 +206,33 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     display->setTextAlignment(TEXT_ALIGN_RIGHT);
     display->drawString(x + SCREEN_WIDTH, top, big.unit);
 
+    const int ageY = lines[firstLine + maxRows - 1];
+    // As large as fits between the label row and the caption and age rows; a value too long to stay readable
+    // in segments falls back to the font
+    const int panelW = SCREEN_WIDTH - colW - 8;
+    const int digitsTop = top + FONT_HEIGHT_SMALL;
+    const int captionY = big.caption != nullptr ? ageY - FONT_HEIGHT_SMALL + 3 : ageY;
+    float scale = 0;
+    bool segmented = wide && segmentable(big.value);
+    if (segmented) {
+        scale = 2.0f;
+        while (scale > SEGMENT_MIN_SCALE &&
+               (digitsTop + segmentedHeight(scale) > captionY - 2 || segmentedWidth(big.value, scale) > panelW))
+            scale -= 0.05f;
+        segmented = digitsTop + segmentedHeight(scale) <= captionY - 2 && segmentedWidth(big.value, scale) <= panelW;
+    }
+    if (segmented) {
+        drawSegmented(display, centerX - segmentedWidth(big.value, scale) / 2, digitsTop, big.value, scale);
+        display->setTextAlignment(TEXT_ALIGN_CENTER);
+        if (big.caption != nullptr)
+            display->drawString(centerX, captionY, big.caption);
+        display->setTextAlignment(TEXT_ALIGN_RIGHT);
+        display->drawString(x + SCREEN_WIDTH, ageY, agoString((millis() - atMs) / 1000) + " ago");
+        display->setTextAlignment(TEXT_ALIGN_LEFT);
+        graphics::drawCommonFooter(display, x, y);
+        return;
+    }
+
     // Drawn twice a pixel apart: the large font is a thin 16pt on nRF52, which reads weak at this size
     const int bigY = top + FONT_HEIGHT_SMALL - 3;
     display->setFont(FONT_LARGE);
@@ -155,7 +245,6 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
 
     display->setTextAlignment(TEXT_ALIGN_RIGHT);
     // Only where a row is free below the large value: on 64x32 the last row runs into it
-    const int ageY = lines[firstLine + maxRows - 1];
     if (ageY >= bigY + FONT_HEIGHT_LARGE - 3)
         display->drawString(x + SCREEN_WIDTH, ageY, agoString((millis() - atMs) / 1000) + " ago");
     display->setTextAlignment(TEXT_ALIGN_LEFT);
@@ -164,3 +253,5 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
 #endif
 
 } // namespace telemetryscreen
+
+#endif
