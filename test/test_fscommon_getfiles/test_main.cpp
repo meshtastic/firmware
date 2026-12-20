@@ -264,8 +264,10 @@ void test_getfiles_cap_reached_exactly_is_not_truncation(void)
         auto addNonMatching = [&](int i) {
             snprintf(p, sizeof(p), "%s/zz_empty%d_%d", root, r, i);
             FSCom.mkdir(p);
+#ifndef _WIN32 // Windows drops a trailing dot from a file name, which would make this a matching file
             snprintf(p, sizeof(p), "%s/zz_dot%d_%d.", root, r, i);
             makeFile(p, 4);
+#endif
         };
         for (int i = 0; i < 3; i++)
             addNonMatching(i);
