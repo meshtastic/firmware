@@ -3,8 +3,9 @@
 //
 // PR #12356 requires one ringtone start per alert, with repeats only while nag_timeout is active.
 // Pins the observable alert and nag state in ExternalNotificationModule::handleReceived()
-// (src/modules/ExternalNotificationModule.cpp), guarding PR #12356 against a muted mid-alert
-// message restarting the ringtone or extending the nag cycle while preserving bell exemption.
+// (src/modules/ExternalNotificationModule.cpp), guarding against muted mid-alert messages restarting
+// the ringtone, DIRECT_MSG_ONLY broadcasts latching or arming nag, and regressions that suppress
+// direct messages or bell alerts.
 
 #include "Arduino.h"
 #include "MeshTypes.h"
@@ -64,6 +65,12 @@ void setPrimaryMuted(bool muted)
     channel.settings.has_module_settings = true;
     channel.settings.module_settings.is_muted = muted;
     channels.onConfigChanged();
+}
+
+void prepareDirectOnlyUnmutedMessage()
+{
+    config.device.buzzer_mode = meshtastic_Config_DeviceConfig_BuzzerMode_DIRECT_MSG_ONLY;
+    setPrimaryMuted(false);
 }
 
 void prepareActiveAlert(bool buzzerOutputOn)
@@ -172,6 +179,48 @@ void test_muted_bell_message_still_triggers_buzzer()
     TEST_ASSERT_TRUE(probe->getExternal(2));
 }
 
+void test_direct_msg_only_broadcast_does_not_latch_or_arm_nag()
+{
+    prepareDirectOnlyUnmutedMessage();
+    const meshtastic_MeshPacket packet = makeMessage(false);
+
+    TEST_ASSERT_EQUAL_UINT32(NODENUM_BROADCAST, packet.to);
+    TEST_ASSERT_FALSE(probe->buzzerShouldAlert);
+    TEST_ASSERT_FALSE(probe->isNagging);
+    probe->handleReceived(packet);
+
+    TEST_ASSERT_FALSE(probe->buzzerShouldAlert);
+    TEST_ASSERT_FALSE(probe->isNagging);
+}
+
+void test_direct_msg_only_local_dm_latches_and_arms_nag()
+{
+    prepareDirectOnlyUnmutedMessage();
+    meshtastic_MeshPacket packet = makeMessage(false);
+    packet.to = LOCAL_NODE;
+
+    TEST_ASSERT_FALSE(probe->buzzerShouldAlert);
+    TEST_ASSERT_FALSE(probe->isNagging);
+    probe->handleReceived(packet);
+
+    TEST_ASSERT_TRUE(probe->buzzerShouldAlert);
+    TEST_ASSERT_TRUE(probe->isNagging);
+}
+
+void test_direct_msg_only_broadcast_bell_latches_and_arms_nag()
+{
+    prepareDirectOnlyUnmutedMessage();
+    const meshtastic_MeshPacket packet = makeMessage(true);
+
+    TEST_ASSERT_EQUAL_UINT32(NODENUM_BROADCAST, packet.to);
+    TEST_ASSERT_FALSE(probe->buzzerShouldAlert);
+    TEST_ASSERT_FALSE(probe->isNagging);
+    probe->handleReceived(packet);
+
+    TEST_ASSERT_TRUE(probe->buzzerShouldAlert);
+    TEST_ASSERT_TRUE(probe->isNagging);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -179,6 +228,9 @@ void setup()
     RUN_TEST(test_muted_non_bell_message_keeps_active_alert_without_rearming);
     RUN_TEST(test_unmuted_message_triggers_buzzer_and_arms_nag_cycle);
     RUN_TEST(test_muted_bell_message_still_triggers_buzzer);
+    RUN_TEST(test_direct_msg_only_broadcast_does_not_latch_or_arm_nag);
+    RUN_TEST(test_direct_msg_only_local_dm_latches_and_arms_nag);
+    RUN_TEST(test_direct_msg_only_broadcast_bell_latches_and_arms_nag);
     exit(UNITY_END());
 }
 
