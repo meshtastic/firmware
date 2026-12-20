@@ -1,34 +1,46 @@
-// Tests for the STM32WL main-loop idle wait: stm32wlIdle::wait() and its tick arithmetic in
-// src/platform/stm32wl/idle-stm32wl.h, the logic behind InterruptableDelay::delay() (mainDelay) on STM32WL.
+// Tests for the STM32WL main-loop idle wait in src/platform/stm32wl/idle-stm32wl.h: wait(), stopOnce(),
+// startStopTimer(), stopPermitted() and the tick arithmetic, i.e. what InterruptableDelay::delay() (mainDelay) does on
+// STM32WL.
 //
 // Why it is required: mainDelay.delay() is where the main loop sleeps until the scheduler's next deadline or until an
-// interrupt hands it work (concurrency::mainDelay.interrupt[FromISR]()). On STM32WL it used to be a busy delay() that
-// ignored interrupt(), so a received LoRa frame waited out the whole delay and the core never slept. It now sleeps in
-// WFI, or in Stop 0 timed by LPTIM1 on variants with STM32WL_STOP0_IDLE, where SysTick is stopped and millis() is
-// advanced from the LPTIM count afterwards.
+// interrupt hands it work. On STM32WL it used to be a busy delay() that ignored interrupt(). It now sleeps in WFI, or
+// in Stop 0 timed by LPTIM1 where built with STM32WL_STOP0_IDLE; in Stop SysTick is frozen and millis() is advanced
+// afterwards from the LPTIM count.
 //
 // The contract pinned here:
-//   - a signal raised before or during the wait ends it at once and is consumed; one raised in the window between the
-//     last check and the WFI is not slept through (the check runs with interrupts masked, so it stays pending);
-//   - without a signal the wait ends on the first millis() tick at or past its deadline, across the millis() wrap;
-//   - a Stop never ends after the deadline, and millis() tracks real time across any number of Stops: no drift from
-//     tick-to-ms rounding, and no double counting of the time between a timer wake-up and the next Stop;
-//   - a Stop that cannot be armed, or a wait too short for one, falls back to WFI and still behaves the same;
-//   - a call made with interrupts masked keeps the old busy delay and leaves the mask as it found it.
+//   - a signal raised before or during the wait ends it and is consumed; one raised between the last check and the
+//     WFI/Stop, or just before the mask, is not slept through;
+//   - without a signal the wait ends on the first millis() tick at or past its deadline, across the millis() wrap, and a
+//     Stop never ends after it. In real time that is at most 2 ms late: millis() itself trails real time by the SysTick
+//     phase and the Stop remainder it is still carrying, each under 1 ms and neither growing;
+//   - a caller that cannot be woken (PRIMASK, FAULTMASK or BASEPRI set, or handler mode) returns at once and is never
+//     left spinning on a millis() that cannot advance;
+//   - millis() is credited the measured time of every Stop and nothing else: no guessed fractions, no time counted by
+//     both SysTick and the LPTIM. The error per Stop is bounded by one counter-poll period (READ_COST below), whatever
+//     the phase or pattern of the wake-ups, so a run of N Stops is off by at most N poll periods plus the sub-ms
+//     remainder still being carried;
+//   - every CMP write lands (CMPOK) before the next, and CMP is never 0 or ARR, whose match RM0461 does not define;
+//   - any timer start-up failure leaves the timer released, and any runtime timer failure leaves SysTick running and
+//     falls back to WFI; a core that cannot restore its clock is reset;
+//   - Stop is not allowed while the serial API is enabled (the console UART is not a wake-up source).
 //
-// The regression guarded: a lost wake-up (a frame received just before sleeping handled only at the next deadline),
-// a wait overrunning its deadline, millis() drifting or jumping after Stops, or interrupts being unmasked for a caller
-// that had them masked.
+// The regressions guarded, each shown against the first version of this code: a masked caller spinning forever in
+// delay(); half a tick credited for every early wake-up (4096 immediate wake-ups credited a whole second); CMP = 0
+// being programmed; timer start-up failures leaving the console UART moved and the timer half configured; a failed clock
+// restore continuing on the wrong clock; Stop allowed with the serial API enabled.
 //
-// FakeHw below models the hardware the way the Cortex-M4 and LPTIM1 behave: time in 1/2,048,000 s units (1 ms =
-// 2048, one LPTIM tick = 1000), SysTick raising a pending interrupt every 1 ms of running time, WFI returning at once
-// while anything is pending, interrupts serviced only when unmasked, and Stop accounting done exactly as
-// Hw::stop() in idle-stm32wl.cpp does it, with the production helpers. The oracle is the fake's real time.
+// FakeHw models the hardware as the Cortex-M4 and LPTIM1 behave, in 1/65,536,000 s units: SysTick raising a pending
+// interrupt every 1 ms of running, unfrozen time; WFI returning at once while an interrupt it can take is pending;
+// interrupts serviced only when unmasked; BASEPRI-masked interrupts neither serviced nor waking WFI; the LPTIM counter
+// as a function of real time; CMP writes landing three kernel cycles after they are made; and every counter read
+// costing time. The production sequences in idle-stm32wl.h run on top of it, and its real time is the oracle.
 #include "TestUtil.h"
 #include "platform/stm32wl/idle-stm32wl.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <string>
 #include <unity.h>
 #include <vector>
 
@@ -36,158 +48,288 @@ using namespace stm32wlIdle;
 
 namespace
 {
-constexpr uint64_t UNITS_PER_MS = 2048;
+constexpr uint64_t UNITS_PER_S = 65536000;
+constexpr uint64_t UNITS_PER_MS = UNITS_PER_S / 1000;
+constexpr uint64_t UNITS_PER_TICK = UNITS_PER_S / TICK_HZ;
+constexpr uint64_t KERNEL_CYCLE = UNITS_PER_S / 32768; // LPTIM kernel clock: the LSE
+constexpr uint64_t READ_COST = 20;                     // one counter read, ~0.3 us
+constexpr uint64_t RESTORE_COST = 200;                 // HSI16 -> MSI switch, ~3 us
+constexpr uint64_t NEVER = UINT64_MAX;
 
-// Deterministic per seed, so a failure replays exactly.
 uint32_t r32(std::mt19937 &rng)
 {
     return static_cast<uint32_t>(rng());
 }
-constexpr uint64_t UNITS_PER_TICK = 1000;
+
+struct Irq {
+    uint64_t at;
+    bool signals; // the radio: its handler raises the signal; otherwise a quiet interrupt (UART byte, LPTIM match)
+};
 
 class FakeHw
 {
   public:
-    // Clock state
-    uint64_t now = 0;      // real time
-    uint32_t tick = 0;     // uwTick, i.e. millis()
-    uint32_t tickBase = 0; // tick at real time 0
-    uint64_t sysTickRun;   // running time not yet turned into a SysTick interrupt
-    uint64_t lptimPhase;   // offset of the LPTIM tick grid against real time
-    TickToMs tickToMs;     // the production converter, as Hw::stop() uses it
-    volatile bool *signal; // what the "radio" interrupt handler raises
+    uint64_t now = 0;
+    uint32_t tick = 0, tickBase = 0;
+    uint64_t sysTickRun, sysTickRunAtStart;
+    bool sysTickFrozen = false;
+    uint64_t phase; // LPTIM tick grid offset against real time
+    volatile bool *signal;
+    TickToMs toMs;
 
-    // Interrupt state
-    bool masked = false;
+    bool primask = false, faultmask = false, basepri = false, handlerMode = false;
     uint32_t pendingSysTicks = 0;
-    bool pendingSignal = false; // e.g. the radio IRQ, whose handler calls mainDelay.interruptFromISR()
-    bool pendingQuiet = false;  // an interrupt that wakes but hands over no work (LPTIM match, UART byte)
-    std::vector<uint64_t> signalAt;
+    bool pendingRadio = false, pendingQuiet = false, pendingTimer = false;
+    std::vector<Irq> irqs;
 
-    // Behaviour switches and counters
+    // LPTIM1 and the rest of the timer path
+    bool counterRuns = true;
+    uint64_t counterStopsAt = NEVER; // the LSE failing
+    uint32_t cmp = 1;
+    uint64_t cmpLandsAt = 0;
+    bool timerReset = false, timerConfigured = false, timerWake = false, timerReleased = false;
     bool stopEnabled = true;
-    bool stopArms = true;
-    bool raiseInEdgeWait = false;
-    bool raiseOnClockRead = false;
-    bool raiseBeforeMask = false;
-    uint32_t sleeps = 0, stops = 0, earlyStops = 0, busyDelays = 0, longestStopTicks = 0;
+    bool inStop = false;
 
-    FakeHw(volatile bool &s, uint64_t phase, uint64_t sysTickPhase = 0) : sysTickRun(sysTickPhase), lptimPhase(phase), signal(&s)
+    // Fault injection and hooks
+    int failReadAfter = -1; // the Nth counter read from now on fails
+    bool failReadAfterWake = false;
+    bool failReload = false, failCmpOk = false, failStart = false, failRestore = false;
+    bool raiseOnArm = false, raiseBeforeMask = false;
+
+    // Observations
+    bool resetRequested = false, hung = false;
+    uint32_t hangs = 0;
+    uint32_t sleeps = 0, stops = 0, faults = 0;
+    std::vector<std::string> violations;
+
+    FakeHw(volatile bool &s, uint64_t lptimPhase = 0, uint64_t sysTickPhase = 0)
+        : sysTickRun(sysTickPhase), sysTickRunAtStart(sysTickPhase), phase(lptimPhase), signal(&s)
     {
     }
 
-    // --- the Hw interface used by wait() ---
-    uint32_t millis()
-    {
-        if (raiseOnClockRead) { // lands after wait()'s signaled check, before its sleep
-            raiseOnClockRead = false;
-            raise();
-        }
-        return tick;
-    }
-    // An interrupt whose handler raises the signal: pending while masked, run at once otherwise.
-    void raise()
-    {
-        if (masked)
-            pendingSignal = true;
-        else
-            *signal = true;
-    }
-    bool irqsMasked() { return masked; }
+    // ---- interface used by wait(), stopOnce() and startStopTimer() ----
+    uint32_t millis() { return tick; }
+    bool canSleep() { return !primask && !faultmask && !basepri && !handlerMode; }
     void maskIrqs()
     {
-        if (raiseBeforeMask) { // lands just before wait() masks: its handler runs, so the check must follow the mask
+        if (raiseBeforeMask) {
             raiseBeforeMask = false;
-            raise();
+            raise(true);
         }
-        masked = true;
+        primask = true;
     }
     void unmaskIrqs()
     {
-        masked = false;
-        tick += pendingSysTicks;
-        pendingSysTicks = 0;
-        if (pendingSignal)
-            *signal = true;
-        pendingSignal = pendingQuiet = false;
+        primask = false;
+        service();
     }
-    void busyDelay(uint32_t msec)
+    void sleep()
     {
-        busyDelays++;
-        now += (uint64_t)msec * UNITS_PER_MS;
+        sleeps++;
+        if (wfiWakes())
+            return;
+        if (basepri || faultmask) { // nothing that is pending or due can be taken: WFI never returns
+            hang();
+            return;
+        }
+        advance(std::min({sysTickFrozen ? NEVER : now + (UNITS_PER_MS - sysTickRun), nextIrq(), nextMatch()}), false);
     }
     bool stopAllowed() { return stopEnabled; }
 
-    void sleep() // WFI with SysTick running
+    bool readCounter(uint32_t &cnt)
     {
-        sleeps++;
-        if (anyPending())
-            return;
-        advance(std::min(now + (UNITS_PER_MS - sysTickRun), nextSignal()), true);
-    }
-
-    bool stop(uint32_t ticks) // mirrors Hw::stop() in idle-stm32wl.cpp
-    {
-        if (!stopArms || anyPending())
+        advance(now + READ_COST, false);
+        if (failReadAfter == 0) {
+            failReadAfter = -1;
             return false;
-        const uint64_t budgetEnd = now + (uint64_t)ticks * UNITS_PER_TICK;
-        const uint32_t first = counter();
-        // Edge wait, awake, SysTick running; an interrupt arriving meanwhile abandons the Stop.
-        const uint64_t edge = (((now + lptimPhase) / UNITS_PER_TICK) + 1) * UNITS_PER_TICK - lptimPhase;
-        if (raiseInEdgeWait)
-            signalAt.push_back(now + 1);
-        advance(std::min(edge, nextSignal()), true);
-        if (anyPending())
-            return false;
-        const uint32_t before = counter();
-        TEST_ASSERT_NOT_EQUAL_UINT32(first, before);
-        const uint32_t cmp = stopCompare(before, ticks);
-
-        stops++;
-        longestStopTicks = std::max(longestStopTicks, ticks);
-        if (!anyPending()) {
-            const uint64_t lead = (cmp - before) & COUNTER_MASK;
-            const uint64_t wakeAt = now + (lead ? lead : COUNTER_MASK + 1) * UNITS_PER_TICK;
-            TEST_ASSERT_TRUE(wakeAt <= budgetEnd); // never past the deadline wait() derived `ticks` from
-            const uint64_t next = std::min(wakeAt, nextSignal());
-            advance(next, false); // SysTick stopped
-            if (next == wakeAt)
-                pendingQuiet = true;
         }
-        earlyStops += ticksBetween(before, counter()) < ticksBetween(before, cmp);
-        tick += stopMillis(tickToMs, before, cmp, counter());
+        if (failReadAfter > 0)
+            failReadAfter--;
+        cnt = counter();
         return true;
     }
-
-    // --- helpers ---
-    uint32_t counter() const { return (uint32_t)(((now + lptimPhase) / UNITS_PER_TICK) & COUNTER_MASK); }
-    bool anyPending() const { return pendingSysTicks || pendingSignal || pendingQuiet; }
-    uint64_t nextSignal() const
+    bool interruptPending() { return pendingSysTicks || pendingRadio || pendingQuiet || pendingTimer; }
+    void freezeSysTick() { sysTickFrozen = true; }
+    void thawSysTick() { sysTickFrozen = false; }
+    bool armCompare(uint32_t value)
     {
-        uint64_t next = UINT64_MAX;
-        for (uint64_t t : signalAt)
-            if (t > now && t < next)
-                next = t;
+        writeCompare(value);
+        if (failCmpOk)
+            return false;
+        advance(cmpLandsAt, false); // spin on CMPOK, then clear it
+        return true;
+    }
+    void enterStop()
+    {
+        if (!sysTickFrozen)
+            violations.push_back("Stop entered with SysTick running (ES0506 2.2.9)");
+        stops++;
+        if (wfiWakes())
+            return;
+        inStop = true;
+        const uint64_t until = std::min(nextIrq(), nextMatch());
+        if (until == NEVER)
+            hang(); // nothing left that could wake the core
+        else
+            advance(until, false);
+        inStop = false;
+        if (failReadAfterWake)
+            failReadAfter = 0;
+    }
+    void restoreClock()
+    {
+        advance(now + RESTORE_COST, false);
+        if (failRestore)
+            resetRequested = true; // NVIC_SystemReset() in production
+    }
+    void addMillis(uint32_t ms) { tick += ms; }
+    TickToMs &tickToMs() { return toMs; }
+    void stopFault()
+    {
+        faults++;
+        stopEnabled = false;
+        releaseTimer();
+    }
+
+    void resetTimer() { timerReset = true; }
+    void configureTimer() { timerConfigured = true; }
+    bool setReload() { return !failReload; }
+    bool startCounting() { return !failStart; }
+    void enableTimerWake() { timerWake = true; }
+    void releaseTimer()
+    {
+        timerReleased = true;
+        timerWake = timerConfigured = false;
+        pendingTimer = false;
+    }
+
+    // ---- the model ----
+    // Records a core that would never wake, then lets an hour pass so the test can end and report it.
+    void hang()
+    {
+        if (hung && ++hangs > 10)
+            TEST_FAIL_MESSAGE("the core can never wake and the wait never ends");
+        hung = true;
+        advance(now + 3600 * 1000 * UNITS_PER_MS, false);
+        sysTickRun += 3600 * 1000 * UNITS_PER_MS;
+        pendingSysTicks += 3600 * 1000;
+    }
+
+    uint64_t counterTime() const { return std::min(now, counterStopsAt); }
+    uint32_t counter() const { return (uint32_t)(((counterTime() + phase) / UNITS_PER_TICK) & COUNTER_MASK); }
+
+    void writeCompare(uint32_t value)
+    {
+        if (cmpLandsAt > now)
+            violations.push_back("CMP written before the previous write's CMPOK (RM0461 26.4.11)");
+        if (value == 0 || value == COUNTER_MASK)
+            violations.push_back("CMP = 0 or ARR, whose match RM0461 does not define");
+        cmp = value;
+        cmpLandsAt = now + 3 * KERNEL_CYCLE;
+        if (raiseOnArm) { // lands after stopOnce()'s pending check, before the Stop
+            raiseOnArm = false;
+            raise(true);
+        }
+    }
+
+    // Next time the counter steps onto CMP after the write has landed.
+    uint64_t nextMatch() const
+    {
+        if (!timerWake && !inStop)
+            return NEVER;
+        const uint64_t from = std::max(now, cmpLandsAt);
+        if (from >= counterStopsAt)
+            return NEVER;
+        const uint64_t n0 = (from + phase) / UNITS_PER_TICK;
+        uint64_t n = n0 + ((cmp - n0) & COUNTER_MASK);
+        if (n == n0)
+            n += COUNTER_MASK + 1;
+        const uint64_t at = n * UNITS_PER_TICK - phase;
+        return at >= counterStopsAt ? NEVER : at;
+    }
+    uint64_t nextIrq() const
+    {
+        uint64_t next = NEVER;
+        for (const Irq &i : irqs)
+            if (i.at > now && i.at < next)
+                next = i.at;
         return next;
     }
-    void advance(uint64_t to, bool sysTickRunning)
+    void raise(bool signals)
     {
-        for (uint64_t t : signalAt)
-            if (t > now && t <= to)
-                pendingSignal = true;
-        if (sysTickRunning) {
+        if (signals)
+            pendingRadio = true;
+        else
+            pendingQuiet = true;
+        if (!primask)
+            service();
+    }
+    // Under PRIMASK a pending interrupt still ends WFI; under BASEPRI/FAULTMASK (as modelled: every source masked) not.
+    bool wfiWakes() const { return !basepri && !faultmask && (pendingSysTicks || pendingRadio || pendingQuiet || pendingTimer); }
+    void service()
+    {
+        if (basepri || faultmask)
+            return;
+        tick += pendingSysTicks;
+        pendingSysTicks = 0;
+        if (pendingRadio)
+            *signal = true;
+        pendingRadio = pendingQuiet = pendingTimer = false;
+    }
+    void advance(uint64_t to, bool serviceAsWeGo)
+    {
+        if (to <= now)
+            return;
+        for (const Irq &i : irqs)
+            if (i.at > now && i.at <= to)
+                (i.signals ? pendingRadio : pendingQuiet) = true;
+        const uint64_t m = nextMatch();
+        if (m != NEVER && m <= to)
+            pendingTimer = true;
+        if (!sysTickFrozen && !inStop) {
             sysTickRun += to - now;
             pendingSysTicks += (uint32_t)(sysTickRun / UNITS_PER_MS);
             sysTickRun %= UNITS_PER_MS;
         }
         now = to;
+        if (serviceAsWeGo && !primask)
+            service();
+    }
+    // Time real time has run ahead of millis(), net of what is legitimately still being carried: SysTick's sub-ms
+    // progress and the Stop conversion remainder.
+    double millisError() const
+    {
+        return ((double)now + (double)sysTickRunAtStart - (double)sysTickRun) / UNITS_PER_MS - (uint32_t)(tick - tickBase) -
+               (double)toMs.remainder() / TICK_HZ;
     }
     double realMs() const { return (double)now / UNITS_PER_MS; }
-    // Time not yet credited to millis(): the SysTick's sub-ms progress and Stop rounding remainder.
-    double millisError() const { return realMs() - (uint32_t)(tick - tickBase) - (double)sysTickRun / UNITS_PER_MS; }
 };
 
 volatile bool signaled;
+
+// The per-Stop error bound the contract above states: the entry and the exit edge are each seen within one read.
+double stopErrorBoundMs(uint32_t stops)
+{
+    return (double)stops * READ_COST / UNITS_PER_MS + 1e-9;
+}
+
+void assertNoViolations(const FakeHw &hw)
+{
+    if (!hw.violations.empty())
+        TEST_FAIL_MESSAGE(hw.violations.front().c_str());
+    TEST_ASSERT_FALSE_MESSAGE(hw.hung, "a wait could not end");
+}
+
+// A wait ended by a radio interrupt that lands `delay` units after it starts.
+bool waitForRadio(FakeHw &hw, uint32_t ms, uint64_t delay)
+{
+    hw.irqs.assign(1, Irq{hw.now + delay, true});
+    const bool r = wait(hw, ms, signaled);
+    hw.unmaskIrqs();
+    signaled = false;
+    return r;
+}
 
 } // namespace
 
@@ -202,8 +344,8 @@ void tearDown(void) {}
 static void test_stopTicksFor_shortWaitsSleepInstead()
 {
     TEST_ASSERT_EQUAL_UINT32(0, stopTicksFor(0));
-    TEST_ASSERT_EQUAL_UINT32(0, stopTicksFor(1)); // 2 ticks: below MIN_STOP_TICKS
-    TEST_ASSERT_EQUAL_UINT32(MIN_STOP_TICKS, stopTicksFor(2));
+    TEST_ASSERT_EQUAL_UINT32(0, stopTicksFor(1));
+    TEST_ASSERT_TRUE(stopTicksFor(2) >= MIN_STOP_TICKS); // the 2 ms threshold
 }
 
 static void test_stopTicksFor_neverEndsAfterTheDeadline()
@@ -211,7 +353,7 @@ static void test_stopTicksFor_neverEndsAfterTheDeadline()
     for (uint32_t ms = 0; ms < 200000; ms++) {
         const uint64_t ticks = stopTicksFor(ms);
         TEST_ASSERT_TRUE(ticks * 1000 <= (uint64_t)ms * TICK_HZ);
-        if (ticks && ticks < MAX_STOP_TICKS) // and loses less than a tick to rounding
+        if (ticks && ticks < MAX_STOP_TICKS)
             TEST_ASSERT_TRUE((ticks + 1) * 1000 > (uint64_t)ms * TICK_HZ);
     }
 }
@@ -219,8 +361,9 @@ static void test_stopTicksFor_neverEndsAfterTheDeadline()
 static void test_stopTicksFor_clampsWithoutOverflow()
 {
     TEST_ASSERT_EQUAL_UINT32(MAX_STOP_TICKS, stopTicksFor(UINT32_MAX));
-    TEST_ASSERT_EQUAL_UINT32(MAX_STOP_TICKS, stopTicksFor(INT32_MAX)); // LONG_MAX from runOrDelay() with no threads
-    TEST_ASSERT_TRUE(MAX_STOP_TICKS < COUNTER_MASK);                   // elapsed stays unambiguous modulo the wrap
+    TEST_ASSERT_EQUAL_UINT32(MAX_STOP_TICKS, stopTicksFor(INT32_MAX)); // runOrDelay() with nothing scheduled
+    TEST_ASSERT_TRUE(MAX_STOP_TICKS < COUNTER_MASK);
+    TEST_ASSERT_TRUE(MIN_STOP_TICKS > EDGE_TICKS + 2);
 }
 
 static void test_ticksBetween_acrossCounterWrap()
@@ -230,31 +373,86 @@ static void test_ticksBetween_acrossCounterWrap()
     TEST_ASSERT_EQUAL_UINT32(COUNTER_MASK, ticksBetween(1, 0));
 }
 
-static void test_compareFor_staysBelowArr()
+// RM0461 defines a match only for 0 < CMP < ARR: every edge and lead must stay inside, and never be later than asked.
+static void test_compareFor_neverZeroOrArrAndNeverLate()
 {
-    for (uint32_t now = 0; now <= COUNTER_MASK; now++) {
-        const uint32_t cmp = compareFor(now, MIN_STOP_TICKS);
-        TEST_ASSERT_TRUE(cmp < COUNTER_MASK);
-        const uint32_t lead = ticksBetween(now, cmp);
-        TEST_ASSERT_TRUE(lead == MIN_STOP_TICKS || lead == MIN_STOP_TICKS - 1);
+    for (uint32_t lead : {MIN_STOP_TICKS - EDGE_TICKS, 1000u, MAX_STOP_TICKS - EDGE_TICKS}) {
+        for (uint32_t edge = 0; edge <= COUNTER_MASK; edge++) {
+            const uint32_t cmp = compareFor(edge, lead);
+            TEST_ASSERT_TRUE(cmp != 0 && cmp != COUNTER_MASK);
+            const uint32_t got = ticksBetween(edge, cmp);
+            TEST_ASSERT_TRUE(got <= lead && got + 2 >= lead);
+        }
     }
 }
 
-// Every partial sum of converted milliseconds equals the exact conversion of the summed time: no drift, ever.
-static void test_tickToMs_hasNoDriftOverRandomSequences()
+// Exact rational conversion: every partial sum equals floor(total ticks * 1000 / TICK_HZ).
+static void test_tickToMs_isExactOverRandomSequences()
 {
     for (uint32_t seed = 1; seed <= 20; seed++) {
         std::mt19937 rng(seed);
         TickToMs conv;
-        uint64_t halfTicks = 0, ms = 0;
+        uint64_t ticks = 0, ms = 0;
         for (int i = 0; i < 20000; i++) {
-            const uint32_t ticks = r32(rng) % (MAX_STOP_TICKS + 1);
-            const bool partial = r32(rng) & 1;
-            halfTicks += 2ull * ticks + partial;
-            ms += conv.convert(ticks, partial);
-            TEST_ASSERT_EQUAL_UINT64(halfTicks * 1000 / (2 * TICK_HZ), ms);
-            TEST_ASSERT_TRUE(conv.remainder() < 2 * TICK_HZ);
+            const uint32_t t = r32(rng) % (MAX_STOP_TICKS + 1);
+            ticks += t;
+            ms += conv.convert(t);
+            TEST_ASSERT_EQUAL_UINT64(ticks * 1000 / TICK_HZ, ms);
         }
+    }
+}
+
+// ---- Stop policy ----
+
+// The console UART does not wake the core, so a byte arriving in Stop is lost: Stop must stay off whenever the serial
+// API would act on such a byte, whether or not a client is connected yet (Web Serial sends no wake-up bytes).
+static void test_stopPermitted_onlyWithSerialApiDisabled()
+{
+    StopConditions ok = {true, false, false, false, false, false, true};
+    TEST_ASSERT_TRUE(stopPermitted(ok));
+    StopConditions c = ok;
+    c.serialApiEnabled = true;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+    c = ok, c.timerReady = false;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+    c = ok, c.debuggerAttached = true;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+    c = ok, c.serialModuleEnabled = true;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+    c = ok, c.consoleBusy = true;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+    c = ok, c.otherUartEnabled = true;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+    c = ok, c.sysclkIsMsi = false;
+    TEST_ASSERT_FALSE(stopPermitted(c));
+}
+
+// ---- Callers that cannot be woken ----
+
+// PRIMASK set: SysTick cannot be serviced, so millis() is frozen. Any wait timed by millis() would never end.
+static void test_wait_primaskCallerReturnsWithoutSpinning()
+{
+    FakeHw hw(signaled);
+    hw.primask = true;
+    TEST_ASSERT_FALSE(wait(hw, 50, signaled));
+    TEST_ASSERT_FALSE(hw.hung);
+    TEST_ASSERT_TRUE(hw.primask); // left as found
+    TEST_ASSERT_EQUAL_UINT32(0, hw.sleeps + hw.stops);
+}
+
+// BASEPRI/FAULTMASK block SysTick too, and unlike PRIMASK stop pending interrupts from ending WFI; handler mode blocks
+// SysTick when it runs at the same or higher priority.
+static void test_wait_otherwiseMaskedCallersReturnWithoutSleeping()
+{
+    for (int which = 0; which < 3; which++) {
+        FakeHw hw(signaled);
+        hw.basepri = which == 0;
+        hw.faultmask = which == 1;
+        hw.handlerMode = which == 2;
+        TEST_ASSERT_FALSE(wait(hw, 50, signaled));
+        TEST_ASSERT_FALSE(hw.hung);
+        TEST_ASSERT_FALSE(hw.primask);
+        TEST_ASSERT_EQUAL_UINT32(0, hw.sleeps + hw.stops);
     }
 }
 
@@ -262,192 +460,218 @@ static void test_tickToMs_hasNoDriftOverRandomSequences()
 
 static void test_wait_zeroDurationReturnsAtOnce()
 {
-    FakeHw hw(signaled, 0);
+    FakeHw hw(signaled);
     TEST_ASSERT_FALSE(wait(hw, 0, signaled));
     TEST_ASSERT_EQUAL_UINT32(0, hw.sleeps + hw.stops);
-    TEST_ASSERT_FALSE(hw.masked);
+    TEST_ASSERT_FALSE(hw.primask);
 }
 
 static void test_wait_signalRaisedBeforeIsConsumedWithoutSleeping()
 {
-    FakeHw hw(signaled, 0);
-    signaled = true; // interrupt() while the loop was busy
+    FakeHw hw(signaled);
+    signaled = true;
     TEST_ASSERT_TRUE(wait(hw, 1000, signaled));
     TEST_ASSERT_FALSE(signaled);
     TEST_ASSERT_EQUAL_UINT32(0, hw.sleeps + hw.stops);
-    TEST_ASSERT_FALSE(wait(hw, 5, signaled)); // and only once
 }
 
 static void test_wait_sleepOnlyEndsAtTheDeadline()
 {
     for (uint32_t ms : {1u, 2u, 3u, 7u, 250u, 1000u}) {
         FakeHw hw(signaled, 0, 777);
-        hw.stopEnabled = false; // no LSE / not opted in / debugger attached
+        hw.stopEnabled = false;
         TEST_ASSERT_FALSE(wait(hw, ms, signaled));
         TEST_ASSERT_EQUAL_UINT32(ms, hw.tick);
-        TEST_ASSERT_TRUE(hw.realMs() <= ms + 1.0); // ends on the SysTick that crosses the deadline
+        TEST_ASSERT_TRUE(hw.realMs() <= ms + 1.0);
         TEST_ASSERT_EQUAL_UINT32(0, hw.stops);
-        TEST_ASSERT_FALSE(hw.masked);
+        assertNoViolations(hw);
     }
 }
 
-static void test_wait_radioInterruptDuringSleepEndsIt()
-{
-    FakeHw hw(signaled, 0);
-    hw.stopEnabled = false;
-    hw.signalAt.push_back(123 * UNITS_PER_MS + 5);
-    TEST_ASSERT_TRUE(wait(hw, 5000, signaled));
-    TEST_ASSERT_TRUE(hw.realMs() < 124.0);
-    TEST_ASSERT_FALSE(signaled);
-}
-
-static void test_wait_radioInterruptDuringStopEndsIt()
-{
-    FakeHw hw(signaled, 333);
-    hw.signalAt.push_back(4321 * UNITS_PER_MS + 17);
-    TEST_ASSERT_TRUE(wait(hw, 30000, signaled));
-    TEST_ASSERT_TRUE(hw.stops >= 1);
-    TEST_ASSERT_TRUE(hw.realMs() < 4322.0);
-    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= 1.0);
-}
-
-// The interrupt lands after the signaled check, before the WFI: it is pending under the mask, so the WFI or Stop
-// returns at once and the next pass sees the signal. Checked unmasked, its handler would run before the WFI and the
-// wait would sleep on to the deadline.
-static void test_wait_interruptJustBeforeSleepIsNotLost()
+static void test_wait_radioDuringSleepOrStopEndsIt()
 {
     for (bool stop : {false, true}) {
-        FakeHw hw(signaled, 500);
+        FakeHw hw(signaled, 333);
         hw.stopEnabled = stop;
-        hw.raiseOnClockRead = true;
-        TEST_ASSERT_TRUE(wait(hw, 10000, signaled));
-        TEST_ASSERT_EQUAL_UINT64(0, hw.now);
-        TEST_ASSERT_FALSE(signaled);
+        TEST_ASSERT_TRUE(waitForRadio(hw, 5000, 4321 * UNITS_PER_MS + 17));
+        TEST_ASSERT_TRUE(hw.realMs() < 4321.1);
+        TEST_ASSERT_TRUE(stop == (hw.stops > 0));
+        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+        assertNoViolations(hw);
     }
 }
 
-// The same interrupt landing just before the mask: its handler has already run, so only a check made after masking
-// sees it before sleeping.
-static void test_wait_interruptJustBeforeMaskIsNotLost()
+// Raised after the signaled check (on the counter read before the Stop) or just before the mask: neither is lost.
+static void test_wait_interruptsAroundTheCheckAreNotLost()
 {
     for (bool stop : {false, true}) {
         FakeHw hw(signaled, 500);
         hw.stopEnabled = stop;
         hw.raiseBeforeMask = true;
         TEST_ASSERT_TRUE(wait(hw, 10000, signaled));
-        TEST_ASSERT_EQUAL_UINT64(0, hw.now);
+        TEST_ASSERT_TRUE(hw.realMs() < 0.01);
+
+        FakeHw hw2(signaled, 500);
+        hw2.stopEnabled = stop;
+        hw2.irqs.assign(1, Irq{1, true}); // pending under the mask before the WFI/Stop
+        signaled = false;
+        TEST_ASSERT_TRUE(wait(hw2, 10000, signaled));
+        TEST_ASSERT_TRUE(hw2.realMs() < 0.1);
+        assertNoViolations(hw2);
     }
 }
 
-static void test_wait_interruptDuringStopEntryAbandonsTheStop()
+// The radio interrupt arriving after stopOnce()'s pending check, while the CMP write is landing: the Stop returns at
+// once, and millis() is credited only the time that really passed.
+static void test_stopOnce_interruptBeforeStopEntryCreditsOnlyRealTime()
 {
-    FakeHw hw(signaled, 250);
-    hw.raiseInEdgeWait = true;
+    FakeHw hw(signaled, 1234);
+    hw.raiseOnArm = true;
     TEST_ASSERT_TRUE(wait(hw, 10000, signaled));
-    TEST_ASSERT_EQUAL_UINT32(0, hw.stops);
-    TEST_ASSERT_TRUE(hw.realMs() < 1.0);
+    TEST_ASSERT_EQUAL_UINT32(1, hw.stops);
+    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(1));
+    assertNoViolations(hw);
 }
 
-static void test_wait_simultaneousTimerAndRadioWakeReportsTheSignal()
+// Finding 2's case: 4096 wake-ups that come back before the counter has moved on. 4096 half ticks at 2048 Hz would be
+// a whole second of time that never passed.
+static void test_stopOnce_4096ImmediateWakeupsAddNoTime()
 {
-    FakeHw hw(signaled, 0);
-    // The first Stop is armed from the first edge (t = 1 tick) for stopTicksFor(1000) - 1 ticks; land the radio on it.
-    const uint64_t wakeAt = (1 + stopTicksFor(1000) - 1) * UNITS_PER_TICK;
-    hw.signalAt.push_back(wakeAt);
-    TEST_ASSERT_TRUE(wait(hw, 1000, signaled));
-    TEST_ASSERT_EQUAL_UINT64(wakeAt, hw.now);
+    FakeHw hw(signaled, 777);
+    for (int i = 0; i < 4096; i++) {
+        hw.raiseOnArm = true;
+        TEST_ASSERT_TRUE(wait(hw, 10000, signaled));
+        hw.unmaskIrqs();
+        signaled = false;
+    }
+    TEST_ASSERT_EQUAL_UINT32(4096, hw.stops);
+    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+    assertNoViolations(hw);
 }
 
-// A pending interrupt that hands over no work (a stale LPTIM match, a UART byte) only costs a pass round the loop.
-static void test_wait_spuriousWakeupsDoNotEndTheWait()
+static void test_stopOnce_100000ImmediateWakeupsAddNoTime()
 {
-    FakeHw hw(signaled, 0);
-    hw.pendingQuiet = true;
-    TEST_ASSERT_FALSE(wait(hw, 500, signaled));
-    TEST_ASSERT_TRUE(hw.realMs() <= 501.0);
-    TEST_ASSERT_TRUE(hw.tick >= 500);
+    FakeHw hw(signaled, 3);
+    for (int i = 0; i < 100000; i++) {
+        hw.raiseOnArm = true;
+        wait(hw, 10000, signaled);
+        hw.unmaskIrqs();
+        signaled = false;
+    }
+    TEST_ASSERT_EQUAL_UINT32(100000, hw.stops);
+    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+    assertNoViolations(hw);
 }
 
-static void test_wait_failedStopArmingFallsBackToSleep()
+// Radio interrupts at a fixed offset from a counter edge, each ending a Stop: the offsets an averaging scheme gets most
+// wrong (just after an edge, just before one) must be exact too.
+static void test_stopOnce_phaseLockedWakeupsDoNotDrift()
 {
-    FakeHw hw(signaled, 0);
-    hw.stopArms = false;
-    TEST_ASSERT_FALSE(wait(hw, 300, signaled));
-    TEST_ASSERT_EQUAL_UINT32(300, hw.tick);
-    TEST_ASSERT_EQUAL_UINT32(0, hw.stops);
-    TEST_ASSERT_TRUE(hw.sleeps > 0);
+    for (uint64_t offset : {uint64_t(1), uint64_t(5), UNITS_PER_TICK / 2, UNITS_PER_TICK - 5, UNITS_PER_TICK - 1}) {
+        FakeHw hw(signaled, 0);
+        for (int i = 0; i < 5000; i++) {
+            // The radio fires `offset` after an edge some 5-20 ms ahead.
+            const uint64_t edgeAhead = ((hw.now / UNITS_PER_TICK) + 200 + (i % 500)) * UNITS_PER_TICK;
+            TEST_ASSERT_TRUE(waitForRadio(hw, 30000, edgeAhead + offset - hw.now));
+        }
+        TEST_ASSERT_TRUE(hw.stops >= 5000);
+        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+        assertNoViolations(hw);
+    }
 }
 
-static void test_wait_maskedCallerKeepsBusyDelayAndMask()
+// A radio interrupt with a period that is an exact multiple of the tick, as a synchronous transmitter would produce.
+static void test_stopOnce_periodicRadioInterruptsDoNotDrift()
 {
-    FakeHw hw(signaled, 0);
-    hw.masked = true;
-    TEST_ASSERT_FALSE(wait(hw, 50, signaled));
-    TEST_ASSERT_EQUAL_UINT32(1, hw.busyDelays);
-    TEST_ASSERT_TRUE(hw.masked);
-    TEST_ASSERT_EQUAL_UINT32(0, hw.sleeps + hw.stops);
+    FakeHw hw(signaled, 999);
+    const uint64_t period = 3277 * UNITS_PER_TICK; // ~100 ms
+    uint64_t next = period;
+    for (int i = 0; i < 20000; i++) {
+        hw.irqs.assign(1, Irq{next, true});
+        TEST_ASSERT_TRUE(wait(hw, 60000, signaled));
+        hw.unmaskIrqs();
+        signaled = false;
+        next += period;
+    }
+    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+    assertNoViolations(hw);
 }
 
-// A long wait (runOrDelay() hands out INT32_MAX when nothing is scheduled) is split into Stops short enough for the
-// 16-bit counter, ends on time, and keeps millis() on real time.
+static void test_stopOnce_alternatingEarlyAndFullWakeups()
+{
+    FakeHw hw(signaled, 42, 100);
+    for (int i = 0; i < 20000; i++) {
+        if (i % 2)
+            TEST_ASSERT_FALSE(wait(hw, 50, signaled)); // runs to the timer
+        else
+            TEST_ASSERT_TRUE(waitForRadio(hw, 50, 20 * UNITS_PER_MS + 7));
+        hw.unmaskIrqs();
+    }
+    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+    assertNoViolations(hw);
+}
+
+// Back-to-back timer wake-ups for long enough to wrap the 16-bit counter many times over.
+static void test_stopOnce_longRunAcrossManyCounterWraps()
+{
+    for (uint32_t seed = 1; seed <= 3; seed++) {
+        std::mt19937 rng(seed);
+        FakeHw hw(signaled, r32(rng) % UNITS_PER_TICK, r32(rng) % UNITS_PER_MS);
+        for (int i = 0; i < 2000; i++) {
+            TEST_ASSERT_FALSE(wait(hw, 2 + r32(rng) % 5000, signaled));
+            hw.advance(hw.now + r32(rng) % (2 * UNITS_PER_MS), true); // the loop's own work between waits
+        }
+        TEST_ASSERT_TRUE(hw.realMs() > 50.0 * (COUNTER_MASK + 1) * 1000 / TICK_HZ); // at least 50 counter wraps
+        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+        assertNoViolations(hw);
+    }
+}
+
+// From the call to the return - entry edge, CMPOK, Stop, clock restore and exit edge included - a Stop never takes
+// longer than the ticks it was given, at any counter phase, so wait() never sleeps past its deadline.
+static void test_stopOnce_neverOutlastsItsBudget()
+{
+    for (uint32_t ticks : {MIN_STOP_TICKS, 100u, 5000u, MAX_STOP_TICKS}) {
+        for (uint64_t phase = 0; phase < UNITS_PER_TICK; phase += UNITS_PER_TICK / 16) {
+            FakeHw hw(signaled, phase);
+            hw.primask = true;
+            const uint64_t start = hw.now;
+            TEST_ASSERT_TRUE(stopOnce(hw, ticks));
+            TEST_ASSERT_TRUE(hw.now - start <= (uint64_t)ticks * UNITS_PER_TICK);
+            assertNoViolations(hw);
+        }
+    }
+}
+
 static void test_wait_longWaitIsSplitAndStaysOnTime()
 {
     FakeHw hw(signaled, 999);
     const uint32_t ms = 10 * 60 * 1000;
     TEST_ASSERT_FALSE(wait(hw, ms, signaled));
     TEST_ASSERT_TRUE(hw.stops >= ms / (MAX_STOP_TICKS * 1000 / TICK_HZ));
-    TEST_ASSERT_TRUE(hw.longestStopTicks <= MAX_STOP_TICKS);
     TEST_ASSERT_TRUE(hw.tick >= ms);
-    TEST_ASSERT_TRUE(hw.realMs() <= ms + 1.0);
-    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= 1.0);
+    TEST_ASSERT_TRUE(hw.realMs() <= ms + 2.0); // millis() carries < 1 ms of SysTick phase and < 1 ms of Stop remainder
+    TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+    assertNoViolations(hw);
 }
 
 static void test_wait_acrossMillisWrap()
 {
-    FakeHw hw(signaled, 0);
-    hw.tick = hw.tickBase = 0xFFFFFF00; // 256 ms before the wrap
+    FakeHw hw(signaled);
+    hw.tick = hw.tickBase = 0xFFFFFF00;
     TEST_ASSERT_FALSE(wait(hw, 1000, signaled));
     TEST_ASSERT_TRUE(hw.tick >= 1000 - 256 && hw.tick <= 1000 - 256 + 1);
     TEST_ASSERT_TRUE(hw.realMs() <= 1001.0);
 }
 
-// Back-to-back waits ending on timer wake-ups, as an idle node does all day: millis() must not gain the awake time
-// between a wake-up and the next Stop (counted by SysTick and, without the edge wait, by the LPTIM again).
-static void test_wait_repeatedFullStopsDoNotDrift()
+static void test_wait_spuriousWakeupsDoNotEndTheWait()
 {
-    for (uint32_t seed = 1; seed <= 5; seed++) {
-        std::mt19937 rng(seed);
-        FakeHw hw(signaled, r32(rng) % UNITS_PER_TICK, r32(rng) % UNITS_PER_MS);
-        for (int i = 0; i < 20000; i++) {
-            TEST_ASSERT_FALSE(wait(hw, 2 + r32(rng) % 400, signaled));
-            hw.unmaskIrqs();
-            hw.advance(hw.now + r32(rng) % 300, true); // the loop's own work between waits
-            hw.unmaskIrqs();
-        }
-        TEST_ASSERT_EQUAL_UINT32(0, hw.earlyStops);
-        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= 1.0);
-    }
-}
-
-// Many early wake-ups at random phases: each is credited half its partial tick, so the error stays a zero-mean
-// random walk (sigma = tick/sqrt(12) per wake-up) instead of always running slow.
-static void test_wait_repeatedEarlyWakeupsStayUnbiased()
-{
-    for (uint32_t seed = 1; seed <= 5; seed++) {
-        std::mt19937 rng(seed);
-        FakeHw hw(signaled, r32(rng) % UNITS_PER_TICK);
-        for (int i = 0; i < 20000; i++) {
-            hw.signalAt.assign(1, hw.now + 3 * UNITS_PER_MS + r32(rng) % (200 * UNITS_PER_MS));
-            const uint64_t deadlineUnits = hw.now + 300 * UNITS_PER_MS;
-            const bool r = wait(hw, 300, signaled);
-            TEST_ASSERT_TRUE(r);
-            TEST_ASSERT_TRUE(hw.now < deadlineUnits);
-            hw.unmaskIrqs();
-        }
-        const double sigma = (1000.0 / TICK_HZ) / std::sqrt(12.0) * std::sqrt((double)hw.earlyStops);
-        TEST_ASSERT_TRUE(hw.earlyStops > 10000);
-        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= 2.0 + 5 * sigma);
-    }
+    FakeHw hw(signaled);
+    for (uint64_t t = 1; t < 500; t += 37)
+        hw.irqs.push_back(Irq{t * UNITS_PER_MS + 11, false});
+    TEST_ASSERT_FALSE(wait(hw, 500, signaled));
+    TEST_ASSERT_TRUE(hw.tick >= 500 && hw.realMs() <= 502.0);
+    assertNoViolations(hw);
 }
 
 // Random mixes of deadlines, radio interrupts and Stop availability against the real-time oracle.
@@ -456,36 +680,85 @@ static void test_wait_randomizedSequencesKeepTheContract()
     for (uint32_t seed = 1; seed <= 10; seed++) {
         std::mt19937 rng(seed);
         FakeHw hw(signaled, r32(rng) % UNITS_PER_TICK, r32(rng) % UNITS_PER_MS);
-        hw.tick = hw.tickBase = r32(rng); // anywhere, including near the wrap
-        for (int i = 0; i < 5000; i++) {
+        hw.tick = hw.tickBase = r32(rng);
+        for (int i = 0; i < 3000; i++) {
             const uint32_t ms = r32(rng) % 3 == 0 ? r32(rng) % 5 : r32(rng) % 70000;
             hw.stopEnabled = r32(rng) % 4 != 0;
             const bool radio = r32(rng) % 2;
             const uint64_t at = hw.now + 1 + (uint64_t)(r32(rng) % (ms + 5)) * UNITS_PER_MS;
-            hw.signalAt.assign(radio ? 1 : 0, at);
+            hw.irqs.assign(radio ? 1 : 0, Irq{at, true});
             const uint32_t startTick = hw.tick;
             const uint64_t startUnits = hw.now;
             const bool r = wait(hw, ms, signaled);
             hw.unmaskIrqs();
-            TEST_ASSERT_FALSE(hw.masked);
+            TEST_ASSERT_FALSE(hw.primask);
             if (r) {
-                TEST_ASSERT_TRUE(radio);
-                TEST_ASSERT_TRUE(hw.now >= at);
-                TEST_ASSERT_TRUE(hw.now - at <= UNITS_PER_MS); // seen within a SysTick
+                TEST_ASSERT_TRUE(radio && hw.now >= at && hw.now - at <= UNITS_PER_MS);
             } else {
-                TEST_ASSERT_TRUE(hw.tick - startTick >= ms);
-                TEST_ASSERT_TRUE(hw.tick - startTick <= ms + 1);
-                // In real time, later only by what millis() had not yet credited: SysTick phase and Stop remainder
-                // (each under 1 ms) and at most one early wake-up's half tick.
-                TEST_ASSERT_TRUE(hw.now - startUnits <= ((uint64_t)ms + 3) * UNITS_PER_MS);
+                TEST_ASSERT_TRUE(hw.tick - startTick >= ms && hw.tick - startTick <= ms + 1);
+                // Later in real time only by what millis() still carries: SysTick phase and Stop remainder, each < 1 ms.
+                TEST_ASSERT_TRUE(hw.now - startUnits <= ((uint64_t)ms + 2) * UNITS_PER_MS);
                 TEST_ASSERT_TRUE(!radio || at > hw.now - UNITS_PER_MS);
             }
             signaled = false;
-            hw.pendingSignal = false;
         }
-        const double sigma = (1000.0 / TICK_HZ) / std::sqrt(12.0) * std::sqrt((double)hw.earlyStops);
-        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= 2.0 + 5 * sigma);
+        TEST_ASSERT_TRUE(std::fabs(hw.millisError()) <= stopErrorBoundMs(hw.stops));
+        assertNoViolations(hw);
     }
+}
+
+// ---- Timer start-up and failure paths ----
+
+static void test_startStopTimer_failuresReleaseEverything()
+{
+    for (int failure = 0; failure < 3; failure++) {
+        FakeHw hw(signaled);
+        hw.failReload = failure == 0;
+        hw.failCmpOk = failure == 1;
+        hw.failStart = failure == 2;
+        TEST_ASSERT_FALSE(startStopTimer(hw));
+        TEST_ASSERT_TRUE(hw.timerReleased);
+        TEST_ASSERT_FALSE(hw.timerWake);
+        TEST_ASSERT_FALSE(hw.timerConfigured);
+    }
+    FakeHw hw(signaled);
+    TEST_ASSERT_TRUE(startStopTimer(hw));
+    TEST_ASSERT_TRUE(hw.timerWake && !hw.timerReleased);
+}
+
+// A counter read failing before or after a Stop, a CMP write that never lands, or the LSE stopping while asleep:
+// SysTick is running again, the timer is released, Stop is off and the wait still ends on time in WFI.
+static void test_stopOnce_runtimeFaultsFallBackToSleep()
+{
+    for (int failure = 0; failure < 4; failure++) {
+        FakeHw hw(signaled, 77);
+        if (failure == 0)
+            hw.failReadAfter = 0; // the first read of the first Stop
+        if (failure == 1)
+            hw.failCmpOk = true;
+        if (failure == 2)
+            hw.failReadAfterWake = true;
+        if (failure == 3) {
+            hw.counterStopsAt = 300 * UNITS_PER_MS; // LSE dies; a radio frame wakes the core
+            hw.irqs.push_back(Irq{700 * UNITS_PER_MS, false});
+        }
+        TEST_ASSERT_FALSE(wait(hw, 1000, signaled));
+        TEST_ASSERT_FALSE(hw.sysTickFrozen);
+        TEST_ASSERT_EQUAL_UINT32(1, hw.faults);
+        TEST_ASSERT_TRUE(hw.timerReleased && !hw.stopEnabled);
+        TEST_ASSERT_TRUE(hw.sleeps > 0);
+        TEST_ASSERT_TRUE(hw.tick >= 1000);
+        assertNoViolations(hw);
+    }
+}
+
+static void test_stopOnce_clockRestoreFailureResets()
+{
+    FakeHw hw(signaled);
+    hw.failRestore = true;
+    hw.irqs.push_back(Irq{5 * UNITS_PER_MS, true});
+    wait(hw, 1000, signaled);
+    TEST_ASSERT_TRUE(hw.resetRequested);
 }
 
 void setup()
@@ -496,25 +769,31 @@ void setup()
     RUN_TEST(test_stopTicksFor_neverEndsAfterTheDeadline);
     RUN_TEST(test_stopTicksFor_clampsWithoutOverflow);
     RUN_TEST(test_ticksBetween_acrossCounterWrap);
-    RUN_TEST(test_compareFor_staysBelowArr);
-    RUN_TEST(test_tickToMs_hasNoDriftOverRandomSequences);
+    RUN_TEST(test_compareFor_neverZeroOrArrAndNeverLate);
+    RUN_TEST(test_tickToMs_isExactOverRandomSequences);
+    RUN_TEST(test_stopPermitted_onlyWithSerialApiDisabled);
+    RUN_TEST(test_wait_primaskCallerReturnsWithoutSpinning);
+    RUN_TEST(test_wait_otherwiseMaskedCallersReturnWithoutSleeping);
     RUN_TEST(test_wait_zeroDurationReturnsAtOnce);
     RUN_TEST(test_wait_signalRaisedBeforeIsConsumedWithoutSleeping);
     RUN_TEST(test_wait_sleepOnlyEndsAtTheDeadline);
-    RUN_TEST(test_wait_radioInterruptDuringSleepEndsIt);
-    RUN_TEST(test_wait_radioInterruptDuringStopEndsIt);
-    RUN_TEST(test_wait_interruptJustBeforeSleepIsNotLost);
-    RUN_TEST(test_wait_interruptJustBeforeMaskIsNotLost);
-    RUN_TEST(test_wait_interruptDuringStopEntryAbandonsTheStop);
-    RUN_TEST(test_wait_simultaneousTimerAndRadioWakeReportsTheSignal);
-    RUN_TEST(test_wait_spuriousWakeupsDoNotEndTheWait);
-    RUN_TEST(test_wait_failedStopArmingFallsBackToSleep);
-    RUN_TEST(test_wait_maskedCallerKeepsBusyDelayAndMask);
+    RUN_TEST(test_wait_radioDuringSleepOrStopEndsIt);
+    RUN_TEST(test_wait_interruptsAroundTheCheckAreNotLost);
+    RUN_TEST(test_stopOnce_interruptBeforeStopEntryCreditsOnlyRealTime);
+    RUN_TEST(test_stopOnce_4096ImmediateWakeupsAddNoTime);
+    RUN_TEST(test_stopOnce_100000ImmediateWakeupsAddNoTime);
+    RUN_TEST(test_stopOnce_phaseLockedWakeupsDoNotDrift);
+    RUN_TEST(test_stopOnce_periodicRadioInterruptsDoNotDrift);
+    RUN_TEST(test_stopOnce_alternatingEarlyAndFullWakeups);
+    RUN_TEST(test_stopOnce_longRunAcrossManyCounterWraps);
+    RUN_TEST(test_stopOnce_neverOutlastsItsBudget);
     RUN_TEST(test_wait_longWaitIsSplitAndStaysOnTime);
     RUN_TEST(test_wait_acrossMillisWrap);
-    RUN_TEST(test_wait_repeatedFullStopsDoNotDrift);
-    RUN_TEST(test_wait_repeatedEarlyWakeupsStayUnbiased);
+    RUN_TEST(test_wait_spuriousWakeupsDoNotEndTheWait);
     RUN_TEST(test_wait_randomizedSequencesKeepTheContract);
+    RUN_TEST(test_startStopTimer_failuresReleaseEverything);
+    RUN_TEST(test_stopOnce_runtimeFaultsFallBackToSleep);
+    RUN_TEST(test_stopOnce_clockRestoreFailureResets);
     exit(UNITY_END());
 }
 
