@@ -13,8 +13,7 @@
 // PKI-encrypted to the requester. DMs addressed to the requester still go back whatever their channel.
 // A node row's channel counts only with NODEINFO_BITFIELD_CHANNEL_PROVEN set: rows made from a PKI NodeInfo,
 // a shared contact or key verification carry a default 0 that would otherwise hand over the primary channel.
-// forgetChannel() ends a replay limited to a slot whose key or name changed: the requester proved the old one, and
-// without it broadcasts stored on the slot after the change kept going out until the replay ran dry.
+// NodeDB::forgetChannelProofs(), run on every channel change, makes each node prove its channel again.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
@@ -25,20 +24,6 @@
 #include "modules/StoreForwardModule.h"
 
 #if defined(ARCH_PORTDUINO)
-
-// Stands in for historySend() and getForPhone(), which also send over the mesh. Outside the anonymous namespace:
-// StoreForwardModule names it a friend.
-class StoreForwardModuleTestShim : public StoreForwardModule
-{
-  public:
-    void replaying(NodeNum to, uint8_t channel)
-    {
-        busy = true;
-        busyTo = to;
-        busyChannel = channel;
-    }
-    bool isReplaying() const { return busy; }
-};
 
 namespace
 {
@@ -148,30 +133,14 @@ void test_replay_channel_is_the_one_the_request_proved(void)
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
                                     "a row with the default channel 0 and no proof gets no broadcasts");
     peer->channel = 1;
-    peer->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+    nodeInfoLiteSetBit(peer, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, StoreForwardModule::replayChannelFor(request),
                                     "a PKI request gets the channel the requester was last heard on");
-    nodeDB->forgetChannelProof(2);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, StoreForwardModule::replayChannelFor(request), "another slot's change keeps it");
-    nodeDB->forgetChannelProof(1);
+    nodeDB->forgetChannelProofs();
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(StoreForwardModule::NO_CHANNEL, StoreForwardModule::replayChannelFor(request),
-                                    "once its slot changes, the old proof counts for nothing");
+                                    "after a channel change, the old proof counts for nothing");
     delete nodeDB;
     nodeDB = saved;
-}
-
-void test_slot_change_stops_a_replay_limited_to_it(void)
-{
-    StoreForwardModuleTestShim module;
-    module.replaying(PEER, 1);
-    module.forgetChannel(2);
-    TEST_ASSERT_TRUE_MESSAGE(module.isReplaying(), "another slot's change leaves it running");
-    module.forgetChannel(1);
-    TEST_ASSERT_FALSE_MESSAGE(module.isReplaying(), "a replay on a changed slot must stop");
-
-    module.replaying(LOCAL, StoreForwardModule::ANY_CHANNEL);
-    module.forgetChannel(1);
-    TEST_ASSERT_TRUE_MESSAGE(module.isReplaying(), "our own phone's replay is not limited to a slot");
 }
 
 // On an ESP32 S&F server, MeshService::sendToPhone() drops incoming text and the attached phone
@@ -227,7 +196,6 @@ void setup()
     RUN_TEST(test_historyAdd_full_ring_overwrites_from_the_start);
     RUN_TEST(test_replay_sends_broadcasts_only_from_the_proven_channel);
     RUN_TEST(test_replay_channel_is_the_one_the_request_proved);
-    RUN_TEST(test_slot_change_stops_a_replay_limited_to_it);
     RUN_TEST(test_localReplay_keeps_pki_encrypted_from_receipt);
     exit(UNITY_END());
 }
