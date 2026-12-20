@@ -22,6 +22,7 @@
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
 
+#include "UptimeClock.h"
 #include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
 #include "mesh/mesh-pb-constants.h"
@@ -250,6 +251,40 @@ void test_session_gate_accepts_key_from_a_get_response(void)
     uint8_t stale[8] = {0x29, 0x04, 0xb4, 0x78, 0xd8, 0x68, 0xa7, 0xff};
     memcpy(bad.session_passkey.bytes, stale, 8);
     TEST_ASSERT_FALSE(admin->checkPassKey(&bad));
+}
+
+// AdminModule::checkPassKey() ages the session passkey on the 64-bit uptime clock. On the 32-bit
+// millis() clock the age of a key repeats every 2^32 ms (~49.7 days), so a node that stayed up and
+// issued no newer key took a setter recorded with the old key as fresh again for another five
+// minutes: an admin command captured once could be replayed a counter cycle later.
+//
+// Regression guarded: going back to a 32-bit stamp or a Throttle::isWithinTimespanMs() age check
+// fails the last assertion. The middle one pins that the key does expire after 300 s.
+void test_expired_session_key_stays_expired_after_a_clock_wrap(void)
+{
+    Time::resetMonotonicForTests();
+    Time::setTestMillis(1000);
+    Time::serviceMonotonic();
+
+    meshtastic_AdminMessage getResponse = meshtastic_AdminMessage_init_zero;
+    admin->setPassKey(&getResponse);
+    meshtastic_AdminMessage setter = meshtastic_AdminMessage_init_zero;
+    setter.session_passkey = getResponse.session_passkey;
+    const bool fresh = admin->checkPassKey(&setter);
+
+    Time::advanceTestMillis(300 * 1000 + 1);
+    Time::serviceMonotonic();
+    const bool expired = admin->checkPassKey(&setter);
+
+    Time::advanceTestMillis(UINT32_MAX - 300 * 1000); // with the step above, exactly 2^32 ms since issue
+    Time::serviceMonotonic();
+    const bool afterWrap = admin->checkPassKey(&setter);
+
+    Time::useRealClock();
+    Time::resetMonotonicForTests();
+    TEST_ASSERT_TRUE(fresh);
+    TEST_ASSERT_FALSE_MESSAGE(expired, "the key must expire 300 s after issue");
+    TEST_ASSERT_FALSE_MESSAGE(afterWrap, "an expired key read as fresh once millis() wrapped");
 }
 
 // Decode the SecurityConfig out of the get_config response a handler queued in myReply.
@@ -908,6 +943,7 @@ void setup()
     RUN_TEST(test_remote_setter_without_session_is_rejected);
     RUN_TEST(test_expected_session_key_is_zero_before_any_get);
     RUN_TEST(test_session_gate_accepts_key_from_a_get_response);
+    RUN_TEST(test_expired_session_key_stays_expired_after_a_clock_wrap);
     RUN_TEST(test_remote_security_config_omits_private_key);
     RUN_TEST(test_local_security_config_keeps_private_key);
     RUN_TEST(test_local_security_config_applies_packet_signature_policy);
