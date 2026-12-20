@@ -20,6 +20,7 @@ struct PacketHistoryStruct {
     uint32_t reply_id;
     bool emoji;
     bool xeddsa_signed; // verification verdict from receipt time; see preparePayload()'s `local` case
+    bool pki_encrypted; // decrypted with PKI at receipt; restored in the same `local` case
     uint8_t payload[meshtastic_Constants_DATA_PAYLOAD_LEN];
     pb_size_t payload_size;
     int32_t rx_rssi;
@@ -33,6 +34,7 @@ struct PacketHistoryStruct {
 
 class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<meshtastic_StoreAndForward>
 {
+    friend class StoreForwardModuleTestShim; // test/test_admin_radio stands in for a replay in progress
     // packetHistory is allocated with ps_calloc / calloc, so it must be released with free(),
     // not delete[].
     struct CFreeDeleter {
@@ -41,6 +43,7 @@ class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<
 
     bool busy = 0;
     uint32_t busyTo = 0;
+    uint8_t busyChannel = 0; // the only channel whose broadcasts go to busyTo; see replayChannelFor()
     char routerMessage[meshtastic_Constants_DATA_PAYLOAD_LEN] = {0};
 
     std::unique_ptr<PacketHistoryStruct[], CFreeDeleter> packetHistory;
@@ -68,8 +71,17 @@ class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<
      */
     void historyAdd(const meshtastic_MeshPacket &mp);
     void statsSend(uint32_t to);
-    void historySend(uint32_t secAgo, uint32_t to);
-    uint32_t getNumAvailablePackets(NodeNum dest, uint32_t last_time);
+    /// replayChannelFor() values beyond a channel index: every channel (our own phone), or none.
+    static constexpr uint8_t ANY_CHANNEL = 0xFF;
+    static constexpr uint8_t NO_CHANNEL = 0xFE;
+    /// The channel whose broadcasts a request may get back: the one it proved it holds the key for.
+    static uint8_t replayChannelFor(const meshtastic_MeshPacket &request);
+    static bool isReplayable(const PacketHistoryStruct &entry, NodeNum dest, uint8_t channel);
+
+    void historySend(uint32_t secAgo, uint32_t to, uint8_t channel = ANY_CHANNEL);
+    /// The channels changed: end the replay in progress, whose requester proved the old ones. Our phone's resumes.
+    void stopReplay();
+    uint32_t getNumAvailablePackets(NodeNum dest, uint32_t last_time, uint8_t channel = ANY_CHANNEL);
 
     /**
      * Send our payload into the mesh

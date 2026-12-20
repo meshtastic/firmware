@@ -51,7 +51,8 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     /**
      * Answer a position request that arrived on a channel we never share position on (the event channel):
      * the reply goes out on the position channel at that channel's precision, tagged as a reply to req.
-     * Subject to the same reply throttle as allocReply(). No-op when no channel carries positions.
+     * Subject to the same rules as allocReply(): the reply throttle, and no reply at all on a TAK tracker.
+     * No-op when no channel carries positions.
      */
     void replyOnPositionChannel(const meshtastic_MeshPacket &req);
 
