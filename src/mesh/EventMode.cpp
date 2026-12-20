@@ -16,6 +16,8 @@ static_assert(std::is_integral<BuildHopLimitType>::value && !std::is_same<BuildH
                   kBuildHopLimitSetting >= 0 && kBuildHopLimitSetting <= HOP_MAX,
               "USERPREFS_EVENT_MODE_HOP_LIMIT must be an integer between 0 and 7");
 
+// Without a factory profile EventMode.h folds everything to constants; only the check above stays.
+#if !MESHTASTIC_EXCLUDE_FACTORY_PROFILE
 struct State {
     bool decided;
     bool active;
@@ -50,8 +52,10 @@ const State &decide()
     }
     return state;
 }
+#endif
 } // namespace
 
+#if !MESHTASTIC_EXCLUDE_FACTORY_PROFILE
 namespace eventMode
 {
 bool active()
@@ -82,3 +86,4 @@ void resetForTest()
 }
 #endif
 } // namespace eventMode
+#endif
