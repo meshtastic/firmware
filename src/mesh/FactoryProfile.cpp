@@ -676,16 +676,16 @@ const uint8_t *factoryProfileEmbeddedSlot()
     return p;
 }
 
-bool factoryProfileMergeConfig(meshtastic_LocalConfig &config, bool ownerLicensed)
+bool factoryProfileMergeConfig(meshtastic_LocalConfig &config, bool remoteAdminReachable)
 {
     auto profile = decodeAccepted();
     if (!profile)
         return false;
     if (profile->has_config)
         applyConfig(profile->config, config);
-    // A factory reset or a lost config file keeps a licensed owner, who skips PKI: managed mode would lock out every admin
-    if (config.security.is_managed && ownerLicensed) {
-        LOG_WARN("Factory profile managed mode left off: the owner is licensed");
+    // Managed mode refuses local admin, so with no remote admin either it would lock out everyone
+    if (config.security.is_managed && !remoteAdminReachable) {
+        LOG_WARN("Factory profile managed mode left off: no admin can reach this device over the mesh");
         config.security.is_managed = false;
     }
     if (profile->has_fixed_position) {

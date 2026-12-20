@@ -1,5 +1,6 @@
 // NodeDB boot-recovery contract: an undecodable config.proto must freeze identity (no keygen, no
 // overwrite), an absent one takes the fresh-install path, and a corrupt nodes.proto does neither.
+// With a factory profile in the image (src/mesh/FactoryProfile.cpp), recovery must not lock the device.
 // The tests are a ladder (state=per-suite): arrange /prefs, then "reboot" a fresh NodeDB.
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -16,11 +17,13 @@
 // The identity-freeze contract only exists where there is a filesystem and boot keygen.
 #if defined(FSCom) && !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
 
+#include "mesh/FactoryProfile.h"
 #include "mesh/NodeDB.h"
 #include "mesh/TypeConversions.h"
 #include <ErriezCRC32.h>
 #include <cstdio>
 #include <cstring>
+#include <pb_encode.h>
 #include <vector>
 
 // Friend seam declared in NodeDB.h (PIO_UNIT_TESTING): read the private degraded-boot flag.
@@ -30,6 +33,7 @@ class NodeDBTestShim : public NodeDB
   public:
     static bool decodeFailed(const NodeDB *db) { return db->configDecodeFailed; }
     static void installModuleDefaults(NodeDB *db) { db->installDefaultModuleConfig(); }
+    static void installConfigDefaults(NodeDB *db) { db->installDefaultConfig(true); }
 };
 
 namespace
@@ -84,6 +88,37 @@ uint64_t fileFingerprint(const char *path)
 // A varint tag of five 0xFF bytes overflows 32 bits, so nanopb fails deterministically.
 const uint8_t kGarbage[32] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
                               0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+// --- Factory profile slot (the image's slot is pointed at this buffer) ---
+
+uint8_t profileSlot[FACTORY_PROFILE_SLOT_SIZE];
+
+void putLe32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = (v >> (8 * i)) & 0xff;
+}
+
+void useProfile(const meshtastic_FactoryProfile &p)
+{
+    memset(profileSlot, 0, sizeof(profileSlot));
+    pb_ostream_t os = pb_ostream_from_buffer(profileSlot + FACTORY_PROFILE_HEADER_SIZE, FACTORY_PROFILE_PAYLOAD_MAX);
+    TEST_ASSERT_TRUE(pb_encode(&os, &meshtastic_FactoryProfile_msg, &p));
+    memcpy(profileSlot, "MeshFactoryProf", 16);
+    profileSlot[16] = FACTORY_PROFILE_HEADER_VERSION;
+    profileSlot[18] = FACTORY_PROFILE_HEADER_SIZE;
+    putLe32(profileSlot + 20, os.bytes_written);
+    putLe32(profileSlot + 24, crc32Buffer(profileSlot + FACTORY_PROFILE_HEADER_SIZE, os.bytes_written));
+    factoryProfileUseSlotForTest(profileSlot);
+}
+
+meshtastic_FactoryProfile namedProfile()
+{
+    meshtastic_FactoryProfile p = meshtastic_FactoryProfile_init_zero;
+    p.version = FACTORY_PROFILE_FORMAT_VERSION;
+    strcpy(p.name, "Recovery");
+    return p;
+}
 
 // --- Reboot helper ---
 
@@ -483,6 +518,48 @@ static void test_reservedSavedNodeNum_keylessRemoteRowIsKept(void)
     bootWithRemoteNineInPlaceOfSelf(true);
 }
 
+// --- Factory profile in the image ---
+
+// Under test: NodeDB::installDefaultConfig() telling factoryProfileMergeConfig() whether a remote admin can reach the
+// device. A boot that can't read config.proto installs defaults with the radio off, so no admin can reach it over the
+// mesh, and managed mode (which refuses the app's admin, factory reset included) would leave a full-erase reflash as
+// the only way back. The profile's managed mode must stay off on that boot; the rest of the profile still applies.
+// A factory reset later on that same boot installs the profile with its radio settings, so managed mode must come
+// back there: judging by the boot's degraded flag alone would save the profile without it.
+static void test_corruptConfig_managedProfileLeavesLocalAdminOpen(void)
+{
+    TEST_MESSAGE("=== Managed profile + corrupt config.proto: managed mode stays off while the radio is off ===");
+    auto p = namedProfile();
+    p.has_config = true;
+    p.config.has_lora = true;
+    p.config.lora.has_region = true;
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    p.config.has_security = true;
+    p.config.security.has_is_managed = true;
+    p.config.security.is_managed = true;
+    p.config.security.admin_key_count = 1;
+    p.config.security.admin_key[0].size = 32;
+    memcpy(p.config.security.admin_key[0].bytes, basePublicKey, 32); // a real curve point, so the profile is accepted
+    useProfile(p);
+    writeFileBytes(configFileName, kGarbage, sizeof(kGarbage));
+
+    rebootNodeDB();
+
+    TEST_ASSERT_TRUE(NodeDBTestShim::decodeFailed(nodeDB));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_UNSET, config.lora.region);
+    TEST_ASSERT_FALSE(config.security.is_managed);
+    TEST_ASSERT_EQUAL(1, config.security.admin_key_count); // the profile itself was applied
+
+    NodeDBTestShim::installConfigDefaults(nodeDB); // what a factory reset installs, still on the degraded boot
+    TEST_ASSERT_TRUE(NodeDBTestShim::decodeFailed(nodeDB));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region);
+    TEST_ASSERT_TRUE(config.security.is_managed);
+
+    factoryProfileUseSlotForTest(nullptr); // leave the stock image and the healthy config behind
+    writeFileBytes(configFileName, goodConfigBytes.data(), goodConfigBytes.size());
+    rebootNodeDB();
+}
+
 NBR_TEST_ENTRY void setup()
 {
     initializeTestEnvironment();
@@ -518,6 +595,9 @@ NBR_TEST_ENTRY void setup()
     RUN_TEST(test_reservedSavedNodeNum_selfRowDroppedAtBootBeforeRegionSet);
     RUN_TEST(test_reservedSavedNodeNum_remoteRowWithOtherKeyIsKept);
     RUN_TEST(test_reservedSavedNodeNum_keylessRemoteRowIsKept);
+
+    printf("\n=== Factory profile in the image ===\n");
+    RUN_TEST(test_corruptConfig_managedProfileLeavesLocalAdminOpen);
 
     exit(UNITY_END());
 }

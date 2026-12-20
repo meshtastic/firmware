@@ -109,8 +109,8 @@ const uint8_t *factoryProfileEmbeddedSlot();
 
 // Merge the embedded profile onto installed defaults; every section shares one accept/reject decision per boot.
 // True if applied, else the target is untouched. Only settings the profile carries change; its lists replace defaults.
-// ownerLicensed is the owner as it stands: a licensed owner can't do PKI admin, so managed mode is left off for one.
-bool factoryProfileMergeConfig(meshtastic_LocalConfig &config, bool ownerLicensed);
+// Without remoteAdminReachable (no admin can reach the device over the mesh this boot) managed mode is left off.
+bool factoryProfileMergeConfig(meshtastic_LocalConfig &config, bool remoteAdminReachable);
 bool factoryProfileMergeModuleConfig(meshtastic_LocalModuleConfig &moduleConfig);
 bool factoryProfileMergeChannels(meshtastic_ChannelFile &channelFile);
 bool factoryProfileMergeOwner(meshtastic_User &owner);

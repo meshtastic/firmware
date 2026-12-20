@@ -1524,7 +1524,9 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     meshtastic_Config_DeviceConfig_Role profileRole;
     if (factoryProfileRole(profileRole))
         installRoleDefaults(profileRole);
-    factoryProfileMergeConfig(config, owner.is_licensed);
+    // A licensed owner skips PKI decryption, and defaults standing in for an unreadable config keep the radio off
+    const bool standInForUnreadableConfig = configDecodeFailed && !configLoadComplete;
+    factoryProfileMergeConfig(config, !owner.is_licensed && !standInForUnreadableConfig);
 }
 
 void NodeDB::initConfigIntervals()
