@@ -132,12 +132,10 @@ void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to, uint8_t chann
     setIntervalFromNow(this->packetTimeMax); // Delay start of sending payloads
 }
 
-void StoreForwardModule::forgetChannel(uint8_t channel)
+void StoreForwardModule::stopReplay()
 {
-    if (this->busy && this->busyChannel == channel) {
-        this->busy = false;
-        this->requestCount = 0;
-    }
+    this->busy = false;
+    this->requestCount = 0;
 }
 
 /**
@@ -184,7 +182,7 @@ meshtastic_MeshPacket *StoreForwardModule::getForPhone()
             if (histSize) {
                 this->busy = true;
                 this->busyTo = to;
-                this->busyChannel = ANY_CHANNEL; // every channel, so no slot change stops it
+                this->busyChannel = ANY_CHANNEL; // our own phone gets every channel, also when runOnce() sends it
             } else {
                 return nullptr;
             }
