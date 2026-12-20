@@ -1917,8 +1917,9 @@ void NodeDB::installDefaultModuleConfig()
 #endif // !MESHTASTIC_EXCLUDE_BEACON
 
     initModuleConfigIntervals();
+    // Only while the device keeps the profile's role: module recovery must not apply a role the user has since changed
     meshtastic_Config_DeviceConfig_Role profileRole;
-    if (factoryProfileRole(profileRole))
+    if (factoryProfileRole(profileRole) && profileRole == config.device.role)
         installRoleModuleDefaults(profileRole);
     factoryProfileMergeModuleConfig(moduleConfig);
 }

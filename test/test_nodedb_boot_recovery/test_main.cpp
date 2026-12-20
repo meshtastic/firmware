@@ -1,6 +1,7 @@
 // NodeDB boot-recovery contract: an undecodable config.proto must freeze identity (no keygen, no
 // overwrite), an absent one takes the fresh-install path, and a corrupt nodes.proto does neither.
-// With a factory profile in the image (src/mesh/FactoryProfile.cpp), recovery must not lock the device.
+// With a factory profile in the image (src/mesh/FactoryProfile.cpp), recovery must not lock the device or
+// apply a role the user has since changed.
 // The tests are a ladder (state=per-suite): arrange /prefs, then "reboot" a fresh NodeDB.
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -560,6 +561,32 @@ static void test_corruptConfig_managedProfileLeavesLocalAdminOpen(void)
     rebootNodeDB();
 }
 
+// Under test: NodeDB::installDefaultModuleConfig() installing the profile role's module defaults. Module settings
+// are rebuilt on their own when module.proto is missing or too old, while config.proto keeps the role the user may
+// have changed since. A SENSOR profile's defaults turn on environment telemetry, which a device the user moved to
+// another role must not start broadcasting; a device still on SENSOR gets them back.
+static void test_moduleRecovery_profileRoleDefaultsOnlyForThatRole(void)
+{
+    TEST_MESSAGE("=== Module defaults rebuilt: the profile's role defaults only while the device keeps that role ===");
+    auto p = namedProfile();
+    p.has_config = true;
+    p.config.has_device = true;
+    p.config.device.has_role = true;
+    p.config.device.role = meshtastic_Config_DeviceConfig_Role_SENSOR;
+    useProfile(p);
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    NodeDBTestShim::installModuleDefaults(nodeDB);
+    TEST_ASSERT_FALSE(moduleConfig.telemetry.environment_measurement_enabled);
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_SENSOR;
+    NodeDBTestShim::installModuleDefaults(nodeDB);
+    TEST_ASSERT_TRUE(moduleConfig.telemetry.environment_measurement_enabled);
+
+    factoryProfileUseSlotForTest(nullptr);
+    rebootNodeDB(); // RAM back to what is on disk
+}
+
 NBR_TEST_ENTRY void setup()
 {
     initializeTestEnvironment();
@@ -598,6 +625,7 @@ NBR_TEST_ENTRY void setup()
 
     printf("\n=== Factory profile in the image ===\n");
     RUN_TEST(test_corruptConfig_managedProfileLeavesLocalAdminOpen);
+    RUN_TEST(test_moduleRecovery_profileRoleDefaultsOnlyForThatRole);
 
     exit(UNITY_END());
 }
