@@ -176,9 +176,9 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     const bool wide = graphics::currentResolution == graphics::ScreenResolution::High;
     const int colW = SCREEN_WIDTH * (wide ? 56 : 45) / 100;
     int unitW = 0;
-    if (wide)
-        for (size_t i = first; i < rows.size() && i < first + maxRows; i++)
-            unitW = max(unitW, (int)display->getStringWidth(rows[i].unit));
+    if (wide) // over every page, so the values stay put when the list pages
+        for (const Row &r : rows)
+            unitW = max(unitW, (int)display->getStringWidth(r.unit));
     // Units end clear of the selection marker
     const int valueRight = x + colW - (unitW ? unitW + 11 : 5);
 
@@ -211,41 +211,40 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     // in segments falls back to the font
     const int panelW = SCREEN_WIDTH - colW - 8;
     const int digitsTop = top + FONT_HEIGHT_SMALL;
-    const int captionY = big.caption != nullptr ? ageY - FONT_HEIGHT_SMALL + 3 : ageY;
-    float scale = 0;
-    bool segmented = wide && segmentable(big.value);
-    if (segmented) {
-        scale = 2.0f;
-        while (scale > SEGMENT_MIN_SCALE &&
-               (digitsTop + segmentedHeight(scale) > captionY - 2 || segmentedWidth(big.value, scale) > panelW))
-            scale -= 0.05f;
-        segmented = digitsTop + segmentedHeight(scale) <= captionY - 2 && segmentedWidth(big.value, scale) <= panelW;
-    }
+    const int segCaptionY = big.caption != nullptr ? ageY - FONT_HEIGHT_SMALL + 3 : ageY;
+    auto fits = [&](float scale) {
+        return digitsTop + segmentedHeight(scale) <= segCaptionY - 2 && segmentedWidth(big.value, scale) <= panelW;
+    };
+    const bool canSegment = wide && segmentable(big.value);
+    float scale = 2.0f;
+    while (canSegment && scale > SEGMENT_MIN_SCALE && !fits(scale))
+        scale -= 0.05f;
+    const bool segmented = canSegment && fits(scale);
+
+    int captionY;
+    bool showAge;
     if (segmented) {
         drawSegmented(display, centerX - segmentedWidth(big.value, scale) / 2, digitsTop, big.value, scale);
+        captionY = segCaptionY;
+        showAge = true;
+    } else {
+        // Drawn twice a pixel apart: the large font is a thin 16pt on nRF52, which reads weak at this size
+        const int bigY = top + FONT_HEIGHT_SMALL - 3;
+        display->setFont(FONT_LARGE);
         display->setTextAlignment(TEXT_ALIGN_CENTER);
-        if (big.caption != nullptr)
-            display->drawString(centerX, captionY, big.caption);
-        display->setTextAlignment(TEXT_ALIGN_RIGHT);
-        display->drawString(x + SCREEN_WIDTH, ageY, agoString((millis() - atMs) / 1000) + " ago");
-        display->setTextAlignment(TEXT_ALIGN_LEFT);
-        graphics::drawCommonFooter(display, x, y);
-        return;
+        display->drawString(centerX, bigY, big.value);
+        display->drawString(centerX + 1, bigY, big.value);
+        display->setFont(FONT_SMALL);
+        captionY = bigY + FONT_HEIGHT_LARGE - 3;
+        // Only where a row is free below the large value: on 64x32 the last row runs into it
+        showAge = ageY >= bigY + FONT_HEIGHT_LARGE - 3;
     }
 
-    // Drawn twice a pixel apart: the large font is a thin 16pt on nRF52, which reads weak at this size
-    const int bigY = top + FONT_HEIGHT_SMALL - 3;
-    display->setFont(FONT_LARGE);
     display->setTextAlignment(TEXT_ALIGN_CENTER);
-    display->drawString(centerX, bigY, big.value);
-    display->drawString(centerX + 1, bigY, big.value);
-    display->setFont(FONT_SMALL);
     if (big.caption != nullptr)
-        display->drawString(centerX, bigY + FONT_HEIGHT_LARGE - 3, big.caption);
-
+        display->drawString(centerX, captionY, big.caption);
     display->setTextAlignment(TEXT_ALIGN_RIGHT);
-    // Only where a row is free below the large value: on 64x32 the last row runs into it
-    if (ageY >= bigY + FONT_HEIGHT_LARGE - 3)
+    if (showAge)
         display->drawString(x + SCREEN_WIDTH, ageY, agoString((millis() - atMs) / 1000) + " ago");
     display->setTextAlignment(TEXT_ALIGN_LEFT);
     graphics::drawCommonFooter(display, x, y);
