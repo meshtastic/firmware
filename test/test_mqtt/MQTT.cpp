@@ -3,7 +3,8 @@
 // Why: the broker is a second, non-RF ingress into the mesh and the firmware's outbound
 // mirror; a policy regression can leak private positions or accept forged downlink.
 // Regression guarded: a proxied packet read from the wrong variant, a private position
-// published on a public server, and a signature policy bypass on downlink.
+// published on a public server, a decoded admin reply published to the broker, and a
+// signature policy bypass on downlink.
 
 #include "DebugConfiguration.h"
 #include "TestUtil.h"
@@ -522,6 +523,41 @@ void test_explicitPkiPositionStillPublishesWithEventPolicy(void)
 
     TEST_ASSERT_EQUAL(1, pubsub->published_.size());
     TEST_ASSERT_EQUAL_STRING("msh/2/e/PKI/!12345678", pubsub->published_.front().first.c_str());
+}
+
+// MQTT::onSend() with encryption_enabled off publishes the decoded copy of a packet, PKI ones on the
+// "PKI" topic. An admin reply decoded that way carries what the admin asked for - a channel's PSK, a
+// session passkey - so it reached the broker and every subscriber in clear, even for a channel with
+// uplink off. Admin traffic is published only as it went over the air, and dropped when there is no
+// encrypted copy. A text on the same path is the control: the decoded publish itself is unchanged.
+//
+// Regression guarded: removing the ADMIN_APP branch publishes the decoded copy and fails the id
+// check; dropping in it even with an encrypted copy publishes nothing and fails the first count.
+void test_adminReplyIsNotPublishedDecoded(void)
+{
+    meshtastic_MeshPacket admin = decoded;
+    admin.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    admin.pki_encrypted = true;
+    meshtastic_MeshPacket encryptedPki = encrypted;
+    encryptedPki.pki_encrypted = true;
+
+    mqtt->onSend(encryptedPki, admin, 0);
+    TEST_ASSERT_EQUAL(1, pubsub->published_.size());
+    const DecodedServiceEnvelope &env = std::get<DecodedServiceEnvelope>(pubsub->published_.front().second);
+    TEST_ASSERT_EQUAL_STRING("msh/2/e/PKI/!12345678", pubsub->published_.front().first.c_str());
+    TEST_ASSERT_TRUE(env.validDecode);
+    TEST_ASSERT_EQUAL_MESSAGE(encryptedPki.id, env.packet->id, "an admin reply must go out as its encrypted copy");
+    TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, env.packet->which_payload_variant);
+
+    pubsub->published_.clear();
+    mqtt->onSend(admin, admin, 0); // no encrypted copy to fall back to
+    TEST_ASSERT_TRUE_MESSAGE(pubsub->published_.empty(), "a decoded admin message reached the broker");
+
+    meshtastic_MeshPacket text = decoded;
+    text.pki_encrypted = true;
+    mqtt->onSend(encryptedPki, text, 0);
+    TEST_ASSERT_EQUAL(1, pubsub->published_.size());
+    TEST_ASSERT_EQUAL(decoded.id, std::get<DecodedServiceEnvelope>(pubsub->published_.front().second).packet->id);
 }
 
 // Verify that the decoded MeshPacket is proxied through the MeshService when encryption_enabled = false.
@@ -1678,6 +1714,7 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_sendDirectlyConnectedDecoded);
     RUN_TEST(test_sendDirectlyConnectedEncrypted);
+    RUN_TEST(test_adminReplyIsNotPublishedDecoded);
     RUN_TEST(test_eventPositionPublicationFollowsCompileTimePolicy);
     RUN_TEST(test_privatePositionStillPublishesWithEventPolicy);
     RUN_TEST(test_explicitPkiPositionStillPublishesWithEventPolicy);
