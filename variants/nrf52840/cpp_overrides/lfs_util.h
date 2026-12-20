@@ -67,10 +67,21 @@ void logLegacy(const char *level, const char *fmt, ...);
 #endif
 
 #ifndef LFS_NO_ERROR
-#define LFS_ERROR(fmt, ...) logLegacy("ERROR", "lfs error:%d: " fmt "\n", __LINE__, __VA_ARGS__)
+#define LFS_ERROR_LOG(fmt, ...) logLegacy("ERROR", "lfs error:%d: " fmt "\n", __LINE__, __VA_ARGS__)
 #else
-#define LFS_ERROR(fmt, ...)
+#define LFS_ERROR_LOG(fmt, ...)
 #endif
+
+// lfs.c reports a metadata pair with no valid block only through this message, then returns LFS_ERR_CORRUPT.
+// Nothing repairs it, and block allocation walks every pair, so writes keep failing until a format.
+// lfs_corrupt_dir_pair() in main-nrf52.cpp flags it for a format. The compiler folds the string compare at each call site.
+extern void lfs_corrupt_dir_pair(uint32_t pair0, uint32_t pair1);
+#define LFS_ERROR(fmt, ...)                                                                                                      \
+    do {                                                                                                                         \
+        LFS_ERROR_LOG(fmt, __VA_ARGS__);                                                                                         \
+        if (__builtin_strncmp(fmt, "Corrupted dir pair", 18) == 0)                                                               \
+            lfs_corrupt_dir_pair(__VA_ARGS__);                                                                                   \
+    } while (0)
 
 // Runtime assertions
 #ifndef LFS_NO_ASSERT

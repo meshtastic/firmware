@@ -318,11 +318,16 @@ jobs:
             ./Meshtastic_nRF52_factory_erase*.uf2
           retention-days: 30
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: firmware-${{matrix.arch}}-${{ needs.version.outputs.long }}
-          merge-multiple: true
-          path: ./output
+      # The files are already here from the first download. Fetching the artifact just uploaded
+      # races its listing and fails with "Artifact not found".
+      - name: Stage the repackaged files
+        run: |
+          shopt -s nullglob
+          mkdir -p ./output
+          files=(./firmware-*.mt.json ./firmware-*.bin ./firmware-*.uf2 ./firmware-*.hex ./firmware-*.zip \
+            ./device-*.sh ./device-*.bat ./littlefs-*.bin ./bleota*bin ./mt-*-ota.bin \
+            ./Meshtastic_nRF52_factory_erase*.uf2)
+          if ((${#files[@]})); then cp "${files[@]}" ./output/; fi
 
       # For diagnostics
       - name: Show artifacts
@@ -579,7 +584,7 @@ jobs:
       # exists, which leaves the MSI unsigned rather than failing the release.
       - name: Sign the MSI
         if: env.SIGNPATH_ENABLED == 'true'
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}

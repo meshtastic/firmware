@@ -174,6 +174,13 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
             LOG_INFO("Ignore decoded admin packet");
             return;
         }
+        // The PKI topic names no channel, so a decoded envelope on it would be stamped onto the primary
+        // channel below without that channel's downlink_enabled ever being checked. It only carries
+        // plaintext direct messages, so accept nothing that is not addressed to us.
+        if (strcmp(e.channel_id, "PKI") == 0 && !isToUs(p.get())) {
+            LOG_INFO("Ignore decoded PKI-topic msg not to us");
+            return;
+        }
         p->channel = ch.index;
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Already-decoded downlink skips perhapsDecode's crypto path entirely, so enforce the
