@@ -95,17 +95,74 @@ constexpr StopState initialStopState(bool lseReady, bool msiWithoutPll, bool clo
     return lseReady && msiWithoutPll && !clockFaultSincePowerOn ? StopState::NotStarted : StopState::Unavailable;
 }
 
-/// Brings up LPTIM1: on any failure the timer is released (reset, clock off, interrupt and wake-up lines masked and
-/// cleared) before returning false, so no half-configured state is left behind.
-template <typename Hw> bool startStopTimer(Hw &hw)
+enum Lptim : uint8_t { LPTIM_1, LPTIM_3, LPTIM_COUNT };
+enum WakeLine : uint8_t { WAKE_LPTIM1, WAKE_LPTIM3, WAKE_RADIO, WAKE_COUNT }; // EXTI direct lines 29, 31, 44
+
+/// What startStopTimer() took over, recorded before each change, so that releasing gives back only that and leaves
+/// the rest as it was found: the radio's EXTI line (enabled by HAL_SUBGHZ_Init()), an LSI that IWDG or anyone else
+/// already runs, an LPTIM clocked by someone else.
+struct TimerClaim {
+    bool lptim[LPTIM_COUNT] = {}; // clocked and reset here; released by RCC reset (ES0506 2.5.1)
+    bool irq[LPTIM_COUNT] = {};   // NVIC line enabled here
+    bool line[WAKE_COUNT] = {};   // EXTI line unmasked here
+    bool lsi = false;             // LSI was off and was switched on here
+};
+
+/// Gives back what `claim` records (wake lines first, the LSI last, after LPTIM3 stops using it) and forgets it, so
+/// calling it again does nothing.
+template <typename Hw> void releaseStopTimers(Hw &hw, TimerClaim &claim)
 {
-    hw.resetTimer();
+    for (uint8_t l = 0; l < WAKE_COUNT; l++)
+        if (claim.line[l])
+            hw.maskWakeLine(WakeLine(l));
+    for (uint8_t t = 0; t < LPTIM_COUNT; t++) {
+        if (claim.irq[t])
+            hw.disableIrq(Lptim(t));
+        if (claim.lptim[t]) {
+            hw.releaseLptim(Lptim(t));    // RCC reset drops its flags, so the level line falls ...
+            hw.clearPendingIrq(Lptim(t)); // ... before its NVIC pending bit is cleared
+        }
+    }
+    if (claim.lsi)
+        hw.stopLsi();
+    claim = TimerClaim();
+}
+
+/// Brings up LPTIM1 on the LSE and the LPTIM3 backstop on the LSI. Fails without touching a timer that another
+/// subsystem already clocks. On any failure everything taken so far is given back before returning false.
+template <typename Hw> bool startStopTimer(Hw &hw, TimerClaim &claim)
+{
+    if (hw.lptimClocked(LPTIM_1) || hw.lptimClocked(LPTIM_3))
+        return false;
+    claim.lptim[LPTIM_1] = true;
+    hw.acquireLptim(LPTIM_1);
     hw.configureTimer();
-    if (!hw.setReload() || !hw.armCompare(compareFor(0, 1)) || !hw.startCounting() || !hw.startBackstop()) {
-        hw.releaseTimer();
+    bool ok = hw.setReload() && hw.armCompare(compareFor(0, 1)) && hw.startCounting();
+    if (ok && !hw.lsiOn()) {
+        claim.lsi = true; // recorded first: an LSI that never gets ready is still switched off again
+        ok = hw.startLsi();
+    }
+    if (ok) {
+        claim.lptim[LPTIM_3] = true;
+        hw.acquireLptim(LPTIM_3);
+        ok = hw.startBackstop();
+    }
+    if (!ok) {
+        releaseStopTimers(hw, claim);
         return false;
     }
-    hw.enableTimerWake();
+    for (uint8_t t = 0; t < LPTIM_COUNT; t++) {
+        if (!hw.irqEnabled(Lptim(t))) {
+            claim.irq[t] = true;
+            hw.enableIrq(Lptim(t));
+        }
+    }
+    for (uint8_t l = 0; l < WAKE_COUNT; l++) {
+        if (!hw.wakeLineUnmasked(WakeLine(l))) {
+            claim.line[l] = true;
+            hw.unmaskWakeLine(WakeLine(l));
+        }
+    }
     return true;
 }
 
@@ -115,7 +172,7 @@ template <typename Hw> bool stopAvailable(Hw &hw, StopState &state, const StopCo
     if (!stopPermitted(c))
         return false;
     if (state == StopState::NotStarted)
-        state = startStopTimer(hw) ? StopState::Running : StopState::Released;
+        state = startStopTimer(hw, hw.timerClaim()) ? StopState::Running : StopState::Released;
     return state == StopState::Running;
 }
 

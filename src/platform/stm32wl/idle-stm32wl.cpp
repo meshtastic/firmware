@@ -24,7 +24,8 @@ __attribute__((section(".noinit"), used)) volatile uint32_t g_stopClockFaultMagi
 StopState stopState = StopState::Unavailable;
 TickToMs stopTickToMs;
 uint32_t sysTickCtrl;
-bool hsiWasOn, lsiWasOn;
+bool hsiWasOn;
+TimerClaim timerClaimed;
 
 template <typename Ready> bool spinUntil(Ready ready)
 {
@@ -165,15 +166,77 @@ struct Hw {
     void stopFault()
     {
         stopState = StopState::Released;
-        releaseTimer();
+        releaseStopTimers(*this, timerClaimed);
     }
+    TimerClaim &timerClaim() { return timerClaimed; }
 
-    void resetTimer()
+    // ---- start-up and release primitives; what is owned is decided by startStopTimer()/releaseStopTimers() ----
+    bool lptimClocked(Lptim t)
     {
-        __HAL_RCC_LPTIM1_CONFIG(RCC_LPTIM1CLKSOURCE_LSE);
-        __HAL_RCC_LPTIM1_CLK_ENABLE();
-        __HAL_RCC_LPTIM1_FORCE_RESET();
-        __HAL_RCC_LPTIM1_RELEASE_RESET();
+        return (t == LPTIM_1 ? __HAL_RCC_LPTIM1_IS_CLK_ENABLED() : __HAL_RCC_LPTIM3_IS_CLK_ENABLED()) != 0;
+    }
+    void acquireLptim(Lptim t)
+    {
+        if (t == LPTIM_1) {
+            __HAL_RCC_LPTIM1_CONFIG(RCC_LPTIM1CLKSOURCE_LSE);
+            __HAL_RCC_LPTIM1_CLK_ENABLE();
+            __HAL_RCC_LPTIM1_FORCE_RESET();
+            __HAL_RCC_LPTIM1_RELEASE_RESET();
+        } else {
+            __HAL_RCC_LPTIM3_CONFIG(RCC_LPTIM3CLKSOURCE_LSI);
+            __HAL_RCC_LPTIM3_CLK_ENABLE();
+            __HAL_RCC_LPTIM3_FORCE_RESET();
+            __HAL_RCC_LPTIM3_RELEASE_RESET();
+        }
+    }
+    // ES0506 2.5.1: an LPTIM is stopped by RCC reset, never by clearing ENABLE.
+    void releaseLptim(Lptim t)
+    {
+        if (t == LPTIM_1) {
+            __HAL_RCC_LPTIM1_FORCE_RESET();
+            __HAL_RCC_LPTIM1_RELEASE_RESET();
+            __HAL_RCC_LPTIM1_CLK_DISABLE();
+        } else {
+            __HAL_RCC_LPTIM3_FORCE_RESET();
+            __HAL_RCC_LPTIM3_RELEASE_RESET();
+            __HAL_RCC_LPTIM3_CLK_DISABLE();
+        }
+    }
+    static IRQn_Type irqOf(Lptim t) { return t == LPTIM_1 ? LPTIM1_IRQn : LPTIM3_IRQn; }
+    bool irqEnabled(Lptim t) { return NVIC_GetEnableIRQ(irqOf(t)) != 0; }
+    void enableIrq(Lptim t)
+    {
+        HAL_NVIC_SetPriority(irqOf(t), 15, 0);
+        HAL_NVIC_EnableIRQ(irqOf(t));
+    }
+    void disableIrq(Lptim t) { HAL_NVIC_DisableIRQ(irqOf(t)); }
+    void clearPendingIrq(Lptim t) { HAL_NVIC_ClearPendingIRQ(irqOf(t)); }
+    // IWDG forces the LSI on in hardware without LSION, hence LSIRDY as well.
+    bool lsiOn() { return READ_BIT(RCC->CSR, RCC_CSR_LSION | RCC_CSR_LSIRDY) != 0; }
+    bool startLsi()
+    {
+        LL_RCC_LSI_Enable();
+        return spinUntil([] { return LL_RCC_LSI_IsReady() != 0; });
+    }
+    void stopLsi() { LL_RCC_LSI_Disable(); }
+    bool wakeLineUnmasked(WakeLine l)
+    {
+        return l == WAKE_RADIO ? LL_EXTI_IsEnabledIT_32_63(LL_EXTI_LINE_44) != 0
+                               : LL_EXTI_IsEnabledIT_0_31(l == WAKE_LPTIM1 ? LL_EXTI_LINE_29 : LL_EXTI_LINE_31) != 0;
+    }
+    void unmaskWakeLine(WakeLine l)
+    {
+        if (l == WAKE_RADIO)
+            LL_EXTI_EnableIT_32_63(LL_EXTI_LINE_44);
+        else
+            LL_EXTI_EnableIT_0_31(l == WAKE_LPTIM1 ? LL_EXTI_LINE_29 : LL_EXTI_LINE_31);
+    }
+    void maskWakeLine(WakeLine l)
+    {
+        if (l == WAKE_RADIO)
+            LL_EXTI_DisableIT_32_63(LL_EXTI_LINE_44);
+        else
+            LL_EXTI_DisableIT_0_31(l == WAKE_LPTIM1 ? LL_EXTI_LINE_29 : LL_EXTI_LINE_31);
     }
     void configureTimer()
     {
@@ -197,14 +260,6 @@ struct Hw {
     // It is never reprogrammed, so it needs no CMP synchronisation (RM0461 26.4.3: wakes from Stop 0 and 1).
     bool startBackstop()
     {
-        lsiWasOn = READ_BIT(RCC->CSR, RCC_CSR_LSION) != 0;
-        LL_RCC_LSI_Enable();
-        if (!spinUntil([] { return LL_RCC_LSI_IsReady() != 0; }))
-            return false;
-        __HAL_RCC_LPTIM3_CONFIG(RCC_LPTIM3CLKSOURCE_LSI);
-        __HAL_RCC_LPTIM3_CLK_ENABLE();
-        __HAL_RCC_LPTIM3_FORCE_RESET();
-        __HAL_RCC_LPTIM3_RELEASE_RESET();
         LPTIM3->CFGR = LPTIM_CFGR_PRESC; // /128: 250 Hz from the 32 kHz LSI
         LPTIM3->IER = LPTIM_IER_ARRMIE;
         LPTIM3->CR = LPTIM_CR_ENABLE;
@@ -213,34 +268,6 @@ struct Hw {
             return false;
         LPTIM3->CR = LPTIM_CR_ENABLE | LPTIM_CR_CNTSTRT;
         return true;
-    }
-    void enableTimerWake()
-    {
-        HAL_NVIC_SetPriority(LPTIM1_IRQn, 15, 0);
-        HAL_NVIC_EnableIRQ(LPTIM1_IRQn);
-        HAL_NVIC_SetPriority(LPTIM3_IRQn, 15, 0);
-        HAL_NVIC_EnableIRQ(LPTIM3_IRQn);
-        LL_EXTI_EnableIT_0_31(LL_EXTI_LINE_29 | LL_EXTI_LINE_31); // LPTIM1, LPTIM3
-        LL_EXTI_EnableIT_32_63(LL_EXTI_LINE_44);                  // sub-GHz radio IRQ, as a Stop wake-up
-    }
-    // Back to the reset state of everything startStopTimer() touched. ES0506 2.5.1: timers are stopped by RCC reset,
-    // never by clearing ENABLE.
-    void releaseTimer()
-    {
-        LL_EXTI_DisableIT_0_31(LL_EXTI_LINE_29 | LL_EXTI_LINE_31);
-        LL_EXTI_DisableIT_32_63(LL_EXTI_LINE_44);
-        HAL_NVIC_DisableIRQ(LPTIM1_IRQn);
-        HAL_NVIC_DisableIRQ(LPTIM3_IRQn);
-        __HAL_RCC_LPTIM1_FORCE_RESET();
-        __HAL_RCC_LPTIM1_RELEASE_RESET();
-        __HAL_RCC_LPTIM1_CLK_DISABLE();
-        __HAL_RCC_LPTIM3_FORCE_RESET();
-        __HAL_RCC_LPTIM3_RELEASE_RESET();
-        __HAL_RCC_LPTIM3_CLK_DISABLE();
-        if (!lsiWasOn)
-            LL_RCC_LSI_Disable();
-        HAL_NVIC_ClearPendingIRQ(LPTIM1_IRQn);
-        HAL_NVIC_ClearPendingIRQ(LPTIM3_IRQn);
     }
 #else
     bool stopAllowed() { return false; }

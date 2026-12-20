@@ -25,6 +25,8 @@
 //     restore its clock is reset, and Stop stays off after that reset until power-on;
 //   - the timers are only started once the policy first allows a Stop, and a stale CMPM from the old CMP does not
 //     cut the next Stop short;
+//   - releasing gives back only what start-up took, whichever step failed and however often it runs: an LSI already
+//     running (IWDG included), the radio's EXTI line, an LPTIM or NVIC line someone else uses are left as found;
 //   - Stop is not allowed while the serial API is enabled (the console UART is not a wake-up source).
 //
 // The regressions guarded, each shown against the first version of this code: a masked caller spinning forever in
@@ -100,7 +102,18 @@ class FakeHw
     int failReadAfter = -1; // the Nth counter read from now on fails
     bool failReadAfterWake = false;
     bool failReload = false, failCmpOk = false, failStart = false, failBackstop = false, failRestore = false;
+    bool failLsi = false;
     uint32_t timerStarts = 0;
+
+    // Register-level state touched by start-up and release. Defaults are a booted node whose radio driver
+    // (HAL_SUBGHZ_Init) has already unmasked EXTI line 44 and on which nothing else uses LPTIM1/3 or the LSI.
+    bool lptimClock[LPTIM_COUNT] = {};
+    uint32_t lptimResets[LPTIM_COUNT] = {};
+    bool nvicEnabled[LPTIM_COUNT] = {};
+    uint32_t nvicClears[LPTIM_COUNT] = {};
+    bool extiUnmasked[WAKE_COUNT] = {false, false, true};
+    bool lsi = false, lsiReadyOnly = false; // lsiReadyOnly: forced on by a running IWDG, LSION clear
+    TimerClaim claim;
     bool raiseOnArm = false, raiseBeforeMask = false;
 
     // Observations
@@ -112,6 +125,23 @@ class FakeHw
     FakeHw(volatile bool &s, uint64_t lptimPhase = 0, uint64_t sysTickPhase = 0)
         : sysTickRun(sysTickPhase), sysTickRunAtStart(sysTickPhase), phase(lptimPhase), signal(&s)
     {
+        // Most tests start from timers that startStopTimer() has already brought up.
+        for (uint8_t t = 0; t < LPTIM_COUNT; t++)
+            lptimClock[t] = nvicEnabled[t] = claim.lptim[t] = claim.irq[t] = true;
+        extiUnmasked[WAKE_LPTIM1] = extiUnmasked[WAKE_LPTIM3] = claim.line[WAKE_LPTIM1] = claim.line[WAKE_LPTIM3] = true;
+        lsi = claim.lsi = true;
+        timerConfigured = timerWake = true;
+    }
+
+    /// Before startStopTimer(): nothing of ours running; the radio's EXTI line as HAL_SUBGHZ_Init() left it.
+    void fresh()
+    {
+        for (uint8_t t = 0; t < LPTIM_COUNT; t++)
+            lptimClock[t] = nvicEnabled[t] = false;
+        extiUnmasked[WAKE_LPTIM1] = extiUnmasked[WAKE_LPTIM3] = false;
+        lsi = false;
+        claim = TimerClaim();
+        timerConfigured = timerWake = backstopRunning = false;
     }
 
     // ---- interface used by wait(), stopOnce() and startStopTimer() ----
@@ -197,28 +227,73 @@ class FakeHw
     {
         faults++;
         stopEnabled = false;
-        releaseTimer();
+        releaseStopTimers(*this, claim);
     }
 
-    void resetTimer()
+    TimerClaim &timerClaim() { return claim; }
+    bool lptimClocked(Lptim t) { return lptimClock[t]; }
+    void acquireLptim(Lptim t)
     {
-        timerReset = true;
-        timerStarts++;
+        if (lptimClock[t])
+            violations.push_back("took over an LPTIM clocked by someone else");
+        lptimClock[t] = true;
+        lptimResets[t]++;
+        if (t == LPTIM_1) {
+            timerReset = true;
+            timerStarts++;
+        } else if (!lsi && !lsiReadyOnly) {
+            violations.push_back("LPTIM3 clocked from an LSI that is off");
+        }
+    }
+    void releaseLptim(Lptim t)
+    {
+        if (!lptimClock[t])
+            violations.push_back("released an LPTIM that was never clocked");
+        lptimClock[t] = false;
+        lptimResets[t]++;
+        if (t == LPTIM_1) {
+            timerReleased = true;
+            timerConfigured = false;
+        } else {
+            backstopRunning = false;
+        }
     }
     void configureTimer() { timerConfigured = true; }
     bool setReload() { return !failReload; }
     bool startCounting() { return !failStart; }
+    bool lsiOn() { return lsi || lsiReadyOnly; }
+    bool startLsi()
+    {
+        lsi = true;
+        return !failLsi;
+    }
+    void stopLsi() { lsi = false; }
     bool startBackstop()
     {
         backstopRunning = !failBackstop;
         return !failBackstop;
     }
-    void enableTimerWake() { timerWake = true; }
-    void releaseTimer()
+    bool irqEnabled(Lptim t) { return nvicEnabled[t]; }
+    void enableIrq(Lptim t) { nvicEnabled[t] = true; }
+    void disableIrq(Lptim t) { nvicEnabled[t] = false; }
+    void clearPendingIrq(Lptim t)
     {
-        timerReleased = true;
-        timerWake = timerConfigured = backstopRunning = false;
-        pendingTimer = false;
+        nvicClears[t]++;
+        if (t == LPTIM_1)
+            pendingTimer = false;
+    }
+    bool wakeLineUnmasked(WakeLine l) { return extiUnmasked[l]; }
+    void unmaskWakeLine(WakeLine l)
+    {
+        extiUnmasked[l] = true;
+        if (l == WAKE_LPTIM1)
+            timerWake = true;
+    }
+    void maskWakeLine(WakeLine l)
+    {
+        extiUnmasked[l] = false;
+        if (l == WAKE_LPTIM1)
+            timerWake = false;
     }
 
     // ---- the model ----
@@ -752,18 +827,20 @@ static void test_startStopTimer_failuresReleaseEverything()
 {
     for (int failure = 0; failure < 4; failure++) {
         FakeHw hw(signaled);
+        hw.fresh();
         hw.failReload = failure == 0;
         hw.failCmpOk = failure == 1;
         hw.failStart = failure == 2;
         hw.failBackstop = failure == 3;
-        TEST_ASSERT_FALSE(startStopTimer(hw));
+        TEST_ASSERT_FALSE(startStopTimer(hw, hw.claim));
         TEST_ASSERT_TRUE(hw.timerReleased);
         TEST_ASSERT_FALSE(hw.timerWake);
         TEST_ASSERT_FALSE(hw.timerConfigured);
         TEST_ASSERT_FALSE(hw.backstopRunning);
     }
     FakeHw hw(signaled);
-    TEST_ASSERT_TRUE(startStopTimer(hw));
+    hw.fresh();
+    TEST_ASSERT_TRUE(startStopTimer(hw, hw.claim));
     TEST_ASSERT_TRUE(hw.timerWake && !hw.timerReleased);
 }
 
@@ -800,7 +877,7 @@ static void test_stopAvailable_startsTimersOnlyWhenAllowed()
     StopConditions serialOn = {false, true, false, false, false, true};
     StopConditions serialOff = {false, false, false, false, false, true};
     FakeHw hw(signaled);
-    hw.backstopRunning = false;
+    hw.fresh();
     StopState state = StopState::NotStarted;
     for (int i = 0; i < 3; i++)
         TEST_ASSERT_FALSE(stopAvailable(hw, state, serialOn));
@@ -815,6 +892,7 @@ static void test_stopAvailable_startsTimersOnlyWhenAllowed()
     TEST_ASSERT_FALSE(stopAvailable(hw, state, serialOn)); // policy still rules once running
 
     FakeHw bad(signaled);
+    bad.fresh();
     bad.failBackstop = true;
     StopState s2 = StopState::NotStarted;
     TEST_ASSERT_FALSE(stopAvailable(bad, s2, serialOff));
@@ -863,6 +941,219 @@ static void test_stopOnce_clockRestoreFailureResets()
     TEST_ASSERT_TRUE(hw.resetRequested);
 }
 
+// ---- Resource ownership: release gives back only what start-up took ----
+
+enum StartFailure { FAIL_NONE, FAIL_RELOAD, FAIL_COMPARE, FAIL_COUNTER, FAIL_LSI, FAIL_BACKSTOP };
+
+static void injectStartFailure(FakeHw &hw, StartFailure f)
+{
+    hw.failReload = f == FAIL_RELOAD;
+    hw.failCmpOk = f == FAIL_COMPARE;
+    hw.failStart = f == FAIL_COUNTER;
+    hw.failLsi = f == FAIL_LSI;
+    hw.failBackstop = f == FAIL_BACKSTOP;
+}
+
+// Nothing of ours left behind: both timers unclocked, NVIC lines and LPTIM wake lines as before, no violations.
+static void assertTimersReleased(const FakeHw &hw)
+{
+    TEST_ASSERT_FALSE(hw.lptimClock[LPTIM_1] || hw.lptimClock[LPTIM_3]);
+    TEST_ASSERT_FALSE(hw.nvicEnabled[LPTIM_1] || hw.nvicEnabled[LPTIM_3]);
+    TEST_ASSERT_FALSE(hw.extiUnmasked[WAKE_LPTIM1] || hw.extiUnmasked[WAKE_LPTIM3]);
+    TEST_ASSERT_FALSE(hw.backstopRunning);
+    assertNoViolations(hw);
+}
+
+// An LSI that was already running (another user, or IWDG forcing it with LSION clear) stays on whatever fails.
+static void test_ownership_lsiAlreadyOnIsNeverStopped()
+{
+    for (int forced = 0; forced < 2; forced++) {
+        for (int f = FAIL_NONE; f <= FAIL_BACKSTOP; f++) {
+            if (f == FAIL_LSI)
+                continue; // an LSI already on is not started
+            FakeHw hw(signaled);
+            hw.fresh();
+            hw.lsi = !forced;
+            hw.lsiReadyOnly = forced;
+            injectStartFailure(hw, StartFailure(f));
+            TEST_ASSERT_EQUAL(f == FAIL_NONE, startStopTimer(hw, hw.claim));
+            if (f == FAIL_NONE)
+                releaseStopTimers(hw, hw.claim);
+            TEST_ASSERT_TRUE(hw.lsiOn());
+            TEST_ASSERT_EQUAL(!forced, hw.lsi); // LSION untouched
+            assertTimersReleased(hw);
+        }
+    }
+}
+
+// An LSI that was off is started for the backstop and stopped again on release, including when it never got ready.
+static void test_ownership_lsiInitiallyOffIsStoppedAgain()
+{
+    for (int f = FAIL_NONE; f <= FAIL_BACKSTOP; f++) {
+        FakeHw hw(signaled);
+        hw.fresh();
+        injectStartFailure(hw, StartFailure(f));
+        const bool ok = startStopTimer(hw, hw.claim);
+        TEST_ASSERT_EQUAL(f == FAIL_NONE, ok);
+        if (ok) {
+            TEST_ASSERT_TRUE(hw.lsi && hw.backstopRunning);
+            releaseStopTimers(hw, hw.claim);
+        }
+        TEST_ASSERT_FALSE(hw.lsi);
+        assertTimersReleased(hw);
+    }
+}
+
+// Failures before the backstop: LPTIM3 is never clocked, reset or released, and its NVIC line is never touched.
+static void test_ownership_earlyFailuresNeverTouchLptim3()
+{
+    const StartFailure early[] = {FAIL_RELOAD, FAIL_COMPARE, FAIL_COUNTER, FAIL_LSI};
+    for (StartFailure f : early) {
+        FakeHw hw(signaled);
+        hw.fresh();
+        hw.lsi = f != FAIL_LSI; // already on, except where its start is the failure
+        injectStartFailure(hw, f);
+        TEST_ASSERT_FALSE(startStopTimer(hw, hw.claim));
+        TEST_ASSERT_EQUAL_UINT32(0, hw.lptimResets[LPTIM_3]);
+        TEST_ASSERT_EQUAL_UINT32(0, hw.nvicClears[LPTIM_3]);
+        TEST_ASSERT_EQUAL_UINT32(2, hw.lptimResets[LPTIM_1]); // acquired, then released
+        TEST_ASSERT_EQUAL(f != FAIL_LSI, hw.lsi);
+        assertTimersReleased(hw);
+    }
+}
+
+// One early start-up failure: the radio line HAL_SUBGHZ_Init() unmasked stays unmasked, a running LSI keeps running,
+// LPTIM1 is given back and LPTIM3 never touched.
+static void checkEarlyFailure(StartFailure f)
+{
+    FakeHw hw(signaled);
+    hw.fresh();
+    hw.lsi = true;
+    injectStartFailure(hw, f);
+    TEST_ASSERT_FALSE(startStopTimer(hw, hw.claim));
+    TEST_ASSERT_TRUE(hw.extiUnmasked[WAKE_RADIO] && hw.lsi);
+    TEST_ASSERT_FALSE(hw.timerConfigured);
+    TEST_ASSERT_EQUAL_UINT32(0, hw.lptimResets[LPTIM_3]);
+    assertTimersReleased(hw);
+}
+
+static void test_ownership_reloadFailure()
+{
+    checkEarlyFailure(FAIL_RELOAD);
+}
+
+static void test_ownership_compareProgrammingFailure()
+{
+    checkEarlyFailure(FAIL_COMPARE);
+}
+
+static void test_ownership_counterStartFailure()
+{
+    checkEarlyFailure(FAIL_COUNTER);
+}
+
+// A backstop that does not start: LPTIM3 was clocked by us, so it is reset and unclocked again, with the LSI.
+static void test_ownership_backstopFailureReleasesLptim3()
+{
+    FakeHw hw(signaled);
+    hw.fresh();
+    hw.failBackstop = true;
+    TEST_ASSERT_FALSE(startStopTimer(hw, hw.claim));
+    TEST_ASSERT_EQUAL_UINT32(2, hw.lptimResets[LPTIM_3]);
+    TEST_ASSERT_EQUAL_UINT32(1, hw.nvicClears[LPTIM_3]);
+    TEST_ASSERT_FALSE(hw.lsi);
+    TEST_ASSERT_TRUE(hw.extiUnmasked[WAKE_RADIO]);
+    assertTimersReleased(hw);
+}
+
+// Radio EXTI line: left alone when already unmasked (the normal case); unmasked and masked again only when it was ours.
+static void test_ownership_radioLineKeepsItsPriorState()
+{
+    for (int pre = 0; pre < 2; pre++) {
+        FakeHw hw(signaled);
+        hw.fresh();
+        hw.extiUnmasked[WAKE_RADIO] = pre;
+        TEST_ASSERT_TRUE(startStopTimer(hw, hw.claim));
+        TEST_ASSERT_TRUE(hw.extiUnmasked[WAKE_RADIO]); // a Stop wake-up source while running
+        TEST_ASSERT_EQUAL(!pre, hw.claim.line[WAKE_RADIO]);
+        releaseStopTimers(hw, hw.claim);
+        TEST_ASSERT_EQUAL(pre, hw.extiUnmasked[WAKE_RADIO]);
+        assertTimersReleased(hw);
+    }
+}
+
+// A timer someone else already clocks (or an NVIC line already enabled) is not taken over or reset.
+static void test_ownership_foreignTimersAndIrqsAreLeftAlone()
+{
+    for (int t = 0; t < LPTIM_COUNT; t++) {
+        FakeHw hw(signaled);
+        hw.fresh();
+        hw.lsi = true;
+        hw.lptimClock[t] = true;
+        TEST_ASSERT_FALSE(startStopTimer(hw, hw.claim));
+        TEST_ASSERT_TRUE(hw.lptimClock[t]);
+        TEST_ASSERT_EQUAL_UINT32(0, hw.lptimResets[LPTIM_1] + hw.lptimResets[LPTIM_3]);
+        TEST_ASSERT_TRUE(hw.lsi && hw.extiUnmasked[WAKE_RADIO]);
+        assertNoViolations(hw);
+    }
+    FakeHw hw(signaled);
+    hw.fresh();
+    hw.nvicEnabled[LPTIM_3] = true;
+    TEST_ASSERT_TRUE(startStopTimer(hw, hw.claim));
+    releaseStopTimers(hw, hw.claim);
+    TEST_ASSERT_TRUE(hw.nvicEnabled[LPTIM_3]);
+    TEST_ASSERT_FALSE(hw.nvicEnabled[LPTIM_1]);
+    assertNoViolations(hw);
+}
+
+// Releasing twice (a start-up failure, then a later fault path, or two faults) changes nothing the second time.
+static void test_ownership_repeatedReleaseIsIdempotent()
+{
+    for (int f = FAIL_NONE; f <= FAIL_BACKSTOP; f++) {
+        FakeHw hw(signaled);
+        hw.fresh();
+        injectStartFailure(hw, StartFailure(f));
+        if (startStopTimer(hw, hw.claim))
+            releaseStopTimers(hw, hw.claim);
+        const uint32_t r1 = hw.lptimResets[LPTIM_1], r3 = hw.lptimResets[LPTIM_3];
+        const uint32_t c1 = hw.nvicClears[LPTIM_1], c3 = hw.nvicClears[LPTIM_3];
+        hw.lsi = true;                       // someone else starts the LSI afterwards ...
+        hw.extiUnmasked[WAKE_LPTIM1] = true; // ... or unmasks a line
+        releaseStopTimers(hw, hw.claim);
+        releaseStopTimers(hw, hw.claim);
+        TEST_ASSERT_TRUE(hw.lsi && hw.extiUnmasked[WAKE_LPTIM1] && hw.extiUnmasked[WAKE_RADIO]);
+        TEST_ASSERT_EQUAL_UINT32(r1, hw.lptimResets[LPTIM_1]);
+        TEST_ASSERT_EQUAL_UINT32(r3, hw.lptimResets[LPTIM_3]);
+        TEST_ASSERT_EQUAL_UINT32(c1, hw.nvicClears[LPTIM_1]);
+        TEST_ASSERT_EQUAL_UINT32(c3, hw.nvicClears[LPTIM_3]);
+        assertNoViolations(hw);
+    }
+}
+
+// A runtime fault after a good start-up (here a counter read failing in a Stop) releases only what start-up took:
+// the radio keeps its EXTI line, a pre-existing LSI keeps running, and the wait still ends on time in Sleep.
+static void test_ownership_runtimeFaultReleasesOnlyOwnResources()
+{
+    for (int lsiBefore = 0; lsiBefore < 2; lsiBefore++) {
+        FakeHw hw(signaled, 77);
+        hw.fresh();
+        hw.lsi = lsiBefore;
+        StopState state = StopState::NotStarted;
+        const StopConditions allowed = {false, false, false, false, false, true};
+        TEST_ASSERT_TRUE(stopAvailable(hw, state, allowed));
+        hw.failReadAfter = 0;
+        TEST_ASSERT_FALSE(wait(hw, 1000, signaled));
+        TEST_ASSERT_EQUAL_UINT32(1, hw.faults);
+        TEST_ASSERT_TRUE(hw.extiUnmasked[WAKE_RADIO]);
+        TEST_ASSERT_EQUAL(lsiBefore, hw.lsi);
+        TEST_ASSERT_TRUE(hw.tick >= 1000 && hw.sleeps > 0);
+        assertTimersReleased(hw);
+        // The radio still wakes a later wait.
+        hw.irqs.push_back(Irq{hw.now + 50 * UNITS_PER_MS, true});
+        TEST_ASSERT_TRUE(wait(hw, 1000, signaled));
+    }
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -899,6 +1190,17 @@ void setup()
     RUN_TEST(test_stopAvailable_startsTimersOnlyWhenAllowed);
     RUN_TEST(test_initialStopState_clockFaultKeepsStopOff);
     RUN_TEST(test_stopOnce_staleCompareMatchDuringProgrammingIsCleared);
+    RUN_TEST(test_ownership_lsiAlreadyOnIsNeverStopped);
+    RUN_TEST(test_ownership_lsiInitiallyOffIsStoppedAgain);
+    RUN_TEST(test_ownership_earlyFailuresNeverTouchLptim3);
+    RUN_TEST(test_ownership_reloadFailure);
+    RUN_TEST(test_ownership_compareProgrammingFailure);
+    RUN_TEST(test_ownership_counterStartFailure);
+    RUN_TEST(test_ownership_backstopFailureReleasesLptim3);
+    RUN_TEST(test_ownership_radioLineKeepsItsPriorState);
+    RUN_TEST(test_ownership_foreignTimersAndIrqsAreLeftAlone);
+    RUN_TEST(test_ownership_repeatedReleaseIsIdempotent);
+    RUN_TEST(test_ownership_runtimeFaultReleasesOnlyOwnResources);
     exit(UNITY_END());
 }
 
