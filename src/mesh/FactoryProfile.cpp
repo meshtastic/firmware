@@ -547,8 +547,10 @@ std::unique_ptr<meshtastic_FactoryProfile> decodeAccepted()
     if (!slotAccepted())
         return nullptr;
     auto profile = newProfile();
-    if (!profile)
+    if (!profile) {
+        LOG_ERROR("Factory profile section skipped: out of memory");
         return nullptr;
+    }
     const uint8_t *slot = activeSlot();
     char err[96] = "";
     if (!decodePayload(slot, readLe32(slot + 20), *profile, err, sizeof(err))) {
