@@ -122,6 +122,22 @@ constexpr bool kBuildHasMqttTls = false;
 
 constexpr uint32_t kMaxBluetoothPin = 999999; // the nRF52 stack only takes exactly six digits
 
+// Profiles are judged against stock defaults, so a build compiling its own LoRa, TX lock, admin keys, managed mode,
+// MQTT login, rebroadcast mode or primary channel takes none: NodeDB re-applies some every boot, others block admin
+#if defined(USERPREFS_CONFIG_LORA_REGION) || defined(USERPREFS_LORACONFIG_MODEM_PRESET) ||                                       \
+    defined(USERPREFS_LORACONFIG_CHANNEL_NUM) || defined(USERPREFS_LORACONFIG_USE_PRESET) ||                                     \
+    defined(USERPREFS_LORACONFIG_BANDWIDTH) || defined(USERPREFS_LORACONFIG_SPREAD_FACTOR) ||                                    \
+    defined(USERPREFS_LORACONFIG_CODING_RATE) || defined(USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY) ||                             \
+    (defined(USERPREFS_LORA_TX_DISABLED) && USERPREFS_LORA_TX_DISABLED) || defined(USERPREFS_USE_ADMIN_KEY_0) ||                 \
+    defined(USERPREFS_USE_ADMIN_KEY_1) || defined(USERPREFS_USE_ADMIN_KEY_2) ||                                                  \
+    (defined(USERPREFS_CONFIG_SECURITY_IS_MANAGED) && USERPREFS_CONFIG_SECURITY_IS_MANAGED) ||                                   \
+    defined(USERPREFS_MQTT_USERNAME) || defined(USERPREFS_MQTT_PASSWORD) || defined(USERPREFS_CONFIG_DEVICE_REBROADCAST_MODE) || \
+    defined(USERPREFS_CHANNEL_0_PSK)
+constexpr bool kBuildCompilesOwnSettings = true;
+#else
+constexpr bool kBuildCompilesOwnSettings = false;
+#endif
+
 // Copy a setting the profile carries onto `dst`; strings need the same buffer size on both sides.
 template <typename T> void assign(T &dst, const T &src)
 {
@@ -465,6 +481,7 @@ FactoryProfileStatus checkSlot(const uint8_t *slot, size_t slotLen, meshtastic_F
 const uint8_t *slotOverride = nullptr;
 enum class Verdict : uint8_t { UNKNOWN, ACCEPTED, NONE };
 Verdict verdict = Verdict::UNKNOWN;
+bool buildCompilesOwnSettings = kBuildCompilesOwnSettings; // only a test sets it otherwise
 const meshtastic_FactoryProfile_OemSplash *cachedSplash = nullptr;
 bool splashLoaded = false;
 
@@ -479,7 +496,10 @@ bool slotAccepted()
     if (verdict == Verdict::UNKNOWN) {
         verdict = Verdict::NONE;
         const uint8_t *slot = activeSlot();
-        if (readLe32(slot + 20) != 0) { // the common case, a stock image, needs no work and no log
+        const bool hasPayload = readLe32(slot + 20) != 0; // an empty slot, the common case, needs no work and no log
+        if (hasPayload && buildCompilesOwnSettings) {
+            LOG_ERROR("Factory profile ignored: this build compiles settings a profile would have to replace");
+        } else if (hasPayload) {
             char err[96] = "";
             auto status = FactoryProfileStatus::DECODE_FAILED;
             if (auto judged = newProfile())
@@ -774,10 +794,17 @@ const meshtastic_FactoryProfile_OemSplash *factoryProfileSplash()
 void factoryProfileUseSlotForTest(const uint8_t *slot)
 {
     slotOverride = slot;
+    buildCompilesOwnSettings = false;
     verdict = Verdict::UNKNOWN;
     delete cachedSplash;
     cachedSplash = nullptr;
     splashLoaded = false;
+}
+
+void factoryProfileAssumeBuildSettingsForTest(bool compiled)
+{
+    buildCompilesOwnSettings = compiled;
+    verdict = Verdict::UNKNOWN;
 }
 #endif
 

@@ -58,6 +58,8 @@
 // - a profile setting the merge forgets to apply, or one whose field number drifts from LocalConfig's
 // - the decision depending on device state (a config-only reset keeps the device's key in the defaults),
 //   or the sections deciding separately, so names or channels land while the config is refused
+// - a profile applied on a build that compiles its own LoRa, admin key, managed or MQTT login settings, where
+//   NodeDB's boot-time overrides would make the device run something other than what was checked
 // - profile lists appended to the defaults' lists (overflow), a default admin key left past the profile's
 //   list (AdminKeys trusts every 32-byte slot, so it would keep its access), the first-boot modem reset undoing the
 //   profile's preset, TX power and slot, a profile's preset left unused behind a build's custom modem, a
@@ -1415,6 +1417,28 @@ void test_every_section_shares_one_decision()
     expectAll(false);
 }
 
+void test_build_with_its_own_settings_ignores_profiles()
+{
+    // Profiles are judged against stock defaults. A build compiling its own region, modem, TX lock, admin keys, managed
+    // mode or MQTT login isn't stock: NodeDB forces its LoRa settings back at every boot and restores its admin keys,
+    // and MQTT would send its login to the profile's server. Such a build ignores every profile, whole, so what the
+    // flasher checked is what a device runs. The native env compiles none of them; the hook stands in for one that does.
+    useSlot(keyedUsProfile());
+    factoryProfileAssumeBuildSettingsForTest(true);
+    meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_FALSE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_UNSET, cfg.lora.region);
+    TEST_ASSERT_EQUAL_UINT32(0, cfg.security.admin_key_count);
+    meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
+    TEST_ASSERT_FALSE(factoryProfileMergeLoraModem(lora));
+
+    // The same slot applies on a build without them
+    factoryProfileAssumeBuildSettingsForTest(false);
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, cfg.lora.region);
+    TEST_ASSERT_EQUAL_UINT32(1, cfg.security.admin_key_count);
+}
+
 void test_lora_modem_survives_a_default_reset()
 {
     // First boot clears the channel file, and Channels::initDefaults() then resets the modem to LONG_FAST;
@@ -1722,6 +1746,7 @@ void setup()
     RUN_TEST(test_merge_sets_fixed_position_flag);
     RUN_TEST(test_fixed_position_altitude_only_when_set);
     RUN_TEST(test_every_section_shares_one_decision);
+    RUN_TEST(test_build_with_its_own_settings_ignores_profiles);
     RUN_TEST(test_lora_modem_survives_a_default_reset);
     RUN_TEST(test_profile_role_only_when_set);
     RUN_TEST(test_module_merge_leaves_unusable_mqtt_off);

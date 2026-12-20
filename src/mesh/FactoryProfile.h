@@ -146,7 +146,10 @@ bool factoryProfileHasSplash(const meshtastic_FactoryProfile &profile);
 const meshtastic_FactoryProfile_OemSplash *factoryProfileSplash();
 
 #ifdef PIO_UNIT_TESTING
-// Read `slot` instead of the image's own (nullptr restores it) and forget the cached decision and splash.
+// Read `slot` instead of the image's own (nullptr restores it), judged as on a build with no settings of its own,
+// and forget the cached decision and splash.
 void factoryProfileUseSlotForTest(const uint8_t *slot);
+// Judge the slot as on a build that compiles its own LoRa, admin key, managed or MQTT login settings, or not.
+void factoryProfileAssumeBuildSettingsForTest(bool compiled);
 #endif
 #endif
