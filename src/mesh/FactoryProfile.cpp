@@ -126,13 +126,23 @@ constexpr uint32_t kMaxBluetoothPin = 999999; // the nRF52 stack only takes exac
 // MQTT login, rebroadcast mode or primary channel takes none: NodeDB re-applies some every boot, others block admin
 #if defined(USERPREFS_CONFIG_LORA_REGION) || defined(USERPREFS_LORACONFIG_MODEM_PRESET) ||                                       \
     defined(USERPREFS_LORACONFIG_CHANNEL_NUM) || defined(USERPREFS_LORACONFIG_USE_PRESET) ||                                     \
-    defined(USERPREFS_LORACONFIG_BANDWIDTH) || defined(USERPREFS_LORACONFIG_SPREAD_FACTOR) ||                                    \
-    defined(USERPREFS_LORACONFIG_CODING_RATE) || defined(USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY) ||                             \
-    (defined(USERPREFS_LORA_TX_DISABLED) && USERPREFS_LORA_TX_DISABLED) || defined(USERPREFS_USE_ADMIN_KEY_0) ||                 \
-    defined(USERPREFS_USE_ADMIN_KEY_1) || defined(USERPREFS_USE_ADMIN_KEY_2) ||                                                  \
-    (defined(USERPREFS_CONFIG_SECURITY_IS_MANAGED) && USERPREFS_CONFIG_SECURITY_IS_MANAGED) ||                                   \
-    defined(USERPREFS_MQTT_USERNAME) || defined(USERPREFS_MQTT_PASSWORD) || defined(USERPREFS_CONFIG_DEVICE_REBROADCAST_MODE) || \
+    (defined(USERPREFS_LORA_TX_DISABLED) && USERPREFS_LORA_TX_DISABLED)
+#define FACTORY_PROFILE_BUILD_SETS_RADIO 1
+#endif
+#if defined(USERPREFS_LORACONFIG_BANDWIDTH) || defined(USERPREFS_LORACONFIG_SPREAD_FACTOR) ||                                    \
+    defined(USERPREFS_LORACONFIG_CODING_RATE) || defined(USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY)
+#define FACTORY_PROFILE_BUILD_SETS_MODEM 1
+#endif
+#if defined(USERPREFS_USE_ADMIN_KEY_0) || defined(USERPREFS_USE_ADMIN_KEY_1) || defined(USERPREFS_USE_ADMIN_KEY_2) ||            \
+    (defined(USERPREFS_CONFIG_SECURITY_IS_MANAGED) && USERPREFS_CONFIG_SECURITY_IS_MANAGED)
+#define FACTORY_PROFILE_BUILD_SETS_ADMIN 1
+#endif
+#if defined(USERPREFS_MQTT_USERNAME) || defined(USERPREFS_MQTT_PASSWORD) || defined(USERPREFS_CONFIG_DEVICE_REBROADCAST_MODE) || \
     defined(USERPREFS_CHANNEL_0_PSK)
+#define FACTORY_PROFILE_BUILD_SETS_MESH 1
+#endif
+#if defined(FACTORY_PROFILE_BUILD_SETS_RADIO) || defined(FACTORY_PROFILE_BUILD_SETS_MODEM) ||                                    \
+    defined(FACTORY_PROFILE_BUILD_SETS_ADMIN) || defined(FACTORY_PROFILE_BUILD_SETS_MESH)
 constexpr bool kBuildCompilesOwnSettings = true;
 #else
 constexpr bool kBuildCompilesOwnSettings = false;
