@@ -22,6 +22,7 @@
 //   - Treating a missing transparent_mode in the read-back as success hands frames to old firmware,
 //     which would decrypt, relay and re-originate them as a normal node.
 //   - Forwarding a frame as soon as it is queued makes cancelSending() useless and every relay go first.
+//   - Leaving cancelSendingTo() to the RadioInterface default, so an overheard reply never cancels our relay.
 //   - Forwarding rx metadata or tx_after lets the device apply relay delays a second time.
 //   - Delivering decoded packets (the device's admin replies) or frames heard before Ready into the router.
 //   - Ignoring a full device queue, or not re-handshaking after the link drops or the device reboots.
@@ -744,6 +745,24 @@ void test_cancelled_frame_never_reaches_the_device(void)
     TEST_ASSERT_EQUAL(0, takeToRadio().size());
 }
 
+// An overheard reply from the original's recipient cancels our queued relay through cancelSendingTo().
+// Without its own override the RadioInterface default returns false and the relay still goes out; a reply
+// naming a different recipient must leave the frame queued.
+void test_cancel_sending_to_cancels_only_a_frame_addressed_to_that_node(void)
+{
+    bringReady();
+    TEST_ASSERT_EQUAL(ERRNO_OK, radio->send(makeOutgoing(0x5002, 3000)));
+    TEST_ASSERT_FALSE_MESSAGE(radio->cancelSendingTo(LOCAL_NODE, 0x5002, DEVICE_NODE),
+                              "a frame addressed to another node stays queued");
+    TEST_ASSERT_TRUE(radio->findInTxQueue(LOCAL_NODE, 0x5002));
+    TEST_ASSERT_TRUE(radio->cancelSendingTo(LOCAL_NODE, 0x5002, REMOTE_NODE));
+    TEST_ASSERT_FALSE(radio->findInTxQueue(LOCAL_NODE, 0x5002));
+
+    Time::advanceTestMillis(10000);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL(0, takeToRadio().size());
+}
+
 // The device answers each frame with its queue's free slots. At zero the radio holds its frames until a
 // QueueStatus says there is room, instead of having the device drop them.
 void test_full_device_queue_holds_frames_until_space_is_reported(void)
@@ -1387,6 +1406,7 @@ void setup()
     RUN_TEST(test_no_lora_config_from_the_device_means_no_push);
     RUN_TEST(test_frame_goes_out_at_its_due_time_with_header_and_ciphertext_only);
     RUN_TEST(test_cancelled_frame_never_reaches_the_device);
+    RUN_TEST(test_cancel_sending_to_cancels_only_a_frame_addressed_to_that_node);
     RUN_TEST(test_full_device_queue_holds_frames_until_space_is_reported);
     RUN_TEST(test_only_encrypted_frames_after_ready_reach_the_router);
     RUN_TEST(test_link_loss_drops_due_frames_then_reconnects_and_handshakes_again);

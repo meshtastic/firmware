@@ -23,7 +23,10 @@
 // again (including when the on period only ever saw busy-channel ticks or a direct
 // sendOurPosition() from AdminModule), and a router refusal being treated as sent. The log lines are read through
 // console->setDestination() at the info log level; sends are what the router was handed.
+//
+// Also allocReply() on a TAK tracker: it answers no position request (see the tests' own comment).
 
+#include "FSCommon.h"
 #include "MeshTypes.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
@@ -35,6 +38,7 @@
 #include "mesh/TransmitHistory.h"
 #include "mesh/generated/meshtastic/atak.pb.h"
 #include "modules/PositionModule.h"
+#include "modules/RoutingModule.h"
 #include "support/MockMeshService.h"
 #include <cstring>
 #include <memory>
@@ -327,6 +331,7 @@ class PositionModuleTestShim : public PositionModule
 {
   public:
     using PositionModule::runOnce;
+    bool requestIgnored() const { return ignoreRequest; }
 };
 
 class GateNodeDB : public NodeDB
@@ -410,6 +415,7 @@ struct SavedGlobals {
     NodeDB *nodeDB;
     Router *router;
     MeshService *service;
+    RoutingModule *routingModule;
     AirTime *airTime;
     TransmitHistory *transmitHistory;
     uint32_t radioGeneration;
@@ -422,6 +428,7 @@ SavedGlobals saved;
 GateNodeDB *gateNodeDB = nullptr;
 RecordingRouter *gateRouter = nullptr;
 MockMeshService *gateService = nullptr;
+RoutingModule *gateRouting = nullptr; // setReplyTo() asks it for the response hop limit
 AirTime *gateAirTime = nullptr;
 PositionModuleTestShim *gateModule = nullptr;
 RecordingPrint gateLog;
@@ -447,6 +454,7 @@ void installGateFixture()
     saved.nodeDB = nodeDB;
     saved.router = router;
     saved.service = service;
+    saved.routingModule = routingModule;
     saved.airTime = airTime;
     saved.transmitHistory = transmitHistory;
     saved.radioGeneration = radioGeneration;
@@ -457,6 +465,12 @@ void installGateFixture()
     Time::resetMonotonicForTests();
     Time::setTestMillis(kClockBaseMs);
 
+    // Start each gate test from an empty node DB. The constructor otherwise reloads the nodes.proto the previous
+    // test saved, and the node list grows across the suite until it spills to the warm tier. The global
+    // nodeDatabase outlives each NodeDB and loadProto() leaves it untouched when the file is missing, so clear it too.
+    FSCom.remove(nodeDatabaseFileName);
+    FSCom.remove("/prefs/warm.dat");
+    nodeDatabase.nodes.clear();
     gateNodeDB = new GateNodeDB(); // its constructor loads the globals, so they are set afterwards
     nodeDB = gateNodeDB;
     memset(&config, 0, sizeof(config));
@@ -485,6 +499,8 @@ void installGateFixture()
     service = gateService;
     gateRouter = new RecordingRouter();
     router = gateRouter;
+    gateRouting = new RoutingModule();
+    routingModule = gateRouting;
     transmitHistory = nullptr; // nothing restored into lastGpsSend, nothing persisted
     radioGeneration = 1;       // a pending channel change: the first send must ask for replies
 
@@ -525,6 +541,9 @@ void removeGateFixture()
     while (auto *packet = gateService->getForPhone())
         gateService->releaseToPool(packet);
 
+    routingModule = saved.routingModule;
+    delete gateRouting;
+    gateRouting = nullptr;
     service = saved.service;
     delete gateService;
     gateService = nullptr;
@@ -702,6 +721,51 @@ static void test_trySmartBroadcast_sharingOff_isQuiet()
     TEST_ASSERT_EQUAL_UINT32(1, positionSends());
 }
 
+// allocReply() answering a position request. A TAK tracker would answer with a TAK PLI on ATAK_PLUGIN_V2, which the
+// Meshtastic clients that send position requests drop (ATAK itself never sends one), so the reply is airtime nobody
+// uses. A TAK tracker answers nothing and marks the request ignored, so MeshModule sends no NAK either. The CLIENT case
+// is the control: the same request still gets a POSITION_APP reply, so the check must not match every role.
+// Driven through replyOnPositionChannel(), which sets the reply precision from the position channel and calls the
+// same allocReply() that MeshModule calls for a want_response request.
+//
+// Regression guarded: deleting the TAK_TRACKER check sends a PLI; dropping its ignoreRequest leaves the request
+// unignored; a check that matched every role fails the CLIENT control.
+static void answerPositionRequest()
+{
+    meshtastic_MeshPacket req = meshtastic_MeshPacket_init_zero;
+    req.from = 0x22222222;
+    req.to = kLocalNode;
+    req.id = 0x5151;
+    req.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    req.decoded.portnum = meshtastic_PortNum_POSITION_APP;
+    req.decoded.want_response = true;
+    gateModule->replyOnPositionChannel(req);
+}
+
+static void test_allocReply_takTracker_ignoresPositionRequest()
+{
+    installGateFixture();
+    setPositionSharing(true);
+    config.device.role = meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
+
+    answerPositionRequest();
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gateRouter->sentPackets.size(), "a TAK tracker answered a position request");
+    TEST_ASSERT_TRUE_MESSAGE(gateModule->requestIgnored(), "the request was not marked ignored, so MeshModule NAKs it");
+}
+
+static void test_allocReply_client_answersPositionRequest()
+{
+    installGateFixture();
+    setPositionSharing(true);
+
+    answerPositionRequest();
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, positionSends(), "a CLIENT stopped answering position requests");
+    TEST_ASSERT_EQUAL_UINT32(0x5151, gateRouter->sentPackets[0].decoded.request_id);
+    TEST_ASSERT_FALSE(gateModule->requestIgnored());
+}
+
 void setUp(void) {}
 
 void tearDown(void)
@@ -742,6 +806,8 @@ void setup()
     RUN_TEST(test_runOnce_sharingOff_skipsQuietlyAfterOneNotice);
     RUN_TEST(test_runOnce_optInAfterSkips_nextTickSendsWithReplies);
     RUN_TEST(test_runOnce_sharingOnThenOff_noticeReturnsOnce);
+    RUN_TEST(test_allocReply_takTracker_ignoresPositionRequest);
+    RUN_TEST(test_allocReply_client_answersPositionRequest);
     RUN_TEST(test_runOnce_sharingOnOnlyWhileChannelBusy_noticeStillReturns);
     RUN_TEST(test_directSendWhileSharing_reArmsNotice);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);

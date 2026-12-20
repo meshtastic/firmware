@@ -8,6 +8,18 @@
 // Also: a route getNextHop() decays is dropped from TrafficManagementModule's next-hop cache as well, so
 // the fallback to that cache cannot hand the same hop straight back.
 //
+// Also NextHopRouter::cancelRelayAnsweredBy() (src/mesh/NextHopRouter.cpp): an overheard ACK/reply to
+// someone else's request drops our queued relay of that request and our pending retries of it. A relay
+// cannot authenticate the reply (no pairwise key, so no Routing.ack_proof check - see AckProof.h), so the
+// contract is that a forged reply can do no more than the original's real recipient could:
+//   - it must claim to come from the node the original was addressed to. Without this, any node holding
+//     the channel key silences relays of any DM it has overheard just by naming its (from, id);
+//   - it never touches a broadcast. A broadcast with want_response draws unicast replies whose request_id
+//     names the broadcast; cancelling on one of them kills the flood one ring out;
+//   - this holds on every role. A genuine reply cancels a ROUTER's relay too - that is the long-standing
+//     airtime saving and is kept - but a third party's must not, or routers are the easiest relay to mute;
+//   - only request_id counts: reply_id is chat threading and names nothing in the TX queue.
+//
 // Time handling: the route-health helpers take `now` as a parameter so the 30-minute TTL logic is
 // pure and testable without a clock mock. getNextHop()/sinceLastSeen() use the real native clock;
 // we back-date timestamps relative to it, and the unsigned-subtraction age math is rollover-safe.
@@ -22,6 +34,7 @@
 #include "gps/RTC.h"
 #include "memory/MemAudit.h"
 #include "mesh/Default.h"
+#include "mesh/MeshPacketQueue.h"
 #include "mesh/NextHopRouter.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
@@ -148,6 +161,7 @@ class NextHopRouterTestShim : public NextHopRouter
     }
 
     bool filterViaFlooding(const meshtastic_MeshPacket *p) { return FloodingRouter::shouldFilterReceived(p); }
+    void sniffViaNextHop(const meshtastic_MeshPacket *p) { NextHopRouter::sniffReceived(p, nullptr); }
     bool filterViaNextHop(const meshtastic_MeshPacket *p) { return NextHopRouter::shouldFilterReceived(p); }
 
     void clearPendingForTest()
@@ -291,6 +305,63 @@ class DupeQueueRadioInterface : public RadioInterface
     uint32_t clampCount = 0;
 };
 
+// Cancels against a real MeshPacketQueue, the way RadioLibInterface does, so the addressed-to filter
+// under test is the production one.
+class QueueRadioInterface : public RadioInterface
+{
+  public:
+    ~QueueRadioInterface() override
+    {
+        while (meshtastic_MeshPacket *p = txQueue.dequeue())
+            packetPool.release(p);
+    }
+
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+
+    bool cancelSending(NodeNum from, PacketId id) override
+    {
+        cancelCalls++;
+        return release(txQueue.remove(from, id));
+    }
+
+    bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override
+    {
+        cancelCalls++;
+        return release(txQueue.remove(from, id, true, true, 0, to));
+    }
+
+    bool findInTxQueue(NodeNum from, PacketId id) override { return txQueue.find(from, id); }
+
+    uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
+    {
+        (void)totalPacketLen;
+        (void)received;
+        return 0;
+    }
+
+    void queueForTest(const meshtastic_MeshPacket &p)
+    {
+        auto *copy = packetPool.allocCopy(p);
+        TEST_ASSERT_NOT_NULL(copy);
+        TEST_ASSERT_TRUE(txQueue.enqueue(copy));
+    }
+
+    MeshPacketQueue txQueue{4};
+    uint32_t cancelCalls = 0;
+
+  private:
+    static bool release(meshtastic_MeshPacket *p)
+    {
+        if (p)
+            packetPool.release(p);
+        return p != nullptr;
+    }
+};
+
 class ReliableRouterTestShim : public ReliableRouter
 {
   public:
@@ -390,6 +461,14 @@ static DupeQueueRadioInterface *installDupeQueueIface()
     nextHopRadio = nullptr;
     shim->addInterface(std::unique_ptr<RadioInterface>(mock));
     return mock;
+}
+
+static QueueRadioInterface *installQueueIface()
+{
+    QueueRadioInterface *radio = new QueueRadioInterface();
+    nextHopRadio = nullptr; // addInterface destroys the suite's capture interface, as in installMockIface()
+    shim->addInterface(std::unique_ptr<RadioInterface>(radio));
+    return radio;
 }
 
 static constexpr uint32_t TTL = NextHopRouter::ROUTE_TTL_MSEC;
@@ -1442,6 +1521,141 @@ void test_send_rejects_payload_larger_than_radio_buffer(void)
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "the fitting packet must reach the radio");
 }
 
+// ===========================================================================
+// Overheard ACK/reply cancels our relay - only as far as a genuine reply could
+// ===========================================================================
+
+static constexpr NodeNum kResponder = 0x33333333;
+static constexpr NodeNum kBystander = 0x44444444;
+
+// A request from kRemoteNode that we are relaying.
+static meshtastic_MeshPacket makeRelayedRequest(NodeNum to)
+{
+    auto request = makeBehaviorPacket(meshtastic_PortNum_NODEINFO_APP, kRemoteNode, to, 0);
+    request.decoded.want_response = true;
+    return request;
+}
+
+// An answer to kRemoteNode's request, as we overhear it. hop_limit 0 keeps it out of our own relay path.
+static meshtastic_MeshPacket makeOverheardReply(const meshtastic_MeshPacket &request, NodeNum from)
+{
+    auto reply = makeBehaviorPacket(meshtastic_PortNum_NODEINFO_APP, from, kRemoteNode, 0);
+    reply.hop_limit = 0;
+    reply.decoded.request_id = request.id;
+    return reply;
+}
+
+void test_overheardReply_fromRecipient_cancelsQueuedRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_FALSE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id), "an answered DM must not still be relayed");
+}
+
+// The reported case: a reply naming the DM's (from, id) but sent by a node the DM was not addressed to.
+void test_overheardReply_fromThirdParty_keepsQueuedRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "a reply from a node the DM was not addressed to must not cancel its relay");
+}
+
+void test_overheardReply_keepsQueuedBroadcastRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(NODENUM_BROADCAST);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "one node's reply must not stop a broadcast request flooding on");
+}
+
+void test_overheardReply_onRouter_fromRecipient_cancelsQueuedRelay(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_FALSE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                              "a ROUTER must still drop the relay of a DM its recipient has answered");
+}
+
+void test_overheardReply_onRouter_fromThirdParty_keepsQueuedRelay(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "a reply from a node the DM was not addressed to must not cancel a ROUTER's relay");
+}
+
+void test_overheardReply_fromRecipient_stopsPendingRetries(void)
+{
+    installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    shim->trackForTest(request, NextHopRouter::NUM_INTERMEDIATE_RETX);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_NULL(shim->pendingPacketForTest(kRemoteNode, request.id));
+}
+
+void test_overheardReply_fromThirdParty_keepsPendingRetries(void)
+{
+    installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    shim->trackForTest(request, NextHopRouter::NUM_INTERMEDIATE_RETX);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(shim->pendingPacketForTest(kRemoteNode, request.id),
+                                 "a reply from a node the DM was not addressed to must not stop its retries");
+    shim->clearPendingForTest();
+}
+
+// A chat reply/tapback carries reply_id with request_id 0. The old code turned that into a cancel of
+// (to, 0), which names nothing; the radio must not be asked at all.
+void test_overheardChatReply_cancelsNothing(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto chatReply = makeOverheardReply(request, kResponder);
+    chatReply.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    chatReply.decoded.request_id = 0;
+    chatReply.decoded.reply_id = request.id;
+
+    shim->sniffViaNextHop(&chatReply);
+
+    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCalls);
+    TEST_ASSERT_TRUE(radio->findInTxQueue(kRemoteNode, request.id));
+}
+
 #if USERPREFS_EVENT_MODE
 void test_event_mode_hop_behavior(void)
 {
@@ -1654,6 +1868,16 @@ void setup()
     RUN_TEST(test_rebroadcast_declined_send_does_not_cache_portnum);
     RUN_TEST(test_rebroadcast_accepted_send_caches_portnum);
     RUN_TEST(test_send_rejects_payload_larger_than_radio_buffer);
+
+    printf("\n=== overheard ACK/reply cancels relay ===\n");
+    RUN_TEST(test_overheardReply_fromRecipient_cancelsQueuedRelay);
+    RUN_TEST(test_overheardReply_fromThirdParty_keepsQueuedRelay);
+    RUN_TEST(test_overheardReply_keepsQueuedBroadcastRelay);
+    RUN_TEST(test_overheardReply_onRouter_fromRecipient_cancelsQueuedRelay);
+    RUN_TEST(test_overheardReply_onRouter_fromThirdParty_keepsQueuedRelay);
+    RUN_TEST(test_overheardReply_fromRecipient_stopsPendingRetries);
+    RUN_TEST(test_overheardReply_fromThirdParty_keepsPendingRetries);
+    RUN_TEST(test_overheardChatReply_cancelsNothing);
 #if USERPREFS_EVENT_MODE
     RUN_TEST(test_event_mode_hop_behavior);
 #endif
