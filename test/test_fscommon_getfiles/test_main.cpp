@@ -223,10 +223,10 @@ void test_release_files_manifest_frees_capacity(void)
     TEST_ASSERT_EQUAL_size_t(0, manifest.capacity());
 }
 
-// getFiles() reserves room for maxCount entries before the walk (64 x 232 B, ~15 KB), and PhoneAPI keeps
-// the result from want_config until STATE_SEND_FILEMANIFEST, after the whole NodeDB. A Station G1 (no
-// PSRAM) rebooted mid-handshake with MQTT on while holding that reservation for 19 files (#12753), so
-// the result must carry no unused capacity. Fails if the trim after collectFiles() is removed.
+// getFiles() used to reserve room for maxCount entries before the walk (64 x 232 B, ~15 KB), and PhoneAPI
+// keeps the result from want_config until STATE_SEND_FILEMANIFEST, after the whole NodeDB. A Station G1
+// (no PSRAM) rebooted mid-handshake with MQTT on while holding that reservation for 19 files (#12753), so
+// the result must carry no unused capacity. Fails if getFiles() reserves maxCount instead of the count.
 void test_getfiles_returns_no_unused_capacity(void)
 {
     for (int i = 0; i < 5; i++) {
