@@ -796,6 +796,14 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
     if (moduleConfig.mqtt.encryption_enabled) {
         p = &mp_encrypted;
         LOG_DEBUG("encrypted message");
+    } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+               mp_decoded.decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
+        // Admin payloads carry channel keys and session passkeys: publish them only as sent over the air.
+        if (mp_encrypted.which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+            LOG_DEBUG("MQTT onSend - drop decoded admin message");
+            return;
+        }
+        p = &mp_encrypted;
     } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         p = &mp_decoded;
         // A signed payload is published as sent: a coerced copy would no longer verify at downlink gateways.
