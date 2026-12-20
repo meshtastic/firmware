@@ -290,6 +290,8 @@ class SENXXSensor : public TelemetrySensor, public CO2CalibrationSensor
     bool vocValid = false;
     // The VOC/NOx engine was found running at init, so its state is not restored over it
     bool gasEngineKept = false;
+    // False only when no state file exists, as opposed to one that failed to load
+    bool stateFilePresent = false;
 
     bool vocStateFromSensor();
     bool vocStateToSensor();

@@ -436,6 +436,7 @@ bool SENXXSensor::loadState()
     spiLock->lock();
     auto file = FSCom.open(senXXStateFileName, FILE_O_READ);
     bool okay = false;
+    stateFilePresent = file || FSCom.exists(senXXStateFileName);
     if (file) {
         bool decoded;
         uint32_t lastCleaningTime = 0;
@@ -692,6 +693,12 @@ void SENXXSensor::finishCleaning()
         saveState();
     }
 
+    if (!oneShotMode) {
+        // Continuous mode keeps measuring, so idle() leaves the state alone: hand back to the read cycle
+        pmMeasureStarted = millis();
+        pnThresholdPolled = false;
+        state = SENXX_MEASUREMENT;
+    }
     idle();
 }
 
@@ -742,7 +749,7 @@ bool SENXXSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
     status = 1;
 
     // No saved mode yet: a SEN6X only reports VOC/NOx in continuous mode, so default to it
-    if (!loadState() && isSen6xFamily() && hasVOC)
+    if (!loadState() && !stateFilePresent && isSen6xFamily() && hasVOC)
         oneShotMode = false;
 
     // Check if it is time to do a cleaning / whether the saved VOC state is still usable.
