@@ -4,7 +4,7 @@
 #include <errno.h>
 #include <sys/time.h>
 
-#ifdef ARCH_STM32WL
+#ifdef STM32WLxx
 #include "platform/stm32wl/idle-stm32wl.h"
 #endif
 
@@ -94,7 +94,7 @@ BinarySemaphorePosix::~BinarySemaphorePosix() {}
  */
 bool BinarySemaphorePosix::take(uint32_t msec)
 {
-#ifdef ARCH_STM32WL
+#ifdef STM32WLxx
     return stm32wlIdleWait(msec, signaled);
 #else
     delay(msec); // FIXME
@@ -104,12 +104,16 @@ bool BinarySemaphorePosix::take(uint32_t msec)
 
 void BinarySemaphorePosix::give()
 {
+#ifdef STM32WLxx
     signaled = true;
+#endif
 }
 
 IRAM_ATTR void BinarySemaphorePosix::giveFromISR(BaseType_t *pxHigherPriorityTaskWoken)
 {
+#ifdef STM32WLxx
     signaled = true;
+#endif
 }
 #endif
 

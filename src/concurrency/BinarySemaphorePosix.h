@@ -18,7 +18,7 @@ class BinarySemaphorePosix
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     bool signaled;
-#else
+#elif defined(STM32WLxx) // from the board flags, so the layout never depends on include order
     volatile bool signaled = false;
 #endif
 
