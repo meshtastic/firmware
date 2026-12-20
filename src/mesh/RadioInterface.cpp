@@ -862,7 +862,7 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
     // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
     float channelUtil = airTime->channelUtilizationPercent();
-    uint8_t CWsize = map(channelUtil, 0, 100, CWmax, 2*CWmax);  //Changed from 3-8 to 4-8 with the changes to CWmin and CWmax.  CWmin = 0/CWmax = 4 now.
+    uint8_t CWsize = map(channelUtil, 0, 100, CWmax, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range (in this case, the end of the third bracket out of the five brackets).  4*CWmax to get same 16 range.
     return 2 * packetAirtime + ((CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec + PROCESSING_TIME_MSEC;  
 }
