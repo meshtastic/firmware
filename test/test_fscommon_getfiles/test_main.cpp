@@ -244,6 +244,45 @@ void test_getfiles_returns_no_unused_capacity(void)
     TEST_ASSERT_EQUAL_size_t(0, none.capacity());
 }
 
+// Exactly maxCount matching files, alongside entries that match nothing: empty directories and names
+// ending in '.'. The walk used to report truncation as soon as the count reached maxCount and another
+// entry of any kind followed, and PhoneAPI then warns the client of a truncated manifest that is complete.
+// The case needs a non-matching entry listed after the last file, and listing order depends on the backend.
+// So it is built in several directories: file names sort before the others (sorted backends), non-matching
+// entries are created before and after the files (creation order or newest first), and the names differ in
+// each directory (hash order).
+// Each walk starts at a directory of its own: rmDir() leaves earlier tests' nested trees under kRoot, and the
+// depth test's tree would set wasLimited by itself.
+// Fails if collectFiles() reports the limit on reaching the cap rather than on a matching file past it.
+void test_getfiles_cap_reached_exactly_is_not_truncation(void)
+{
+    for (int r = 0; r < 6; r++) {
+        char root[64];
+        snprintf(root, sizeof(root), "%s/exact%d", kRoot, r);
+        FSCom.mkdir(root);
+        char p[96];
+        auto addNonMatching = [&](int i) {
+            snprintf(p, sizeof(p), "%s/zz_empty%d_%d", root, r, i);
+            FSCom.mkdir(p);
+            snprintf(p, sizeof(p), "%s/zz_dot%d_%d.", root, r, i);
+            makeFile(p, 4);
+        };
+        for (int i = 0; i < 3; i++)
+            addNonMatching(i);
+        for (int i = 0; i < 3; i++) {
+            snprintf(p, sizeof(p), "%s/f%d_%d.txt", root, r, i);
+            makeFile(p, 4);
+        }
+        for (int i = 3; i < 6; i++)
+            addNonMatching(i);
+
+        bool limited = true;
+        auto files = getFiles(root, 1, 3, &limited);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(3, files.size(), root);
+        TEST_ASSERT_FALSE_MESSAGE(limited, "a complete listing of exactly maxCount files was reported as truncated");
+    }
+}
+
 #endif // FSCom
 
 void setup()
@@ -262,6 +301,7 @@ void setup()
     RUN_TEST(test_getfiles_reports_sizes);
     RUN_TEST(test_getfiles_missing_dir_is_empty);
     RUN_TEST(test_getfiles_returns_no_unused_capacity);
+    RUN_TEST(test_getfiles_cap_reached_exactly_is_not_truncation);
 #endif
     exit(UNITY_END());
 }
