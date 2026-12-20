@@ -127,14 +127,8 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (error != SCD4X_NO_ERROR || !dataReady) {
         LOG_ERROR("SCD4X: Data is not ready");
-        // The kept measurement was not running after all: start it the full way, again on the next read if this fails
-        if (keptAtInit && stopMeasurement() && startMeasurement()) {
-            keptAtInit = false;
-            co2MeasureStarted = millis();
-        }
         return false;
     }
-    keptAtInit = false;
 
     error = scd4x.readMeasurement(co2, temperature, humidity);
 
@@ -204,17 +198,16 @@ bool SCD4XSensor::keepRunningMeasurement()
 {
     // Still measuring from before a reboot or deep sleep: keep it, so its readings carry on without a restart and the
     // ~35 s wait for the first one. Only commands allowed in idle and periodic mode (datasheet 3.5): new data means it is
-    // measuring, and is read now since a read empties it
+    // measuring, and is read now since a read empties it. An idle sensor also answers with no data, so that gets a full init
     bool dataReady = false;
-    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR)
+    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR || !dataReady)
         return false;
-    if (dataReady && scd4x.readMeasurement(initCo2, initTemperature, initHumidity) == SCD4X_NO_ERROR && initCo2 > 0) {
+    if (scd4x.readMeasurement(initCo2, initTemperature, initHumidity) == SCD4X_NO_ERROR && initCo2 > 0) {
         hasInitReading = true;
         initReadingAt = millis();
     }
     LOG_INFO("%s: kept measuring", sensorName);
     state = SCD4X_MEASUREMENT;
-    keptAtInit = !dataReady;                        // no data yet: unconfirmed until a read gets some
     co2MeasureStarted = millis() - SCD4X_WARMUP_MS; // already past its first reading
     return true;
 }

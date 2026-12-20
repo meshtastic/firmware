@@ -82,7 +82,6 @@ class SCD4XSensor : public TelemetrySensor, public CO2CalibrationSensor
     // millis()-based, not wall-clock: this only measures in-session warmup elapsed time,
     // and getTime() can jump discontinuously when RTC quality improves mid-session.
     uint32_t co2MeasureStarted = 0;
-    bool keptAtInit = false;     // measurement kept from before the boot, unconfirmed until a read gets data
     bool hasInitReading = false; // read at init to tell a running measurement apart, served until newer data
     uint32_t initReadingAt = 0;
     uint16_t initCo2 = 0;
