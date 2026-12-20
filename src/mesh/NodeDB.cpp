@@ -4011,19 +4011,17 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
     notifyObservers(true);
 }
 
-bool NodeDB::forgetChannelProof(uint8_t channelIndex)
+bool NodeDB::forgetChannelProofs()
 {
     bool forgot = false;
     for (int i = 0; i < numMeshNodes; i++) {
         meshtastic_NodeInfoLite &n = meshNodes->at(i);
-        if (n.channel == channelIndex && nodeInfoLiteChannelProven(&n)) {
-            n.bitfield &= ~NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
-            forgot = true;
-        }
+        forgot |= nodeInfoLiteChannelProven(&n);
+        nodeInfoLiteSetBit(&n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, false);
     }
     if (forgot)
         nodeDatabaseDirty = true;
-    return forgot;
+    return nodeDatabaseDirty; // also an earlier clear a busy XModem kept off disk
 }
 
 /**
@@ -4209,7 +4207,7 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
     }
     if (learnChannel) {
         info->channel = channelIndex; // Set channel we need to use to reach this node
-        info->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK;
+        nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
     }
     LOG_DEBUG("Update changed=%d user %s/%s, id=0x%08x, channel=%d", changed, info->long_name, info->short_name, nodeId,
               info->channel);
