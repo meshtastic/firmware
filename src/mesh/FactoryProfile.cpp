@@ -676,13 +676,18 @@ const uint8_t *factoryProfileEmbeddedSlot()
     return p;
 }
 
-bool factoryProfileMergeConfig(meshtastic_LocalConfig &config)
+bool factoryProfileMergeConfig(meshtastic_LocalConfig &config, bool ownerLicensed)
 {
     auto profile = decodeAccepted();
     if (!profile)
         return false;
     if (profile->has_config)
         applyConfig(profile->config, config);
+    // A factory reset or a lost config file keeps a licensed owner, who skips PKI: managed mode would lock out every admin
+    if (config.security.is_managed && ownerLicensed) {
+        LOG_WARN("Factory profile managed mode left off: the owner is licensed");
+        config.security.is_managed = false;
+    }
     if (profile->has_fixed_position) {
         config.has_position = true;
         config.position.fixed_position = true;

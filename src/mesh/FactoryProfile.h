@@ -43,7 +43,7 @@ enum class FactoryProfileStatus : uint8_t {
 
 #if MESHTASTIC_EXCLUDE_FACTORY_PROFILE
 // Builds without flash to spare leave the slot out: no profile is ever found, so stock defaults stand.
-inline bool factoryProfileMergeConfig(meshtastic_LocalConfig &)
+inline bool factoryProfileMergeConfig(meshtastic_LocalConfig &, bool)
 {
     return false;
 }
@@ -109,7 +109,8 @@ const uint8_t *factoryProfileEmbeddedSlot();
 
 // Merge the embedded profile onto installed defaults; every section shares one accept/reject decision per boot.
 // True if applied, else the target is untouched. Only settings the profile carries change; its lists replace defaults.
-bool factoryProfileMergeConfig(meshtastic_LocalConfig &config);
+// ownerLicensed is the owner as it stands: a licensed owner can't do PKI admin, so managed mode is left off for one.
+bool factoryProfileMergeConfig(meshtastic_LocalConfig &config, bool ownerLicensed);
 bool factoryProfileMergeModuleConfig(meshtastic_LocalModuleConfig &moduleConfig);
 bool factoryProfileMergeChannels(meshtastic_ChannelFile &channelFile);
 bool factoryProfileMergeOwner(meshtastic_User &owner);

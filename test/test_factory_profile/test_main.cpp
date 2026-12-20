@@ -34,6 +34,8 @@
 //   would take every device off its band plan
 // - managed mode without a usable admin key, a region, TX, or PKI in the build: the device would refuse local
 //   admin with no remote path left
+// - managed mode applied for an owner who is already licensed (a factory reset or a lost config file keeps the
+//   flag): Router skips PKI decryption for a licensed owner, so no admin could reach the device
 // - KNOWN_ONLY rebroadcast, managed or not: perhapsDecode() drops every sender the NodeDB lacks before decoding,
 //   the phone's own packets (sender 0) included, and a new device knows nobody, so it would never learn a node and
 //   would refuse every config change from its app
@@ -83,6 +85,7 @@ namespace
 
 uint8_t slot[FACTORY_PROFILE_SLOT_SIZE];
 char err[128];
+constexpr bool kUnlicensed = false; // the owner most devices boot with
 
 void putLe16(uint8_t *p, uint16_t v)
 {
@@ -1010,7 +1013,7 @@ void test_embedded_merges_change_nothing_on_stock_image()
 {
     meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
     cfg.lora.hop_limit = 3;
-    TEST_ASSERT_FALSE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_FALSE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_EQUAL_UINT32(3, cfg.lora.hop_limit);
     meshtastic_ChannelFile cf = meshtastic_ChannelFile_init_zero;
     TEST_ASSERT_FALSE(factoryProfileMergeChannels(cf));
@@ -1054,7 +1057,7 @@ void test_merge_keeps_defaults_the_profile_omits()
     cfg.position.position_broadcast_smart_enabled = true;
     strcpy(cfg.network.wifi_ssid, "Home");
     cfg.bluetooth.fixed_pin = 123456;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
 
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_868, cfg.lora.region);
     TEST_ASSERT_TRUE(cfg.lora.use_preset);
@@ -1105,7 +1108,7 @@ void test_explicit_zero_settings_override_defaults()
     cfg.lora.hop_limit = 3;
     cfg.position.position_broadcast_smart_enabled = true;
     strcpy(cfg.network.wifi_ssid, "Home");
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_FALSE(cfg.lora.tx_enabled);
     TEST_ASSERT_EQUAL_INT8(0, cfg.lora.tx_power);
     TEST_ASSERT_EQUAL_UINT32(0, cfg.lora.hop_limit);
@@ -1177,7 +1180,7 @@ void test_local_config_bytes_apply_every_profile_setting()
     factoryProfileUseSlotForTest(slot);
 
     meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_EQUAL(src.device.role, cfg.device.role);
     TEST_ASSERT_EQUAL(src.device.rebroadcast_mode, cfg.device.rebroadcast_mode);
     TEST_ASSERT_EQUAL_UINT32(src.device.node_info_broadcast_secs, cfg.device.node_info_broadcast_secs);
@@ -1263,7 +1266,7 @@ void test_settings_outside_the_profile_never_land()
     memset(cfg.security.public_key.bytes, 0x43, 32);
     cfg.lora.use_preset = true;
     cfg.display.screen_on_secs = 600;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_EQUAL_UINT32(24, cfg.version);
     TEST_ASSERT_EQUAL_UINT8(0x42, cfg.security.private_key.bytes[0]);
     TEST_ASSERT_EQUAL_UINT8(0x43, cfg.security.public_key.bytes[0]);
@@ -1310,7 +1313,7 @@ void test_merge_profile_lists_replace_defaults()
     addAdminKey(p, 0x5b);
     useSlot(p);
     auto withProfileKeys = cfg;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(withProfileKeys));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(withProfileKeys, kUnlicensed));
     TEST_ASSERT_EQUAL_UINT32(2, withProfileKeys.security.admin_key_count);
     TEST_ASSERT_EQUAL_UINT8(0x5a, withProfileKeys.security.admin_key[0].bytes[0]);
     TEST_ASSERT_EQUAL_UINT8(0x5b, withProfileKeys.security.admin_key[1].bytes[0]);
@@ -1326,7 +1329,7 @@ void test_merge_profile_lists_replace_defaults()
     noKeys.config.security.is_managed = false;
     useSlot(noKeys);
     auto keepsDefaults = cfg;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(keepsDefaults));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(keepsDefaults, kUnlicensed));
     TEST_ASSERT_EQUAL_UINT32(3, keepsDefaults.security.admin_key_count);
     TEST_ASSERT_EQUAL_UINT8(0x12, keepsDefaults.security.admin_key[2].bytes[0]);
 }
@@ -1340,12 +1343,12 @@ void test_merge_sets_fixed_position_flag()
     p.fixed_position.longitude_i = -841900000;
     useSlot(p);
     meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_TRUE(cfg.position.fixed_position);
 
     useSlot(baseProfile());
     meshtastic_LocalConfig none = meshtastic_LocalConfig_init_zero;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(none));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(none, kUnlicensed));
     TEST_ASSERT_FALSE(none.position.fixed_position);
 }
 
@@ -1394,7 +1397,7 @@ void test_every_section_shares_one_decision()
 
     auto expectAll = [](bool applied) {
         meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
-        TEST_ASSERT_EQUAL(applied, factoryProfileMergeConfig(cfg));
+        TEST_ASSERT_EQUAL(applied, factoryProfileMergeConfig(cfg, kUnlicensed));
         meshtastic_LocalModuleConfig mod = meshtastic_LocalModuleConfig_init_zero;
         TEST_ASSERT_EQUAL(applied, factoryProfileMergeModuleConfig(mod));
         meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
@@ -1428,7 +1431,7 @@ void test_build_with_its_own_settings_ignores_profiles()
     useSlot(keyedUsProfile());
     factoryProfileAssumeBuildSettingsForTest(true);
     meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
-    TEST_ASSERT_FALSE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_FALSE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_UNSET, cfg.lora.region);
     TEST_ASSERT_EQUAL_UINT32(0, cfg.security.admin_key_count);
     meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
@@ -1436,9 +1439,34 @@ void test_build_with_its_own_settings_ignores_profiles()
 
     // The same slot applies on a build without them
     factoryProfileAssumeBuildSettingsForTest(false);
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, cfg.lora.region);
     TEST_ASSERT_EQUAL_UINT32(1, cfg.security.admin_key_count);
+}
+
+void test_managed_left_off_for_a_licensed_owner()
+{
+    // A factory reset or a lost config file keeps the owner's licensed flag, and Router skips PKI decryption for a
+    // licensed owner, so the profile's managed mode (no local admin) would leave nobody able to administer the device.
+    // The verdict can't see the owner, so the merge leaves managed mode off for a licensed one and applies the rest.
+#if MESHTASTIC_EXCLUDE_PKI
+    TEST_IGNORE_MESSAGE("managed mode needs PKI");
+#else
+    auto p = keyedUsProfile();
+    p.config.security.has_is_managed = true;
+    p.config.security.is_managed = true;
+    useSlot(p);
+
+    meshtastic_LocalConfig licensed = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(licensed, true));
+    TEST_ASSERT_FALSE(licensed.security.is_managed);
+    TEST_ASSERT_EQUAL_UINT32(1, licensed.security.admin_key_count);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, licensed.lora.region);
+
+    meshtastic_LocalConfig unlicensed = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(unlicensed, kUnlicensed));
+    TEST_ASSERT_TRUE(unlicensed.security.is_managed);
+#endif
 }
 
 void test_lora_modem_survives_a_default_reset()
@@ -1701,7 +1729,7 @@ void test_flasher_encoded_profile_decodes()
     meshtastic_LocalConfig cfg = meshtastic_LocalConfig_init_zero;
     cfg.lora.tx_enabled = true;
     cfg.lora.sx126x_rx_boosted_gain = true;
-    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg));
+    TEST_ASSERT_TRUE(factoryProfileMergeConfig(cfg, kUnlicensed));
     TEST_ASSERT_TRUE(cfg.lora.tx_enabled);
     TEST_ASSERT_TRUE(cfg.lora.sx126x_rx_boosted_gain);
     TEST_ASSERT_TRUE(cfg.lora.use_preset);
@@ -1782,6 +1810,7 @@ void setup()
     RUN_TEST(test_fixed_position_altitude_only_when_set);
     RUN_TEST(test_every_section_shares_one_decision);
     RUN_TEST(test_build_with_its_own_settings_ignores_profiles);
+    RUN_TEST(test_managed_left_off_for_a_licensed_owner);
     RUN_TEST(test_lora_modem_survives_a_default_reset);
     RUN_TEST(test_profile_role_only_when_set);
     RUN_TEST(test_module_merge_leaves_unusable_mqtt_off);

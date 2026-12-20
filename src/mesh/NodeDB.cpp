@@ -1524,7 +1524,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     meshtastic_Config_DeviceConfig_Role profileRole;
     if (factoryProfileRole(profileRole))
         installRoleDefaults(profileRole);
-    factoryProfileMergeConfig(config);
+    factoryProfileMergeConfig(config, owner.is_licensed);
 }
 
 void NodeDB::initConfigIntervals()
