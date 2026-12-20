@@ -432,6 +432,8 @@ void test_handshake_confirmation_does_not_fill_a_row_that_lost_its_key(void)
     testNodeDB->getOrCreateMeshNode(NODE_B);
     admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
     TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a re-admitted row was given the compared key and verified");
+    TEST_ASSERT_EQUAL_MESSAGE(0, testNodeDB->getMeshNode(NODE_B)->public_key.size,
+                              "the compared key was put into the re-admitted row");
 }
 
 // The row was demoted to the warm tier during the session, and the warm copy holds another key (one
