@@ -16,10 +16,15 @@ namespace
 {
 
 #if STM32WL_STOP0_IDLE
-bool stopReady;
+// Set before the reset that follows a failed clock restore; like the other .noinit words in main-stm32wl.cpp it
+// survives NVIC_SystemReset() and is lost at power-on, so Stop stays off until the next power cycle.
+#define STOP_CLOCK_FAULT_MAGIC 0x5709C10CUL
+__attribute__((section(".noinit"), used)) volatile uint32_t g_stopClockFaultMagic;
+
+StopState stopState = StopState::Unavailable;
 TickToMs stopTickToMs;
 uint32_t sysTickCtrl;
-bool hsiWasOn;
+bool hsiWasOn, lsiWasOn;
 
 template <typename Ready> bool spinUntil(Ready ready)
 {
@@ -88,7 +93,6 @@ struct Hw {
     bool stopAllowed()
     {
         const StopConditions c = {
-            .timerReady = stopReady,
             .debuggerAttached = (CoreDebug->DHCSR & CoreDebug_DHCSR_C_DEBUGEN_Msk) != 0,
             .serialApiEnabled = config.has_lora && config.security.serial_enabled,
             .serialModuleEnabled = moduleConfig.serial.enabled,
@@ -96,7 +100,7 @@ struct Hw {
             .otherUartEnabled = otherUartEnabled(),
             .sysclkIsMsi = LL_RCC_GetSysClkSource() == LL_RCC_SYS_CLKSOURCE_STATUS_MSI,
         };
-        return stopPermitted(c);
+        return stopAvailable(*this, stopState, c);
     }
 
     // RM0461 26.4.14: CNT is only trustworthy once two consecutive reads agree.
@@ -124,15 +128,16 @@ struct Hw {
     }
     void thawSysTick() { SysTick->CTRL = sysTickCtrl; }
 
-    // Each CMP write is waited out on CMPOK before anything else (RM0461 26.4.11). CMPOK's interrupt is enabled, so
-    // clearing it here stays within ES0506 2.5.3; the interrupt it raised is dropped once the flag has gone.
+    // Each CMP write is waited out on CMPOK before anything else (RM0461 26.4.11). A match on the old CMP may have
+    // landed meanwhile; the new one is at least 60 ticks away, so both flags can go. Their interrupts are enabled, so
+    // clearing them stays within ES0506 2.5.3, and the NVIC bit is cleared only once the level line has dropped.
     bool armCompare(uint32_t cmp)
     {
         LPTIM1->CMP = cmp;
         if (!spinUntil([] { return (LPTIM1->ISR & LPTIM_ISR_CMPOK) != 0; }))
             return false;
-        LPTIM1->ICR = LPTIM_ICR_CMPOKCF;
-        if (!spinUntil([] { return (LPTIM1->ISR & LPTIM_ISR_CMPOK) == 0; }))
+        LPTIM1->ICR = LPTIM_ICR_CMPOKCF | LPTIM_ICR_CMPMCF;
+        if (!spinUntil([] { return (LPTIM1->ISR & (LPTIM_ISR_CMPOK | LPTIM_ISR_CMPM)) == 0; }))
             return false;
         HAL_NVIC_ClearPendingIRQ(LPTIM1_IRQn);
         return true;
@@ -148,8 +153,10 @@ struct Hw {
     // no longer hold.
     void restoreClock()
     {
-        if (!restoreSysclk())
+        if (!restoreSysclk()) {
+            g_stopClockFaultMagic = STOP_CLOCK_FAULT_MAGIC;
             NVIC_SystemReset();
+        }
     }
 
     void addMillis(uint32_t ms) { uwTick += ms; }
@@ -157,7 +164,7 @@ struct Hw {
 
     void stopFault()
     {
-        stopReady = false;
+        stopState = StopState::Released;
         releaseTimer();
     }
 
@@ -186,22 +193,54 @@ struct Hw {
         bool fault = !readCounter(first);
         return !fault && nextEdge(*this, first, edge, false, fault);
     }
+    // LPTIM3 free-runs on the LSI, independent of the LSE, and its reload match wakes the core every BACKSTOP_MS.
+    // It is never reprogrammed, so it needs no CMP synchronisation (RM0461 26.4.3: wakes from Stop 0 and 1).
+    bool startBackstop()
+    {
+        lsiWasOn = READ_BIT(RCC->CSR, RCC_CSR_LSION) != 0;
+        LL_RCC_LSI_Enable();
+        if (!spinUntil([] { return LL_RCC_LSI_IsReady() != 0; }))
+            return false;
+        __HAL_RCC_LPTIM3_CONFIG(RCC_LPTIM3CLKSOURCE_LSI);
+        __HAL_RCC_LPTIM3_CLK_ENABLE();
+        __HAL_RCC_LPTIM3_FORCE_RESET();
+        __HAL_RCC_LPTIM3_RELEASE_RESET();
+        LPTIM3->CFGR = LPTIM_CFGR_PRESC; // /128: 250 Hz from the 32 kHz LSI
+        LPTIM3->IER = LPTIM_IER_ARRMIE;
+        LPTIM3->CR = LPTIM_CR_ENABLE;
+        LPTIM3->ARR = BACKSTOP_MS * 250 / 1000 - 1;
+        if (!spinUntil([] { return (LPTIM3->ISR & LPTIM_ISR_ARROK) != 0; }))
+            return false;
+        LPTIM3->CR = LPTIM_CR_ENABLE | LPTIM_CR_CNTSTRT;
+        return true;
+    }
     void enableTimerWake()
     {
         HAL_NVIC_SetPriority(LPTIM1_IRQn, 15, 0);
         HAL_NVIC_EnableIRQ(LPTIM1_IRQn);
-        LL_EXTI_EnableIT_0_31(LL_EXTI_LINE_29);  // LPTIM1
-        LL_EXTI_EnableIT_32_63(LL_EXTI_LINE_44); // sub-GHz radio IRQ
+        HAL_NVIC_SetPriority(LPTIM3_IRQn, 15, 0);
+        HAL_NVIC_EnableIRQ(LPTIM3_IRQn);
+        LL_EXTI_EnableIT_0_31(LL_EXTI_LINE_29 | LL_EXTI_LINE_31); // LPTIM1, LPTIM3
+        LL_EXTI_EnableIT_32_63(LL_EXTI_LINE_44);                  // sub-GHz radio IRQ, as a Stop wake-up
     }
-    // ES0506 2.5.1: stop the timer by RCC reset, never by clearing ENABLE.
+    // Back to the reset state of everything startStopTimer() touched. ES0506 2.5.1: timers are stopped by RCC reset,
+    // never by clearing ENABLE.
     void releaseTimer()
     {
-        LL_EXTI_DisableIT_0_31(LL_EXTI_LINE_29);
+        LL_EXTI_DisableIT_0_31(LL_EXTI_LINE_29 | LL_EXTI_LINE_31);
+        LL_EXTI_DisableIT_32_63(LL_EXTI_LINE_44);
         HAL_NVIC_DisableIRQ(LPTIM1_IRQn);
+        HAL_NVIC_DisableIRQ(LPTIM3_IRQn);
         __HAL_RCC_LPTIM1_FORCE_RESET();
         __HAL_RCC_LPTIM1_RELEASE_RESET();
         __HAL_RCC_LPTIM1_CLK_DISABLE();
+        __HAL_RCC_LPTIM3_FORCE_RESET();
+        __HAL_RCC_LPTIM3_RELEASE_RESET();
+        __HAL_RCC_LPTIM3_CLK_DISABLE();
+        if (!lsiWasOn)
+            LL_RCC_LSI_Disable();
         HAL_NVIC_ClearPendingIRQ(LPTIM1_IRQn);
+        HAL_NVIC_ClearPendingIRQ(LPTIM3_IRQn);
     }
 #else
     bool stopAllowed() { return false; }
@@ -230,21 +269,25 @@ extern "C" void LPTIM1_IRQHandler(void)
     // Both flags have their interrupts enabled, so both may be cleared (ES0506 2.5.3).
     LPTIM1->ICR = LPTIM1->ISR & (LPTIM_ISR_CMPM | LPTIM_ISR_CMPOK);
 }
+
+extern "C" void LPTIM3_IRQHandler(void)
+{
+    LPTIM3->ICR = LPTIM_ICR_ARRMCF; // the backstop's only interrupt
+}
 #endif
 
 void stm32wlIdleInit()
 {
 #if STM32WL_STOP0_IDLE
-    if (!stm32wlRtcAvailable() || LL_RCC_GetSysClkSource() != LL_RCC_SYS_CLKSOURCE_STATUS_MSI || LL_RCC_PLL_IsReady()) {
+    const bool clockFault = g_stopClockFaultMagic == STOP_CLOCK_FAULT_MAGIC;
+    stopState = initialStopState(
+        stm32wlRtcAvailable(), LL_RCC_GetSysClkSource() == LL_RCC_SYS_CLKSOURCE_STATUS_MSI && !LL_RCC_PLL_IsReady(), clockFault);
+    if (clockFault) {
+        LOG_WARN("STM32WL: clock did not return after a Stop; Stop 0 off until power-on");
+    } else if (stopState == StopState::Unavailable) {
         LOG_WARN("STM32WL: Stop 0 idle unavailable, using Sleep");
-        return;
-    }
-    Hw hw;
-    stopReady = startStopTimer(hw);
-    if (stopReady) {
-        LOG_INFO("STM32WL: Stop 0 idle enabled; used while the serial API is disabled");
     } else {
-        LOG_WARN("STM32WL: Stop 0 wake-up timer failed to start, using Sleep");
+        LOG_INFO("STM32WL: Stop 0 idle allowed while the serial API is disabled");
     }
 #endif
 }

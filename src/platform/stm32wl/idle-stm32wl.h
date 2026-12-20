@@ -24,6 +24,9 @@ constexpr uint32_t MAX_STOP_TICKS = 60000;
 // A Stop spends up to a tick waiting for its first edge and up to a tick for its last.
 constexpr uint32_t EDGE_TICKS = 2;
 constexpr uint32_t SPIN_LIMIT = 20000;
+// LPTIM3 on the LSI wakes the core this often (nominal; the LSI is not trimmed) whatever the LSE does, so a Stop whose
+// LSE dies still ends.
+constexpr uint32_t BACKSTOP_MS = 4096;
 
 /// Ticks for a Stop that ends no later than msec from now, or 0 if msec is too short for one.
 constexpr uint32_t stopTicksFor(uint32_t msec)
@@ -64,7 +67,6 @@ class TickToMs
 /// What decides whether a Stop may be used now. The console UART is not a wake-up source, so a byte arriving in Stop is
 /// lost; Stop is therefore only used while the serial API would ignore it anyway.
 struct StopConditions {
-    bool timerReady;
     bool debuggerAttached; // ES0506 2.2.10: a debugger halt during deepsleep hard-faults
     bool serialApiEnabled; // config.has_lora && config.security.serial_enabled, as SerialConsole::handleToRadio()
     bool serialModuleEnabled;
@@ -75,8 +77,22 @@ struct StopConditions {
 
 constexpr bool stopPermitted(const StopConditions &c)
 {
-    return c.timerReady && !c.debuggerAttached && !c.serialApiEnabled && !c.serialModuleEnabled && !c.consoleBusy &&
-           !c.otherUartEnabled && c.sysclkIsMsi;
+    return !c.debuggerAttached && !c.serialApiEnabled && !c.serialModuleEnabled && !c.consoleBusy && !c.otherUartEnabled &&
+           c.sysclkIsMsi;
+}
+
+enum class StopState : uint8_t {
+    Unavailable, // not built in, no LSE, unsupported clock, or the clock failed to come back after a Stop this power-on
+    NotStarted,  // eligible, timers not yet running: a node that never meets the policy never starts them
+    Running,
+    Released, // a timer fault: Sleep only until the next reset
+};
+
+/// The state to start a boot in. A clock that failed to come back after a Stop reset the core once; Stop stays off
+/// until a power-on reset rather than resetting again on every boot.
+constexpr StopState initialStopState(bool lseReady, bool msiWithoutPll, bool clockFaultSincePowerOn)
+{
+    return lseReady && msiWithoutPll && !clockFaultSincePowerOn ? StopState::NotStarted : StopState::Unavailable;
 }
 
 /// Brings up LPTIM1: on any failure the timer is released (reset, clock off, interrupt and wake-up lines masked and
@@ -85,12 +101,22 @@ template <typename Hw> bool startStopTimer(Hw &hw)
 {
     hw.resetTimer();
     hw.configureTimer();
-    if (!hw.setReload() || !hw.armCompare(compareFor(0, 1)) || !hw.startCounting()) {
+    if (!hw.setReload() || !hw.armCompare(compareFor(0, 1)) || !hw.startCounting() || !hw.startBackstop()) {
         hw.releaseTimer();
         return false;
     }
     hw.enableTimerWake();
     return true;
+}
+
+/// Whether a Stop may be used now, starting the timers the first time the policy allows one.
+template <typename Hw> bool stopAvailable(Hw &hw, StopState &state, const StopConditions &c)
+{
+    if (!stopPermitted(c))
+        return false;
+    if (state == StopState::NotStarted)
+        state = startStopTimer(hw) ? StopState::Running : StopState::Released;
+    return state == StopState::Running;
 }
 
 /// Waits, with interrupts masked, for the counter to move on from `from`. False if an interrupt becomes pending first

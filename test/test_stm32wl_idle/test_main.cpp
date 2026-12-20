@@ -20,8 +20,11 @@
 //     the phase or pattern of the wake-ups, so a run of N Stops is off by at most N poll periods plus the sub-ms
 //     remainder still being carried;
 //   - every CMP write lands (CMPOK) before the next, and CMP is never 0 or ARR, whose match RM0461 does not define;
-//   - any timer start-up failure leaves the timer released, and any runtime timer failure leaves SysTick running and
-//     falls back to WFI; a core that cannot restore its clock is reset;
+//   - any timer start-up failure leaves the timers released, and any runtime timer failure leaves SysTick running and
+//     falls back to WFI; a Stop whose LSE dies is ended by the LSI backstop within BACKSTOP_MS; a core that cannot
+//     restore its clock is reset, and Stop stays off after that reset until power-on;
+//   - the timers are only started once the policy first allows a Stop, and a stale CMPM from the old CMP does not
+//     cut the next Stop short;
 //   - Stop is not allowed while the serial API is enabled (the console UART is not a wake-up source).
 //
 // The regressions guarded, each shown against the first version of this code: a masked caller spinning forever in
@@ -85,8 +88,10 @@ class FakeHw
     // LPTIM1 and the rest of the timer path
     bool counterRuns = true;
     uint64_t counterStopsAt = NEVER; // the LSE failing
-    uint32_t cmp = 1;
+    uint32_t cmp = 1, prevCmp = 1;
     uint64_t cmpLandsAt = 0;
+    bool backstopRunning = true; // LPTIM3 on the LSI: keeps running if the LSE dies
+    uint64_t backstopPhase = 12345;
     bool timerReset = false, timerConfigured = false, timerWake = false, timerReleased = false;
     bool stopEnabled = true;
     bool inStop = false;
@@ -94,7 +99,8 @@ class FakeHw
     // Fault injection and hooks
     int failReadAfter = -1; // the Nth counter read from now on fails
     bool failReadAfterWake = false;
-    bool failReload = false, failCmpOk = false, failStart = false, failRestore = false;
+    bool failReload = false, failCmpOk = false, failStart = false, failBackstop = false, failRestore = false;
+    uint32_t timerStarts = 0;
     bool raiseOnArm = false, raiseBeforeMask = false;
 
     // Observations
@@ -133,7 +139,8 @@ class FakeHw
             hang();
             return;
         }
-        advance(std::min({sysTickFrozen ? NEVER : now + (UNITS_PER_MS - sysTickRun), nextIrq(), nextMatch()}), false);
+        advance(std::min({sysTickFrozen ? NEVER : now + (UNITS_PER_MS - sysTickRun), nextIrq(), nextMatch(), nextBackstop()}),
+                false);
     }
     bool stopAllowed() { return stopEnabled; }
 
@@ -157,7 +164,8 @@ class FakeHw
         writeCompare(value);
         if (failCmpOk)
             return false;
-        advance(cmpLandsAt, false); // spin on CMPOK, then clear it
+        advance(cmpLandsAt, false); // spin on CMPOK
+        pendingTimer = false;       // clear CMPOK and any CMPM from the old CMP, then the NVIC bit
         return true;
     }
     void enterStop()
@@ -168,7 +176,7 @@ class FakeHw
         if (wfiWakes())
             return;
         inStop = true;
-        const uint64_t until = std::min(nextIrq(), nextMatch());
+        const uint64_t until = std::min({nextIrq(), nextMatch(), nextBackstop()});
         if (until == NEVER)
             hang(); // nothing left that could wake the core
         else
@@ -192,15 +200,24 @@ class FakeHw
         releaseTimer();
     }
 
-    void resetTimer() { timerReset = true; }
+    void resetTimer()
+    {
+        timerReset = true;
+        timerStarts++;
+    }
     void configureTimer() { timerConfigured = true; }
     bool setReload() { return !failReload; }
     bool startCounting() { return !failStart; }
+    bool startBackstop()
+    {
+        backstopRunning = !failBackstop;
+        return !failBackstop;
+    }
     void enableTimerWake() { timerWake = true; }
     void releaseTimer()
     {
         timerReleased = true;
-        timerWake = timerConfigured = false;
+        timerWake = timerConfigured = backstopRunning = false;
         pendingTimer = false;
     }
 
@@ -225,6 +242,7 @@ class FakeHw
             violations.push_back("CMP written before the previous write's CMPOK (RM0461 26.4.11)");
         if (value == 0 || value == COUNTER_MASK)
             violations.push_back("CMP = 0 or ARR, whose match RM0461 does not define");
+        prevCmp = cmp;
         cmp = value;
         cmpLandsAt = now + 3 * KERNEL_CYCLE;
         if (raiseOnArm) { // lands after stopOnce()'s pending check, before the Stop
@@ -247,6 +265,23 @@ class FakeHw
             n += COUNTER_MASK + 1;
         const uint64_t at = n * UNITS_PER_TICK - phase;
         return at >= counterStopsAt ? NEVER : at;
+    }
+    // A match on the old CMP while the new one is still landing.
+    uint64_t staleMatch() const
+    {
+        if (now >= cmpLandsAt)
+            return NEVER;
+        const uint64_t n0 = (now + phase) / UNITS_PER_TICK;
+        const uint64_t n = n0 + 1 + ((prevCmp - n0 - 1) & COUNTER_MASK);
+        const uint64_t at = n * UNITS_PER_TICK - phase;
+        return at <= cmpLandsAt && at < counterStopsAt ? at : NEVER;
+    }
+    uint64_t nextBackstop() const
+    {
+        if (!backstopRunning)
+            return NEVER;
+        const uint64_t period = (uint64_t)BACKSTOP_MS * UNITS_PER_MS;
+        return ((now + backstopPhase) / period + 1) * period - backstopPhase;
     }
     uint64_t nextIrq() const
     {
@@ -287,6 +322,12 @@ class FakeHw
         const uint64_t m = nextMatch();
         if (m != NEVER && m <= to)
             pendingTimer = true;
+        const uint64_t st = staleMatch();
+        if (st != NEVER && st <= to)
+            pendingTimer = true;
+        const uint64_t b = nextBackstop();
+        if (b != NEVER && b <= to)
+            pendingQuiet = true;
         if (!sysTickFrozen && !inStop) {
             sysTickRun += to - now;
             pendingSysTicks += (uint32_t)(sysTickRun / UNITS_PER_MS);
@@ -408,12 +449,10 @@ static void test_tickToMs_isExactOverRandomSequences()
 // API would act on such a byte, whether or not a client is connected yet (Web Serial sends no wake-up bytes).
 static void test_stopPermitted_onlyWithSerialApiDisabled()
 {
-    StopConditions ok = {true, false, false, false, false, false, true};
+    StopConditions ok = {false, false, false, false, false, true};
     TEST_ASSERT_TRUE(stopPermitted(ok));
     StopConditions c = ok;
     c.serialApiEnabled = true;
-    TEST_ASSERT_FALSE(stopPermitted(c));
-    c = ok, c.timerReady = false;
     TEST_ASSERT_FALSE(stopPermitted(c));
     c = ok, c.debuggerAttached = true;
     TEST_ASSERT_FALSE(stopPermitted(c));
@@ -711,15 +750,17 @@ static void test_wait_randomizedSequencesKeepTheContract()
 
 static void test_startStopTimer_failuresReleaseEverything()
 {
-    for (int failure = 0; failure < 3; failure++) {
+    for (int failure = 0; failure < 4; failure++) {
         FakeHw hw(signaled);
         hw.failReload = failure == 0;
         hw.failCmpOk = failure == 1;
         hw.failStart = failure == 2;
+        hw.failBackstop = failure == 3;
         TEST_ASSERT_FALSE(startStopTimer(hw));
         TEST_ASSERT_TRUE(hw.timerReleased);
         TEST_ASSERT_FALSE(hw.timerWake);
         TEST_ASSERT_FALSE(hw.timerConfigured);
+        TEST_ASSERT_FALSE(hw.backstopRunning);
     }
     FakeHw hw(signaled);
     TEST_ASSERT_TRUE(startStopTimer(hw));
@@ -738,16 +779,77 @@ static void test_stopOnce_runtimeFaultsFallBackToSleep()
             hw.failCmpOk = true;
         if (failure == 2)
             hw.failReadAfterWake = true;
-        if (failure == 3) {
-            hw.counterStopsAt = 300 * UNITS_PER_MS; // LSE dies; a radio frame wakes the core
-            hw.irqs.push_back(Irq{700 * UNITS_PER_MS, false});
-        }
+        if (failure == 3)
+            hw.counterStopsAt = 300 * UNITS_PER_MS; // the LSE dies mid-Stop and nothing else will wake the core
         TEST_ASSERT_FALSE(wait(hw, 1000, signaled));
         TEST_ASSERT_FALSE(hw.sysTickFrozen);
         TEST_ASSERT_EQUAL_UINT32(1, hw.faults);
         TEST_ASSERT_TRUE(hw.timerReleased && !hw.stopEnabled);
         TEST_ASSERT_TRUE(hw.sleeps > 0);
         TEST_ASSERT_TRUE(hw.tick >= 1000);
+        // Ended by the LSI backstop at worst: the lost Stop is at most one backstop period.
+        TEST_ASSERT_TRUE(hw.realMs() <= 1000.0 + BACKSTOP_MS + 10);
+        assertNoViolations(hw);
+    }
+}
+
+// A node whose policy never allows Stop (serial API on, the default) never starts the timers or the LSI; they start
+// the first time the policy allows a Stop, and a start-up failure is final until reset.
+static void test_stopAvailable_startsTimersOnlyWhenAllowed()
+{
+    StopConditions serialOn = {false, true, false, false, false, true};
+    StopConditions serialOff = {false, false, false, false, false, true};
+    FakeHw hw(signaled);
+    hw.backstopRunning = false;
+    StopState state = StopState::NotStarted;
+    for (int i = 0; i < 3; i++)
+        TEST_ASSERT_FALSE(stopAvailable(hw, state, serialOn));
+    TEST_ASSERT_TRUE(state == StopState::NotStarted);
+    TEST_ASSERT_EQUAL_UINT32(0, hw.timerStarts);
+    TEST_ASSERT_FALSE(hw.timerConfigured || hw.backstopRunning);
+
+    TEST_ASSERT_TRUE(stopAvailable(hw, state, serialOff));
+    TEST_ASSERT_TRUE(state == StopState::Running && hw.timerWake && hw.backstopRunning);
+    TEST_ASSERT_TRUE(stopAvailable(hw, state, serialOff));
+    TEST_ASSERT_EQUAL_UINT32(1, hw.timerStarts);
+    TEST_ASSERT_FALSE(stopAvailable(hw, state, serialOn)); // policy still rules once running
+
+    FakeHw bad(signaled);
+    bad.failBackstop = true;
+    StopState s2 = StopState::NotStarted;
+    TEST_ASSERT_FALSE(stopAvailable(bad, s2, serialOff));
+    TEST_ASSERT_TRUE(s2 == StopState::Released && bad.timerReleased);
+    TEST_ASSERT_FALSE(stopAvailable(bad, s2, serialOff));
+    TEST_ASSERT_EQUAL_UINT32(1, bad.timerStarts); // never retried
+
+    StopState s3 = StopState::Unavailable;
+    TEST_ASSERT_FALSE(stopAvailable(hw, s3, serialOff));
+}
+
+// After the reset that follows a failed clock restore, the next boots keep Stop off (no reset loop) until power-on.
+static void test_initialStopState_clockFaultKeepsStopOff()
+{
+    TEST_ASSERT_TRUE(initialStopState(true, true, false) == StopState::NotStarted);
+    TEST_ASSERT_TRUE(initialStopState(true, true, true) == StopState::Unavailable);
+    TEST_ASSERT_TRUE(initialStopState(false, true, false) == StopState::Unavailable);
+    TEST_ASSERT_TRUE(initialStopState(true, false, false) == StopState::Unavailable);
+}
+
+// The old CMP matching while the new one lands sets CMPM; armCompare() clears it, so the Stop is not cut short, and the
+// new match still ends the Stop on time.
+static void test_stopOnce_staleCompareMatchDuringProgrammingIsCleared()
+{
+    for (uint32_t ahead = 1; ahead <= 3; ahead++) {
+        FakeHw hw(signaled, 500);
+        hw.backstopRunning = false;
+        hw.primask = true;
+        // Put the old CMP just ahead of where the entry edge will be, inside the CMPOK window.
+        const uint32_t entry = (hw.counter() + 1) & COUNTER_MASK;
+        hw.cmp = (entry + ahead) & COUNTER_MASK;
+        const uint64_t start = hw.now;
+        TEST_ASSERT_TRUE(stopOnce(hw, 1000));
+        TEST_ASSERT_TRUE(hw.now - start >= (uint64_t)(1000 - EDGE_TICKS - 2) * UNITS_PER_TICK); // not cut short
+        TEST_ASSERT_TRUE(hw.now - start <= (uint64_t)1000 * UNITS_PER_TICK);
         assertNoViolations(hw);
     }
 }
@@ -794,6 +896,9 @@ void setup()
     RUN_TEST(test_startStopTimer_failuresReleaseEverything);
     RUN_TEST(test_stopOnce_runtimeFaultsFallBackToSleep);
     RUN_TEST(test_stopOnce_clockRestoreFailureResets);
+    RUN_TEST(test_stopAvailable_startsTimersOnlyWhenAllowed);
+    RUN_TEST(test_initialStopState_clockFaultKeepsStopOff);
+    RUN_TEST(test_stopOnce_staleCompareMatchDuringProgrammingIsCleared);
     exit(UNITY_END());
 }
 
