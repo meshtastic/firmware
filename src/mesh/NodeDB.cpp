@@ -43,6 +43,9 @@
 #if HAS_TRAFFIC_MANAGEMENT
 #include "modules/TrafficManagementModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+#include "modules/KeyVerificationModule.h"
+#endif
 #include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <algorithm>
@@ -2050,6 +2053,10 @@ void NodeDB::resetNodes(bool keepFavorites)
 #if WARM_NODE_COUNT > 0
     warmStore.clear(); // warm entries are never favorites; a DB reset clears them too
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    if (keyVerificationModule) // nor may a key verification waiting on the user put back a key just cleared
+        keyVerificationModule->forgetNode(keyVerificationModule->getCurrentRemoteNode());
+#endif
 #if HAS_TRAFFIC_MANAGEMENT
     // A user-initiated DB reset forgets everything; TMM's caches must not resurrect it.
     if (trafficManagementModule)
@@ -2086,6 +2093,11 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
+#endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    // Nor a key verification still waiting on the user's confirmation.
+    if (keyVerificationModule)
+        keyVerificationModule->forgetNode(nodeNum);
 #endif
 #if HAS_TRAFFIC_MANAGEMENT
     // Explicit removal is full removal: the TrafficManagement caches (unified slot +
