@@ -26,7 +26,6 @@ Do not expect a working Meshtastic device with this target.
 
 #define HAS_LSE 1
 #define STM32WL_LSE_DRIVE RCC_LSEDRIVE_LOW
-#define STM32WL_STOP0_IDLE 1
 
 // LoRa
 // RAK3172: no TCXO, RAK3172-T: 3.0V TCXO -
