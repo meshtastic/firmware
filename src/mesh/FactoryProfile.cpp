@@ -408,12 +408,20 @@ bool validateChannels(const meshtastic_FactoryProfile &p, char *errBuf, size_t e
 // FirmwareEdition 16 to 126 are events and 127 is the DIY catch-all; below 16 are project editions
 constexpr meshtastic_FirmwareEdition kFirstEventEdition = meshtastic_FirmwareEdition_OPEN_SAUCE;
 
-bool validateEventMode(const meshtastic_FactoryProfile_EventMode &e, char *errBuf, size_t errLen)
+bool validateEventMode(const meshtastic_FactoryProfile &p, char *errBuf, size_t errLen)
 {
+    const auto &e = p.event_mode;
     if (e.has_hop_limit && e.hop_limit > HOP_MAX)
         return fail(errBuf, errLen, "event_mode.hop_limit %u above %u", (unsigned)e.hop_limit, (unsigned)HOP_MAX);
     if (e.edition < kFirstEventEdition || e.edition > _meshtastic_FirmwareEdition_MAX)
         return fail(errBuf, errLen, "event_mode.edition %d is not an event edition", e.edition);
+    // A configured device's first event boot swaps its own LoRa for this one: with no region or TX it would go silent,
+    // and a managed device would then refuse every admin
+    const meshtastic_Config_LoRaConfig lora = judgedLora(p.config);
+    if (!p.has_config || lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
+        return fail(errBuf, errLen, "event_mode needs lora.region");
+    if (!lora.tx_enabled)
+        return fail(errBuf, errLen, "event_mode needs lora.tx_enabled");
     return true;
 }
 
@@ -627,7 +635,7 @@ bool factoryProfileValidate(const meshtastic_FactoryProfile &p, char *errBuf, si
         return false;
     if (p.has_splash && !validateSplash(p.splash, errBuf, errLen))
         return false;
-    if (p.has_event_mode && !validateEventMode(p.event_mode, errBuf, errLen))
+    if (p.has_event_mode && !validateEventMode(p, errBuf, errLen))
         return false;
     return true;
 }

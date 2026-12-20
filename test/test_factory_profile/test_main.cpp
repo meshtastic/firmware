@@ -54,6 +54,8 @@
 // - a fixed position off the globe, or one without an altitude pinning the node at 0 m
 // - an event_mode hop limit above 7, or an event_mode edition below 16 (stock or a project edition) or
 //   past the last edition, so an event image could report itself as stock firmware
+// - event_mode without a region or with TX off: a configured device's first event boot swaps its own LoRa for the
+//   profile's, so it would go silent, and a managed device would then refuse every admin
 // - a splash image whose byte count does not match its dimensions (the renderer would read past it)
 // - a splash with neither text nor image replacing the stock boot logo with a blank screen, a
 //   text-only splash handed to the renderer as an image, or a stock image showing a branded screen
@@ -603,6 +605,45 @@ void test_event_mode_bounds()
         buildSlot(p);
         assertStatus(FactoryProfileStatus::OK, decodeFresh());
     }
+}
+
+void test_event_mode_needs_region_and_transmit()
+{
+    // NodeDB builds a configured device's first event config from its saved one with the profile's LoRa in place of
+    // its own, keeping the rest, managed mode included. The event radio must be one an admin can reach.
+    auto p = baseProfile();
+    p.has_event_mode = true;
+    p.event_mode.edition = meshtastic_FirmwareEdition_HAMVENTION;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh()); // no config at all
+
+    p.has_config = true;
+    p.config.has_lora = true;
+    p.config.lora.has_hop_limit = true;
+    p.config.lora.hop_limit = 3;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh()); // LoRa settings, no region
+
+    p.config.lora.has_region = true;
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh()); // TX left at its default, on
+
+    p.config.lora.has_tx_enabled = true;
+    p.config.lora.tx_enabled = false;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    p.config.lora.tx_enabled = true;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    // The same radio with no event mode stays valid: a stock first boot asks for a region like any new device
+    p.has_event_mode = false;
+    p.config.lora.has_region = false;
+    p.config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
 void test_frequency_slot_boundary()
@@ -1778,6 +1819,7 @@ void setup()
     RUN_TEST(test_unknown_enums_rejected);
     RUN_TEST(test_hop_limit_boundary);
     RUN_TEST(test_event_mode_bounds);
+    RUN_TEST(test_event_mode_needs_region_and_transmit);
     RUN_TEST(test_frequency_slot_boundary);
     RUN_TEST(test_frequency_slot_without_region_rejected);
     RUN_TEST(test_preset_must_suit_region);
