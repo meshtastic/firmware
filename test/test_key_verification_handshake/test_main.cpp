@@ -408,6 +408,32 @@ void test_handshake_confirmation_does_not_recreate_a_vanished_row(void)
     TEST_ASSERT_NULL_MESSAGE(testNodeDB->getMeshNode(NODE_B), "a row that went away mid-session was recreated");
 }
 
+// The same for a full NodeDB reset, after which traffic re-admits the peer without a key. resetNodes()
+// ends the session, so the bootstrap's pending key cannot be put back into the successor row.
+// Regression guarded: dropping the forgetNode() call from resetNodes().
+void test_handshake_confirmation_does_not_restore_a_key_cleared_by_a_reset(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    testNodeDB->resetNodes();
+    testNodeDB->getOrCreateMeshNode(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a confirmation from before the reset verified the successor row");
+    TEST_ASSERT_EQUAL_MESSAGE(0, testNodeDB->getMeshNode(NODE_B)->public_key.size, "the cleared key was put back");
+}
+
+// A session that compared a key from an existing row, whose row was then evicted and re-admitted
+// without a key. Only a bootstrap session, holding the compared key as its pending key, may fill an
+// empty slot, as only the pending key could before.
+// Regression guarded: filling an empty slot from the compared key in any session.
+void test_handshake_confirmation_does_not_fill_a_row_that_lost_its_key(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(false);
+    dropHotRow(NODE_B);
+    testNodeDB->getOrCreateMeshNode(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a re-admitted row was given the compared key and verified");
+}
+
 // The row was demoted to the warm tier during the session, and the warm copy holds another key (one
 // written after the comparison, then evicted). Re-admission restores that key, and the comparison
 // against comparedKey must see it rather than the compared key written over it.
@@ -426,6 +452,30 @@ void test_handshake_does_not_verify_over_a_warm_row_with_another_key(void)
         TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a key the numbers were not computed over was marked verified");
         TEST_ASSERT_EQUAL_MEMORY_MESSAGE(otherPub, peer->public_key.bytes, 32, "the warm row's key was overwritten");
     }
+}
+
+// The device screen confirms through commitVerifiedRemoteNode() alone, without the DO_VERIFY path's
+// resetToIdle(). The session must still end there: a node left as currentRemoteNode would have its later
+// removal or a NodeDB reset restart the remote-session cooldown, refusing the next request.
+// Regression guarded: the commit setting IDLE without resetToIdle().
+void test_handshake_screen_confirmation_ends_the_session(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = exchangeToNumberPicker(number);
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL(1, testRouter->packets.size());
+    meshtastic_MeshPacket m3 = testRouter->packets.back();
+    m3.from = NODE_A;
+    m3.to = NODE_B;
+
+    switchTo(NODE_B, ownerB);
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+    moduleB->commitVerifiedRemoteNode();
+    TEST_ASSERT_TRUE(verified(NODE_A));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, moduleB->getCurrentRemoteNode(), "the confirmed session was left open");
 }
 
 void test_handshake_timeout_returns_to_idle(void)
@@ -453,7 +503,10 @@ void setup()
     RUN_TEST(test_handshake_does_not_verify_a_key_that_replaced_the_compared_one);
     RUN_TEST(test_handshake_confirmation_does_not_restore_a_removed_node);
     RUN_TEST(test_handshake_confirmation_does_not_recreate_a_vanished_row);
+    RUN_TEST(test_handshake_confirmation_does_not_restore_a_key_cleared_by_a_reset);
+    RUN_TEST(test_handshake_confirmation_does_not_fill_a_row_that_lost_its_key);
     RUN_TEST(test_handshake_does_not_verify_over_a_warm_row_with_another_key);
+    RUN_TEST(test_handshake_screen_confirmation_ends_the_session);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());
 }

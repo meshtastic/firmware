@@ -475,18 +475,18 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
         resetToIdle();
         return;
     }
+    // A session that started without a key for the peer compared the one it carried, held as the pending
+    // key. Only such a session may install a key; any other compared a row that has since gone or lost
+    // its key, and confirming it must not put that key back.
+    meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
+    const bool bootstrap = crypto->getPendingPublicKey(currentRemoteNode, pending) && memcmp(pending.bytes, comparedKey, 32) == 0;
+    // An initiator that did not know the responder can reach this with no NodeDB entry for it: this module
+    // consumes the hash2 reply, so the routing module never sniffs it into NodeDB.
     meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentRemoteNode);
-    if (!node) {
-        // An initiator that did not know the responder can reach this with no NodeDB entry for it: this
-        // module consumes the hash2 reply, so the routing module never sniffs it into NodeDB, and the
-        // pending key is the only record. Any other session compared a row that has since gone, and
-        // confirming it must not bring that row back.
-        meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
-        if (crypto->getPendingPublicKey(currentRemoteNode, pending) && memcmp(pending.bytes, comparedKey, 32) == 0)
-            node = nodeDB->getOrCreateMeshNode(currentRemoteNode); // a warm-tier row returns with its key, checked below
-    }
-    if (!node) {
-        LOG_WARN("Attempted to commit key, but unknown node");
+    if (!node && bootstrap)
+        node = nodeDB->getOrCreateMeshNode(currentRemoteNode); // a warm-tier row returns with its key, checked below
+    if (!node || (node->public_key.size != 32 && !bootstrap)) {
+        LOG_WARN("Node 0x%08x has no key this verification can vouch for, not committing", currentRemoteNode);
         resetToIdle();
         return;
     }
@@ -509,8 +509,7 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
     LOG_INFO("Node 0x%08x manually verified with security number %u", currentRemoteNode, currentSecurityNumber);
     if (nodeInfoModule)
         nodeInfoModule->sendOurNodeInfo(currentRemoteNode, false, node->channel, true);
-    crypto->clearPendingPublicKey();
-    currentState = KEY_VERIFICATION_IDLE;
+    resetToIdle(); // the session is over; also clears the pending key
     // Persist the committed key and verified flag so manual verification survives a reboot.
     nodeDB->saveToDisk(SEGMENT_NODEDATABASE);
 }
