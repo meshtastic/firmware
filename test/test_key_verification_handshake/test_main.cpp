@@ -6,6 +6,10 @@
 // mark an unverified key as manually verified and persist it.
 // Regression guarded: processSecurityNumber() accepting a hash mismatch, and a stale session that
 // never returns to IDLE.
+// Also: the final code reaching the clients. Comparing it is what catches a substituted key, and a node
+// driven from an app has no screen to show it on, only the KeyVerificationFinal notification. The
+// initiator's notification lost its code when the final prompt moved to the BaseUI menu, and
+// verification_characters, the field the web client displays, was never filled on either side.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
@@ -258,6 +262,46 @@ void test_handshake_right_number_marks_both_sides_verified(void)
     TEST_ASSERT_TRUE(verified(NODE_A));
 }
 
+void test_handshake_final_code_reaches_both_clients(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = exchangeToNumberPicker(number);
+
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    serviceMock->notes.clear();
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL(1, testRouter->packets.size());
+    meshtastic_MeshPacket m3 = testRouter->packets.back();
+    m3.from = NODE_A;
+    m3.to = NODE_B;
+
+    switchTo(NODE_B, ownerB);
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+
+    const meshtastic_ClientNotification *initiator = nullptr, *responder = nullptr;
+    for (const auto &n : serviceMock->notes) {
+        if (n.which_payload_variant != meshtastic_ClientNotification_key_verification_final_tag)
+            continue;
+        if (n.payload_variant.key_verification_final.isSender)
+            initiator = &n;
+        else
+            responder = &n;
+    }
+    TEST_ASSERT_NOT_NULL_MESSAGE(initiator, "the initiator's client must get the final prompt");
+    TEST_ASSERT_NOT_NULL_MESSAGE(responder, "the responder's client must get the final prompt");
+
+    const char *initiatorCode = initiator->payload_variant.key_verification_final.verification_characters;
+    const char *responderCode = responder->payload_variant.key_verification_final.verification_characters;
+    TEST_ASSERT_EQUAL_MESSAGE(9, strlen(initiatorCode), "the initiator's client must get the code to compare");
+    TEST_ASSERT_EQUAL_MESSAGE(9, strlen(responderCode), "the responder's client must get the code to compare");
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(initiatorCode, responderCode, "with the right keys, both sides show the same code");
+    // Clients that show the notification text, such as the Android app, read the code from there.
+    TEST_ASSERT_NOT_NULL(strstr(initiator->message, initiatorCode));
+    TEST_ASSERT_NOT_NULL(strstr(responder->message, responderCode));
+}
+
 void test_handshake_wrong_number_does_not_verify(void)
 {
     uint32_t number = 0;
@@ -291,6 +335,7 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_handshake_right_number_marks_both_sides_verified);
+    RUN_TEST(test_handshake_final_code_reaches_both_clients);
     RUN_TEST(test_handshake_wrong_number_does_not_verify);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());

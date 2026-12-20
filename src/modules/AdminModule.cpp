@@ -13,6 +13,7 @@
 #include "graphics/ScreenMirror.h"
 #include "input/InputBroker.h"
 #include "meshUtils.h"
+#include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <FSCommon.h>
 #include <Throttle.h>
@@ -23,6 +24,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "modules/RoutingModule.h"
 #ifdef ARCH_NRF52
 #include "main.h"
 #endif
@@ -46,6 +48,9 @@
 #endif
 #if !MESHTASTIC_EXCLUDE_BEACON
 #include "modules/MeshBeaconModule.h"
+#endif
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+#include "modules/StoreForwardModule.h"
 #endif
 
 #if !MESHTASTIC_EXCLUDE_MQTT
@@ -155,17 +160,26 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
-    if (messageIsResponse(r)) {
+    const bool isResponse = messageIsResponse(r);
+    // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
+    const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);
+    if (toClient && !isResponse)
+        service->handleFromRadio(&mp);
+    if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
         // local client, which PhoneAPI has already gated.
-        const pb_size_t moduleConfigTag = r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag
-                                              ? r->get_module_config_response.which_payload_variant
-                                              : 0;
-        if (mp.from != 0 && !responseIsSolicited(mp, r->which_payload_variant, moduleConfigTag)) {
+        pb_size_t configTag = 0;
+        if (r->which_payload_variant == meshtastic_AdminMessage_get_config_response_tag)
+            configTag = r->get_config_response.which_payload_variant;
+        else if (r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag)
+            configTag = r->get_module_config_response.which_payload_variant;
+        if (mp.from != 0 && !responseIsSolicited(mp, r->which_payload_variant, configTag)) {
             LOG_INFO("Ignore admin response from 0x%08x, no outstanding request", mp.from);
             return handled;
         }
         LOG_TRACE("Allow admin response message");
+        if (toClient)
+            service->handleFromRadio(&mp);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the
         // mesh: RF, MQTT and UDP ingress drop it, and the source gate above rejects
@@ -188,7 +202,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
 #endif
-    } else if (strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+    } else if (!mp.pki_encrypted && strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+        // Channel-encrypted only: a PKI DM decodes as channel 0, so a primary named "admin" would let any keyed node in.
         if (!config.security.admin_channel_enabled) {
             LOG_INFO("Ignore admin channel, legacy admin disabled");
             myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
@@ -652,6 +667,12 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
 
 #ifdef FSCom
+        // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
+        if (!XModemAdapter::isValidFilename(r->delete_file_request)) {
+            LOG_WARN("Refusing to delete unsafe path");
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+            break;
+        }
         spiLock->lock();
         if (FSCom.remove(r->delete_file_request)) {
             LOG_DEBUG("Deleted file");
@@ -1427,8 +1448,39 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
     return true;
 }
 
+namespace
+{
+/// What a channel slot decodes with. A node that proved the slot before any of this changed has not proved it now.
+struct ChannelSlotIdentity {
+    CryptoKey key;
+    char name[32];
+    bool aead;
+};
+
+ChannelSlotIdentity channelSlotIdentity(ChannelIndex i)
+{
+    ChannelSlotIdentity id = {};
+    id.key = channels.getKey(i); // disabled is length -1; a secondary without a PSK resolves to the primary's key
+    strncpy(id.name, channels.getName(i), sizeof(id.name) - 1);
+    id.aead = channels.isAEADEnabled(i);
+    return id;
+}
+
+bool sameChannelSlot(const ChannelSlotIdentity &a, const ChannelSlotIdentity &b)
+{
+    return a.key.length == b.key.length && memcmp(a.key.bytes, b.key.bytes, sizeof(a.key.bytes)) == 0 &&
+           strcmp(a.name, b.name) == 0 && a.aead == b.aead;
+}
+} // namespace
+
 void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
 {
+    // One slot's change can move others: secondaries without a PSK use the primary's key.
+    ChannelSlotIdentity before[MAX_NUM_CHANNELS];
+    const ChannelIndex slots = channels.getNumChannels() < MAX_NUM_CHANNELS ? channels.getNumChannels() : MAX_NUM_CHANNELS;
+    for (ChannelIndex i = 0; i < slots; i++)
+        before[i] = channelSlotIdentity(i);
+
     channels.setChannel(cc);
     if (channels.ensureLicensedOperation()) {
         warnLicensedMode();
@@ -1437,6 +1489,18 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     // resolves a secondary channel's key against the primary, so it must see the post-update primaryIndex;
     // running the clamp first could evaluate secondaries against the previous primary and skip the clamp/warning.
     channels.onConfigChanged(); // tell the radios about this change
+    int saveWhat = SEGMENT_CHANNELS;
+    for (ChannelIndex i = 0; i < slots; i++) {
+        if (sameChannelSlot(before[i], channelSlotIdentity(i)))
+            continue;
+        // Saved with the new key: after a hard reset the new key must not load beside the old proof.
+        if (nodeDB->forgetChannelProof(i))
+            saveWhat |= SEGMENT_NODEDATABASE;
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+        if (storeForwardModule)
+            storeForwardModule->forgetChannel(i);
+#endif
+    }
 
     // Persist the public-key precision clamp for all channels that may be affected (e.g. secondaries
     // that inherit a now-public primary key) and warn the client once if anything was coarsened.
@@ -1454,7 +1518,7 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     if (clamped)
         sendWarning(meshtastic_ClientNotification_NotificationType_PUBLIC_CHANNEL_POSITION_PRECISION_REDUCED,
                     publicChannelPrecisionMessage);
-    saveChanges(SEGMENT_CHANNELS, false);
+    saveChanges(saveWhat, false);
     warnOnChannelSet(channels.getByIndex(cc.index)); // passes the saved channel
     // Inside an edit transaction the queued warnings are flushed once at commit; otherwise emit now.
     if (!hasOpenEditTransaction)
@@ -2083,9 +2147,10 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     // sets it, on RX), so reading it here pinned nothing and left `from` as the sole check.
     bool keyValid = false;
     meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
+    const ChannelIndex channel = getEffectiveChannelIndex(&p);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     const bool haveDestKey = nodeDB->copyPublicKey(p.to, destKey);
-    keyValid = haveDestKey && wouldEncryptWithPKC(&p, p.channel, haveDestKey);
+    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey);
 #endif
 
     // One entry per request (a client sends N indexed get_channel requests, each answered once, so
@@ -2108,10 +2173,14 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     slot->requestId = p.id;
     slot->sentAtMs = millis();
     slot->expectedResponse = responseVariant;
-    slot->moduleConfigType = admin.which_payload_variant == meshtastic_AdminMessage_get_module_config_request_tag
-                                 ? (uint8_t)admin.get_module_config_request
-                                 : 0;
+    if (admin.which_payload_variant == meshtastic_AdminMessage_get_config_request_tag)
+        slot->configType = (uint8_t)admin.get_config_request;
+    else if (admin.which_payload_variant == meshtastic_AdminMessage_get_module_config_request_tag)
+        slot->configType = (uint8_t)admin.get_module_config_request;
+    else
+        slot->configType = 0;
     slot->keyValid = keyValid;
+    slot->channel = channel;
     if (keyValid)
         memcpy(slot->key, destKey.bytes, 32);
     else
@@ -2119,7 +2188,30 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     LOG_DEBUG("Admin request sent to 0x%08x, expect response", p.to);
 }
 
-bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag)
+// responseIsSolicited() pairs a requested ConfigType / ModuleConfigType with its response payload tag as type + 1.
+static_assert(meshtastic_Config_device_tag == meshtastic_AdminMessage_ConfigType_DEVICE_CONFIG + 1 &&
+                  meshtastic_Config_device_ui_tag == meshtastic_AdminMessage_ConfigType_DEVICEUI_CONFIG + 1 &&
+                  _meshtastic_AdminMessage_ConfigType_MAX + 1 == meshtastic_Config_device_ui_tag,
+              "Config payload tags are no longer ConfigType + 1");
+static_assert(meshtastic_ModuleConfig_mqtt_tag == meshtastic_AdminMessage_ModuleConfigType_MQTT_CONFIG + 1 &&
+                  meshtastic_ModuleConfig_remote_hardware_tag ==
+                      meshtastic_AdminMessage_ModuleConfigType_REMOTEHARDWARE_CONFIG + 1 &&
+                  _meshtastic_AdminMessage_ModuleConfigType_MAX + 1 == meshtastic_ModuleConfig_mesh_beacon_tag,
+              "ModuleConfig payload tags are no longer ModuleConfigType + 1");
+
+// Slots with the same hash, mode and key decode the same frames, and perhapsDecode reports the lowest of them.
+static bool sameChannelKey(ChannelIndex a, ChannelIndex b)
+{
+    if (a == b)
+        return true;
+    if (a >= channels.getNumChannels() || b >= channels.getNumChannels() || channels.getHash(a) != channels.getHash(b) ||
+        channels.isAEADEnabled(a) != channels.isAEADEnabled(b))
+        return false;
+    const CryptoKey ka = channels.getKey(a), kb = channels.getKey(b);
+    return ka.length >= 0 && ka.length == kb.length && memcmp(ka.bytes, kb.bytes, ka.length) == 0;
+}
+
+bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t configTag)
 {
     // Scan every entry: several requests for the same variant may differ only in pinning, and an
     // unpinned one still authorizes the response even if a pinned one does not.
@@ -2138,10 +2230,14 @@ bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t
         // A request pinned to a PKC key must be answered over PKC by that same key.
         if (o.keyValid && (!mp.pki_encrypted || mp.public_key.size != 32 || memcmp(mp.public_key.bytes, o.key, 32) != 0))
             continue;
-        // remote_hardware is the only module config that mutates state (the pin table), so require
-        // it to answer a request for that exact subtype, not just any get_module_config_request.
-        if (moduleConfigTag == meshtastic_ModuleConfig_remote_hardware_tag &&
-            o.moduleConfigType != meshtastic_AdminMessage_ModuleConfigType_REMOTEHARDWARE_CONFIG)
+        // Any other request went out under a channel key, so only a holder of that key may answer it
+        if (!o.keyValid && (mp.pki_encrypted || !sameChannelKey(mp.channel, o.channel)))
+            continue;
+        // A config or module config response must carry the type we asked for: a remote_hardware one
+        // rewrites the pin table, and the client takes any of them as the section it requested.
+        const bool configResponse = responseVariant == meshtastic_AdminMessage_get_config_response_tag ||
+                                    responseVariant == meshtastic_AdminMessage_get_module_config_response_tag;
+        if (configResponse && configTag != (pb_size_t)o.configType + 1)
             continue;
         o.to = 0; // consume: one request authorizes one response, no replay within the window
         return true;
