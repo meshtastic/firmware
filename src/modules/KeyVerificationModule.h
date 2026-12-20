@@ -63,6 +63,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     void generateVerificationCode(char *); // fills char with the user readable verification code
     uint32_t getCurrentRemoteNode() { return currentRemoteNode; }
     void commitVerifiedRemoteNode(); // Commit a pending key to NodeDB and mark the node manually verified
+    void forgetNode(NodeNum n);      // n was removed from NodeDB: end any session with it, so its confirmation can't restore it
 
   protected:
     /* Called to handle a particular incoming message

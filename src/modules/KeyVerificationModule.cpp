@@ -456,6 +456,12 @@ void KeyVerificationModule::resetToIdle()
     crypto->clearPendingPublicKey();
 }
 
+void KeyVerificationModule::forgetNode(NodeNum n)
+{
+    if (n != 0 && n == currentRemoteNode)
+        resetToIdle();
+}
+
 void KeyVerificationModule::commitVerifiedRemoteNode()
 {
     // Only commit once the handshake has reached the user's final confirmation: the security
@@ -469,13 +475,15 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
         resetToIdle();
         return;
     }
-    // An initiator that did not know the responder can reach this with no NodeDB entry for it: this
-    // module consumes the hash2 reply, so the routing module never sniffs it into NodeDB. The key that
-    // reply carried is then the only record, and the user has just confirmed it, so create the entry from it.
     meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentRemoteNode);
     if (!node) {
-        nodeDB->commitRemoteKey(currentRemoteNode, comparedKey, NodeDB::KeyCommitTrust::ManuallyVerified);
-        node = nodeDB->getMeshNode(currentRemoteNode);
+        // An initiator that did not know the responder can reach this with no NodeDB entry for it: this
+        // module consumes the hash2 reply, so the routing module never sniffs it into NodeDB, and the
+        // pending key is the only record. Any other session compared a row that has since gone, and
+        // confirming it must not bring that row back.
+        meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
+        if (crypto->getPendingPublicKey(currentRemoteNode, pending) && memcmp(pending.bytes, comparedKey, 32) == 0)
+            node = nodeDB->getOrCreateMeshNode(currentRemoteNode); // a warm-tier row returns with its key, checked below
     }
     if (!node) {
         LOG_WARN("Attempted to commit key, but unknown node");

@@ -326,25 +326,45 @@ void test_handshake_wrong_number_does_not_verify(void)
 // Regression guarded: dropping the comparison against comparedKey fails the "replaced" test;
 // leaving the empty slot unfilled fails the control's key check.
 //
-// Runs a bootstrap handshake from NODE_A, which holds no key for NODE_B, to the user's DO_VERIFY.
-// With `replaced`, a NodeInfo for NODE_B carrying another key lands while the user decides.
-void bootstrapToVerify(bool replaced)
+// Runs a handshake from NODE_A to the user's final prompt and returns the nonce for DO_VERIFY. With
+// `bootstrap`, NODE_A holds no key for NODE_B and compares the one carried in the reply.
+uint64_t handshakeToFinalPrompt(bool bootstrap)
 {
-    uint8_t otherPub[32], otherPriv[32];
-    crypto->generateKeyPair(otherPub, otherPriv);
-    meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
-    peer->public_key.size = 0;
-
+    if (bootstrap)
+        testNodeDB->getMeshNode(NODE_B)->public_key.size = 0;
     uint32_t number = 0;
     const uint64_t nonce = exchangeToNumberPicker(number);
     switchTo(NODE_A, ownerA);
     TEST_ASSERT_TRUE(admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number));
+    return nonce;
+}
+
+// Runs a bootstrap handshake to the user's DO_VERIFY. With `replaced`, a NodeInfo for NODE_B carrying
+// another key lands while the user decides.
+void bootstrapToVerify(bool replaced)
+{
+    uint8_t otherPub[32], otherPriv[32];
+    crypto->generateKeyPair(otherPub, otherPriv);
+    const uint64_t nonce = handshakeToFinalPrompt(true);
     if (replaced) {
-        peer = testNodeDB->getMeshNode(NODE_B);
+        meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
         peer->public_key.size = 32;
         memcpy(peer->public_key.bytes, otherPub, 32);
     }
     admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+}
+
+// Takes NODE_B out of the hot store the way eviction does, without removeNodeByNum().
+void dropHotRow(NodeNum n)
+{
+    for (size_t i = 0; i < testNodeDB->getNumMeshNodes(); i++) {
+        if (testNodeDB->meshNodes->at(i).num != n)
+            continue;
+        testNodeDB->meshNodes->at(i) = testNodeDB->meshNodes->at(testNodeDB->numMeshNodes - 1);
+        testNodeDB->meshNodes->at(--testNodeDB->numMeshNodes) = meshtastic_NodeInfoLite_init_zero;
+        return;
+    }
+    TEST_FAIL_MESSAGE("no hot row to drop");
 }
 
 void test_handshake_bootstrap_verifies_the_compared_key(void)
@@ -361,6 +381,51 @@ void test_handshake_does_not_verify_a_key_that_replaced_the_compared_one(void)
 {
     bootstrapToVerify(true);
     TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a key the numbers were not computed over was marked verified");
+}
+
+// A confirmation still open when its peer's row goes away must not bring the row back, verified.
+//
+// Removal: removeNodeByNum() ends the session through KeyVerificationModule::forgetNode(). Without that,
+// a bootstrap confirmation finds no row and its pending key, and recreates the node the user removed.
+// Regression guarded: dropping the forgetNode() call from removeNodeByNum().
+void test_handshake_confirmation_does_not_restore_a_removed_node(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    testNodeDB->removeNodeByNum(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_NULL_MESSAGE(testNodeDB->getMeshNode(NODE_B), "the removed node came back on confirmation");
+}
+
+// Any other loss of the row, here an eviction that kept nothing in the warm tier: a session that
+// compared a key from an existing row has no pending key, and commitVerifiedRemoteNode() creates a row
+// only from a pending key matching the compared one, as before the compared key was kept.
+// Regression guarded: creating the missing row from the compared key alone.
+void test_handshake_confirmation_does_not_recreate_a_vanished_row(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(false);
+    dropHotRow(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_NULL_MESSAGE(testNodeDB->getMeshNode(NODE_B), "a row that went away mid-session was recreated");
+}
+
+// The row was demoted to the warm tier during the session, and the warm copy holds another key (one
+// written after the comparison, then evicted). Re-admission restores that key, and the comparison
+// against comparedKey must see it rather than the compared key written over it.
+// Regression guarded: recreating the row through commitRemoteKey(comparedKey), which restores the warm
+// row and overwrites its key before anything compares it.
+void test_handshake_does_not_verify_over_a_warm_row_with_another_key(void)
+{
+    uint8_t otherPub[32], otherPriv[32];
+    crypto->generateKeyPair(otherPub, otherPriv);
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    dropHotRow(NODE_B);
+    TEST_ASSERT_TRUE(testNodeDB->warmStore.absorb(NODE_B, 1, otherPub));
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
+    if (peer) {
+        TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a key the numbers were not computed over was marked verified");
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(otherPub, peer->public_key.bytes, 32, "the warm row's key was overwritten");
+    }
 }
 
 void test_handshake_timeout_returns_to_idle(void)
@@ -386,6 +451,9 @@ void setup()
     RUN_TEST(test_handshake_wrong_number_does_not_verify);
     RUN_TEST(test_handshake_bootstrap_verifies_the_compared_key);
     RUN_TEST(test_handshake_does_not_verify_a_key_that_replaced_the_compared_one);
+    RUN_TEST(test_handshake_confirmation_does_not_restore_a_removed_node);
+    RUN_TEST(test_handshake_confirmation_does_not_recreate_a_vanished_row);
+    RUN_TEST(test_handshake_does_not_verify_over_a_warm_row_with_another_key);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());
 }

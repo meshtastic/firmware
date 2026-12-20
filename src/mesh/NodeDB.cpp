@@ -43,6 +43,9 @@
 #if HAS_TRAFFIC_MANAGEMENT
 #include "modules/TrafficManagementModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+#include "modules/KeyVerificationModule.h"
+#endif
 #include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <algorithm>
@@ -2086,6 +2089,11 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
+#endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    // Nor a key verification still waiting on the user's confirmation.
+    if (keyVerificationModule)
+        keyVerificationModule->forgetNode(nodeNum);
 #endif
 #if HAS_TRAFFIC_MANAGEMENT
     // Explicit removal is full removal: the TrafficManagement caches (unified slot +
