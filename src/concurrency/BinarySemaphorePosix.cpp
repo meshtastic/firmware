@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <sys/time.h>
 
+#ifdef ARCH_STM32WL
+#include "platform/stm32wl/idle-stm32wl.h"
+#endif
+
 #ifndef HAS_FREE_RTOS
 
 namespace concurrency
@@ -90,13 +94,23 @@ BinarySemaphorePosix::~BinarySemaphorePosix() {}
  */
 bool BinarySemaphorePosix::take(uint32_t msec)
 {
+#ifdef ARCH_STM32WL
+    return stm32wlIdleWait(msec, signaled);
+#else
     delay(msec); // FIXME
     return false;
+#endif
 }
 
-void BinarySemaphorePosix::give() {}
+void BinarySemaphorePosix::give()
+{
+    signaled = true;
+}
 
-IRAM_ATTR void BinarySemaphorePosix::giveFromISR(BaseType_t *pxHigherPriorityTaskWoken) {}
+IRAM_ATTR void BinarySemaphorePosix::giveFromISR(BaseType_t *pxHigherPriorityTaskWoken)
+{
+    signaled = true;
+}
 #endif
 
 } // namespace concurrency

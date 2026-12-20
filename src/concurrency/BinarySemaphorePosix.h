@@ -18,6 +18,8 @@ class BinarySemaphorePosix
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     bool signaled;
+#else
+    volatile bool signaled = false;
 #endif
 
   public:

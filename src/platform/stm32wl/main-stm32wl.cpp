@@ -4,6 +4,7 @@
 #include "error.h"
 #include "gps/GPS.h"
 #include "gps/RTC.h"
+#include "idle-stm32wl.h"
 #include "mesh/HardwareRNG.h"
 #include <Throttle.h>
 #include <cstring>
@@ -196,6 +197,7 @@ void stm32wlSetup()
 #if HAS_LSE
     startLse();
 #endif
+    stm32wlIdleInit();
 }
 
 void cpuDeepSleep(uint32_t msecToWake)
