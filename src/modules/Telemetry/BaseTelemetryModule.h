@@ -35,6 +35,11 @@ class BaseTelemetryModule
      */
     bool shouldDeferDeepSleep()
     {
+        // The drain budget only runs once no peer is still due, so a peer's packet gets a full one
+        if (peerStillDue()) {
+            preflightSleepDeferrals = 0;
+            return false;
+        }
         if (doPreflightSleep(true) || preflightSleepDeferrals >= MAX_PREFLIGHT_SLEEP_DEFERRALS)
             return false;
         preflightSleepDeferrals++;
@@ -84,8 +89,6 @@ class BaseTelemetryModule
                                     ownIntervalMs, sleepMs)) {
             if (waitStarting)
                 LOG_DEBUG("Deep sleep waits for another telemetry module to send");
-            // The peer's packet needs its own radio-drain budget once it is queued
-            preflightSleepDeferrals = 0;
             return false;
         }
         sharedSleepWaitStartMs = 0;
@@ -110,6 +113,18 @@ class BaseTelemetryModule
         if (!sharedSleepWaitStartMs)
             return msUntilNextSend();
         return telemetrySleepEntry(true, Throttle::remainingMs(sharedSleepWaitStartMs, sharedSleepNextSendMs));
+    }
+    /// Another module is still due to send and the shared wait has not run out
+    bool peerStillDue()
+    {
+        if (sharedSleepWaitStartMs && Throttle::hasElapsed(sharedSleepWaitStartMs, TELEMETRY_SLEEP_MAX_WAIT_MS))
+            return false;
+        const uint8_t count = sleepRegistryCount();
+        // cppcheck-suppress unsignedLessThanZero ; count is set at runtime by registerForSharedSleep()
+        for (uint8_t i = 0; i < count; i++)
+            if (sleepRegistry()[i] != this && sleepRegistry()[i]->untilSharedSleepSendMs() == 0)
+                return true;
+        return false;
     }
     uint32_t sharedSleepWaitStartMs = 0; // set while this module waits to sleep
     uint32_t sharedSleepNextSendMs = 0;  // its next send, counted from sharedSleepWaitStartMs
