@@ -1114,8 +1114,8 @@ void Power::shutdown()
 #if HAS_SCREEN
     if (screen) {
 #ifdef T_DECK_PRO
-        screen->showSimpleBanner("Device is powered off.\nPress RESET to power on!",
-                                 0); // T-Deck Pro has no power button
+        screen->showSimpleBanner("Device is powered off.\nPress BOOT to power on!",
+                                 0); // T-Deck Pro has no power button; BOOT wakes it from deep sleep
 #elif defined(USE_EINK)
         screen->showSimpleBanner("Shutting Down...",
                                  2250); // dismiss after 3 seconds to avoid the

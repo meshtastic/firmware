@@ -567,6 +567,12 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             break;
 #if !MESHTASTIC_EXCLUDE_MQTT
         case meshtastic_ToRadio_mqttClientProxyMessage_tag:
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            if (!getAdminAuthorized()) {
+                LOG_INFO("Lockdown: Drop MqttClientProxy message from unauthorized client");
+                break;
+            }
+#endif
             LOG_TRACE("Got MqttClientProxy message");
             if (state != STATE_SEND_PACKETS) {
                 LOG_WARN("Ignore MqttClientProxy msg during config handshake");
@@ -590,6 +596,12 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             // Default nonce (0) remains a plain keepalive that triggers
             // a queue-status reply.
             if (toRadioScratch.heartbeat.nonce == 1) {
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+                if (!getAdminAuthorized()) {
+                    LOG_INFO("Lockdown: Drop nodeinfo ping heartbeat from unauthorized client");
+                    break;
+                }
+#endif
                 if (nodeInfoModule) {
                     LOG_INFO("Broadcast nodeinfo ping (serial)");
                     nodeInfoModule->sendOurNodeInfo(NODENUM_BROADCAST, true, 0, true);

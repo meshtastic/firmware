@@ -34,6 +34,7 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     bool reconfigure() override;
     ErrorCode send(meshtastic_MeshPacket *p) override;
     bool cancelSending(NodeNum from, PacketId id) override;
+    bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
     bool findInTxQueue(NodeNum from, PacketId id) override;
     bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) override;
     void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override;
