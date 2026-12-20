@@ -13,6 +13,7 @@
 #include "graphics/ScreenMirror.h"
 #include "input/InputBroker.h"
 #include "meshUtils.h"
+#include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <FSCommon.h>
 #include <Throttle.h>
@@ -188,7 +189,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
 #endif
-    } else if (strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+    } else if (!mp.pki_encrypted && strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+        // Channel-encrypted only: a PKI DM decodes as channel 0, so a primary named "admin" would let any keyed node in.
         if (!config.security.admin_channel_enabled) {
             LOG_INFO("Ignore admin channel, legacy admin disabled");
             myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
@@ -652,6 +654,12 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
 
 #ifdef FSCom
+        // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
+        if (!XModemAdapter::isValidFilename(r->delete_file_request)) {
+            LOG_WARN("Refusing to delete unsafe path");
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+            break;
+        }
         spiLock->lock();
         if (FSCom.remove(r->delete_file_request)) {
             LOG_DEBUG("Deleted file");
@@ -2083,9 +2091,10 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     // sets it, on RX), so reading it here pinned nothing and left `from` as the sole check.
     bool keyValid = false;
     meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
+    const ChannelIndex channel = getEffectiveChannelIndex(&p);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     const bool haveDestKey = nodeDB->copyPublicKey(p.to, destKey);
-    keyValid = haveDestKey && wouldEncryptWithPKC(&p, p.channel, haveDestKey);
+    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey);
 #endif
 
     // One entry per request (a client sends N indexed get_channel requests, each answered once, so
@@ -2112,11 +2121,24 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
                                  ? (uint8_t)admin.get_module_config_request
                                  : 0;
     slot->keyValid = keyValid;
+    slot->channel = channel;
     if (keyValid)
         memcpy(slot->key, destKey.bytes, 32);
     else
         memset(slot->key, 0, 32);
     LOG_DEBUG("Admin request sent to 0x%08x, expect response", p.to);
+}
+
+// Slots with the same hash, mode and key decode the same frames, and perhapsDecode reports the lowest of them.
+static bool sameChannelKey(ChannelIndex a, ChannelIndex b)
+{
+    if (a == b)
+        return true;
+    if (a >= channels.getNumChannels() || b >= channels.getNumChannels() || channels.getHash(a) != channels.getHash(b) ||
+        channels.isAEADEnabled(a) != channels.isAEADEnabled(b))
+        return false;
+    const CryptoKey ka = channels.getKey(a), kb = channels.getKey(b);
+    return ka.length >= 0 && ka.length == kb.length && memcmp(ka.bytes, kb.bytes, ka.length) == 0;
 }
 
 bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag)
@@ -2137,6 +2159,9 @@ bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t
         }
         // A request pinned to a PKC key must be answered over PKC by that same key.
         if (o.keyValid && (!mp.pki_encrypted || mp.public_key.size != 32 || memcmp(mp.public_key.bytes, o.key, 32) != 0))
+            continue;
+        // Any other request went out under a channel key, so only a holder of that key may answer it
+        if (!o.keyValid && (mp.pki_encrypted || !sameChannelKey(mp.channel, o.channel)))
             continue;
         // remote_hardware is the only module config that mutates state (the pin table), so require
         // it to answer a request for that exact subtype, not just any get_module_config_request.
