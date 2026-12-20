@@ -12,6 +12,7 @@
 #include <pb_decode.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #if !(MESHTASTIC_EXCLUDE_PKI)
 #include "CryptoEngine.h" // defines TEST_CURVE25519_FIELD_OPS, which makes Curve25519::isWeakPoint() public
@@ -355,6 +356,19 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
     return true;
 }
 
+// MQTT::isValidConfig() takes the default server only on 1883 or 8883; the port is read as parseHostAndPort() reads it
+bool mqttDefaultServerPortAllowed(const char *address)
+{
+    const char *colon = strchr(address, ':');
+    if (!colon)
+        return true; // no port given
+    const size_t hostLen = colon - address;
+    if (hostLen != strlen(default_mqtt_address) || strncmp(address, default_mqtt_address, hostLen) != 0)
+        return true;
+    const long port = strtol(colon + 1, nullptr, 10);
+    return port < 1 || port > UINT16_MAX || port == 1883 || port == 8883; // an unusable port keeps the default
+}
+
 bool validateModuleConfig(const meshtastic_FactoryProfile_ModuleConfigDefaults &m, char *errBuf, size_t errLen)
 {
     if (m.has_mqtt) {
@@ -363,6 +377,8 @@ bool validateModuleConfig(const meshtastic_FactoryProfile_ModuleConfigDefaults &
         const bool hasCredentials = (mqtt.has_username && mqtt.username[0]) || (mqtt.has_password && mqtt.password[0]);
         if (hasCredentials && !(mqtt.has_address && mqtt.address[0]))
             return fail(errBuf, errLen, "mqtt credentials need mqtt.address");
+        if (mqtt.has_address && !mqttDefaultServerPortAllowed(mqtt.address))
+            return fail(errBuf, errLen, "mqtt.address puts the default server on a port other than 1883 or 8883");
     }
     return true;
 }

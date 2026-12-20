@@ -47,6 +47,8 @@
 //   would otherwise clamp or swap to another region), a licensed-only region, a frequency slot past the region's
 //   band, or hop_limit > 7
 // - a channel with a PSK length the crypto layer cannot use, or the one-byte index 0 (encryption off)
+// - MQTT credentials without a server address (the public broker would receive them), or the default server on a
+//   port other than 1883 or 8883, which MQTT::isValidConfig() refuses from any app
 // - a fixed position off the globe, or one without an altitude pinning the node at 0 m
 // - an event_mode hop limit above 7, or an event_mode edition below 16 (stock or a project edition) or
 //   past the last edition, so an event image could report itself as stock firmware
@@ -1585,6 +1587,39 @@ void test_mqtt_credentials_need_an_address()
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
+void test_mqtt_default_server_only_on_its_own_ports()
+{
+    // MQTT::isValidConfig() refuses the default server on any port but 1883 (plain) and 8883 (TLS), so no app can set
+    // one, and a profile can't either. The port is read the way parseHostAndPort() reads it.
+    auto p = withUsLora();
+    p.has_module_config = true;
+    p.module_config.has_mqtt = true;
+    p.module_config.mqtt.has_address = true;
+    const char *refused[] = {"mqtt.meshtastic.org:1884", "mqtt.meshtastic.org:1", "mqtt.meshtastic.org:65535"};
+    for (const char *address : refused) {
+        strcpy(p.module_config.mqtt.address, address);
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+    }
+
+    // Its own ports, no port, a port the parser ignores (so the default stands), and other servers on any port
+    const char *allowed[] = {"mqtt.meshtastic.org:1883",
+                             "mqtt.meshtastic.org:8883",
+                             "mqtt.meshtastic.org",
+                             "mqtt.meshtastic.org:0",
+                             "mqtt.meshtastic.org:65536",
+                             "mqtt.meshtastic.org:x",
+                             "mqtt.meshtastic.or:1884",
+                             "mqtt.meshtastic.net:1884",
+                             "mqtt.meshtastic.org.example:1884",
+                             ":1884"};
+    for (const char *address : allowed) {
+        strcpy(p.module_config.mqtt.address, address);
+        buildSlot(p);
+        assertStatus(FactoryProfileStatus::OK, decodeFresh());
+    }
+}
+
 void test_mqtt_usable_rules()
 {
     meshtastic_ModuleConfig_MQTTConfig mqtt = meshtastic_ModuleConfig_MQTTConfig_init_zero;
@@ -1752,6 +1787,7 @@ void setup()
     RUN_TEST(test_module_merge_leaves_unusable_mqtt_off);
     RUN_TEST(test_mqtt_usable_rules);
     RUN_TEST(test_mqtt_credentials_need_an_address);
+    RUN_TEST(test_mqtt_default_server_only_on_its_own_ports);
     RUN_TEST(test_flasher_encoded_profile_decodes);
     exit(UNITY_END());
 }
