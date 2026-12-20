@@ -120,6 +120,12 @@ bool factoryProfileMergeLoraModem(meshtastic_Config_LoRaConfig &lora);
 // The role the profile sets explicitly, so the caller can install that role's defaults first.
 bool factoryProfileRole(meshtastic_Config_DeviceConfig_Role &role);
 
+// Managed-mode checks run by factoryProfileValidate(), with the owner's licensed default passed in so tests
+// can cover hardware that starts licensed (where PKI admin can't decrypt).
+bool factoryProfileManagedUsable(const meshtastic_FactoryProfile_ConfigDefaults_Security &sec,
+                                 const meshtastic_Config_LoRaConfig &lora, bool ownerLicensed, char *errBuf = nullptr,
+                                 size_t errLen = 0);
+
 // False when MQTT is on but this build can't run it as set (no network, or TLS it can't do).
 bool factoryProfileMqttUsable(const meshtastic_ModuleConfig_MQTTConfig &mqtt);
 

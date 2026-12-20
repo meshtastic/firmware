@@ -323,19 +323,8 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
             if (!isUsableAdminKey(sec.admin_key[i]))
                 return fail(errBuf, errLen, "security.admin_key[%u] is not a usable public key", (unsigned)i);
         }
-        if (sec.has_is_managed && sec.is_managed) {
-            // Managed mode refuses local admin, so remote PKI admin must work from the first boot
-#if MESHTASTIC_EXCLUDE_PKI
-            return fail(errBuf, errLen, "security.is_managed needs PKI, which this build leaves out");
-#endif
-            if (sec.admin_key_count == 0)
-                return fail(errBuf, errLen, "security.is_managed needs an admin key");
-            // No region means no key pair and no radio; no TX means no session passkey for the admin
-            if (lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
-                return fail(errBuf, errLen, "security.is_managed needs lora.region");
-            if (!lora.tx_enabled)
-                return fail(errBuf, errLen, "security.is_managed needs lora.tx_enabled");
-        }
+        if (!factoryProfileManagedUsable(sec, lora, kOwnerLicensedByDefault, errBuf, errLen))
+            return false;
     }
     return true;
 }
@@ -512,6 +501,28 @@ std::unique_ptr<meshtastic_FactoryProfile> decodeAccepted()
 }
 
 } // namespace
+
+bool factoryProfileManagedUsable(const meshtastic_FactoryProfile_ConfigDefaults_Security &sec,
+                                 const meshtastic_Config_LoRaConfig &lora, bool ownerLicensed, char *errBuf, size_t errLen)
+{
+    if (!sec.has_is_managed || !sec.is_managed)
+        return true;
+    // Managed mode refuses local admin, so remote PKI admin must work from the first boot
+#if MESHTASTIC_EXCLUDE_PKI
+    return fail(errBuf, errLen, "security.is_managed needs PKI, which this build leaves out");
+#endif
+    // A licensed owner skips PKI decryption (Router.cpp), so no admin could ever reach the device
+    if (ownerLicensed)
+        return fail(errBuf, errLen, "security.is_managed can't work on hardware that starts licensed");
+    if (sec.admin_key_count == 0)
+        return fail(errBuf, errLen, "security.is_managed needs an admin key");
+    // No region means no key pair and no radio; no TX means no session passkey for the admin
+    if (lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
+        return fail(errBuf, errLen, "security.is_managed needs lora.region");
+    if (!lora.tx_enabled)
+        return fail(errBuf, errLen, "security.is_managed needs lora.tx_enabled");
+    return true;
+}
 
 const char *factoryProfileStatusName(FactoryProfileStatus status)
 {

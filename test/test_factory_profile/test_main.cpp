@@ -369,6 +369,29 @@ void test_managed_needs_admin_key_region_and_tx()
     assertStatus(FactoryProfileStatus::OK, decodeFresh());
 }
 
+void test_managed_refused_where_owner_starts_licensed()
+{
+    // HAS_HAM_2M_ONLY hardware starts with a licensed owner, and Router skips PKI decryption for one, so managed mode
+    // (no local admin) would lock everyone out. Native builds aren't licensed hardware, so pass the flag directly.
+#if MESHTASTIC_EXCLUDE_PKI
+    TEST_IGNORE_MESSAGE("managed mode needs PKI");
+#else
+    auto p = withUsLora();
+    p.config.security.is_managed = true;
+    p.config.security.has_is_managed = true;
+    addAdminKey(p);
+    meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
+    lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    lora.tx_enabled = true;
+    TEST_ASSERT_TRUE(factoryProfileManagedUsable(p.config.security, lora, false));
+    TEST_ASSERT_FALSE(factoryProfileManagedUsable(p.config.security, lora, true));
+
+    // Managed mode off is fine on licensed hardware
+    p.config.security.is_managed = false;
+    TEST_ASSERT_TRUE(factoryProfileManagedUsable(p.config.security, lora, true));
+#endif
+}
+
 void test_weak_admin_keys_rejected()
 {
     // CryptoEngine::setDHPublicKey() refuses these points, so an admin holding one could never authenticate.
@@ -1620,6 +1643,7 @@ void setup()
     RUN_TEST(test_newer_version_rejected);
     RUN_TEST(test_short_admin_key_rejected);
     RUN_TEST(test_managed_needs_admin_key_region_and_tx);
+    RUN_TEST(test_managed_refused_where_owner_starts_licensed);
     RUN_TEST(test_weak_admin_keys_rejected);
     RUN_TEST(test_known_only_rebroadcast_rejected);
     RUN_TEST(test_router_roles_rejected_client_mute_accepted);
