@@ -2444,7 +2444,8 @@ static void test_set_channel_forgets_every_channel_proof()
     meshtastic_NodeInfoLite *n = nodeDB->getOrCreateMeshNode(PEER);
     n->channel = 1;
     // Favorite: this suite's NodeDB is full, and the next new node would evict a never-heard one.
-    n->bitfield |= NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK | NODEINFO_BITFIELD_IS_FAVORITE_MASK;
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
     static StoreForwardModuleTestShim sf; // static: a module stays registered, and a failed assert longjmps past it
     StoreForwardModule *const savedSf = storeForwardModule;
     storeForwardModule = &sf;
