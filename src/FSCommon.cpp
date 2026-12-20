@@ -354,8 +354,9 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
     if (reservedCount < found && wasLimited)
         *wasLimited = true;
     filenames.reserve(reservedCount);
+    // The count walk already reported every limit; reaching the reservation here is not a truncation.
     size_t collected = 0;
-    collectFiles(dirname, levels, reservedCount, &filenames, collected, wasLimited);
+    collectFiles(dirname, levels, reservedCount, &filenames, collected, nullptr);
 #endif
     return filenames;
 }
