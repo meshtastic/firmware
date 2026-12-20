@@ -852,7 +852,6 @@ uint32_t RadioInterface::computeTimeOnAirMsec(uint32_t pl) const
     return tPacket * 1000;
 }
 
-
 /** The delay to use for retransmitting dropped packets */
 uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
 {
