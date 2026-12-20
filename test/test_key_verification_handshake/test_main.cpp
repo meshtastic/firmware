@@ -316,6 +316,53 @@ void test_handshake_wrong_number_does_not_verify(void)
     TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a wrong security number must never commit the key");
 }
 
+// commitVerifiedRemoteNode() marks only the key the security number was computed over. An initiator
+// that has no key for the responder compares the one carried in the reply, and a NodeInfo heard while
+// the user is still on the final prompt can fill the empty key slot with a different key. Marking
+// whatever key the slot then held let another channel member get their own key shown as verified
+// under the responder's node number. The bootstrap test is the control: with no interference it
+// commits exactly the compared key.
+//
+// Regression guarded: dropping the comparison against comparedKey fails the "replaced" test;
+// leaving the empty slot unfilled fails the control's key check.
+//
+// Runs a bootstrap handshake from NODE_A, which holds no key for NODE_B, to the user's DO_VERIFY.
+// With `replaced`, a NodeInfo for NODE_B carrying another key lands while the user decides.
+void bootstrapToVerify(bool replaced)
+{
+    uint8_t otherPub[32], otherPriv[32];
+    crypto->generateKeyPair(otherPub, otherPriv);
+    meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
+    peer->public_key.size = 0;
+
+    uint32_t number = 0;
+    const uint64_t nonce = exchangeToNumberPicker(number);
+    switchTo(NODE_A, ownerA);
+    TEST_ASSERT_TRUE(admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number));
+    if (replaced) {
+        peer = testNodeDB->getMeshNode(NODE_B);
+        peer->public_key.size = 32;
+        memcpy(peer->public_key.bytes, otherPub, 32);
+    }
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+}
+
+void test_handshake_bootstrap_verifies_the_compared_key(void)
+{
+    bootstrapToVerify(false);
+    meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
+    TEST_ASSERT_TRUE(verified(NODE_B));
+    TEST_ASSERT_EQUAL(32, peer->public_key.size);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ownerB.public_key.bytes, peer->public_key.bytes, 32,
+                                     "the bootstrap must commit the compared key");
+}
+
+void test_handshake_does_not_verify_a_key_that_replaced_the_compared_one(void)
+{
+    bootstrapToVerify(true);
+    TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a key the numbers were not computed over was marked verified");
+}
+
 void test_handshake_timeout_returns_to_idle(void)
 {
     Time::setTestMillis(100000); // sessionStartedMs and the timeout check both read this clock
@@ -337,6 +384,8 @@ void setup()
     RUN_TEST(test_handshake_right_number_marks_both_sides_verified);
     RUN_TEST(test_handshake_final_code_reaches_both_clients);
     RUN_TEST(test_handshake_wrong_number_does_not_verify);
+    RUN_TEST(test_handshake_bootstrap_verifies_the_compared_key);
+    RUN_TEST(test_handshake_does_not_verify_a_key_that_replaced_the_compared_one);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());
 }
