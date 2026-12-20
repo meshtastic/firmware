@@ -5,8 +5,10 @@
 //  - the reduced `regions[]` table and PROFILE_US_DTS in src/mesh/RadioInterface.cpp, seen through
 //    getRegion(), isKnownModemPreset() and RadioInterface::checkConfigRegion();
 //  - the DTS checks in RadioInterface::checkOrClampConfigLora() (via validateConfigLora() and
-//    clampConfigLora()): the 500 kHz floor on custom bandwidth, and the in-band check on
-//    override_frequency (+ frequency_offset);
+//    clampConfigLora()): the 500 kHz floor on custom bandwidth, a pinned channel_num on a blocked
+//    edge slot, and the window check on override_frequency (+ frequency_offset);
+//  - RadioInterface::isBlockedFrequencySlot() and the edge step in
+//    RadioInterface::resolveFrequencySlot(), which every tuned and advertised slot goes through;
 //  - the implied USERPREFS_CONFIG_LORA_REGION / USERPREFS_LORACONFIG_MODEM_PRESET defaults in
 //    src/configuration.h, through what a fresh NodeDB installs.
 //
@@ -15,11 +17,16 @@
 // validateConfigRegion()/validateConfigLora() or in the boot clamp, so pinning those pins them all.
 // A preset or custom bandwidth under 500 kHz, a region other than US, or a channel whose edges
 // spill past 902-928 MHz would each put the device outside the rule it was certified under.
+// The first and last 500 kHz slots (1 and 52) are blocked as well: their -6 dB channel edge sits on
+// the band edge, which leaves the 15.247(d) out-of-band limit no room. A name that hashes to an
+// edge slot steps one slot inward rather than rehashing, so every other name keeps the frequency
+// stock US nodes compute for it.
 //
 // Regressions guarded: a non-US region becoming selectable again; LONG_FAST or another
 // 125/250 kHz preset being accepted on US; a custom 250 kHz bandwidth passing validation; an
-// override frequency (or offset) that moves the channel edge out of band being accepted; a fresh
-// device booting on anything but US / LongTurbo.
+// override frequency (or offset) that moves the channel into an edge slot being accepted; slot 1
+// or 52 being tuned, whether pinned or hashed; a non-edge hashed slot moving (stock interop lost);
+// a fresh device booting on anything but US / LongTurbo.
 //
 // Under coverage-us-dts / native-windows-us-dts the flag is set and the locked cases run; under any
 // other env the suite asserts the stock behaviour instead, which shows the flag is what changes it.
@@ -120,14 +127,24 @@ static void test_validateConfigLora_customBandwidth250RejectedAndClampedTo500(vo
     TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(lora));
 }
 
-// LongTurbo's edges sit 250 kHz either side of the tuned frequency, so 902.25 and 927.75 just fit.
-static void test_validateConfigLora_overrideWithEdgesOnBandEdgeAccepted(void)
+// The window is 902.5-927.5 MHz (the band less one edge slot each side), and LongTurbo's edges sit
+// 250 kHz either side of the tuned frequency, so 902.75 and 927.25 just fit and 902.7 does not.
+static void test_validateConfigLora_overrideJustInsideEdgeSlotsAccepted(void)
 {
     meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
-    lora.override_frequency = 902.25f;
+    lora.override_frequency = 902.75f;
     TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(lora));
-    lora.override_frequency = 927.75f;
+    lora.override_frequency = 927.25f;
     TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(lora));
+}
+
+static void test_validateConfigLora_overrideReachingAnEdgeSlotRejected(void)
+{
+    meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
+    lora.override_frequency = 902.7f;
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lora));
+    lora.override_frequency = 927.3f;
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lora));
 }
 
 static void test_validateConfigLora_overrideSpillingOutOfBandRejectedAndCleared(void)
@@ -146,9 +163,47 @@ static void test_validateConfigLora_overrideSpillingOutOfBandRejectedAndCleared(
 static void test_validateConfigLora_frequencyOffsetCountsTowardTheEdge(void)
 {
     meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
-    lora.override_frequency = 927.75f;
+    lora.override_frequency = 927.25f;
     lora.frequency_offset = 0.01f;
     TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lora));
+}
+
+static void test_isBlockedFrequencySlot_onlyFirstAndLast(void)
+{
+    meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
+    const uint32_t n = RadioInterface::frequencySlotCount(lora);
+    TEST_ASSERT_EQUAL_UINT32(52, n);
+    TEST_ASSERT_TRUE(RadioInterface::isBlockedFrequencySlot(1, n));
+    TEST_ASSERT_TRUE(RadioInterface::isBlockedFrequencySlot(52, n));
+    TEST_ASSERT_FALSE(RadioInterface::isBlockedFrequencySlot(2, n));
+    TEST_ASSERT_FALSE(RadioInterface::isBlockedFrequencySlot(51, n));
+}
+
+static void test_validateConfigLora_pinnedEdgeSlotRejectedAndCleared(void)
+{
+    meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
+    lora.channel_num = 1;
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lora));
+    lora.channel_num = 52;
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lora));
+    RadioInterface::clampConfigLora(lora);
+    TEST_ASSERT_EQUAL_UINT32(0, lora.channel_num);
+
+    lora.channel_num = 2;
+    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(lora));
+    lora.channel_num = 51;
+    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(lora));
+}
+
+// With 52 slots the names "o" and "n" hash to slots 1 and 52, "p" and "m" to 2 and 51.
+static void test_resolveFrequencySlot_edgeHashStepsInwardOthersUnchanged(void)
+{
+    meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
+    TEST_ASSERT_EQUAL_UINT32(2, RadioInterface::resolveFrequencySlot(lora, "o"));
+    TEST_ASSERT_EQUAL_UINT32(51, RadioInterface::resolveFrequencySlot(lora, "n"));
+    TEST_ASSERT_EQUAL_UINT32(2, RadioInterface::resolveFrequencySlot(lora, "p"));
+    TEST_ASSERT_EQUAL_UINT32(51, RadioInterface::resolveFrequencySlot(lora, "m"));
+    TEST_ASSERT_EQUAL_UINT32(14, RadioInterface::resolveFrequencySlot(lora, "")); // LongTurbo's own slot
 }
 
 static void test_freshNodeDB_installsUsAndLongTurbo(void)
@@ -171,6 +226,16 @@ static void test_stock_nonUsRegionsAndNarrowPresetsStillAccepted(void)
     TEST_ASSERT_TRUE(isKnownModemPreset(PRESET(LONG_FAST)));
 }
 
+static void test_stock_edgeSlotsUsable(void)
+{
+    meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
+    TEST_ASSERT_FALSE(RadioInterface::isBlockedFrequencySlot(1, 52));
+    TEST_ASSERT_EQUAL_UINT32(1, RadioInterface::resolveFrequencySlot(lora, "o"));
+    TEST_ASSERT_EQUAL_UINT32(52, RadioInterface::resolveFrequencySlot(lora, "n"));
+    lora.channel_num = 1;
+    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(lora));
+}
+
 static void test_stock_overrideFrequencyNotBoundsChecked(void)
 {
     meshtastic_Config_LoRaConfig lora = presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, PRESET(LONG_TURBO));
@@ -191,12 +256,17 @@ DTS_TEST_ENTRY void setup()
     RUN_TEST(test_validateConfigLora_longFastRejectedAndClampedToLongTurbo);
     RUN_TEST(test_validateConfigLora_customBandwidth500Accepted);
     RUN_TEST(test_validateConfigLora_customBandwidth250RejectedAndClampedTo500);
-    RUN_TEST(test_validateConfigLora_overrideWithEdgesOnBandEdgeAccepted);
+    RUN_TEST(test_validateConfigLora_overrideJustInsideEdgeSlotsAccepted);
+    RUN_TEST(test_validateConfigLora_overrideReachingAnEdgeSlotRejected);
     RUN_TEST(test_validateConfigLora_overrideSpillingOutOfBandRejectedAndCleared);
     RUN_TEST(test_validateConfigLora_frequencyOffsetCountsTowardTheEdge);
+    RUN_TEST(test_isBlockedFrequencySlot_onlyFirstAndLast);
+    RUN_TEST(test_validateConfigLora_pinnedEdgeSlotRejectedAndCleared);
+    RUN_TEST(test_resolveFrequencySlot_edgeHashStepsInwardOthersUnchanged);
     RUN_TEST(test_freshNodeDB_installsUsAndLongTurbo);
 #else
     RUN_TEST(test_stock_nonUsRegionsAndNarrowPresetsStillAccepted);
+    RUN_TEST(test_stock_edgeSlotsUsable);
     RUN_TEST(test_stock_overrideFrequencyNotBoundsChecked);
 #endif
     exit(UNITY_END());

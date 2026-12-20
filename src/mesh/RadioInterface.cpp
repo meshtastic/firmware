@@ -1431,13 +1431,16 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
     const uint32_t numFreqSlots = frequencySlotCount(loraConfig);
 
 #if LORA_US_DTS_ONLY
-    // Stock firmware trusts an override; a DTS build must keep the whole occupied channel inside the band.
+    // Stock firmware trusts an override; a DTS build keeps the whole occupied channel clear of the blocked edge slots.
     if (loraConfig.override_frequency != 0) {
         const float tunedMHz = loraConfig.override_frequency + loraConfig.frequency_offset;
         const float halfBwMHz = check_bw / 2000;
-        if (tunedMHz - halfBwMHz < newRegion->freqStart || tunedMHz + halfBwMHz > newRegion->freqEnd) {
+        const float edgeSlotMHz = newRegion->profile->spacing + (newRegion->profile->padding * 2) + (check_bw / 1000);
+        const float lowMHz = newRegion->freqStart + edgeSlotMHz;
+        const float highMHz = newRegion->freqEnd - edgeSlotMHz;
+        if (tunedMHz - halfBwMHz < lowMHz || tunedMHz + halfBwMHz > highMHz) {
             snprintf(err_string, sizeof(err_string), "Frequency %.3f puts %.0fkHz outside %s %.1f-%.1f", tunedMHz, check_bw,
-                     newRegion->name, newRegion->freqStart, newRegion->freqEnd);
+                     newRegion->name, lowMHz, highMHz);
             LOG_ERROR("%s", err_string);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION);
@@ -1458,9 +1461,13 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
         // check if user setting different to preset name
         uses_custom_channel_name = (strcmp(channelName, presetNameDisplay) != 0);
 
-        if (loraConfig.channel_num > numFreqSlots) {
-            snprintf(err_string, sizeof(err_string), "Channel number %u invalid for %s, max is %u", loraConfig.channel_num,
-                     newRegion->name, numFreqSlots);
+        if (loraConfig.channel_num > numFreqSlots || isBlockedFrequencySlot(loraConfig.channel_num, numFreqSlots)) {
+            if (loraConfig.channel_num > numFreqSlots)
+                snprintf(err_string, sizeof(err_string), "Channel number %u invalid for %s, max is %u", loraConfig.channel_num,
+                         newRegion->name, numFreqSlots);
+            else
+                snprintf(err_string, sizeof(err_string), "Channel number %u is a blocked band-edge slot in %s",
+                         loraConfig.channel_num, newRegion->name);
             LOG_ERROR("%s", err_string);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID);
@@ -1509,19 +1516,40 @@ uint32_t RadioInterface::resolveFrequencySlot(const meshtastic_Config_LoRaConfig
 {
     const RegionInfo *region = getRegion(loraConfig.region);
     const uint32_t numFreqSlots = frequencySlotCount(loraConfig);
-    if (loraConfig.channel_num > 0 && loraConfig.channel_num <= numFreqSlots)
-        return loraConfig.channel_num;
-    if (region->overrideSlot > 0 && (uint32_t)region->overrideSlot <= numFreqSlots)
-        return region->overrideSlot;
-    if (!numFreqSlots) // UNSET/degenerate region, and % 0 is a SIGFPE
-        return 1;
 
-    // A blank name is the default channel, which Channels::getName() spells as the preset name
-    const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-    if (!channelName || !*channelName)
-        channelName = presetName;
-    const char *hashOf = (region->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) ? presetName : channelName;
-    return (hash(hashOf) % numFreqSlots) + 1; // hash slots are 0-based, channel_num is 1-based
+    uint32_t slot;
+    if (loraConfig.channel_num > 0 && loraConfig.channel_num <= numFreqSlots) {
+        slot = loraConfig.channel_num;
+    } else if (region->overrideSlot > 0 && (uint32_t)region->overrideSlot <= numFreqSlots) {
+        slot = region->overrideSlot;
+    } else if (!numFreqSlots) { // UNSET/degenerate region, and % 0 is a SIGFPE
+        return 1;
+    } else {
+        // A blank name is the default channel, which Channels::getName() spells as the preset name
+        const char *presetName =
+            DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
+        if (!channelName || !*channelName)
+            channelName = presetName;
+        const char *hashOf = (region->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) ? presetName : channelName;
+        slot = (hash(hashOf) % numFreqSlots) + 1; // hash slots are 0-based, channel_num is 1-based
+    }
+
+    // Step one slot inward, so names that hash elsewhere still share a frequency with stock nodes
+    if (isBlockedFrequencySlot(slot, numFreqSlots))
+        slot = (slot == 1) ? 2 : numFreqSlots - 1;
+    return slot;
+}
+
+bool RadioInterface::isBlockedFrequencySlot(uint32_t slot, uint32_t numFreqSlots)
+{
+#if LORA_US_DTS_ONLY
+    // An edge slot puts the channel's -6 dB edge on the band edge, leaving no room for the 15.247(d) roll-off
+    return numFreqSlots > 2 && (slot == 1 || slot == numFreqSlots);
+#else
+    (void)slot;
+    (void)numFreqSlots;
+    return false;
+#endif
 }
 
 /**

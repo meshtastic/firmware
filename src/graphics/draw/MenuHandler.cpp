@@ -540,6 +540,8 @@ void menuHandler::FrequencySlotPicker()
         numChannels = (uint32_t)(MAX_CHANNEL_OPTIONS - 2);
 
     for (uint32_t ch = 1; ch <= numChannels; ch++) {
+        if (RadioInterface::isBlockedFrequencySlot(ch, numChannels))
+            continue;
         snprintf(channelText[ch - 1], sizeof(channelText[ch - 1]), "Slot %lu", (unsigned long)ch);
         optionsArray[options] = channelText[ch - 1];
         optionsEnumArray[options++] = (int)ch;
@@ -551,10 +553,14 @@ void menuHandler::FrequencySlotPicker()
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.optionsCount = options;
 
-    // Start highlight on current channel if possible, otherwise on "1"
-    int initial = (int)config.lora.channel_num + 1;
-    if (initial < 2 || initial > (int)numChannels + 1)
-        initial = 1;
+    // Start highlight on the current slot if it is listed, otherwise on "Slot 0 (Auto)"
+    int initial = 1;
+    for (int i = 2; i < options; i++) {
+        if (optionsEnumArray[i] == (int)config.lora.channel_num) {
+            initial = i;
+            break;
+        }
+    }
     bannerOptions.InitialSelected = initial;
 
     bannerOptions.bannerCallback = [](int selected) -> void {

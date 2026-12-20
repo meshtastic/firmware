@@ -309,6 +309,9 @@ class RadioInterface
     // How many frequency slots the config's region holds at the config's bandwidth. 0 for an UNSET region.
     static uint32_t frequencySlotCount(const meshtastic_Config_LoRaConfig &loraConfig);
 
+    // True for a slot this build may not tune: the first and last slot of a DTS-only build. Always false otherwise.
+    static bool isBlockedFrequencySlot(uint32_t slot, uint32_t numFreqSlots);
+
     // The 1-based slot a config tunes for a channel name, and the only slot rule: an in-range channel_num wins,
     // else the region's override slot if it fits, else the name hash (the preset name where overrideSlot is -1).
     static uint32_t resolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *channelName);
