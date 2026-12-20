@@ -1241,6 +1241,7 @@ int32_t Screen::runOnce()
             break;
         }
         case Cmd::START_FIRMWARE_UPDATE_SCREEN:
+            showingBootScreen = false; // the boot timeouts would otherwise swap the update screen out
             handleStartFirmwareUpdateScreen();
             break;
         case Cmd::STOP_ALERT_FRAME:
