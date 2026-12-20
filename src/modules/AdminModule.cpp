@@ -24,6 +24,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "modules/RoutingModule.h"
 #ifdef ARCH_NRF52
 #include "main.h"
 #endif
@@ -159,17 +160,26 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
-    if (messageIsResponse(r)) {
+    const bool isResponse = messageIsResponse(r);
+    // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
+    const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);
+    if (toClient && !isResponse)
+        service->handleFromRadio(&mp);
+    if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
         // local client, which PhoneAPI has already gated.
-        const pb_size_t moduleConfigTag = r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag
-                                              ? r->get_module_config_response.which_payload_variant
-                                              : 0;
-        if (mp.from != 0 && !responseIsSolicited(mp, r->which_payload_variant, moduleConfigTag)) {
+        pb_size_t configTag = 0;
+        if (r->which_payload_variant == meshtastic_AdminMessage_get_config_response_tag)
+            configTag = r->get_config_response.which_payload_variant;
+        else if (r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag)
+            configTag = r->get_module_config_response.which_payload_variant;
+        if (mp.from != 0 && !responseIsSolicited(mp, r->which_payload_variant, configTag)) {
             LOG_INFO("Ignore admin response from 0x%08x, no outstanding request", mp.from);
             return handled;
         }
         LOG_TRACE("Allow admin response message");
+        if (toClient)
+            service->handleFromRadio(&mp);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the
         // mesh: RF, MQTT and UDP ingress drop it, and the source gate above rejects
@@ -2163,9 +2173,12 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     slot->requestId = p.id;
     slot->sentAtMs = millis();
     slot->expectedResponse = responseVariant;
-    slot->moduleConfigType = admin.which_payload_variant == meshtastic_AdminMessage_get_module_config_request_tag
-                                 ? (uint8_t)admin.get_module_config_request
-                                 : 0;
+    if (admin.which_payload_variant == meshtastic_AdminMessage_get_config_request_tag)
+        slot->configType = (uint8_t)admin.get_config_request;
+    else if (admin.which_payload_variant == meshtastic_AdminMessage_get_module_config_request_tag)
+        slot->configType = (uint8_t)admin.get_module_config_request;
+    else
+        slot->configType = 0;
     slot->keyValid = keyValid;
     slot->channel = channel;
     if (keyValid)
@@ -2174,6 +2187,17 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
         memset(slot->key, 0, 32);
     LOG_DEBUG("Admin request sent to 0x%08x, expect response", p.to);
 }
+
+// responseIsSolicited() pairs a requested ConfigType / ModuleConfigType with its response payload tag as type + 1.
+static_assert(meshtastic_Config_device_tag == meshtastic_AdminMessage_ConfigType_DEVICE_CONFIG + 1 &&
+                  meshtastic_Config_device_ui_tag == meshtastic_AdminMessage_ConfigType_DEVICEUI_CONFIG + 1 &&
+                  _meshtastic_AdminMessage_ConfigType_MAX + 1 == meshtastic_Config_device_ui_tag,
+              "Config payload tags are no longer ConfigType + 1");
+static_assert(meshtastic_ModuleConfig_mqtt_tag == meshtastic_AdminMessage_ModuleConfigType_MQTT_CONFIG + 1 &&
+                  meshtastic_ModuleConfig_remote_hardware_tag ==
+                      meshtastic_AdminMessage_ModuleConfigType_REMOTEHARDWARE_CONFIG + 1 &&
+                  _meshtastic_AdminMessage_ModuleConfigType_MAX + 1 == meshtastic_ModuleConfig_mesh_beacon_tag,
+              "ModuleConfig payload tags are no longer ModuleConfigType + 1");
 
 // Slots with the same hash, mode and key decode the same frames, and perhapsDecode reports the lowest of them.
 static bool sameChannelKey(ChannelIndex a, ChannelIndex b)
@@ -2187,7 +2211,7 @@ static bool sameChannelKey(ChannelIndex a, ChannelIndex b)
     return ka.length >= 0 && ka.length == kb.length && memcmp(ka.bytes, kb.bytes, ka.length) == 0;
 }
 
-bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag)
+bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t configTag)
 {
     // Scan every entry: several requests for the same variant may differ only in pinning, and an
     // unpinned one still authorizes the response even if a pinned one does not.
@@ -2209,10 +2233,11 @@ bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t
         // Any other request went out under a channel key, so only a holder of that key may answer it
         if (!o.keyValid && (mp.pki_encrypted || !sameChannelKey(mp.channel, o.channel)))
             continue;
-        // remote_hardware is the only module config that mutates state (the pin table), so require
-        // it to answer a request for that exact subtype, not just any get_module_config_request.
-        if (moduleConfigTag == meshtastic_ModuleConfig_remote_hardware_tag &&
-            o.moduleConfigType != meshtastic_AdminMessage_ModuleConfigType_REMOTEHARDWARE_CONFIG)
+        // A config or module config response must carry the type we asked for: a remote_hardware one
+        // rewrites the pin table, and the client takes any of them as the section it requested.
+        const bool configResponse = responseVariant == meshtastic_AdminMessage_get_config_response_tag ||
+                                    responseVariant == meshtastic_AdminMessage_get_module_config_response_tag;
+        if (configResponse && configTag != (pb_size_t)o.configType + 1)
             continue;
         o.to = 0; // consume: one request authorizes one response, no replay within the window
         return true;
