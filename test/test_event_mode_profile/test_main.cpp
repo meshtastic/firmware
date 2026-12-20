@@ -25,6 +25,7 @@
 // - an event profile writing into /prefs/config.proto or /prefs/channels.proto, or not taking the event's
 //   LoRa settings and channels on a plain reboot
 // - a ROUTER role carried over from the normal config, or set later, surviving an event boot
+// - an admin ROUTER role request in event mode installing router defaults before it is set to CLIENT
 // - the event files surviving a boot without the profile, or the normal config not coming back
 
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
@@ -48,6 +49,7 @@
 #include "mesh/FactoryProfile.h"
 #include "mesh/NodeDB.h"
 #include "modules/RoutingModule.h"
+#include "support/AdminModuleTestShim.h"
 #include <ErriezCRC32.h>
 #include <pb_encode.h>
 #include <string.h>
@@ -348,6 +350,30 @@ void test_event_goer_changes_cannot_turn_event_mode_off()
     TEST_ASSERT_EQUAL_UINT8(HOP_RELIABLE, Default::getConfiguredOrDefaultHopLimit(config.lora.hop_limit));
 }
 
+void test_event_router_role_from_admin_installs_no_router_defaults()
+{
+    // Still on the event boot from the previous step. A client asking for ROUTER is set to CLIENT, and must not pick up
+    // router defaults on the way (they make the owner unmessagable and cut rebroadcast to core portnums).
+    TEST_ASSERT_TRUE(eventMode::active());
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    owner.has_is_unmessagable = false;
+    owner.is_unmessagable = false;
+
+    AdminModuleTestShim admin;
+    admin.deferSaves();
+    meshtastic_Config c = meshtastic_Config_init_zero;
+    c.which_payload_variant = meshtastic_Config_device_tag;
+    c.payload_variant.device = config.device;
+    c.payload_variant.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    admin.handleSetConfig(c, false);
+    admin.drainReply();
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT, config.device.role);
+    TEST_ASSERT_FALSE(owner.is_unmessagable);
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_RebroadcastMode_ALL, config.device.rebroadcast_mode);
+}
+
 void test_stock_image_hands_back_the_users_radio_profile()
 {
     rebootNodeDB(nullptr);
@@ -388,6 +414,7 @@ EMP_TEST_ENTRY void setup()
     RUN_TEST(test_stock_boot_saves_the_users_own_radio_profile);
     RUN_TEST(test_event_profile_applies_on_a_plain_reboot);
     RUN_TEST(test_event_goer_changes_cannot_turn_event_mode_off);
+    RUN_TEST(test_event_router_role_from_admin_installs_no_router_defaults);
     RUN_TEST(test_stock_image_hands_back_the_users_radio_profile);
     exit(UNITY_END());
 }
