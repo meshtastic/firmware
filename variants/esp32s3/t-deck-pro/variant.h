@@ -37,6 +37,8 @@ void tDeckProToggleBacklights();
 #define PIN_GPS_PPS 1
 
 #define BUTTON_PIN 0
+// Keep BOOT pulled up in deep sleep: it is the only wake source
+#define BUTTON_NEED_PULLUP
 
 // vibration: V1.0's motor, or V1.1's DRV2605 enable; tDeckProSetVibration() drives either, and sleep turns it off
 #define PIN_VIBRATION 2

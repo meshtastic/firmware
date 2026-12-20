@@ -49,6 +49,7 @@
  **********************************************************************************************************************/
 
 #include "xmodem.h"
+#include "NodeDB.h"
 #include "SPILock.h"
 #include <cstring>
 
@@ -166,17 +167,25 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
             }
         }
         if ((xmodemPacket.seq == 0) && !isReceiving && !isTransmitting) {
-            // NULL packet has the destination filename
-            strncpy(filename, (const char *)xmodemPacket.buffer.bytes, sizeof(filename) - 1);
-            filename[sizeof(filename) - 1] = '\0';
+            // NULL packet has the destination filename. Checked before it replaces filename, which a later CAN removes.
+            char requested[sizeof(filename)];
+            strncpy(requested, (const char *)xmodemPacket.buffer.bytes, sizeof(requested) - 1);
+            requested[sizeof(requested) - 1] = '\0';
 
             // The filename is attacker-controlled; refuse a ".." that could write/read/delete
             // outside the filesystem root (real host paths on the posix daemon).
-            if (!isValidFilename(filename)) {
+            if (!isValidFilename(requested)) {
                 LOG_WARN("XModem: rejecting unsafe filename");
                 sendControl(meshtastic_XModem_Control_NAK);
                 break;
             }
+            // Managed mode refuses local config changes, and a write could replace /prefs outright.
+            if (xmodemPacket.control == meshtastic_XModem_Control_SOH && config.security.is_managed) {
+                LOG_WARN("XModem: refusing a file write while managed");
+                sendControl(meshtastic_XModem_Control_NAK);
+                break;
+            }
+            memcpy(filename, requested, sizeof(filename));
 
             if (xmodemPacket.control == meshtastic_XModem_Control_SOH) { // Receive this file and put to Flash
                 // FILE_O_WRITE on Adafruit_LittleFS is append, not truncate - remove first.
@@ -266,13 +275,13 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
         isReceiving = false;
         break;
     case meshtastic_XModem_Control_CAN:
-        // Cancel transmission and remove file
+        // Cancel: remove the partial file of the receive in progress. Otherwise filename names a finished or outgoing file.
         sendControl(meshtastic_XModem_Control_ACK);
         spiLock->lock();
         file.flush();
         file.close();
-
-        FSCom.remove(filename);
+        if (isReceiving)
+            FSCom.remove(filename);
         spiLock->unlock();
         isReceiving = false;
         break;

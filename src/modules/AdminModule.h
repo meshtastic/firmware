@@ -114,15 +114,16 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
         uint32_t requestId;         // our request's packet id; the response must echo it as request_id
         uint32_t sentAtMs;          // millis() when this request went out
         pb_size_t expectedResponse; // the one response variant this request authorizes
-        uint8_t moduleConfigType;   // for get_module_config_request: which ModuleConfigType we asked
+        uint8_t configType;         // for get_config_request / get_module_config_request: the type we asked for
         uint8_t key[32];            // pinned destination key when the request goes out over PKC
         bool keyValid;
+        ChannelIndex channel; // without a pinned key, the channel the request went out on, which the response must use
     };
     OutstandingAdminRequest outstandingAdminRequests[kOutstandingAdminRequests] = {};
 
-    /// Whether a response (variant responseVariant, module-config subtype moduleConfigTag or 0)
-    /// from mp.from answers a request we sent; consumes the matched request so it can't be replayed.
-    bool responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag);
+    /// Whether a response (variant responseVariant, and for a config or module config response the payload
+    /// tag configTag, else 0) from mp.from answers a request we sent; consumes the matched request so it can't be replayed.
+    bool responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t configTag);
 
     /// Offer an admin message we have no case for to the module API, and let observers (e.g. the UI)
     /// see every admin message. Both build a response on the stack, so like the getters above they

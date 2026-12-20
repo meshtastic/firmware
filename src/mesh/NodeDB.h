@@ -366,6 +366,16 @@ class NodeDB
     bool saveToDisk(int saveWhat = SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                    SEGMENT_NODEDATABASE);
 
+    /// Format the filesystem and write every segment back from RAM, for a filesystem that can no longer be written.
+    /// Records FLASH_CORRUPTION_RECOVERABLE if the segments land again, FLASH_CORRUPTION_UNRECOVERABLE if not.
+    /// @return true if every segment was saved again
+    bool formatAndResave();
+
+    /// Why formatAndResave() would not format now. LOW_POWER, FILE_TRANSFER and SETTINGS_LOADING clear on their own;
+    /// CONFIG_UNDECODED lasts the boot, RECENT_FORMAT the format backoff.
+    enum class FormatBlock : uint8_t { NONE, LOW_POWER, FILE_TRANSFER, SETTINGS_LOADING, CONFIG_UNDECODED, RECENT_FORMAT };
+    FormatBlock formatBlock() const;
+
     /// Write node changes that were deferred, at most once a minute. Called from the main loop.
     void saveNodeDatabaseIfDirty();
 
@@ -414,8 +424,14 @@ class NodeDB
     void updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxSource src = RX_SRC_RADIO);
 
     /** Update user info and channel for this node based on received user data.
-     * A known signer's identity is only learned when xeddsaSigned; defaults false so callers fail closed. */
-    bool updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex = 0, bool xeddsaSigned = false);
+     * A known signer's identity is only learned when xeddsaSigned; defaults false so callers fail closed.
+     * A PKI packet proves no channel key, so pkiEncrypted leaves the stored channel unchanged. */
+    bool updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex = 0, bool xeddsaSigned = false,
+                    bool pkiEncrypted = false);
+
+    /// A channel slot's key or name changed: its holders proved the old one, so their channel no longer counts.
+    /// @return true if any node lost its proof, so the node database needs saving.
+    bool forgetChannelProof(uint8_t channelIndex);
 
     /*
      * Sets a node either favorite or unfavorite. Returns true if the node ends
@@ -841,6 +857,10 @@ class NodeDB
     /// @return true if the save was successful
     bool saveToDiskNoRetry(int saveWhat);
 
+    /// Set once the constructor's loadFromDisk() returns. Before that, a resave would write defaults over segments
+    /// still on flash, so formatAndResave() waits.
+    bool settingsLoaded = false;
+
     bool saveChannelsToDisk();
     bool saveDeviceStateToDisk();
     bool saveNodeDatabaseToDisk();
@@ -926,9 +946,17 @@ extern uint32_t error_address;
 #define NODEINFO_BITFIELD_HEARD_SLOT_SHIFT 12
 #define NODEINFO_BITFIELD_HEARD_SLOT_BITS 12
 #define NODEINFO_BITFIELD_HEARD_SLOT_MASK (((1u << NODEINFO_BITFIELD_HEARD_SLOT_BITS) - 1) << NODEINFO_BITFIELD_HEARD_SLOT_SHIFT)
-// Bits 24..31 reserved for future single-bit flags.
+// Set when channel was learned from channel-encrypted traffic, which took that slot's key. Clear: the
+// channel is only the default 0, predates this bit (PKI NodeInfo used to set 0), or the slot changed since.
+#define NODEINFO_BITFIELD_CHANNEL_PROVEN_SHIFT 24
+#define NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK (1u << NODEINFO_BITFIELD_CHANNEL_PROVEN_SHIFT)
+// Bits 25..31 reserved for future single-bit flags.
 
 // Convenience accessors so call sites read like the old struct fields.
+inline bool nodeInfoLiteChannelProven(const meshtastic_NodeInfoLite *n)
+{
+    return n && (n->bitfield & NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK);
+}
 inline bool nodeInfoLiteHasUser(const meshtastic_NodeInfoLite *n)
 {
     return n && (n->bitfield & NODEINFO_BITFIELD_HAS_USER_MASK);
