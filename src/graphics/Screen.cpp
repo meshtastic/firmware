@@ -1162,7 +1162,8 @@ int32_t Screen::runOnce()
     }
 
     static bool showingOEMBootScreen = graphics::UIRenderer::hasOEMBootScreen();
-    if (showingOEMBootScreen && Throttle::hasElapsed(serialSinceMsec, logo_timeout / 2)) {
+    // Only while the boot screen is up: an alert (such as the pairing PIN) that took over must stay visible
+    if (showingOEMBootScreen && showingBootScreen && Throttle::hasElapsed(serialSinceMsec, logo_timeout / 2)) {
         LOG_INFO("Switch to OEM screen...");
         // Change frames.
         static FrameCallback bootOEMFrames[] = {graphics::UIRenderer::drawOEMBootScreen};
