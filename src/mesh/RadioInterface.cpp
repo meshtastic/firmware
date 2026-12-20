@@ -926,8 +926,8 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 /** The delay to use when we want to flood a message */
 uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
-    //  high SNR = large CW size that has beginning unusable
-    //  low SNR = large CW size that has full range usable
+    //  high SNR = large CW size whose time slots are near the end
+    //  low SNR = small CW size whose time slots are near the beginning
     float snr = p->rx_snr;
     uint32_t delay = 0;
     uint8_t CWsize = getCWsize(snr);
