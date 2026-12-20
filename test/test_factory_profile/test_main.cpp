@@ -1523,6 +1523,44 @@ void test_module_merge_leaves_unusable_mqtt_off()
     TEST_ASSERT_TRUE(tls.mqtt.tls_enabled);
 }
 
+void test_mqtt_credentials_need_an_address()
+{
+    // Without an address MQTT falls back to the public broker, which would then receive the profile's credentials.
+    auto p = withUsLora();
+    p.has_module_config = true;
+    p.module_config.has_mqtt = true;
+    p.module_config.mqtt.has_username = true;
+    strcpy(p.module_config.mqtt.username, "eventops");
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    auto passwordOnly = withUsLora();
+    passwordOnly.has_module_config = true;
+    passwordOnly.module_config.has_mqtt = true;
+    passwordOnly.module_config.mqtt.has_password = true;
+    strcpy(passwordOnly.module_config.mqtt.password, "secret");
+    buildSlot(passwordOnly);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    // An empty address is no address
+    p.module_config.mqtt.has_address = true;
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::INVALID_VALUE, decodeFresh());
+
+    strcpy(p.module_config.mqtt.address, "mqtt.example.org");
+    buildSlot(p);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+
+    // Empty credentials need no address
+    auto empty = withUsLora();
+    empty.has_module_config = true;
+    empty.module_config.has_mqtt = true;
+    empty.module_config.mqtt.has_username = true;
+    empty.module_config.mqtt.has_password = true;
+    buildSlot(empty);
+    assertStatus(FactoryProfileStatus::OK, decodeFresh());
+}
+
 void test_mqtt_usable_rules()
 {
     meshtastic_ModuleConfig_MQTTConfig mqtt = meshtastic_ModuleConfig_MQTTConfig_init_zero;
@@ -1688,6 +1726,7 @@ void setup()
     RUN_TEST(test_profile_role_only_when_set);
     RUN_TEST(test_module_merge_leaves_unusable_mqtt_off);
     RUN_TEST(test_mqtt_usable_rules);
+    RUN_TEST(test_mqtt_credentials_need_an_address);
     RUN_TEST(test_flasher_encoded_profile_decodes);
     exit(UNITY_END());
 }

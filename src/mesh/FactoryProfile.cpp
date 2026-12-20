@@ -329,6 +329,18 @@ bool validateConfig(const meshtastic_FactoryProfile_ConfigDefaults &c, char *err
     return true;
 }
 
+bool validateModuleConfig(const meshtastic_FactoryProfile_ModuleConfigDefaults &m, char *errBuf, size_t errLen)
+{
+    if (m.has_mqtt) {
+        const auto &mqtt = m.mqtt;
+        // Without an address the default public broker would receive these credentials
+        const bool hasCredentials = (mqtt.has_username && mqtt.username[0]) || (mqtt.has_password && mqtt.password[0]);
+        if (hasCredentials && !(mqtt.has_address && mqtt.address[0]))
+            return fail(errBuf, errLen, "mqtt credentials need mqtt.address");
+    }
+    return true;
+}
+
 bool validateChannels(const meshtastic_FactoryProfile &p, char *errBuf, size_t errLen)
 {
     // PKI admin decodes as channel 0, and AdminModule refuses admin on a channel named "admin" unless legacy admin is on
@@ -560,6 +572,8 @@ bool factoryProfileValidate(const meshtastic_FactoryProfile &p, char *errBuf, si
             return fail(errBuf, errLen, "fixed_position %d,%d out of range", (int)pos.latitude_i, (int)pos.longitude_i);
     }
     if (p.has_config && !validateConfig(p.config, errBuf, errLen))
+        return false;
+    if (p.has_module_config && !validateModuleConfig(p.module_config, errBuf, errLen))
         return false;
     if (!validateChannels(p, errBuf, errLen))
         return false;
