@@ -1,4 +1,4 @@
-// Pins resetAndSearchOneWire() in src/modules/Telemetry/Sensor/DS248XOneWireSearch.h. Adafruit_DS248x keeps one
+// Pins resetAndSearchOneWire() in src/modules/Telemetry/Sensor/DS248XSensor.h. Adafruit_DS248x keeps one
 // search-state triple (ROM_NO, LastDiscrepancy, LastDeviceFlag) for the whole DS2482-800 rather than one per mux channel,
 // and version 1.2.0's constructor does not initialise it. A warm software reboot can hand the replacement driver object
 // stale memory, and even a normal successful search of a single-probe channel ends with LastDeviceFlag set. If a scan
@@ -9,7 +9,7 @@
 // every channel search, brings the alternating-channel loss back.
 #include "MeshTypes.h"
 #include "TestUtil.h"
-#include "modules/Telemetry/Sensor/DS248XOneWireSearch.h"
+#include "modules/Telemetry/Sensor/DS248XSensor.h"
 #include <unity.h>
 
 void setUp(void) {}
