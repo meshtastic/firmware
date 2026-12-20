@@ -3803,9 +3803,9 @@ bool NodeDB::formatAndResave()
     watchdog_update();
 #endif
 
-#if USERPREFS_EVENT_MODE && defined(FSCom)
+#ifdef FSCom
     // Traversing the damaged directory reported the filesystem full at boot, which disabled profile saves
-    if (formatted && eventProfileStorageUnavailable) {
+    if (eventMode::active() && formatted && eventProfileStorageUnavailable) {
         spiLock->lock();
         eventProfileStorageUnavailable = !hasEventProfileStorageSpace(fsTotalBytes(), fsUsedBytes());
         spiLock->unlock();
@@ -3819,10 +3819,8 @@ bool NodeDB::formatAndResave()
     else
         success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
                                     SEGMENT_NODEDATABASE);
-#if USERPREFS_EVENT_MODE
-    if (eventProfileStorageUnavailable)
+    if (eventMode::active() && eventProfileStorageUnavailable)
         success = false; // The resave skipped the event config and channels
-#endif
 
     RECORD_CRITICALERROR(success ? meshtastic_CriticalErrorCode_FLASH_CORRUPTION_RECOVERABLE
                                  : meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
