@@ -141,6 +141,34 @@ bool renameFile(const char *pathFrom, const char *pathTo)
 #include <vector>
 
 /**
+ * Checks an untrusted filename for a ".." path component or a drive letter that could escape its root.
+ *
+ * @param name The filename to check.
+ *
+ * @return True if the filename is safe to use, false otherwise.
+ */
+bool isValidFilename(const char *name)
+{
+    if (!name || name[0] == '\0')
+        return false;
+    const bool driveLetter = (name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z');
+    if (driveLetter && name[1] == ':')
+        return false;
+    // Reject any ".." path component. Absolute paths and subdirectories are fine; they stay within
+    // the filesystem root, so only traversal out of it needs blocking.
+    for (const char *seg = name; *seg;) {
+        const char *slash = strpbrk(seg, "/\\");
+        const size_t len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if (len == 2 && seg[0] == '.' && seg[1] == '.')
+            return false;
+        if (!slash)
+            break;
+        seg = slash + 1;
+    }
+    return true;
+}
+
+/**
  * @brief Platform-agnostic filesystem format / wipe.
  *
  * On embedded targets (ESP32, NRF52, STM32WL, RP2040) this calls the
