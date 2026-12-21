@@ -27,6 +27,8 @@
 // - a ROUTER role carried over from the normal config, or set later, surviving an event boot
 // - an admin ROUTER role request in event mode installing router defaults before it is set to CLIENT
 // - the event files surviving a boot without the profile, or the normal config not coming back
+// - the first event boot giving a device that keeps its own role the owner defaults of the profile's role: a
+//   TRACKER profile left an existing CLIENT unmessagable, and saved that into the devicestate a stock image reads
 
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -390,6 +392,31 @@ void test_stock_image_hands_back_the_users_radio_profile()
     TEST_ASSERT_EQUAL_UINT32(123, config.display.screen_on_secs);
 }
 
+void test_event_profile_role_leaves_the_owner_messagable()
+{
+    // Back on the stock image from the previous step (no event files), as a CLIENT nobody marked unmessagable
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    owner.has_is_unmessagable = false;
+    owner.is_unmessagable = false;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_DEVICESTATE));
+
+    // A TRACKER role would make a new device unmessagable. This one keeps its own role, so it keeps its owner too.
+    auto p = eventProfile();
+    p.config.has_device = true;
+    p.config.device.has_role = true;
+    p.config.device.role = meshtastic_Config_DeviceConfig_Role_TRACKER;
+    rebootNodeDB(&p);
+    TEST_ASSERT_TRUE(eventMode::active());
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT, config.device.role);
+    TEST_ASSERT_FALSE(owner.is_unmessagable);
+
+    // The event boot saved devicestate (its edition changed), so a leaked flag would outlive the event
+    rebootNodeDB(nullptr);
+    TEST_ASSERT_FALSE(eventMode::active());
+    TEST_ASSERT_FALSE(owner.is_unmessagable);
+    TEST_ASSERT_FALSE(FSCom.exists(EVENT_CONFIG_FILE_NAME));
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -416,6 +443,7 @@ EMP_TEST_ENTRY void setup()
     RUN_TEST(test_event_goer_changes_cannot_turn_event_mode_off);
     RUN_TEST(test_event_router_role_from_admin_installs_no_router_defaults);
     RUN_TEST(test_stock_image_hands_back_the_users_radio_profile);
+    RUN_TEST(test_event_profile_role_leaves_the_owner_messagable);
     exit(UNITY_END());
 }
 

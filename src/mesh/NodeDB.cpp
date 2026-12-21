@@ -2964,9 +2964,11 @@ void NodeDB::loadFromDisk()
             // Preserve the user's identity and non-radio preferences, then
             // replace only LoRa with this event build's compiled defaults.
             const meshtastic_LocalConfig standardConfig = config;
+            const meshtastic_User standardOwner = owner; // role defaults can mark the owner unmessagable
             installDefaultConfig(true);
             const meshtastic_Config_LoRaConfig eventLora = config.lora;
             config = standardConfig;
+            owner = standardOwner;
             config.has_lora = true;
             config.lora = eventLora;
             state = LoadFileResult::LOAD_SUCCESS;
