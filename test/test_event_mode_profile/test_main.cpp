@@ -7,8 +7,8 @@
 // Default::getConfiguredOrDefaultHopLimit() and Default::congestionScalingCoefficient() (src/mesh/Default.h),
 // RoutingModule::getHopLimitForResponse() (src/modules/RoutingModule.cpp); and NodeDB::loadFromDisk()'s
 // event storage (src/mesh/NodeDB.cpp): selectRadioProfileStorage(), seeding /prefs/event-config.proto from
-// the normal config, the router-role clamp, myNodeInfo.firmware_edition, and deleting the event files when
-// the image has no event profile. The image's slot is pointed at a test buffer with
+// the normal config, the router-role clamp, myNodeInfo.firmware_edition, deleting the event files when
+// the image has no event profile, and notifyEventStorageFull(). The image's slot is pointed at a test buffer with
 // factoryProfileUseSlotForTest(), and each "boot" forgets the decision with eventMode::resetForTest().
 //
 // Why: an event edition is now a stock release plus a profile. It must behave exactly like that event's
@@ -29,6 +29,8 @@
 // - the event files surviving a boot without the profile, or the normal config not coming back
 // - the first event boot giving a device that keeps its own role the owner defaults of the profile's role: a
 //   TRACKER profile left an existing CLIENT unmessagable, and saved that into the devicestate a stock image reads
+// - event mode on a nearly full filesystem dropping every config and channel save with only the log saying so, or
+//   the app being warned when nothing is dropped
 
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -49,6 +51,7 @@
 #include "mesh/Default.h"
 #include "mesh/EventMode.h"
 #include "mesh/FactoryProfile.h"
+#include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
 #include "modules/RoutingModule.h"
 #include "support/AdminModuleTestShim.h"
@@ -57,8 +60,26 @@
 #include <string.h>
 #include <vector>
 
+// Friend seam declared in NodeDB.h. The space check reads the host's disk, which a test can't fill, so set its answer.
+class NodeDBTestShim : public NodeDB
+{
+  public:
+    static void setEventStorageUnavailable(NodeDB *db, bool unavailable) { db->eventProfileStorageUnavailable = unavailable; }
+};
+
 namespace
 {
+
+class CapturingMeshService : public MeshService
+{
+  public:
+    void sendClientNotification(meshtastic_ClientNotification *n) override
+    {
+        notifications.push_back(*n);
+        releaseClientNotificationToPool(n);
+    }
+    std::vector<meshtastic_ClientNotification> notifications;
+};
 
 uint8_t slot[FACTORY_PROFILE_SLOT_SIZE];
 
@@ -417,9 +438,46 @@ void test_event_profile_role_leaves_the_owner_messagable()
     TEST_ASSERT_FALSE(FSCom.exists(EVENT_CONFIG_FILE_NAME));
 }
 
+void test_full_event_storage_warns_the_app()
+{
+    auto p = eventProfile();
+    rebootNodeDB(&p);
+    CapturingMeshService app;
+    service = &app;
+
+    TEST_ASSERT_FALSE(nodeDB->notifyEventStorageFull()); // this boot had room
+    TEST_ASSERT_EQUAL_size_t(0, app.notifications.size());
+
+    NodeDBTestShim::setEventStorageUnavailable(nodeDB, true);
+    TEST_ASSERT_TRUE(nodeDB->notifyEventStorageFull());
+    TEST_ASSERT_EQUAL_size_t(1, app.notifications.size());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, app.notifications[0].level);
+    TEST_ASSERT_NOT_NULL(strstr(app.notifications[0].message, "lost at the next reboot"));
+
+    // What it says is true: the save reports success, but neither event file changes
+    const uint64_t eventConfigPrint = fileFingerprint(EVENT_CONFIG_FILE_NAME);
+    const uint64_t eventChannelsPrint = fileFingerprint(EVENT_CHANNEL_FILE_NAME);
+    TEST_ASSERT_NOT_EQUAL(0, eventConfigPrint);
+    TEST_ASSERT_NOT_EQUAL(0, eventChannelsPrint);
+    config.display.screen_on_secs = 77;
+    strcpy(channelFile.channels[0].settings.name, "Changed");
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
+    TEST_ASSERT_EQUAL_UINT64(eventConfigPrint, fileFingerprint(EVENT_CONFIG_FILE_NAME));
+    TEST_ASSERT_EQUAL_UINT64(eventChannelsPrint, fileFingerprint(EVENT_CHANNEL_FILE_NAME));
+
+    // A stock image saves its own files whatever the event check said
+    rebootNodeDB(nullptr);
+    NodeDBTestShim::setEventStorageUnavailable(nodeDB, true);
+    TEST_ASSERT_FALSE(nodeDB->notifyEventStorageFull());
+    TEST_ASSERT_EQUAL_size_t(1, app.notifications.size());
+}
+
 void setUp(void) {}
 
-void tearDown(void) {}
+void tearDown(void)
+{
+    service = nullptr;
+}
 
 EMP_TEST_ENTRY void setup()
 {
@@ -444,6 +502,7 @@ EMP_TEST_ENTRY void setup()
     RUN_TEST(test_event_router_role_from_admin_installs_no_router_defaults);
     RUN_TEST(test_stock_image_hands_back_the_users_radio_profile);
     RUN_TEST(test_event_profile_role_leaves_the_owner_messagable);
+    RUN_TEST(test_full_event_storage_warns_the_app);
     exit(UNITY_END());
 }
 

@@ -5163,6 +5163,22 @@ bool NodeDB::notifyPendingLicensedIdentityMigration()
     return true;
 }
 
+bool NodeDB::notifyEventStorageFull()
+{
+    if (!eventMode::active() || !eventProfileStorageUnavailable || !service)
+        return false;
+    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
+    if (!notification)
+        return false;
+    notification->level = meshtastic_LogRecord_Level_WARNING;
+    notification->time = getValidTime(RTCQualityFromNet);
+    snprintf(notification->message, sizeof(notification->message), "%s",
+             "Storage is nearly full. In event mode, changes to channels and device settings will be lost at the next reboot. "
+             "Resetting the node list can make room.");
+    service->sendClientNotification(notification);
+    return true;
+}
+
 bool NodeDB::createNewIdentity()
 {
     uint32_t oldNodeNum = getNodeNum();

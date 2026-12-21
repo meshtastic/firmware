@@ -703,6 +703,10 @@ class NodeDB
 
     bool notifyPendingLicensedIdentityMigration();
 
+    /// Tell the app when event mode found no room at boot for its own config and channel files.
+    /// saveToDisk() skips them then, so changes last only until the next reboot. False when nothing was sent.
+    bool notifyEventStorageFull();
+
     bool createNewIdentity();
 
     /// Mint the identity keypair outside the boot path and re-seat my_node_num == crc32(public_key).
