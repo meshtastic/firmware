@@ -11,6 +11,7 @@ class AdminModuleTestShim : public AdminModule
     using AdminModule::handleGetConfig;
     using AdminModule::handleGetModuleConfig;
     using AdminModule::handleSetConfig;
+    using AdminModule::handleSetChannel;
     using AdminModule::handleSetModuleConfig;
     using AdminModule::handleSetOwner;
     using AdminModule::responseIsSolicited; // request/response pairing gate
