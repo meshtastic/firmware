@@ -300,10 +300,12 @@ int32_t KbI2cBase::runOnce()
                 e.kbchar = isKeypadLockedState ? INPUT_BROKER_MSG_KEYPAD_LOCK_ON : INPUT_BROKER_MSG_KEYPAD_LOCK_OFF;
                 e.source = this->_originName;
                 this->notifyObservers(&e);
+                TCAKeyboard->trigger();
                 continue;
             }
 
             if (isKeypadLockedState) {
+                TCAKeyboard->trigger();
                 continue;
             }
 

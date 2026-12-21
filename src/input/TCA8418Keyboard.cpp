@@ -97,7 +97,11 @@ static Key getLongPressKey(uint8_t key_index, bool is_char_input_allowed)
         return Key::NONE;
     }
 
-    return static_cast<Key>(is_char_input_allowed ? TCA8418LongPressMap[key_index] : TCA8418NavMapLong[key_index]);
+    if (is_char_input_allowed) {
+        return static_cast<Key>(TCA8418LongPressMap[key_index]);
+    }
+    Key nav_long = static_cast<Key>(TCA8418NavMapLong[key_index]);
+    return nav_long != Key::NONE ? nav_long : getRepeatKey(key_index, false);
 }
 
 TCA8418Keyboard::TCA8418Keyboard()
