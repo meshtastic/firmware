@@ -791,6 +791,8 @@ int32_t KbI2cBase::runOnce()
 #endif
 #if defined(MESHTASTIC_INCLUDE_INKHUD)
     return std::min<uint32_t>(100, dueMs); // CardKB hands out one key per read, so 300 ms makes typing crawl
+#elif defined(FAST_I2C_KB)
+    return std::min<uint32_t>(50, dueMs);
 #else
     return std::min<uint32_t>(300, dueMs);
 #endif
