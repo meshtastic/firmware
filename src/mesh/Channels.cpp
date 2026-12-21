@@ -365,11 +365,6 @@ void Channels::onConfigChanged()
             // Promoting a DISABLED (zeroed) slot would make a plaintext primary; restore the default
             primaryIndex = 0;
             initDefaultChannel(0);
-            // Callers strip keys from a licensed node before this runs, so the default's public PSK would survive
-            if (owner.is_licensed) {
-                channelFile.channels[0].settings.psk.bytes[0] = 0;
-                channelFile.channels[0].settings.psk.size = 0;
-            }
         }
         LOG_WARN("Config has no PRIMARY channel, restored one at slot %u", primaryIndex);
         // The key every keyless secondary resolves through just changed, so re-run the lot
