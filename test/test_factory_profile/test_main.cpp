@@ -1517,7 +1517,7 @@ void test_lora_modem_survives_a_default_reset()
     // the profile's preset, TX power and slot must come back on top, and nothing else in lora may move.
     auto p = keyedUsProfile();
     p.config.lora.has_tx_power = true;
-    p.config.lora.tx_power = 0; // the board's default, over a USERPREFS_LORACONFIG_TX_POWER build's
+    p.config.lora.tx_power = 0; // written as 0, the board's default, so it must replace the 17 below
     useSlot(p);
     meshtastic_Config_LoRaConfig lora = meshtastic_Config_LoRaConfig_init_zero;
     lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868; // whatever the device holds now

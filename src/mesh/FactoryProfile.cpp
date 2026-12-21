@@ -131,8 +131,12 @@ constexpr uint32_t kMaxBluetoothPin = 999999; // the nRF52 stack only takes exac
 #define FACTORY_PROFILE_BUILD_SETS_RADIO 1
 #endif
 #if defined(USERPREFS_LORACONFIG_BANDWIDTH) || defined(USERPREFS_LORACONFIG_SPREAD_FACTOR) ||                                    \
-    defined(USERPREFS_LORACONFIG_CODING_RATE) || defined(USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY)
+    defined(USERPREFS_LORACONFIG_CODING_RATE) || defined(USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY) ||                             \
+    defined(USERPREFS_LORACONFIG_TX_POWER)
 #define FACTORY_PROFILE_BUILD_SETS_MODEM 1
+#endif
+#if defined(USERPREFS_CONFIG_LORA_IGNORE_MQTT) || defined(USERPREFS_CONFIG_LORA_CONFIG_OK_TO_MQTT)
+#define FACTORY_PROFILE_BUILD_SETS_MQTT_FLAGS 1
 #endif
 #if defined(USERPREFS_USE_ADMIN_KEY_0) || defined(USERPREFS_USE_ADMIN_KEY_1) || defined(USERPREFS_USE_ADMIN_KEY_2) ||            \
     (defined(USERPREFS_CONFIG_SECURITY_IS_MANAGED) && USERPREFS_CONFIG_SECURITY_IS_MANAGED)
@@ -143,7 +147,8 @@ constexpr uint32_t kMaxBluetoothPin = 999999; // the nRF52 stack only takes exac
 #define FACTORY_PROFILE_BUILD_SETS_MESH 1
 #endif
 #if defined(FACTORY_PROFILE_BUILD_SETS_RADIO) || defined(FACTORY_PROFILE_BUILD_SETS_MODEM) ||                                    \
-    defined(FACTORY_PROFILE_BUILD_SETS_ADMIN) || defined(FACTORY_PROFILE_BUILD_SETS_MESH)
+    defined(FACTORY_PROFILE_BUILD_SETS_MQTT_FLAGS) || defined(FACTORY_PROFILE_BUILD_SETS_ADMIN) ||                               \
+    defined(FACTORY_PROFILE_BUILD_SETS_MESH)
 constexpr bool kBuildCompilesOwnSettings = true;
 #else
 constexpr bool kBuildCompilesOwnSettings = false;
