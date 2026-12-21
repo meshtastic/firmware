@@ -31,6 +31,7 @@
 #include "mesh/Router.h"       // router global: allocErrorResponse() allocates the reply through it
 #include "modules/AdminModule.h"
 #include "modules/NodeInfoModule.h"
+#include "modules/StoreForwardModule.h"
 #include <ErriezCRC32.h> // crc32Buffer(), for the my_node_num == crc32(public_key) invariant
 #include <pb_decode.h>
 #include <pb_encode.h>
@@ -2408,6 +2409,62 @@ static void usePresetLongFast()
     owner.is_licensed = false;
 }
 
+// handleSetChannel() and NodeDB::forgetChannelProofs(): a node's stored channel counts as proof that it holds
+// that slot's key only until the channel settings change. StoreForwardModule::replayChannelFor() replays a slot's
+// broadcasts to a PKI history request from a node proven on it, so without the reset a node that held the old key
+// keeps getting the history of a channel rekeyed to shut it out. The cleared proofs are saved with the channels:
+// the node database alone is written up to a minute later, so a hard reset in between would load the new key beside
+// the old proof. A clear an earlier save left off disk (XModem defers the node database write) is saved with the
+// next channel write even when that write finds nothing left to clear; with nothing pending, it adds no node
+// database write. A history replay in
+// progress stops as well: its requester proved the old channels, and it would go on to send broadcasts stored
+// under the new ones.
+class NodeDBTestShim // NodeDB names it a friend
+{
+  public:
+    static void setDirty(bool dirty) { nodeDB->nodeDatabaseDirty = dirty; }
+};
+
+class StoreForwardModuleTestShim : public StoreForwardModule // StoreForwardModule names it a friend
+{
+  public:
+    void replaying(NodeNum to, uint8_t channel)
+    {
+        busy = true;
+        busyTo = to;
+        busyChannel = channel;
+    }
+    bool isReplaying() const { return busy; }
+};
+
+static void test_set_channel_forgets_every_channel_proof()
+{
+    usePresetLongFast();
+    constexpr NodeNum PEER = 0x0B0B0B0B;
+    meshtastic_NodeInfoLite *n = nodeDB->getOrCreateMeshNode(PEER);
+    n->channel = 1;
+    // Favorite: this suite's NodeDB is full, and the next new node would evict a never-heard one.
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    static StoreForwardModuleTestShim sf; // static: a module stays registered, and a failed assert longjmps past it
+    StoreForwardModule *const savedSf = storeForwardModule;
+    storeForwardModule = &sf;
+    sf.replaying(PEER, 1);
+    sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    storeForwardModule = savedSf;
+    TEST_ASSERT_FALSE_MESSAGE(sf.isReplaying(), "a replay must not outlive the channels its request proved");
+    TEST_ASSERT_FALSE_MESSAGE(nodeInfoLiteChannelProven(nodeDB->getMeshNode(PEER)), "a channel change must clear proofs");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "the cleared proofs must be saved with the channels");
+    NodeDBTestShim::setDirty(true); // as if XModem had deferred that write
+    sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "a clear not yet on disk must be saved with the next channel write");
+    NodeDBTestShim::setDirty(false);
+    sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "nothing pending, no node database write");
+}
+
 static void test_warn_singleChannel_variantName_oneSpecificMessage()
 {
     usePresetLongFast();
@@ -2891,6 +2948,9 @@ void tearDown(void)
     }
 #endif
     restoreAdminRadioGlobals();
+    // AdminModule passes remote admin to the client queue; free what no client drained
+    while (meshtastic_MeshPacket *queued = mockMeshService->getForPhone())
+        packetPool.release(queued);
     service = nullptr;
     delete mockMeshService;
     mockMeshService = nullptr;
@@ -3030,6 +3090,7 @@ void setup()
     RUN_TEST(test_handleSetConfig_unsettingRegionKeepsPreset);
 
     // Channel-configuration warning + coalescing
+    RUN_TEST(test_set_channel_forgets_every_channel_proof);
     RUN_TEST(test_warn_singleChannel_variantName_oneSpecificMessage);
     RUN_TEST(test_warn_singleChannel_nameAndPsk_collapsedToCatchAll);
     RUN_TEST(test_warn_cleanChannel_noMessage);

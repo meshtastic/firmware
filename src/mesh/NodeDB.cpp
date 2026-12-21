@@ -43,6 +43,9 @@
 #if HAS_TRAFFIC_MANAGEMENT
 #include "modules/TrafficManagementModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+#include "modules/KeyVerificationModule.h"
+#endif
 #include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <algorithm>
@@ -1137,8 +1140,6 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
 
 #ifdef ARCH_NRF52
         LOG_INFO("Clear bluetooth bonds");
-        bond_print_list(BLE_GAP_ROLE_PERIPH);
-        bond_print_list(BLE_GAP_ROLE_CENTRAL);
         Bluefruit.Periph.clearBonds();
         Bluefruit.Central.clearBonds();
 #endif
@@ -2050,6 +2051,10 @@ void NodeDB::resetNodes(bool keepFavorites)
 #if WARM_NODE_COUNT > 0
     warmStore.clear(); // warm entries are never favorites; a DB reset clears them too
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    if (keyVerificationModule) // nor may a key verification waiting on the user put back a key just cleared
+        keyVerificationModule->forgetNode(keyVerificationModule->getCurrentRemoteNode());
+#endif
 #if HAS_TRAFFIC_MANAGEMENT
     // A user-initiated DB reset forgets everything; TMM's caches must not resurrect it.
     if (trafficManagementModule)
@@ -2086,6 +2091,11 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
+#endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    // Nor a key verification still waiting on the user's confirmation.
+    if (keyVerificationModule)
+        keyVerificationModule->forgetNode(nodeNum);
 #endif
 #if HAS_TRAFFIC_MANAGEMENT
     // Explicit removal is full removal: the TrafficManagement caches (unified slot +
@@ -4016,6 +4026,19 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
     notifyObservers(true);
 }
 
+bool NodeDB::forgetChannelProofs()
+{
+    bool forgot = false;
+    for (int i = 0; i < numMeshNodes; i++) {
+        meshtastic_NodeInfoLite &n = meshNodes->at(i);
+        forgot |= nodeInfoLiteChannelProven(&n);
+        nodeInfoLiteSetBit(&n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, false);
+    }
+    if (forgot)
+        nodeDatabaseDirty = true;
+    return nodeDatabaseDirty; // also an earlier clear a busy XModem kept off disk
+}
+
 /**
  * Update the node database with a new contact
  */
@@ -4124,7 +4147,7 @@ int NodeDB::onReboot(void *)
 
 /** Update user info and channel for this node based on received user data
  */
-bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned)
+bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned, bool pkiEncrypted)
 {
     // Checked before getOrCreateMeshNode so a refusal cannot evict.
     if (refusesUnsignedIdentity(nodeId, channelIndex, xeddsaSigned)) {
@@ -4182,6 +4205,8 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
     // Always ensure user.id is derived from nodeId, regardless of what was received
     snprintf(p.id, sizeof(p.id), "!%08x", nodeId);
 
+    // Only channel-encrypted traffic proves the channel we reach this node on; never learn our own.
+    const bool learnChannel = nodeId != getNodeNum() && !pkiEncrypted;
     meshtastic_NodeInfoLite before = *info;
     TypeConversions::CopyUserToNodeInfoLite(info, p);
     bool changed =
@@ -4189,13 +4214,16 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
         (memcmp(before.short_name, info->short_name, sizeof(info->short_name)) != 0) || (before.hw_model != info->hw_model) ||
         (before.role != info->role) || (before.public_key.size != info->public_key.size) ||
         (info->public_key.size > 0 && memcmp(before.public_key.bytes, info->public_key.bytes, info->public_key.size) != 0) ||
-        (before.bitfield != info->bitfield) || (info->channel != channelIndex);
+        (before.bitfield != info->bitfield) ||
+        (learnChannel && (info->channel != channelIndex || !nodeInfoLiteChannelProven(info)));
 
     if (info->public_key.size == 32) {
         printBytes("Saved Pubkey: ", info->public_key.bytes, 32);
     }
-    if (nodeId != getNodeNum())
-        info->channel = channelIndex; // Set channel we need to use to reach this node (but don't set our own channel)
+    if (learnChannel) {
+        info->channel = channelIndex; // Set channel we need to use to reach this node
+        nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
+    }
     LOG_DEBUG("Update changed=%d user %s/%s, id=0x%08x, channel=%d", changed, info->long_name, info->short_name, nodeId,
               info->channel);
 
