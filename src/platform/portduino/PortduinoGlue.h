@@ -354,6 +354,7 @@ extern struct portduino_config_struct {
     int webserverport = -1;
     int webserver_http_port = -1;
     bool webserver_http_bind_all = false;
+    std::string webserver_hostname = ""; // a name the web API answers to besides this host's own, e.g. a reverse proxy's
 
     // Bluetooth (BLE peripheral via BlueZ; Linux only, and only when built with
     // sdbus-c++)
@@ -796,6 +797,8 @@ extern struct portduino_config_struct {
                 out << YAML::Key << "HTTPPort" << YAML::Value << webserver_http_port;
             if (webserver_http_bind_all)
                 out << YAML::Key << "HTTPBindAll" << YAML::Value << true;
+            if (webserver_hostname != "")
+                out << YAML::Key << "Hostname" << YAML::Value << webserver_hostname;
             out << YAML::EndMap; // Webserver
         }
 

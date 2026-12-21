@@ -271,6 +271,7 @@ Webserver:
 #  Port: 9443 # Port for Webserver & Webservices
 #  HTTPPort: 9080 # Also serve them without TLS on this port, plain HTTP and WebSocket. Off unless set; needs Port
 #  HTTPBindAll: false # HTTPPort listens on loopback only; true opens it, unencrypted, to every interface
+#  Hostname: mesh.example.org # Answer browsers that use this name too (e.g. behind a reverse proxy); IPs and this host's own name always work
 #  RootPath: /usr/share/meshtasticd/web # Root Dir of WebServer
 #  SSLKey: /etc/meshtasticd/ssl/private_key.pem # Path to SSL Key, generated if not present
 #  SSLCert: /etc/meshtasticd/ssl/certificate.pem # Path to SSL Certificate, generated if not present
