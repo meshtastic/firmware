@@ -488,37 +488,6 @@ static void test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead()
     TEST_ASSERT_FALSE(channels.isAEADEnabled(0));
 }
 
-// Channels::ensurePrimary() on a licensed node, reached through AdminModule::handleSetChannel(). handleSetChannel()
-// strips keys with ensureLicensedOperation() before onConfigChanged() restores the default primary, so a restore
-// that writes the default PSK index leaves a ham node encrypting on the primary and on every keyless secondary,
-// which borrows the primary's key in getKey(), until loadFromDisk() strips it at the next boot (#12771).
-static void test_handleSetChannel_licensedNoPrimaryRestoresAPlaintextDefault()
-{
-    owner = meshtastic_User_init_zero;
-    owner.is_licensed = true;
-    channels.initDefaults();
-    channels.ensureLicensedOperation();
-    channels.onConfigChanged();
-    meshtastic_Channel secondary = meshtastic_Channel_init_zero;
-    secondary.index = 1;
-    secondary.role = meshtastic_Channel_Role_SECONDARY;
-    secondary.has_settings = true;
-    strncpy(secondary.settings.name, "keyless", sizeof(secondary.settings.name));
-    channels.setChannel(secondary);
-    testAdmin->deferSaves();
-
-    meshtastic_Channel disabled = meshtastic_Channel_init_zero;
-    disabled.index = 0;
-    disabled.role = meshtastic_Channel_Role_DISABLED;
-    testAdmin->handleSetChannel(disabled);
-
-    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
-    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channels.getByIndex(0).role);
-    TEST_ASSERT_EQUAL(0, channels.getByIndex(0).settings.psk.size);
-    TEST_ASSERT_EQUAL(0, channels.getKey(0).length);
-    TEST_ASSERT_EQUAL(0, channels.getKey(1).length);
-}
-
 static void test_clampConfigLora_customBwTooWideClampedToDefaultBw()
 {
     // EU_868 span is 250kHz. A 500kHz custom BW should be clamped to default preset BW.
@@ -927,6 +896,37 @@ static void test_handleSetOwner_persistsLicensedChannelSanitation()
     channelFile = reloaded;
     assertLicensedChannelsSanitized();
     TEST_ASSERT_FALSE_MESSAGE(channels.ensureLicensedOperation(), "sanitized reload must not trigger another persistence write");
+}
+
+// Channels::ensurePrimary() on a licensed node, reached through AdminModule::handleSetChannel(). handleSetChannel()
+// strips keys with ensureLicensedOperation() before onConfigChanged() restores the default primary, so a restore
+// that writes the default PSK index leaves a ham node encrypting on the primary and on every keyless secondary,
+// which borrows the primary's key in getKey(), until loadFromDisk() strips it at the next boot (#12771).
+static void test_handleSetChannel_licensedNoPrimaryRestoresAPlaintextDefault()
+{
+    owner = meshtastic_User_init_zero;
+    owner.is_licensed = true;
+    channels.initDefaults();
+    channels.ensureLicensedOperation();
+    channels.onConfigChanged();
+    meshtastic_Channel secondary = meshtastic_Channel_init_zero;
+    secondary.index = 1;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    secondary.has_settings = true;
+    strncpy(secondary.settings.name, "keyless", sizeof(secondary.settings.name));
+    channels.setChannel(secondary);
+    testAdmin->deferSaves();
+
+    meshtastic_Channel disabled = meshtastic_Channel_init_zero;
+    disabled.index = 0;
+    disabled.role = meshtastic_Channel_Role_DISABLED;
+    testAdmin->handleSetChannel(disabled);
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channels.getByIndex(0).role);
+    TEST_ASSERT_EQUAL(0, channels.getByIndex(0).settings.psk.size);
+    TEST_ASSERT_EQUAL(0, channels.getKey(0).length);
+    TEST_ASSERT_EQUAL(0, channels.getKey(1).length);
 }
 
 // -----------------------------------------------------------------------
@@ -3000,6 +3000,7 @@ void setup()
 
     // getRegion()
     RUN_TEST(test_handleSetOwner_persistsLicensedChannelSanitation);
+    RUN_TEST(test_handleSetChannel_licensedNoPrimaryRestoresAPlaintextDefault);
     RUN_TEST(test_handleSetHamMode_appendsLongNameToCallSign);
     RUN_TEST(test_handleSetHamMode_widestPairSurvivesTheLongNameCap);
     RUN_TEST(test_handleSetHamMode_omittedLongNameKeepsCallSignAlone);
@@ -3056,7 +3057,6 @@ void setup()
     RUN_TEST(test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault);
     RUN_TEST(test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone);
     RUN_TEST(test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead);
-    RUN_TEST(test_handleSetChannel_licensedNoPrimaryRestoresAPlaintextDefault);
     RUN_TEST(test_clampConfigLora_customBwTooWideClampedToDefaultBw);
     RUN_TEST(test_clampConfigLora_customBwValidLeftUnchanged);
     RUN_TEST(test_clampConfigLora_bogusPresetOnUnsetClampedToLongFast);
