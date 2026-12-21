@@ -100,7 +100,7 @@ const std::map<std::string, std::set<std::string>> &fixedSchema()
         {"SerialModule", {"Path"}},
         {"I2C", {"I2CDevice"}},
         {"Logging", {"LogLevel", "TraceFile", "JSONFile", "JSONFileRotate", "JSONFilter", "AsciiLogs"}},
-        {"Webserver", {"Port", "HTTPPort", "HTTPBindAll", "RootPath", "SSLCert", "SSLKey"}},
+        {"Webserver", {"Port", "HTTPPort", "HTTPBindAll", "Hostname", "RootPath", "SSLCert", "SSLKey"}},
         {"Bluetooth", {"Enabled", "AdapterId"}},
         {"HostMetrics", {"ReportInterval", "Channel", "UserStringCommand"}},
         // A list, not a mapping: these are the keys of each entry. See checkCommandSensors().
@@ -677,6 +677,7 @@ const std::map<std::string, ValueSpec> &fixedValueSpecs()
         {"Webserver.Port", {kInt, false}},
         {"Webserver.HTTPPort", {kInt, false}},
         {"Webserver.HTTPBindAll", {kBool, false}},
+        {"Webserver.Hostname", {kString, false}},
         {"Webserver.RootPath", {kString, false}},
         {"Webserver.SSLCert", {kString, false}},
         {"Webserver.SSLKey", {kString, false}},
