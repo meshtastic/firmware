@@ -935,7 +935,7 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
         //Updated for new CWmin and CWmax.  Changes rebroadcast time slots from 0-5/0-15 to 0-7/8-15.  This reduces collision as minimum rebroadcast slots is now 8 instead of 6.
         //It also removes closer routers from the crowded early rebroadcast slots which further reduces collision.  It creates stronger rebroadcast probability ratios for nodes further away.
         delay = random(2 * CWsize, + 2 * (CWsize + CWmax)) * slotTimeMsec;
-        LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
+        LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
         delay = ((4 * CWmax) + random(CWsize * RebroadcastBracket, (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0))) * slotTimeMsec;
