@@ -7,9 +7,11 @@
 #include "target_specific.h"
 
 #include "ConfigCheck.h"
+#include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include "SHA256.h"
 #include "UptimeClock.h"
+#include "WisBlockConfig.h"
 #include "api/ServerAPI.h"
 #include "mesh/Throttle.h"
 #include "meshUtils.h"
@@ -39,6 +41,7 @@
 #endif
 #if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
 // execCommand(): spawn a shell with a deadline and kill its process group on timeout.
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -70,6 +73,7 @@ extern LinuxBluetooth *linuxBluetooth; // defined in main.cpp
 // Defined in WindowsMacAddr.cpp, which keeps <iphlpapi.h> out of this TU: it
 // pulls in RPC/OLE headers that collide with the Arduino API.
 bool portduinoWindowsPrimaryMac(uint8_t *dmac);
+#include "windows/DataDirSecurity.h"
 #include "windows/WindowsService.h"
 #endif
 
@@ -241,6 +245,7 @@ bool checkConfigPort = true;
 #define OPT_CONFIG_CHECK 1001
 #ifdef _WIN32
 #define OPT_SERVICE 1002
+#define OPT_SECURE_DATA_DIR 1003
 #endif
 
 static error_t parse_opt(int key, char *arg, struct argp_state *state)
@@ -276,6 +281,8 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state)
     case OPT_SERVICE:
         windowsServiceInit();
         break;
+    case OPT_SECURE_DATA_DIR:
+        exit(windowsSecureDataDir(arg) ? EXIT_SUCCESS : EXIT_FAILURE);
 #endif
     case ARGP_KEY_ARG:
         return 0;
@@ -335,6 +342,8 @@ void portduinoCustomInit()
         {"check", OPT_CONFIG_CHECK, 0, 0, "Check the configuration for problems, print a report, and exit"},
 #ifdef _WIN32
         {"service", OPT_SERVICE, 0, 0, "Run as a Windows service"},
+        {"secure-data-dir", OPT_SECURE_DATA_DIR, "PATH", 0,
+         "Restrict a trusted data directory to SYSTEM and Administrators, and exit"},
 #endif
         {0}};
     static void *childArguments;
@@ -474,6 +483,48 @@ std::string cleanupNameForAutoconf(std::string name)
  * use portduino specific init code (such as gpioBind) to setup portduino on their host machine,
  * before running 'arduino' code.
  */
+#ifndef ARCH_PORTDUINO_WASM
+static void refusePeripheralConflicts()
+{
+    const std::vector<std::string> problems = peripheralProblems();
+    for (const auto &problem : problems)
+        std::cout << "Config: ERROR " << problem << std::endl;
+    if (!problems.empty())
+        exit(EXIT_FAILURE);
+}
+#endif
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+// Atomic, not volatile: the kernel may run the handler on any thread while the main loop reads the flag.
+static std::atomic<bool> terminationRequested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "a signal handler may only touch lock-free atomics");
+static bool terminationTaken = false; // main loop only
+
+// Signal context: only set the flag. Repeats are ignored: systemd signals the unit's main PID and its cgroup, so one
+// stop can deliver two SIGTERMs. A hung shutdown is left to systemd's SIGKILL after TimeoutStopSec.
+static void onTerminationSignal(int)
+{
+    terminationRequested.store(true);
+}
+
+void installTerminationHandler()
+{
+    struct sigaction sa = {};
+    sa.sa_handler = onTerminationSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART; // blocking reads in other threads resume rather than fail with EINTR
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
+bool takeTerminationRequest()
+{
+    if (!terminationRequested.load() || terminationTaken)
+        return false;
+    terminationTaken = true;
+    return true;
+}
+#endif
+
 void portduinoSetup()
 {
     int max_GPIO = 0;
@@ -485,6 +536,10 @@ void portduinoSetup()
 
     // We do this super early so that we can log from the rest of the init code
     concurrency::hasBeenSetup = true;
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+    installTerminationHandler();
+#endif
     consoleInit();
 
 #ifdef ARCH_PORTDUINO_WASM
@@ -521,6 +576,7 @@ void portduinoSetup()
             std::cout << "Unable to use local config.yaml as config file" << std::endl;
             exit(EXIT_FAILURE);
         }
+#ifndef _WIN32 // there it would be C:\etc, which any user can create
     } else if (access("/etc/meshtasticd/config.yaml", R_OK) == 0) {
         if (loadConfig("/etc/meshtasticd/config.yaml")) {
             if (!yamlOnly && !configCheck)
@@ -529,6 +585,7 @@ void portduinoSetup()
             std::cout << "Unable to use /etc/meshtasticd/config.yaml as config file" << std::endl;
             exit(EXIT_FAILURE);
         }
+#endif
     } else {
         if (!yamlOnly && !configCheck)
             std::cout << "No 'config.yaml' found..." << std::endl;
@@ -560,6 +617,13 @@ void portduinoSetup()
         }
     }
 
+#ifndef ARCH_PORTDUINO_WASM
+    if (!wisblockResolve() && !configCheck)
+        exit(EXIT_FAILURE);
+    if (!configCheck && !portduino_config.force_simradio && portduino_config.lora_module != use_autoconf)
+        refusePeripheralConflicts();
+#endif
+
     // Applied after every config source: ConfigDirectory entries can set Lora.Module
     // too, and -s must win over all of them, including in --check / --output-yaml.
     if (portduino_config.force_simradio) {
@@ -590,6 +654,7 @@ void portduinoSetup()
 
     // If LoRa `Module: auto` (default in config.yaml),
     // attempt to auto config based on Product Strings
+    const bool radioFromProductFile = portduino_config.lora_module == use_autoconf;
     if (portduino_config.lora_module == use_autoconf) {
         bool found_hat = false;
         bool found_rak_eeprom = false;
@@ -878,6 +943,11 @@ void portduinoSetup()
     HardwareRNG::seed(seed);
     randomSeed(seed);
 
+#ifndef ARCH_PORTDUINO_WASM
+    if (radioFromProductFile)
+        refusePeripheralConflicts();
+#endif
+
     std::string defaultGpioChipName = gpioChipName + std::to_string(portduino_config.lora_default_gpiochip);
 
     std::set<int> used_pins;
@@ -893,6 +963,13 @@ void portduinoSetup()
             max_GPIO = i.pin;
         }
     }
+#ifndef ARCH_PORTDUINO_WASM
+    for (const auto *i : peripheralPins()) {
+        if (i->pin > max_GPIO) {
+            max_GPIO = i->pin;
+        }
+    }
+#endif
 
     gpioInit(max_GPIO + 1); // Done here so we can inform Portduino how many GPIOs we need.
 
@@ -938,6 +1015,15 @@ void portduinoSetup()
             }
         }
     }
+#ifndef ARCH_PORTDUINO_WASM
+    for (const auto *i : peripheralPins()) {
+        if (initGPIOPin(i->pin, gpioChipName + std::to_string(i->gpiochip), i->line) != ERRNO_OK) {
+            printf("Error setting %s.%s (line %d). It may not exist, or may already be in use.\n", i->config_section.c_str(),
+                   i->config_name.c_str(), i->line);
+            exit(EXIT_FAILURE);
+        }
+    }
+#endif
 
     // In one test, this dance seemed necessary to trigger the pin to detect properly.
     if (portduino_config.lora_pa_detect_pin.enabled && portduino_config.lora_module != use_transparent) {
@@ -1058,6 +1144,18 @@ bool loadConfig(const char *configPath)
     YAML::Node yamlConfig;
     try {
         yamlConfig = YAML::LoadFile(configPath);
+    } catch (YAML::Exception &e) {
+        if (!configCheck)
+            std::cout << "*** Exception " << e.what() << std::endl;
+        return false;
+    }
+    wisblockNoteFile(yamlConfig, configPath);
+    return applyConfig(yamlConfig);
+}
+
+bool applyConfig(YAML::Node yamlConfig)
+{
+    try {
         if (yamlConfig["Logging"]) {
             if (yamlConfig["Logging"]["LogLevel"].as<std::string>("info") == "trace") {
                 portduino_config.logoutputlevel = level_trace;
@@ -1327,6 +1425,7 @@ bool loadConfig(const char *configPath)
         if (yamlConfig["I2C"]) {
             portduino_config.i2cdev = yamlConfig["I2C"]["I2CDevice"].as<std::string>("");
         }
+        peripheralsRead(yamlConfig);
         if (yamlConfig["Display"]) {
 
             for (const auto &screen_name : portduino_config.screen_names) {
@@ -1513,9 +1612,9 @@ bool loadConfig(const char *configPath)
             portduino_config.webserver_root_path =
                 (yamlConfig["Webserver"]["RootPath"]).as<std::string>("/usr/share/meshtasticd/web");
             portduino_config.webserver_ssl_key_path =
-                (yamlConfig["Webserver"]["SSLKey"]).as<std::string>("/etc/meshtasticd/ssl/private_key.pem");
+                hostConfigPath((yamlConfig["Webserver"]["SSLKey"]).as<std::string>("/etc/meshtasticd/ssl/private_key.pem"));
             portduino_config.webserver_ssl_cert_path =
-                (yamlConfig["Webserver"]["SSLCert"]).as<std::string>("/etc/meshtasticd/ssl/certificate.pem");
+                hostConfigPath((yamlConfig["Webserver"]["SSLCert"]).as<std::string>("/etc/meshtasticd/ssl/certificate.pem"));
         }
 
         if (yamlConfig["Bluetooth"]) {
@@ -1636,9 +1735,9 @@ bool loadConfig(const char *configPath)
         if (yamlConfig["General"]) {
             portduino_config.MaxNodes = (yamlConfig["General"]["MaxNodes"]).as<int>(200);
             portduino_config.maxtophone = (yamlConfig["General"]["MaxMessageQueue"]).as<int>(100);
-            portduino_config.config_directory = (yamlConfig["General"]["ConfigDirectory"]).as<std::string>("");
+            portduino_config.config_directory = hostConfigPath((yamlConfig["General"]["ConfigDirectory"]).as<std::string>(""));
             portduino_config.available_directory =
-                (yamlConfig["General"]["AvailableDirectory"]).as<std::string>("/etc/meshtasticd/available.d/");
+                hostConfigPath((yamlConfig["General"]["AvailableDirectory"]).as<std::string>("/etc/meshtasticd/available.d/"));
             if ((yamlConfig["General"]["MACAddress"]).as<std::string>("") != "" &&
                 (yamlConfig["General"]["MACAddressSource"]).as<std::string>("") != "") {
                 // --check reports this as a finding against the file it came from, so

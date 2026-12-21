@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -18,6 +19,20 @@
 // YAML below (emit_yaml / loadConfig / readGPIOFromYaml) is likewise guarded.
 #include "yaml-cpp/yaml.h"
 #endif
+
+// On Windows /etc resolves to C:\etc, which any user can create, so the Linux config root maps to
+// the ProgramData directory that the MSI locks down.
+inline std::string hostConfigPath(const std::string &path)
+{
+#ifdef _WIN32
+    const std::string linuxRoot = "/etc/meshtasticd/";
+    if (path.rfind(linuxRoot, 0) == 0) {
+        const char *programData = std::getenv("ProgramData");
+        return std::string(programData ? programData : "C:\\ProgramData") + "\\Meshtastic\\" + path.substr(linuxRoot.size());
+    }
+#endif
+    return path;
+}
 
 extern struct portduino_status_struct {
     bool LoRa_in_error = false;
@@ -128,6 +143,9 @@ extern std::ofstream JSONFile;
 extern std::unique_ptr<Ch341Hal> ch341Hal;
 int initGPIOPin(int pinNum, const std::string &gpioChipname, int line);
 bool loadConfig(const char *configPath);
+#ifndef ARCH_PORTDUINO_WASM
+bool applyConfig(YAML::Node yamlConfig);
+#endif
 
 // Admin keys past the three that fit config.security are also tried by Router's admin-key decrypt
 // fallback, so the list is capped to keep that per-packet cost bounded.
@@ -143,8 +161,16 @@ bool MAC_from_string(std::string mac_str, uint8_t *dmac);
 int spiHostFromDevicePath(const std::string &devicePath);
 #ifndef ARCH_PORTDUINO_WASM
 void readGPIOFromYaml(YAML::Node sourceNode, pinMapping &destPin, int pinDefault = RADIOLIB_NC);
+void peripheralsEmit(YAML::Emitter &out);
 // A node number written as `0xea618fb4`, `!a28e145b`, or decimal. Shared by loadConfig and --check.
 bool nodeNumberFromYaml(const YAML::Node &node, uint32_t &out);
+#endif
+
+#if !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+/// Route SIGTERM (systemctl stop) into the normal shutdown path; a second SIGTERM kills outright.
+void installTerminationHandler();
+/// True once, on the first poll after a SIGTERM arrived.
+bool takeTerminationRequest();
 #endif
 // A command that outlives its limit is killed, along with anything it started, so a hung script
 // stalls the main loop for at most this long.
@@ -323,8 +349,8 @@ extern struct portduino_config_struct {
 
     // Webserver
     std::string webserver_root_path = "";
-    std::string webserver_ssl_key_path = "/etc/meshtasticd/ssl/private_key.pem";
-    std::string webserver_ssl_cert_path = "/etc/meshtasticd/ssl/certificate.pem";
+    std::string webserver_ssl_key_path = hostConfigPath("/etc/meshtasticd/ssl/private_key.pem");
+    std::string webserver_ssl_cert_path = hostConfigPath("/etc/meshtasticd/ssl/certificate.pem");
     int webserverport = -1;
     int webserver_http_port = -1;
     bool webserver_http_bind_all = false;
@@ -360,7 +386,7 @@ extern struct portduino_config_struct {
     std::string mac_address_source = "";
     int api_port = -1;
     std::string config_directory = "";
-    std::string available_directory = "/etc/meshtasticd/available.d/";
+    std::string available_directory = hostConfigPath("/etc/meshtasticd/available.d/");
     int maxtophone = 100;
     int MaxNodes = 200;
 
@@ -532,6 +558,8 @@ extern struct portduino_config_struct {
             out << YAML::Key << "I2CDevice" << YAML::Value << i2cdev;
             out << YAML::EndMap; // I2C
         }
+
+        peripheralsEmit(out);
 
         // Display
         if (displayPanel != no_screen) {

@@ -194,10 +194,25 @@ class MeshService
     /// The owner User record just got updated, update our node DB and broadcast the info into the mesh
     void reloadOwner(bool shouldSave = true);
 
-    /// Called when the user wakes up our GUI, normally sends our latest location to the mesh (if we have it), otherwise at least
-    /// sends our nodeinfo
-    /// returns true if we sent a position
-    bool trySendPosition(NodeNum dest, bool wantReplies = false);
+    /// What a user-initiated ping put on the air.
+    enum class PingResult { Position, NodeInfo, NotSent };
+
+    /// Two-line banner text reporting a PingResult.
+    static const char *pingResultBanner(PingResult r)
+    {
+        switch (r) {
+        case PingResult::Position:
+            return "Position\nSent";
+        case PingResult::NodeInfo:
+            return "Node Info\nSent";
+        default:
+            return "Node Info\nNot Sent";
+        }
+    }
+
+    /// User-initiated ping: sends our latest location to the mesh (if we have it), otherwise our nodeinfo.
+    /// NodeInfo is held off only by the 60s interactive floor, not the 30 min periodic one.
+    PingResult trySendPosition(NodeNum dest, bool wantReplies = false);
 
     /// Send a packet into the mesh - note p must have been allocated from packetPool.  We will return it to that pool after
     /// sending. This is the ONLY function you should use for sending messages into the mesh, because it also updates the nodedb
@@ -225,6 +240,13 @@ class MeshService
 
     bool isToPhoneQueueEmpty();
 
+    /// Most packets waiting for the phone that still let a client-only telemetry reading in
+    static constexpr int TOPHONE_TELEMETRY_MAX_QUEUED = 3;
+
+    /// Room for a client-only telemetry reading: modules whose timers line up still get through, and a node with no
+    /// client keeps no more than a few of its own readings queued, leaving the rest for received mesh traffic
+    bool hasToPhoneRoomForTelemetry();
+
     ErrorCode sendQueueStatusToPhone(const meshtastic_QueueStatus &qs, ErrorCode res, uint32_t mesh_packet_id);
 
     /// Seconds since the packet arrived, or SINCE_UNKNOWN if it carries no trustworthy rx_time.
@@ -243,6 +265,7 @@ class MeshService
     /// Transparent mode: queue a client frame on the radio verbatim and report the result to the client.
     void handleTransparentToRadio(const meshtastic_MeshPacket &p);
     friend class RoutingModule;
+    friend class AdminModule; // delivers remote admin to the client in RoutingModule's place
 #ifdef PIO_UNIT_TESTING
     friend class MeshServicePhoneDeliveryTest;
 #endif

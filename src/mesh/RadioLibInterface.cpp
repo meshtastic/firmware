@@ -370,7 +370,16 @@ bool RadioLibInterface::isSending()
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
 bool RadioLibInterface::cancelSending(NodeNum from, PacketId id)
 {
-    auto p = txQueue.remove(from, id);
+    return releaseCancelled(txQueue.remove(from, id), id);
+}
+
+bool RadioLibInterface::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
+}
+
+bool RadioLibInterface::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
+{
     if (p) {
         RadioTxHooks::packetReleased(this, p);
         packetPool.release(p); // free the packet we just removed
