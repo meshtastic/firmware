@@ -629,6 +629,8 @@ int CannedMessageModule::handleInputEvent(const InputEvent *event)
             notifyObservers(&e);
             return 1;
         }
+        if (event->inputEvent == INPUT_BROKER_ANYKEY && event->kbchar == ' ')
+            return 0;
         // Printable char (ASCII) opens free text compose
         if (event->kbchar >= 32 && event->kbchar <= 126) {
             applyComposeContextFromCurrentThread(dest, channel);

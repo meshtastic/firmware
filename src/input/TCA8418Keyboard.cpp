@@ -221,7 +221,7 @@ void TCA8418Keyboard::released()
     Key long_press_key = getLongPressKey(last_key, is_char_input_allowed);
 
     if (is_char_input_allowed) {
-        if (tap_interval < _TCA8418_MULTI_TAP_THRESHOLD && should_backspace &&
+        if (held_interval <= _TCA8418_LONG_PRESS_THRESHOLD && tap_interval < _TCA8418_MULTI_TAP_THRESHOLD && should_backspace &&
             TCA8418TapMap[last_key][(char_idx % TCA8418TapMod[last_key])] != Key::BSP) {
             queueEvent(BSP);
         }
