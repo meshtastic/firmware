@@ -11,6 +11,7 @@
 #include "modules/TrafficManagementModule.h"
 #endif
 #include "NodeDB.h"
+#include "modules/RepeatScalingModule.h"
 
 #if USERPREFS_EVENT_MODE
 static void capEventRelayHops(meshtastic_MeshPacket *packet)
@@ -69,6 +70,9 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     capEventRelayHops(relay);
 #endif
     relay->relay_node = nodeDB->getLastByteOfNodeNum(getNodeNum());
+    // A frame we cannot read gets no per-hop retry here, so it goes on as a flood, not along a route.
+    // Left naming us, next_hop would make every relay after this one refuse it.
+    relay->next_hop = NO_NEXT_HOP_PREFERENCE;
     // The interface declines some packets (NODENUM_BROADCAST_NO_LORA) with ERRNO_SHOULD_RELEASE,
     // which leaves the copy ours to free. Dropping it here would leak a pool slot per opaque frame.
     ErrorCode res = Router::send(relay);
@@ -156,6 +160,7 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
             LOG_INFO("Fallback to flooding from relay_node=0x%x", p->relay_node);
             // Check if it's still in the Tx queue, if not, we have to relay it again
             if (!findInTxQueue(p->from, p->id)) {
+                ReceivedFrameScope frame(*this, p, true); // reprocessPacket() decodes p in place
                 if (reprocessPacket(p))
                     perhapsRebroadcast(p);
             }
@@ -164,9 +169,11 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
             // If repeated and not in Tx queue anymore, try relaying again, or if we are the destination, send the ACK again
             if (isRepeated) {
                 if (!findInTxQueue(p->from, p->id)) {
+                    ReceivedFrameScope frame(*this, p, true); // reprocessPacket() decodes p in place
                     if (reprocessPacket(p) && !isBlockedEventCoordinatePacket(p) && !perhapsRebroadcast(p) && isToUs(p) &&
                         p->want_ack) {
-                        sendAckNak(meshtastic_Routing_Error_NONE, getFrom(p), p->id, p->channel, 0);
+                        // A duplicate gets the answer the original got: the NAK if we refused it, else the ACK
+                        sendAckNak(refusalFor(getFrom(p), p->id), getFrom(p), p->id, p->channel, 0);
                     }
                 }
             } else if (!weWereNextHop) {
@@ -183,8 +190,8 @@ void NextHopRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtast
 {
     NodeNum ourNodeNum = getNodeNum();
     uint8_t ourRelayID = nodeDB->getLastByteOfNodeNum(ourNodeNum);
-    bool isAckorReply = (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) &&
-                        (p->decoded.request_id != 0 || p->decoded.reply_id != 0);
+    // Only request_id names the packet being answered; reply_id is chat threading
+    bool isAckorReply = (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) && p->decoded.request_id != 0;
     if (isAckorReply) {
         // Update next-hop for the original transmitter of this successful transmission to the relay node, but ONLY if "from"
         // is not 0 (means implicit ACK) and original packet was also relayed by this node, or we sent it directly to the
@@ -226,11 +233,8 @@ void NextHopRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtast
                 }
             }
         }
-        if (!isToUs(p)) {
-            Router::cancelSending(p->to, p->decoded.request_id); // cancel rebroadcast for this DM
-            // stop retransmission for the original packet
-            stopRetransmission(p->to, p->decoded.request_id); // for original packet, from = to and id = request_id
-        }
+        if (!isToUs(p))
+            cancelRelayAnsweredBy(p);
     }
 
     perhapsRebroadcast(p);
@@ -274,6 +278,7 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                     meshtastic_MeshPacket *tosend = packetPool.allocCopy(*p); // keep a copy because we will be sending it
                     if (!tosend)
                         return true;
+                    useReceivedPayload(tosend); // forward the ciphertext as received, without re-encoding it
                     LOG_INFO("Rebroadcast msg from %x", p->relay_node);
 
                     // If exhausting hops, force hop_limit = 0 regardless of other logic
@@ -294,6 +299,9 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                         (p->next_hop == NO_NEXT_HOP_PREFERENCE) ? FloodingRouter::send(tosend) : NextHopRouter::send(tosend);
                     if (res == ERRNO_SHOULD_RELEASE)
                         packetPool.release(tosend);
+                    // Duplicates arrive encrypted; keep the portnum, but only for a copy the queue took
+                    else if (res == ERRNO_OK && repeatScalingModule)
+                        repeatScalingModule->noteScheduled(p);
 
                     return true;
                 }
@@ -329,6 +337,12 @@ std::optional<uint8_t> NextHopRouter::getNextHop(NodeNum to, uint8_t relay_node)
             LOG_INFO("Next hop 0x%x for 0x%08x stale (age/fails); flood and clear", node->next_hop, to);
             node->next_hop = NO_NEXT_HOP_PREFERENCE; // clear persisted route
             clearRouteHealth(to);                    // clear RAM health
+#if HAS_TRAFFIC_MANAGEMENT
+            // The TMM cache mirrors this hop. Left there, the fallback below would hand it straight
+            // back on the next lookup, with no health record left to age it.
+            if (trafficManagementModule)
+                trafficManagementModule->clearNextHop(to);
+#endif
             return std::nullopt;
         }
 
@@ -393,6 +407,25 @@ bool NextHopRouter::stopRetransmission(NodeNum from, PacketId id)
 {
     auto key = GlobalPacketId(from, id);
     return stopRetransmission(key);
+}
+
+void NextHopRouter::cancelRelayAnsweredBy(const meshtastic_MeshPacket *reply)
+{
+    // Unauthenticated: a relay cannot check Routing.ack_proof (see AckProof.h), so anyone holding the channel key can
+    // forge this. Requiring the original's recipient as sender holds a forgery to what a genuine reply could do.
+    const NodeNum origFrom = reply->to, answeredBy = reply->from;
+    const PacketId origId = reply->decoded.request_id;
+    if (answeredBy == 0 || isBroadcast(answeredBy))
+        return;
+
+    PendingPacket *retry = findPendingPacket(origFrom, origId);
+    if (retry && retry->packet->to == answeredBy)
+        stopRetransmission(origFrom, origId);
+
+    if (iface && iface->cancelSendingTo(origFrom, origId, answeredBy)) {
+        LOG_DEBUG("Rxd an ACK/reply not for me, cancel rebroadcast of 0x%08x", origId);
+        removeRelayer(nodeDB->getLastByteOfNodeNum(getNodeNum()), origId, origFrom);
+    }
 }
 
 bool NextHopRouter::roleAllowsCancelingFromTxQueue(const meshtastic_MeshPacket *p)
@@ -470,7 +503,11 @@ int32_t NextHopRouter::doRetransmissions()
         // Judged against the snapshot above, so one pass sees one instant and the 49.7 day wrap
         // can't stall retransmission.
         if (Throttle::deadlinePassedAt(now, p.nextTxMsec)) {
-            if (p.numRetransmissions == 0) {
+            if (iface && iface->findInTxQueue(getFrom(p.packet), p.packet->id)) {
+                // Previous attempt is still waiting in the radio TX queue; defer retry timer
+                // without enqueuing a duplicate copy, burning a retry attempt, or penalizing route health.
+                setNextTx(&p);
+            } else if (p.numRetransmissions == 0) {
                 if (isFromUs(p.packet)) {
                     LOG_DEBUG("Reliable send failed, return nak fr=0x%08x,to=0x%08x,id=0x%08x", p.packet->from, p.packet->to,
                               p.packet->id);

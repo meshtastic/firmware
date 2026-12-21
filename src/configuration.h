@@ -107,6 +107,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MESHTASTIC_ENABLE_FRAME_INJECTION 0
 #endif
 
+// Answer a unicast NodeInfo request aimed at another node from our local cache, replying with the
+// sender spoofed as that node. Off by default; enable per-build with
+// -D MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE=1. Unit-test builds opt in so the suite keeps
+// covering the path (mirrors TMM_HAS_NODEINFO_CACHE's PIO_UNIT_TESTING opt-in).
+#ifndef MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
+#ifdef PIO_UNIT_TESTING
+#define MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE 1
+#else
+#define MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE 0
+#endif
+#endif
+
 /// Convert a preprocessor name into a quoted string
 #define xstr(s) ystr(s)
 #define ystr(s) #s
@@ -306,6 +318,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MAX30102_ADDR 0x57
 #define SCD4X_ADDR 0x62
 #define CW2015_ADDR 0x62
+#define CW2217_ADDR 0x64
 #define MLX90614_ADDR_DEF 0x5A
 #define CGRADSENS_ADDR 0x66
 #define LTR390UV_ADDR 0x53
@@ -314,6 +327,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define BQ27220_ADDR 0x55 // same address as TDECK_KB
 #define BQ25896_ADDR 0x6B
 #define LTR553ALS_ADDR 0x23
+#define SGP40_ADDR 0x59 // also the SGP41; the driver tells them apart
 #define SEN5X_ADDR 0x69
 #define SEN6X_ADDR 0x6B // same as QMI8658_ADDR and BQ25896_ADDR
 #define SCD30_ADDR 0x61
@@ -348,6 +362,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define ICM20948_ADDR_ALT 0x68
 #define BHI260AP_ADDR 0x28
 #define BMM150_ADDR 0x13
+#define BMM350_ADDR 0x15
 #define DA217_ADDR 0x26
 #define BMI270_ADDR 0x68
 #define BMI270_ADDR_ALT 0x69
@@ -424,7 +439,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef GPS_BAUDRATE
 #define GPS_BAUDRATE 9600
 #define GPS_BAUDRATE_FIXED 0
-#else
+#elif !defined(GPS_BAUDRATE_FIXED)
 #define GPS_BAUDRATE_FIXED 1
 #endif
 
@@ -475,6 +490,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 #ifndef HAS_TFT
 #define HAS_TFT 0
+#endif
+// A TFT whose picture follows the device as it's turned, from the accelerometer (TFTDisplay::setQuarterTurns)
+#ifndef HAS_SCREEN_AUTO_ROTATE
+#define HAS_SCREEN_AUTO_ROTATE 0
 #endif
 // Opt-in: build the BaseUI games frame (Snake). Off by default; enable per build/variant with
 // -DBASEUI_HAS_GAMES=1 (requires HAS_SCREEN and a non-color BaseUI display).
@@ -646,6 +665,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define HAS_SCREEN 0
 #endif
 
+// Motion sensors are I2C-only (no SPI drivers) and unsupported on STM32WL
+#if MESHTASTIC_EXCLUDE_I2C || defined(ARCH_STM32WL)
+#undef MESHTASTIC_EXCLUDE_ACCELEROMETER
+#define MESHTASTIC_EXCLUDE_ACCELEROMETER 1
+#undef MESHTASTIC_EXCLUDE_MAGNETOMETER
+#define MESHTASTIC_EXCLUDE_MAGNETOMETER 1
+#endif
+
 // -----------------------------------------------------------------------------
 // Motion sensor wake
 // -----------------------------------------------------------------------------
@@ -671,6 +698,20 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MOTION_WAKE_INT_PIN QMA_6100P_INT_PIN
 #define MOTION_WAKE_INT_ACTIVE_HIGH 0
 #endif
+#endif
+
+// Display mirroring to local clients (FromRadio.display_frame).
+#if HAS_SCREEN && !(MESHTASTIC_EXCLUDE_SCREEN_MIRROR)
+#define HAS_SCREEN_MIRROR 1
+#else
+#define HAS_SCREEN_MIRROR 0
+#endif
+
+// MUI streams RGB565 dirty rects and needs a device-ui carrying DisplayMirror, so it is opt-in.
+#if HAS_SCREEN_MIRROR && HAS_TFT && defined(MESHTASTIC_MUI_MIRROR)
+#define HAS_MUI_MIRROR 1
+#else
+#define HAS_MUI_MIRROR 0
 #endif
 
 #ifndef USE_ETHERNET_DEFAULT

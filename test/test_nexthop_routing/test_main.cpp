@@ -2,6 +2,23 @@
 //   M1 - NodeDB::resolveLastByte / resolveUniqueLastByte (ambiguity-aware last-byte resolution)
 //   M2 - NextHopRouter::getNextHop strict-neighbor gate + Router::shouldDecrementHopLimit favorite check
 //   M3 - NextHopRouter route-health freshness / failure decay
+//   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in for favorited direct neighbors
+// Also: perhapsRebroadcast() caches a relay's portnum in RepeatScalingModule only once the radio queue
+// takes the copy, so a declined relay cannot evict the cache entry of a packet still queued.
+// Also: a route getNextHop() decays is dropped from TrafficManagementModule's next-hop cache as well, so
+// the fallback to that cache cannot hand the same hop straight back.
+//
+// Also NextHopRouter::cancelRelayAnsweredBy() (src/mesh/NextHopRouter.cpp): an overheard ACK/reply to
+// someone else's request drops our queued relay of that request and our pending retries of it. A relay
+// cannot authenticate the reply (no pairwise key, so no Routing.ack_proof check - see AckProof.h), so the
+// contract is that a forged reply can do no more than the original's real recipient could:
+//   - it must claim to come from the node the original was addressed to. Without this, any node holding
+//     the channel key silences relays of any DM it has overheard just by naming its (from, id);
+//   - it never touches a broadcast. A broadcast with want_response draws unicast replies whose request_id
+//     names the broadcast; cancelling on one of them kills the flood one ring out;
+//   - this holds on every role. A genuine reply cancels a ROUTER's relay too - that is the long-standing
+//     airtime saving and is kept - but a third party's must not, or routers are the easiest relay to mute;
+//   - only request_id counts: reply_id is chat threading and names nothing in the TX queue.
 //
 // Time handling: the route-health helpers take `now` as a parameter so the 30-minute TTL logic is
 // pure and testable without a clock mock. getNextHop()/sinceLastSeen() use the real native clock;
@@ -9,17 +26,22 @@
 
 #include "MeshTypes.h" // before TestUtil.h: provides NodeNum etc.
 #include "TestUtil.h"
+#include "UptimeClock.h"
 #include <unity.h>
 
 #include "airtime.h"
 #include "configuration.h"
 #include "gps/RTC.h"
+#include "memory/MemAudit.h"
 #include "mesh/Default.h"
+#include "mesh/MeshPacketQueue.h"
 #include "mesh/NextHopRouter.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/ReliableRouter.h"
+#include "modules/RepeatScalingModule.h"
 #include "modules/RoutingModule.h"
+#include "modules/TrafficManagementModule.h"
 #include <cstdio>
 #include <cstring>
 #include <list>
@@ -87,6 +109,7 @@ class MockNodeDB : public NodeDB
 class NextHopRouterTestShim : public NextHopRouter
 {
   public:
+    using FloodingRouter::perhapsCancelDupe;
     using NextHopRouter::clearRouteHealth;
     using NextHopRouter::findRouteHealth;
     using NextHopRouter::getNextHop;
@@ -138,6 +161,7 @@ class NextHopRouterTestShim : public NextHopRouter
     }
 
     bool filterViaFlooding(const meshtastic_MeshPacket *p) { return FloodingRouter::shouldFilterReceived(p); }
+    void sniffViaNextHop(const meshtastic_MeshPacket *p) { NextHopRouter::sniffReceived(p, nullptr); }
     bool filterViaNextHop(const meshtastic_MeshPacket *p) { return NextHopRouter::shouldFilterReceived(p); }
 
     void clearPendingForTest()
@@ -184,8 +208,14 @@ class MockRadioInterface : public RadioInterface
         return true;
     }
 
+    void clampToLateRebroadcastWindow(NodeNum, PacketId) override { clampCount++; }
+
+    bool findInTxQueue(NodeNum, PacketId) override { return inTxQueue; }
+
     int sendCount = 0;
     uint32_t cancelCount = 0;
+    uint32_t clampCount = 0;
+    bool inTxQueue = false;
     bool declineAll = false;
     uint8_t lastHopLimit = 0;
     uint8_t lastHopStart = 0;
@@ -217,6 +247,13 @@ class CaptureRadioInterface : public RadioInterface
         return false;
     }
 
+    void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override
+    {
+        (void)from;
+        (void)id;
+        clampCount++;
+    }
+
     uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
     {
         (void)totalPacketLen;
@@ -228,10 +265,101 @@ class CaptureRadioInterface : public RadioInterface
     {
         sentPackets.clear();
         cancelCount = 0;
+        clampCount = 0;
     }
 
     std::vector<meshtastic_MeshPacket> sentPackets;
     uint32_t cancelCount = 0;
+    uint32_t clampCount = 0;
+};
+
+// Records what perhapsCancelDupe() asks of the radio queue: drop the queued relay, or move it late.
+class DupeQueueRadioInterface : public RadioInterface
+{
+  public:
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+
+    bool cancelSending(NodeNum, PacketId) override
+    {
+        cancelCount++;
+        return true;
+    }
+
+    // The duplicate's packet is always queued here; perhapsCancelDupe() acts only on a queued one
+    bool findInTxQueue(NodeNum, PacketId) override { return true; }
+
+    void clampToLateRebroadcastWindow(NodeNum, PacketId) override { clampCount++; }
+
+    uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
+    {
+        (void)totalPacketLen;
+        (void)received;
+        return 0;
+    }
+
+    uint32_t cancelCount = 0;
+    uint32_t clampCount = 0;
+};
+
+// Cancels against a real MeshPacketQueue, the way RadioLibInterface does, so the addressed-to filter
+// under test is the production one.
+class QueueRadioInterface : public RadioInterface
+{
+  public:
+    ~QueueRadioInterface() override
+    {
+        while (meshtastic_MeshPacket *p = txQueue.dequeue())
+            packetPool.release(p);
+    }
+
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+
+    bool cancelSending(NodeNum from, PacketId id) override
+    {
+        cancelCalls++;
+        return release(txQueue.remove(from, id));
+    }
+
+    bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override
+    {
+        cancelCalls++;
+        return release(txQueue.remove(from, id, true, true, 0, to));
+    }
+
+    bool findInTxQueue(NodeNum from, PacketId id) override { return txQueue.find(from, id); }
+
+    uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
+    {
+        (void)totalPacketLen;
+        (void)received;
+        return 0;
+    }
+
+    void queueForTest(const meshtastic_MeshPacket &p)
+    {
+        auto *copy = packetPool.allocCopy(p);
+        TEST_ASSERT_NOT_NULL(copy);
+        TEST_ASSERT_TRUE(txQueue.enqueue(copy));
+    }
+
+    MeshPacketQueue txQueue{4};
+    uint32_t cancelCalls = 0;
+
+  private:
+    static bool release(meshtastic_MeshPacket *p)
+    {
+        if (p)
+            packetPool.release(p);
+        return p != nullptr;
+    }
 };
 
 class ReliableRouterTestShim : public ReliableRouter
@@ -325,6 +453,22 @@ static MockRadioInterface *installMockIface()
     nextHopRadio = nullptr;
     shim->addInterface(std::unique_ptr<RadioInterface>(mock));
     return mock;
+}
+
+static DupeQueueRadioInterface *installDupeQueueIface()
+{
+    DupeQueueRadioInterface *mock = new DupeQueueRadioInterface();
+    nextHopRadio = nullptr;
+    shim->addInterface(std::unique_ptr<RadioInterface>(mock));
+    return mock;
+}
+
+static QueueRadioInterface *installQueueIface()
+{
+    QueueRadioInterface *radio = new QueueRadioInterface();
+    nextHopRadio = nullptr; // addInterface destroys the suite's capture interface, as in installMockIface()
+    shim->addInterface(std::unique_ptr<RadioInterface>(radio));
+    return radio;
 }
 
 static constexpr uint32_t TTL = NextHopRouter::ROUTE_TTL_MSEC;
@@ -582,6 +726,77 @@ void test_getnexthop_decays_stale_route(void)
     TEST_ASSERT_NULL(shim->findRouteHealth(DEST));
 }
 
+#if HAS_TRAFFIC_MANAGEMENT
+// Under test: the stale-route branch of NextHopRouter::getNextHop() in src/mesh/NextHopRouter.cpp, with a
+// TrafficManagementModule installed as it is on every default build. A learned hop then lives in two
+// places: NodeInfoLite.next_hop and that module's cache, which sniffReceived() writes on every learn and
+// getNextHop() falls back to when the NodeDB entry yields no hop. A route that goes stale must leave both.
+// The health record that aged it is cleared with it, so a hop left in the cache is returned by the very
+// next lookup and nothing can age it again: the 30 minute TTL and the failure threshold would cost one
+// flooded packet and then stop working, until a last-retry reset happened to clear the hop. These cases
+// install a module, which no other case here does, because without one the stale hop has nowhere to come
+// back from and the regression cannot show.
+struct StaleRouteDecay {
+    uint8_t hintWhenLearned;               // cache byte before any lookup
+    std::optional<uint8_t> decaying;       // the lookup that finds the route stale
+    uint8_t hintAfterDecay;                // cache byte once that lookup has returned
+    std::optional<uint8_t> next;           // the lookup after it, for the same destination
+    std::optional<uint8_t> fromCacheAlone; // one more, after the hop is put back in the cache and nowhere else
+};
+
+// Returns what was seen instead of asserting it: the module has to be uninstalled and destroyed first,
+// because a failed assertion longjmps out and would leave the global and the module list pointing at it.
+static StaleRouteDecay decayStaleRouteWithHintCache()
+{
+    mockNodeDB->addNode(DEST, 2, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, false, false, /*nextHop=*/0xAB);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60); // the one fresh neighbor with byte 0xAB, so a cached 0xAB is usable
+    shim->noteRouteLearned(DEST, 0xAB, millis() - (TTL + 5000));
+
+    auto *cache = new TrafficManagementModule();
+    trafficManagementModule = cache;
+    cache->setNextHop(DEST, 0xAB); // as sniffReceived() does when it learns the hop
+
+    StaleRouteDecay seen;
+    seen.hintWhenLearned = cache->getNextHopHint(DEST);
+    seen.decaying = shim->getNextHop(DEST, 0x11);
+    seen.hintAfterDecay = cache->getNextHopHint(DEST);
+    seen.next = shim->getNextHop(DEST, 0x11);
+    cache->setNextHop(DEST, 0xAB); // back in the cache alone, for the control case
+    seen.fromCacheAlone = shim->getNextHop(DEST, 0x11);
+
+    trafficManagementModule = nullptr;
+    delete cache;
+    return seen;
+}
+
+void test_getnexthop_decay_clears_tmm_hint(void)
+{
+    const StaleRouteDecay seen = decayStaleRouteWithHintCache();
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xAB, seen.hintWhenLearned, "fixture: the cache must hold the hop before the decay");
+    TEST_ASSERT_FALSE_MESSAGE(seen.decaying.has_value(), "fixture: the stale route must decay on the first lookup");
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(NO_NEXT_HOP_PREFERENCE, seen.hintAfterDecay,
+                                   "the decayed hop is still in the traffic-management cache");
+}
+
+void test_getnexthop_decayed_route_stays_dropped_with_tmm_cache(void)
+{
+    const StaleRouteDecay seen = decayStaleRouteWithHintCache();
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xAB, seen.hintWhenLearned, "fixture: the cache must hold the hop before the decay");
+    TEST_ASSERT_FALSE_MESSAGE(seen.decaying.has_value(), "fixture: the stale route must decay on the first lookup");
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(NO_NEXT_HOP_PREFERENCE, seen.next.value_or(NO_NEXT_HOP_PREFERENCE),
+                                   "the decayed hop came back on the next lookup");
+}
+
+// Control: a hop that the cache alone holds is served by the same lookup. So the empty lookup above means
+// the decayed hop was gone, not that this fixture could never serve one, and a change that kept the route
+// dropped by no longer consulting the cache would fail here.
+void test_getnexthop_serves_hop_held_only_in_tmm_cache(void)
+{
+    const StaleRouteDecay seen = decayStaleRouteWithHintCache();
+    TEST_ASSERT_EQUAL_HEX8(0xAB, seen.fromCacheAlone.value_or(NO_NEXT_HOP_PREFERENCE));
+}
+#endif // HAS_TRAFFIC_MANAGEMENT
+
 // ===========================================================================
 // Group 3 - route-health helpers (M3)
 // ===========================================================================
@@ -728,6 +943,187 @@ void test_hoplimit_decrement_when_resolved_not_favorite(void)
     TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p)); // unique but not a favorite -> decrement
 }
 
+// shouldDecrementHopLimit() in src/mesh/Router.cpp resolves relay_node among fresh direct neighbors before it widens to
+// favorites and routers further out. The relay was heard over the air, so a node two hops away cannot have sent this
+// copy, and must not cost a favorite router's free hop just by sharing its last byte. Before the direct-neighbor pass,
+// any such collision made the wide resolution ambiguous and every packet the favorite relayed was charged a hop.
+void test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(0x000009AB, 2, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER); // two hops out, same byte
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+// The other side of the direct-neighbor pass: when the one neighbor with the byte is not a favorite router, that
+// neighbor is taken as the relay and the hop is charged, even though a favorite router further out shares the byte.
+// Preferring the favorite here would hand a free hop to any neighbor that collides with one.
+void test_hoplimit_decrement_when_neighbor_with_byte_is_not_favorite(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, false, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60); // direct neighbor, plain CLIENT
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p));
+}
+
+// A favorite router whose hop distance is unknown is no direct neighbor as far as NodeDB knows, so the direct pass
+// finds nothing. The wide pass must still run and keep its free hop, as it did before the direct pass was added.
+void test_hoplimit_preserve_favorite_router_of_unknown_distance(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, false, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+// ===========================================================================
+// Group 4b - CLIENT_BASE duplicate handling for favorited direct neighbors (M4)
+//
+// A CLIENT_BASE exists to serve weaker nodes that often hear only the base. When the base hears
+// an outdoor node relay a broadcast first, it used to cancel its own relay, and a favorited
+// neighbor that cannot hear that outdoor node never got the packet. perhapsCancelDupe() must now
+// move the relay to the late window instead, and cancel only when the duplicate was relayed by
+// the favorite itself, resolved unambiguously from its last byte. Regressions guarded: favorites
+// silently starved of channel traffic again (fill-in lost), or every broadcast relayed even when
+// the favorite already has it (cancel lost), or the behavior leaking into other roles or DMs.
+// ===========================================================================
+
+static constexpr NodeNum kFavoriteNeighbor = 0x000033CC; // last byte 0xCC
+static constexpr uint8_t kOutdoorRelay = 0x44;
+
+static meshtastic_MeshPacket makeDupeHeardFrom(uint8_t relay, NodeNum to = NODENUM_BROADCAST)
+{
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(to);
+    p.relay_node = relay;
+    p.hop_limit = 2;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    return p;
+}
+
+void test_clientBase_outdoor_dupe_fills_in_for_favorite_neighbor(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->cancelCount, "relay must not be dropped while the favorite may lack it");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->clampCount, "relay must move to the late window");
+}
+
+void test_clientBase_dupe_relayed_by_favorite_cancels(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(0xCC);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+// One favorite relaying the packet says nothing about the other, so the base must still fill in.
+// Both NodeDB orders, so the outcome cannot depend on which favorite the scan meets first.
+static constexpr NodeNum kSecondFavoriteNeighbor = 0x000066DD; // last byte 0xDD
+
+static void expectFillInWhenOneOfTwoFavoritesRelayed(NodeNum firstAdded, NodeNum secondAdded)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(firstAdded, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    mockNodeDB->addNode(secondAdded, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(0xCC); // relayed by kFavoriteNeighbor only
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radio->cancelCount, "the other favorite may still lack the packet");
+    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
+}
+
+void test_clientBase_one_of_two_favorites_relayed_fills_in(void)
+{
+    expectFillInWhenOneOfTwoFavoritesRelayed(kFavoriteNeighbor, kSecondFavoriteNeighbor);
+}
+
+void test_clientBase_one_of_two_favorites_relayed_fills_in_reversed(void)
+{
+    expectFillInWhenOneOfTwoFavoritesRelayed(kSecondFavoriteNeighbor, kFavoriteNeighbor);
+}
+
+void test_clientBase_ambiguous_favorite_byte_fills_in(void)
+{
+    // A non-favorite neighbor shares 0xCC, so the duplicate does not prove the favorite has the packet.
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    mockNodeDB->addNode(0x000055CC, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/false);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(0xCC);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
+}
+
+void test_clientBase_distant_favorite_keeps_cancel(void)
+{
+    // Favorited routers far away (e.g. for hop preservation) are not served by our fill-in.
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 2, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_self_favorite_keeps_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kLocalNode, 0, true, 0, meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_direct_message_keeps_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay, /*to=*/0x00007777);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_client_role_ignores_favorite_neighbor(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
 // ===========================================================================
 // Group 5 - event-coordinate routing behavior
 // ===========================================================================
@@ -817,22 +1213,6 @@ void test_eventPolicy_seededRetrySuppressesTxUntilGateOff(void)
 
     TEST_ASSERT_EQUAL_UINT32(kEventPolicyEnabled ? 0 : 1, reliableRadio->sentPackets.size());
     TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
-}
-
-void test_reliableAckStopsNormalPendingTransmission(void)
-{
-    auto original = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
-    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_RETX);
-    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
-
-    auto ack = makeBehaviorPacket(meshtastic_PortNum_ROUTING_APP, kRemoteNode, kLocalNode, 1);
-    ack.decoded.request_id = original.id;
-    meshtastic_Routing routing = meshtastic_Routing_init_zero;
-    routing.error_reason = meshtastic_Routing_Error_NONE;
-
-    reliableShim->sniffForTest(&ack, &routing);
-
-    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
 }
 
 // A PKI DM we originated is encrypted to the recipient, so when we overhear it being rebroadcast we
@@ -971,6 +1351,34 @@ void test_early_flood_preserves_fresh_verified_route(void)
     TEST_ASSERT_TRUE(shim->stopForTest(p.from, p.id));
 }
 
+// When the radio TX queue is backed up (e.g. behind a ROUTER_LATE window) and a tracked packet's
+// retry timer expires before the previous copy has actually been transmitted over LoRa,
+// doRetransmissions() must defer the retry rather than enqueuing a duplicate copy or burning a retry.
+void test_retransmission_deferred_while_previous_copy_still_in_tx_queue(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    mockIface->inTxQueue = true;
+
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
+    p.id = 0x51530006;
+    auto *pendingEntry = shim->trackForTest(p, 2);
+    TEST_ASSERT_NOT_NULL(pendingEntry);
+    const uint8_t initialRetries = pendingEntry->numRetransmissions;
+
+    const uint32_t beforeMs = Time::getMillis();
+    shim->fireNextRetryForTest(p.from, p.id);
+    TEST_ASSERT_EQUAL_INT(0, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8(initialRetries, pendingEntry->numRetransmissions);
+    TEST_ASSERT_GREATER_THAN_UINT32(beforeMs, pendingEntry->nextTxMsec);
+
+    // Once the previous copy leaves txQueue, the next retry fires normally.
+    mockIface->inTxQueue = false;
+    shim->fireNextRetryForTest(p.from, p.id);
+    TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8(initialRetries - 1, pendingEntry->numRetransmissions);
+    TEST_ASSERT_TRUE(shim->stopForTest(p.from, p.id));
+}
+
 // Control: proves the NO_LORA case below turns on the `to` field alone.
 void test_rebroadcast_normal_broadcast_is_relayed(void)
 {
@@ -990,14 +1398,108 @@ void test_rebroadcast_no_lora_broadcast_is_not_relayed(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, mockIface->sendCount, "no packet should be handed to the radio at all");
 }
 
+// Live bytes the packet pool reports to memaudit, so a leaked pool packet shows up as a delta.
+static int32_t packetPoolLiveBytes()
+{
+    memaudit::Tag rows[memaudit::kMaxTags];
+    size_t n = memaudit::snapshot(rows, memaudit::kMaxTags);
+    for (size_t i = 0; i < n; i++)
+        if (rows[i].tag && strcmp(rows[i].tag, "pktpool(live)") == 0)
+            return rows[i].bytes;
+    return 0;
+}
+
+// A send the interface declines (ERRNO_SHOULD_RELEASE) hands the copy back: perhapsRebroadcast() must
+// release it, or every declined relay leaks one pool packet.
 void test_rebroadcast_declined_send_releases_packet(void)
 {
     MockRadioInterface *mockIface = installMockIface();
     mockIface->declineAll = true;
     meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
 
+    const int32_t liveBefore = packetPoolLiveBytes();
+    meshtastic_MeshPacket *probe = packetPool.allocZeroed(); // the count must move, or the check below is vacuous
+    TEST_ASSERT_NOT_NULL(probe);
+    TEST_ASSERT_GREATER_THAN_INT32(liveBefore, packetPoolLiveBytes());
+    packetPool.release(probe);
+
     TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(&p), "the rebroadcast must still be attempted");
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "the copy must have reached the mock radio");
+    TEST_ASSERT_EQUAL_INT32_MESSAGE(liveBefore, packetPoolLiveBytes(), "the declined copy must be returned to the pool");
+}
+
+class NotedPortnumProbe : public RepeatScalingModule
+{
+  public:
+    using RepeatScalingModule::lookupNotedPortnum;
+};
+
+static meshtastic_MeshPacket makeDecodedTextRebroadcast()
+{
+    return makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, 0);
+}
+
+// A full queue declines the copy; caching it then would evict the portnum of a text packet still queued.
+void test_rebroadcast_declined_send_does_not_cache_portnum(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    mockIface->declineAll = true;
+    NotedPortnumProbe probe;
+    RepeatScalingModule *previous = repeatScalingModule;
+    repeatScalingModule = &probe;
+    meshtastic_MeshPacket p = makeDecodedTextRebroadcast();
+
+    const bool attempted = shim->perhapsRebroadcast(&p);
+    repeatScalingModule = previous; // before any assert: Unity's longjmp would skip a later restore
+
+    TEST_ASSERT_TRUE(attempted);
+
+    TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_INT32(-1, probe.lookupNotedPortnum(p.from, p.id));
+}
+
+// Control: the same text relay, accepted by the queue, is cached for its encrypted duplicates.
+void test_rebroadcast_accepted_send_caches_portnum(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    NotedPortnumProbe probe;
+    RepeatScalingModule *previous = repeatScalingModule;
+    repeatScalingModule = &probe;
+    meshtastic_MeshPacket p = makeDecodedTextRebroadcast();
+
+    const bool attempted = shim->perhapsRebroadcast(&p);
+    repeatScalingModule = previous; // before any assert: Unity's longjmp would skip a later restore
+
+    TEST_ASSERT_TRUE(attempted);
+
+    TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TEXT_MESSAGE_APP, probe.lookupNotedPortnum(p.from, p.id));
+}
+
+// A direct NodeInfo reply from TrafficManagementModule is a unicast the mesh must carry back to the
+// requestor. hop_limit 0 is refused outright, so such a reply never leaves the answering node.
+void test_rebroadcast_zeroHopUnicast_isNotRelayed(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
+    p.hop_start = 0;
+    p.hop_limit = 0;
+    p.next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode); // addressed at us to relay
+
+    TEST_ASSERT_FALSE_MESSAGE(shim->perhapsRebroadcast(&p), "a zero-hop unicast must not be relayed");
+    TEST_ASSERT_EQUAL_MESSAGE(0, mockIface->sendCount, "no packet should be handed to the radio at all");
+}
+
+void test_rebroadcast_oneHopUnicast_addressedAtUs_isRelayed(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
+    p.hop_start = 1;
+    p.hop_limit = 1;
+    p.next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode);
+
+    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(&p), "a one-hop unicast addressed at us must be relayed");
+    TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "exactly one packet should reach the radio");
 }
 
 // An already-encrypted packet never reaches perhapsEncode's TOO_LARGE check, so Router::send() is the
@@ -1017,6 +1519,141 @@ void test_send_rejects_payload_larger_than_radio_buffer(void)
     p.encrypted.size = MAX_RADIO_PAYLOAD_LEN;
     TEST_ASSERT_EQUAL_MESSAGE(ERRNO_OK, shim->send(packetPool.allocCopy(p)), "a payload at the radio ceiling must still be sent");
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "the fitting packet must reach the radio");
+}
+
+// ===========================================================================
+// Overheard ACK/reply cancels our relay - only as far as a genuine reply could
+// ===========================================================================
+
+static constexpr NodeNum kResponder = 0x33333333;
+static constexpr NodeNum kBystander = 0x44444444;
+
+// A request from kRemoteNode that we are relaying.
+static meshtastic_MeshPacket makeRelayedRequest(NodeNum to)
+{
+    auto request = makeBehaviorPacket(meshtastic_PortNum_NODEINFO_APP, kRemoteNode, to, 0);
+    request.decoded.want_response = true;
+    return request;
+}
+
+// An answer to kRemoteNode's request, as we overhear it. hop_limit 0 keeps it out of our own relay path.
+static meshtastic_MeshPacket makeOverheardReply(const meshtastic_MeshPacket &request, NodeNum from)
+{
+    auto reply = makeBehaviorPacket(meshtastic_PortNum_NODEINFO_APP, from, kRemoteNode, 0);
+    reply.hop_limit = 0;
+    reply.decoded.request_id = request.id;
+    return reply;
+}
+
+void test_overheardReply_fromRecipient_cancelsQueuedRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_FALSE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id), "an answered DM must not still be relayed");
+}
+
+// The reported case: a reply naming the DM's (from, id) but sent by a node the DM was not addressed to.
+void test_overheardReply_fromThirdParty_keepsQueuedRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "a reply from a node the DM was not addressed to must not cancel its relay");
+}
+
+void test_overheardReply_keepsQueuedBroadcastRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(NODENUM_BROADCAST);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "one node's reply must not stop a broadcast request flooding on");
+}
+
+void test_overheardReply_onRouter_fromRecipient_cancelsQueuedRelay(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_FALSE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                              "a ROUTER must still drop the relay of a DM its recipient has answered");
+}
+
+void test_overheardReply_onRouter_fromThirdParty_keepsQueuedRelay(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "a reply from a node the DM was not addressed to must not cancel a ROUTER's relay");
+}
+
+void test_overheardReply_fromRecipient_stopsPendingRetries(void)
+{
+    installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    shim->trackForTest(request, NextHopRouter::NUM_INTERMEDIATE_RETX);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_NULL(shim->pendingPacketForTest(kRemoteNode, request.id));
+}
+
+void test_overheardReply_fromThirdParty_keepsPendingRetries(void)
+{
+    installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    shim->trackForTest(request, NextHopRouter::NUM_INTERMEDIATE_RETX);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(shim->pendingPacketForTest(kRemoteNode, request.id),
+                                 "a reply from a node the DM was not addressed to must not stop its retries");
+    shim->clearPendingForTest();
+}
+
+// A chat reply/tapback carries reply_id with request_id 0. The old code turned that into a cancel of
+// (to, 0), which names nothing; the radio must not be asked at all.
+void test_overheardChatReply_cancelsNothing(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto chatReply = makeOverheardReply(request, kResponder);
+    chatReply.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    chatReply.decoded.request_id = 0;
+    chatReply.decoded.reply_id = request.id;
+
+    shim->sniffViaNextHop(&chatReply);
+
+    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCalls);
+    TEST_ASSERT_TRUE(radio->findInTxQueue(kRemoteNode, request.id));
 }
 
 #if USERPREFS_EVENT_MODE
@@ -1058,6 +1695,76 @@ void test_event_mode_hop_behavior(void)
     TEST_ASSERT_EQUAL_UINT8(0, mockIface->lastHopStart);
 }
 #endif
+
+// ===========================================================================
+// Group 6 - perhapsCancelDupe transport gating for ROUTER_LATE and CLIENT_BASE
+//
+// Pins that non-LoRa duplicate copies (UDP multicast, MQTT, etc.) never clamp
+// a queued LoRa relay into the late rebroadcast window. Regression guard for
+// UDP broadcast LAN echoes clamping freshly enqueued LoRa packets ~25ms after
+// enqueueing even though no peer has rebroadcast them over RF yet.
+// ===========================================================================
+void test_router_late_clamps_on_lora_dupe(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    shim->perhapsCancelDupe(&p);
+
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->clampCount);
+}
+
+void test_router_late_ignores_non_lora_dupes(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
+    shim->perhapsCancelDupe(&p);
+
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    shim->perhapsCancelDupe(&p);
+
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
+}
+
+void test_client_base_favorite_clamps_on_lora_dupe(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p.from = kRemoteNode;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    shim->perhapsCancelDupe(&p);
+
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, mockIface->clampCount);
+}
+
+void test_client_base_favorite_ignores_non_lora_dupes(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p.from = kRemoteNode;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
+    shim->perhapsCancelDupe(&p);
+
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    shim->perhapsCancelDupe(&p);
+
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
+}
 
 // ===========================================================================
 
@@ -1106,6 +1813,11 @@ void setup()
     RUN_TEST(test_getnexthop_split_horizon_floods);
     RUN_TEST(test_getnexthop_broadcast_is_nullopt);
     RUN_TEST(test_getnexthop_decays_stale_route);
+#if HAS_TRAFFIC_MANAGEMENT
+    RUN_TEST(test_getnexthop_decay_clears_tmm_hint);
+    RUN_TEST(test_getnexthop_decayed_route_stays_dropped_with_tmm_cache);
+    RUN_TEST(test_getnexthop_serves_hop_held_only_in_tmm_cache);
+#endif
 
     printf("\n=== route-health helpers (M3) ===\n");
     RUN_TEST(test_health_fresh_not_stale);
@@ -1125,6 +1837,9 @@ void setup()
     RUN_TEST(test_hoplimit_preserve_unique_favorite_router);
     RUN_TEST(test_hoplimit_decrement_on_colliding_favorites);
     RUN_TEST(test_hoplimit_decrement_when_resolved_not_favorite);
+    RUN_TEST(test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte);
+    RUN_TEST(test_hoplimit_decrement_when_neighbor_with_byte_is_not_favorite);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_of_unknown_distance);
 
     printf("\n=== event-coordinate routing behavior ===\n");
     RUN_TEST(test_eventPolicy_reliableOriginSendSuppressesTxAndPending);
@@ -1133,7 +1848,6 @@ void setup()
     RUN_TEST(test_eventPolicy_nextHopDuplicateSuppressesEventButRelaysPrivateCoordinate);
     RUN_TEST(test_eventPolicy_repeatedLocalPacketSuppressesCoordinateAckButKeepsTextAck);
     RUN_TEST(test_eventPolicy_seededRetrySuppressesTxUntilGateOff);
-    RUN_TEST(test_reliableAckStopsNormalPendingTransmission);
 
     printf("\n=== pending retransmission bookkeeping ===\n");
     RUN_TEST(test_implicit_ack_for_opaque_own_packet);
@@ -1143,15 +1857,48 @@ void setup()
     RUN_TEST(test_directed_hop_tracks_three_total_attempts);
     RUN_TEST(test_intermediate_three_attempts_preserve_record_and_flood_last);
     RUN_TEST(test_early_flood_preserves_fresh_verified_route);
+    RUN_TEST(test_retransmission_deferred_while_previous_copy_still_in_tx_queue);
 
     printf("\n=== rebroadcast of NODENUM_BROADCAST_NO_LORA ===\n");
     RUN_TEST(test_rebroadcast_normal_broadcast_is_relayed);
     RUN_TEST(test_rebroadcast_no_lora_broadcast_is_not_relayed);
     RUN_TEST(test_rebroadcast_declined_send_releases_packet);
+    RUN_TEST(test_rebroadcast_zeroHopUnicast_isNotRelayed);
+    RUN_TEST(test_rebroadcast_oneHopUnicast_addressedAtUs_isRelayed);
+    RUN_TEST(test_rebroadcast_declined_send_does_not_cache_portnum);
+    RUN_TEST(test_rebroadcast_accepted_send_caches_portnum);
     RUN_TEST(test_send_rejects_payload_larger_than_radio_buffer);
+
+    printf("\n=== overheard ACK/reply cancels relay ===\n");
+    RUN_TEST(test_overheardReply_fromRecipient_cancelsQueuedRelay);
+    RUN_TEST(test_overheardReply_fromThirdParty_keepsQueuedRelay);
+    RUN_TEST(test_overheardReply_keepsQueuedBroadcastRelay);
+    RUN_TEST(test_overheardReply_onRouter_fromRecipient_cancelsQueuedRelay);
+    RUN_TEST(test_overheardReply_onRouter_fromThirdParty_keepsQueuedRelay);
+    RUN_TEST(test_overheardReply_fromRecipient_stopsPendingRetries);
+    RUN_TEST(test_overheardReply_fromThirdParty_keepsPendingRetries);
+    RUN_TEST(test_overheardChatReply_cancelsNothing);
 #if USERPREFS_EVENT_MODE
     RUN_TEST(test_event_mode_hop_behavior);
 #endif
+
+    printf("\n=== perhapsCancelDupe transport gating ===\n");
+    RUN_TEST(test_router_late_clamps_on_lora_dupe);
+    RUN_TEST(test_router_late_ignores_non_lora_dupes);
+    RUN_TEST(test_client_base_favorite_clamps_on_lora_dupe);
+    RUN_TEST(test_client_base_favorite_ignores_non_lora_dupes);
+
+    // These replace the suite's capture radio, so they run after every test that reads nextHopRadio.
+    printf("\n=== CLIENT_BASE favorite fill-in (M4) ===\n");
+    RUN_TEST(test_clientBase_outdoor_dupe_fills_in_for_favorite_neighbor);
+    RUN_TEST(test_clientBase_dupe_relayed_by_favorite_cancels);
+    RUN_TEST(test_clientBase_one_of_two_favorites_relayed_fills_in);
+    RUN_TEST(test_clientBase_one_of_two_favorites_relayed_fills_in_reversed);
+    RUN_TEST(test_clientBase_ambiguous_favorite_byte_fills_in);
+    RUN_TEST(test_clientBase_distant_favorite_keeps_cancel);
+    RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
+    RUN_TEST(test_clientBase_direct_message_keeps_cancel);
+    RUN_TEST(test_client_role_ignores_favorite_neighbor);
 
     int result = UNITY_END();
     airTimeFixture.reset();

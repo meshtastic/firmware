@@ -58,6 +58,7 @@ mail:   marchammermann@googlemail.com
 #include "NodeDB.h"
 #include "PhoneAPI.h"
 #include "PiWebServer.h"
+#include "PiWebSocketAPI.h"
 #include "PowerFSM.h"
 #include "RadioLibInterface.h"
 #include "airtime.h"
@@ -79,7 +80,10 @@ mail:   marchammermann@googlemail.com
 #include <string>
 
 #include "PortduinoFS.h"
+#include "platform/portduino/MainLoopCalls.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include <memory>
+#include <vector>
 
 #define DEFAULT_REALM "default_realm"
 #define PREFIX ""
@@ -243,6 +247,10 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
  * Adapt the radioapi to the Webservice handleAPIv1ToRadio
  * Trigger : WebGui(SAVE)->WebServcice->phoneApi
  */
+// Ulfius calls the handlers on its own threads; the PhoneAPI behind them runs on the main loop only.
+static MainLoopCalls *webCalls;
+static constexpr uint32_t WEB_CALL_TIMEOUT_MS = 5000;
+
 int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, void *user_data)
 {
     LOG_DEBUG("handleAPIv1ToRadio web -> radio  ");
@@ -259,21 +267,28 @@ int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, vo
         return U_CALLBACK_COMPLETE;
     }
 
-    byte buffer[MAX_TO_FROM_RADIO_SIZE];
     // ulfius allocates binary_body at exactly binary_body_length bytes (NULL for a body-less
     // PUT), and the framework accepts bodies larger than our buffer, so clamp both directions.
     size_t s = req->binary_body ? req->binary_body_length : 0;
-    if (s > sizeof(buffer))
-        s = sizeof(buffer);
-    if (s > 0)
-        memcpy(buffer, req->binary_body, s);
-
-    // FIXME* Problem with portdunio loosing mountpoint maybe because of running in a real sep. thread
-
-    portduinoVFS->mountpoint(configWeb.rootPath);
+    if (s > MAX_TO_FROM_RADIO_SIZE)
+        s = MAX_TO_FROM_RADIO_SIZE;
+    // A copy the main loop owns: the request is gone if the call times out.
+    const uint8_t *in = static_cast<const uint8_t *>(req->binary_body);
+    auto body = std::make_shared<std::vector<uint8_t>>(in, in + s);
+    auto *api = static_cast<HttpAPI *>(user_data);
 
     LOG_DEBUG("Received %d bytes from PUT request", s);
-    static_cast<HttpAPI *>(user_data)->handleToRadio(buffer, s);
+    const bool ran = webCalls->run(
+        [api, body] {
+            // FIXME* Problem with portdunio loosing mountpoint maybe because of running in a real sep. thread
+            portduinoVFS->mountpoint(configWeb.rootPath);
+            api->handleToRadio(body->data(), body->size());
+        },
+        WEB_CALL_TIMEOUT_MS);
+    if (!ran) {
+        ulfius_set_string_body_response(res, 503, "busy");
+        return U_CALLBACK_COMPLETE;
+    }
     LOG_DEBUG("end web->radio  ");
     return U_CALLBACK_COMPLETE;
 }
@@ -300,27 +315,38 @@ int handleAPIv1FromRadio(const struct _u_request *req, struct _u_response *res, 
         return U_CALLBACK_COMPLETE;
     }
 
-    uint8_t txBuf[MAX_STREAM_BUF_SIZE];
-    uint32_t len = 1;
-
-    if (valueAll == "true") {
-        while (len) {
-            len = static_cast<HttpAPI *>(user_data)->getFromRadio(txBuf);
-            ulfius_set_response_properties(res, U_OPT_STATUS, 200, U_OPT_BINARY_BODY, txBuf, len);
-            const char *tmpa = (const char *)txBuf;
-            ulfius_set_string_body_response(res, 200, tmpa);
-            // LOG_DEBUG("\n----webAPI response all:----");
-            // LOG_DEBUG(tmpa);
-            // LOG_DEBUG(".");
-        }
-        // Otherwise, just return one protobuf
+    // Filled on the main loop; owned here too, so a timed-out call cannot write to a dead frame.
+    struct FromRadio {
+        std::vector<uint8_t> buf = std::vector<uint8_t>(MAX_STREAM_BUF_SIZE + 1); // + 1: the "all" reply reads it as a string
+        uint32_t len = 0;
+    };
+    auto out = std::make_shared<FromRadio>();
+    auto *api = static_cast<HttpAPI *>(user_data);
+    const bool all = valueAll == "true";
+    const bool ran = webCalls->run(
+        [api, out, all] {
+            if (all) {
+                // Each reply overwrote the last, so only the final, empty one was ever sent.
+                uint32_t len = 1;
+                while (len)
+                    len = api->getFromRadio(out->buf.data());
+                out->len = len;
+            } else {
+                out->len = api->getFromRadio(out->buf.data());
+            }
+        },
+        WEB_CALL_TIMEOUT_MS);
+    if (!ran) {
+        ulfius_set_string_body_response(res, 503, "busy");
+        return U_CALLBACK_COMPLETE;
+    }
+    const char *tmpa = (const char *)out->buf.data();
+    if (all) {
+        ulfius_set_response_properties(res, U_OPT_STATUS, 200, U_OPT_BINARY_BODY, out->buf.data(), out->len);
+        ulfius_set_string_body_response(res, 200, tmpa);
     } else {
-        len = static_cast<HttpAPI *>(user_data)->getFromRadio(txBuf);
-        const char *tmpa = (const char *)txBuf;
-        ulfius_set_binary_body_response(res, 200, tmpa, len);
-        // LOG_DEBUG("\n----webAPI response:");
-        // LOG_DEBUG(tmpa);
-        // LOG_DEBUG(".");
+        // Otherwise, just return one protobuf
+        ulfius_set_binary_body_response(res, 200, tmpa, out->len);
     }
 
     // LOG_DEBUG("end radio->web", len);
@@ -539,16 +565,7 @@ PiWebServerThread::PiWebServerThread()
         configWeb.url_prefix = "";
         configWeb.rootPath = strdup(portduinoVFS->mountpoint());
 
-        u_map_put(instanceWeb.default_headers, "Access-Control-Allow-Origin", "*");
-        // Maximum body size sent by the client is 1 Kb
-        instanceWeb.max_post_body_size = 1024;
-        ulfius_add_endpoint_by_val(&instanceWeb, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
-        ulfius_add_endpoint_by_val(&instanceWeb, "OPTIONS", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
-        ulfius_add_endpoint_by_val(&instanceWeb, "PUT", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
-        ulfius_add_endpoint_by_val(&instanceWeb, "OPTIONS", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
-
-        // Add callback function to all endpoints for the Web Server
-        ulfius_add_endpoint_by_val(&instanceWeb, "GET", NULL, "/*", 2, &callback_static_file, &configWeb);
+        addEndpoints(&instanceWeb);
 
         // thats for serving without SSL
         // retssl = ulfius_start_framework(&instanceWeb);
@@ -562,7 +579,45 @@ PiWebServerThread::PiWebServerThread()
         } else {
             LOG_ERROR("Web Server framework start failed, err: %d", retssl);
         }
+
+        // Unencrypted and unauthenticated, so only when the config asks for it, and loopback unless HTTPBindAll.
+        const int plainPort = portduino_config.webserver_http_port;
+        const bool bindAll = portduino_config.webserver_http_bind_all;
+        memset(&plainBindAddress, 0, sizeof(plainBindAddress));
+        plainBindAddress.sin_family = AF_INET;
+        plainBindAddress.sin_port = htons(plainPort);
+        plainBindAddress.sin_addr.s_addr = htonl(bindAll ? INADDR_ANY : INADDR_LOOPBACK);
+        if (plainPort > 0 && ulfius_init_instance(&instanceWebPlain, plainPort, &plainBindAddress, DEFAULT_REALM) == U_OK) {
+            plainInstanceReady = true;
+            addEndpoints(&instanceWebPlain);
+            if (ulfius_start_framework(&instanceWebPlain) == U_OK)
+                LOG_INFO("Web Server framework started without TLS on %s port: %i ", bindAll ? "all interfaces" : "loopback",
+                         plainPort);
+            else
+                LOG_ERROR("Web Server framework start without TLS failed on port: %i ", plainPort);
+        } else if (plainPort > 0) {
+            LOG_ERROR("Webserver start without TLS failed on port: %i ", plainPort);
+        }
     }
+}
+
+void PiWebServerThread::addEndpoints(struct _u_instance *instance)
+{
+    if (!webCalls)
+        webCalls = new MainLoopCalls(); // here, on the main thread, before ulfius starts calling handlers
+    u_map_put(instance->default_headers, "Access-Control-Allow-Origin", "*");
+    // Maximum body size sent by the client is 1 Kb
+    instance->max_post_body_size = 1024;
+    ulfius_add_endpoint_by_val(instance, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
+    ulfius_add_endpoint_by_val(instance, "OPTIONS", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
+    ulfius_add_endpoint_by_val(instance, "PUT", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
+    ulfius_add_endpoint_by_val(instance, "OPTIONS", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
+#ifdef HAS_PI_WEBSOCKET_API
+    initPiWebSocketAPI(instance);
+#endif
+
+    // Add callback function to all endpoints for the Web Server
+    ulfius_add_endpoint_by_val(instance, "GET", NULL, "/*", 2, &callback_static_file, &configWeb);
 }
 
 PiWebServerThread::~PiWebServerThread()
@@ -571,6 +626,10 @@ PiWebServerThread::~PiWebServerThread()
 
     ulfius_stop_framework(&instanceWeb);
     ulfius_clean_instance(&instanceWeb);
+    if (plainInstanceReady) {
+        ulfius_stop_framework(&instanceWebPlain);
+        ulfius_clean_instance(&instanceWebPlain);
+    }
     free(configWeb.rootPath);
     free(key_pem);
     free(cert_pem);

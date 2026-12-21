@@ -108,6 +108,7 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
         meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
         if (cn) {
             cn->level = meshtastic_LogRecord_Level_WARNING;
+            cn->type = meshtastic_ClientNotification_NotificationType_KEY_VERIFICATION_NUMBER_REQUEST;
             snprintf(cn->message, sizeof(cn->message), "Enter Security Number for Key Verification");
             cn->which_payload_variant = meshtastic_ClientNotification_key_verification_number_request_tag;
             cn->payload_variant.key_verification_number_request.nonce = currentNonce;
@@ -144,6 +145,7 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
             meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
             if (cn) {
                 cn->level = meshtastic_LogRecord_Level_WARNING;
+                cn->type = meshtastic_ClientNotification_NotificationType_KEY_VERIFICATION_FINAL_INCOMING;
                 snprintf(cn->message, sizeof(cn->message), "Final confirmation for incoming manual key verification %s", message);
                 cn->which_payload_variant = meshtastic_ClientNotification_key_verification_final_tag;
                 cn->payload_variant.key_verification_final.nonce = currentNonce;
@@ -151,6 +153,8 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
                                           sizeof(cn->payload_variant.key_verification_final.remote_longname),
                                           nodeDB->getMeshNode(currentRemoteNode));
                 cn->payload_variant.key_verification_final.isSender = false;
+                strncpy(cn->payload_variant.key_verification_final.verification_characters, message + 15,
+                        sizeof(cn->payload_variant.key_verification_final.verification_characters) - 1);
                 service->sendClientNotification(cn);
             }
 
@@ -169,6 +173,7 @@ bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)
         meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
         if (cn) {
             cn->level = meshtastic_LogRecord_Level_WARNING;
+            cn->type = meshtastic_ClientNotification_NotificationType_KEY_VERIFICATION_LICENSED_UNAVAILABLE;
             snprintf(cn->message, sizeof(cn->message), "Key verification is unavailable in licensed (ham) mode");
             service->sendClientNotification(cn);
         }
@@ -190,7 +195,7 @@ bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)
             CryptRNG.rand((uint8_t *)&currentNonce, sizeof(currentNonce));
     }
     currentNonceTimestamp = getTime();
-    sessionStartedMs = millis();
+    sessionStartedMs = Time::getMillis(); // the clock Throttle compares it against in updateState()
     currentRemoteNode = remoteNode;
     meshtastic_KeyVerification KeyVerification = meshtastic_KeyVerification_init_zero;
     KeyVerification.nonce = currentNonce;
@@ -236,7 +241,7 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
         ignoreRequest = true;
         return nullptr;
     }
-    sessionStartedMs = millis();
+    sessionStartedMs = Time::getMillis(); // the clock Throttle compares it against in updateState()
     sessionFromRemote = true;
     currentState = KEY_VERIFICATION_RECEIVER_AWAITING_HASH1;
 
@@ -290,6 +295,8 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
     hash.update(senderKey, 32);
     hash.update(owner.public_key.bytes, owner.public_key.size);
     hash.finalize(hash1, 32);
+    memcpy(comparedKey, senderKey, 32);
+    hasComparedKey = true;
 
     // generate hash2
     hash.reset();
@@ -318,6 +325,7 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
     meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
     if (cn) {
         cn->level = meshtastic_LogRecord_Level_WARNING;
+        cn->type = meshtastic_ClientNotification_NotificationType_KEY_VERIFICATION_NUMBER_INFORM;
         snprintf(cn->message, sizeof(cn->message), "Incoming Key Verification.\nSecurity Number\n%03u %03u",
                  currentSecurityNumber / 1000, currentSecurityNumber % 1000);
         cn->which_payload_variant = meshtastic_ClientNotification_key_verification_number_inform_tag;
@@ -359,6 +367,8 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
 
     hash.update(remotePublic.bytes, 32);
     hash.finalize(hash1, 32);
+    memcpy(comparedKey, remotePublic.bytes, 32);
+    hasComparedKey = true;
 
     hash.reset();
     hash.update(&currentNonce, sizeof(currentNonce));
@@ -386,10 +396,15 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
     p->priority = meshtastic_MeshPacket_Priority_HIGH;
     service->sendToMesh(p, RX_SRC_LOCAL, true);
     currentState = KEY_VERIFICATION_SENDER_AWAITING_USER;
+    // The menu builds its own copy; a node driven from a client has only this notification to show it.
+    memset(message, 0, sizeof(message));
+    snprintf(message, sizeof(message), "Verification: \n");
+    generateVerificationCode(message + 15);
     IF_SCREEN(screen->requestMenu(graphics::menuHandler::KeyVerificationFinalPrompt);)
     meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
     if (cn) {
         cn->level = meshtastic_LogRecord_Level_WARNING;
+        cn->type = meshtastic_ClientNotification_NotificationType_KEY_VERIFICATION_FINAL_OUTGOING;
         snprintf(cn->message, sizeof(cn->message), "Final confirmation for outgoing manual key verification %s", message);
         cn->which_payload_variant = meshtastic_ClientNotification_key_verification_final_tag;
         cn->payload_variant.key_verification_final.nonce = currentNonce;
@@ -397,9 +412,11 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
                                   sizeof(cn->payload_variant.key_verification_final.remote_longname),
                                   nodeDB->getMeshNode(currentRemoteNode));
         cn->payload_variant.key_verification_final.isSender = true;
+        strncpy(cn->payload_variant.key_verification_final.verification_characters, message + 15,
+                sizeof(cn->payload_variant.key_verification_final.verification_characters) - 1);
         service->sendClientNotification(cn);
     }
-    LOG_INFO(message);
+    LOG_INFO("%s", message);
 
     return;
 }
@@ -423,6 +440,9 @@ void KeyVerificationModule::resetToIdle()
 {
     memset(hash1, 0, 32);
     memset(hash2, 0, 32);
+    memset(comparedKey, 0, 32);
+    hasComparedKey = false;
+    memset(message, 0, sizeof(message)); // so a later session never shows this one's code
     if (sessionFromRemote)
         lastRemoteSessionMs = Time::skipZero(Time::getMillis()); // start the cooldown when the session ends, not when it opened
     sessionFromRemote = false;
@@ -436,6 +456,12 @@ void KeyVerificationModule::resetToIdle()
     crypto->clearPendingPublicKey();
 }
 
+void KeyVerificationModule::forgetNode(NodeNum n)
+{
+    if (n != 0 && n == currentRemoteNode)
+        resetToIdle();
+}
+
 void KeyVerificationModule::commitVerifiedRemoteNode()
 {
     // Only commit once the handshake has reached the user's final confirmation: the security
@@ -444,25 +470,36 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
         LOG_WARN("Key verification not awaiting confirmation, not committing");
         return;
     }
-    // An initiator that did not know the responder can reach this with no NodeDB entry for it: this
-    // module consumes the hash2 reply, so the routing module never sniffs it into NodeDB. The pending
-    // key that reply carried is then the only record, and the user has just confirmed it, so create the
-    // entry from it.
-    meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
-    const bool hasPending = crypto->getPendingPublicKey(currentRemoteNode, pending);
-    meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentRemoteNode);
-    if (!node && hasPending) {
-        nodeDB->commitRemoteKey(currentRemoteNode, pending.bytes, NodeDB::KeyCommitTrust::ManuallyVerified);
-        node = nodeDB->getMeshNode(currentRemoteNode);
-    }
-    if (!node) {
-        LOG_WARN("Attempted to commit key, but unknown node");
+    if (!hasComparedKey) {
+        LOG_WARN("Key verification has no compared key, not committing");
+        resetToIdle();
         return;
     }
-    // If we only held the peer's key as a pending (unverified) key during the handshake, commit it to
-    // NodeDB now that the user has confirmed the verification, so future PKI traffic can use it.
-    if (node->public_key.size != 32 && hasPending)
-        node->public_key = pending;
+    // A session that started without a key for the peer compared the one it carried, held as the pending
+    // key. Only such a session may install a key; any other compared a row that has since gone or lost
+    // its key, and confirming it must not put that key back.
+    meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
+    const bool bootstrap = crypto->getPendingPublicKey(currentRemoteNode, pending) && memcmp(pending.bytes, comparedKey, 32) == 0;
+    // An initiator that did not know the responder can reach this with no NodeDB entry for it: this module
+    // consumes the hash2 reply, so the routing module never sniffs it into NodeDB.
+    meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentRemoteNode);
+    if (!node && bootstrap)
+        node = nodeDB->getOrCreateMeshNode(currentRemoteNode); // a warm-tier row returns with its key, checked below
+    if (!node || (node->public_key.size != 32 && !bootstrap)) {
+        LOG_WARN("Node 0x%08x has no key this verification can vouch for, not committing", currentRemoteNode);
+        resetToIdle();
+        return;
+    }
+    // Mark only the key the numbers were computed over. A NodeInfo heard during the handshake can fill
+    // an empty key slot with another key, and the user's confirmation says nothing about that one.
+    if (node->public_key.size != 32) {
+        node->public_key.size = 32;
+        memcpy(node->public_key.bytes, comparedKey, 32);
+    } else if (memcmp(node->public_key.bytes, comparedKey, 32) != 0) {
+        LOG_WARN("Node 0x%08x key changed during key verification, not marking it verified", currentRemoteNode);
+        resetToIdle();
+        return;
+    }
     node->bitfield |= NODEINFO_BITFIELD_IS_KEY_MANUALLY_VERIFIED_MASK;
     // Re-commit via the bare-key primitive: writing the same bytes back is a no-op for the hot
     // store, but it routes the TrafficManagement write-through. ManuallyVerified: the user just
@@ -472,8 +509,7 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
     LOG_INFO("Node 0x%08x manually verified with security number %u", currentRemoteNode, currentSecurityNumber);
     if (nodeInfoModule)
         nodeInfoModule->sendOurNodeInfo(currentRemoteNode, false, node->channel, true);
-    crypto->clearPendingPublicKey();
-    currentState = KEY_VERIFICATION_IDLE;
+    resetToIdle(); // the session is over; also clears the pending key
     // Persist the committed key and verified flag so manual verification survives a reboot.
     nodeDB->saveToDisk(SEGMENT_NODEDATABASE);
 }
