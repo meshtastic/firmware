@@ -1602,7 +1602,8 @@ void Screen::setFrames(FrameFocus focus)
 
 #if HAS_BLUETOOTH
     uint8_t bleAddr[6];
-    if (config.bluetooth.enabled && getBluetoothAddr(bleAddr)) { // false on Linux and nRF54, which have no link to show
+    if (graphics::DebugRenderer::isPairLinkAdvertised() &&
+        getBluetoothAddr(bleAddr)) { // false on Linux and nRF54, which have no link to show
         fsi.positions.pair = numframes;
         normalFrames[numframes++] = graphics::DebugRenderer::drawFrameBluetoothPair;
         indicatorIcons.push_back(icon_qr);

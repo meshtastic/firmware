@@ -664,6 +664,15 @@ static bool getPairingPin(uint32_t *pin)
 #endif
 }
 
+bool isPairLinkAdvertised()
+{
+#if defined(ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    return esp32BluetoothStackWanted();
+#else
+    return config.bluetooth.enabled;
+#endif
+}
+
 void drawFrameBluetoothPair(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
     display->clear();
