@@ -70,6 +70,18 @@ using namespace concurrency;
 
 static Periodic *ethEvent;
 
+#ifdef ARCH_ESP32
+// The library's static begin() reads IPAddress internals that differ on arduino-esp32 3.x and sets 0.0.0.0
+static void ethApplyStaticIp()
+{
+    Ethernet.setLocalIP(IPAddress(config.network.ipv4_config.ip));
+    Ethernet.setGatewayIP(IPAddress(config.network.ipv4_config.gateway));
+    Ethernet.setSubnetMask(IPAddress(config.network.ipv4_config.subnet));
+}
+#else
+static void ethApplyStaticIp() {}
+#endif
+
 static int32_t reconnectETH()
 {
     if (config.network.eth_enabled) {
@@ -100,7 +112,7 @@ static int32_t reconnectETH()
             // Same for HTTPS/443 + its mbedTLS context.
             deInitEthTlsApiServer();
 #endif
-#if HAS_UDP_MULTICAST
+#if HAS_UDP_MULTICAST && !defined(RAK3312_ETH_GW) // ESP32 UDP runs on the Wi-Fi stack, not on this W5100S
             if (udpHandler) {
                 udpHandler->stop();
             }
@@ -147,6 +159,7 @@ static int32_t reconnectETH()
             } else if (config.network.address_mode == meshtastic_Config_NetworkConfig_AddressMode_STATIC) {
                 Ethernet.begin(expectedMac, config.network.ipv4_config.ip, config.network.ipv4_config.dns,
                                config.network.ipv4_config.gateway, config.network.ipv4_config.subnet);
+                ethApplyStaticIp();
                 status = 1;
             }
 
@@ -175,7 +188,8 @@ static int32_t reconnectETH()
                 // Defaults
                 int serverPort = 514;
                 const char *serverAddr = config.network.rsyslog_server;
-                String server = String(serverAddr);
+                static String server; // Syslog keeps the pointer, so it must outlive this block
+                server = serverAddr;
                 int delimIndex = server.indexOf(':');
                 if (delimIndex > 0) {
                     String port = server.substring(delimIndex + 1, server.length());
@@ -195,7 +209,7 @@ static int32_t reconnectETH()
                 initEthSocketApiServer(SERVER_API_DEFAULT_PORT);
             }
 #endif
-#if HAS_UDP_MULTICAST
+#if HAS_UDP_MULTICAST && !defined(RAK3312_ETH_GW)
             if (udpHandler && config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST) {
                 udpHandler->start();
             }
@@ -308,6 +322,7 @@ bool initEthernet()
             LOG_INFO("Start Ethernet Static");
             Ethernet.begin(mac, config.network.ipv4_config.ip, config.network.ipv4_config.dns, config.network.ipv4_config.gateway,
                            config.network.ipv4_config.subnet);
+            ethApplyStaticIp();
             status = 1;
         } else {
             LOG_INFO("Ethernet Disabled");
