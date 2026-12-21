@@ -1,7 +1,9 @@
 // Deterministic reproduction of the admin session-key behavior discussed on PR #10669
 // (ndoo's "Admin message without session_key!" report), plus the remote-vs-local redaction of
 // secret material in admin GET responses, plus the request/response pairing that decides which
-// admin responses are accepted at all, plus the origin check on local (from == 0) admin.
+// admin responses are accepted at all (a request without a pinned key binds its response to the
+// channel the request went out on, or a slot with the same hash and key), plus the PKC marking of replies to PKC admin requests,
+// plus the origin check on local (from == 0) admin.
 //
 // Drives the REAL incoming-admin path (AdminModule::handleReceivedProtobuf) with a remote
 // (from != 0) PKC-authorized set_owner, exercising the exact checkPassKey/setPassKey gate.
@@ -20,6 +22,7 @@
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
 
+#include "UptimeClock.h"
 #include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
 #include "mesh/mesh-pb-constants.h"
@@ -54,10 +57,12 @@ class MockNodeDB : public NodeDB
         numMeshNodes = 0;
     }
 
-    void addNodeWithKey(NodeNum num, const uint8_t *key)
+    // channel: the channel the node was last heard on, which a DM to it with channel 0 goes out on
+    void addNodeWithKey(NodeNum num, const uint8_t *key, uint8_t channel = 0)
     {
         meshtastic_NodeInfoLite n = meshtastic_NodeInfoLite_init_zero;
         n.num = num;
+        n.channel = channel;
         if (key) {
             n.public_key.size = 32;
             memcpy(n.public_key.bytes, key, 32);
@@ -175,12 +180,16 @@ void setUp(void)
     owner = meshtastic_User_init_zero;
     strncpy(owner.long_name, "Original", sizeof(owner.long_name) - 1);
 
+    channelFile = meshtastic_ChannelFile_init_zero; // initDefaults() keeps any secondary a test configured
     channels.initDefaults();
     channels.onConfigChanged();
 }
 
 void tearDown(void)
 {
+    // AdminModule passes remote admin to the client queue; free what no client drained
+    while (meshtastic_MeshPacket *queued = mockService->getForPhone())
+        packetPool.release(queued);
     service = nullptr;
     delete mockService;
     mockService = nullptr;
@@ -242,6 +251,40 @@ void test_session_gate_accepts_key_from_a_get_response(void)
     uint8_t stale[8] = {0x29, 0x04, 0xb4, 0x78, 0xd8, 0x68, 0xa7, 0xff};
     memcpy(bad.session_passkey.bytes, stale, 8);
     TEST_ASSERT_FALSE(admin->checkPassKey(&bad));
+}
+
+// AdminModule::checkPassKey() ages the session passkey on the 64-bit uptime clock. On the 32-bit
+// millis() clock the age of a key repeats every 2^32 ms (~49.7 days), so a node that stayed up and
+// issued no newer key took a setter recorded with the old key as fresh again for another five
+// minutes: an admin command captured once could be replayed a counter cycle later.
+//
+// Regression guarded: going back to a 32-bit stamp or a Throttle::isWithinTimespanMs() age check
+// fails the last assertion. The middle one pins that the key does expire after 300 s.
+void test_expired_session_key_stays_expired_after_a_clock_wrap(void)
+{
+    Time::resetMonotonicForTests();
+    Time::setTestMillis(1000);
+    Time::serviceMonotonic();
+
+    meshtastic_AdminMessage getResponse = meshtastic_AdminMessage_init_zero;
+    admin->setPassKey(&getResponse);
+    meshtastic_AdminMessage setter = meshtastic_AdminMessage_init_zero;
+    setter.session_passkey = getResponse.session_passkey;
+    const bool fresh = admin->checkPassKey(&setter);
+
+    Time::advanceTestMillis(300 * 1000 + 1);
+    Time::serviceMonotonic();
+    const bool expired = admin->checkPassKey(&setter);
+
+    Time::advanceTestMillis(UINT32_MAX - 300 * 1000); // with the step above, exactly 2^32 ms since issue
+    Time::serviceMonotonic();
+    const bool afterWrap = admin->checkPassKey(&setter);
+
+    Time::useRealClock();
+    Time::resetMonotonicForTests();
+    TEST_ASSERT_TRUE(fresh);
+    TEST_ASSERT_FALSE_MESSAGE(expired, "the key must expire 300 s after issue");
+    TEST_ASSERT_FALSE_MESSAGE(afterWrap, "an expired key read as fresh once millis() wrapped");
 }
 
 // Decode the SecurityConfig out of the get_config response a handler queued in myReply.
@@ -493,7 +536,7 @@ void test_pinned_request_keeps_its_key_after_an_unpinned_request(void)
     mockNodeDB->addNodeWithKey(STRANGER_NODE, nullptr);
 
     meshtastic_AdminMessage cfg = meshtastic_AdminMessage_init_zero;
-    cfg.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
+    cfg.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag; // DEVICE_CONFIG (0)
     admin->noteOutgoingAdminRequest(makeOutgoingRequest(QUERIED_NODE, cfg));
 
     meshtastic_AdminMessage own = meshtastic_AdminMessage_init_zero;
@@ -503,13 +546,15 @@ void test_pinned_request_keeps_its_key_after_an_unpinned_request(void)
     meshtastic_AdminMessage m;
     meshtastic_MeshPacket resp = makeModuleConfigResponse(QUERIED_NODE, m); // pki off by default
 
-    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, 0),
-                              "an unpinned request must not relax an earlier request's key pin");
+    TEST_ASSERT_FALSE_MESSAGE(
+        admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, meshtastic_Config_device_tag),
+        "an unpinned request must not relax an earlier request's key pin");
 
     resp.pki_encrypted = true;
     resp.public_key.size = 32;
     memcpy(resp.public_key.bytes, QUERIED_KEY, 32);
-    TEST_ASSERT_TRUE(admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, 0));
+    TEST_ASSERT_TRUE(
+        admin->responseIsSolicited(resp, meshtastic_AdminMessage_get_config_response_tag, meshtastic_Config_device_tag));
 }
 
 // The pin is taken from the destination's stored NodeDB key - the key perhapsEncode will encrypt
@@ -602,6 +647,136 @@ void test_module_config_subtype_must_match(void)
     // Control: a request for the matching subtype does admit it.
     admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE));
     TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+}
+
+// A request without a pinned key went out under a channel key, so its response must come back under that
+// same channel key. Matching on the cleartext header fields alone (from, the request's packet id) let
+// anyone who heard the request answer it on any channel the requester can decode, the public default
+// channel included, and have the answer shown as the remote node's real configuration.
+// Regression guarded: the channel check dropped, a PKC-encrypted response accepted for a request that
+// was not sent over PKC, and the binding taken from the packet's channel field rather than the channel
+// the request actually left on (a DM with channel 0 goes out on the destination's learned channel).
+void test_unpinned_response_must_use_the_request_channel(void)
+{
+    admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE)); // no key: unpinned, channel 0
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.channel = 1;
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "a response on another channel must not answer an unpinned request");
+
+    mp.channel = 0;
+    TEST_ASSERT_TRUE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                             "the response on the request's own channel must still be accepted");
+}
+
+void test_unpinned_response_over_pkc_is_rejected(void)
+{
+    admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE));
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.pki_encrypted = true; // decodes as channel 0, the request's channel
+    mp.public_key.size = 32;
+    memset(mp.public_key.bytes, 0x77, 32);
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "a PKC response must not answer a request that went out under a channel key");
+
+    mp.pki_encrypted = false;
+    mp.public_key.size = 0;
+    TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+}
+
+void test_unpinned_request_binds_the_destination_learned_channel(void)
+{
+    mockNodeDB->addNodeWithKey(STRANGER_NODE, nullptr, 2);                           // no key, last heard on channel 2
+    admin->noteOutgoingAdminRequest(makeOutgoingModuleConfigRequest(STRANGER_NODE)); // channel 0: goes out on 2
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.channel = 0;
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "the request left on channel 2, so channel 0 must not answer it");
+
+    mp.channel = 2;
+    TEST_ASSERT_TRUE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+}
+
+static void setSecondaryChannel(ChannelIndex index, const char *name, const uint8_t (&psk)[16])
+{
+    meshtastic_Channel c = meshtastic_Channel_init_zero;
+    c.index = index;
+    c.role = meshtastic_Channel_Role_SECONDARY;
+    c.has_settings = true;
+    strncpy(c.settings.name, name, sizeof(c.settings.name) - 1);
+    c.settings.psk.size = sizeof(psk);
+    memcpy(c.settings.psk.bytes, psk, sizeof(psk));
+    channels.setChannel(c);
+}
+
+// Two enabled slots with the same name and key decode the same frames, and perhapsDecode attributes a
+// frame to the lowest of them, so the genuine response to a request sent on slot 2 arrives as slot 1.
+// Requiring the exact index dropped it. The binding is to the key, so an equivalent slot must answer,
+// but a slot that only shares the 1-byte hash must not: anyone can pick a key that collides with it.
+// Regression guarded: the exact-index comparison back (the slot-1 response rejected), or a hash-only
+// comparison (the slot-3 response, same hash and different key, accepted).
+void test_unpinned_response_on_an_equivalent_channel_slot_is_accepted(void)
+{
+    const uint8_t key[16] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+    uint8_t collidingKey[16];
+    memcpy(collidingKey, key, sizeof(key));
+    collidingKey[0] = key[1]; // two bytes swapped: the same XOR hash, a different key
+    collidingKey[1] = key[0];
+    setSecondaryChannel(1, "ops", key);
+    setSecondaryChannel(2, "ops", key);
+    setSecondaryChannel(3, "ops", collidingKey);
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL_INT16(channels.getHash(1), channels.getHash(2));
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(channels.getHash(1), channels.getHash(3), "slot 3 must collide on the hash alone");
+
+    meshtastic_MeshPacket request = makeOutgoingModuleConfigRequest(STRANGER_NODE);
+    request.channel = 2; // sent explicitly on slot 2
+    admin->noteOutgoingAdminRequest(request);
+
+    meshtastic_AdminMessage m;
+    meshtastic_MeshPacket mp = makeModuleConfigResponse(STRANGER_NODE, m);
+    mp.channel = 3;
+    TEST_ASSERT_FALSE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                              "a slot sharing only the hash must not answer the request");
+    mp.channel = 0;
+    TEST_ASSERT_FALSE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG));
+
+    mp.channel = 1;
+    TEST_ASSERT_TRUE_MESSAGE(admin->responseIsSolicited(mp, MODULE_CONFIG_RESPONSE, REMOTE_HW_TAG),
+                             "a slot with the same key and hash decodes the same reply and must answer it");
+}
+
+// The reply to an authorized remote admin request that arrived over PKC must be marked pki_encrypted.
+// Unmarked, it is an ordinary DM: perhapsEncode may send it under a channel key, on the channel the
+// requester was last heard on, and anyone holding that key reads the reply (here the security config).
+// Both handleGetConfig() and handleReceivedProtobuf() mark it; this fails only if both stop.
+void test_pkc_admin_request_reply_is_marked_pki(void)
+{
+    mockNodeDB->addNodeWithKey(ADMIN_NODE, ADMIN_KEY, 1); // the admin was last heard on a secondary channel
+
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
+    m.get_config_request = meshtastic_AdminMessage_ConfigType_SECURITY_CONFIG;
+    meshtastic_MeshPacket mp = makeGetConfigRequest(ADMIN_NODE);
+    mp.to = LOCAL_NODE;
+    mp.id = REQUEST_ID;
+    mp.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    mp.pki_encrypted = true;
+    mp.public_key.size = 32;
+    memcpy(mp.public_key.bytes, ADMIN_KEY, 32); // an authorized admin key
+    admin->handleReceivedProtobuf(mp, &m, RX_SRC_RADIO);
+
+    meshtastic_MeshPacket *reply = admin->reply();
+    TEST_ASSERT_NOT_NULL_MESSAGE(reply, "an authorized get_config request must be answered");
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_ADMIN_APP, reply->decoded.portnum);
+    TEST_ASSERT_TRUE_MESSAGE(reply->pki_encrypted, "the reply to a PKC admin request must be marked pki_encrypted");
+    admin->drainReply();
 }
 
 // A matched request is consumed, so a node cannot replay a state-mutating response within the window.
@@ -768,6 +943,7 @@ void setup()
     RUN_TEST(test_remote_setter_without_session_is_rejected);
     RUN_TEST(test_expected_session_key_is_zero_before_any_get);
     RUN_TEST(test_session_gate_accepts_key_from_a_get_response);
+    RUN_TEST(test_expired_session_key_stays_expired_after_a_clock_wrap);
     RUN_TEST(test_remote_security_config_omits_private_key);
     RUN_TEST(test_local_security_config_keeps_private_key);
     RUN_TEST(test_local_security_config_applies_packet_signature_policy);
@@ -786,6 +962,11 @@ void setup()
     RUN_TEST(test_response_with_wrong_request_id_is_rejected);
     RUN_TEST(test_request_without_an_id_admits_nothing);
     RUN_TEST(test_module_config_subtype_must_match);
+    RUN_TEST(test_unpinned_response_must_use_the_request_channel);
+    RUN_TEST(test_unpinned_response_over_pkc_is_rejected);
+    RUN_TEST(test_unpinned_request_binds_the_destination_learned_channel);
+    RUN_TEST(test_unpinned_response_on_an_equivalent_channel_slot_is_accepted);
+    RUN_TEST(test_pkc_admin_request_reply_is_marked_pki);
     RUN_TEST(test_response_is_consumed_no_replay);
     RUN_TEST(test_outgoing_setter_does_not_admit_responses);
     RUN_TEST(test_unsolicited_response_does_not_poison_pins);

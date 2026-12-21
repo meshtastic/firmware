@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -18,6 +19,20 @@
 // YAML below (emit_yaml / loadConfig / readGPIOFromYaml) is likewise guarded.
 #include "yaml-cpp/yaml.h"
 #endif
+
+// On Windows /etc resolves to C:\etc, which any user can create, so the Linux config root maps to
+// the ProgramData directory that the MSI locks down.
+inline std::string hostConfigPath(const std::string &path)
+{
+#ifdef _WIN32
+    const std::string linuxRoot = "/etc/meshtasticd/";
+    if (path.rfind(linuxRoot, 0) == 0) {
+        const char *programData = std::getenv("ProgramData");
+        return std::string(programData ? programData : "C:\\ProgramData") + "\\Meshtastic\\" + path.substr(linuxRoot.size());
+    }
+#endif
+    return path;
+}
 
 extern struct portduino_status_struct {
     bool LoRa_in_error = false;
@@ -334,11 +349,12 @@ extern struct portduino_config_struct {
 
     // Webserver
     std::string webserver_root_path = "";
-    std::string webserver_ssl_key_path = "/etc/meshtasticd/ssl/private_key.pem";
-    std::string webserver_ssl_cert_path = "/etc/meshtasticd/ssl/certificate.pem";
+    std::string webserver_ssl_key_path = hostConfigPath("/etc/meshtasticd/ssl/private_key.pem");
+    std::string webserver_ssl_cert_path = hostConfigPath("/etc/meshtasticd/ssl/certificate.pem");
     int webserverport = -1;
     int webserver_http_port = -1;
     bool webserver_http_bind_all = false;
+    std::string webserver_hostname = ""; // a name the web API answers to besides this host's own, e.g. a reverse proxy's
 
     // Bluetooth (BLE peripheral via BlueZ; Linux only, and only when built with
     // sdbus-c++)
@@ -371,7 +387,7 @@ extern struct portduino_config_struct {
     std::string mac_address_source = "";
     int api_port = -1;
     std::string config_directory = "";
-    std::string available_directory = "/etc/meshtasticd/available.d/";
+    std::string available_directory = hostConfigPath("/etc/meshtasticd/available.d/");
     int maxtophone = 100;
     int MaxNodes = 200;
 
@@ -781,6 +797,8 @@ extern struct portduino_config_struct {
                 out << YAML::Key << "HTTPPort" << YAML::Value << webserver_http_port;
             if (webserver_http_bind_all)
                 out << YAML::Key << "HTTPBindAll" << YAML::Value << true;
+            if (webserver_hostname != "")
+                out << YAML::Key << "Hostname" << YAML::Value << webserver_hostname;
             out << YAML::EndMap; // Webserver
         }
 
