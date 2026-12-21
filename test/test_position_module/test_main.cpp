@@ -1,6 +1,7 @@
 // PositionModule's broadcast-policy and conversion helpers (src/modules/PositionModule.cpp):
 // positionWithinPrecisionCell(), effectiveBroadcastIntervalMs(), shouldSendPositionToPhone(),
-// copyAltitudeFields(), groundSpeedKmhToCmPerSec() and allocAtakPli()'s speed field.
+// copyAltitudeFields(), groundSpeedKmhToCmPerSec() and allocAtakPli()'s speed field, and when allocPositionPacket()
+// lets a TAK Tracker send its PLI.
 //
 // Why: these decide how often a node sends its position and what the payload carries.
 // Regression guarded: jitter inside the precision cell counted as movement, the stationary
@@ -766,6 +767,113 @@ static void test_allocReply_client_answersPositionRequest()
     TEST_ASSERT_FALSE(gateModule->requestIgnored());
 }
 
+// A TAK Tracker sends its position as a TAK V2 PLI, which has no field to say the fix was coarsened, so ATAK would
+// draw a reduced-precision fix as an exact point. So a TAK Tracker sends a PLI only at full precision with a private
+// primary channel; otherwise it sends no PLI at all (and no POSITION_APP in its place) and logs why.
+// Regression guarded: a PLI built from the exact fix going out on a coarse or publicly-decryptable channel (the
+// callsign beside the user's exact location), a PLI on a private position channel while the primary is public, a
+// send on another channel below full precision, and the full-precision private case losing its exact fix.
+static bool sentTakPli(meshtastic_TAKPacketV2 &tak)
+{
+    for (const auto &p : gateRouter->sentPackets) {
+        if (p.decoded.portnum != meshtastic_PortNum_ATAK_PLUGIN_V2)
+            continue;
+        const auto &data = p.decoded.payload;
+        tak = meshtastic_TAKPacketV2_init_zero;
+        return data.size > 1 && data.bytes[0] == 0xff &&
+               pb_decode_from_bytes(data.bytes + 1, data.size - 1, &meshtastic_TAKPacketV2_msg, &tak);
+    }
+    return false;
+}
+
+static void setPrimaryPrecision(uint32_t precision)
+{
+    meshtastic_Channel &primary = channelFile.channels[0];
+    primary.settings.has_module_settings = true;
+    primary.settings.module_settings.position_precision = precision;
+    channels.onConfigChanged();
+}
+
+static void usePublicPrimaryKey()
+{
+    meshtastic_Channel &primary = channelFile.channels[0];
+    primary.settings.psk.size = 1;
+    primary.settings.psk.bytes[0] = 1; // the default key
+    channels.onConfigChanged();
+}
+
+// A second private channel at this precision, at index 1.
+static void addPrivateSecondary(uint32_t precision)
+{
+    channelFile.channels_count = 2;
+    meshtastic_Channel &secondary = channelFile.channels[1];
+    secondary = channelFile.channels[0];
+    secondary.index = 1;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(secondary.settings.name, "team", sizeof(secondary.settings.name) - 1);
+    secondary.settings.psk.size = 32;
+    for (size_t i = 0; i < secondary.settings.psk.size; ++i)
+        secondary.settings.psk.bytes[i] = static_cast<uint8_t>(0x40 + i);
+    secondary.settings.has_module_settings = true;
+    secondary.settings.module_settings.position_precision = precision;
+    channels.onConfigChanged();
+}
+
+static void installTakTracker()
+{
+    installGateFixture();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
+}
+
+static void assertNoPositionSent(const char *expectedLog)
+{
+    meshtastic_TAKPacketV2 tak;
+    TEST_ASSERT_FALSE_MESSAGE(sentTakPli(tak), "a TAK Tracker sent a PLI below full precision or with a public primary");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, positionSends(), "a POSITION_APP went out in the PLI's place");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, logLinesContaining(expectedLog), "the skip was not logged with its reason");
+}
+
+static void test_takTrackerPli_fullPrecisionPrivateChannel_sendsExactFix()
+{
+    installTakTracker();
+    setPrimaryPrecision(32);
+    TEST_ASSERT_TRUE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    meshtastic_TAKPacketV2 tak;
+    TEST_ASSERT_TRUE_MESSAGE(sentTakPli(tak), "no TAK PLI reached the router");
+    TEST_ASSERT_EQUAL_INT32(407825770, tak.latitude_i);
+    TEST_ASSERT_EQUAL_INT32(-1192084390, tak.longitude_i);
+}
+
+static void test_takTrackerPli_belowFullPrecision_sendsNothing()
+{
+    installTakTracker();
+    setPrimaryPrecision(31);
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    assertNoPositionSent("Skip TAK PLI");
+}
+
+// Full precision is impossible on a public key, so the position channel here is a private secondary: only the
+// public primary stops the PLI.
+static void test_takTrackerPli_publicPrimary_sendsNothing()
+{
+    installTakTracker();
+    usePublicPrimaryKey();
+    addPrivateSecondary(32);
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 1));
+    assertNoPositionSent("Skip TAK PLI");
+}
+
+// The primary is private and at full precision, but a send asked for on another channel goes out at that
+// channel's precision.
+static void test_takTrackerPli_sendOnCoarserChannel_sendsNothing()
+{
+    installTakTracker();
+    setPrimaryPrecision(32);
+    addPrivateSecondary(13);
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 1));
+    assertNoPositionSent("Skip TAK PLI");
+}
+
 void setUp(void) {}
 
 void tearDown(void)
@@ -812,6 +920,10 @@ void setup()
     RUN_TEST(test_directSendWhileSharing_reArmsNotice);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);
     RUN_TEST(test_trySmartBroadcast_sharingOff_isQuiet);
+    RUN_TEST(test_takTrackerPli_fullPrecisionPrivateChannel_sendsExactFix);
+    RUN_TEST(test_takTrackerPli_belowFullPrecision_sendsNothing);
+    RUN_TEST(test_takTrackerPli_publicPrimary_sendsNothing);
+    RUN_TEST(test_takTrackerPli_sendOnCoarserChannel_sendsNothing);
     exit(UNITY_END());
 }
 

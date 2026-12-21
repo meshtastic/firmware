@@ -187,6 +187,15 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket(uint32_t atPrecision)
         return nullptr;
     }
 
+#ifndef MESHTASTIC_EXCLUDE_ATAK
+    // A PLI can't say its fix is coarse, so a TAK Tracker sends one only on a private primary at full precision
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER &&
+        (atPrecision < 32 || channels.usesPublicKey(channels.getPrimaryIndex()))) {
+        LOG_WARN("Skip TAK PLI: needs private primary, full precision");
+        return nullptr;
+    }
+#endif
+
     const meshtastic_NodeInfoLite *node = service->refreshLocalMeshNode(); // should guarantee there is now a position
 
     // configuration of POSITION packet
