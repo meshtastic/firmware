@@ -16,6 +16,9 @@
 //   data overflows, at each version's byte-mode capacity boundary, in qrEncodeText() and in qrEncodeSize(),
 //   which the frame uses to drop the PIN where its larger symbol would not fit;
 // - writing past the module buffer instead of rejecting data longer than version 6 holds.
+// - offering a PIN the app would not use: qrPairLinkCarriesPin() admits only 100000-999999. Clients drop a pin
+//   below 100000, and a passkey has six digits while admin config stores any fixed_pin. Either PIN would only make
+//   the larger version 5 symbol, which some panels cannot fit, for a link the app treats as having no PIN.
 #include "TestUtil.h"
 #include "graphics/QrEncode.h"
 #include <Arduino.h>
@@ -123,6 +126,15 @@ static void test_getModule_outside_symbol_is_light()
     TEST_ASSERT_FALSE(qrGetModule(&qr, 0, qr.size));
 }
 
+static void test_pair_link_pin_range_is_six_digits_without_leading_zero()
+{
+    TEST_ASSERT_FALSE(qrPairLinkCarriesPin(0));
+    TEST_ASSERT_FALSE(qrPairLinkCarriesPin(99999)); // 099999: the app drops it
+    TEST_ASSERT_TRUE(qrPairLinkCarriesPin(100000));
+    TEST_ASSERT_TRUE(qrPairLinkCarriesPin(999999));
+    TEST_ASSERT_FALSE(qrPairLinkCarriesPin(1000000)); // seven digits: no passkey
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -132,6 +144,7 @@ void setup()
     RUN_TEST(test_smallest_version_is_chosen_at_each_capacity_boundary);
     RUN_TEST(test_data_beyond_version_6_is_rejected);
     RUN_TEST(test_getModule_outside_symbol_is_light);
+    RUN_TEST(test_pair_link_pin_range_is_six_digits_without_leading_zero);
     exit(UNITY_END());
 }
 

@@ -654,11 +654,10 @@ void drawChirpy(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int1
 // starts, so the link and its QR follow it; nRF52 picks a random PIN only once pairing starts, so the link omits it.
 static bool getPairingPin(uint32_t *pin)
 {
-    // A pairing passkey is six digits; admin config can store a larger fixed_pin
 #if defined(ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
-    return nimbleBluetooth && nimbleBluetooth->getPasskey(pin) && *pin <= 999999;
+    return nimbleBluetooth && nimbleBluetooth->getPasskey(pin) && qrPairLinkCarriesPin(*pin);
 #elif defined(ARCH_NRF52)
-    return nrf52Bluetooth && nrf52Bluetooth->getPasskey(pin) && *pin <= 999999;
+    return nrf52Bluetooth && nrf52Bluetooth->getPasskey(pin) && qrPairLinkCarriesPin(*pin);
 #else
     (void)pin;
     return false;

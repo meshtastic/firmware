@@ -22,3 +22,10 @@ uint8_t qrEncodeSize(const char *text);
 
 // true for a dark module; false outside the symbol
 bool qrGetModule(const QrEncode *qr, uint8_t x, uint8_t y);
+
+// Whether the BLE Pair link may carry this PIN. A passkey has six digits but admin config stores any fixed_pin,
+// and clients drop a pin below 100000 (meshtastic/design#177), so offering one only enlarges the symbol.
+constexpr bool qrPairLinkCarriesPin(uint32_t pin)
+{
+    return pin >= 100000 && pin <= 999999;
+}
