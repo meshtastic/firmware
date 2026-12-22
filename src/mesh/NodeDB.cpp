@@ -5262,6 +5262,13 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
         const auto loadResult = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
                                           &meshtastic_BackupPreferences_msg, &backup);
         success = loadResult == LoadFileResult::LOAD_SUCCESS;
+        if (success && (((restoreWhat & SEGMENT_CONFIG) && !backup.has_config) ||
+                        ((restoreWhat & SEGMENT_MODULECONFIG) && !backup.has_module_config) ||
+                        ((restoreWhat & SEGMENT_DEVICESTATE) && !backup.has_owner) ||
+                        ((restoreWhat & SEGMENT_CHANNELS) && !backup.has_channels))) {
+            LOG_ERROR("Backup missing requested preference section");
+            return false;
+        }
         if (success) {
             if (restoreWhat & SEGMENT_CONFIG) {
                 config = backup.config;
