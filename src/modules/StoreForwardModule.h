@@ -34,7 +34,7 @@ struct PacketHistoryStruct {
 
 class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<meshtastic_StoreAndForward>
 {
-    friend class StoreForwardModuleTestShim; // test/test_store_forward stands in for a replay in progress
+    friend class StoreForwardModuleTestShim; // test/test_admin_radio stands in for a replay in progress
     // packetHistory is allocated with ps_calloc / calloc, so it must be released with free(),
     // not delete[].
     struct CFreeDeleter {
@@ -79,8 +79,8 @@ class StoreForwardModule : private concurrency::OSThread, public ProtobufModule<
     static bool isReplayable(const PacketHistoryStruct &entry, NodeNum dest, uint8_t channel);
 
     void historySend(uint32_t secAgo, uint32_t to, uint8_t channel = ANY_CHANNEL);
-    /// A channel slot's key or name changed: stop a replay limited to that slot, since its requester proved the old one.
-    void forgetChannel(uint8_t channel);
+    /// The channels changed: end the replay in progress, whose requester proved the old ones. Our phone's resumes.
+    void stopReplay();
     uint32_t getNumAvailablePackets(NodeNum dest, uint32_t last_time, uint8_t channel = ANY_CHANNEL);
 
     /**

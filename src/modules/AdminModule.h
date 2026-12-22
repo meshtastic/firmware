@@ -52,7 +52,7 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
 #endif
 
     uint8_t session_passkey[8] = {0};
-    uint32_t session_time = 0;        // millis() when the current session passkey was issued
+    uint64_t session_time = 0;        // Time::getMillisMonotonic() when the passkey was issued; 32-bit millis wraps
     bool sessionPasskeyValid = false; // separate flag: millis() 0 at boot is a valid issue time
 
     void saveChanges(int saveWhat, bool shouldReboot = true);
@@ -137,6 +137,7 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
 
     void setPassKey(meshtastic_AdminMessage *res);
     bool checkPassKey(meshtastic_AdminMessage *res);
+    bool sessionPasskeyYoungerThan(uint32_t ms) const;
 
     bool messageIsResponse(const meshtastic_AdminMessage *r);
     bool messageIsRequest(const meshtastic_AdminMessage *r);

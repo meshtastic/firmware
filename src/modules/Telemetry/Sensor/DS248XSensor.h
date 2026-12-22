@@ -8,7 +8,8 @@
 #include <Adafruit_DS248x.h>
 
 #ifndef DS248X_I2C_CLOCK_SPEED
-#define DS248X_I2C_CLOCK_SPEED 400000
+// Max speed 400kHz, but on a bus shared with 100kHz sensors the chip and its probes are often not found after the change
+#define DS248X_I2C_CLOCK_SPEED 100000
 #endif
 
 #ifndef DS18B20_CMD_SKIP_ROM

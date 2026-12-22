@@ -101,6 +101,8 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     bool sendOurPositionToPhone();
     // Tells the phone a tracker deep sleep follows in 5 s
     void announceSleep();
+    // A power-saving tracker deep-sleeps after each position attempt
+    void armTrackerSleep();
     bool sleepHeldOff = false; // a pending deep sleep waits on recent user input, not yet announced
     bool hasSentPositionToPhone = false;
     uint32_t lastPhoneSendMs = 0;
