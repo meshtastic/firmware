@@ -4,4 +4,7 @@ Lora:
   Module: sim
 Display:
   Panel: ILI9488
+  Width: 480
+  Height: 320
+  DC: 24
   spidev: spidev10.0
