@@ -11,7 +11,7 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
 {
     enum PendingISR { ISR_NONE = 0, ISR_RX, ISR_TX, TRANSMIT_DELAY_COMPLETED };
 
-    MeshPacketQueue txQueue = MeshPacketQueue(MAX_TX_QUEUE);
+    MeshPacketQueue txQueue{MAX_TX_QUEUE};
 
   public:
     SimRadio();
@@ -35,9 +35,12 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
 
     /** Like cancelSending(), but only if the queued packet is addressed to `to` */
     virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+    bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+    bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path) override;
 
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override;
 
     /**
      * Start waiting to receive a message
@@ -45,6 +48,8 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
      * External functions can call this method to wake the device from sleep.
      */
     virtual void startReceive(meshtastic_MeshPacket *p);
+    void dropPathWork() override;
+    void resumePathWork() override;
 
     meshtastic_QueueStatus getQueueStatus() override;
 
@@ -62,6 +67,7 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
   protected:
     /// are _trying_ to receive a packet currently (note - we might just be waiting for one)
     bool isReceiving = true;
+    volatile bool pathPaused = false;
 
   private:
     /** Release a packet taken out of txQueue by a cancel; returns whether one was taken */
@@ -80,8 +86,8 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
 
     void onNotify(uint32_t notification);
 
-    // start an immediate transmit
-    virtual void startSend(meshtastic_MeshPacket *txp);
+    // start an immediate transmit; false if the path hook dropped it
+    bool startSend(meshtastic_MeshPacket *txp);
 
     // derive packet length
     size_t getPacketLength(meshtastic_MeshPacket *p);

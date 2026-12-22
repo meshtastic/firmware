@@ -35,9 +35,24 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     ErrorCode send(meshtastic_MeshPacket *p) override;
     bool cancelSending(NodeNum from, PacketId id) override;
     bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+    bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path) override;
+#endif
     bool findInTxQueue(NodeNum from, PacketId id) override;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+#endif
     bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) override;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path) override;
+#endif
     void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+    void dropPathWork() override;
+    void resumePathWork() override;
+#endif
     meshtastic_QueueStatus getQueueStatus() override;
     bool canSleep(bool deepSleep = false) override { return txQueue.empty(); }
     /// The chip is on the device, which checks it when we push LORA_24 and keeps its own region if it can't.
@@ -92,16 +107,28 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     void deliverReceived(const meshtastic_MeshPacket &p);
     void releaseFrame(meshtastic_MeshPacket *p);
     void scheduleTx();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    bool scheduledFrontCurrent() const;
+#endif
     void serviceTxQueue();
 
     std::unique_ptr<TransparentLink> link;
     State state = State::Disconnected;
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    MeshPacketQueue txQueue{MAX_TX_QUEUE};
+    bool scheduledValid = false;
+    meshtastic_MeshPacket scheduledSnapshot = meshtastic_MeshPacket_init_zero; // queue front txDueMs was computed for
+#else
     MeshPacketQueue txQueue = MeshPacketQueue(MAX_TX_QUEUE);
     const meshtastic_MeshPacket *scheduledPacket = nullptr; // the queue front txDueMs was computed for
+#endif
     uint32_t txDueMs = 0;
     uint32_t txBusyUntilMs = 0; // end of the last forwarded frame's airtime
     bool txBusySet = false;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    volatile bool pathPaused = false;
+#endif
 
     bool openAttempted = false;
     bool openFailureLogged = false;

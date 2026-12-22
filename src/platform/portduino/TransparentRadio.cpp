@@ -5,7 +5,12 @@
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "NodeDB.h"
-#include "RadioTxHook.h"
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+#include "RadioPathHook.h"
+#include "RadioPathService.h"
+#else
+#include "modules/MeshBeaconModule.h"
+#endif
 #include "Router.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
@@ -23,15 +28,20 @@ constexpr size_t WAKE_BYTES = 32; // a sleeping device's serial API wakes on a r
 // First release with LoRaConfig.transparent_mode. Older firmware would apply our settings, then route on its own.
 constexpr unsigned MIN_FIRMWARE[3] = {2, 8, 3};
 
-bool firmwareSupportsTransparentMode(const char *version)
+bool firmwareAtLeast(const char *version, const unsigned min[3])
 {
     unsigned v[3] = {0, 0, 0};
     if (sscanf(version, "%u.%u.%u", &v[0], &v[1], &v[2]) < 3)
         return true; // unparseable: let the read-back decide
     for (int i = 0; i < 3; i++)
-        if (v[i] != MIN_FIRMWARE[i])
-            return v[i] > MIN_FIRMWARE[i];
+        if (v[i] != min[i])
+            return v[i] > min[i];
     return true;
+}
+
+bool firmwareSupportsTransparentMode(const char *version)
+{
+    return firmwareAtLeast(version, MIN_FIRMWARE);
 }
 
 /// The first setting that puts the two configs on different air, or nullptr if they agree.
@@ -54,6 +64,13 @@ const char *firstRfDifference(const meshtastic_Config_LoRaConfig &a, const mesht
     return nullptr;
 }
 } // namespace
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+static bool sameScheduledPacket(const meshtastic_MeshPacket &a, const meshtastic_MeshPacket &b)
+{
+    return memcmp(&a, &b, sizeof(a)) == 0;
+}
+#endif
 
 TransparentRadio::TransparentRadio(std::unique_ptr<TransparentLink> link)
     : concurrency::OSThread("TransparentRadio"), link(std::move(link))
@@ -98,12 +115,42 @@ meshtastic_QueueStatus TransparentRadio::getQueueStatus()
 
 ErrorCode TransparentRadio::send(meshtastic_MeshPacket *p)
 {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    if (pathPaused) {
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+#endif
     if (disabled || !config.lora.tx_enabled || config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
         packetPool.release(p);
         return ERRNO_DISABLED;
     }
     if (p->to == NODENUM_BROADCAST_NO_LORA)
         return ERRNO_SHOULD_RELEASE;
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(p, ctx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_WARN("Transparent radio: drop 0x%08x with non-pool path context", p->id);
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+    if (lookup == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid()) {
+        if (!radioPathService.validatePacketContext(ctx)) {
+            LOG_WARN("Transparent radio: drop 0x%08x with stale path context", p->id);
+            packetPool.release(p);
+            return ERRNO_DISABLED;
+        }
+        const PathRef home = radioPathService.refFor(0);
+        if (radioPathService.publishedPathCount() > 1 && !(ctx.path == home)) {
+            LOG_WARN("Transparent radio: %s cannot place path %u for 0x%08x", link->describe().c_str(), (unsigned)ctx.path.id,
+                     p->id);
+            packetPool.release(p);
+            return ERRNO_DISABLED;
+        }
+    }
+#endif
 
     bool dropped = false;
     if (!txQueue.enqueue(p, &dropped)) {
@@ -113,7 +160,11 @@ ErrorCode TransparentRadio::send(meshtastic_MeshPacket *p)
     }
     if (dropped)
         txDrop++;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    if (!scheduledFrontCurrent())
+#else
     if (txQueue.getFront() != scheduledPacket)
+#endif
         scheduleTx();
     return ERRNO_OK;
 }
@@ -136,10 +187,37 @@ bool TransparentRadio::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
     return true;
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+bool TransparentRadio::cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, 0, 0, &path);
+    if (!p)
+        return false;
+    releaseFrame(p);
+    return true;
+}
+
+bool TransparentRadio::cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, 0, to, &path);
+    if (!p)
+        return false;
+    releaseFrame(p);
+    return true;
+}
+#endif
+
 bool TransparentRadio::findInTxQueue(NodeNum from, PacketId id)
 {
     return txQueue.find(from, id);
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+bool TransparentRadio::findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    return txQueue.find(from, id, &path);
+}
+#endif
 
 bool TransparentRadio::removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt)
 {
@@ -149,6 +227,17 @@ bool TransparentRadio::removePendingTXPacket(NodeNum from, PacketId id, uint32_t
     releaseFrame(p);
     return true;
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+bool TransparentRadio::removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, hop_limit_lt, 0, &path);
+    if (!p)
+        return false;
+    releaseFrame(p);
+    return true;
+}
+#endif
 
 void TransparentRadio::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
 {
@@ -164,20 +253,73 @@ void TransparentRadio::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
     }
     if (dropped)
         txDrop++;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    if (txQueue.frontIs(p)) // its due time moved; any other front is picked up by serviceTxQueue()
+#else
     if (txQueue.getFront() == p) // its due time moved; any other front is picked up by serviceTxQueue()
+#endif
         scheduleTx();
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+void TransparentRadio::clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false, 0, 0, &path);
+    if (!p)
+        return;
+    p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+    bool dropped = false;
+    if (!txQueue.enqueue(p, &dropped)) {
+        txDrop++;
+        releaseFrame(p);
+        return;
+    }
+    if (dropped)
+        txDrop++;
+    if (txQueue.frontIs(p))
+        scheduleTx();
+}
+#endif
+
 void TransparentRadio::releaseFrame(meshtastic_MeshPacket *p)
 {
-    if (p == scheduledPacket) // its address can come back from the pool as a different packet
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    if (p && scheduledValid && sameScheduledPacket(*p, scheduledSnapshot))
+        scheduledValid = false;
+#else
+    if (p == scheduledPacket)
         scheduledPacket = nullptr;
-    RadioTxHooks::packetReleased(this, p);
+#endif
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    MeshBeaconModule::clearTargetRadioSettings(p);
+#endif
     packetPool.release(p);
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+void TransparentRadio::dropPathWork()
+{
+    pathPaused = true;
+    meshtastic_MeshPacket *p;
+    while ((p = txQueue.dequeue()) != nullptr)
+        releaseFrame(p);
+    scheduledValid = false;
+}
+
+void TransparentRadio::resumePathWork()
+{
+    pathPaused = false;
+    if (!disabled)
+        scheduleTx();
+}
+#endif
+
 int32_t TransparentRadio::runOnce()
 {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    if (pathPaused)
+        return POLL_INTERVAL_MS;
+#endif
     if (state == State::Disconnected && (!openAttempted || Throttle::hasElapsed(lastOpenAttemptMs, reconnectIntervalMs))) {
         openAttempted = true;
         lastOpenAttemptMs = Time::getMillis();
@@ -224,7 +366,11 @@ int32_t TransparentRadio::runOnce()
         sendHeartbeat();
 
     serviceTxQueue();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    return (link->isOpen() || link->openPending() || scheduledValid) ? POLL_INTERVAL_MS : reconnectIntervalMs;
+#else
     return (link->isOpen() || link->openPending() || scheduledPacket) ? POLL_INTERVAL_MS : reconnectIntervalMs;
+#endif
 }
 
 void TransparentRadio::setState(State next)
@@ -503,7 +649,6 @@ void TransparentRadio::pushConfig()
     if (!sendAdmin(set, false))
         return;
     pushedLora = want;
-
     meshtastic_AdminMessage get = meshtastic_AdminMessage_init_zero;
     get.which_payload_variant = meshtastic_AdminMessage_get_config_request_tag;
     get.get_config_request = meshtastic_AdminMessage_ConfigType_LORA_CONFIG;
@@ -658,12 +803,52 @@ void TransparentRadio::deliverReceived(const meshtastic_MeshPacket &p)
     mp->rx_time = 0; // the router stamps our own arrival time
     mp->has_rx_time = false;
     rxGood++;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    const uint32_t airtimeMs = RadioInterface::getPacketTime(mp, true);
+    if (airTime)
+        airTime->logAirtime(RX_LOG, airtimeMs);
+    printPacket("Lora RX", mp);
+    RxStatus status;
+    status.airtimeMs = airtimeMs;
+    status.detectorValid = false; // legacy external device reports no placement; never attribute the home slot
+    deliverToReceiver(mp, RadioPathHooks::captureRx(*this, status));
+#else
     if (airTime)
         airTime->logAirtime(RX_LOG, RadioInterface::getPacketTime(mp, true));
     printPacket("Lora RX", mp);
     deliverToReceiver(mp);
+#endif
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+bool TransparentRadio::scheduledFrontCurrent() const
+{
+    meshtastic_MeshPacket front;
+    return scheduledValid && txQueue.frontSnapshot(front) && sameScheduledPacket(front, scheduledSnapshot);
+}
+
+void TransparentRadio::scheduleTx()
+{
+    meshtastic_MeshPacket p;
+    if (!txQueue.frontSnapshot(p)) {
+        scheduledValid = false;
+        return;
+    }
+    scheduledSnapshot = p;
+    scheduledValid = true;
+    const uint32_t now = Time::getMillis();
+    uint32_t delay;
+    if (p.tx_after)
+        delay = Throttle::deadlinePassedAt(now, p.tx_after) ? 0 : p.tx_after - now;
+    else if (p.rx_snr == 0 && p.rx_rssi == 0) // generated here
+        delay = getTxDelayMsec();
+    else // a relay: SNR-weighted, so the best-placed relayer goes first and the rest can cancel
+        delay = getTxDelayMsecWeighted(&p);
+    const uint32_t busy = (txBusySet && !Throttle::deadlinePassedAt(now, txBusyUntilMs)) ? txBusyUntilMs - now : 0;
+    // An explicit tx_after is a deadline of its own, so it overlaps the busy time rather than following it.
+    txDueMs = p.tx_after ? now + std::max(busy, delay) : now + busy + delay;
+}
+#else
 void TransparentRadio::scheduleTx()
 {
     meshtastic_MeshPacket *p = txQueue.getFront();
@@ -682,7 +867,63 @@ void TransparentRadio::scheduleTx()
     // An explicit tx_after is a deadline of its own, so it overlaps the busy time rather than following it.
     txDueMs = p->tx_after ? now + std::max(busy, delay) : now + busy + delay;
 }
+#endif
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+void TransparentRadio::serviceTxQueue()
+{
+    if (!scheduledFrontCurrent()) // cancelled, replaced or newly queued since we last looked
+        scheduleTx();
+    if (!scheduledValid)
+        return;
+    const uint32_t now = Time::getMillis();
+    if (!Throttle::deadlinePassedAt(now, txDueMs))
+        return;
+    if (state == State::Ready && deviceQueueFree == 0) {
+        txDueMs = now + POLL_INTERVAL_MS; // the device sends a QueueStatus when space frees up
+        return;
+    }
+
+    meshtastic_MeshPacket *p = txQueue.dequeue();
+    if (!p) {
+        scheduledValid = false;
+        return;
+    }
+    scheduledValid = false;
+    if (state != State::Ready) {
+        LOG_DEBUG_RADIO("Transparent radio: drop 0x%08x, device not ready", p->id);
+        txDrop++;
+    } else if (p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+        LOG_WARN("Transparent radio: drop 0x%08x, not encrypted", p->id);
+        txDrop++;
+    } else {
+        PacketContext ctx;
+        const PacketContextLookup lookup = packetPool.lookupPacketContext(p, ctx);
+        if (lookup == PacketContextLookup::NotPool) {
+            LOG_WARN("Transparent radio: drop 0x%08x with non-pool path context", p->id);
+            txDrop++;
+            releaseFrame(p);
+            scheduleTx();
+            return;
+        }
+        if (forward(p)) {
+            const uint32_t airtimeMs = RadioInterface::getPacketTime(p);
+            if (airTime)
+                airTime->logAirtime(TX_LOG, airtimeMs);
+            txBusyUntilMs = now + airtimeMs;
+            txBusySet = true;
+            txGood++;
+            if (deviceQueueFree > 0)
+                deviceQueueFree--;
+            printPacket("Sent via transparent radio", p);
+        } else {
+            txDrop++;
+        }
+    }
+    releaseFrame(p);
+    scheduleTx();
+}
+#else
 void TransparentRadio::serviceTxQueue()
 {
     if (txQueue.getFront() != scheduledPacket) // cancelled, replaced or newly queued since we last looked
@@ -701,28 +942,49 @@ void TransparentRadio::serviceTxQueue()
     if (state != State::Ready) {
         LOG_DEBUG_RADIO("Transparent radio: drop 0x%08x, device not ready", p->id);
         txDrop++;
-    } else if (RadioTxHooks::holdsRadio(p)) {
-        LOG_WARN("Transparent radio: drop 0x%08x, it needs its own radio settings, which the device can't switch per packet",
-                 p->id);
-        txDrop++;
     } else if (p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
         LOG_WARN("Transparent radio: drop 0x%08x, not encrypted", p->id);
         txDrop++;
-    } else if (forward(p)) {
-        const uint32_t airtimeMs = RadioInterface::getPacketTime(p);
-        if (airTime)
-            airTime->logAirtime(TX_LOG, airtimeMs);
-        txBusyUntilMs = now + airtimeMs;
-        txBusySet = true;
-        txGood++;
-        if (deviceQueueFree > 0)
-            deviceQueueFree--;
-        printPacket("Sent via transparent radio", p);
     } else {
-        txDrop++;
+        bool nonLocalPhy = false;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+        PacketContext ctx;
+        const PacketContextLookup lookup = packetPool.lookupPacketContext(p, ctx);
+        if (lookup == PacketContextLookup::NotPool) {
+            LOG_WARN("Transparent radio: drop 0x%08x with non-pool path context", p->id);
+            txDrop++;
+            releaseFrame(p);
+            scheduleTx();
+            return;
+        }
+        if (lookup == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid() &&
+            !(ctx.path == radioPathService.refFor(0)))
+            nonLocalPhy = true;
+#else
+        if (MeshBeaconModule::hasTargetRadioSettings(p))
+            nonLocalPhy = true;
+#endif
+        if (nonLocalPhy) {
+            LOG_WARN("Transparent radio: drop 0x%08x, it needs its own radio settings, which the device can't switch per packet",
+                     p->id);
+            txDrop++;
+        } else if (forward(p)) {
+            const uint32_t airtimeMs = RadioInterface::getPacketTime(p);
+            if (airTime)
+                airTime->logAirtime(TX_LOG, airtimeMs);
+            txBusyUntilMs = now + airtimeMs;
+            txBusySet = true;
+            txGood++;
+            if (deviceQueueFree > 0)
+                deviceQueueFree--;
+            printPacket("Sent via transparent radio", p);
+        } else {
+            txDrop++;
+        }
     }
     releaseFrame(p);
     scheduleTx();
 }
+#endif
 
 #endif

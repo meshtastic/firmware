@@ -44,7 +44,11 @@
 #include "mesh/MeshRadio.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
+#include "mesh/RadioPathService.h"
 #include "mesh/Router.h"
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+#include "modules/MeshBeaconModule.h"
+#endif
 #include "support/MockMeshService.h"
 #include <algorithm>
 #include <cstring>
@@ -327,6 +331,7 @@ static meshtastic_MeshPacket *makeOutgoing(PacketId id, uint32_t dueInMs)
 void setUp(void)
 {
     Time::setTestMillis(CLOCK_BASE_MS);
+    radioPathService.reset();
     statsPolls.clear();
     config = meshtastic_LocalConfig_init_zero;
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
@@ -1389,6 +1394,50 @@ void test_endpoint_parsing(void)
     TEST_ASSERT_NULL(makeTransparentLink(":4403").get());
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+// With the path adapter compiled in, a legacy device cannot place a nonzero path, so admission refuses it.
+void test_legacy_device_still_rejects_target_path_request(void)
+{
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(config.lora, PRIMARY_CHANNEL_NAME, RadioPathResolveOptions{}, true, res));
+    RadioPath paths[2] = {res.path, res.path};
+    paths[1].frequencyMHz = paths[0].frequencyMHz + 0.4f;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    bringReady();
+
+    meshtastic_MeshPacket *p = makeOutgoing(0x90010002, 0);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(1)));
+    TEST_ASSERT_EQUAL(ERRNO_DISABLED, radio->send(p));
+}
+#endif
+
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT
+// Adapter excluded or whole feature off: legacy forwarding must still drop a frame that needs its own
+// radio settings before it reaches the device (as RadioPathHooks holds the radio elsewhere).
+void test_legacy_device_rejects_target_radio_request_before_forwarding(void)
+{
+    bringReady();
+    meshtastic_MeshPacket *p = makeOutgoing(0x90010003, 3000);
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    TEST_ASSERT_TRUE(MeshBeaconModule::setTargetRadioSettings(p, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, 1, false,
+                                                              meshtastic_Config_LoRaConfig_RegionCode_US, -1, true));
+#else
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(config.lora, PRIMARY_CHANNEL_NAME, RadioPathResolveOptions{}, true, res));
+    RadioPath paths[2] = {res.path, res.path};
+    paths[1].frequencyMHz = paths[0].frequencyMHz + 0.4f;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(1)));
+#endif
+    TEST_ASSERT_EQUAL(ERRNO_OK, radio->send(p));
+    Time::advanceTestMillis(3000);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->txDrop, "legacy device must drop a target-path frame before forwarding");
+    TEST_ASSERT_EQUAL_UINT32(0, radio->txGood);
+    TEST_ASSERT_EQUAL_MESSAGE(0, takeToRadio().size(), "no frame reaches a device that cannot switch per packet");
+}
+#endif
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1435,6 +1484,12 @@ void setup()
     RUN_TEST(test_telemetry_from_another_node_is_ignored);
     RUN_TEST(test_leaving_ready_drops_the_device_figures);
     RUN_TEST(test_telemetry_before_ready_is_ignored);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    RUN_TEST(test_legacy_device_still_rejects_target_path_request);
+#endif
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT
+    RUN_TEST(test_legacy_device_rejects_target_radio_request_before_forwarding);
+#endif
     exit(UNITY_END());
 }
 
