@@ -196,8 +196,7 @@ bool RF95Interface::init()
 // recovery of a chip that lost its state.
 bool RF95Interface::reinitChip()
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
+    // Recovery reaches begin() without the params path, so convert the resolved path power here.
     limitPower(RF95_MAX_POWER);
 #ifndef USE_RF95_RFO
     // PA_BOOST takes 2-17 dBm or exactly 20 dBm: RadioLib rejects 18 and 19 (CN's limit is 19)

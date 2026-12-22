@@ -147,7 +147,7 @@ template <typename T> bool LR20x0Interface<T>::init()
     LOG_DEBUG_RADIO("Use default irqDioNum %d", lora.irqDioNum);
 #endif
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR2021_MAX_POWER_HF);
     } else {
         limitPower(LR2021_MAX_POWER); // default clamp for non-wide freq range
@@ -241,7 +241,7 @@ template <typename T> bool LR20x0Interface<T>::init()
     }
 
     if (res == RADIOLIB_ERR_NONE) {
-        if (config.lora.sx126x_rx_boosted_gain) { // the name is unfortunate but historically accurate
+        if (getResolvedPath().rxGain) { // the name is unfortunate but historically accurate
             res = lora.setRxBoostedGainMode(LR2021_RX_GAIN_BOOST_LEVEL);
             LOG_INFO("Set RX gain to boosted mode (level %d); result: %d", LR2021_RX_GAIN_BOOST_LEVEL, res);
         } else {
@@ -275,7 +275,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
     rearmState = REARM_NONE;
 #endif
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) {
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) {
         limitPower(LR2021_MAX_POWER_HF);
     } else {
         limitPower(LR2021_MAX_POWER);
@@ -355,7 +355,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
 
         // Warn-only, as in LR11x0: a rejected gain mode is cosmetic and not a lost-state signature, so
         // it must not drag reconfigure() into a full chip reset.
-        err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
+        err = lora.setRxBoostedGainMode(getResolvedPath().rxGain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
         if (err != RADIOLIB_ERR_NONE)
             LOG_WARN("LR20x0 setRxBoostedGainMode %s%d", radioLibErr, err);
     }
@@ -455,7 +455,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
 #endif
 
-        res = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
+        res = lora.setRxBoostedGainMode(getResolvedPath().rxGain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
         if (res != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR20x0 band-hop setRxBoostedGainMode %s%d", radioLibErr, res);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
@@ -869,7 +869,7 @@ template <typename T> bool LR20x0Interface<T>::resetAGC()
     lora.calibrateImageRejection(getFreq() - 4.0f, getFreq() + 4.0f);
 
     // 5. Re-apply RX boosted gain mode
-    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
+    lora.setRxBoostedGainMode(getResolvedPath().rxGain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
 
     // 6. Resume receiving
     startReceive();

@@ -81,8 +81,7 @@ template <typename T> bool SX128xInterface<T>::init()
 // recovery of a chip that lost its state.
 template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
+    // Recovery reaches begin() without the params path, so convert the resolved path power here.
     limitPower(SX128X_MAX_POWER);
 
     preambleLength = 12; // 12 is the default for this chip, 32 does not RX at all
@@ -93,25 +92,17 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
         return false;
 
-    if ((config.lora.region != meshtastic_Config_LoRaConfig_RegionCode_LORA_24) && (res == RADIOLIB_ERR_INVALID_FREQUENCY)) {
+    if ((getResolvedPath().region != meshtastic_Config_LoRaConfig_RegionCode_LORA_24) &&
+        (res == RADIOLIB_ERR_INVALID_FREQUENCY)) {
         // Boot-time only: rebooting out of a runtime recovery would reintroduce exactly the crash this
         // recovery path exists to avoid, and would do it while a config save is still pending.
         if (!fromInit) {
             LOG_ERROR("SX128x rejected the frequency during recovery; leaving region alone");
             return false;
         }
-        LOG_WARN("Radio only supports 2.4GHz LoRa. Adjusting Region and rebooting");
-        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_LORA_24;
-        nodeDB->saveToDisk(SEGMENT_CONFIG);
-        delay(2000);
-#if defined(ARCH_ESP32)
-        ESP.restart();
-#elif defined(ARCH_NRF52)
-        nrf52FlashQuiesce(); // reset with the flash layer quiesced, like every other nRF52 reset path
-        NVIC_SystemReset();
-#else
-        LOG_ERROR("FIXME implement reboot for this platform. Skip for now");
-#endif
+        LOG_WARN("Radio only supports 2.4GHz LoRa; deferring region correction to the boot transaction");
+        regionCorrectionPending = true;
+        return false;
     }
 
     LOG_INFO("Frequency set to %f", getFreq());

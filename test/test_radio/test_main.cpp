@@ -95,7 +95,11 @@ class TestableRadioInterface : public RadioInterface
     uint8_t getSf() const { return sf; }
     float getBw() const { return bw; }
     int8_t getPower() const { return power; }
-    void limitPowerPublic(int8_t loraMaxPower) { limitPower(loraMaxPower); }
+    void limitPowerPublic(int8_t loraMaxPower)
+    {
+        resolvedPath.power = config.lora.tx_power; // limitPower() starts from the resolved path, not the config
+        limitPower(loraMaxPower);
+    }
 
     size_t beginSendingPublic(meshtastic_MeshPacket *p) { return beginSending(p); }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }

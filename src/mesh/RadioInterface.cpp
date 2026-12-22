@@ -10,6 +10,8 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "RF95Interface.h"
+#include "RadioPath.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "SX1262Interface.h"
 #include "SX1268Interface.h"
@@ -381,6 +383,43 @@ extern SPIClass SPI1;
 #endif
 #endif
 
+static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora, bool supportsSubGhz,
+                                            bool rebootAfter)
+{
+    const RadioDiscoveryCorrection correction =
+        radioDiscoveryRegionCorrection(config.lora.region, identified, wideLora, supportsSubGhz);
+    if (!correction.applies)
+        return true;
+    LOG_WARN("Radio region unusable; correcting to %s", getRegion(correction.region)->name);
+    const meshtastic_Config_LoRaConfig previousLora = config.lora;
+    config.lora.region = correction.region;
+    RadioInterface::clampConfigLora(config.lora);
+    initRegion();
+    if (!radioPathService.rebuildFromSettings()) {
+        LOG_ERROR("Region correction rebuild failed; keeping region");
+        config.lora = previousLora;
+        initRegion();
+        return false;
+    }
+    if (nodeDB) {
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+        nodeDB->refreshCommittedLoraSlot();
+    }
+    if (rebootAfter) {
+        rebootAtMsec = Time::timerEndsAtMillis(5000);
+        return true;
+    }
+    if (rIf && !rIf->reconfigure()) {
+        LOG_WARN("Reconfigure failed, rebooting");
+        if (screen) {
+            screen->showSimpleBanner("Rebooting...");
+        }
+        rebootAtMsec = Time::timerEndsAtMillis(5000);
+        return false;
+    }
+    return true;
+}
+
 std::unique_ptr<RadioInterface> initLoRa()
 {
     std::unique_ptr<RadioInterface> rIf = nullptr;
@@ -457,6 +496,15 @@ std::unique_ptr<RadioInterface> initLoRa()
 
     if (!rIf->init()) {
         LOG_WARN("No %s radio", portduino_config.loraModules[portduino_config.lora_module].c_str());
+        if (rIf->regionCorrectionRequired()) {
+            const RadioDiscoveryCorrection correction = radioDiscoveryRegionCorrection(config.lora.region, true, true, false);
+            if (correction.applies) {
+                if (!applyDiscoveredRegionCorrection(rIf.get(), true, true, false, true))
+                    LOG_ERROR("Region correction rebuild failed");
+                rIf = nullptr;
+                return nullptr;
+            }
+        }
         rIf = nullptr;
         exit(EXIT_FAILURE);
     } else {
@@ -657,7 +705,10 @@ std::unique_ptr<RadioInterface> initLoRa()
     if (!rIf) {
         rIf = std::unique_ptr<SX1280Interface>(new SX1280Interface(loraHal, SX128X_CS, SX128X_DIO1, SX128X_RESET, SX128X_BUSY));
         if (!rIf->init()) {
+            const bool needsWideLora = rIf->regionCorrectionRequired();
             LOG_WARN("No SX1280 radio");
+            if (needsWideLora && !applyDiscoveredRegionCorrection(rIf.get(), true, true, false, true))
+                LOG_ERROR("Wide-LoRa region correction rebuild failed");
             rIf = nullptr;
         } else {
             LOG_INFO("SX1280 init success");
@@ -666,19 +717,12 @@ std::unique_ptr<RadioInterface> initLoRa()
     }
 #endif
 
-    // check if the radio chip matches the selected region
-    if ((config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) && rIf && (!rIf->wideLora())) {
-        LOG_WARN("LoRa chip does not support 2.4GHz. Revert to unset");
-        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
-        nodeDB->saveToDisk(SEGMENT_CONFIG);
-
-        if (rIf && !rIf->reconfigure()) {
-            LOG_WARN("Reconfigure failed, rebooting");
-            if (screen) {
-                screen->showSimpleBanner("Rebooting...");
-            }
-            rebootAtMsec = Time::timerEndsAtMillis(5000);
-        }
+    // check if the radio chip matches the selected region after successful identification
+    if (!applyDiscoveredRegionCorrection(rIf.get(), rIf != nullptr, rIf && rIf->wideLora(), rIf && rIf->supportsSubGhz(),
+                                         false)) {
+        LOG_ERROR("Region correction failed; radio disabled, region unsaved");
+        if (rIf)
+            rIf->disable();
     }
     return rIf;
 }
@@ -803,9 +847,11 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
 /**
  * Get duty cycle for current region. EU_866: 10% for routers, 2.5% for mobile.
  */
-float getEffectiveDutyCycle()
+float getEffectiveDutyCycle(const RegionInfo *region)
 {
-    if (myRegion->code == meshtastic_Config_LoRaConfig_RegionCode_EU_866) {
+    if (!region)
+        return 100.0f;
+    if (region->code == meshtastic_Config_LoRaConfig_RegionCode_EU_866) {
         if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
             config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
             return 10.0f;
@@ -814,7 +860,24 @@ float getEffectiveDutyCycle()
         }
     }
     // For all other regions, return the standard duty cycle
-    return myRegion->dutyCycle;
+    return region->dutyCycle;
+}
+
+float getEffectiveDutyCycle()
+{
+    // Conservative shared window: the strictest limit across the committed region and every active path.
+    return std::min(getEffectiveDutyCycle(myRegion), radioPathService.activeDutyCycleLimit());
+}
+
+float getEffectiveDutyCycle(const RadioPath *path)
+{
+    float limit = getEffectiveDutyCycle();
+    if (path) {
+        const RegionInfo *region = getRegion(path->region);
+        if (region && region->code == path->region)
+            limit = std::min(limit, getEffectiveDutyCycle(region));
+    }
+    return limit;
 }
 
 uint32_t RadioInterface::getPacketTime(const meshtastic_MeshPacket *p, bool received)
@@ -840,7 +903,7 @@ uint32_t RadioInterface::computeTimeOnAirMsec(uint32_t pl) const
     bool headDisable = false; // we currently always use the header
     float tSym = (1 << sf) / bandwidthHz;
 
-    bool lowDataOptEn = tSym > 16e-3 ? true : false; // Needed if symbol time is >16ms
+    bool lowDataOptEn = radioPathLdroEnabled(sf, bw); // symbol time > 16 ms
 
     float tPreamble = (preambleLength + 4.25f) * tSym;
     // Semtech AN1200.13: whole 4-bit blocks first, then cr (the 4/cr denominator) coded symbols per block.
@@ -1120,17 +1183,67 @@ bool isRadioPin(uint32_t pin)
     return RadioInterface::active && RadioInterface::active->usesPin(pin);
 }
 
+static meshtastic_Config_LoRaConfig_RegionCode regulatoryPinCode();
+
 bool RadioInterface::reconfigure()
 {
-    applyModemConfig();
+    if (pathOverridePending) {
+        pathOverridePending = false;
+        applyPathSnapshot(pendingPath, pendingPathRef);
+        return true;
+    }
+    return applyModemConfig();
+}
+
+bool RadioInterface::reconfigureWithPath(const RadioPath &path, const PathRef &pathRef)
+{
+    const RadioPathIssue issue =
+        validateRadioPathForHardware(path, devicestate.owner.is_licensed, wideLora(), supportsSubGhz(), regulatoryPinCode());
+    if (issue != RadioPathIssue::None) {
+        LOG_WARN("Reject RF path, issue %u", (unsigned)issue);
+        return false;
+    }
+    pendingPath = path;
+    pendingPathRef = pathRef;
+    pathOverridePending = true;
+    const bool ok = reconfigure();
+    pathOverridePending = false;
+    pendingPathRef = PathRef{};
+    return ok;
+}
+
+bool RadioInterface::refreshAppliedPath()
+{
+    const PathRef ref = radioPathService.intendedPath();
+    RadioPath path;
+    if (!radioPathService.resolve(ref, path))
+        return false;
+    applyPathSnapshot(path, ref);
     return true;
+}
+
+void RadioInterface::applyPathSnapshot(const RadioPath &path, const PathRef &pathRef)
+{
+    resolvedPath = path;
+    appliedPath = pathRef;
+    appliedDetector = 0;
+    syncWord = path.syncWord;
+    bw = path.bandwidthKHz;
+    sf = path.spreadFactor;
+    cr = path.codingRate;
+    power = path.power;
+    preambleLength = path.preambleLength;
+    const uint32_t channel_num = path.slot == RADIO_PATH_SLOT_OVERRIDE ? (uint32_t)-1 : path.slot;
+    saveChannelNum(channel_num);
+    saveFreq(path.frequencyMHz);
+    slotTimeMsec = computeSlotTimeMsec();
+    preambleTimeMsec = preambleLength * (pow_of_2(sf) / bw);
 }
 
 bool RadioInterface::init()
 {
     LOG_INFO("Start meshradio init");
 
-    configChangedObserver.observe(&service->configChanged);
     preflightSleepObserver.observe(&preflightSleep);
     notifyDeepSleepObserver.observe(&notifyDeepSleep);
 
@@ -1138,31 +1251,13 @@ bool RadioInterface::init()
     // radioIf.setThisAddress(nodeDB->getNodeNum()); // Note: we must do this here, because the nodenum isn't inited at
     // constructor time.
 
-    applyModemConfig();
-
-    return true;
+    return applyModemConfig();
 }
 
 int RadioInterface::notifyDeepSleepCb(void *unused)
 {
     sleep();
     return 0;
-}
-
-/** hash a string into an integer
- *
- * djb2 by Dan Bernstein.
- * http://www.cse.yorku.ca/~oz/hash.html
- */
-uint32_t hash(const char *str)
-{
-    uint32_t hash = 5381;
-    int c;
-
-    while ((c = *str++) != 0)
-        hash = ((hash << 5) + hash) + (unsigned char)c; /* hash * 33 + c */
-
-    return hash;
 }
 
 /**
@@ -1221,17 +1316,7 @@ static void sendErrorNotification(const char *msg, meshtastic_ClientNotification
 const RegionInfo *RadioInterface::regionSwapForPreset(meshtastic_Config_LoRaConfig_RegionCode currentRegion,
                                                       meshtastic_Config_LoRaConfig_ModemPreset preset)
 {
-    if (!isSwappableEuRegion(currentRegion))
-        return nullptr;
-
-    for (auto code : SWAPPABLE_EU_REGIONS) {
-        if (code == currentRegion)
-            continue;
-        const RegionInfo *sibling = getRegion(code);
-        if (sibling->supportsPreset(preset))
-            return sibling;
-    }
-    return nullptr;
+    return radioPathRegionSwapForPreset(currentRegion, preset);
 }
 
 /**
@@ -1303,138 +1388,125 @@ bool RadioInterface::validateConfigRegion(const meshtastic_Config_LoRaConfig &lo
     return false;
 }
 
-/**
- * Internal helper: check or clamp a LoRa config against its region.
- * When clamp==false, returns false on first error (pure validation).
- * When clamp==true, fixes invalid settings in-place and returns true.
- */
-bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraConfig, bool clamp)
+static meshtastic_Config_LoRaConfig_RegionCode regulatoryPinCode()
+{
+#ifdef REGULATORY_LORA_REGIONCODE
+    return REGULATORY_LORA_REGIONCODE;
+#else
+    return meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+#endif
+}
+
+static RadioPathResolveOptions radioPathResolveOptions()
+{
+    RadioPathResolveOptions options;
+    options.licensed = devicestate.owner.is_licensed;
+    options.regulatoryPin = regulatoryPinCode();
+    return options;
+}
+
+static const char *rawLeadChannelName()
+{
+    return channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
+}
+
+static void reportRadioPathIssues(const RadioPathResolution &res)
 {
     char err_string[160];
-    float check_bw;
-
-    const RegionInfo *newRegion = getRegion(loraConfig.region);
-
-    const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-
-    // Check preset validity (only when use_preset is true)
-    if (loraConfig.use_preset) {
-        check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
-
-        bool preset_valid = newRegion->supportsPreset(loraConfig.modem_preset);
-        if (!preset_valid) {
-            // A preset locked to a sibling of the swappable EU regions swaps the region instead
-            // of clamping the preset, as long as the previous region was itself one of the trio.
-            const RegionInfo *swapRegion = regionSwapForPreset(loraConfig.region, loraConfig.modem_preset);
-            if (swapRegion) {
-                if (!clamp) {
-                    // Validation must still fail so callers route into the clamp, but quietly:
-                    // the clamp will accept this config by swapping regions, so don't record a
-                    // critical error or alarm the user over a change that is about to succeed.
-                    LOG_INFO("Preset %s implies region swap %s to %s, defer to clamp", presetName, newRegion->name,
-                             swapRegion->name);
-                    return false;
-                }
-                snprintf(err_string, sizeof(err_string), "Preset %s swaps region %s to %s", presetName, newRegion->name,
-                         swapRegion->name);
-                LOG_INFO("%s", err_string);
-                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_REGION_SWAP,
-                                      meshtastic_LogRecord_Level_INFO);
-
-                loraConfig.region = swapRegion->code;
-                newRegion = swapRegion;
-                check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
-                preset_valid = true;
-            }
+    for (uint8_t i = 0; i < res.issueCount; i++) {
+        const RadioPathIssueRecord &rec = res.issues[i];
+        const RegionInfo *region = getRegion(rec.region);
+        const char *presetName = DisplayFormatters::getModemPresetDisplayName(rec.preset, false, true);
+        switch (rec.code) {
+        case RadioPathIssue::PresetRegionSwap: {
+            const RegionInfo *swapRegion = getRegion(rec.swapRegion);
+            snprintf(err_string, sizeof(err_string), "Preset %s swaps region %s to %s", presetName, region->name,
+                     swapRegion->name);
+#if RADIO_DEBUG
+            LOG_INFO("%s", err_string);
+#endif
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_REGION_SWAP,
+                                  meshtastic_LogRecord_Level_INFO);
+            break;
         }
-        if (!preset_valid) {
-            const char *defaultName = DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true);
-            if (clamp) {
-                snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s, using %s", presetName, newRegion->name,
-                         defaultName);
-            } else {
-                snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s", presetName, newRegion->name);
-            }
+        case RadioPathIssue::PresetInvalidForRegion: {
+            const char *defaultName = DisplayFormatters::getModemPresetDisplayName(region->getDefaultPreset(), false, true);
+            snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s, using %s", presetName, region->name, defaultName);
             LOG_ERROR("%s", err_string);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
-
-            if (clamp) {
-                loraConfig.modem_preset = newRegion->getDefaultPreset();
-                check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
-            } else {
-                return false;
-            }
+            break;
         }
-    } else {
-        // Clamp at the source so numFreqSlots below can never be 0 (bandwidth 0 is reachable from a crafted set_config)
-        check_bw = clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
-    }
-
-    // Calculate width of slots (aka channels) based on bandwidth and any spacing or padding required by the region:
-    // spacing = gap between slots (0 for continuous spectrum) and at the beginning of the band
-    // padding = gap at the beginning and end of the slots (0 for no padding)
-    const float freqSlotWidth = newRegion->profile->spacing + (newRegion->profile->padding * 2) + (check_bw / 1000); // in MHz
-
-    // Check if the region supports the requested bandwidth
-    if ((newRegion->freqEnd - newRegion->freqStart) < freqSlotWidth) {
-        const float regionSpanKHz = (newRegion->freqEnd - newRegion->freqStart) * 1000.0f;
-        snprintf(err_string, sizeof(err_string), "%s span %.0fkHz < requested %.0fkHz", newRegion->name, regionSpanKHz, check_bw);
-        LOG_ERROR("%s", err_string);
-        RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-        sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION);
-
-        if (clamp) {
-            loraConfig.bandwidth = bwKHzToCode(modemPresetToBwKHz(newRegion->getDefaultPreset(), newRegion->wideLora));
-        } else {
-            return false;
-        }
-    }
-
-    // Without a usable channel file the boot clamp runs before initDefaults() fills the table: resolve a blank primary.
-    const char *channelName =
-        channels.getNumChannels()
-            ? channels.getName(channels.getPrimaryIndex())
-            : DisplayFormatters::getModemPresetDisplayName(config.lora.modem_preset, false, config.lora.use_preset);
-    const char *presetNameDisplay =
-        DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-    // After any clamp above, so this is the count applyModemConfig() tunes against
-    const uint32_t numFreqSlots = frequencySlotCount(loraConfig);
-
-    if (loraConfig.override_frequency == 0) {
-        // Unpinned, or pinned to the slot the region rule derives anyway
-        meshtastic_Config_LoRaConfig unpinned = loraConfig;
-        unpinned.channel_num = 0;
-        uses_default_frequency_slot =
-            (loraConfig.channel_num == 0) || (loraConfig.channel_num == resolveFrequencySlot(unpinned, channelName));
-
-        // check if user setting different to preset name
-        uses_custom_channel_name = (strcmp(channelName, presetNameDisplay) != 0);
-
-        if (loraConfig.channel_num > numFreqSlots) {
-            snprintf(err_string, sizeof(err_string), "Channel number %u invalid for %s, max is %u", loraConfig.channel_num,
-                     newRegion->name, numFreqSlots);
+        case RadioPathIssue::BandwidthExceedsRegion:
+            snprintf(err_string, sizeof(err_string), "%s span %.0fkHz < requested %.0fkHz", region->name, rec.spanKHz,
+                     rec.bandwidthKHz);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION);
+            break;
+        case RadioPathIssue::ChannelNumberInvalid:
+            snprintf(err_string, sizeof(err_string), "Channel number %u invalid for %s, max is %u", rec.slot, region->name,
+                     rec.maxSlots);
             LOG_ERROR("%s", err_string);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID);
-
-            if (!clamp)
-                return false;
-            // The pin is what failed: clear it so the region rule picks the slot, and keeps following the channel name
-            loraConfig.channel_num = 0;
-            uses_default_frequency_slot = true;
-        } // end of channel number check
-    } else {
-        // if we have a frequency override, we ignore the channel number and just use the override frequency
-        snprintf(err_string, sizeof(err_string), "Frequency override in place, using %.3f", loraConfig.override_frequency);
+            break;
+        case RadioPathIssue::RegionUnrecognized:
+            snprintf(err_string, sizeof(err_string), "Region code %d is not recognized", rec.region);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_REGION_UNRECOGNIZED);
+            break;
+        case RadioPathIssue::RegionRequiresLicense:
+            snprintf(err_string, sizeof(err_string), "Region %s requires licensed mode", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_REGION_REQUIRES_LICENSE);
+            break;
+        case RadioPathIssue::RadioUnsupported:
+            snprintf(err_string, sizeof(err_string), "Region %s is not supported by this radio", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_REGION_UNSUPPORTED_BY_RADIO);
+            break;
+        case RadioPathIssue::OverrideFrequencyOutOfBand:
+            snprintf(err_string, sizeof(err_string), "Override frequency is outside the %s band", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID);
+            break;
+        case RadioPathIssue::InvalidModulation:
+            snprintf(err_string, sizeof(err_string), "Invalid modulation parameters for %s", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
+            break;
+        default:
+            break;
+        }
     }
+}
+
+/** Internal helper: validate or clamp a LoRa config against its region; clamp emits diagnostics. */
+bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraConfig, bool clamp)
+{
+    RadioPathResolution res;
+    const bool ok = resolveRadioPath(loraConfig, rawLeadChannelName(), radioPathResolveOptions(), clamp, res);
+    if (!clamp)
+        return ok;
+    reportRadioPathIssues(res);
+    if (!ok)
+        return false;
+    loraConfig = res.canonical;
+    uses_default_frequency_slot = res.usesDefaultFrequencySlot;
+    uses_custom_channel_name = res.customChannelName;
     return true;
 }
 
 bool RadioInterface::validateConfigLora(const meshtastic_Config_LoRaConfig &loraConfig)
 {
-    auto copy = loraConfig;
-    return checkOrClampConfigLora(copy, false);
+    RadioPathResolution res;
+    return resolveRadioPath(loraConfig, "", radioPathResolveOptions(), false, res);
 }
 
 void RadioInterface::clampConfigLora(meshtastic_Config_LoRaConfig &loraConfig)
@@ -1444,148 +1516,51 @@ void RadioInterface::clampConfigLora(meshtastic_Config_LoRaConfig &loraConfig)
 
 uint32_t RadioInterface::frequencySlotCount(const meshtastic_Config_LoRaConfig &loraConfig)
 {
-    const RegionInfo *region = getRegion(loraConfig.region);
-    // UNSET is no band: its table span is a placeholder, and unknown codes resolve to it too
-    if (region->code == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
-        return 0;
-    float bwKHz = loraConfig.use_preset ? modemPresetToBwKHz(loraConfig.modem_preset, region->wideLora)
-                                        : clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
-    const float edges = region->profile->spacing + (region->profile->padding * 2); // in MHz
-    // A custom bandwidth wider than the region runs at the region default, as checkOrClampConfigLora() clamps it
-    if (!loraConfig.use_preset && (region->freqEnd - region->freqStart) < edges + (bwKHz / 1000))
-        bwKHz = bwCodeToKHz(bwKHzToCode(modemPresetToBwKHz(region->getDefaultPreset(), region->wideLora)));
-    // Same arithmetic as applyModemConfig(), so a slot checked here is a slot the radio can tune
-    return round((region->freqEnd - region->freqStart + region->profile->spacing) / (edges + (bwKHz / 1000)));
+    return radioPathFrequencySlotCount(loraConfig, radioPathEffectiveRegion(loraConfig, regulatoryPinCode()));
 }
 
 uint32_t RadioInterface::resolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *channelName)
 {
-    const RegionInfo *region = getRegion(loraConfig.region);
-    const uint32_t numFreqSlots = frequencySlotCount(loraConfig);
-    if (loraConfig.channel_num > 0 && loraConfig.channel_num <= numFreqSlots)
-        return loraConfig.channel_num;
-    if (region->overrideSlot > 0 && (uint32_t)region->overrideSlot <= numFreqSlots)
-        return region->overrideSlot;
-    if (!numFreqSlots) // UNSET/degenerate region, and % 0 is a SIGFPE
-        return 1;
-
-    // A blank name is the default channel, which Channels::getName() spells as the preset name
-    const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-    if (!channelName || !*channelName)
-        channelName = presetName;
-    const char *hashOf = (region->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) ? presetName : channelName;
-    return (hash(hashOf) % numFreqSlots) + 1; // hash slots are 0-based, channel_num is 1-based
+    return radioPathResolveFrequencySlot(loraConfig, channelName, radioPathEffectiveRegion(loraConfig, regulatoryPinCode()));
 }
 
 /**
  * Pull our channel settings etc... from protobufs to the dumb interface settings
  * Note: this must be given only settings which have been validated or clamped!
  */
-void RadioInterface::applyModemConfig()
+bool RadioInterface::applyModemConfig()
 {
-    // Set up default configuration
-    // No Sync Words in LORA mode
     meshtastic_Config_LoRaConfig &loraConfig = config.lora;
-    const RegionInfo *newRegion = getRegion(loraConfig.region);
-    myRegion = newRegion;
-
-    if (loraConfig.use_preset) {
-        if (!validateConfigLora(loraConfig)) {
-            // A failed pin alone must not cost a valid preset; the clamp can also swap EU sibling regions
-            clampConfigLora(loraConfig);
-            newRegion = myRegion = getRegion(loraConfig.region);
-        }
-        uint8_t newcr;
-        modemPresetToParams(loraConfig.modem_preset, newRegion->wideLora, bw, sf, newcr);
-        // If custom CR is being used already, check if the new preset is higher
-        if (loraConfig.coding_rate >= 5 && loraConfig.coding_rate <= 8 && loraConfig.coding_rate < newcr) {
-            cr = newcr;
-            LOG_INFO("Default Coding Rate above custom setting, use %u", cr);
-        }
-        // If the custom CR is higher than the preset, use it
-        else if (loraConfig.coding_rate >= 5 && loraConfig.coding_rate <= 8 && loraConfig.coding_rate > newcr) {
-            cr = loraConfig.coding_rate;
-            LOG_INFO("Using custom Coding Rate %u", cr);
-        } else {
-            cr = newcr;
-        }
-
-    } else { // if not using preset, then just use the custom settings
-        if (validateConfigLora(loraConfig)) {
-        } else {
-            LOG_WARN("Invalid LoRa config, can't apply modem config - fall back to %s defaults", newRegion->name);
-            clampConfigLora(loraConfig);
-        }
-        // Clamp at the source so numFreqSlots below can never be 0 (a bandwidth-0 config may already be persisted)
-        bw = clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
-        sf = loraConfig.spread_factor;
-        cr = loraConfig.coding_rate;
+    RadioPathResolution res;
+    if (!resolveRadioPath(loraConfig, rawLeadChannelName(), radioPathResolveOptions(), true, res)) {
+        LOG_ERROR("Invalid LoRa config: no RF path");
+        return false;
     }
+    applyPathSnapshot(res.path, radioPathService.intendedPath());
+    const RadioPath &path = resolvedPath;
+    uses_default_frequency_slot = res.usesDefaultFrequencySlot;
+    uses_custom_channel_name = res.customChannelName;
+    const uint32_t channel_num = path.slot == RADIO_PATH_SLOT_OVERRIDE ? (uint32_t)-1 : path.slot;
 
-    power = loraConfig.tx_power;
-
-    if ((power == 0) || ((power > newRegion->powerLimit) && !devicestate.owner.is_licensed))
-        power = newRegion->powerLimit;
-
-    if (power == 0)
-        power = 17; // Default to this power level if we don't have a valid regional power limit (powerLimit of newRegion defaults
-                    // to 0, currently no region has an actual power limit of 0 [dBm] so we can assume regions which have this
-                    // variable set to 0 don't have a valid power limit)
-
-    // Set final tx_power back onto config
-    loraConfig.tx_power = (int8_t)power; // cppcheck-suppress assignmentAddressToInteger
-
-    uint32_t channel_num;
-    float freq;
-
-    // Calculate number of frequency slots (aka Channels):
-    // spacing = gap between channels (0 for continuous spectrum) and at the beginning of the band
-    // padding = gap at the beginning and end of the channel (0 for no padding)
-    float freqSlotWidth = newRegion->profile->spacing + (newRegion->profile->padding * 2) + (bw / 1000); // in MHz
-    uint32_t numFreqSlots = round((newRegion->freqEnd - newRegion->freqStart + newRegion->profile->spacing) / freqSlotWidth);
-    const char *channelName = channels.getName(channels.getPrimaryIndex());
-
-    // override if we have a verbatim frequency
-    if (loraConfig.override_frequency) {
-        freq = loraConfig.override_frequency;
-        channel_num = -1;
-        uses_default_frequency_slot = false;
-    } else {
-        // The same resolver the beacon advertises with; channel_num here is zero-based (aka frequency slot)
-        channel_num = resolveFrequencySlot(loraConfig, channelName) - 1;
-
-        // Calculate frequency: freqStart is band edge, add half bandwidth (plus optional padding) to get middle of first channel
-        // subsequent channels are spaced by freqSlotWidth
-        freq = newRegion->freqStart + (bw / 2000) + newRegion->profile->padding + (channel_num * freqSlotWidth); // in MHz
-    }
-
-    saveChannelNum(channel_num);
-    saveFreq(freq + loraConfig.frequency_offset);
-
-    if (newRegion->wideLora) {                          // clamp if wide freq range
-        preambleLength = wideLoraPreambleLengthDefault; // 12 is the default for operation above 2GHz
-    } else {
-        preambleLength =
-            preambleLengthDefault; // 8 is default, but we use longer to increase the amount of sleep time when receiving
-    }
-
-    slotTimeMsec = computeSlotTimeMsec();
-    preambleTimeMsec = preambleLength * (pow_of_2(sf) / bw);
-
-    LOG_INFO("Radio freq=%.3f, config.lora.frequency_offset=%.3f", freq, loraConfig.frequency_offset);
-    LOG_INFO("Set radio: region=%s, name=%s, config=%u, ch=%d, power=%d", newRegion->name, channelName, loraConfig.modem_preset,
-             channel_num, power);
-    LOG_INFO("newRegion->freqStart -> newRegion->freqEnd: %f -> %f (%f MHz)", newRegion->freqStart, newRegion->freqEnd,
-             newRegion->freqEnd - newRegion->freqStart);
+    const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
+    const char *rawLead = rawLeadChannelName();
+    const char *channelName = (rawLead && *rawLead) ? rawLead : presetName;
+    const RegionInfo *pathRegion = getRegion(path.region);
+    const uint32_t numFreqSlots = radioPathFrequencySlotCount(loraConfig, pathRegion);
+    LOG_INFO("Radio freq=%.3f, offset=%.3f", path.frequencyMHz - path.frequencyOffsetMHz, path.frequencyOffsetMHz);
+    LOG_INFO("Set radio: %s/%s preset %u ch %d pwr %d", pathRegion->name, channelName, path.preset, channel_num, power);
+    LOG_INFO("newRegion->freqStart -> newRegion->freqEnd: %f -> %f (%f MHz)", pathRegion->freqStart, pathRegion->freqEnd,
+             pathRegion->freqEnd - pathRegion->freqStart);
     LOG_INFO("numFreqSlots: %u x %.3fkHz", numFreqSlots, bw);
-    if (newRegion->overrideSlot > 0) {
-        LOG_INFO("Region explicit override slot: %d", newRegion->overrideSlot);
-    } else if (newRegion->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) {
+    if (pathRegion->overrideSlot > 0) {
+        LOG_INFO("Region explicit override slot: %d", pathRegion->overrideSlot);
+    } else if (pathRegion->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) {
         LOG_INFO("Use region preset name hash for slot");
     }
     LOG_INFO("channel_num: %d", channel_num + 1);
     LOG_INFO("frequency: %f", getFreq());
     LOG_INFO("Slot time: %u msec, preamble time: %u msec", slotTimeMsec, preambleTimeMsec);
+    return true;
 } // end of applyModemConfig
 
 /** Slottime is the time to detect a transmission has started, consisting of:
@@ -1622,17 +1597,40 @@ uint32_t RadioInterface::computeSlotTimeMsec()
  */
 void RadioInterface::limitPower(int8_t loraMaxPower)
 {
-    // Work in int: subtracting PA gain from a very negative request would wrap int8_t to a high drive.
-    int txPower = config.lora.tx_power; // applyModemConfig() writes the resolved value back here
-    uint8_t maxPower = 255;             // No limit
-
-    if (myRegion->powerLimit)
-        maxPower = myRegion->powerLimit;
-
-    if ((txPower > maxPower) && !devicestate.owner.is_licensed) {
-        LOG_INFO("Lower Tx power: regulatory limits");
-        txPower = maxPower;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (!radioPathService.singlePath()) {
+        RadioPath path;
+        if (pathRef.valid() && radioPathService.resolve(pathRef, path))
+            return slotTimeForPath(path);
     }
+#else
+    (void)pathRef;
+#endif
+    return slotTimeMsec;
+}
+
+uint32_t RadioInterface::slotTimeForPacket(const meshtastic_MeshPacket *p) const
+{
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (p && !radioPathService.singlePath()) {
+        PacketContext ctx;
+        if (packetPool.lookupPacketContext(p, ctx) == PacketContextLookup::Present && ctx.path.valid())
+            return slotTimeForPathRef(ctx.path);
+    }
+#else
+    (void)p;
+#endif
+    return slotTimeMsec;
+}
+
+/**
+ * Convert the resolved path's regional power to chip output: FEM/PA compensation once, then chip limits.
+ * Starts from the immutable path each call so a re-init cannot subtract compensation twice.
+ */
+void RadioInterface::limitPower(int8_t loraMaxPower, int8_t loraMinPower)
+{
+    // Work in int: subtracting PA gain from a very negative request would wrap int8_t to a high drive.
+    int txPower = resolvedPath.power; // Regional limit already applied to the resolved path
 
 #if HAS_LORA_FEM
     if (!devicestate.owner.is_licensed) {

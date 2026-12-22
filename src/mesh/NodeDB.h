@@ -12,6 +12,7 @@
 
 #include "MeshTypes.h"
 #include "NodeStatus.h"
+#include "RadioPath.h"
 #include "WarmNodeStore.h"
 #include "concurrency/Lock.h"
 #include "configuration.h"
@@ -313,6 +314,18 @@ struct LoraSlotSnapshot {
 /// Normalises to the modem fields actually in force, so editing a dormant one is not a slot change.
 LoraSlotSnapshot loraSlotSnapshotFrom(const meshtastic_Config_LoRaConfig &lora, const char *primaryChannelName);
 
+/// RAM-only authenticated RF evidence for one hot node: path mask, last path/channel pair.
+struct NodeRfEvidence {
+    NodeNum num = 0;
+    uint8_t heardMask = 0;
+    uint8_t directMask = 0;
+    uint8_t provenMask = 0;
+    uint8_t failedMask = 0;
+    uint8_t lastPath = RADIO_PATH_INVALID_ID;
+    uint8_t lastChannel = 0xff;
+    uint32_t suppressUntilMsec[MAX_RADIO_PATHS] = {};
+};
+
 /// An EnvironmentMetrics held protobuf-encoded. A real sensor sets a handful of its 38 optional fields, so this is
 /// ~15-40 B where the decoded struct is 304 B. The bytes are exactly what nodes.proto stores for the submessage.
 struct PackedEnvironmentMetrics {
@@ -387,27 +400,53 @@ class NodeDB
      * @param is_fresh_install set to true after a fresh install, to trigger NodeInfo/Position requests
      * @return true if the config was completely reset, in that case, we should send it back to the client
      */
-    void resetRadioConfig(bool is_fresh_install = false);
+    bool resetRadioConfig(bool is_fresh_install = false);
+
+    /// One owner transaction for a committed radio config: canonicalise, publish channels/region,
+    /// reprogram the radio through its interface, and refresh the committed slot on success.
+    /// Returns false and takes the radio offline when programming fails.
+    bool applyCommittedRadioConfig();
+
+    /// Owner transaction for beacon target changes: rebuild paths, refresh applied RX identity, clear evidence.
+    bool applyCommittedBeaconConfig();
 
     /// given a subpacket sniffed from the network, update our DB state
     /// we updateGUI and updateGUIforNode if we think our this change is big enough for a redraw
-    void updateFrom(const meshtastic_MeshPacket &p);
+    void updateFrom(const meshtastic_MeshPacket &p, const RxContext *rx = nullptr);
 
     /// Record that a node already in the database was heard over our radio. Runs for every decoded radio
     /// packet, so it covers the ones updateFrom() never sees; admits no node.
-    void noteRfHear(const meshtastic_MeshPacket &mp);
+    void noteRfHear(const meshtastic_MeshPacket &mp, const RxContext *rx = nullptr);
+
+    // Authenticated RF path evidence: path mask and atomic last path/channel pair, RAM-only.
+    void noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, bool direct);
+    const NodeRfEvidence *getRfEvidence(NodeNum num) const;
+    uint8_t getLastHeardPath(NodeNum num) const;
+    uint8_t getLastHeardChannel(NodeNum num) const;
+    uint8_t getHeardPathMask(NodeNum num) const;
+    uint8_t getDirectPathMask(NodeNum num) const;
+    uint8_t getProvenPathMask(NodeNum num) const;
+    uint8_t getFailedPathMask(NodeNum num) const;
+    bool getLastHeardPair(NodeNum num, uint8_t &pathId, uint8_t &channel) const;
+    void notePathAck(NodeNum num, const PathRef &path);
+    void notePathFailure(NodeNum num, const PathRef &path, uint32_t suppressUntilMsec);
+    bool isPathProven(NodeNum num, const PathRef &path) const;
+    bool isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec) const;
+    void clearRfEvidence();
+    void eraseRfEvidence(NodeNum num);
 
     /// Re-read which slot this radio is committed to. Cheap, touches no node and writes nothing, so
     /// it is safe on every config write - a client hopping presets just moves it and moves it back.
     void refreshCommittedLoraSlot();
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    /// Declare that config.lora holds a temporary radio switch - a beacon keying up on another preset.
+    /// While set the committed slot is pinned, so neither the switch nor its restore reads as a move.
+    void setLoraSlotTransient(bool transient) { loraSlotTransient = transient; }
+#endif
 
     /// Fingerprint of the slot the radio is committed to, which a node's stored slot is compared
     /// against to derive NodeInfo.heard_on_current_lora.
     uint16_t committedLoraSlot() const { return committedSlot; }
-
-    /// Declare that config.lora holds a temporary radio switch - a beacon keying up on another preset.
-    /// While set the committed slot is pinned, so neither the switch nor its restore reads as a move.
-    void setLoraSlotTransient(bool transient) { loraSlotTransient = transient; }
 
     void addFromContact(const meshtastic_SharedContact);
 
@@ -776,7 +815,9 @@ class NodeDB
     uint32_t lastSort = 0;           // When last sorted the nodeDB
 
     bool nodeDatabaseDirty = false; // nodes.proto is behind the in-memory db
-    void stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp);
+    void stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp, const RxContext *rx);
+    NodeRfEvidence *findOrCreateRfEvidence(NodeNum num);
+    std::vector<NodeRfEvidence> rfEvidence;
     int onReboot(void *unused);
     CallbackObserver<NodeDB, void *> rebootObserver = CallbackObserver<NodeDB, void *>(this, &NodeDB::onReboot);
 
@@ -807,7 +848,9 @@ class NodeDB
 
     /// The slot this radio is committed to; see refreshCommittedLoraSlot().
     uint16_t committedSlot = 0;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     bool loraSlotTransient = false;
+#endif
     LoraSlotSnapshot currentLoraSlot() const;
 
     /*

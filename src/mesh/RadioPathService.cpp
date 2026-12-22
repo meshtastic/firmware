@@ -396,6 +396,20 @@ PathRef RadioPathService::intendedPath() const
     return refFor(0);
 }
 
+float RadioPathService::activeDutyCycleLimit() const
+{
+    RadioPath paths[MAX_RADIO_PATHS];
+    PathRef refs[MAX_RADIO_PATHS];
+    const uint8_t count = copyPublishedPaths(paths, refs, MAX_RADIO_PATHS);
+    float limit = 100.0f;
+    for (uint8_t i = 0; i < count; i++) {
+        const RegionInfo *region = getRegion(paths[i].region);
+        if (region && region->code == paths[i].region)
+            limit = std::min(limit, getEffectiveDutyCycle(region));
+    }
+    return limit;
+}
+
 uint8_t RadioPathService::packetPathRank(const meshtastic_MeshPacket &p) const
 {
     PacketContext ctx;
@@ -413,6 +427,25 @@ bool RadioPathService::retainPath(PathRef ref)
 void RadioPathService::releasePath(PathRef ref)
 {
     release(ref);
+}
+
+RxContext RadioPathService::captureRx(const RadioInterface &iface, const RxStatus &status) const
+{
+    if (singlePath())
+        return RxContext{};
+    RxContext rx;
+    rx.airtimeMs = status.airtimeMs;
+    rx.radio = 0;
+    rx.detector = status.detectorValid ? status.detector : 0xff;
+    rx.flags = RX_CONTEXT_PHYSICAL;
+    if (status.detectorValid) {
+        const PathRef ref = iface.appliedPathForDetector(status.detector);
+        if (ref.valid() && isLive(ref)) {
+            rx.path = ref;
+            rx.flags |= RX_CONTEXT_VALID;
+        }
+    }
+    return rx;
 }
 
 uint32_t RadioPathService::rxAirtimeMs(const RxContext &rx, uint32_t totalPacketLen, uint8_t rxCR, bool hasCRC,

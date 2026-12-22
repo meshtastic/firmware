@@ -15,9 +15,11 @@
 #include "PacketHistory.h"
 #include "PowerFSM.h"
 #include "RadioInterface.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "SPILock.h"
 #include "SafeFile.h"
+#include "Throttle.h"
 #include "TransmitHistory.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
@@ -982,11 +984,15 @@ template <typename Map> void evictSatelliteOverCap(NodeDB &db, Map &map, NodeNum
 }
 } // namespace
 
-void NodeDB::resetRadioConfig(bool is_fresh_install)
+bool NodeDB::resetRadioConfig(bool is_fresh_install)
 {
     if (is_fresh_install) {
         radioGeneration++;
     }
+
+    // Canonicalise operator settings at the commit boundary, before radio programming reads them.
+    if (config.has_lora)
+        RadioInterface::clampConfigLora(config.lora);
 
     if (channelFile.channels_count != MAX_NUM_CHANNELS) {
         LOG_INFO("Set default channel and radio prefs");
@@ -1002,6 +1008,74 @@ void NodeDB::resetRadioConfig(bool is_fresh_install)
 
     // Update the global myRegion
     initRegion();
+    if (!radioPathService.rebuildFromSettings()) {
+        LOG_ERROR("Radio path rebuild failed");
+        return false;
+    }
+    clearRfEvidence();
+    return true;
+}
+
+bool NodeDB::applyCommittedRadioConfig()
+{
+    if (router)
+        router->drainRadioPathWork();
+    RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+    if (!resetRadioConfig()) {
+        LOG_ERROR("Radio path rebuild failed; radio disabled, settings unsaved");
+        if (rIf)
+            rIf->disable();
+        if (router)
+            router->resumeRadioPathWork();
+        return false;
+    }
+    bool ok = true;
+    if (rIf) {
+        ok = rIf->reconfigure();
+        if (!ok) {
+            LOG_ERROR("Radio reconfigure failed; radio disabled, settings unsaved");
+            rIf->disable();
+        }
+    }
+    if (ok)
+        refreshCommittedLoraSlot();
+    // Keep readers paused through publication of the committed slot as well as channels/paths.
+    if (router)
+        router->resumeRadioPathWork();
+    else if (rIf)
+        rIf->resumePathWork();
+    return ok;
+}
+
+bool NodeDB::applyCommittedBeaconConfig()
+{
+    if (!radioPathService.beaconPathsChanged())
+        return true;
+    if (router)
+        router->drainRadioPathWork();
+    RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+    if (!radioPathService.rebuildFromSettings()) {
+        LOG_ERROR("Beacon path rebuild failed; radio disabled");
+        if (rIf)
+            rIf->disable();
+        if (router)
+            router->resumeRadioPathWork();
+        return false;
+    }
+    if (rIf && !rIf->reconfigure()) {
+        LOG_ERROR("Listen-set reprogramming failed; radio disabled");
+        rIf->disable();
+        if (router)
+            router->resumeRadioPathWork();
+        return false;
+    }
+    // Clear stale-path evidence while readers are still paused, before reception resumes.
+    clearRfEvidence();
+    if (router)
+        router->resumeRadioPathWork();
+    else if (rIf)
+        rIf->resumePathWork();
+    return true;
 }
 
 LoraSlotSnapshot loraSlotSnapshotFrom(const meshtastic_Config_LoRaConfig &lora, const char *primaryChannelName)
@@ -1054,10 +1128,12 @@ LoraSlotSnapshot NodeDB::currentLoraSlot() const
 
 void NodeDB::refreshCommittedLoraSlot()
 {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     // A beacon TX parks the radio on someone else's preset and puts it back; config.lora is not the
     // committed config for that window, and adopting it would read every node as unheard meanwhile.
     if (loraSlotTransient)
         return;
+#endif
     committedSlot = currentLoraSlot().fingerprint();
 }
 
@@ -2679,7 +2755,7 @@ void NodeDB::clampLoadedLoraConfig()
 {
     // Coerce LoRa config fields derived from presets while bootstrapping.
     // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
-    if (config.has_lora && config.lora.use_preset) {
+    if (config.has_lora) {
         // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
         // empty table would write getByIndex()'s shared dummy channel
         if (channels.getNumChannels() > 0) {
@@ -3327,14 +3403,9 @@ bool NodeDB::reloadFromDisk()
         migrationSavePending = false;
     }
 
-    // Push the now-real config to the radio.
-    if (rIface) {
-        channels.onConfigChanged();
-        rIface->reconfigure();
-    }
-    // The unlock replaced the locked-default config with the operator's, so the boot snapshot
-    // describes a slot we were never on.
-    refreshCommittedLoraSlot();
+    // Push the now-real config through the same owner transaction as an admin/UI commit.
+    if (!applyCommittedRadioConfig())
+        LOG_ERROR("Reconfigure failed after unlock; radio disabled until reboot");
     return true;
 }
 
@@ -5288,6 +5359,10 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
             if (owner.is_licensed && channels.ensureLicensedOperation()) {
                 restoreWhat |= SEGMENT_CHANNELS;
                 LOG_WARN("Licensed operation sanitized restored channel encryption/admin access");
+            }
+            if (restoreWhat & SEGMENT_CONFIG) {
+                RadioInterface::clampConfigLora(config.lora);
+                initRegion();
             }
             if (restoreWhat & SEGMENT_CHANNELS)
                 channels.onConfigChanged();

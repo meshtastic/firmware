@@ -35,6 +35,7 @@ SX126xInterface::SX126xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, R
 /// \return true if initialisation succeeded.
 bool SX126xInterface::init()
 {
+    RadioLibInterface::init();
 
 // Typically, the RF switch on SX126x boards is controlled by two signals, which are negations of each other (switched RFIO
 // paths). The negation is usually performed in hardware, or (suboptimal design) TXEN and RXEN are the two inputs to this style of
@@ -58,9 +59,9 @@ bool SX126xInterface::init()
 
 #if HAS_LORA_FEM
     loraFEMInterface.init();
-    // Apply saved FEM LNA mode from config
+    // Apply the resolved path's FEM LNA mode
     if (loraFEMInterface.isLnaCanControl()) {
-        loraFEMInterface.setLnaMode(config.lora.fem_lna_mode);
+        loraFEMInterface.setLnaMode((meshtastic_Config_LoRaConfig_FEM_LNA_Mode)getResolvedPath().fem);
     }
 #endif
 
@@ -92,8 +93,6 @@ bool SX126xInterface::init()
 #endif
     setTransmitEnable(false);
 
-    RadioLibInterface::init();
-
     if (!reinitChip())
         return false;
     boundBusyWait();
@@ -122,12 +121,8 @@ bool SX126xInterface::init()
 // reprogrammed. Shared by init() and by reconfigure()'s recovery path.
 bool SX126xInterface::reinitChip()
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
-    limitPower(SX126X_MAX_POWER);
-    // Make sure we reach the minimum power supported to turn the chip on (-9dBm)
-    if (power < -9)
-        power = -9;
+    // Recovery reaches begin() without the params path, so clamp to the chip's output range here.
+    limitPower(SX126X_MAX_POWER, -9);
 
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
@@ -234,7 +229,7 @@ bool SX126xInterface::reinitChip()
         noteRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
     }
 #endif
-    if (config.lora.sx126x_rx_boosted_gain) {
+    if (getResolvedPath().rxGain) {
         uint16_t result = lora.setRxBoostedGainMode(true);
         LOG_INFO("Set RX gain to boosted mode; result: %d", result);
     } else {
@@ -309,10 +304,7 @@ int16_t SX126xInterface::programModemParams()
         return err;
     }
 
-    limitPower(SX126X_MAX_POWER);
-    // Make sure we reach the minimum power supported to turn the chip on (-9dBm)
-    if (power < -9)
-        power = -9;
+    limitPower(SX126X_MAX_POWER, -9);
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     err = setOutputPowerFixedPa(power); // external PA: fixed PA config
@@ -320,14 +312,13 @@ int16_t SX126xInterface::programModemParams()
     err = lora.setOutputPower(power);
 #endif
     if (err != RADIOLIB_ERR_NONE) {
-        // Don't abort: this power is operator config (tx_power/SX126X_MAX_POWER); a value above the
-        // driver's max would crash the daemon before reloadConfig() persists. Flag it and keep prior power.
-        LOG_ERROR("SX126X setOutputPower %d dBm rejected (%s%d); keep previous Tx power", power, radioLibErr, err);
+        LOG_ERROR("SX126X setOutputPower %d dBm rejected (%s%d)", power, radioLibErr, err);
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+        return err;
     }
 
     // Apply RX gain mode - valid in STDBY (datasheet §9.6), matches resetAGC() pattern
-    err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    err = lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
     if (err != RADIOLIB_ERR_NONE)
         LOG_WARN("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);
 
@@ -1077,7 +1068,7 @@ bool SX126xInterface::resetAGC()
 #endif
 
     // RX boosted gain mode
-    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
 
     // Re-apply the undocumented 0x8B5 RX sensitivity patch that was set in init().
     // The CALIBRATE_ALL (0x7F) command above clears bit 0 of register 0x8B5, which

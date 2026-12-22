@@ -1095,7 +1095,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                 if (!isRegionUnset && validatedLora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
                     validatedLora.tx_enabled = false;
                 }
-                // Ensure initRegion() uses the newly validated region
+                // Stage the candidate region for keygen; the commit publishes it.
                 config.lora.region = validatedLora.region;
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
                 if (owner.is_licensed && isRegionUnset && validatedLora.region > meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
@@ -1109,12 +1109,12 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                         nodeDB->licensedIdentityMigrationPending = false;
                 }
 #endif
-                initRegion();
-                if (getEffectiveDutyCycle() < 100) {
+                const RegionInfo *validatedRegion = getRegion(validatedLora.region);
+                if (getEffectiveDutyCycle(validatedRegion) < 100) {
                     validatedLora.ignore_mqtt = true; // Ignore MQTT by default if region has a duty cycle limit
                 }
 #if !MESHTASTIC_EXCLUDE_MQTT
-                if (MQTT::applyRegionRootTopic(myRegion->name))
+                if (MQTT::applyRegionRootTopic(validatedRegion->name))
                     changes |= SEGMENT_MODULECONFIG;
 #endif
                 changes |= SEGMENT_CONFIG;
@@ -1149,12 +1149,12 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             // apply the same housekeeping as an explicit region change.
             if (validatedLora.region != oldLoraConfig.region) {
                 config.lora.region = validatedLora.region;
-                initRegion();
-                if (getEffectiveDutyCycle() < 100) {
+                const RegionInfo *validatedRegion = getRegion(validatedLora.region);
+                if (getEffectiveDutyCycle(validatedRegion) < 100) {
                     validatedLora.ignore_mqtt = true; // Ignore MQTT by default if region has a duty cycle limit
                 }
 #if !MESHTASTIC_EXCLUDE_MQTT
-                if (MQTT::applyRegionRootTopic(myRegion->name))
+                if (MQTT::applyRegionRootTopic(validatedRegion->name))
                     changes |= SEGMENT_MODULECONFIG;
 #endif
                 changes |= SEGMENT_CONFIG;

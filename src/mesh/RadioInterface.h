@@ -4,8 +4,10 @@
 #include "MeshTypes.h"
 #include "Observer.h"
 #include "PointerQueue.h"
+#include "RadioPath.h"
 #include "airtime.h"
 #include "error.h"
+#include <cstdint>
 #include <memory>
 #include <meshUtils.h> // for pow_of_2
 
@@ -83,9 +85,6 @@ class RadioInterface
 {
     friend class MeshRadio; // for debugging we let that class touch pool
 
-    CallbackObserver<RadioInterface, void *> configChangedObserver =
-        CallbackObserver<RadioInterface, void *>(this, &RadioInterface::reloadConfig);
-
     CallbackObserver<RadioInterface, void *> preflightSleepObserver =
         CallbackObserver<RadioInterface, void *>(this, &RadioInterface::preflightSleepCb);
 
@@ -124,6 +123,15 @@ class RadioInterface
 
     uint32_t computeSlotTimeMsec();
 
+    /** Slot time in ms for one immutable RF path, using this driver's CAD symbol count for its band. */
+    [[nodiscard]] uint32_t slotTimeForPath(const RadioPath &path) const;
+
+    /** Slot time for a bound path reference; falls back to member slotTimeMsec when unresolved or feature off. */
+    [[nodiscard]] uint32_t slotTimeForPathRef(const PathRef &pathRef) const;
+
+    /** Slot time for the original pool packet's bound path; single path, no context or feature off keeps member slotTimeMsec. */
+    [[nodiscard]] uint32_t slotTimeForPacket(const meshtastic_MeshPacket *p) const;
+
     /** Time on air for totalPacketLen bytes at the current modem settings, for radios that can't ask RadioLib. */
     [[nodiscard]] uint32_t computeTimeOnAirMsec(uint32_t totalPacketLen) const;
 
@@ -141,9 +149,9 @@ class RadioInterface
      * */
     RadioBuffer radioBuffer __attribute__((__aligned__));
     /**
-     * Enqueue a received packet for the registered receiver
+     * Enqueue a received packet for the registered receiver, with its captured RF identity.
      */
-    void deliverToReceiver(meshtastic_MeshPacket *p);
+    void deliverToReceiver(meshtastic_MeshPacket *p, const RxContext &rx = RxContext{});
 
   public:
     /** pool is the pool we will alloc our rx packets from
@@ -188,6 +196,9 @@ class RadioInterface
     /// multiband chips like the LR1121 keep the default.
     virtual bool supportsSubGhz() { return true; }
 
+    /// True when a successful chip identification rejected the configured region, deferring correction.
+    virtual bool regionCorrectionRequired() const { return false; }
+
     /// Prepare hardware for sleep.  Call this _only_ for deep sleep, not needed for light sleep.
     virtual bool sleep() { return true; }
 
@@ -213,14 +224,37 @@ class RadioInterface
         return qs;
     }
 
+    /** Drop queued/captured path work before a registry rebuild invalidates generations. */
+    virtual void dropPathWork() {}
+    /** Resume ingress after a path-table refresh that did not reprogram the PHY. */
+    virtual void resumePathWork() {}
+
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) { return false; }
 
     /** Like cancelSending(), but only if the queued packet is addressed to `to`. Returns true if one was cancelled */
     virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) { return false; }
 
+    /** Internal path-scoped variants: act only on a queued packet bound to `path`. */
+    virtual bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        (void)path;
+        return false;
+    }
+    virtual bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path)
+    {
+        (void)to;
+        (void)path;
+        return false;
+    }
+
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) { return false; }
+    virtual bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        (void)path;
+        return false;
+    }
 
     // methods from radiohead
 
@@ -234,32 +268,65 @@ class RadioInterface
     /// \return true if initialisation succeeded.
     virtual bool reconfigure();
 
+    /** Reprogram the radio from an explicit RF path snapshot without consulting config.lora. */
+    bool reconfigureWithPath(const RadioPath &path, const PathRef &pathRef = PathRef{});
+
+    /** Refresh the applied path reference after a path-table rebuild left the home PHY unchanged. */
+    bool refreshAppliedPath();
+
     /** The delay to use for retransmitting dropped packets */
     [[nodiscard]] uint32_t getRetransmissionMsec(const meshtastic_MeshPacket *p);
 
-    /** The delay to use when we want to send something */
-    [[nodiscard]] uint32_t getTxDelayMsec();
+    /** The delay to use when we want to send something. A null packet keeps the member slotTimeMsec. */
+    [[nodiscard]] uint32_t getTxDelayMsec(const meshtastic_MeshPacket *p = nullptr);
+    /** The delay to use when the caller has only a packet copy without context and passes its slot. */
+    [[nodiscard]] uint32_t getTxDelayMsec(uint32_t slotMsec);
 
     /** The CW to use when calculating SNR_based delays */
     [[nodiscard]] uint8_t getCWsize(float snr);
 
-    /** The worst-case SNR_based packet delay */
-    [[nodiscard]] uint32_t getTxDelayMsecWeightedWorst(float snr);
+    /** The worst-case SNR_based packet delay. A null packet keeps the member slotTimeMsec. */
+    [[nodiscard]] uint32_t getTxDelayMsecWeightedWorst(float snr, const meshtastic_MeshPacket *p = nullptr);
+    /** Worst-case delay with an explicit slot for a copy without context. */
+    [[nodiscard]] uint32_t getTxDelayMsecWeightedWorst(float snr, uint32_t slotMsec);
 
     /** Returns true if we should rebroadcast early like a ROUTER */
     [[nodiscard]] bool shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p);
 
     /** The delay to use when we want to flood a message. Use a weighted scale based on SNR */
     [[nodiscard]] uint32_t getTxDelayMsecWeighted(meshtastic_MeshPacket *p);
+    /** Weighted delay with an explicit slot for a packet copy without context. */
+    [[nodiscard]] uint32_t getTxDelayMsecWeighted(meshtastic_MeshPacket *p, uint32_t slotMsec);
 
     /** If the packet is not already in the late rebroadcast window, move it there */
     virtual void clampToLateRebroadcastWindow(NodeNum from, PacketId id) { return; }
+    virtual void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        (void)from;
+        (void)id;
+        (void)path;
+    }
 
     /**
      * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
      * @return Whether a pending packet was removed
      */
     virtual bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) { return false; }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    /**
+     * As removePendingTXPacket, but atomically only for a queued packet bound to `path`.
+     * @return Whether a matching path-bound packet was removed
+     */
+    virtual bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path)
+    {
+        (void)from;
+        (void)id;
+        (void)hop_limit_lt;
+        (void)path;
+        return false;
+    }
+#endif
 
     /**
      * Calculate airtime per
@@ -280,6 +347,19 @@ class RadioInterface
      * Get the frequency we saved.
      */
     [[nodiscard]] virtual float getFreq();
+
+    /** The immutable RF path last resolved from the committed config. */
+    [[nodiscard]] const RadioPath &getResolvedPath() const { return resolvedPath; }
+
+    /** Path identity programmed for a detector; drivers expose their applied map only. */
+    virtual PathRef appliedPathForDetector(uint8_t detector) const { return detector == 0 ? appliedPath : PathRef{}; }
+
+    /** Read the detector that received the current frame (for drivers that report it). */
+    virtual bool readRxDetector(uint8_t &detector) const
+    {
+        detector = appliedDetector;
+        return true;
+    }
 
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }
@@ -322,10 +402,25 @@ class RadioInterface
                                                  meshtastic_Config_LoRaConfig_ModemPreset preset);
 
   protected:
-    int8_t power = 17; // Set by applyModemConfig()
+    int8_t power = 17;      // Final driver output after limitPower()
+    RadioPath resolvedPath; // Last resolved RF path for the live config
+    PathRef appliedPath;    // Generation reference programmed into the radio (invalid when unknown)
+    uint8_t appliedDetector = 0;
+    uint8_t syncWord = RADIO_PATH_SYNC_WORD;
 
     float savedFreq;
     uint32_t savedChannelNum;
+
+    void applyPathSnapshot(const RadioPath &path, const PathRef &pathRef);
+    bool hasPendingPathOverride() const { return pathOverridePending; }
+    const RadioPath &pendingPathOverride() const { return pendingPath; }
+    const PathRef &pendingPathRefOverride() const { return pendingPathRef; }
+    void setPendingPathOverride(const RadioPath &path, const PathRef &ref)
+    {
+        pendingPath = path;
+        pendingPathRef = ref;
+        pathOverridePending = true;
+    }
 
     /***
      * given a packet set sendingPacket and decode the protobufs into radiobuf.  Returns # of bytes to send (including the
@@ -342,7 +437,7 @@ class RadioInterface
      * Some regulatory regions limit xmit power.
      * This function should be called by subclasses after setting their desired power.  It might lower it
      */
-    void limitPower(int8_t MAX_POWER);
+    void limitPower(int8_t loraMaxPower, int8_t loraMinPower = INT8_MIN);
 
     /**
      * Save the frequency we selected for later reuse.
@@ -361,24 +456,22 @@ class RadioInterface
     virtual int16_t getCurrentRSSI() { return 0; }
 
   private:
+    RadioPath pendingPath;
+    PathRef pendingPathRef;
+    bool pathOverridePending = false;
+
     /**
      * Convert our modemConfig enum into wf, sf, etc...
      *
      * These parameters will be pull from the channelSettings global
      */
-    void applyModemConfig();
+    bool applyModemConfig();
 
     /// Return 0 if sleep is okay. A non-NULL argument means the radio is about to be powered
     /// down (deep sleep / shutdown), see doPreflightSleep()
     int preflightSleepCb(void *deepSleep = NULL) { return canSleep(deepSleep != NULL) ? 0 : 1; }
 
     int notifyDeepSleepCb(void *unused = NULL);
-
-    int reloadConfig(void *unused)
-    {
-        reconfigure();
-        return 0;
-    }
 };
 
 std::unique_ptr<RadioInterface> initLoRa();

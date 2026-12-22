@@ -174,7 +174,7 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     RadioLibInterface::init();
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR1120_MAX_POWER);
     } else {
         limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
@@ -347,7 +347,7 @@ template <typename T> bool LR11x0Interface<T>::init()
 #endif
 
     if (res == RADIOLIB_ERR_NONE) {
-        if (config.lora.sx126x_rx_boosted_gain) { // the name is unfortunate but historically accurate
+        if (getResolvedPath().rxGain) { // the name is unfortunate but historically accurate
             res = lora.setRxBoostedGainMode(true);
             LOG_INFO("Set RX gain to boosted mode; result: %d", res);
         } else {
@@ -402,7 +402,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR1120_MAX_POWER);
     } else {
         limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
@@ -427,7 +427,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
     }
 
     // Apply RX gain mode - valid in STDBY, matches resetAGC() pattern
-    err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    err = lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
     if (err != RADIOLIB_ERR_NONE)
         LOG_WARN("LR11x0 setRxBoostedGainMode %s%d", radioLibErr, err);
 
@@ -436,9 +436,8 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
 
 template <typename T> bool LR11x0Interface<T>::reinitChip()
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    // Recovery reaches begin() without the params path, so convert the resolved path power here.
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR1120_MAX_POWER);
     } else {
         limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
@@ -876,7 +875,7 @@ template <typename T> bool LR11x0Interface<T>::resetAGC()
     lora.calibrateImageRejection(getFreq() - 4.0f, getFreq() + 4.0f);
 
     // 5. Re-apply RX boosted gain mode
-    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
 
     // 6. Resume receiving
     startReceive();

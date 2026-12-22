@@ -86,11 +86,11 @@ void MeshService::init()
 #endif
 }
 
-int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
+int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp, const RxContext *rx)
 {
     powerFSM.trigger(EVENT_PACKET_FOR_PHONE); // Possibly keep the node from sleeping
 
-    nodeDB->updateFrom(*mp); // update our DB state based off sniffing every RX packet from the radio
+    nodeDB->updateFrom(*mp, rx); // update our DB state based off sniffing every RX packet from the radio
     bool isPreferredRebroadcaster =
         IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
                   meshtastic_Config_DeviceConfig_Role_CLIENT_BASE);
@@ -107,7 +107,8 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
                 LOG_DEBUG("Skip send NodeInfo: %d hops too far", hopsUsed);
             } else {
                 LOG_INFO("Heard new node on ch. %d, send NodeInfo, ask response", mp->channel);
-                nodeInfoModule->sendOurNodeInfo(mp->from, true, mp->channel);
+                const RxContext *arrival = (rx && rxContextIsValid(*rx)) ? rx : nullptr;
+                nodeInfoModule->sendOurNodeInfo(mp->from, true, mp->channel, false, arrival);
             }
         } else {
             LOG_DEBUG("Skip NodeInfo > 25%% ch. util");
@@ -157,22 +158,49 @@ void MeshService::loop()
 /// The radioConfig object just changed, call this to force the hw to change to the new settings
 void MeshService::reloadConfig(int saveWhat)
 {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    // A remote Admin save runs inside Router dispatch: the original packet and its encrypted clone still
+    // pin the old path generation, so publishing a rebuilt table would fail and disable the radio. Queue
+    // the commit and run it once the dispatch and its packets have released (never wait on their pins).
+    if (router && router->isDispatching()) {
+        deferredConfigSegments |= saveWhat;
+        LOG_INFO("Deferring settings commit until dispatch ends");
+        return;
+    }
+#endif
+    commitConfig(saveWhat);
+}
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+void MeshService::flushDeferredConfigCommit()
+{
+    if (!deferredConfigSegments || (router && router->isDispatching()))
+        return;
+    const int segments = deferredConfigSegments;
+    deferredConfigSegments = 0;
+    commitConfig(segments);
+}
+#endif
+
+void MeshService::commitConfig(int saveWhat)
+{
     // Only LoRa config and channels (freq/PSK/slot) affect the radio. Saves that only touch
     // module config, device state, or the node database (e.g. favoriting a node) have no reason
     // to re-init the LoRa chip - skip it there to avoid an unnecessary and risky SPI reconfigure.
+    bool commitOk = true;
     if (saveWhat & (SEGMENT_CONFIG | SEGMENT_CHANNELS)) {
-        // If we can successfully set this radio to these settings, save them to disk
-
-        // This will also update the region as needed
-        nodeDB->resetRadioConfig(); // Don't let the phone send us fatally bad settings
-
-        configChanged.notifyObservers(NULL); // This will cause radio hardware to change freqs etc
-
-        // Nothing is swept and nothing extra persisted: each node carries the slot it was heard on, so
-        // a client rolling through presets just moves this and moves it back.
-        nodeDB->refreshCommittedLoraSlot();
+        // The owner transaction canonicalises settings, publishes channels/region and reprograms the radio.
+        commitOk = nodeDB->applyCommittedRadioConfig();
+        configChanged.notifyObservers(NULL);
     }
-    nodeDB->saveToDisk(saveWhat);
+    if (commitOk && (saveWhat & SEGMENT_MODULECONFIG) && nodeDB) {
+        commitOk = nodeDB->applyCommittedBeaconConfig();
+    }
+    if (commitOk) {
+        if (nodeDB)
+            nodeDB->saveToDisk(saveWhat);
+    } else
+        LOG_ERROR("Radio config commit failed; unsaved");
 }
 
 /// The owner User record just got updated, update our node DB and broadcast the info into the mesh
@@ -334,7 +362,8 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
     IF_SCREEN(if (p.decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && p.decoded.payload.size > 0 &&
                   p.to != NODENUM_BROADCAST && p.to != 0) // DM only
               {
-                  perhapsDecode(&p);
+                  PacketContext unboundCtx;
+                  perhapsDecode(&p, nullptr, true, &unboundCtx);
                   if (const StoredMessage *sm = messageStore.tryAddFromPacket(p))
                       graphics::MessageRenderer::handleNewMessage(nullptr, *sm, p); // notify UI
               })
@@ -460,6 +489,10 @@ ErrorCode MeshService::sendToMesh(meshtastic_MeshPacket *p, RxSource src, bool c
     if (res == ERRNO_SHOULD_RELEASE) {
         releaseToPool(p);
     }
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    // A top-level local packet has now been released; a nested send still sees dispatch active above.
+    flushDeferredConfigCommit();
+#endif
 
     return res;
 }

@@ -191,6 +191,11 @@ class MeshService
      */
     void reloadConfig(int saveWhat = SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS);
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    /// Run any settings commit deferred while Router dispatch was active, now that its packets are released.
+    void flushDeferredConfigCommit();
+#endif
+
     /// The owner User record just got updated, update our node DB and broadcast the info into the mesh
     void reloadOwner(bool shouldSave = true);
 
@@ -253,6 +258,11 @@ class MeshService
     uint32_t GetTimeSinceMeshPacket(const meshtastic_MeshPacket *mp);
 
   private:
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    int deferredConfigSegments = 0;
+#endif
+    void commitConfig(int saveWhat);
+
 #if HAS_GPS
     /// Called when our gps position has changed - updates nodedb and sends Location message out into the mesh
     /// returns 0 to allow further processing
@@ -260,7 +270,7 @@ class MeshService
 #endif
     /// Handle a packet that just arrived from the radio.  This method does _not_ free the provided packet.  If it
     /// needs to keep the packet around it makes a copy
-    int handleFromRadio(const meshtastic_MeshPacket *p);
+    int handleFromRadio(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr);
 
     /// Transparent mode: queue a client frame on the radio verbatim and report the result to the client.
     void handleTransparentToRadio(const meshtastic_MeshPacket &p);

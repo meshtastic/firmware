@@ -25,7 +25,7 @@ bool STM32WLE5JCInterface::init()
 
     lora.setRfSwitchTable(rfswitch_pins, rfswitch_table);
 
-    limitPower(STM32WLx_MAX_POWER);
+    limitPower(STM32WLx_MAX_POWER, -9);
 
     int res = chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
 

@@ -32,12 +32,18 @@ struct RegionProfile {
     int8_t telemetryThrottle; // throttle for telemetry - future expansion
 };
 
+struct RegionInfo;
+struct RadioPath;
+
 /**
- * Get the effective duty cycle for the current region based on device role.
+ * Get the effective duty cycle for the current or supplied region based on device role.
  * For EU_866, returns 10% for fixed devices (ROUTER, ROUTER_LATE) and 2.5% for mobile devices.
  * For other regions, returns the standard duty cycle.
  */
 extern float getEffectiveDutyCycle();
+extern float getEffectiveDutyCycle(const RegionInfo *region);
+// Strictest of the committed region and a packet's target path region.
+extern float getEffectiveDutyCycle(const RadioPath *path);
 
 // True if `preset` appears in at least one region's preset list, i.e. it is a real preset
 // some region offers rather than a fabricated or long-retired enum value. Defined in

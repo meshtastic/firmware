@@ -273,9 +273,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE int wasm_set_region(int region)
         validated.tx_enabled = false;
 
     config.lora = validated;
-    initRegion(); // repoint myRegion at the new region table
     if (service)
-        service->reloadConfig(changes); // reconfigure radio (new freq) + persist
+        service->reloadConfig(changes); // commits the region, reconfigures radio and persists
     wasm_fs_sync();                     // browser: flush config.proto to IndexedDB
     return 0;
 }

@@ -98,6 +98,8 @@ class RadioPathService : public RadioPathHook
     uint8_t intendedLeadChannel() const;
     /// Projection of the one configured intended mesh path.
     PathRef intendedPath() const;
+    /// Strictest duty-cycle limit across every currently active path.
+    float activeDutyCycleLimit() const;
     RadioPathRole pathRole(PathRef ref) const;
     /// True when the path is receive-placed (intended path always receives; side paths need receivePlacedMask).
     bool pathReceives(PathRef ref) const;
@@ -105,13 +107,23 @@ class RadioPathService : public RadioPathHook
     uint8_t copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const;
     uint8_t channelForPath(PathRef ref, uint8_t requested);
 
+    bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p) override;
+    void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome) override;
+    float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p) const override;
+    /// True when target-aware duty gating applies: multi-path, or a bound beacon target on one receive path.
+    bool usesTargetPathDutyLimit(const meshtastic_MeshPacket &p) const;
     /// Queue rank: intended path 0, every other path 1; no/unknown/stale path uses 1.
     uint8_t packetPathRank(const meshtastic_MeshPacket &p) const;
+    bool selectTx(meshtastic_MeshPacket &p, const TxIntent &intent) override;
+    uint8_t channelForPacket(const meshtastic_MeshPacket &p) const override;
     PathRef pathOfPacket(const meshtastic_MeshPacket &p) const override;
     bool retainPath(PathRef ref) override;
     void releasePath(PathRef ref) override;
+    RxContext captureRx(const RadioInterface &iface, const RxStatus &status) const override;
     uint32_t rxAirtimeMs(const RxContext &rx, uint32_t totalPacketLen, uint8_t rxCR, bool hasCRC,
                          bool headerInfoValid) const override;
+    /// Airtime of p on its selected path (fallback to the interface estimate when unbound or single-path).
+    uint32_t txPacketTimeMsec(RadioInterface &iface, const meshtastic_MeshPacket &p) const;
 
     bool retain(PathRef ref);
     bool release(PathRef ref);
