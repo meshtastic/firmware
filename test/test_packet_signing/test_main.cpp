@@ -215,17 +215,20 @@ class AuthPipelineRouter : public ReliableRouter
 class AuthPipelineRoutingModule : public RoutingModule
 {
   public:
-    bool sendAckNak(meshtastic_Routing_Error error, NodeNum to, PacketId idFrom, ChannelIndex, uint8_t = 0, bool = false,
-                    const meshtastic_MeshPacket * = nullptr) override
+    bool sendAckNak(meshtastic_Routing_Error error, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
     {
         ackCalls++; // attempts, queued or not
         if (failAckQueue)
             return false; // pool-empty / duty-cycle / queue-full: nothing was queued
         lastAckNak = {error, to, idFrom};
+        if (useRealSendAckNak) // follow the answer through sendLocal() to the radio (C37)
+            return RoutingModule::sendAckNak(error, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
         return true;
     }
     uint32_t ackCalls = 0;
     bool failAckQueue = false;
+    bool useRealSendAckNak = false;
     struct AckNak {
         meshtastic_Routing_Error error;
         NodeNum to;
@@ -419,6 +422,7 @@ void setUp(void)
     pipelineRadio->reset();
     pipelineRouting->ackCalls = 0;
     pipelineRouting->failAckQueue = false;
+    pipelineRouting->useRealSendAckNak = false;
     pipelineModule->calls = 0;
     pipelineMqtt->clearQueue();
     while (meshtastic_MeshPacket *queued = pipelineService->getForPhone())
@@ -2890,6 +2894,67 @@ void test_C36_no_channel_and_pki_unknown_do_not_suppress_each_other(void)
     TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
 }
 
+// C37: CodeRabbit on PR #12780. nakUndecodable() asks for the primary channel (index 0), but
+// sendLocal() treated index 0 as "no preference" and inferred the destination's stored channel:
+// a sender last heard on secondary channel 1 got its NO_CHANNEL answer on channel 1, which it may
+// not hold - the exact silence the answer exists to break. Ack/nak channels are explicit selections
+// now and survive sendLocal(); ordinary default-channel messages keep the inference.
+void test_C37_no_channel_answer_stays_on_primary_when_sender_known_on_secondary(void)
+{
+    // A real secondary channel, so inference to it would encode and send rather than fail.
+    meshtastic_Channel secondary = meshtastic_Channel_init_default;
+    secondary.index = 1;
+    secondary.has_settings = true;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(secondary.settings.name, "second", sizeof(secondary.settings.name) - 1);
+    secondary.settings.psk.size = 32;
+    memset(secondary.settings.psk.bytes, 0xAB, secondary.settings.psk.size);
+    channelFile.channels[1] = secondary;
+    if (channelFile.channels_count < 2)
+        channelFile.channels_count = 2;
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    const int16_t primaryHash = channels.setActiveByIndex(0);
+    const int16_t secondaryHash = channels.setActiveByIndex(1);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, primaryHash);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, secondaryHash);
+    TEST_ASSERT_NOT_EQUAL(primaryHash, secondaryHash);
+
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->getMeshNode(REMOTE_NODE)->channel = 1; // last heard on the secondary
+
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE;
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3700037;
+    dm.channel = 0xFE; // a channel hash we do not hold (C32)
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    dm.encrypted.size = 16;
+    memset(dm.encrypted.bytes, 0xA5, dm.encrypted.size);
+
+    pipelineRouting->useRealSendAckNak = true;
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "the answer reached the radio");
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRadio->lastSent.to);
+    TEST_ASSERT_EQUAL_MESSAGE(primaryHash, pipelineRadio->lastSent.channel,
+                              "explicit primary answer must not be inferred onto the sender's stored channel");
+
+    // Ordinary default-channel traffic to the same node still infers its stored channel.
+    pipelineRadio->reset();
+    meshtastic_MeshPacket *ordinary = packetPool.allocCopy(
+        makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD));
+    TEST_ASSERT_NOT_NULL(ordinary);
+    TEST_ASSERT_EQUAL(ERRNO_OK, pipelineRouter->sendLocal(ordinary));
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRadio->sendCalls);
+    TEST_ASSERT_EQUAL_MESSAGE(secondaryHash, pipelineRadio->lastSent.channel,
+                              "default-channel inference is unchanged for ordinary messages");
+}
+
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
 // can't tell a signer from an impersonator replaying its (public) key. Only the write is refused.
 void test_N5_unsigned_unicast_nodeinfo_from_signer_does_not_change_name(void)
@@ -3519,6 +3584,7 @@ void setup()
     RUN_TEST(test_C34_licensed_node_does_not_answer_pki_shaped_frame);
     RUN_TEST(test_C35_failed_answer_queue_does_not_burn_the_dedup);
     RUN_TEST(test_C36_no_channel_and_pki_unknown_do_not_suppress_each_other);
+    RUN_TEST(test_C37_no_channel_answer_stays_on_primary_when_sender_known_on_secondary);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

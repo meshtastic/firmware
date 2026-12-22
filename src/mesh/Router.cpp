@@ -514,7 +514,7 @@ meshtastic_QueueStatus Router::getQueueStatus()
         return iface->getQueueStatus();
 }
 
-ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
+ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src, bool preserveChannel)
 {
     if (p->to == 0) {
         LOG_ERROR("Packet received with to=0");
@@ -548,8 +548,9 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
             deliverLocal(p, src);
         }
 
-        // don't override if a channel was requested and no need to set it when PKI is enforced
-        if (!p->channel && !p->pki_encrypted && !isBroadcast(p->to)) {
+        // don't override if a channel was requested and no need to set it when PKI is enforced;
+        // preserveChannel marks an explicit index-0 selection (ack/nak), which is a request too
+        if (!preserveChannel && !p->channel && !p->pki_encrypted && !isBroadcast(p->to)) {
             ChannelIndex chIndex = getEffectiveChannelIndex(p);
             if (chIndex) {
                 p->channel = chIndex;

@@ -73,7 +73,9 @@ bool RoutingModule::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketI
     // Allow the caller to set want_ack on this ACK packet if it's important that the ACK be delivered reliably
     p->want_ack = ackWantsAck;
 
-    const ErrorCode result = router->sendLocal(p);
+    // Every ack/nak caller passes the channel the answer must go on (the request's channel, or
+    // primary for undecodable/PKI answers); index 0 is explicit there, not "no preference".
+    const ErrorCode result = router->sendLocal(p, RX_SRC_RADIO, true);
     if (result == ERRNO_SHOULD_RELEASE) { // we sometimes send directly to the local node
         packetPool.release(p);
         return true; // delivered locally

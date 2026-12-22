@@ -104,7 +104,10 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      *
      * NOTE: This method will free the provided packet (even if we return an error code)
      */
-    ErrorCode sendLocal(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO);
+    // preserveChannel: p->channel is an explicit selection (ack/nak answers), so the
+    // destination-channel inference below must not replace it - notably primary index 0,
+    // which inference would otherwise rewrite to the destination's stored channel.
+    ErrorCode sendLocal(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO, bool preserveChannel = false);
 
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     bool cancelSending(NodeNum from, PacketId id);
