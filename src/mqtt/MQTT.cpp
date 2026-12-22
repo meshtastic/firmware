@@ -8,6 +8,10 @@
 #include "main.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h"
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+#include "mesh/RadioPathHook.h"
+#include "mesh/RadioPathService.h"
+#endif
 #include "mesh/Router.h"
 #include "mesh/generated/meshtastic/mqtt.pb.h"
 #include "mesh/generated/meshtastic/telemetry.pb.h"
@@ -89,6 +93,71 @@ inline bool shouldDropMqttDownlink(const meshtastic_MeshPacket &packet)
     return false;
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+// Exact channel resolution for MQTT topics: committed global IDs plus eligible path-relative names.
+// Unknown names never fall back to the primary; ambiguous matches are rejected.
+static int8_t resolveMqttChannel(const char *channelId, bool &ambiguous)
+{
+    ambiguous = false;
+    int8_t found = -1;
+    const uint8_t numChannels = channels.getNumChannels();
+    const uint8_t pathCount = radioPathService.singlePath() ? 0 : radioPathService.publishedPathCount();
+    for (uint8_t i = 0; i < numChannels; i++) {
+        bool match = strcmp(channelId, channels.getGlobalId(i)) == 0;
+        if (!match && pathCount) {
+            for (uint8_t id = 0; id < pathCount; id++) {
+                const PathRef ref = radioPathService.refFor(id);
+                if (ref.valid() && channels.channelOnPath(i, ref) && strcmp(channelId, channels.getNameForPath(i, ref)) == 0) {
+                    match = true;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            if (found >= 0 && found != (int8_t)i) {
+                ambiguous = true;
+                return -1;
+            }
+            found = (int8_t)i;
+        }
+    }
+    return found;
+}
+
+// Select the eligible path whose channel/path name and wire hash identify a downlink topic.
+static bool resolveMqttChannelPath(uint8_t chIndex, const char *channelId, int wireHash, PathRef &out)
+{
+    if (radioPathService.singlePath())
+        return false;
+    const bool globalId = strcmp(channelId, channels.getGlobalId(chIndex)) == 0;
+    const uint8_t pathCount = radioPathService.publishedPathCount();
+    PathRef named;
+    for (uint8_t id = 0; id < pathCount; id++) {
+        const PathRef ref = radioPathService.refFor(id);
+        if (!ref.valid() || !channels.channelOnPath(chIndex, ref))
+            continue;
+        const bool nameMatch = globalId || strcmp(channelId, channels.getNameForPath(chIndex, ref)) == 0;
+        if (!nameMatch)
+            continue;
+        if (wireHash >= 0) {
+            const int16_t hash = channels.hashForPath(chIndex, ref);
+            if (hash >= 0 && hash == wireHash) {
+                out = ref;
+                return true;
+            }
+        } else if (!named.valid()) {
+            named = ref;
+        }
+    }
+    if (named.valid()) {
+        out = named;
+        return true;
+    }
+    return false;
+}
+
+#endif
+
 inline void onReceiveProto(char *topic, byte *payload, size_t length)
 {
     const DecodedServiceEnvelope e(payload, length);
@@ -97,12 +166,26 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
         return;
     }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+    const bool isPkiTopic = strcmp(e.channel_id, "PKI") == 0;
+    int8_t resolved = channels.getPrimaryIndex();
+    if (!isPkiTopic) {
+        bool ambiguous = false;
+        resolved = resolveMqttChannel(e.channel_id, ambiguous);
+        if (ambiguous || resolved < 0 || !channels.getByIndex((ChannelIndex)resolved).settings.downlink_enabled) {
+            LOG_INFO("Ignore MQTT unknown/disabled channel %s", e.channel_id);
+            return;
+        }
+    }
+    const meshtastic_Channel &ch = channels.getByIndex((ChannelIndex)resolved);
+#else
     const meshtastic_Channel &ch = channels.getByName(e.channel_id);
     // Find channel by channel_id and check downlink_enabled
     if (!(strcmp(e.channel_id, "PKI") == 0 ||
           (strcmp(e.channel_id, channels.getGlobalId(ch.index)) == 0 && ch.settings.downlink_enabled))) {
         return;
     }
+#endif
 
     bool anyChannelHasDownlink = false;
     size_t numChan = channels.getNumChannels();
@@ -165,6 +248,22 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
     if (shouldDropMqttDownlink(*p))
         return;
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+    if (!isPkiTopic && !radioPathService.singlePath()) {
+        const int wireHash = p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag ? (int)p->channel : -1;
+        PathRef downlinkPath;
+        if (resolveMqttChannelPath((uint8_t)resolved, e.channel_id, wireHash, downlinkPath)) {
+            if (!radioPathService.bindPacket(p.get(), downlinkPath, (uint8_t)resolved)) {
+                LOG_INFO("Ignore MQTT retired channel path %s", e.channel_id);
+                return;
+            }
+        } else if (wireHash >= 0) {
+            LOG_INFO("Ignore MQTT encrypted downlink: hash 0x%x no path %s", wireHash, e.channel_id);
+            return;
+        }
+    }
+#endif
+
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         if (moduleConfig.mqtt.encryption_enabled) {
             LOG_INFO("Ignore decoded msg on MQTT, encryption enabled");
@@ -182,6 +281,15 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
             return;
         }
         p->channel = ch.index;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+        if (!isPkiTopic) {
+            TxIntent intent;
+            intent.fromMqttDownlink = true;
+            intent.explicitChannel = true;
+            intent.channel = p->channel;
+            RadioPathHooks::selectTx(*p, intent);
+        }
+#endif
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Already-decoded downlink skips perhapsDecode's crypto path entirely, so enforce the
         // signature policy here: verify a carried signature, and in Strict drop an unsigned one.
@@ -202,8 +310,18 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
         const meshtastic_NodeInfoLite *rx = nodeDB->getMeshNode(p->to);
         // Only accept PKI messages to us, or if we have both the sender and receiver in our nodeDB, as then it's
         // likely they discovered each other via a channel we have downlink enabled for
-        if (isToUs(p.get()) || (nodeInfoLiteHasUser(tx) && nodeInfoLiteHasUser(rx)))
+        if (isToUs(p.get()) || (nodeInfoLiteHasUser(tx) && nodeInfoLiteHasUser(rx))) {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+            if (!radioPathService.singlePath()) {
+                const PathRef intended = radioPathService.intendedPath();
+                if (intended.valid() && !radioPathService.bindPacket(p.get(), intended)) {
+                    LOG_INFO("Ignore MQTT PKI downlink: retired path");
+                    return;
+                }
+            }
+#endif
             router->enqueueReceivedMessage(p.release());
+        }
     } else if (router && passesRoutingAuthGate(p.get()) == RoutingAuthVerdict::ACCEPT)
         router->enqueueReceivedMessage(p.release());
 }
@@ -598,6 +716,31 @@ void MQTT::sendSubscriptions()
             std::string topic = cryptTopic + channels.getGlobalId(i) + "/+";
             LOG_INFO("Subscribe to %s", topic.c_str());
             pubSub.subscribe(topic.c_str(), 1); // FIXME, is QOS 1 right?
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+            const uint8_t pathCount = radioPathService.singlePath() ? 0 : radioPathService.publishedPathCount();
+            for (uint8_t id = 0; id < pathCount; id++) {
+                const PathRef ref = radioPathService.refFor(id);
+                if (!ref.valid() || !channels.channelOnPath((ChannelIndex)i, ref))
+                    continue;
+                const char *pathName = channels.getNameForPath((ChannelIndex)i, ref);
+                if (strcmp(pathName, channels.getGlobalId(i)) == 0)
+                    continue;
+                bool duplicate = false;
+                for (uint8_t prev = 0; prev < id && !duplicate; prev++) {
+                    const PathRef other = radioPathService.refFor(prev);
+                    if (other.valid() && channels.channelOnPath((ChannelIndex)i, other) &&
+                        strcmp(channels.getNameForPath((ChannelIndex)i, other), pathName) == 0)
+                        duplicate = true;
+                }
+                if (duplicate)
+                    continue;
+                std::string pathTopic = cryptTopic + pathName + "/+";
+#if RADIO_DEBUG
+                LOG_INFO("Subscribe to %s", pathTopic.c_str());
+#endif
+                pubSub.subscribe(pathTopic.c_str(), 1);
+            }
+#endif
         }
     }
 #if !MESHTASTIC_EXCLUDE_PKI
@@ -788,7 +931,14 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
     // If it was to a channel, check uplink enabled, else must be pki_encrypted
     if (!(ch.settings.uplink_enabled || isPKIEncrypted))
         return;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+    const PathRef txPath = radioPathOfPacket(&mp_encrypted);
+    const bool pathMember = txPath.valid() && chIndex < channels.getNumChannels() && channels.channelOnPath(chIndex, txPath);
+    const char *channelId =
+        isPKIEncrypted ? "PKI" : (pathMember ? channels.getNameForPath(chIndex, txPath) : channels.getGlobalId(chIndex));
+#else
     const char *channelId = isPKIEncrypted ? "PKI" : channels.getGlobalId(chIndex);
+#endif
 
     LOG_DEBUG("MQTT onSend - Publish ");
     const meshtastic_MeshPacket *p;
