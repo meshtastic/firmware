@@ -136,7 +136,7 @@ bool Syslog::vlogf(uint16_t pri, const char *appName, const char *fmt, va_list a
     if (written < 0)
         return false;
     LOG_ONE_LINE(fmt, message.get());
-    LOG_ADD_VERSION(fmt, message.get(), static_cast<size_t>(needed) + 1 + LOG_VERSION_ROOM);
+    LOG_ADD_VERSION(fmt, message.get(), static_cast<size_t>(needed) + 1 + LOG_VERSION_ROOM, needed);
 
     return this->_sendLog(pri, appName, message.get());
 }

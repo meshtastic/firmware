@@ -5,6 +5,7 @@
 
 #if defined(__cpp_nontype_template_args) && __cpp_nontype_template_args >= 201911L
 
+#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,10 +54,17 @@ constexpr size_t tagLength(const char *s)
     return 0;
 }
 
-/// Whether a format, as the logger gets it, is a coded one.
-constexpr bool isCoded(const char *format)
+/// Whether a format, as the logger gets it, is a coded one: "~", six of the alphabet ending in 0-3, then a space
+/// or the end. Text that only starts with "~" is left alone.
+__attribute__((noinline)) inline bool isCoded(const char *format)
 {
-    return format[tagLength(format)] == '~';
+    const char *p = format + tagLength(format);
+    if (*p != '~')
+        return false;
+    int i = 1;
+    while (i < 6 && (isalnum(static_cast<unsigned char>(p[i])) || p[i] == '-' || p[i] == '_'))
+        i++;
+    return i == 6 && p[6] >= '0' && p[6] <= '3' && (p[7] == ' ' || p[7] == '\n' || p[7] == '\0');
 }
 
 /// A coded message holds no text of its own, so a line break before its end came from a value: 0x1E stands for it.
@@ -69,18 +77,22 @@ inline void keepOnOneLine(const char *format, char *message)
             *message = 0x1E;
 }
 
-/// Ends a coded message with " ~v<version>", ahead of its line end. The message is cut if that is what it takes.
-__attribute__((noinline)) inline void addVersion(const char *format, char *message, size_t size, const char *version)
+/// Ends a coded message with " ~v<version>", ahead of its line end, cutting it if that is what it takes. length is
+/// what vsnprintf() returned. "~V" marks a message that lost text: what is left of a number can look whole.
+__attribute__((noinline)) inline void addVersion(const char *format, char *message, size_t size, int length, const char *version)
 {
     if (!isCoded(format))
         return;
     size_t len = strlen(message);
     const bool newline = len && message[len - 1] == '\n';
     len -= newline;
+    bool cut = static_cast<int>(len) + 1 < length;     // the length counts the line end
     const size_t tail = strlen(version) + 3 + newline; // " ~v", the version and the line end
-    if (len + tail >= size)
+    if (len + tail >= size) {
         len = size - tail - 1;
-    snprintf(message + len, size - len, " ~v%s%s", version, newline ? "\n" : "");
+        cut = true;
+    }
+    snprintf(message + len, size - len, " ~%c%s%s", cut ? 'V' : 'v', version, newline ? "\n" : "");
 }
 
 /// Writes the coded form of fmt to out (when not null) and returns its size, terminator included.

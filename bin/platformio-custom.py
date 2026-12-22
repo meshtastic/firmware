@@ -10,6 +10,7 @@ import re
 from datetime import datetime
 from typing import Dict
 
+from log_codes import post_link
 from readprops import readProps
 
 Import("env")
@@ -473,17 +474,12 @@ def load_boot_logo(source, target, env):
 
 # A build with coded log levels writes the list that decodes its logs, and fails if two messages share a code.
 def list_log_codes(source, target, env):
-    if env.subst("$ARDUINO_LIB_COMPILE_FLAG") == "Build":
-        return 0  # pioarduino's placeholder link, which holds none of the firmware
-    muted = any(d == "DEBUG_MUTE" or d[0] == "DEBUG_MUTE" for d in env.get("CPPDEFINES", []))
-    require = [] if muted else ["--require-codes"]
-    script = join(env["PROJECT_DIR"], "bin", "log_codes.py")
-    elf = str(target[0])
-    out = env.subst("$BUILD_DIR/${PROGNAME}.log-codes.csv")
-    for args in (["list", elf, "-o", out], ["check", *require, out, elf]):
-        if subprocess.call([env.subst("$PYTHONEXE"), script] + args):
-            return 1
-    return 0
+    return post_link(
+        str(target[0]),
+        env.subst("$BUILD_DIR/${PROGNAME}.log-codes.csv"),
+        env.subst("$ARDUINO_LIB_COMPILE_FLAG"),
+        env.get("CPPDEFINES", []),
+    )
 
 defines = [d if isinstance(d, (tuple, list)) else (d, 1) for d in env.get("CPPDEFINES", [])]
 if any(str(name).startswith("MESHTASTIC_LOG_CODE_") and str(value) != "0" for name, value in defines):

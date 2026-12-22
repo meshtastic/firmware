@@ -39,11 +39,11 @@ struct Console {
         snprintf(line, sizeof(line), "%s\n", format);
         va_list args;
         va_start(args, format);
-        vsnprintf(message, sizeof(message), line, args);
+        const int length = vsnprintf(message, sizeof(message), line, args);
         va_end(args);
 #ifdef CODED
         logcode::keepOnOneLine(line, message);
-        logcode::addVersion(line, message, sizeof(message), VERSION);
+        logcode::addVersion(line, message, sizeof(message), length, VERSION);
 #endif
         printf("%s | ??:??:?? 1 %s", level, message);
     }
@@ -99,6 +99,7 @@ int main(int argc, char **)
     LOG('D', "left [%*d] [% d] [% 5d] [%+.2f] [%#x] [%c]", -5, 3, 42, 7, 2.5, 255u, 'x');
     LOG('I', "text %s then %d", "two\nlines, \"quoted\"\n\nand a gap", 6);
     LOG('I', "one break [%s] ends in one [%s] char [%c]", "a\nb", "c\n", '\n');
+    LOG('I', "[%*c] [%*c] [%-*c] %d %c", 1, 'A', 3, 'B', 3, 'C', 7, 'z');
     LOG('I', "forged %s", "x\nINFO  | ??:??:?? 1 ~ukobk1 \"y\" 1 2 3");
     LOG('I', "%s", "~not a code\nbut a value");
     LOG('W', "first line\nsecond line %d", 7);
@@ -147,31 +148,22 @@ def compile_program(directory, name, source, flags):
     )
 
 
-def build_hook(flag, placeholder=False, muted=False):
-    """Run the post-link hook of bin/platformio-custom.py and return the log_codes.py calls it makes."""
+def hook_calls():
+    """The names bin/platformio-custom.py's post-link function calls, read from its source."""
     tree = ast.parse((ROOT / "bin" / "platformio-custom.py").read_text())
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "list_log_codes"
-    )
-    calls = []
-    values = {
-        "$ARDUINO_LIB_COMPILE_FLAG": "Build" if placeholder else flag,
-        "$BUILD_DIR/${PROGNAME}.log-codes.csv": "out.csv",
-        "$PYTHONEXE": "python3",
-    }
-    env = mock.MagicMock()
-    env.subst.side_effect = values.__getitem__
-    env.__getitem__.side_effect = lambda _: "."
-    env.get.side_effect = lambda name, default=None: [("DEBUG_MUTE", 1)] if muted else []
-    scope = {
-        "join": os.path.join,
-        "subprocess": mock.Mock(call=lambda argv: calls.append(argv[2:]) or 0),
-        "env": env,
-    }
-    exec(compile(ast.Module([function], []), "hook", "exec"), scope)
-    scope["list_log_codes"](None, ["firmware.elf"], env)
-    return calls
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "list_log_codes")
+    return {n.func.id for n in ast.walk(function) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+
+
+def image_of(*messages, codes=None):
+    """Bytes standing for an ELF: a symbol name per message, and the coded strings the image would hold."""
+    data = b""
+    for level, fmt in messages:
+        chars = "".join(f"Lc{byte}E" for byte in fmt.encode())
+        data += f"_ZN7logcode3MsgILc{ord(level)}EJ{chars}EE5valueE\0".encode()
+    for level, fmt in messages if codes is None else codes:
+        data += coded(level, fmt).encode() + b"\0"
+    return data
 
 
 class DecodeTest(unittest.TestCase):
@@ -349,6 +341,39 @@ class DecodeTest(unittest.TestCase):
         ):
             line = coded("I", fmt, values)
             self.assertEqual(log_codes.decode_line(line, rows), text, values)
+
+    def test_a_character_of_given_width_leaves_the_space_before_the_next_value(self):
+        for fmt, values, sent in (
+            ("[%*c] %d", (1, "A", 7), " A 7"),
+            ("[%*c] %d", (3, "A", 7), "   A 7"),
+            ("[%-*c] %d", (3, "A", 7), " A   7"),
+            ("[%*c] %d", (-3, "A", 7), " A   7"),
+            ("[%*c] [%*c] %s", (1, "A", 3, "B", "c"), ' A   B "c"'),
+            ("[%*c]", (-3, "A"), " A  "),
+        ):
+            line = coded("I", fmt, sent)
+            self.assertEqual(log_codes.decode_line(line, rows_for(("I", fmt))), fmt % values, values)
+
+    def test_a_message_marked_as_cut_is_left_raw(self):
+        fmt = "%s %u"
+        rows = rows_for(("I", fmt))
+        line = HEADER + coded("I", fmt, ' "a" 12') + " ~V2.8.4.1555946"
+        self.assertEqual(
+            log_codes.decode_line(line + "\n", rows), f"{line} [log_codes: message is incomplete: '{fmt}']\n"
+        )
+        self.assertEqual(log_codes.decode_line(line.replace("~V", "~v"), rows), HEADER + "a 12")
+        text = "INFO  | ??:??:?? 1 said ~V2.8.4\n"
+        self.assertEqual(log_codes.decode_line(text, rows, {}, set()), text)
+
+    def test_the_devices_own_syslog_header_is_read(self):
+        rows = rows_for(("I", "heard %d"), ("I", "[TM] dropped"))
+        message = coded("I", "heard %d", " 5")
+        for header in ("<134>1 - Meshtastic_1a2b Router - - - \ufeff[12]: ", "<6>1 - my node Meshtastic - - -  [0]: "):
+            line = f"{header}{message} ~v2.8.4.1555946\n"
+            self.assertEqual(log_codes.decode_line(line, rows), f"{header}heard 5\n")
+        # A header a server puts in front, and one that is only part of a value, are not the device's.
+        for prefix in ("Dec 22 12:00:00 host <134>1 - n a - - - \ufeff[12]: ", "<134>1 - n a - - - "):
+            self.assertEqual(log_codes.decode_line(prefix + message, rows), prefix + message)
 
     def test_tag_length_is_measured_in_bytes(self):
         self.assertEqual(log_codes.tag_of("[" + "a" * 22 + "] x"), "[" + "a" * 22 + "] ")
@@ -544,10 +569,49 @@ class ListTest(unittest.TestCase):
         self.assertEqual(run("check", listed, image)[0], 0)
         self.assertEqual(run("check", "--require-codes", listed, image)[0], 1)
 
-    def test_a_coded_build_must_have_codes_except_in_the_placeholder_link(self):
-        self.assertEqual(build_hook("Inactive")[1], ["check", "--require-codes", "out.csv", "firmware.elf"])
-        self.assertEqual(build_hook("Inactive", muted=True)[1], ["check", "out.csv", "firmware.elf"])
-        self.assertEqual(build_hook("Inactive", placeholder=True), [])
+    def post_link(self, data, flag="Inactive", defines=()):
+        """(status, stderr) of the step the build runs after a link; the list it writes is out.csv."""
+        (self.dir / "firmware.elf").write_bytes(data)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = log_codes.post_link(self.dir / "firmware.elf", self.dir / "out.csv", flag, defines)
+        return status, err.getvalue()
+
+    def test_the_build_lists_and_checks_in_one_step(self):
+        self.assertEqual(hook_calls() & {"post_link", "str"}, {"post_link", "str"})
+        status, err = self.post_link(image_of(("I", "one"), ("W", "two %d")))
+        self.assertEqual(status, 0, err)
+        self.assertEqual(len(log_codes.read_list(self.dir / "out.csv")), 2)
+        for codes in ([("I", "not listed")], []):  # a code without a row, and rows without any code
+            status, err = self.post_link(image_of(("I", "one"), codes=codes))
+            self.assertEqual(status, 1, err)
+        status, err = self.post_link(image_of(("I", "clash 116839"), ("I", "clash 1114786")))
+        self.assertEqual(status, 1)
+        self.assertIn("share the code", err)
+
+    def test_the_placeholder_link_is_left_alone(self):
+        self.assertEqual(self.post_link(b"", flag="Build"), (0, ""))
+        self.assertFalse((self.dir / "out.csv").exists())
+
+    def test_a_compiler_that_cannot_code_gets_a_warning_not_a_failure(self):
+        status, err = self.post_link(b"an image built as text")
+        self.assertEqual(status, 0, err)
+        self.assertIn("warning: nothing in this image is coded", err)
+        for defines in ([("DEBUG_MUTE", 1)], ["DEBUG_MUTE"]):
+            status, err = self.post_link(b"a muted image", defines=defines)
+            self.assertEqual(status, 0, err)
+            self.assertNotIn("warning", err)
+
+    @unittest.skipUnless(shutil.which("g++"), "needs g++ 10 or later")
+    def test_the_tests_that_compile_are_skipped_without_a_compiler(self):
+        result = subprocess.run(
+            [sys.executable, "-B", __file__, "RoundTripTest"],
+            env={**os.environ, "PATH": str(self.dir)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipped=", result.stderr)
 
     def test_the_script_can_be_run_as_a_command(self):
         script = ROOT / "bin" / "log_codes.py"
@@ -609,7 +673,6 @@ class ListTest(unittest.TestCase):
         self.assertEqual(log_codes.find_source("not this", strings), "")
 
 
-@unittest.skipUnless(shutil.which("g++"), "needs g++ 10 or later")
 class VersionTest(unittest.TestCase):
     """The " ~v<version>" a coded line ends with, and the list it picks."""
 
@@ -642,7 +705,7 @@ class VersionTest(unittest.TestCase):
             tail = f" ~v{version}"
             self.assertIsNone(log_codes.CODE.search(tail), tail)
             self.assertEqual(log_codes.IMAGE_CODE.findall(tail.encode() + b"\0"), [], tail)
-            self.assertEqual(log_codes.LINE_VERSION.search("x" + tail).group(1), version)
+            self.assertEqual(log_codes.LINE_VERSION.search("x" + tail).group(2), version)
             name = f"firmware-heltec-v3-{version}.log-codes.csv"
             self.assertEqual(log_codes.FILE_VERSION.findall(name)[-1], version)
 
@@ -706,6 +769,11 @@ class VersionTest(unittest.TestCase):
             f"{line} [log_codes: message is incomplete: 'said %s on %d']\n",
         )
 
+    def test_a_cut_message_is_not_decoded_though_it_fits(self):
+        path = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "%s %u"))
+        line = f"{HEADER}{coded('I', '%s %u', ' \"a\" 12')} ~V{self.OLD}"
+        self.assertEqual(self.decode(line + "\n", path), f"{line} [log_codes: message is incomplete: '%s %u']\n")
+
     def test_a_file_that_is_no_list_is_refused(self):
         (self.dir / "other.csv").write_text("a,b\n1,2\n")
         status, _, err = run("decode", self.dir)
@@ -718,6 +786,7 @@ class VersionTest(unittest.TestCase):
         self.assertIn("no lists", err)
 
 
+@unittest.skipUnless(shutil.which("g++"), "needs g++ 10 or later")
 class RoundTripTest(unittest.TestCase):
     """The same program built both ways: the decoded coded log must be the text log."""
 
@@ -745,9 +814,9 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(self.status, 0, self.err)
         with open(self.list, newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
-        # 22 literals and one template. Offsets into a literal and the parenthesised one stay text.
-        self.assertEqual(len(rows), 23)
-        self.assertEqual(len({row["code"] for row in rows}), 23)
+        # 23 literals and one template. Offsets into a literal and the parenthesised one stay text.
+        self.assertEqual(len(rows), 24)
+        self.assertEqual(len({row["code"] for row in rows}), 24)
         formats = {row["format"] for row in rows}
         self.assertNotIn("", formats)
         self.assertIn("from a macro %d", formats)
@@ -785,6 +854,30 @@ class RoundTripTest(unittest.TestCase):
         self.assertNotIn(b"2 left ~v", self.output["coded"])
         self.assertNotIn(b"~v2", self.output["text"])
 
+    def test_a_number_cut_for_the_version_is_not_decoded(self):
+        source = r'''
+#include "LogCode.h"
+#include <stdio.h>
+#include <string>
+
+int main()
+{
+    const std::string value(353, 'a');
+    const char *format = LOG_CODE_FORMAT('I', "%s %u") /* as the macro passes it */;
+    const std::string line = std::string(format) + "\n";
+    char record[384]; // meshtastic_LogRecord.message
+    const int length = snprintf(record, sizeof(record), line.c_str(), value.c_str(), 1234567890u);
+    logcode::addVersion(line.c_str(), record, sizeof(record), length, "1.2.3.abcdef0");
+    fputs(record, stdout);
+}
+'''
+        built = compile_program(self.dir, "cut", source, [])
+        self.assertEqual(built.returncode, 0, built.stderr)
+        record = subprocess.run([str(self.dir / "cut")], check=True, capture_output=True, text=True).stdout
+        self.assertTrue(record.endswith(' 12 ~V1.2.3.abcdef0\n'), record[-40:])
+        decoded = log_codes.decode_line(record, rows_for(("I", "%s %u")))
+        self.assertIn("message is incomplete", decoded)
+
     def test_a_coded_message_is_one_line(self):
         self.assertIn(b' "x\x1eINFO  | ??:??:?? 1 ~ukobk1 ', self.output["coded"])
         self.assertIn(b'"two\x1elines, "quoted"\x1e\x1eand a gap" 6', self.output["coded"])
@@ -797,7 +890,7 @@ class RoundTripTest(unittest.TestCase):
         self.assertNotIn(b"SX1262", log_codes.IMAGE_CODE.findall(log_codes.loaded_bytes(data)))
         status, out, err = run("check", self.list, self.binary["coded"])
         self.assertEqual(status, 0, out + err)
-        self.assertIn(": 23 codes, 0 not in the list", out)
+        self.assertIn(": 24 codes, 0 not in the list", out)
 
     def test_long_text_is_not_in_the_coded_binary(self):
         data = log_codes.loaded_bytes(self.binary["coded"].read_bytes())

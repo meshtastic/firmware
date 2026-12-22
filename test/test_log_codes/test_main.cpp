@@ -20,7 +20,8 @@
  * compiled it, so those tests expect 0x1E with a log code flag set for the whole build, and no change without.
  *
  * The same routes end each coded message with " ~v<version>", which names the list that reads it. It must not
- * reach a text line, and a message cut to its buffer must still carry it.
+ * reach a text line, and a message cut to its buffer must still carry it, as " ~V<version>": a number cut short
+ * looks whole. A coded message is told by the shape of its code, so text that only starts with "~" is not one.
  */
 #undef MESHTASTIC_LOG_CODE_DEBUG
 #undef MESHTASTIC_LOG_CODE_INFO
@@ -217,6 +218,15 @@ void test_one_message_is_stored_once()
 // "\036" is 0x1E. The expected text is the first with the flags set for the build, the second without.
 #define ON_DEVICE(coded, plain) (logRoutesAreCoded() ? (coded) : (plain))
 
+// The end of a coded line that lost text: "~V" in place of "~v".
+static std::string cutSuffix()
+{
+    std::string suffix = versionSuffix();
+    if (!suffix.empty())
+        suffix[2] = 'V';
+    return suffix;
+}
+
 // What the console prints for a coded line: the message, the version, then the line end.
 static std::string consoleLine(const char *message)
 {
@@ -225,31 +235,32 @@ static std::string consoleLine(const char *message)
 
 void test_line_breaks_in_a_coded_message_become_0x1e()
 {
-    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~x \"a\036b\"", "~x \"a\nb\"")).c_str(),
-                             printedByConsole("~x \"%s\"\n", "a\nb").c_str());
-    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~x \"a\036b\036\036c\" 1", "~x \"a\nb\n\nc\" 1")).c_str(),
-                             printedByConsole("~x \"%s\" %d\n", "a\nb\n\nc", 1).c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \"a\036b\"", "~abcde0 \"a\nb\"")).c_str(),
+                             printedByConsole("~abcde0 \"%s\"\n", "a\nb").c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \"a\036b\036\036c\" 1", "~abcde0 \"a\nb\n\nc\" 1")).c_str(),
+                             printedByConsole("~abcde0 \"%s\" %d\n", "a\nb\n\nc", 1).c_str());
     // A value ending in a break, also with nothing but the line's end after it.
-    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~x \"a\036\"", "~x \"a\n\"")).c_str(),
-                             printedByConsole("~x \"%s\"\n", "a\n").c_str());
-    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~x \036", "~x \n")).c_str(), printedByConsole("~x %c\n", '\n').c_str());
-    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("[TM] ~x \"a\036b\"", "[TM] ~x \"a\nb\"")).c_str(),
-                             printedByConsole("[TM] ~x \"%s\"\n", "a\nb").c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \"a\036\"", "~abcde0 \"a\n\"")).c_str(),
+                             printedByConsole("~abcde0 \"%s\"\n", "a\n").c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \036", "~abcde0 \n")).c_str(),
+                             printedByConsole("~abcde0 %c\n", '\n').c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("[TM] ~abcde0 \"a\036b\"", "[TM] ~abcde0 \"a\nb\"")).c_str(),
+                             printedByConsole("[TM] ~abcde0 \"%s\"\n", "a\nb").c_str());
 }
 
 void test_a_forged_log_line_in_a_value_cannot_start_a_line()
 {
     const char *forged = "hi\nINFO  | ??:??:?? 1 ~fake";
     TEST_ASSERT_EQUAL_STRING(
-        consoleLine(ON_DEVICE("~x \"hi\036INFO  | ??:??:?? 1 ~fake\"", "~x \"hi\nINFO  | ??:??:?? 1 ~fake\"")).c_str(),
-        printedByConsole("~x \"%s\"\n", forged).c_str());
+        consoleLine(ON_DEVICE("~abcde0 \"hi\036INFO  | ??:??:?? 1 ~fake\"", "~abcde0 \"hi\nINFO  | ??:??:?? 1 ~fake\"")).c_str(),
+        printedByConsole("~abcde0 \"%s\"\n", forged).c_str());
 }
 
 void test_a_coded_line_ends_with_the_version()
 {
-    TEST_ASSERT_EQUAL_STRING(consoleLine("~x 1").c_str(), printedByConsole("~x %d\n", 1).c_str());
-    TEST_ASSERT_EQUAL_STRING(consoleLine("[TM] ~x").c_str(), printedByConsole("[TM] ~x\n").c_str());
-    TEST_ASSERT_EQUAL_STRING(("~x 1" + versionSuffix()).c_str(), sentAsRecord("~x %d\n", 1).c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine("~abcde0 1").c_str(), printedByConsole("~abcde0 %d\n", 1).c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine("[TM] ~abcde0").c_str(), printedByConsole("[TM] ~abcde0\n").c_str());
+    TEST_ASSERT_EQUAL_STRING(("~abcde0 1" + versionSuffix()).c_str(), sentAsRecord("~abcde0 %d\n", 1).c_str());
     TEST_ASSERT_EQUAL_STRING("text 1\n", printedByConsole("text %d\n", 1).c_str());
     TEST_ASSERT_EQUAL_STRING("[TM] text\n", printedByConsole("[TM] text\n").c_str());
     TEST_ASSERT_EQUAL_STRING("text 1", sentAsRecord("text %d\n", 1).c_str());
@@ -260,8 +271,8 @@ void test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version()
     std::string value;
     for (int i = 0; i < 100; i++)
         value += "abcdefg\n"; // longer than the 512 bytes of the portduino buffer
-    const std::string out = printedByConsole("~x \"%s\"\n", value.c_str());
-    const std::string tail = consoleLine("");
+    const std::string out = printedByConsole("~abcde0 \"%s\"\n", value.c_str());
+    const std::string tail = cutSuffix() + "\n";
 
     TEST_ASSERT_EQUAL_size_t(511 + versionSuffix().size(), out.size());
     TEST_ASSERT_EQUAL_STRING(tail.c_str(), out.substr(out.size() - tail.size()).c_str());
@@ -270,25 +281,32 @@ void test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version()
 
 void test_the_serial_api_record_is_cut_to_keep_the_version()
 {
-    const std::string value(370, 'a'); // fits the record's 384 bytes, but not with the version
-    const std::string out = sentAsRecord("~x \"%s\"\n", value.c_str());
+    const std::string value(372, 'a'); // fits the record's 384 bytes, but not with the version
+    const std::string out = sentAsRecord("~abcde0 \"%s\"\n", value.c_str());
 
-    TEST_ASSERT_EQUAL_size_t(ON_DEVICE(383, 375), out.size());
-    TEST_ASSERT_EQUAL_STRING(versionSuffix().c_str(), out.substr(out.size() - versionSuffix().size()).c_str());
+    TEST_ASSERT_EQUAL_size_t(ON_DEVICE(383, 382), out.size());
+    TEST_ASSERT_EQUAL_STRING(cutSuffix().c_str(), out.substr(out.size() - cutSuffix().size()).c_str());
 }
 
-void test_adding_the_version_never_overruns_the_buffer()
+void test_adding_the_version_marks_a_message_that_lost_text()
 {
-    char message[16] = "~x 123456789\n";
-    logcode::addVersion("~x %d\n", message, sizeof(message), "1.2.3");
-    TEST_ASSERT_EQUAL_STRING("~x 123 ~v1.2.3\n", message);
+    const char *format = "~abcde0 %d\n";
+    char message[24] = "~abcde0 12\n";
+    logcode::addVersion(format, message, sizeof(message), 11, "1.2.3");
+    TEST_ASSERT_EQUAL_STRING("~abcde0 12 ~v1.2.3\n", message);
 
-    strcpy(message, "~x 123456789012"); // cut, so it has no line end
-    logcode::addVersion("~x %d\n", message, sizeof(message), "1.2.3");
-    TEST_ASSERT_EQUAL_STRING("~x 1234 ~v1.2.3", message);
+    // Cut to make room: what is left of the number looks whole, so only the mark tells.
+    strcpy(message, "~abcde0 1234567890\n");
+    logcode::addVersion(format, message, sizeof(message), 19, "1.2.3");
+    TEST_ASSERT_EQUAL_STRING("~abcde0 123456 ~V1.2.3\n", message);
+
+    // Cut by vsnprintf() before it got here, with room to spare: no line end, and fewer characters than counted.
+    strcpy(message, "~abcde0 1234");
+    logcode::addVersion(format, message, sizeof(message), 40, "1.2.3");
+    TEST_ASSERT_EQUAL_STRING("~abcde0 1234 ~V1.2.3", message);
 
     strcpy(message, "text\n");
-    logcode::addVersion("text\n", message, sizeof(message), "1.2.3");
+    logcode::addVersion("text\n", message, sizeof(message), 5, "1.2.3");
     TEST_ASSERT_EQUAL_STRING("text\n", message);
 }
 
@@ -298,12 +316,18 @@ void test_an_uncoded_message_keeps_its_line_breaks()
     // Run-time text starting with "~" is a value, not a code.
     TEST_ASSERT_EQUAL_STRING("~a\nb\n", printedByConsole("%s\n", "~a\nb").c_str());
     TEST_ASSERT_EQUAL_STRING("plain a\nb", sentAsRecord("plain %s\n", "a\nb").c_str());
+    // Text kept with LOG_TEXT, or chosen at run time, may start with "~" without having the shape of a code.
+    for (const char *format : {"~plain %s\n", "~abcde4 %s\n", "~abcde0x %s\n", "~abc.e0 %s\n", "[TM] ~ %s\n"}) {
+        char expected[64];
+        snprintf(expected, sizeof(expected), format, "a\nb");
+        TEST_ASSERT_EQUAL_STRING(expected, printedByConsole(format, "a\nb").c_str());
+    }
 }
 
 void test_serial_api_record_of_a_coded_message_is_one_line()
 {
-    TEST_ASSERT_EQUAL_STRING((ON_DEVICE("~x \"a\036b\036\"", "~x \"a\nb\n\"") + versionSuffix()).c_str(),
-                             sentAsRecord("~x \"%s\"\n", "a\nb\n").c_str());
+    TEST_ASSERT_EQUAL_STRING((ON_DEVICE("~abcde0 \"a\036b\036\"", "~abcde0 \"a\nb\n\"") + versionSuffix()).c_str(),
+                             sentAsRecord("~abcde0 \"%s\"\n", "a\nb\n").c_str());
 }
 
 void setup()
@@ -333,7 +357,7 @@ void setup()
     RUN_TEST(test_a_coded_line_ends_with_the_version);
     RUN_TEST(test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version);
     RUN_TEST(test_the_serial_api_record_is_cut_to_keep_the_version);
-    RUN_TEST(test_adding_the_version_never_overruns_the_buffer);
+    RUN_TEST(test_adding_the_version_marks_a_message_that_lost_text);
     RUN_TEST(test_an_uncoded_message_keeps_its_line_breaks);
     RUN_TEST(test_serial_api_record_of_a_coded_message_is_one_line);
     exit(UNITY_END());

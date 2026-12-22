@@ -100,11 +100,11 @@ extern MemGet memGet;
 // which names the list that reads it. The version is added here, not stored in each message.
 #ifdef LOG_CODED
 #define LOG_ONE_LINE(format, message) logcode::keepOnOneLine(format, message)
-#define LOG_ADD_VERSION(format, message, size) logcode::addVersion(format, message, size, optstr(APP_VERSION))
+#define LOG_ADD_VERSION(format, message, size, length) logcode::addVersion(format, message, size, length, optstr(APP_VERSION))
 #define LOG_VERSION_ROOM (sizeof(" ~v") + strlen(optstr(APP_VERSION)))
 #else
 #define LOG_ONE_LINE(format, message) ((void)0)
-#define LOG_ADD_VERSION(format, message, size) ((void)0)
+#define LOG_ADD_VERSION(format, message, size, length) ((void)(length))
 #define LOG_VERSION_ROOM 0
 #endif
 

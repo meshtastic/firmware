@@ -7,14 +7,15 @@
   log_codes.py decode LIST... [capture.log]             print a log (or stdin) with the messages in full
 
 A code is decoded only where the device puts one, at the start of a message: after the log line's
-prefix and tag, if it has them. Values are not escaped on the device, so a line that can be split into
+prefix and tag, if it has them. The device's own syslog header counts as a prefix. Values are not escaped on the device, so a line that can be split into
 values in more than one way is left as it is, with a note. A coded message is always one line: the
 device sends 0x1E for a line break inside a value, and decode turns it back. A message whose text value
 is not closed on its line was cut: it is called incomplete.
 
-The device ends each coded line with " ~v<version>". decode takes it off and reads the line with the list
-whose file name holds that version. A LIST is a .csv file or a folder of them. A version that none of
-them names is noted once, and the lists given are used.
+The device ends each coded line with " ~v<version>", or " ~V<version>" if the message lost text to a
+buffer: that one is left as it is, as incomplete. decode takes the version off and reads the line with the
+list whose file name holds it. A LIST is a .csv file or a folder of them. A version that none of them
+names is noted once, and the lists given are used.
 """
 
 import argparse
@@ -34,7 +35,8 @@ LEVELS = "DIWE"
 # The sixth character holds the last two bits of the hash, so it is 0-3. That also keeps a
 # destructor name in an image or a log, such as "~String", from being taken for a code.
 PATTERN = r"~([0-9A-Za-z_-]{5}[0-3])"
-CODE = re.compile(PATTERN + r"(?![0-9A-Za-z_-])")
+# In a log, a space or the end of the line follows a code, as in src/LogCode.h.
+CODE = re.compile(PATTERN + r"(?![^ \r\n])")
 # In an image a coded string ends there, or goes on with its first specifier. Finding codes this way is a
 # heuristic: it matches bytes that look like one, so "check" guards a build but does not prove it.
 IMAGE_CODE = re.compile(PATTERN.encode() + rb'(?=\x00| "?%)')
@@ -46,8 +48,10 @@ SPEC_PARTS = re.compile(
 )
 # The colour codes, and what RedirectablePrint::log_to_serial() and vprintf() print before a message.
 ANSI = re.compile("\x1b\\[[0-9;]*m")
+# What Syslog::_sendLog() sends before a message. A header added by a syslog server is not read.
+SYSLOG = r"<\d{1,3}>1 - [^\n]*? - - - (?:\ufeff| )\[\d+\]: "
 PREFIX = re.compile(
-    rf"(?:{ANSI.pattern})*"
+    rf"(?:{SYSLOG})?(?:{ANSI.pattern})*"
     rf"(?:(?P<level>DEBUG|INFO |WARN |ERROR|CRIT |TRACE|HEAP ) (?:{ANSI.pattern})*"
     r"\| (?:\?\?:\?\?:\?\?|\d\d:\d\d:\d\d) \d+(?:\.\d+)? )?"
     r"(?:\[heap \d+\] )?(?:\[[^\]\x1b]*\] )?"
@@ -57,8 +61,9 @@ PREFIX = re.compile(
 BREAK = "\x1e"
 # A version as bin/readprops.py makes it: "2.8.4.1555946", or "2.8.4" without git. "-d" would mark a dirty tree.
 VERSION = r"\d+\.\d+\.\d+(?:\.[0-9a-f]{7,40})?(?:-d)?"
-# What src/LogCode.h ends a coded line with. Only the last on a line counts: a value may hold such text.
-LINE_VERSION = re.compile(rf" ~v({VERSION})$")
+# What src/LogCode.h ends a coded line with, "V" for a message that was cut. Only the last on a line counts:
+# a value may hold such text.
+LINE_VERSION = re.compile(rf" ~([vV])({VERSION})$")
 FILE_VERSION = re.compile(rf"(?<![\d.]){VERSION}")
 LEVEL_LETTERS = {"DEBUG": "D", "INFO ": "I", "WARN ": "W", "ERROR": "E"}
 SPECIAL = r"[-+]?(?:inf|INF|nan|NAN)"
@@ -305,8 +310,12 @@ class Values:
             if width == "*":
                 if first == size:
                     return None
-                end = first + 1 if first > at else self.word[at + 1]
-                return end, end
+                if first > at:  # padded on the left
+                    return first + 1, first + 1
+                end = self.word[at + 1]
+                if last and end == size:  # padded on the right, with all the spaces left
+                    return end, end
+                return (at + 1, end) if pad_right or left else (at + 1, at + 1)
             end = at + max(width, 1)
             if end > size:
                 return None
@@ -443,7 +452,7 @@ def decode_line(line, rows, versions=None, noted=None):
         return line
     note = ""
     if version and versions is not None:
-        name = version.group(1)
+        name = version.group(2)
         if name in versions:
             rows = ChainMap(versions[name], rows)
         elif noted is None or name not in noted:
@@ -455,6 +464,9 @@ def decode_line(line, rows, versions=None, noted=None):
     if not code:
         return unchanged
     fmt = row["format"]
+    if version and version.group(1) == "V":
+        # What is left can look whole: "12" of a cut 1234567890.
+        return f"{body}{colour} [log_codes: message is incomplete: {fmt!r}]{note}{ending}"
     values = Values(fmt, text, code.end())
     pad_right = False
     ways = values.count()
@@ -474,10 +486,11 @@ def decode_line(line, rows, versions=None, noted=None):
     return f"{body}{colour} [log_codes: {problem}]{note}{ending}"
 
 
-def cmd_list(args):
+def list_rows(images, src=None):
+    """The rows for the messages coded in ELF files, given as their bytes."""
     rows = {}
-    for elf in args.elf:
-        for level, fmt in symbol_messages(Path(elf).read_bytes()):
+    for data in images:
+        for level, fmt in symbol_messages(data):
             if level in LEVELS:
                 add_row(
                     rows,
@@ -489,12 +502,57 @@ def cmd_list(args):
                     },
                 )
     repo = Path(__file__).resolve().parent.parent
-    strings = source_strings(*(args.src or [repo / "src", repo / "variants"]))
+    strings = source_strings(*(src or [repo / "src", repo / "variants"]))
     for row in rows.values():
         row["source"] = find_source(row["format"], strings)
-    write_list(rows, args.output)
+    return rows
+
+
+def report_rows(rows):
     unplaced = sum(not row["source"] for row in rows.values())
     print(f"{len(rows)} messages, {unplaced} without a source file", file=sys.stderr)
+
+
+def check_image(name, data, rows, require_codes=False):
+    """Whether every code found in the image is listed, and some are there if there should be."""
+    found = {m.decode() for m in IMAGE_CODE.findall(loaded_bytes(data))}
+    missing = sorted(found - rows.keys())
+    print(f"{name}: {len(found)} codes, {len(missing)} not in the list")
+    for code in missing:
+        print(f"  ~{code}")
+    # A list with messages but an image without codes usually means a .hex or .uf2 was passed.
+    return not missing and bool(found or not (rows or require_codes))
+
+
+def post_link(elf, out, lib_compile_flag="", defines=()):
+    """bin/platformio-custom.py's step after a link: write the list and check the image against it.
+
+    Returns 1 to fail the build. lib_compile_flag and defines are SCons's ARDUINO_LIB_COMPILE_FLAG and
+    CPPDEFINES.
+    """
+    if lib_compile_flag == "Build":
+        return 0  # pioarduino's placeholder link, which holds none of the firmware
+    muted = any("DEBUG_MUTE" in (define, define[0]) for define in defines)
+    try:
+        data = Path(elf).read_bytes()
+        rows = list_rows([data])
+        write_list(rows, out)
+        report_rows(rows)
+        if not check_image(elf, data, rows):
+            raise LogCodeError("codes missing from the list, or none found")
+    except (LogCodeError, OSError) as error:
+        print(f"log_codes: {error}", file=sys.stderr)
+        return 1
+    if not rows and not muted:
+        # Not a failure: a compiler older than C++20 builds every level as text, as documented.
+        print("log_codes: warning: nothing in this image is coded; codes need C++20", file=sys.stderr)
+    return 0
+
+
+def cmd_list(args):
+    rows = list_rows((Path(elf).read_bytes() for elf in args.elf), args.src)
+    write_list(rows, args.output)
+    report_rows(rows)
     if not rows:
         print(
             "log_codes: no coded messages; is this the .elf of a build with MESHTASTIC_LOG_CODE_*?",
@@ -506,14 +564,8 @@ def cmd_check(args):
     rows = read_list(args.list)
     failed = False
     for image in args.image:
-        data = loaded_bytes(Path(image).read_bytes())
-        found = {m.decode() for m in IMAGE_CODE.findall(data)}
-        missing = sorted(found - rows.keys())
-        print(f"{image}: {len(found)} codes, {len(missing)} not in the list")
-        for code in missing:
-            print(f"  ~{code}")
-        # A list with messages but an image without codes usually means a .hex or .uf2 was passed.
-        failed = failed or bool(missing) or bool((rows or args.require_codes) and not found)
+        if not check_image(image, Path(image).read_bytes(), rows, args.require_codes):
+            failed = True
     if failed:
         raise LogCodeError("codes missing from the list, or none found")
 

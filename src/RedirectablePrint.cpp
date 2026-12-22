@@ -72,6 +72,9 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
     // If the resulting string is longer than sizeof(printBuf)-1 characters, the remaining characters are still counted for the
     // return value
 
+#ifdef LOG_CODED
+    const bool cut = len > sizeof(printBuf) - 1;
+#endif
     if (len > sizeof(printBuf) - 1) {
         len = sizeof(printBuf) - 1;
         printBuf[sizeof(printBuf) - 2] = '\n';
@@ -114,7 +117,7 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
     len = tagLen + Print::write(printBuf + tagLen, len - tagLen);
 #ifdef LOG_CODED
     if (versioned) {
-        Print::write(" ~v", 3);
+        Print::write(cut ? " ~V" : " ~v", 3);
         Print::write(optstr(APP_VERSION), strlen(optstr(APP_VERSION)));
         Print::write("\n", 1);
     }
@@ -267,9 +270,9 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
             auto thread = concurrency::OSThread::currentThread;
             meshtastic_LogRecord logRecord = meshtastic_LogRecord_init_zero;
             logRecord.level = getLogLevel(logLevel);
-            vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
+            const int length = vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
             LOG_ONE_LINE(format, logRecord.message);
-            LOG_ADD_VERSION(format, logRecord.message, sizeof(logRecord.message));
+            LOG_ADD_VERSION(format, logRecord.message, sizeof(logRecord.message), length);
             sanitizeUtf8(logRecord.message, sizeof(logRecord.message)); // nanopb refuses to encode invalid UTF-8
             if (thread)
                 strlcpy(logRecord.source, thread->ThreadName.c_str(), sizeof(logRecord.source));
