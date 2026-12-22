@@ -77,16 +77,53 @@ extern MemGet memGet;
 #define GPS_PPS_DISCIPLINE 0
 #endif
 
+// Set to 1 to log that level as short codes and save flash; bin/log_codes.py turns them back into text.
+// CRIT and TRACE stay text, as does a file that defines MESHTASTIC_LOG_TEXT_ONLY before its includes.
+#ifndef MESHTASTIC_LOG_CODE_DEBUG
+#define MESHTASTIC_LOG_CODE_DEBUG 0
+#endif
+#ifndef MESHTASTIC_LOG_CODE_INFO
+#define MESHTASTIC_LOG_CODE_INFO 0
+#endif
+#ifndef MESHTASTIC_LOG_CODE_WARN
+#define MESHTASTIC_LOG_CODE_WARN 0
+#endif
+#ifndef MESHTASTIC_LOG_CODE_ERROR
+#define MESHTASTIC_LOG_CODE_ERROR 0
+#endif
+// Keeps one message as text: LOG_WARN(LOG_TEXT("..."), value)
+#define LOG_TEXT(format) (format)
+#if !defined(MESHTASTIC_LOG_TEXT_ONLY) &&                                                                                        \
+    (MESHTASTIC_LOG_CODE_DEBUG || MESHTASTIC_LOG_CODE_INFO || MESHTASTIC_LOG_CODE_WARN || MESHTASTIC_LOG_CODE_ERROR)
+#include "LogCode.h" // defines LOG_CODED when the compiler has C++20
+#endif
+
 // USE_SEGGER no longer maps LOG_* to SEGGER_RTT_printf(): it has no float
 // support, and a skipped %f leaves its argument on the va_list, so a later %s
 // dereferences garbage and HardFaults (e.g. PacketHistory's
 // "Reusing slot aged %.3fs TRACE %s"). RedirectablePrint::write() already
 // mirrors every log character to RTT when USE_SEGGER is set.
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
+#if MESHTASTIC_LOG_CODE_DEBUG && defined(LOG_CODED)
+#define LOG_DEBUG(...) LOG_CODED(MESHTASTIC_LOG_LEVEL_DEBUG, 'D', __VA_ARGS__)
+#else
 #define LOG_DEBUG(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_DEBUG, __VA_ARGS__)
+#endif
+#if MESHTASTIC_LOG_CODE_INFO && defined(LOG_CODED)
+#define LOG_INFO(...) LOG_CODED(MESHTASTIC_LOG_LEVEL_INFO, 'I', __VA_ARGS__)
+#else
 #define LOG_INFO(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_INFO, __VA_ARGS__)
+#endif
+#if MESHTASTIC_LOG_CODE_WARN && defined(LOG_CODED)
+#define LOG_WARN(...) LOG_CODED(MESHTASTIC_LOG_LEVEL_WARN, 'W', __VA_ARGS__)
+#else
 #define LOG_WARN(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_WARN, __VA_ARGS__)
+#endif
+#if MESHTASTIC_LOG_CODE_ERROR && defined(LOG_CODED)
+#define LOG_ERROR(...) LOG_CODED(MESHTASTIC_LOG_LEVEL_ERROR, 'E', __VA_ARGS__)
+#else
 #define LOG_ERROR(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_ERROR, __VA_ARGS__)
+#endif
 #define LOG_CRIT(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_CRIT, __VA_ARGS__)
 #if MESHTASTIC_TRACE_LOGGING
 #define LOG_TRACE(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_TRACE, __VA_ARGS__)
