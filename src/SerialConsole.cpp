@@ -109,6 +109,24 @@ void consoleInit()
     DEBUG_PORT.rpInit(); // Simply sets up semaphore
 }
 
+// Not null-checked, like DEBUG_PORT.log(): nothing may log before consoleInit().
+#define LOG_LEVEL_METHOD(name, level)                                                                                            \
+    void SerialConsole::name(const char *format, ...)                                                                            \
+    {                                                                                                                            \
+        va_list arg;                                                                                                             \
+        va_start(arg, format);                                                                                                   \
+        console->vlog(level, format, arg);                                                                                       \
+        va_end(arg);                                                                                                             \
+    }
+
+LOG_LEVEL_METHOD(logDebug, MESHTASTIC_LOG_LEVEL_DEBUG)
+LOG_LEVEL_METHOD(logInfo, MESHTASTIC_LOG_LEVEL_INFO)
+LOG_LEVEL_METHOD(logWarn, MESHTASTIC_LOG_LEVEL_WARN)
+LOG_LEVEL_METHOD(logError, MESHTASTIC_LOG_LEVEL_ERROR)
+LOG_LEVEL_METHOD(logCrit, MESHTASTIC_LOG_LEVEL_CRIT)
+LOG_LEVEL_METHOD(logTrace, MESHTASTIC_LOG_LEVEL_TRACE)
+LOG_LEVEL_METHOD(logHeap, MESHTASTIC_LOG_LEVEL_HEAP)
+
 /// Initialize console, protobuf transport, serial port, and worker thread state.
 SerialConsole::SerialConsole() : StreamAPI(&Port), RedirectablePrint(&Port), concurrency::OSThread("SerialConsole")
 {

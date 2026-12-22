@@ -35,6 +35,15 @@ class SerialConsole : public StreamAPI, public RedirectablePrint, private concur
     /// Wake the serial thread after receive activity.
     void rxInt();
 
+    /// What LOG_DEBUG() and the rest call: the format and its values, logged on the console at that level.
+    static void logDebug(const char *format, ...) __attribute__((format(printf, 1, 2)));
+    static void logInfo(const char *format, ...) __attribute__((format(printf, 1, 2)));
+    static void logWarn(const char *format, ...) __attribute__((format(printf, 1, 2)));
+    static void logError(const char *format, ...) __attribute__((format(printf, 1, 2)));
+    static void logCrit(const char *format, ...) __attribute__((format(printf, 1, 2)));
+    static void logTrace(const char *format, ...) __attribute__((format(printf, 1, 2)));
+    static void logHeap(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
   protected:
     /// Check the current underlying physical link to see if the client is currently connected
     virtual bool checkIsConnected() override;
