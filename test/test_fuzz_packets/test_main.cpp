@@ -24,6 +24,7 @@
 
 #include "MeshTypes.h" // include BEFORE TestUtil.h
 #include "TestUtil.h"
+#include "support/PoolPacketTest.h"
 #include <unity.h>
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
@@ -157,7 +158,7 @@ void test_E1_perhaps_decode_fuzz(void)
         p.encrypted.size = rngRange(sizeof(p.encrypted.bytes) + 1); // 0..256, always in bounds
         rngFill(p.encrypted.bytes, p.encrypted.size);
 
-        DecodeState st = perhapsDecode(&p);
+        DecodeState st = testPerhapsDecode(&p);
         // Any verdict is fine; the contract is that arbitrary ciphertext never crashes the pipeline
         // (caught by ASan in env:coverage). A claimed success must have actually produced a decoded packet.
         if (st == DECODE_SUCCESS)

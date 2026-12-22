@@ -48,7 +48,7 @@ class FloodingRouter : public Router
      * Called immediately on reception, before any further processing.
      * @return true to abandon the packet
      */
-    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) override;
+    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr) override;
 
     /**
      * Look for broadcasts we need to rebroadcast
@@ -61,10 +61,10 @@ class FloodingRouter : public Router
     /* Check if we should handle an upgraded packet (with higher hop_limit)
      * @return true if we handled it (so stop processing)
      */
-    bool perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p);
+    bool perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr);
 
     /* Call when we receive a packet that needs some reprocessing, but afterwards should be filtered */
-    bool reprocessPacket(const meshtastic_MeshPacket *p);
+    bool reprocessPacket(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr);
 
     // Return false for roles like ROUTER which should always rebroadcast even when we've heard another rebroadcast of
     // the same packet

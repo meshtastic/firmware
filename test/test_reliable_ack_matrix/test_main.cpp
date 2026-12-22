@@ -26,9 +26,11 @@
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
+#include "mesh/RadioPathService.h"
 #include "mesh/ReliableRouter.h"
 #include "mesh/Throttle.h"
 #include "mesh/mesh-pb-constants.h"
+#include "modules/NodeInfoModule.h"
 #include "modules/RoutingModule.h"
 #if !(MESHTASTIC_EXCLUDE_PKI)
 #include "mesh/AckProof.h"
@@ -38,6 +40,7 @@
 #include <cstring>
 #include <list>
 #include <memory>
+#include <pb_encode.h>
 #include <tuple>
 #include <vector>
 
@@ -146,7 +149,16 @@ class TimedCaptureRadio : public RadioInterface
   public:
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
+        PacketContext ctx;
+        PathRef bound;
+        uint8_t channelIndex = RADIO_PATH_CHANNEL_INVALID;
+        if (packetPool.lookupPacketContext(p, ctx) == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_BOUND)) {
+            bound = ctx.path;
+            channelIndex = ctx.channelIndex;
+        }
         sentPackets.push_back(*p);
+        sentPaths.push_back(bound);
+        sentChannels.push_back(channelIndex);
         packetPool.release(p);
         return ERRNO_OK;
     }
@@ -176,11 +188,15 @@ class TimedCaptureRadio : public RadioInterface
     void reset()
     {
         sentPackets.clear();
+        sentPaths.clear();
+        sentChannels.clear();
         cancelCount = 0;
         packetTimeMsec = 0;
     }
 
     std::vector<meshtastic_MeshPacket> sentPackets;
+    std::vector<PathRef> sentPaths;
+    std::vector<uint8_t> sentChannels;
     uint32_t cancelCount = 0;
     uint32_t packetTimeMsec = 0;
 };
@@ -199,8 +215,10 @@ class MockRoutingModule : public RoutingModule
     };
 
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr) override
     {
+        (void)arrival;
         ackNaks.emplace_back(err, to, idFrom, chIndex, hopLimit, ackWantsAck);
         if (relaySource)
             relaySources.push_back(
@@ -220,11 +238,12 @@ class LoopbackRoutingModule : public MockRoutingModule
 {
   public:
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr) override
     {
-        MockRoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+        MockRoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, arrival);
         if (loopback)
-            RoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+            RoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, arrival);
     }
 
     bool loopback = false;
@@ -403,6 +422,7 @@ void setUp(void)
     mockRoutingModule->loopback = false;
     drainPhoneAcksFor(0);
     configureChannels();
+    radioPathService.reset();
 }
 
 void tearDown(void) {}
@@ -492,9 +512,12 @@ void test_response_relayed_via_next_hop_gets_zero_hop_ack(void)
 void test_broadcast_want_ack_gets_no_ack(void)
 {
     // 0-hop reliability is unicast-only: a want_ack broadcast is never ACKed (isToUs() is false).
-    auto p = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, 0, /*wantAck=*/true);
+    auto decoded = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, 0, /*wantAck=*/true);
+    meshtastic_MeshPacket *p = packetPool.allocCopy(decoded);
+    TEST_ASSERT_NOT_NULL(p);
 
-    reliableShim->sniffForTest(&p, nullptr);
+    reliableShim->sniffForTest(p, nullptr);
+    packetPool.release(p);
 
     TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
 }
@@ -641,6 +664,99 @@ void test_nak_stops_retransmissions_but_keeps_route_failures(void)
     TEST_ASSERT_NOT_NULL(h);
     TEST_ASSERT_EQUAL_UINT8(2, h->consecutiveFailures);
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+void test_pki_unknown_pubkey_nak_on_side_path_sends_nodeinfo_there(void)
+{
+    const meshtastic_LocalModuleConfig savedModuleConfig = moduleConfig;
+    const meshtastic_Config_LoRaConfig savedLora = config.lora;
+    memset(&channelFile, 0, sizeof(channelFile));
+    channelFile.channels_count = 2;
+    auto &main = channelFile.channels[0];
+    main = meshtastic_Channel_init_zero;
+    main.index = 0;
+    main.has_settings = true;
+    main.role = meshtastic_Channel_Role_PRIMARY;
+    strncpy(main.settings.name, "Main", sizeof(main.settings.name) - 1);
+    main.settings.psk.size = 1;
+    main.settings.psk.bytes[0] = 1;
+    main.settings.uplink_enabled = main.settings.downlink_enabled = true;
+    auto &sideChannel = channelFile.channels[1];
+    sideChannel = meshtastic_Channel_init_zero;
+    sideChannel.index = 1;
+    sideChannel.has_settings = true;
+    sideChannel.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(sideChannel.settings.name, "Side", sizeof(sideChannel.settings.name) - 1);
+    sideChannel.settings.psk.size = 1;
+    sideChannel.settings.psk.bytes[0] = 2;
+    sideChannel.settings.uplink_enabled = sideChannel.settings.downlink_enabled = true;
+    channels.onConfigChanged();
+
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 0;
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    auto &bt = moduleConfig.mesh_beacon.broadcast_targets[0];
+    bt.has_channel_index = true;
+    bt.channel_index = 1;
+    bt.has_preset = true;
+    bt.preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW;
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    const PathRef homeRef = radioPathService.refFor(0);
+    const PathRef sideRef = radioPathService.beaconPathForTarget(0);
+    TEST_ASSERT_TRUE(homeRef.valid() && sideRef.valid());
+    const PathRef placed[2] = {homeRef, sideRef};
+    radioPathService.noteReceivePlacedPaths(placed, 2);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+    TEST_ASSERT_EQUAL_UINT8(1, radioPathService.channelForPath(sideRef, 0));
+
+    owner.public_key.size = 32;
+    memset(owner.public_key.bytes, 0x55, owner.public_key.size);
+    auto *ni = new NodeInfoModule();
+    nodeInfoModule = ni;
+
+    meshtastic_MeshPacket *nak = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(nak);
+    nak->from = kRemoteNode;
+    nak->to = kLocalNode;
+    nak->id = nextTestPacketId++;
+    nak->channel = 0;
+    nak->hop_start = 3;
+    nak->hop_limit = 3;
+    nak->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    nak->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    nak->decoded.portnum = meshtastic_PortNum_ROUTING_APP;
+    RxContext rx;
+    rx.path = sideRef;
+    rx.radio = 0;
+    rx.detector = 1;
+    rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+    TEST_ASSERT_TRUE(radioPathService.bindRxContext(nak, rx));
+
+    meshtastic_Routing routing = meshtastic_Routing_init_zero;
+    routing.error_reason = meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY;
+    radio->sentPackets.clear();
+    radio->sentPaths.clear();
+    radio->sentChannels.clear();
+    reliableShim->sniffForTest(nak, &routing);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->sentPaths.size(), "PKI_UNKNOWN_PUBKEY answer sends one NodeInfo");
+    TEST_ASSERT_TRUE_MESSAGE(radio->sentPaths[0] == sideRef, "the NodeInfo answer follows the NAK's arrival path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radio->sentChannels[0], "the side path's member channel carries the NodeInfo");
+    TEST_ASSERT_EQUAL_HEX32(kRemoteNode, radio->sentPackets[0].to);
+
+    packetPool.release(nak);
+    nodeInfoModule = nullptr;
+    delete ni;
+    owner.public_key.size = 0;
+    moduleConfig = savedModuleConfig;
+    config.lora = savedLora;
+}
+#endif
 
 void test_pki_unknown_pubkey_nak_stops_retransmissions(void)
 {
@@ -1031,6 +1147,61 @@ void test_send_extends_other_pending_deadlines_not_own(void)
     TEST_ASSERT_TRUE_MESSAGE(Throttle::deadlinePassed(bTx - retrans), "own record must not be extended by its own send");
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+void test_send_extends_other_pending_deadlines_by_selected_path_airtime(void)
+{
+    RadioPath paths[2] = {};
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[0].usePreset = true;
+    paths[0].frequencyMHz = 915.0f;
+    paths[0].bandwidthKHz = 250.0f;
+    paths[0].spreadFactor = 11;
+    paths[0].codingRate = 5;
+    paths[1] = paths[0];
+    paths[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    paths[1].spreadFactor = 9;
+    channelFile.channels[0].settings.psk.size = 1;
+    channelFile.channels[0].settings.psk.bytes[0] = 1;
+    channels.onConfigChanged();
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 3; // shared channel on intended and receive-placed side path
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    PathRef home = radioPathService.refFor(0), side = radioPathService.refFor(1);
+    TEST_ASSERT_TRUE(home.valid() && side.valid());
+    TEST_ASSERT_TRUE(channels.channelOnPath(0, home));
+    const PathRef placed[2] = {home, side};
+    radioPathService.noteReceivePlacedPaths(placed, 2);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+
+    mockNodeDB->addNode(kRemoteNode);
+    nodeDB->noteRfEvidence(kRemoteNode, side, 0, true);
+    radio->packetTimeMsec = 50000;
+
+    auto a = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 0, /*wantAck=*/true);
+    reliableShim->seedRetry(a, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    uint32_t aBefore = reliableShim->pendingNextTx(kLocalNode, a.id);
+
+    auto b = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 0, /*wantAck=*/true);
+    uint8_t encoded[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t encodedSize = pb_encode_to_bytes(encoded, sizeof(encoded), &meshtastic_Data_msg, &b.decoded);
+    const uint32_t expectedAirtime = radioPathTimeOnAirMsec(paths[1], (uint32_t)(encodedSize + sizeof(PacketHeader)));
+    TEST_ASSERT_GREATER_THAN_UINT32(0, expectedAirtime);
+    TEST_ASSERT_NOT_EQUAL(50000, expectedAirtime);
+    auto *allocated = packetPool.allocCopy(b);
+    TEST_ASSERT_NOT_NULL(allocated);
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, reliableShim->send(allocated));
+
+    PacketContext ctx;
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(reliableShim->pendingPacket(kLocalNode, b.id), ctx));
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == side, "send must bind the selected side path");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(aBefore + expectedAirtime, reliableShim->pendingNextTx(kLocalNode, a.id),
+                                     "pending timers extend by the outgoing packet's selected-path airtime");
+    radioPathService.reset();
+}
+#endif
+
 void test_receive_extends_all_pending_deadlines(void)
 {
     // While receiving any packet we cannot hear an ACK either: every pending deadline moves out by
@@ -1119,6 +1290,9 @@ void setup()
     RUN_TEST(test_explicit_ack_stops_retransmissions_and_clears_route_failures);
     RUN_TEST(test_nak_stops_retransmissions_but_keeps_route_failures);
     RUN_TEST(test_pki_unknown_pubkey_nak_stops_retransmissions);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_pki_unknown_pubkey_nak_on_side_path_sends_nodeinfo_there);
+#endif
     RUN_TEST(test_own_ack_echo_via_mqtt_keeps_retransmissions);
     RUN_TEST(test_own_ack_echo_via_lora_stops_retransmissions);
     RUN_TEST(test_remote_ack_via_mqtt_still_stops_retransmissions);
@@ -1144,6 +1318,9 @@ void setup()
 
     printf("\n=== pending-timer airtime extension ===\n");
     RUN_TEST(test_send_extends_other_pending_deadlines_not_own);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_send_extends_other_pending_deadlines_by_selected_path_airtime);
+#endif
     RUN_TEST(test_receive_extends_all_pending_deadlines);
     RUN_TEST(test_receive_off_lora_does_not_extend_pending_deadlines);
 

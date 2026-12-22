@@ -40,6 +40,13 @@ static constexpr NodeNum REMOTE_NODE = 0x0B0B0B0B;
 static constexpr size_t SMALL_PAYLOAD = 16;
 static constexpr size_t OVERSIZED_PAYLOAD = 180;
 
+// A deadline 60 s ahead. UINT32_MAX is 1 ms before time 0 under wrap-aware deadlinePassedAt(),
+// so it counts as already due and doRetransmissions() would resend before the test frame is handled.
+static uint32_t pendingDeadlineInFuture()
+{
+    return Time::getMillis() + 60000;
+}
+
 // ---------------------------------------------------------------------------
 // MockNodeDB - inject nodes with controlled public keys / signer bits.
 // Mirrors the pattern in test/test_hop_scaling. meshNodes/numMeshNodes are public on NodeDB.
@@ -131,7 +138,7 @@ class AuthPipelineRadio : public RadioInterface
     bool cancelSending(NodeNum from, PacketId id) override
     {
         cancelCalls++;
-        releaseFromTxQueue(from, id);
+        releaseFromTxQueue(from, id, nullptr);
         return true;
     }
     bool findInTxQueue(NodeNum from, PacketId id) override
@@ -142,9 +149,15 @@ class AuthPipelineRadio : public RadioInterface
     bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t) override
     {
         removeCalls++;
-        releaseFromTxQueue(from, id);
-        return true;
+        return releaseFromTxQueue(from, id, nullptr);
     }
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t, const PathRef &path) override
+    {
+        removeCalls++;
+        return releaseFromTxQueue(from, id, &path);
+    }
+#endif
     uint32_t getPacketTime(uint32_t, bool = false) override { return 7; }
 
     // The TX queue the router asks about. A test loads it to say "this one has not gone out yet";
@@ -152,16 +165,31 @@ class AuthPipelineRadio : public RadioInterface
     void holdInTxQueue(NodeNum from, PacketId id)
     {
         if (!txQueueHolds(from, id))
-            txQueue.push_back({from, id});
+            txQueue.push_back({from, id, PathRef{}, false});
     }
-    void releaseFromTxQueue(NodeNum from, PacketId id)
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    void holdInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        if (!txQueueHoldsOnPath(from, id, path))
+            txQueue.push_back({from, id, path, true});
+    }
+    bool txQueueHoldsOnPath(NodeNum from, PacketId id, const PathRef &path) const
+    {
+        for (const auto &e : txQueue)
+            if (e.from == from && e.id == id && e.pathBound && e.path == path)
+                return true;
+        return false;
+    }
+#endif
+    bool releaseFromTxQueue(NodeNum from, PacketId id, const PathRef *path)
     {
         for (size_t i = 0; i < txQueue.size(); i++) {
-            if (txQueue[i].from == from && txQueue[i].id == id) {
+            if (txQueue[i].from == from && txQueue[i].id == id && (!path || (txQueue[i].pathBound && txQueue[i].path == *path))) {
                 txQueue.erase(txQueue.begin() + i);
-                return;
+                return true;
             }
         }
+        return false;
     }
     bool txQueueHolds(NodeNum from, PacketId id) const
     {
@@ -203,6 +231,8 @@ class AuthPipelineRadio : public RadioInterface
     struct TxQueueEntry {
         NodeNum from;
         PacketId id;
+        PathRef path;
+        bool pathBound;
     };
     std::vector<TxQueueEntry> txQueue;
     std::vector<meshtastic_MeshPacket> sent;
@@ -260,11 +290,12 @@ class AuthPipelineRoutingModule : public RoutingModule
 {
   public:
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr) override
     {
         ackCalls++;
         if (deliverAcks)
-            RoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+            RoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, arrival);
     }
     void reset()
     {

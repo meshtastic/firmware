@@ -23,6 +23,8 @@
 //     sender and id, and nothing else; every other undecodable frame is dropped silently.
 // The regressions guarded are both directions of each rule: signatures spent where they buy nothing
 // (Compatible, CCM), and unsigned traffic dropped or trusted where the rule says otherwise.
+// Router::send()'s duty admission in src/mesh/Router.cpp counts prospective airtime only for
+// multi-path or a bound beacon target; one path checks the region's limit alone (C14b).
 //
 //   Group A  receive-side accept/reject matrix (verify, Strict, AES-CCM override, signer-bit learning)
 //   Group B  send-side signing policy (which outgoing packets perhapsEncode signs)
@@ -35,6 +37,7 @@
 #include "TestUtil.h"
 #include "airtime.h"
 #include "support/MockMeshService.h"
+#include "support/PoolPacketTest.h"
 #include <unity.h>
 
 // The whole suite exercises XEdDSA sign/verify and checkXeddsaReceivePolicy, all of which are
@@ -48,6 +51,7 @@
 #include "mesh/MeshRadio.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
+#include "mesh/RadioPathService.h"
 #include "mesh/ReliableRouter.h"
 #include "mesh/Router.h"
 #include "mesh/SinglePortModule.h"
@@ -216,7 +220,7 @@ class AuthPipelineRoutingModule : public RoutingModule
 {
   public:
     void sendAckNak(meshtastic_Routing_Error error, NodeNum to, PacketId idFrom, ChannelIndex, uint8_t = 0, bool = false,
-                    const meshtastic_MeshPacket * = nullptr) override
+                    const meshtastic_MeshPacket * = nullptr, const RxContext * = nullptr) override
     {
         ackCalls++;
         lastAckNak = {error, to, idFrom};
@@ -298,11 +302,11 @@ static void signWithCurrentKey(meshtastic_MeshPacket *p)
 // Encrypt (perhapsEncode) then decrypt+evaluate (perhapsDecode) the same packet in place.
 static DecodeState roundTrip(meshtastic_MeshPacket *p)
 {
-    meshtastic_Routing_Error enc = perhapsEncode(p);
+    meshtastic_Routing_Error enc = testPerhapsEncode(p);
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NONE, enc, "perhapsEncode did not succeed");
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_encrypted_tag, p->which_payload_variant,
                               "perhapsEncode left packet unencrypted");
-    return perhapsDecode(p);
+    return testPerhapsDecode(p);
 }
 
 static meshtastic_MeshPacket channelEncode(meshtastic_MeshPacket p)
@@ -614,7 +618,7 @@ void test_A13_strict_accepts_locally_authenticated_pki_packet(void)
 
     // Only the receiver's private key can establish the local pki_encrypted authentication marker.
     crypto->setDHPrivateKey(localPriv);
-    TEST_ASSERT_EQUAL(DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&p));
     TEST_ASSERT_TRUE(p.pki_encrypted);
     TEST_ASSERT_EQUAL(meshtastic_PortNum_PRIVATE_APP, p.decoded.portnum);
 }
@@ -623,12 +627,12 @@ void test_A13b_strict_rejects_spoofed_pki_flag_on_encrypted_ingress(void)
 {
     setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
     meshtastic_MeshPacket p = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_POSITION_APP, SMALL_PAYLOAD);
-    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(&p));
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, testPerhapsEncode(&p));
     p.pki_encrypted = true;
     p.public_key.size = 32;
     memset(p.public_key.bytes, 0xAB, p.public_key.size);
 
-    TEST_ASSERT_EQUAL(DECODE_POLICY_REJECT, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL(DECODE_POLICY_REJECT, testPerhapsDecode(&p));
     TEST_ASSERT_FALSE(p.pki_encrypted);
     TEST_ASSERT_EQUAL(0, p.public_key.size);
 }
@@ -1102,7 +1106,7 @@ void test_B9_licensed_unicast_never_uses_pki_encryption(void)
     channels.ensureLicensedOperation();
     meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
 
-    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(&p));
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, testPerhapsEncode(&p));
     TEST_ASSERT_FALSE(p.pki_encrypted);
     meshtastic_Data plaintext = meshtastic_Data_init_zero;
     TEST_ASSERT_TRUE(pb_decode_from_bytes(p.encrypted.bytes, p.encrypted.size, &meshtastic_Data_msg, &plaintext));
@@ -1133,12 +1137,12 @@ void test_B11_normal_unicast_still_uses_pki(void)
     crypto->setDHPrivateKey(localPriv);
 
     meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
-    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(&p));
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, testPerhapsEncode(&p));
     TEST_ASSERT_TRUE(p.pki_encrypted);
 
     myNodeInfo.my_node_num = REMOTE_NODE;
     crypto->setDHPrivateKey(remotePriv);
-    TEST_ASSERT_EQUAL(DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&p));
     TEST_ASSERT_TRUE(p.pki_encrypted);
     TEST_ASSERT_EQUAL(0, p.decoded.xeddsa_signature.size);
 }
@@ -1157,14 +1161,14 @@ void test_B12_licensed_receiver_does_not_decrypt_pki(void)
     crypto->setDHPrivateKey(localPriv);
 
     meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
-    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(&p));
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, testPerhapsEncode(&p));
     TEST_ASSERT_TRUE(p.pki_encrypted);
 
     owner.is_licensed = true;
     channels.ensureLicensedOperation();
     myNodeInfo.my_node_num = REMOTE_NODE;
     crypto->setDHPrivateKey(remotePriv);
-    TEST_ASSERT_EQUAL(DECODE_FAILURE, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL(DECODE_FAILURE, testPerhapsDecode(&p));
 }
 
 void test_B13_licensed_port_and_destination_signing_matrix(void)
@@ -1221,7 +1225,7 @@ void test_B14_ack_with_no_usable_channel_falls_back_to_pkc(void)
     ack.decoded.request_id = 0xFEED5150;
     ack.channel = deadChannel;
 
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NONE, perhapsEncode(&ack),
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NONE, testPerhapsEncode(&ack),
                               "ack on an unusable channel must not fail to send");
     TEST_ASSERT_TRUE_MESSAGE(ack.pki_encrypted, "it must have gone out over PKC");
 }
@@ -1246,7 +1250,7 @@ void test_B15_ack_with_no_channel_and_no_key_still_fails(void)
     ack.decoded.request_id = 0xFEED5150;
     ack.channel = deadChannel;
 
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, perhapsEncode(&ack),
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, testPerhapsEncode(&ack),
                               "without a destination key the ack is genuinely unsendable");
 }
 
@@ -1270,7 +1274,8 @@ void test_B16_non_ack_on_unusable_channel_still_fails(void)
     meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TRACEROUTE_APP, SMALL_PAYLOAD);
     p.channel = deadChannel;
 
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, perhapsEncode(&p), "the PKC fallback must apply to acks only");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, testPerhapsEncode(&p),
+                              "the PKC fallback must apply to acks only");
 }
 
 // A ROUTING packet on a channel that DOES resolve keeps taking the channel path, so relays retain
@@ -1292,7 +1297,7 @@ void test_B17_ack_on_a_usable_channel_stays_on_the_channel(void)
     ack.decoded.request_id = 0xFEED5150;
     ack.channel = 0; // the primary, which initDefaults() made usable
 
-    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(&ack));
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, testPerhapsEncode(&ack));
     TEST_ASSERT_FALSE_MESSAGE(ack.pki_encrypted, "a sendable ack must stay readable to relays");
 }
 
@@ -1619,12 +1624,14 @@ void test_C1_invalid_first_copy_does_not_poison_valid_same_id(void)
     assertNoRejectedPipelineEffects(REMOTE_NODE, lastHeard, 1);
     TEST_ASSERT_FALSE(pipelineRouter->historyContains(&invalid));
 
-    meshtastic_MeshPacket valid = makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id);
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(&valid)));
-    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_encrypted_tag, valid.which_payload_variant,
+    meshtastic_MeshPacket *valid = packetPool.allocCopy(makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id));
+    TEST_ASSERT_NOT_NULL(valid);
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(valid)));
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_encrypted_tag, valid->which_payload_variant,
                               "routing auth gate must preserve encrypted relay/MQTT bytes");
-    TEST_ASSERT_FALSE_MESSAGE(pipelineRouter->filter(&valid), "valid same-ID packet was poisoned by rejected first copy");
-    TEST_ASSERT_TRUE(pipelineRouter->historyContains(&valid));
+    TEST_ASSERT_FALSE_MESSAGE(pipelineRouter->filter(valid), "valid same-ID packet was poisoned by rejected first copy");
+    TEST_ASSERT_TRUE(pipelineRouter->historyContains(valid));
+    packetPool.release(valid);
 }
 
 void test_C2_invalid_ordinary_duplicate_has_no_cancel_or_delivery_effects(void)
@@ -1707,9 +1714,12 @@ void test_C5_invalid_upgrade_cannot_remove_pending_valid_send(void)
     pipelineRouter->remember(&prior);
     const uint32_t lastHeard = mockNodeDB->getMeshNode(REMOTE_NODE)->last_heard;
 
-    meshtastic_MeshPacket directInvalid = makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 2, 0, 0x36, false);
-    TEST_ASSERT_TRUE(pipelineRouter->handleUpgrade(&directInvalid));
+    meshtastic_MeshPacket *directInvalid =
+        packetPool.allocCopy(makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 2, 0, 0x36, false));
+    TEST_ASSERT_NOT_NULL(directInvalid);
+    TEST_ASSERT_TRUE(pipelineRouter->handleUpgrade(directInvalid));
     TEST_ASSERT_EQUAL(0, pipelineRadio->removeCalls);
+    packetPool.release(directInvalid);
 
     meshtastic_MeshPacket invalid = makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 2, 0, 0x36, false);
     runPipelineIngress(invalid);
@@ -1717,10 +1727,13 @@ void test_C5_invalid_upgrade_cannot_remove_pending_valid_send(void)
 
     // The rejected upgrade did not raise the history watermark or remove the queued valid copy;
     // a later authenticated replacement still performs the intended upgrade.
-    meshtastic_MeshPacket valid = makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 2, 0, 0x36, true);
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(&valid)));
-    TEST_ASSERT_TRUE(pipelineRouter->filter(&valid));
+    meshtastic_MeshPacket *valid =
+        packetPool.allocCopy(makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, id, 2, 2, 0, 0x36, true));
+    TEST_ASSERT_NOT_NULL(valid);
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(valid)));
+    TEST_ASSERT_TRUE(pipelineRouter->filter(valid));
     TEST_ASSERT_EQUAL(1, pipelineRadio->removeCalls);
+    packetPool.release(valid);
 }
 
 void test_C6_opaque_unknown_channel_is_relay_only(void)
@@ -1737,7 +1750,8 @@ void test_C6_opaque_unknown_channel_is_relay_only(void)
     opaque.encrypted.size = 16;
     memset(opaque.encrypted.bytes, 0xA5, opaque.encrypted.size);
 
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY), static_cast<int>(passesRoutingAuthGate(&opaque)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
+                      static_cast<int>(testPassesRoutingAuthGate(&opaque)));
     moduleConfig.mqtt.enabled = true;
     runPipelineIngress(opaque);
     TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "opaque broadcast should take only the safety-controlled relay path");
@@ -1835,7 +1849,7 @@ void test_C9_known_channel_malformed_plaintext_has_no_pipeline_effects(void)
     // Verdict is opaque-relay-eligible now (see test_C17); hop_limit 0 is what keeps this a no-op.
     meshtastic_MeshPacket verdictCopy = malformed;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
-                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+                      static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
 
     mockNodeDB->addNode(REMOTE_NODE);
     const uint32_t lastHeard = mockNodeDB->getMeshNode(REMOTE_NODE)->last_heard;
@@ -1906,9 +1920,121 @@ void test_C12_exact_authenticated_replay_reuses_verdict_without_collision_bypass
     meshtastic_MeshPacket collision = valid;
     collision.encrypted.bytes[0] ^= 0x80;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
-                      static_cast<int>(passesRoutingAuthGate(&collision)));
+                      static_cast<int>(testPassesRoutingAuthGate(&collision)));
     TEST_ASSERT_EQUAL_MESSAGE(3, routingAuthEvaluationCount(), "same packet ID with different bytes must be reevaluated");
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+void test_C12b_auth_cache_identityIncludesArrivalPathGeneration(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
+    preparePipelineSigner(REMOTE_NODE);
+    meshtastic_MeshPacket *valid = packetPool.allocCopy(makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, 0xCC00010C));
+    TEST_ASSERT_NOT_NULL(valid);
+
+    radioPathService.reset();
+    RadioPath paths[2] = {};
+    paths[0].frequencyMHz = 915.0f;
+    paths[1].frequencyMHz = 915.5f;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 3;
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    RxContext rx0;
+    rx0.path = radioPathService.refFor(0);
+    rx0.flags = RX_CONTEXT_VALID;
+    RxContext rx1 = rx0;
+    rx1.path = radioPathService.refFor(1);
+
+    resetRoutingAuthEvaluationCount();
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(valid, &rx0)));
+    TEST_ASSERT_EQUAL_UINT32(1, routingAuthEvaluationCount());
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(valid, &rx1)),
+                              "same frame on another arrival path must be accepted");
+    TEST_ASSERT_EQUAL_UINT32(2, routingAuthEvaluationCount());
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(passesRoutingAuthGate(valid, &rx1)));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, routingAuthEvaluationCount(), "same arrival identity still reuses the verdict");
+    packetPool.release(valid);
+    radioPathService.reset();
+}
+#endif
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// A stale bound pair must fail before the auth cache and before decode, not fall through to an
+// unscoped identity. A non-pool pointer is rejected as invalid ownership rather than becoming unbound.
+void test_C12d_staleBoundPairRejectedBeforeCacheAndDecode(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
+    preparePipelineSigner(REMOTE_NODE);
+    radioPathService.reset();
+    RadioPath paths[2] = {};
+    paths[0].frequencyMHz = 915.0f;
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    paths[0].slot = 1;
+    paths[1] = paths[0];
+    paths[1].frequencyMHz = 915.5f;
+    paths[1].slot = 2;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    const PathRef oldPath = radioPathService.refFor(1);
+
+    meshtastic_MeshPacket *wire = packetPool.allocCopy(makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, 0xCC00012D));
+    TEST_ASSERT_NOT_NULL(wire);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(wire, oldPath, 0));
+    radioPathService.reset(); // path table gone; the bound sidecar is now stale
+    resetRoutingAuthEvaluationCount();
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(wire)),
+                              "stale bound pair must reject before cache/decode");
+    TEST_ASSERT_EQUAL_UINT32(0, routingAuthEvaluationCount());
+    TEST_ASSERT_EQUAL_MESSAGE(DECODE_FAILURE, perhapsDecode(wire), "stale bound pair must reject before decrypt");
+    packetPool.release(wire);
+
+    meshtastic_MeshPacket stack = meshtastic_MeshPacket_init_zero;
+    stack.from = REMOTE_NODE;
+    stack.to = NODENUM_BROADCAST;
+    stack.id = 0xCC00012E;
+    stack.channel = 0xFE;
+    stack.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    stack.encrypted.size = 16;
+    resetRoutingAuthEvaluationCount();
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&stack)),
+                              "non-pool pointer must fail ownership");
+    TEST_ASSERT_EQUAL_UINT32(0, routingAuthEvaluationCount());
+    radioPathService.reset();
+}
+#endif
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+void test_C12c_encodedReplyUsesBoundPathHash(void)
+{
+    radioPathService.reset();
+    RadioPath paths[2] = {};
+    paths[0].frequencyMHz = 915.0f;
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[1] = paths[0];
+    paths[1].frequencyMHz = 915.5f;
+    paths[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    paths[1].slot = 1;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 3;
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    const PathRef target = radioPathService.refFor(1);
+    const int16_t targetHash = channels.hashForPath(0, target);
+    TEST_ASSERT_TRUE(targetHash >= 0);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(channels.getHash(0), targetHash, "fixture needs distinct committed and target hashes");
+
+    meshtastic_MeshPacket *packet =
+        packetPool.allocCopy(makeDecoded(REMOTE_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD));
+    TEST_ASSERT_NOT_NULL(packet);
+    packet->id = 0xCC00020C;
+    packet->channel = 0;
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(packet, target, 0));
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(packet));
+    TEST_ASSERT_EQUAL_HEX16(targetHash, packet->channel);
+    packetPool.release(packet);
+    radioPathService.reset();
+}
+#endif
 
 // A local reliable send that fails before reaching the radio must not outlive the error as a scheduled retransmission.
 void test_C13_failed_initial_reliable_send_does_not_retry(void)
@@ -1989,6 +2115,28 @@ void test_C14_duty_cycle_limited_reliable_send_remains_pending(void)
     initRegion();
 }
 
+// On one receive path the duty admission checks hourly TX alone, without
+// prospective packet airtime. A path-aware prospective check refuses this packet near the 10% line.
+static void test_C14b_onePath_admissionIgnoresProspectiveAirtime(void)
+{
+    static AirTime nearLimit;
+    c14SavedAirTime = airTime;
+    airTime = &nearLimit;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.override_duty_cycle = false;
+    initRegion();
+    radioPathService.reset(); // one receive path
+    // 359999 ms/hour is 9.999972%; the fake radio times this packet at 7ms, enough to cross 10%.
+    nearLimit.logAirtime(TX_LOG, 359999);
+
+    meshtastic_MeshPacket initial = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_ROUTING_APP, SMALL_PAYLOAD);
+    initial.id = 0xC14B14B1;
+    initial.want_ack = false;
+    TEST_ASSERT_EQUAL(ERRNO_OK, pipelineRouter->send(packetPool.allocCopy(initial)));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "one-path node sends the packet");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRouting->ackCalls, "no duty NAK on one path");
+}
+
 void test_C15_reliable_unicast_tracks_five_total_attempts(void)
 {
     meshtastic_MeshPacket p = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_ROUTING_APP, SMALL_PAYLOAD);
@@ -2027,13 +2175,14 @@ void test_C17_colliding_channel_hash_foreign_broadcast_is_relay_only(void)
     foreign.encrypted.size = 16;
     memset(foreign.encrypted.bytes, 0xA5, foreign.encrypted.size);
 
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY), static_cast<int>(passesRoutingAuthGate(&foreign)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
+                      static_cast<int>(testPassesRoutingAuthGate(&foreign)));
 
     // Same undecodable frame claiming to be from us must still be dropped: OPAQUE_RELAY_ONLY would
     // reach perhapsGenerateImplicitAckForOwnOverheard, which acts on header bytes alone.
     meshtastic_MeshPacket spoofed = foreign;
     spoofed.from = LOCAL_NODE;
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&spoofed)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(testPassesRoutingAuthGate(&spoofed)));
 }
 
 // C18: MeshPacket.ack_proof_status is set only by our own ack verification. A value that arrives
@@ -2073,7 +2222,7 @@ void test_C19_proven_ack_reaches_phone_as_valid(void)
 
     meshtastic_MeshPacket original = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
     original.id = 0xC1900019;
-    pipelineRouter->addPending(original, UINT32_MAX);
+    pipelineRouter->addPending(original, Time::getMillis() + 60000UL);
 
     meshtastic_MeshPacket ack = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_ROUTING_APP, 0);
     ack.id = 0xC1900020;
@@ -2126,7 +2275,7 @@ void test_C20_opaque_pki_dm_is_uplinked_to_mqtt_once(void)
     dm.encrypted.size = 40;
     memset(dm.encrypted.bytes, 0x5A, dm.encrypted.size);
 
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY), static_cast<int>(passesRoutingAuthGate(&dm)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY), static_cast<int>(testPassesRoutingAuthGate(&dm)));
     runPipelineIngress(dm);
     TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the DM is still relayed over LoRa");
     TEST_ASSERT_EQUAL_MESSAGE(1, pipelineMqtt->queueSize(), "the DM must be uplinked to MQTT");
@@ -2238,7 +2387,7 @@ void test_C23_pki_dm_from_unknown_key_is_answered_with_pki_unknown_pubkey(void)
 
     meshtastic_MeshPacket verdictCopy = dm;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY),
-                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+                      static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
 
     runPipelineIngress(dm);
 
@@ -2266,7 +2415,7 @@ void test_C23_pki_dm_from_unknown_key_is_answered_with_pki_unknown_pubkey(void)
     nodeInfoLiteSetBit(mockNodeDB->getMeshNode(REMOTE_NODE), NODEINFO_BITFIELD_HAS_USER_MASK, true);
     meshtastic_MeshPacket refused = dm;
     refused.id += 2;
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&refused)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(testPassesRoutingAuthGate(&refused)));
     runPipelineIngress(refused);
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
 }
@@ -2412,7 +2561,7 @@ void test_C26_a_sender_whose_key_is_in_the_warm_store_is_answered_no_channel(voi
 
     meshtastic_MeshPacket verdictCopy = dm;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL),
-                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+                      static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
     runPipelineIngress(dm);
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error,
@@ -2422,7 +2571,7 @@ void test_C26_a_sender_whose_key_is_in_the_warm_store_is_answered_no_channel(voi
     dm.id++; // the answer above is remembered for this sender and id (C25)
     verdictCopy = dm;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY),
-                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+                      static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
     runPipelineIngress(dm);
     TEST_ASSERT_EQUAL_UINT32(2, pipelineRouting->ackCalls);
     TEST_ASSERT_EQUAL(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, pipelineRouting->lastAckNak.error);
@@ -2474,7 +2623,7 @@ void test_C27_pki_dm_from_a_stale_key_is_answered_with_no_channel(void)
 
     meshtastic_MeshPacket verdictCopy = dm;
     TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL),
-                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+                      static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
 
     runPipelineIngress(dm);
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
@@ -2494,7 +2643,7 @@ void test_C27_pki_dm_from_a_stale_key_is_answered_with_no_channel(void)
     unacked.id += 2;
     unacked.want_ack = false;
     verdictCopy = unacked;
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
     runPipelineIngress(unacked);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "nobody is waiting for an answer");
 
@@ -2502,7 +2651,7 @@ void test_C27_pki_dm_from_a_stale_key_is_answered_with_no_channel(void)
     meshtastic_MeshPacket licensed = dm;
     licensed.id += 4;
     verdictCopy = licensed;
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(testPassesRoutingAuthGate(&verdictCopy)));
     runPipelineIngress(licensed);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "a licensed node tried no key, so none is stale");
 }
@@ -2546,7 +2695,7 @@ static meshtastic_MeshPacket makeSignedNodeInfoBroadcast(NodeNum from, const uin
 static int gateVerdict(const meshtastic_MeshPacket &p)
 {
     meshtastic_MeshPacket copy = p;
-    return static_cast<int>(passesRoutingAuthGate(&copy));
+    return static_cast<int>(testPassesRoutingAuthGate(&copy));
 }
 
 void test_C28_signature_failing_our_key_is_relayed_opaquely(void)
@@ -3272,8 +3421,14 @@ void setup()
     RUN_TEST(test_C10_legacy_channel_dm_failure_has_no_pipeline_effects);
     RUN_TEST(test_C11_malformed_pki_plaintext_has_no_pipeline_effects);
     RUN_TEST(test_C12_exact_authenticated_replay_reuses_verdict_without_collision_bypass);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_C12b_auth_cache_identityIncludesArrivalPathGeneration);
+    RUN_TEST(test_C12d_staleBoundPairRejectedBeforeCacheAndDecode);
+    RUN_TEST(test_C12c_encodedReplyUsesBoundPathHash);
+#endif
     RUN_TEST(test_C13_failed_initial_reliable_send_does_not_retry);
     RUN_TEST(test_C14_duty_cycle_limited_reliable_send_remains_pending);
+    RUN_TEST(test_C14b_onePath_admissionIgnoresProspectiveAirtime);
     RUN_TEST(test_C15_reliable_unicast_tracks_five_total_attempts);
     RUN_TEST(test_C16_reliable_broadcast_keeps_three_total_attempts);
     RUN_TEST(test_C17_colliding_channel_hash_foreign_broadcast_is_relay_only);

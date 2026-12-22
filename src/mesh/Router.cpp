@@ -114,13 +114,12 @@ static uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1] __attribute__((__aligned__));
 
 ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
 {
-    ChannelIndex chIndex = p->channel;
-    if (nodeDB && isFromUs(p) && !chIndex && !p->pki_encrypted && !isBroadcast(p->to)) {
-        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(p->to);
-        if (node)
-            chIndex = node->channel;
-    }
-    return chIndex;
+    return RadioPathHooks::channelForPacket(*p);
+}
+
+PathRef radioPathOfPacket(const meshtastic_MeshPacket *p)
+{
+    return RadioPathHooks::pathOfPacket(*p);
 }
 
 bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
@@ -190,10 +189,50 @@ bool willUsePki(const meshtastic_MeshPacket *p)
 #endif
 }
 
+enum class RoutingAuthArrival : uint8_t { Synthetic, Path, UnknownPhysical, MqttPath };
+
+struct RoutingAuthIdentity {
+    RoutingAuthArrival kind = RoutingAuthArrival::Synthetic;
+    PathRef path;
+    uint8_t channel = RADIO_PATH_CHANNEL_INVALID;
+};
+
+static RoutingAuthIdentity routingAuthIdentityFor(const meshtastic_MeshPacket *packet, const RxContext *rx)
+{
+    RoutingAuthIdentity id;
+    if (rx && rxContextIsValid(*rx)) {
+        id.kind = RoutingAuthArrival::Path;
+        id.path = rx->path;
+        return id;
+    }
+    PacketContext ctx;
+    const PacketContextLookup lookup = packet ? packetPool.lookupPacketContext(packet, ctx) : PacketContextLookup::NotPool;
+    if ((rx && (rx->flags & RX_CONTEXT_PHYSICAL)) ||
+        (lookup == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_RX_UNKNOWN))) {
+        id.kind = RoutingAuthArrival::UnknownPhysical;
+    } else if (lookup == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid() &&
+               ctx.channelIndex < channels.getNumChannels() && radioPathService.validatePacketContext(ctx)) {
+        id.kind = RoutingAuthArrival::MqttPath;
+        id.path = ctx.path;
+        id.channel = ctx.channelIndex;
+    }
+    return id;
+}
+
+static bool sameRoutingAuthIdentity(const RoutingAuthIdentity &a, const RoutingAuthIdentity &b)
+{
+    if (a.kind != b.kind)
+        return false;
+    if (a.kind == RoutingAuthArrival::Path)
+        return a.path == b.path;
+    return a.kind != RoutingAuthArrival::MqttPath || (a.path == b.path && a.channel == b.channel);
+}
+
 struct RoutingAuthCache {
     bool valid = false;
     // Deliberately NOT initialized in-class as this eats flash space.
     meshtastic_Config_SecurityConfig_PacketSignaturePolicy policy;
+    RoutingAuthIdentity arrival;
     meshtastic_MeshPacket wire = meshtastic_MeshPacket_init_zero;
     meshtastic_MeshPacket authenticated = meshtastic_MeshPacket_init_zero;
 };
@@ -201,14 +240,16 @@ static RoutingAuthCache routingAuthCache;
 static concurrency::Lock *routingAuthCacheLock;
 static uint32_t routingAuthEvaluations;
 
-static bool routingAuthCacheMatches(const meshtastic_MeshPacket &packet)
+static bool routingAuthCacheMatches(const meshtastic_MeshPacket &packet, const RxContext *rx)
 {
     if (!routingAuthCacheLock)
         return false;
+    const RoutingAuthIdentity identity = routingAuthIdentityFor(&packet, rx);
     concurrency::LockGuard guard(routingAuthCacheLock);
     if (!routingAuthCache.valid)
         return false;
     if (routingAuthCache.policy != config.security.packet_signature_policy ||
+        !sameRoutingAuthIdentity(routingAuthCache.arrival, identity) ||
         memcmp(&routingAuthCache.wire, &packet, sizeof(packet)) != 0) {
         routingAuthCache.valid = false;
         return false;
@@ -216,12 +257,14 @@ static bool routingAuthCacheMatches(const meshtastic_MeshPacket &packet)
     return true;
 }
 
-static void storeRoutingAuthCache(const meshtastic_MeshPacket &wire, const meshtastic_MeshPacket &authenticated)
+static void storeRoutingAuthCache(const meshtastic_MeshPacket &wire, const meshtastic_MeshPacket &authenticated,
+                                  const RoutingAuthIdentity &identity)
 {
     concurrency::LockGuard guard(routingAuthCacheLock);
     routingAuthCache.wire = wire;
     routingAuthCache.authenticated = authenticated;
     routingAuthCache.policy = config.security.packet_signature_policy;
+    routingAuthCache.arrival = identity;
     routingAuthCache.valid = true;
 }
 
@@ -229,8 +272,14 @@ static bool applyRoutingAuthCache(meshtastic_MeshPacket *packet)
 {
     if (!routingAuthCacheLock)
         return false;
+    PacketContext ignored;
+    if (packetPool.lookupPacketContext(packet, ignored) == PacketContextLookup::NotPool)
+        return false;
+    RxContext localRx = radioPathService.rxContextFor(packet);
+    const RoutingAuthIdentity identity = routingAuthIdentityFor(packet, &localRx);
     concurrency::LockGuard guard(routingAuthCacheLock);
     if (!routingAuthCache.valid || routingAuthCache.policy != config.security.packet_signature_policy ||
+        !sameRoutingAuthIdentity(routingAuthCache.arrival, identity) ||
         memcmp(&routingAuthCache.wire, packet, sizeof(*packet)) != 0) {
         routingAuthCache.valid = false;
         return false;
@@ -394,14 +443,25 @@ int32_t Router::runOnce()
  */
 void Router::enqueueReceivedMessage(meshtastic_MeshPacket *p)
 {
-    // Try enqueue until successful
-    while (!fromRadioQueue.enqueue(p, 0)) {
-        meshtastic_MeshPacket *old_p;
-        old_p = fromRadioQueue.dequeuePtr(0); // Dequeue and discard the oldest packet
-        if (old_p) {
-            printPacket("fromRadioQ full, drop oldest!", old_p);
-            packetPool.release(old_p);
+    bool admitted = false;
+    {
+        concurrency::LockGuard guard(&pathWorkLock);
+        if (!pathTransactionActive.load(std::memory_order_relaxed)) {
+            // Admission and queue insertion are atomic against the owner transaction drain.
+            while (!fromRadioQueue.enqueue(p, 0)) {
+                meshtastic_MeshPacket *old_p;
+                old_p = fromRadioQueue.dequeuePtr(0); // Dequeue and discard the oldest packet
+                if (old_p) {
+                    printPacket("fromRadioQ full, drop oldest!", old_p);
+                    packetPool.release(old_p);
+                }
+            }
+            admitted = true;
         }
+    }
+    if (!admitted) {
+        packetPool.release(p); // drop obsolete ingress during the owner settings transaction
+        return;
     }
     // Nasty hack because our threading is primitive.  interfaces shouldn't need to know about routers FIXME
     setReceivedMessage();
@@ -496,9 +556,9 @@ meshtastic_Routing_Error Router::refusalFor(NodeNum from, PacketId id) const
  * Send an ack or a nak packet back towards whoever sent idFrom
  */
 void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
+                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource, const RxContext *arrival)
 {
-    routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+    routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, arrival);
 }
 
 void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err)
@@ -514,7 +574,9 @@ void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_E
         LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
     else
         LOG_INFO("PKI packet from 0x%08x does not decrypt with the key we hold, send NO_CHANNEL", p->from);
-    sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p));
+    const RxContext rx = radioPathService.rxContextFor(p);
+    sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p), false, nullptr,
+               rxContextIsValid(rx) ? &rx : nullptr);
 }
 
 void Router::abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p)
@@ -541,8 +603,46 @@ meshtastic_QueueStatus Router::getQueueStatus()
         return iface->getQueueStatus();
 }
 
+void Router::drainRadioPathWork()
+{
+    beginPathTransaction();
+    {
+        concurrency::LockGuard guard(&pathWorkLock);
+        meshtastic_MeshPacket *p;
+        while ((p = fromRadioQueue.dequeuePtr(0)) != nullptr)
+            packetPool.release(p);
+    }
+    if (iface)
+        iface->dropPathWork();
+    {
+        concurrency::LockGuard g(&deferredLock);
+        DeferredLocal d;
+        while (dequeueDeferredLocal(d))
+            packetPool.release(d.p);
+    }
+}
+
+void Router::resumeRadioPathWork()
+{
+    {
+        concurrency::LockGuard guard(&pathWorkLock);
+        pathTransactionActive.store(false, std::memory_order_relaxed);
+    }
+    if (iface)
+        iface->resumePathWork();
+}
+
 ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
+    if (pathTransactionActive.load(std::memory_order_relaxed)) {
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+    PacketContext ignored;
+    if (packetPool.lookupPacketContext(p, ignored) == PacketContextLookup::NotPool) {
+        LOG_ERROR("Drop 0x%08x: non-pool packet", p->id);
+        return meshtastic_Routing_Error_BAD_REQUEST;
+    }
     if (p->to == 0) {
         LOG_ERROR("Packet received with to=0");
     }
@@ -575,13 +675,25 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
             deliverLocal(p, src);
         }
 
-        // don't override if a channel was requested and no need to set it when PKI is enforced
-        if (!p->channel && !p->pki_encrypted && !isBroadcast(p->to)) {
+        // don't override if a channel was requested and no need to set it when PKI is enforced.
+        // A user packet on channel 0 named that channel explicitly, so preserve it.
+        if (!p->channel && !p->pki_encrypted && !isBroadcast(p->to) && (src != RX_SRC_USER || radioPathService.singlePath())) {
             ChannelIndex chIndex = getEffectiveChannelIndex(p);
             if (chIndex) {
                 p->channel = chIndex;
                 LOG_TRACE("localSend to channel %d", p->channel);
             }
+        }
+
+        TxIntent txIntent;
+        txIntent.localOrigin = true;
+        // A packet not from us names its channel, so path evidence must not re-key it.
+        txIntent.explicitChannel = (src == RX_SRC_USER) || p->channel != 0 || !isFromUs(p);
+        txIntent.channel = p->channel;
+        if (!RadioPathHooks::selectTx(*p, txIntent) && !radioPathService.singlePath()) {
+            LOG_WARN("Drop local TX 0x%08x: no path", p->id);
+            abortSendAndNak(meshtastic_Routing_Error_NO_CHANNEL, p);
+            return meshtastic_Routing_Error_NO_CHANNEL;
         }
 
         // If someone asks for acks on broadcast, we need the hop limit to be at least one, so that first node that receives our
@@ -599,8 +711,34 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
  * later free() the packet to pool.  This routine is not allowed to stall.
  * If the txmit queue is full it might return an error.
  */
+static uint32_t selectedPathAdmissionAirtimeMsec(meshtastic_MeshPacket *p, RadioInterface *iface)
+{
+    if (!p || p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        return 0;
+    const uint32_t wireBytes = (uint32_t)(p->encrypted.size + sizeof(PacketHeader));
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(p, ctx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("TX admission: non-pool packet");
+        return iface ? iface->getPacketTime(wireBytes, false) : 0;
+    }
+    RadioPath path;
+    if (iface && lookup == PacketContextLookup::Present && ctx.path.valid() && radioPathService.resolve(ctx.path, path))
+        return radioPathTimeOnAirMsec(path, wireBytes);
+    return iface ? iface->getPacketTime(wireBytes, false) : 0;
+}
+
 ErrorCode Router::send(meshtastic_MeshPacket *p)
 {
+    if (pathTransactionActive.load(std::memory_order_relaxed)) {
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
+    PacketContext ignored;
+    if (packetPool.lookupPacketContext(p, ignored) == PacketContextLookup::NotPool) {
+        LOG_ERROR("Drop 0x%08x: non-pool packet", p->id);
+        return meshtastic_Routing_Error_BAD_REQUEST;
+    }
     if (isToUs(p)) {
         LOG_ERROR("BUG! send() with packet for local node");
         packetPool.release(p);
@@ -613,35 +751,24 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         return ERRNO_DISABLED;
     }
 
-    // Abort sending if we are violating the duty cycle
-    float effectiveDutyCycle = getEffectiveDutyCycle();
-    if (!config.lora.override_duty_cycle && effectiveDutyCycle < 100) {
-        float hourlyTxPercent = airTime->utilizationTXPercent();
-        if (!airUtilAllowsTx(hourlyTxPercent, effectiveDutyCycle)) {
-            uint8_t silentMinutes = airTime->getSilentMinutes(hourlyTxPercent, effectiveDutyCycle);
+    TxIntent txIntent;
+    txIntent.localOrigin = isFromUs(p);
+    txIntent.explicitChannel = p->channel != 0;
+    txIntent.channel = p->channel;
+    if (!RadioPathHooks::selectTx(*p, txIntent) && !radioPathService.singlePath()) {
+        LOG_WARN("Drop TX 0x%08x: no path", p->id);
+        if (isFromUs(p))
+            abortSendAndNak(meshtastic_Routing_Error_NO_CHANNEL, p);
+        else
+            packetPool.release(p);
+        return meshtastic_Routing_Error_NO_CHANNEL;
+    }
 
-            LOG_WARN("Duty cycle limit exceeded, abort send, retry in %d mins", silentMinutes);
-
-            meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
-            if (cn) {
-                cn->has_reply_id = true;
-                cn->reply_id = p->id;
-                cn->level = meshtastic_LogRecord_Level_WARNING;
-                cn->type = meshtastic_ClientNotification_NotificationType_DUTY_CYCLE_LIMIT_EXCEEDED;
-                cn->time = getValidTime(RTCQualityFromNet);
-                snprintf(cn->message, sizeof(cn->message), "Duty cycle limit exceeded. You can send again in %d mins",
-                         silentMinutes);
-                service->sendClientNotification(cn);
-            }
-
-            meshtastic_Routing_Error err = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
-            if (isFromUs(p)) { // only send NAK to API, not to the mesh
-                abortSendAndNak(err, p);
-            } else {
-                packetPool.release(p);
-            }
-            return err;
-        }
+    const RxContext rxArrival = radioPathService.rxContextFor(p);
+    if (rxContextIsValid(rxArrival) && !radioPathService.validateRxContext(rxArrival)) {
+        LOG_WARN("Drop TX 0x%08x: stale arrival path", p->id);
+        packetPool.release(p);
+        return ERRNO_UNKNOWN;
     }
 
     // PacketId nakId = p->decoded.which_ackVariant == SubPacket_fail_id_tag ? p->decoded.ackVariant.fail_id : 0;
@@ -684,6 +811,15 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     if (isFromUs(p))
         p->hop_start = p->hop_limit;
 
+    PacketContext txCtx;
+    const PacketContextLookup txLookup = packetPool.lookupPacketContext(p, txCtx);
+    if (txLookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("Drop 0x%08x: non-pool packet", p->id);
+        return meshtastic_Routing_Error_BAD_REQUEST;
+    }
+    if (txLookup == PacketContextLookup::Present && txCtx.path.valid() && txCtx.hopOverride != 0xff)
+        p->hop_start = txCtx.hopOverride;
+
     // If the packet hasn't yet been encrypted, do so now (it might already be encrypted if we are just forwarding it)
 
     if (!(p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag ||
@@ -711,11 +847,15 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     }
 
     // If the packet is not yet encrypted, do so now
-    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
-        ChannelIndex chIndex = p->channel; // keep as a local because we are about to change it
+    const bool packetWasDecoded = p->which_payload_variant == meshtastic_MeshPacket_decoded_tag;
+    const ChannelIndex preEncodeChannel = p->channel;
+    ChannelIndex mqttChannelIndex = 0;
+    meshtastic_MeshPacket *p_decoded = nullptr;
+    if (packetWasDecoded) {
+        mqttChannelIndex = p->channel; // keep as a local because encode rewrites it to a wire hash
 
         DEBUG_HEAP_BEFORE;
-        meshtastic_MeshPacket *p_decoded = packetPool.allocCopy(*p);
+        p_decoded = packetPool.allocCopy(*p);
         DEBUG_HEAP_AFTER("Router::send", p_decoded);
 
         auto encodeResult = perhapsEncode(p);
@@ -725,14 +865,54 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
             abortSendAndNak(encodeResult, p);
             return encodeResult; // FIXME - this isn't a valid ErrorCode
         }
-#if !MESHTASTIC_EXCLUDE_MQTT
-        // Only publish to MQTT if we're the original transmitter of the packet
-        if (moduleConfig.mqtt.enabled && isFromUs(p) && mqtt && p_decoded) {
-            mqtt->onSend(*p, *p_decoded, chIndex);
-        }
-#endif
-        packetPool.release(p_decoded);
     }
+
+    // Abort sending if we are violating the strictest duty cycle that applies to the target path.
+    // Admission uses the selected path and final wire length (after encryption).
+    float effectiveDutyCycle = iface ? RadioPathHooks::txDutyCycleLimit(*iface, *p) : 100.0f;
+    if (!config.lora.override_duty_cycle && effectiveDutyCycle < 100) {
+        float hourlyTxPercent = airTime->utilizationTXPercent();
+        const uint32_t prospectiveMsec =
+            radioPathService.usesTargetPathDutyLimit(*p) ? selectedPathAdmissionAirtimeMsec(p, iface.get()) : 0;
+        if (!airUtilAllowsTx(hourlyTxPercent, effectiveDutyCycle, prospectiveMsec)) {
+            uint8_t silentMinutes = airTime->getSilentMinutes(hourlyTxPercent, effectiveDutyCycle);
+
+            LOG_WARN("Duty cycle exceeded, retry in %d mins", silentMinutes);
+
+            meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
+            if (cn) {
+                cn->has_reply_id = true;
+                cn->reply_id = p->id;
+                cn->level = meshtastic_LogRecord_Level_WARNING;
+                cn->type = meshtastic_ClientNotification_NotificationType_DUTY_CYCLE_LIMIT_EXCEEDED;
+                cn->time = getValidTime(RTCQualityFromNet);
+                snprintf(cn->message, sizeof(cn->message), "Duty cycle limit exceeded. You can send again in %d mins",
+                         silentMinutes);
+                service->sendClientNotification(cn);
+            }
+
+            meshtastic_Routing_Error err = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
+            if (p_decoded)
+                packetPool.release(p_decoded);
+            if (packetWasDecoded)
+                p->channel = preEncodeChannel; // NAK expects the channel index, not the wire hash
+            if (isFromUs(p)) {                 // only send NAK to API, not to the mesh
+                abortSendAndNak(err, p);
+            } else {
+                packetPool.release(p);
+            }
+            return err;
+        }
+    }
+
+#if !MESHTASTIC_EXCLUDE_MQTT
+    // Only publish to MQTT if we're the original transmitter and the packet passed the duty gate.
+    if (packetWasDecoded && moduleConfig.mqtt.enabled && isFromUs(p) && mqtt && p_decoded) {
+        mqtt->onSend(*p, *p_decoded, mqttChannelIndex);
+    }
+#endif
+    if (p_decoded)
+        packetPool.release(p_decoded);
 
 #if HAS_UDP_MULTICAST
     if (udpHandler && config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST) {
@@ -789,6 +969,33 @@ bool Router::cancelSending(NodeNum from, PacketId id)
 bool Router::findInTxQueue(NodeNum from, PacketId id)
 {
     return iface && iface->findInTxQueue(from, id);
+}
+
+bool Router::findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    if (!iface)
+        return false;
+    return path.valid() ? iface->findInTxQueueOnPath(from, id, path) : iface->findInTxQueue(from, id);
+}
+
+bool Router::cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    if (!iface)
+        return false;
+    const bool cancelled = path.valid() ? iface->cancelSendingOnPath(from, id, path) : iface->cancelSending(from, id);
+    if (cancelled)
+        removeRelayer(nodeDB->getLastByteOfNodeNum(nodeDB->getNodeNum()), id, from);
+    return cancelled;
+}
+
+bool Router::cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path)
+{
+    if (!iface)
+        return false;
+    const bool cancelled = path.valid() ? iface->cancelSendingToOnPath(from, id, to, path) : iface->cancelSendingTo(from, id, to);
+    if (cancelled)
+        removeRelayer(nodeDB->getLastByteOfNodeNum(nodeDB->getNodeNum()), id, from);
+    return cancelled;
 }
 
 /**
@@ -921,7 +1128,23 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p, bool *keyMismatch)
 }
 #endif
 
-RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
+static void noteAuthenticatedRfHear(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &auth, const RxContext *rx)
+{
+    if (!nodeDB || !rx || !rxContextIsValid(*rx) ||
+        p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || p->via_mqtt)
+        return;
+    if (!radioPathService.validateRxContext(*rx))
+        return;
+    if (!auth.from || auth.from == nodeDB->getNodeNum())
+        return;
+    uint8_t channel = auth.pki_encrypted ? RADIO_PATH_CHANNEL_INVALID : auth.channel;
+    if (channel != RADIO_PATH_CHANNEL_INVALID &&
+        (channel >= channels.getNumChannels() || !channels.channelOnPath(channel, rx->path)))
+        channel = RADIO_PATH_CHANNEL_INVALID;
+    nodeDB->noteRfEvidence(auth.from, rx->path, channel, getHopsAway(auth, 1) == 0);
+}
+
+RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p, const RxContext *rxIn, RxContext *authOut)
 {
     // Only our own ack verification sets this. Cleared before the cache compare and both copies below,
     // so neither the auth cache nor the MQTT/UDP uplink snapshot can carry an inbound value onward.
@@ -930,11 +1153,52 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
     // on every packet.
     p->ack_proof_status = meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
 
+    PacketContext boundCtx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(p, boundCtx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_WARN("Drop 0x%08x: non-pool packet", p->id);
+        return RoutingAuthVerdict::REJECT;
+    }
+    const bool hasBoundPair = lookup == PacketContextLookup::Present && (boundCtx.flags & PACKET_CONTEXT_BOUND);
+    if (hasBoundPair && (!boundCtx.path.valid() || !radioPathService.validatePacketContext(boundCtx))) {
+        LOG_WARN("Drop 0x%08x: stale bound path", p->id);
+        return RoutingAuthVerdict::REJECT;
+    }
+
+    RxContext localRx;
+    const RxContext *rx = rxIn;
+    if (!rx && lookup == PacketContextLookup::Present && (boundCtx.flags & PACKET_CONTEXT_RX_TAGGED) && boundCtx.path.valid() &&
+        (boundCtx.rxFlags & RX_CONTEXT_VALID)) {
+        localRx.path = boundCtx.path;
+        localRx.airtimeMs = boundCtx.rxAirtimeMs;
+        localRx.radio = boundCtx.rxRadio;
+        localRx.detector = boundCtx.rxDetector;
+        localRx.flags = boundCtx.rxFlags;
+        if (rxContextIsValid(localRx))
+            rx = &localRx;
+    }
+    const bool rf = p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && !p->via_mqtt;
+    if (rf && rx && rxContextIsValid(*rx) && !radioPathService.validateRxContext(*rx)) {
+        LOG_WARN("Drop RF 0x%08x: stale capture", p->id);
+        return RoutingAuthVerdict::REJECT;
+    }
+
+    // Identify the arrival from the original packet's sidecar/capture context, not the stack copy used to decode.
+    const RoutingAuthIdentity arrivalIdentity = routingAuthIdentityFor(p, rx);
+
     // Routing still needs the original encrypted representation for byte-for-byte relay and for
     // MQTT uplink. Authenticate a copy here; handleReceived() performs the normal in-place decode
     // only after stateful routing filters have completed.
-    if (routingAuthCacheMatches(*p))
+    if (routingAuthCacheMatches(*p, rx)) {
+        if (rf && rx && rxContextIsValid(*rx)) {
+            radioPathService.markRxAuthenticated(p);
+            if (authOut) {
+                *authOut = *rx;
+                authOut->flags |= RX_CONTEXT_AUTHENTICATED;
+            }
+        }
         return RoutingAuthVerdict::ACCEPT;
+    }
 
     meshtastic_MeshPacket wire = *p;
     meshtastic_MeshPacket authCandidate = *p;
@@ -944,6 +1208,11 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
         // decryptor. Never trust serialized local authentication metadata on that boundary.
         authCandidate.pki_encrypted = false;
         authCandidate.public_key.size = 0;
+        if (rf && rx && rxContextIsValid(*rx) && !authCandidate.pki_encrypted &&
+            (authCandidate.channel >= channels.getNumChannels() || !channels.channelOnPath(authCandidate.channel, rx->path))) {
+            LOG_WARN("Drop RF 0x%08x: ch outside path", p->id);
+            return RoutingAuthVerdict::REJECT;
+        }
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         concurrency::LockGuard g(cryptLock);
         if (!checkXeddsaReceivePolicy(&authCandidate)) {
@@ -953,10 +1222,18 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
 #endif
         p->xeddsa_signed = authCandidate.xeddsa_signed;
         wire = *p;
-        storeRoutingAuthCache(wire, authCandidate);
+        if (rf && rx && rxContextIsValid(*rx)) {
+            radioPathService.markRxAuthenticated(p);
+            noteAuthenticatedRfHear(p, authCandidate, rx);
+            if (authOut) {
+                *authOut = *rx;
+                authOut->flags |= RX_CONTEXT_AUTHENTICATED;
+            }
+        }
+        storeRoutingAuthCache(wire, authCandidate, arrivalIdentity);
         return RoutingAuthVerdict::ACCEPT;
     }
-    const DecodeState state = perhapsDecode(&authCandidate);
+    const DecodeState state = perhapsDecode(&authCandidate, rx, &boundCtx);
 #if !MESHTASTIC_EXCLUDE_MQTT
     // The MQTT topic gate checks the channel the topic names, but decryption picks any channel whose key fits.
     // Check the channel this packet actually decoded on, before a signature mismatch could relay it as opaque.
@@ -1005,7 +1282,15 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
     // Only an explicit unknown-channel result remains eligible for opaque relay.
     if (state == DecodeState::DECODE_OPAQUE)
         return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
-    storeRoutingAuthCache(wire, authCandidate);
+    if (rf && rx && rxContextIsValid(*rx)) {
+        radioPathService.markRxAuthenticated(p);
+        noteAuthenticatedRfHear(p, authCandidate, rx);
+        if (authOut) {
+            *authOut = *rx;
+            authOut->flags |= RX_CONTEXT_AUTHENTICATED;
+        }
+    }
+    storeRoutingAuthCache(wire, authCandidate, arrivalIdentity);
     return RoutingAuthVerdict::ACCEPT;
 }
 
@@ -1063,18 +1348,61 @@ static void adminKeyFallbackRefund()
 }
 #endif
 
-DecodeState perhapsDecode(meshtastic_MeshPacket *p)
+DecodeState perhapsDecode(meshtastic_MeshPacket *p, const RxContext *rxIn, const PacketContext *originalContext)
 {
     concurrency::LockGuard g(cryptLock);
+
+    // Never read sidecar context from a scratch copy: use the caller-supplied original context, else the original pool packet.
+    PacketContext originalCtx;
+    if (originalContext) {
+        originalCtx = *originalContext;
+    } else {
+        const PacketContextLookup lookup = packetPool.lookupPacketContext(p, originalCtx);
+        if (lookup == PacketContextLookup::NotPool) {
+            LOG_WARN("Drop 0x%08x: non-pool decode", p->id);
+            return DecodeState::DECODE_FAILURE;
+        }
+    }
+    const bool boundFlag = (originalCtx.flags & PACKET_CONTEXT_BOUND);
+    if (boundFlag && (!originalCtx.path.valid() || !radioPathService.validatePacketContext(originalCtx))) {
+        LOG_WARN("Reject decode 0x%08x: stale bound path", p->id);
+        return DecodeState::DECODE_FAILURE;
+    }
+
+    RxContext localRx;
+    const RxContext *rx = rxIn;
+    if (!rx && (originalCtx.flags & PACKET_CONTEXT_RX_TAGGED) && originalCtx.path.valid() &&
+        (originalCtx.rxFlags & RX_CONTEXT_VALID)) {
+        localRx.path = originalCtx.path;
+        localRx.airtimeMs = originalCtx.rxAirtimeMs;
+        localRx.radio = originalCtx.rxRadio;
+        localRx.detector = originalCtx.rxDetector;
+        localRx.flags = originalCtx.rxFlags;
+        if (rxContextIsValid(localRx))
+            rx = &localRx;
+    }
+    if (rx && rxContextIsValid(*rx) && !radioPathService.validateRxContext(*rx)) {
+        LOG_WARN("Drop RF 0x%08x: stale capture", p->id);
+        LOG_INFO("Dec 0x%08x: stale RX capture", p->id);
+        return DecodeState::DECODE_FAILURE;
+    }
 
     if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY &&
         !nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from))) {
         LOG_DEBUG("Node 0x%08x not in nodeDB, Rebroadcast KNOWN_ONLY ignores packet", p->from);
+        LOG_INFO("Dec 0x%08x: KNOWN_ONLY sender 0x%08x unknown", p->id, p->from);
         return DecodeState::DECODE_FAILURE;
     }
 
-    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag)
+    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
+        if (rx && rxContextIsValid(*rx) && !p->pki_encrypted &&
+            (p->channel >= channels.getNumChannels() || !channels.channelOnPath(p->channel, rx->path))) {
+            LOG_WARN("Drop RF 0x%08x: ch outside path", p->id);
+            LOG_INFO("Dec 0x%08x: ch %u outside path %u", p->id, (unsigned)p->channel, (unsigned)rx->path.id);
+            return DecodeState::DECODE_FAILURE;
+        }
         return DecodeState::DECODE_SUCCESS; // If packet was already decoded just return
+    }
 
     // Authentication metadata is local-only. Re-establish it below only after successful PKI decryption.
     p->pki_encrypted = false;
@@ -1083,8 +1411,28 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
     size_t rawSize = p->encrypted.size;
     if (rawSize > sizeof(bytes)) {
         LOG_ERROR("Packet too large to decrypt (rawSize=%d > 256)", rawSize);
+        LOG_INFO("Dec 0x%08x: ciphertext too large (%u > 256)", p->id, (unsigned)rawSize);
         return DecodeState::DECODE_FATAL;
     }
+
+    PathRef authorizedRef;
+    uint8_t authorizedChannel = 0xff;
+    const bool boundPathSidecar = boundFlag && originalCtx.path.valid() && radioPathService.validatePacketContext(originalCtx);
+    if (boundPathSidecar) {
+        authorizedRef = originalCtx.path;
+        if (originalCtx.channelIndex < channels.getNumChannels())
+            authorizedChannel = originalCtx.channelIndex;
+    }
+    const bool boundPath = authorizedRef.valid();
+    const bool authorizedPair = authorizedChannel != 0xff;
+    if (authorizedPair && (!boundPath || authorizedChannel >= channels.getNumChannels() ||
+                           !channels.channelOnPath(authorizedChannel, authorizedRef) ||
+                           channels.hashForPath(authorizedChannel, authorizedRef) != (int16_t)p->channel)) {
+        LOG_WARN("Reject decode 0x%08x: unauthorised pair", p->id);
+        LOG_INFO("Dec 0x%08x: bound path rejects hash 0x%02x", p->id, (unsigned)p->channel);
+        return DecodeState::DECODE_FAILURE;
+    }
+
     bool decrypted = false;
     bool pkiAttempted = false;
     bool licensedPkiCandidate = false;
@@ -1092,14 +1440,16 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
     ChannelIndex chIndex = 0;
 #if !(MESHTASTIC_EXCLUDE_PKI)
     meshtastic_NodeInfoLite *ourNode = nullptr;
-    const bool pkiCandidate = p->channel == 0 && isToUs(p) && p->to > 0 && !isBroadcast(p->to) &&
+    const bool pkiCandidate = p->channel == 0 && !authorizedPair && isToUs(p) && p->to > 0 && !isBroadcast(p->to) &&
                               rawSize > MESHTASTIC_PKC_OVERHEAD && (ourNode = nodeDB->getMeshNode(p->to)) != nullptr &&
                               ourNode->public_key.size > 0;
     if (pkiCandidate && owner.is_licensed) {
         licensedPkiCandidate = true;
+        LOG_INFO("Dec PKI 0x%08x: licensed, skipped", p->id);
     } else if (pkiCandidate) {
         pkiAttempted = true;
         LOG_TRACE("Attempt PKI decryption");
+        bool pkiCipherTried = false;
         // Resolve the sender's key only for actual PKI-decrypt candidates, not every encrypted channel
         // packet: copyPublicKeyForDecrypt() can fall through to a linear scan of TrafficManagement's large
         // NodeInfo cache. It returns authoritative keys (hot/warm), or a cold-tier cache key only when it is
@@ -1118,15 +1468,19 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
         // reach a node that has not yet learned their key. AES-CCM AEAD rejects wrong candidates.
         bool viaAdminKey = false;
         bool viaPendingKey = false;
-        if (haveRemoteKey && crypto->decryptCurve25519(p->from, remotePublic, p->id, rawSize, p->encrypted.bytes, bytes)) {
-            decrypted = true;
-            viaPendingKey = havePendingKey;
+        if (haveRemoteKey) {
+            pkiCipherTried = true;
+            if (crypto->decryptCurve25519(p->from, remotePublic, p->id, rawSize, p->encrypted.bytes, bytes)) {
+                decrypted = true;
+                viaPendingKey = havePendingKey;
+            }
         }
         if (!decrypted && adminKeyFallbackAllowed()) {
             for (size_t i = 0, n = AdminKeys::count(); i < n && !decrypted; i++) {
                 const uint8_t *adminKey = AdminKeys::keyAt(i);
                 if (!adminKey)
                     break;
+                pkiCipherTried = true;
                 remotePublic.size = 32;
                 memcpy(remotePublic.bytes, adminKey, 32);
 
@@ -1139,6 +1493,12 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
             if (decrypted)
                 adminKeyFallbackRefund();
         }
+        if (!decrypted) {
+            if (!pkiCipherTried)
+                LOG_INFO("Dec PKI 0x%08x: no sender/admin key", p->id);
+            else
+                LOG_INFO("Dec PKI 0x%08x: known keys failed", p->id);
+        }
         if (decrypted) {
             meshtastic_Data decodedtmp;
             memset(&decodedtmp, 0, sizeof(decodedtmp));
@@ -1149,6 +1509,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                     // The pending key only proves the handshake initiator holds it, not that they are
                     // p->from. Beyond the exchange it would let them send DMs that look authenticated.
                     LOG_WARN("Refusing pending-key decrypt of port %u from 0x%08x", (unsigned)decodedtmp.portnum, p->from);
+                    LOG_INFO("Dec PKI 0x%08x: pending key rejects port %u", p->id, (unsigned)decodedtmp.portnum);
                     return DecodeState::DECODE_FAILURE;
                 }
                 decrypted = true;
@@ -1172,6 +1533,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                 // AEAD already authenticated this ciphertext, so no other candidate could decode it -
                 // the payload is simply malformed.
                 LOG_ERROR("PKC Decrypted, but pb_decode failed");
+                LOG_INFO("Dec PKI 0x%08x: bad protobuf", p->id);
                 return DecodeState::DECODE_FAILURE;
             }
         }
@@ -1182,8 +1544,16 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
     if (!decrypted) {
         // Try to find a channel that works with this hash
         for (chIndex = 0; chIndex < channels.getNumChannels(); chIndex++) {
-            // Try to use this hash/channel pair
-            if (channels.decryptForHash(chIndex, p->channel)) {
+            if (authorizedPair && chIndex != authorizedChannel)
+                continue;
+            // Try to use this hash/channel pair; captured RF arrivals may only decode committed members,
+            // while a bound MQTT downlink resolves the hash against its selected channel path.
+            const bool hashMatch = authorizedPair ? channels.decryptForHash(chIndex, p->channel, authorizedRef)
+                                   : (rx && rxContextIsValid(*rx))
+                                       ? channels.decryptForHash(chIndex, p->channel, rx->path)
+                                       : (boundPath ? channels.decryptForHash(chIndex, p->channel, authorizedRef)
+                                                    : channels.decryptForHash(chIndex, p->channel));
+            if (hashMatch) {
                 matchedChannel = true;
                 // we have to copy into a scratch buffer, because these bytes are a union with the decoded protobuf. Create a
                 // fresh copy for each decrypt attempt.
@@ -1195,11 +1565,13 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                     // AEAD decryption - no CTR fallback
                     if (rawSize <= MESHTASTIC_AEAD_OVERHEAD) {
                         LOG_ERROR("Packet too small for AEAD (size=%d)", rawSize);
+                        LOG_INFO("Dec 0x%08x: AEAD small ch %u (%u B)", p->id, (unsigned)chIndex, (unsigned)rawSize);
                         continue;
                     }
                     CryptoKey k = channels.getKey(chIndex);
                     if (!crypto->decryptPacketCCM(k, p->from, p->to, p->id, rawSize, p->encrypted.bytes, bytes)) {
                         LOG_WARN("AEAD authentication failed for ch %d", chIndex);
+                        LOG_INFO("Dec 0x%08x: AEAD auth fail ch %u", p->id, (unsigned)chIndex);
                         continue; // reject - no fallback to CTR
                     }
                     decryptedSize = rawSize - MESHTASTIC_AEAD_OVERHEAD;
@@ -1215,11 +1587,14 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                 memset(&decodedtmp, 0, sizeof(decodedtmp));
                 if (!pb_decode_from_bytes(bytes, decryptedSize, &meshtastic_Data_msg, &decodedtmp)) {
                     LOG_DEBUG("Invalid protobufs in received mesh packet id=0x%08x (bad psk?)", p->id);
+                    LOG_INFO("Dec 0x%08x: bad protobuf ch %u (PSK?)", p->id, (unsigned)chIndex);
                 } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
                     LOG_DEBUG("Invalid portnum (bad psk?)");
+                    LOG_INFO("Dec 0x%08x: UNKNOWN_APP ch %u (PSK?)", p->id, (unsigned)chIndex);
 #if !(MESHTASTIC_EXCLUDE_PKI)
                 } else if (!owner.is_licensed && isToUs(p) && decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
                     LOG_WARN("Rejecting legacy DM");
+                    LOG_INFO("Dec 0x%08x: plaintext DM on licensed node", p->id);
                     return DecodeState::DECODE_FAILURE;
 #endif
                 } else {
@@ -1305,8 +1680,16 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
         return DecodeState::DECODE_SUCCESS;
     } else {
         LOG_WARN("No channel found for decoding, hash 0x%x", p->channel);
-        return (matchedChannel || pkiAttempted || licensedPkiCandidate) ? DecodeState::DECODE_FAILURE
-                                                                        : DecodeState::DECODE_OPAQUE;
+        if (!matchedChannel) {
+            if (pkiAttempted || licensedPkiCandidate)
+                LOG_INFO("Dec 0x%08x: PKI undecoded, no ch hash 0x%02x", p->id, (unsigned)p->channel);
+            else if (authorizedPair)
+                LOG_INFO("Dec 0x%08x: bound path hash 0x%02x mismatch", p->id, (unsigned)p->channel);
+            else
+                LOG_INFO("Dec 0x%08x: no ch hash matches 0x%02x", p->id, (unsigned)p->channel);
+        }
+        return (authorizedPair || matchedChannel || pkiAttempted || licensedPkiCandidate) ? DecodeState::DECODE_FAILURE
+                                                                                          : DecodeState::DECODE_OPAQUE;
     }
 }
 
@@ -1369,15 +1752,34 @@ bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
 // Serial and remote hardware accept only packets on their named channel, which a PKC packet (channel 0 on receipt) is not
-static bool isChannelBoundModulePacket(const meshtastic_MeshPacket *p, ChannelIndex chIndex)
+static bool isChannelBoundModulePacket(const meshtastic_MeshPacket *p, const char *name)
 {
-    const char *name = channels.getName(chIndex);
     return (p->decoded.portnum == meshtastic_PortNum_SERIAL_APP && strcasecmp(name, Channels::serialChannel) == 0) ||
            (p->decoded.portnum == meshtastic_PortNum_REMOTE_HARDWARE_APP && strcasecmp(name, Channels::gpioChannel) == 0);
 }
 
-bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
+bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey,
+                         const PacketContext *knownContext)
 {
+    PacketContext pathCtx;
+    PacketContextLookup lookup = PacketContextLookup::Present;
+    if (knownContext)
+        pathCtx = *knownContext;
+    else
+        lookup = packetPool.lookupPacketContext(p, pathCtx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("PKC check: non-pool packet");
+        return false;
+    }
+    const bool hasBoundPair = lookup == PacketContextLookup::Present && (pathCtx.flags & PACKET_CONTEXT_BOUND);
+    if (hasBoundPair && (!pathCtx.path.valid() || !radioPathService.validatePacketContext(pathCtx))) {
+        LOG_WARN("PKC check 0x%08x: stale bound path", p->id);
+        return false;
+    }
+    const bool chIndexValid = chIndex < channels.getNumChannels();
+    const bool pathBound = hasBoundPair && pathCtx.path.valid() && chIndexValid && channels.channelOnPath(chIndex, pathCtx.path);
+    const char *channelName =
+        pathBound ? channels.getNameForPath(chIndex, pathCtx.path) : (chIndexValid ? channels.getName(chIndex) : "");
     // First, only PKC encrypt packets we are originating
     return isFromUs(p) &&
 #if ARCH_PORTDUINO
@@ -1387,7 +1789,7 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
            // Don't use PKC with Ham mode
            !owner.is_licensed &&
            // Serial on 'serial' and remote hardware on 'gpio' skip PKC unless explicitly requested
-           !(p->pki_encrypted != true && isChannelBoundModulePacket(p, chIndex)) &&
+           !(p->pki_encrypted != true && isChannelBoundModulePacket(p, channelName)) &&
            // Check for valid keys and single node destination
            config.security.private_key.size == 32 && !isBroadcast(p->to) &&
            // Some portnums either make no sense to send with PKC
@@ -1439,6 +1841,18 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
     concurrency::LockGuard g(cryptLock);
 
     int16_t hash;
+    PacketContext pathCtx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(p, pathCtx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_WARN("Refuse encode 0x%08x: non-pool packet", p->id);
+        return meshtastic_Routing_Error_BAD_REQUEST;
+    }
+    const bool hasBoundPair = lookup == PacketContextLookup::Present && (pathCtx.flags & PACKET_CONTEXT_BOUND);
+    if (hasBoundPair && (!pathCtx.path.valid() || !radioPathService.validatePacketContext(pathCtx))) {
+        LOG_WARN("Refuse encode 0x%08x: stale path", p->id);
+        return meshtastic_Routing_Error_BAD_REQUEST;
+    }
+    const bool pathBound = hasBoundPair && pathCtx.path.valid() && radioPathService.validatePacketContext(pathCtx);
 
     // If the packet is not yet encrypted, do so now
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
@@ -1517,6 +1931,7 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
         // printBytes("plaintext", bytes, numbytes);
 
         ChannelIndex chIndex = p->channel; // keep as a local because we are about to change it
+        const bool chIndexValid = chIndex < channels.getNumChannels();
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
         // Resolve the destination's public key: prefer NodeDB (hot store or warm tier - evicted
@@ -1571,16 +1986,32 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
                 // Client specifically requested PKI encryption
                 return meshtastic_Routing_Error_PKI_FAILED;
             }
+            // No channel member on the bound path (e.g. a reply/NAK on a sideband with no channel): drop cleanly,
+            // never try to encrypt with an invalid channel index.
+            if (!chIndexValid)
+                return meshtastic_Routing_Error_NO_CHANNEL;
             const bool useAead = channels.isAEADEnabled(chIndex);
             if (useAead && numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_AEAD_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
                 return meshtastic_Routing_Error_TOO_LARGE;
 
-            hash = channels.setActiveByIndex(chIndex);
+            const int16_t activeHash = channels.setActiveByIndex(chIndex);
+            if (activeHash < 0)
+                return meshtastic_Routing_Error_NO_CHANNEL;
+            if (pathBound) {
+                if (!channels.channelOnPath(chIndex, pathCtx.path))
+                    return meshtastic_Routing_Error_NO_CHANNEL;
+                if (pathCtx.wireHashOverride >= 0)
+                    hash = pathCtx.wireHashOverride;
+                else
+                    hash = channels.hashForPath(chIndex, pathCtx.path);
+                if (hash < 0)
+                    return meshtastic_Routing_Error_NO_CHANNEL;
+            } else {
+                hash = activeHash;
+            }
 
             // Now that we are encrypting the packet channel should be the hash (no longer the index)
             p->channel = hash;
-            if (hash < 0)
-                return meshtastic_Routing_Error_NO_CHANNEL;
 
             if (useAead) {
                 // AEAD (AES-CCM) authenticated encryption path
@@ -1684,7 +2115,7 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
  * Handle any packet that is received by an interface on this node.
  * Note: some packets may merely being passed through this node and will be forwarded elsewhere.
  */
-void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
+void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src, const RxContext *rx)
 {
     {
         concurrency::LockGuard g(&deferredLock);
@@ -1695,7 +2126,7 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
 #endif
     }
 
-    dispatchReceived(p, src);
+    dispatchReceived(p, src, rx);
 
     // Decide "am I the last frame" and drop the depth in one critical section. Splitting them lets
     // two frames both read the same pre-decrement value, skip the drain, and strand the ring.
@@ -1721,7 +2152,7 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
     }
 }
 
-void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
+void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src, const RxContext *rx)
 {
     bool skipHandle = false;
 
@@ -1732,7 +2163,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
     // sends are now deferred rather than synchronously re-entrant (see the drain in
     // handleReceived()), so this no longer strictly needs to be a local, but it is kept per-call.
     DEBUG_HEAP_BEFORE;
-    meshtastic_MeshPacket *p_encrypted = packetPool.allocCopy(*p);
+    meshtastic_MeshPacket *p_encrypted = packetPool.allocRadioCopy(*p); // preserve RF path context for MQTT topic
     DEBUG_HEAP_AFTER("Router::handleReceived", p_encrypted);
 
     // Consume the decoded/authenticated handoff after preserving the exact encrypted packet and
@@ -1751,7 +2182,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
     }
 
     // Take those raw bytes and convert them back into a well structured protobuf we can understand
-    auto decodedState = perhapsDecode(p);
+    auto decodedState = perhapsDecode(p, rx);
     if (decodedState == DecodeState::DECODE_FATAL || decodedState == DecodeState::DECODE_POLICY_REJECT ||
         decodedState == DecodeState::DECODE_SIGNATURE_MISMATCH || decodedState == DecodeState::DECODE_FAILURE) {
         // Fatal decoding error, we can't do anything with this packet
@@ -1858,7 +2289,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
         {
             // RoutingModule queues the relay from here; it forwards p_encrypted's payload rather than re-encoding p
             ReceivedFrameScope frame(*this, p_encrypted);
-            MeshModule::callModules(*p, src);
+            MeshModule::callModules(*p, src, rx ? *rx : RxContext{});
         }
 
 #if !MESHTASTIC_EXCLUDE_MQTT
@@ -1872,7 +2303,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
                     moduleConfig.mqtt.encryption_enabled) {
                     // For TRACEROUTE_APP packets release the original encrypted packet and encrypt a new from the changed packet
                     // Only release the original after successful allocation to avoid losing an incomplete but valid packet
-                    auto *p_encrypted_new = packetPool.allocCopy(*p);
+                    auto *p_encrypted_new = packetPool.allocRadioCopy(*p);
                     if (p_encrypted_new) {
                         auto encodeResult = perhapsEncode(p_encrypted_new);
                         if (encodeResult != meshtastic_Routing_Error_NONE) {
@@ -1899,8 +2330,9 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 
     // After the modules, which may have just admitted the sender. Every decoded radio packet is a hear, also
     // one skipped above (a disabled module, a filtered port): RoutingModule only records those it delivers.
-    if (src == RX_SRC_RADIO && decodedState == DecodeState::DECODE_SUCCESS && nodeDB)
-        nodeDB->noteRfHear(*p);
+    if (src == RX_SRC_RADIO && decodedState == DecodeState::DECODE_SUCCESS && nodeDB) {
+        nodeDB->noteRfHear(*p, rx);
+    }
 
     packetPool.release(p_encrypted); // Release the encrypted packet (release() handles nullptr)
 }
@@ -2003,10 +2435,19 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         return;
     }
 
+    // Extract the captured RX context once at ingress and pass it explicitly through routing and NodeDB.
+    RxContext ingressRx = radioPathService.rxContextFor(p);
+    const RxContext *rx = rxContextIsValid(ingressRx) ? &ingressRx : nullptr;
+
     // Decrypt and authenticate before Reliable/Flooding/NextHop filters can update retry
     // timers, packet history, implicit ACK state, cancellation, or relay queues. A packet for
     // an unknown channel passes as opaque traffic and retains the existing relay behavior.
-    const auto authVerdict = passesRoutingAuthGate(p);
+    RxContext authenticatedRx;
+    const auto authVerdict = passesRoutingAuthGate(p, rx, &authenticatedRx);
+    if (authVerdict == RoutingAuthVerdict::ACCEPT && rxContextIsValid(authenticatedRx)) {
+        ingressRx = authenticatedRx;
+        rx = &ingressRx;
+    }
     if (authVerdict == RoutingAuthVerdict::REJECT) {
         packetPool.release(p);
         return;
@@ -2033,7 +2474,7 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         return;
     }
 
-    if (shouldFilterReceived(p)) {
+    if (shouldFilterReceived(p, rx)) {
         clearRoutingAuthCache();
         LOG_DEBUG("Incoming msg filtered from 0x%08x", p->from);
         packetPool.release(p);
@@ -2051,6 +2492,11 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
 
     // Note: we avoid calling shouldFilterReceived if we are supposed to ignore certain nodes - because some overrides might
     // cache/learn of the existence of nodes (i.e. FloodRouter) that they should not
-    handleReceived(p);
+    handleReceived(p, RX_SRC_RADIO, rx);
     packetPool.release(p);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    // Dispatch and the original packet release are complete; run any settings commit deferred from inside it.
+    if (service)
+        service->flushDeferredConfigCommit();
+#endif
 }

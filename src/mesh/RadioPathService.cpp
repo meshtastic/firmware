@@ -511,6 +511,240 @@ float RadioPathService::txDutyCycleLimit(const RadioInterface &iface, const mesh
     return getEffectiveDutyCycle(haveTarget ? &target : nullptr);
 }
 
+static bool sameWirePath(PathRef a, PathRef b, uint8_t channel)
+{
+    if (!a.valid() || !b.valid())
+        return false;
+    if (a == b)
+        return true;
+    if (channel >= channels.getNumChannels())
+        return false;
+    const int16_t ha = channels.hashForPath(channel, a);
+    const int16_t hb = channels.hashForPath(channel, b);
+    return ha >= 0 && ha == hb;
+}
+
+static uint8_t channelForWireHash(PathRef path, uint8_t wireHash)
+{
+    for (uint8_t i = 0; i < channels.getNumChannels() && i < MAX_NUM_CHANNELS; i++)
+        if (channels.channelOnPath(i, path) && channels.hashForPath(i, path) == (int16_t)wireHash)
+            return i;
+    return RADIO_PATH_CHANNEL_INVALID;
+}
+
+bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent)
+{
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("Drop TX 0x%08x: non-pool packet", p.id);
+        return false;
+    }
+    if (singlePath())
+        return false;
+    const PathRef intended = intendedPath();
+    if (!intended.valid())
+        return false;
+
+    if (lookup == PacketContextLookup::Present) {
+        if ((ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid()) {
+            if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+                return validatePacketContext(&p);
+            if (!p.pki_encrypted && (p.channel >= channels.getNumChannels() || !channels.channelOnPath(p.channel, ctx.path))) {
+                const ChannelIndex ch = channelForPath(ctx.path, p.channel);
+                if (ch != RADIO_PATH_CHANNEL_INVALID)
+                    p.channel = ch;
+            }
+            return true;
+        }
+        if ((ctx.flags & PACKET_CONTEXT_RX_TAGGED) && ctx.path.valid() && (ctx.rxFlags & RX_CONTEXT_VALID)) {
+            RxContext rx;
+            rx.path = ctx.path;
+            rx.airtimeMs = ctx.rxAirtimeMs;
+            rx.radio = ctx.rxRadio;
+            rx.detector = ctx.rxDetector;
+            rx.flags = ctx.rxFlags;
+            if (!validateRxContext(rx))
+                return false;
+            const PathRef arrival = ctx.path;
+            if (p.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
+                // Encrypted relays keep the ciphertext and wire hash; convert the captured arrival into a TX binding.
+                uint8_t ch = channelForWireHash(arrival, p.channel);
+                if (ch == RADIO_PATH_CHANNEL_INVALID)
+                    ch = channelForPath(arrival, RADIO_PATH_CHANNEL_INVALID);
+                return bindPacket(&p, arrival, ch);
+            }
+            uint8_t ch = channelForPath(arrival, p.channel);
+            if (!p.pki_encrypted && ch != RADIO_PATH_CHANNEL_INVALID)
+                p.channel = ch;
+            return bindPacket(&p, arrival, ch);
+        }
+    }
+    if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return false;
+
+    // Choose by receive placement, not role: the intended path always receives; side paths need receivePlacedMask.
+    auto selectForChannel = [&](ChannelIndex channel) -> PathRef {
+        const uint8_t pathCount = publishedPathCount();
+        for (uint8_t id = 0; id < pathCount; id++) {
+            const PathRef ref = refFor(id);
+            if (ref.valid() && channels.channelOnPath(channel, ref) && pathReceives(ref))
+                return ref;
+        }
+        return PathRef{};
+    };
+
+    if (intent.fromMqttDownlink) {
+        const ChannelIndex requested = p.channel;
+        if (requested >= channels.getNumChannels())
+            return false;
+        PathRef selected = intended;
+        if (!channels.channelOnPath(requested, selected)) {
+            selected = selectForChannel(requested);
+            if (!selected.valid())
+                return false;
+        }
+        return bindPacket(&p, selected, requested);
+    }
+
+    if (!intent.localOrigin && !isFromUs(&p))
+        return false;
+
+    const ChannelIndex requested = p.channel;
+    if (requested >= channels.getNumChannels())
+        return false; // preserve an invalid requested channel so encode reports NO_CHANNEL
+
+    ChannelIndex channel;
+    PathRef selected = intended;
+    PathRef fallback;
+    const bool pkiPacket = !isBroadcast(p.to) && (p.pki_encrypted || willUsePki(&p));
+
+    if (isBroadcast(p.to)) {
+        if (intent.explicitChannel)
+            channel = requested;
+        else if (requested == 0)
+            channel = intendedLeadChannel();
+        else
+            channel = channelForPath(intended, requested);
+        if (channel >= channels.getNumChannels())
+            return false;
+        if (!channels.channelOnPath(channel, selected)) {
+            selected = selectForChannel(channel);
+            if (!selected.valid())
+                return false;
+        }
+    } else {
+        const NodeRfEvidence *ev = (nodeDB && p.to != 0 && p.to != nodeDB->getNodeNum()) ? nodeDB->getRfEvidence(p.to) : nullptr;
+        const uint8_t pathCount = publishedPathCount();
+        uint8_t chosenId = RADIO_PATH_INVALID_ID;
+        const bool explicitSideOnly = intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, intended);
+        if (ev) {
+            const uint8_t eligible = ev->directMask | ev->provenMask;
+            auto compatible = [&](uint8_t id) -> bool {
+                if (!(eligible & (uint8_t)(1u << id)))
+                    return false;
+                const PathRef ref = refFor(id);
+                if (!ref.valid() || !pathReceives(ref) || nodeDB->isPathSuppressed(p.to, ref, Time::stampMillis()))
+                    return false;
+                if (intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, ref))
+                    return false;
+                const bool weakProbe = id != 0 && !(ev->provenMask & (uint8_t)(1u << id));
+                // An inferred side path needs want_ack + usable fallback; an explicit side-only channel authorises it.
+                if (weakProbe && !p.want_ack && !explicitSideOnly)
+                    return false;
+                return true;
+            };
+            if (ev->lastPath < pathCount && compatible(ev->lastPath))
+                chosenId = ev->lastPath;
+            if (chosenId == RADIO_PATH_INVALID_ID) {
+                for (uint8_t id = 1; id < pathCount; id++) {
+                    if (id != ev->lastPath && compatible(id)) {
+                        chosenId = id;
+                        break;
+                    }
+                }
+            }
+        }
+        if (chosenId != RADIO_PATH_INVALID_ID) {
+            const PathRef ref = refFor(chosenId);
+            bool channelOk = true;
+            if (intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, ref))
+                channelOk = false;
+            if (channelOk) {
+                ChannelIndex cand = RADIO_PATH_CHANNEL_INVALID;
+                if (intent.explicitChannel && !pkiPacket)
+                    cand = requested; // preserve explicit channel 0 instead of last-heard evidence
+                else if (requested != 0 && channels.channelOnPath(requested, ref))
+                    cand = requested;
+                else if (ev->lastChannel < channels.getNumChannels() && channels.channelOnPath(ev->lastChannel, ref))
+                    cand = ev->lastChannel;
+                if (cand == RADIO_PATH_CHANNEL_INVALID)
+                    cand = channelForPath(ref, RADIO_PATH_CHANNEL_INVALID);
+                selected = ref;
+                channel = cand;
+                const bool weakEvidence = chosenId != 0 && !(ev->provenMask & (uint8_t)(1u << chosenId));
+                const bool intendedEvidence = ((ev->directMask | ev->provenMask) & 1u) != 0;
+                const bool compatibleFallback =
+                    p.want_ack && (pkiPacket ? intendedEvidence : sameWirePath(ref, intended, channel));
+                const bool explicitSideHere =
+                    intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, intended);
+                // Inferred side paths probe only with a usable fallback; PKI with sideband-only evidence stays
+                // there; an explicit side-only channel goes there and retries there.
+                if (weakEvidence && !compatibleFallback && !pkiPacket && !explicitSideHere) {
+                    selected = intended;
+                    channel = intent.explicitChannel ? requested : channelForPath(intended, requested);
+                    fallback = PathRef{};
+                } else if (compatibleFallback) {
+                    fallback = intended;
+                }
+            } else {
+                channel = intent.explicitChannel ? requested : channelForPath(intended, requested);
+            }
+        } else if (explicitSideOnly) {
+            // A message on a side-only channel goes out on its receiving path and retries there.
+            const PathRef side = selectForChannel(requested);
+            if (!side.valid())
+                return false;
+            selected = side;
+            channel = requested;
+        } else {
+            channel = intent.explicitChannel ? requested : channelForPath(intended, requested);
+        }
+        // A PKI DM has no channel member requirement: a sideband with no members still carries it.
+        if (channel >= channels.getNumChannels()) {
+            if (!pkiPacket)
+                return false;
+            channel = RADIO_PATH_CHANNEL_INVALID;
+        } else if (!pkiPacket && !channels.channelOnPath(channel, selected)) {
+            if (intent.explicitChannel)
+                return false;
+            channel = channelForPath(intended, requested);
+            if (channel >= channels.getNumChannels())
+                return false;
+        }
+    }
+    if (!p.pki_encrypted && (!pkiPacket || channel != RADIO_PATH_CHANNEL_INVALID))
+        p.channel = channel;
+    return bindPacket(&p, selected, channel, -1, 0xff, 0, fallback);
+}
+
+uint8_t RadioPathService::channelForPacket(const meshtastic_MeshPacket &p) const
+{
+    uint8_t ch = p.channel;
+    if (nodeDB && isFromUs(&p) && !ch && !p.pki_encrypted && !isBroadcast(p.to)) {
+        if (!singlePath()) {
+            uint8_t pathId = RADIO_PATH_INVALID_ID, pairChannel = RADIO_PATH_CHANNEL_INVALID;
+            if (nodeDB->getLastHeardPair(p.to, pathId, pairChannel) && pairChannel < channels.getNumChannels())
+                return pairChannel;
+        }
+        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(p.to);
+        if (node && node->channel < channels.getNumChannels())
+            return node->channel;
+        return channels.getPrimaryIndex();
+    }
+    return ch;
+}
+
 bool RadioPathService::retainPath(PathRef ref)
 {
     return retain(ref);

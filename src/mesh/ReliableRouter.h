@@ -32,7 +32,7 @@ class ReliableRouter : public NextHopRouter
     /**
      * We hook this method so we can see packets before FloodingRouter says they should be discarded
      */
-    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) override;
+    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr) override;
 
     /**
      * Header-only implicit ACK for our own overheard rebroadcast (also usable before decode).

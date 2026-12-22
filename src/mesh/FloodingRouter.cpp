@@ -1,6 +1,7 @@
 #include "FloodingRouter.h"
 #include "MeshTypes.h"
 #include "NodeDB.h"
+#include "RadioPathService.h"
 #include "configuration.h"
 #include "mesh-pb-constants.h"
 #include "meshUtils.h"
@@ -26,14 +27,14 @@ ErrorCode FloodingRouter::send(meshtastic_MeshPacket *p)
     return Router::send(p);
 }
 
-bool FloodingRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
+bool FloodingRouter::shouldFilterReceived(const meshtastic_MeshPacket *p, const RxContext *rx)
 {
     bool wasUpgraded = false;
-    bool seenRecently =
-        wasSeenRecently(p, true, nullptr, nullptr, &wasUpgraded); // Updates history; returns false when an upgrade is detected
+    // Updates history; seenRecently stays true for a remembered packet even when its hop limit rose.
+    bool seenRecently = wasSeenRecently(p, true, nullptr, nullptr, &wasUpgraded);
 
     // Handle hop_limit upgrade scenario for rebroadcasters
-    if (wasUpgraded && perhapsHandleUpgradedPacket(p)) {
+    if (wasUpgraded && perhapsHandleUpgradedPacket(p, rx)) {
         return true; // we handled it, so stop processing
     }
 
@@ -50,10 +51,10 @@ bool FloodingRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
         bool isRepeated = p->hop_start > 0 && p->hop_start == p->hop_limit;
         if (isRepeated) {
             LOG_DEBUG("Repeated reliable tx");
-            // Check if it's still in the Tx queue, if not, we have to relay it again
-            if (!findInTxQueue(p->from, p->id)) {
+            // Check if it's still in the Tx queue on this path, if not, we have to relay it again
+            if (!findInTxQueueOnPath(p->from, p->id, radioPathOfPacket(p))) {
                 ReceivedFrameScope frame(*this, p, true); // reprocessPacket() decodes p in place
-                if (reprocessPacket(p))
+                if (reprocessPacket(p, rx))
                     perhapsRebroadcast(p);
             }
         } else {
@@ -66,7 +67,7 @@ bool FloodingRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
     return Router::shouldFilterReceived(p);
 }
 
-bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p)
+bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p, const RxContext *rx)
 {
     // We never relay our own packets: consume an upgraded copy with our number without touching the TX
     // queue, rather than let it fall through to the dupe handling (perhapsCancelDupe) as well.
@@ -78,18 +79,31 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p)
         // Verify the replacement before deleting the valid lower-hop copy waiting in the TX queue.
         // This is intentionally redundant with ReliableRouter's ingress gate: it keeps this helper
         // safe if another caller is introduced later.
-        if (passesRoutingAuthGate(const_cast<meshtastic_MeshPacket *>(p)) != RoutingAuthVerdict::ACCEPT)
+        if (passesRoutingAuthGate(const_cast<meshtastic_MeshPacket *>(p), rx) != RoutingAuthVerdict::ACCEPT)
             return true;
 
+        // An unknown physical capture cannot prove which path was heard: never remove a path-bound relay.
+        // Declining here falls through to the caller's dupe branch, which filters the copy without delivering or
+        // relaying it, as on one path when no queued copy exists.
+        if (radioPathService.hasUnknownRxCapture(p))
+            return false;
+
         // If we overhear a duplicate copy of the packet with more hops left than the one we are waiting to
-        // rebroadcast, then remove the packet currently sitting in the TX queue and use this one instead.
+        // rebroadcast, then remove the matching packet currently sitting in the TX queue and use this one instead.
         uint8_t dropThreshold = p->hop_limit; // remove queued packets that have fewer hops remaining
-        if (iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold)) {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+        const PathRef path = radioPathOfPacket(p);
+        const bool removed = path.valid() ? iface->removePendingTXPacketOnPath(getFrom(p), p->id, dropThreshold, path)
+                                          : iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold);
+#else
+        const bool removed = iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold);
+#endif
+        if (removed) {
             LOG_DEBUG("Processing upgraded packet 0x%08x for rebroadcast with hop limit %d (dropping queued < %d)", p->id,
                       p->hop_limit, dropThreshold);
 
             ReceivedFrameScope frame(*this, p, true); // reprocessPacket() decodes p in place
-            if (!reprocessPacket(p))
+            if (!reprocessPacket(p, rx))
                 return true;
             perhapsRebroadcast(p);
 
@@ -99,10 +113,12 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p)
         }
     }
 
+    // A declined upgrade (other path, unknown capture, no matching queued copy) is still a remembered
+    // duplicate. Returning false lets shouldFilterReceived's seenRecently branch consume it as a dupe.
     return false;
 }
 
-bool FloodingRouter::reprocessPacket(const meshtastic_MeshPacket *p)
+bool FloodingRouter::reprocessPacket(const meshtastic_MeshPacket *p, const RxContext *rx)
 {
     // Reprocessing a dupe is for relaying it; our own packets are never relayed, and their implicit ACK
     // is generated in ReliableRouter::shouldFilterReceived before any dupe handling.
@@ -110,13 +126,13 @@ bool FloodingRouter::reprocessPacket(const meshtastic_MeshPacket *p)
         return false;
 
     if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag) {
-        auto decodedState = perhapsDecode(const_cast<meshtastic_MeshPacket *>(p));
+        auto decodedState = perhapsDecode(const_cast<meshtastic_MeshPacket *>(p), rx);
         if (decodedState != DecodeState::DECODE_SUCCESS && decodedState != DecodeState::DECODE_OPAQUE)
             return false;
     }
 
     if (nodeDB)
-        nodeDB->updateFrom(*p);
+        nodeDB->updateFrom(*p, rx);
 
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
     if (traceRouteModule)
@@ -150,26 +166,38 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
     // Only LoRa duplicates mean another node has already rebroadcast this packet over RF.
     if (p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA)
         return;
+    // An unknown physical capture cannot prove which path was relaid; never cancel or clamp on it.
+    if (radioPathService.hasUnknownRxCapture(p))
+        return;
 
-    // Only a duplicate of a packet we still have queued can cancel anything, or take a tracker slot
-    if (roleAllowsCancelingDupe(p) && findInTxQueue(p->from, p->id)) {
+    const PathRef path = radioPathOfPacket(p);
+    const auto clampQueued = [&]() {
+        if (!iface)
+            return;
+        if (path.valid())
+            iface->clampToLateRebroadcastWindowOnPath(getFrom(p), p->id, path);
+        else
+            iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+    };
+
+    // Only a duplicate of a packet we still have queued on this path can cancel anything, or take a tracker slot
+    if (roleAllowsCancelingDupe(p) && findInTxQueueOnPath(p->from, p->id, path)) {
         if (favoriteMayHaveMissedBroadcast(p)) {
             // The relayer we just heard may be out of our favorite's range, so fill in late instead of dropping
-            if (iface)
-                iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+            clampQueued();
         } else if (!repeatScalingModule || repeatScalingModule->shouldCancelDupe(p)) {
             // Without the module, cancel on the first duplicate
             // cancel rebroadcast of this message *if* there was already one, unless we're a router!
-            if (Router::cancelSending(p->from, p->id))
+            if (Router::cancelSendingOnPath(p->from, p->id, path))
                 txRelayCanceled++;
         }
     }
     if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE && iface) {
-        iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+        clampQueued();
     }
     if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && iface && nodeDB &&
         nodeDB->isFromOrToFavoritedNode(*p)) {
-        iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
+        clampQueued();
     }
 }
 

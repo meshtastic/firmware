@@ -14,6 +14,7 @@
 #include "configuration.h"
 #include "mesh/FloodingRouter.h"
 #include "mesh/RadioInterface.h"
+#include "mesh/RadioPathService.h"
 #include "modules/RepeatScalingModule.h"
 
 static constexpr NodeNum kSender1 = 0x000005AB;
@@ -155,6 +156,26 @@ void test_perhapsCancelDupe_skips_repeatScalingModule_when_nothing_is_queued(voi
     TEST_ASSERT_EQUAL_INT(0, counting->callCount);
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// A duplicate attributed to an unknown physical detector capture must not cancel or clamp our relay.
+void test_perhapsCancelDupe_ignores_unknown_physical_capture(void)
+{
+    counting->decision = true;
+    meshtastic_MeshPacket *held = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(held);
+    *held = makeDupePacket(kSender1, kId1);
+    RxContext rx;
+    rx.flags = RX_CONTEXT_PHYSICAL;
+    TEST_ASSERT_TRUE(radioPathService.bindUnknownRxCapture(held, rx));
+
+    shim->perhapsCancelDupe(held);
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, counting->callCount, "unknown physical duplicate must not reach cancellation policy");
+    TEST_ASSERT_EQUAL_INT(0, radio->cancelCalls);
+    packetPool.release(held);
+}
+#endif
+
 // Router::findInTxQueue must be safe with no radio attached, as cancelSending already is.
 void test_findInTxQueue_without_a_radio_is_false(void)
 {
@@ -185,6 +206,9 @@ void setup()
     RUN_TEST(test_perhapsCancelDupe_does_not_crash_when_repeatScalingModule_says_cancel);
     RUN_TEST(test_perhapsCancelDupe_skips_repeatScalingModule_when_nothing_is_queued);
     RUN_TEST(test_findInTxQueue_without_a_radio_is_false);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_perhapsCancelDupe_ignores_unknown_physical_capture);
+#endif
 
     exit(UNITY_END());
 }

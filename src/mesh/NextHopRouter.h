@@ -93,6 +93,7 @@ class NextHopRouter : public FloodingRouter
      * @return an error code
      */
     virtual ErrorCode send(meshtastic_MeshPacket *p) override;
+    void drainRadioPathWork() override;
 
     /** Do our retransmission handling */
     virtual int32_t runOnce() override
@@ -153,7 +154,7 @@ class NextHopRouter : public FloodingRouter
      * Called immediately on reception, before any further processing.
      * @return true to abandon the packet
      */
-    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) override;
+    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr) override;
     bool relayOpaquePacket(const meshtastic_MeshPacket *p) override;
     // Dedup helper for relayOpaquePacket: true if (from,id) is already recorded; otherwise records it
     // (round-robin eviction) and returns false. Pure function of the table - no clock.

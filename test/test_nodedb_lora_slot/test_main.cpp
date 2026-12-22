@@ -12,7 +12,10 @@
 #define NDB_TEST_ENTRY
 #endif
 
+#include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
+#include "mesh/RadioPathService.h"
+#include "mesh/Router.h"
 #include "mesh/TypeConversions.h"
 #include <cstring>
 
@@ -100,8 +103,9 @@ void commitHome()
 void setUp(void)
 {
     db->clearHot();
+    db->clearRfEvidence();
+    radioPathService.reset();
     config.lora = savedLora;
-    db->setLoraSlotTransient(false);
     db->refreshCommittedLoraSlot();
 }
 
@@ -285,34 +289,261 @@ static void test_scan_refreshWritesNoNode(void)
     TEST_ASSERT_EQUAL_UINT32(before, db->getMeshNode(0x3333)->bitfield);
 }
 
-// ---------- transient switch (a beacon keyed up on another preset) ---------------------------
-
-// MeshBeaconModule rewrites config.lora for a beacon TX and restores it. The committed slot is pinned
-// across that window, so the whole node list does not blink to unheard while we key up elsewhere.
-static void test_transient_committedSlotIsPinned(void)
+static void configureEvidenceFixture()
 {
-    db->updateFrom(rxPacket(0x1111));
-    const uint16_t home = db->committedLoraSlot();
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    channelFile.channels_count = 2;
+    for (uint8_t i = 0; i < 2; i++) {
+        meshtastic_Channel &ch = channelFile.channels[i];
+        ch = meshtastic_Channel_init_zero;
+        ch.index = i;
+        ch.has_settings = true;
+        ch.role = i == 0 ? meshtastic_Channel_Role_PRIMARY : meshtastic_Channel_Role_SECONDARY;
+        if (i == 0) {
+            ch.settings.psk.size = 1;
+            ch.settings.psk.bytes[0] = 1;
+        } else {
+            strncpy(ch.settings.name, "Second", sizeof(ch.settings.name) - 1);
+        }
+    }
+    channels.onConfigChanged();
+    db->refreshCommittedLoraSlot();
 
-    db->setLoraSlotTransient(true);
-    commitPreset(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
-
-    TEST_ASSERT_EQUAL_UINT16(home, db->committedLoraSlot());
-    TEST_ASSERT_TRUE(heard(0x1111));
+    RadioPath paths[2];
+    paths[0] = RadioPath{};
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[0].usePreset = true;
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    paths[0].slot = 1;
+    paths[0].frequencyMHz = 869.525f;
+    paths[0].spreadFactor = 11;
+    paths[0].codingRate = 5;
+    paths[0].bandwidthKHz = 250.0f;
+    paths[0].preambleLength = 16;
+    paths[1] = paths[0];
+    paths[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    paths[1].slot = 2;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 0x03; // channel 0 is a member of both paths
+    masks[1] = 0x01; // channel 1 belongs to the home path only
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
 }
 
-// A hear while parked on the beacon's preset belongs to that preset, so it stops matching at home.
-static void test_transient_hearIsStampedWithTheLiveSlot(void)
+static RxContext authenticatedRx(const PathRef &path)
 {
-    db->setLoraSlotTransient(true);
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
-    db->updateFrom(rxPacket(0x8888));
+    RxContext rx;
+    rx.path = path;
+    rx.radio = 0;
+    rx.detector = 0;
+    rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_AUTHENTICATED;
+    return rx;
+}
 
-    db->setLoraSlotTransient(false);
-    commitHome();
+static void test_hear_capturedFrameDeliveredAfterCommitDoesNotStampLiveSlot(void)
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // Whole feature off never produces an RxContext: updateFrom(rx=nullptr) stamps the live slot.
+    meshtastic_MeshPacket mp = rxPacket(0x4444);
+    db->updateFrom(mp, nullptr);
+    TEST_ASSERT_TRUE(heard(0x4444));
+    commitPreset(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    TEST_ASSERT_FALSE(heard(0x4444));
+    db->updateFrom(mp, nullptr);
+    TEST_ASSERT_TRUE_MESSAGE(heard(0x4444), "no captured context must stamp the currently committed slot");
+#else
+    configureEvidenceFixture();
+    const PathRef home = radioPathService.refFor(0);
+    const RxContext rx = authenticatedRx(home);
+    meshtastic_MeshPacket mp = rxPacket(0x4444);
+    mp.channel = 0;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_TRUE(heard(0x4444));
+    TEST_ASSERT_EQUAL_UINT8(0, db->getLastHeardPath(0x4444));
+    TEST_ASSERT_EQUAL_UINT8(0, db->getLastHeardChannel(0x4444));
 
-    TEST_ASSERT_NOT_NULL(db->getMeshNode(0x8888)); // still admitted
-    TEST_ASSERT_FALSE(heard(0x8888));
+    commitPreset(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    RadioPath paths[MAX_RADIO_PATHS];
+    PathRef refs[MAX_RADIO_PATHS];
+    const uint8_t pathCount = radioPathService.copyPublishedPaths(paths, refs, MAX_RADIO_PATHS);
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, pathCount));
+    TEST_ASSERT_FALSE(heard(0x4444));
+
+    db->updateFrom(mp, &rx); // stale captured frame delivered after the commit
+    TEST_ASSERT_FALSE_MESSAGE(heard(0x4444), "a stale capture must not stamp the live slot");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, db->getLastHeardPath(0x4444), "old identity is retained rather than rewritten");
+#endif
+}
+
+static void test_hear_unknownPhysicalCaptureSuppressesAttribution(void)
+{
+    meshtastic_MeshPacket mp = rxPacket(0x8888);
+    RxContext rx;
+    rx.radio = 0;
+    rx.detector = 0;
+    rx.flags = RX_CONTEXT_PHYSICAL;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_NOT_NULL(db->getMeshNode(0x8888));
+    TEST_ASSERT_FALSE_MESSAGE(heard(0x8888), "an unknown physical capture must not stamp the committed slot");
+    TEST_ASSERT_NULL(db->getRfEvidence(0x8888));
+    uint8_t pathId = 0xff, channel = 0xff;
+    TEST_ASSERT_FALSE(db->getLastHeardPair(0x8888, pathId, channel));
+}
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void test_hear_authenticatedNonNodeInfoUpdatesLastChannel(void)
+{
+    configureEvidenceFixture();
+    const PathRef home = radioPathService.refFor(0);
+    const RxContext rx = authenticatedRx(home);
+    meshtastic_MeshPacket mp = rxPacket(0x5555);
+    mp.channel = 1;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_EQUAL_UINT8(1, db->getLastHeardChannel(0x5555));
+    TEST_ASSERT_EQUAL_UINT8(0, db->getLastHeardPath(0x5555));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, db->getMeshNode(0x5555)->channel,
+                                    "volatile last channel must not rewrite persisted node state");
+    TEST_ASSERT_EQUAL_UINT8(0x01, db->getHeardPathMask(0x5555));
+
+    mp.channel = 0;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_EQUAL_UINT8(0, db->getLastHeardChannel(0x5555));
+    TEST_ASSERT_EQUAL_UINT8(0, db->getMeshNode(0x5555)->channel);
+}
+#endif
+
+static void test_hear_unauthenticatedAndMqttFramesKeepNoRfEvidence(void)
+{
+    configureEvidenceFixture();
+    const PathRef home = radioPathService.refFor(0);
+    RxContext rx = authenticatedRx(home);
+    rx.flags = RX_CONTEXT_VALID; // captured identity without authentication
+    meshtastic_MeshPacket mp = rxPacket(0x6666);
+    mp.channel = 0;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_NULL(db->getRfEvidence(0x6666));
+    TEST_ASSERT_FALSE(heard(0x6666));
+
+    rx.flags |= RX_CONTEXT_AUTHENTICATED;
+    mp.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_NULL(db->getRfEvidence(0x6666));
+
+    mp.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    mp.via_mqtt = true;
+    db->updateFrom(mp, &rx);
+    TEST_ASSERT_NULL(db->getRfEvidence(0x6666));
+}
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void test_hear_duplicateArrivalsAccumulateMaskAndLastPair(void)
+{
+    configureEvidenceFixture();
+    const PathRef home = radioPathService.refFor(0);
+    const PathRef target = radioPathService.refFor(1);
+    db->noteRfEvidence(0x7777, home, 1, false);
+    db->noteRfEvidence(0x7777, target, 0, true);
+    TEST_ASSERT_EQUAL_UINT8(0x03, db->getHeardPathMask(0x7777));
+    TEST_ASSERT_EQUAL_UINT8(0x02, db->getDirectPathMask(0x7777));
+    uint8_t pathId = 0xff, channel = 0xff;
+    TEST_ASSERT_TRUE(db->getLastHeardPair(0x7777, pathId, channel));
+    TEST_ASSERT_EQUAL_UINT8(1, pathId);
+    TEST_ASSERT_EQUAL_UINT8(0, channel);
+
+    db->noteRfEvidence(0x7777, home, 1, false);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x03, db->getHeardPathMask(0x7777), "a duplicate arrival keeps the accumulated mask");
+    TEST_ASSERT_TRUE(db->getLastHeardPair(0x7777, pathId, channel));
+    TEST_ASSERT_EQUAL_UINT8(0, pathId);
+    TEST_ASSERT_EQUAL_UINT8(1, channel);
+}
+#endif
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void test_pathEvidence_failurePrecedenceStaleRefsAndPerPathExpiry(void)
+{
+    configureEvidenceFixture();
+    const PathRef staleHome = radioPathService.refFor(0);
+    const uint8_t num = 0x9999;
+
+    radioPathService.reset();
+    configureEvidenceFixture();
+    const PathRef home = radioPathService.refFor(0);
+    const PathRef target = radioPathService.refFor(1);
+
+    db->notePathFailure(num, staleHome, 9000);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, db->getFailedPathMask(num), "stale failure reference must not create evidence");
+    db->notePathAck(num, staleHome);
+    TEST_ASSERT_FALSE(db->isPathProven(num, staleHome));
+
+    db->notePathAck(num, home);
+    TEST_ASSERT_TRUE(db->isPathProven(num, home));
+    db->notePathFailure(num, home, 2000);
+    TEST_ASSERT_FALSE_MESSAGE(db->isPathProven(num, home), "failure overrides an older ACK proof");
+    TEST_ASSERT_EQUAL_UINT8(0x01, db->getFailedPathMask(num));
+
+    db->notePathFailure(num, target, 3000);
+    TEST_ASSERT_TRUE(db->isPathSuppressed(num, home, 1500));
+    TEST_ASSERT_TRUE(db->isPathSuppressed(num, target, 1500));
+    TEST_ASSERT_FALSE_MESSAGE(db->isPathSuppressed(num, home, 2500), "home deadline expiry is independent of target");
+    TEST_ASSERT_TRUE(db->isPathSuppressed(num, target, 2500));
+    TEST_ASSERT_FALSE(db->isPathSuppressed(num, target, 3500));
+
+    db->notePathAck(num, target);
+    TEST_ASSERT_TRUE(db->isPathProven(num, target));
+    TEST_ASSERT_FALSE(db->isPathSuppressed(num, target, 2500));
+    TEST_ASSERT_EQUAL_UINT8(0x00, db->getFailedPathMask(num) & 0x02);
+}
+#endif
+
+static void test_singlePath_channelSelectionUsesNodeInfoChannel(void)
+{
+    configureEvidenceFixture();
+    RadioPath paths[MAX_RADIO_PATHS];
+    PathRef refs[MAX_RADIO_PATHS];
+    radioPathService.copyPublishedPaths(paths, refs, MAX_RADIO_PATHS);
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 1));
+    TEST_ASSERT_TRUE(radioPathService.singlePath());
+    const PathRef home = radioPathService.refFor(0);
+
+    db->push(0x5566);
+    meshtastic_NodeInfoLite *node = db->getMeshNode(0x5566);
+    TEST_ASSERT_NOT_NULL(node);
+    node->channel = 1;
+    db->noteRfEvidence(0x5566, home, 0, false);
+    const NodeNum saved = myNodeInfo.my_node_num;
+    myNodeInfo.my_node_num = 0xAAAA0001;
+    meshtastic_MeshPacket p = rxPacket(0xAAAA0001);
+    p.to = 0x5566;
+    p.channel = 0;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, getEffectiveChannelIndex(&p),
+                                    "single path must use the cached NodeInfo channel, not RF evidence");
+#else
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.channelForPacket(p),
+                                    "single path must use the cached NodeInfo channel, not RF evidence");
+#endif
+    myNodeInfo.my_node_num = saved;
+}
+
+static void test_singlePath_slotStampIsLegacyWithoutRxContext(void)
+{
+    configureEvidenceFixture();
+    RadioPath paths[MAX_RADIO_PATHS];
+    PathRef refs[MAX_RADIO_PATHS];
+    radioPathService.copyPublishedPaths(paths, refs, MAX_RADIO_PATHS);
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 1));
+    db->clearRfEvidence();
+    db->clearHot();
+
+    meshtastic_MeshPacket mp = rxPacket(0x6677);
+    db->updateFrom(mp, nullptr);
+    TEST_ASSERT_TRUE(heard(0x6677));
+    TEST_ASSERT_NULL_MESSAGE(db->getRfEvidence(0x6677), "single path must keep legacy slot stamping without path evidence");
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_INVALID_ID, db->getLastHeardPath(0x6677));
 }
 
 NDB_TEST_ENTRY void setup()
@@ -342,8 +573,18 @@ NDB_TEST_ENTRY void setup()
     RUN_TEST(test_scan_roundTripRestoresTheMark);
     RUN_TEST(test_scan_nodeHeardOnOtherSlotStaysUnheardAtHome);
     RUN_TEST(test_scan_refreshWritesNoNode);
-    RUN_TEST(test_transient_committedSlotIsPinned);
-    RUN_TEST(test_transient_hearIsStampedWithTheLiveSlot);
+    RUN_TEST(test_hear_capturedFrameDeliveredAfterCommitDoesNotStampLiveSlot);
+    RUN_TEST(test_hear_unknownPhysicalCaptureSuppressesAttribution);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_hear_authenticatedNonNodeInfoUpdatesLastChannel);
+#endif
+    RUN_TEST(test_hear_unauthenticatedAndMqttFramesKeepNoRfEvidence);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_hear_duplicateArrivalsAccumulateMaskAndLastPair);
+    RUN_TEST(test_pathEvidence_failurePrecedenceStaleRefsAndPerPathExpiry);
+#endif
+    RUN_TEST(test_singlePath_channelSelectionUsesNodeInfoChannel);
+    RUN_TEST(test_singlePath_slotStampIsLegacyWithoutRxContext);
     exit(UNITY_END());
 }
 NDB_TEST_ENTRY void loop() {}

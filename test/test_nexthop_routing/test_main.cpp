@@ -38,6 +38,7 @@
 #include "mesh/NextHopRouter.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
+#include "mesh/RadioPathService.h"
 #include "mesh/ReliableRouter.h"
 #include "modules/RepeatScalingModule.h"
 #include "modules/RoutingModule.h"
@@ -403,9 +404,11 @@ class MockRoutingModule : public RoutingModule
 {
   public:
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr) override
     {
         (void)relaySource;
+        (void)arrival;
         ackNaks.emplace_back(err, to, idFrom, chIndex, hopLimit, ackWantsAck);
     }
 
@@ -470,6 +473,14 @@ static meshtastic_MeshPacket makeRebroadcastCandidate(NodeNum to)
     p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
     p.encrypted.size = 8;
     return p;
+}
+
+static meshtastic_MeshPacket *allocRebroadcastCandidate(NodeNum to)
+{
+    meshtastic_MeshPacket packet = makeRebroadcastCandidate(to);
+    auto *allocated = packetPool.allocCopy(packet);
+    TEST_ASSERT_NOT_NULL(allocated);
+    return allocated;
 }
 
 static MockNodeDB *mockNodeDB = nullptr;
@@ -578,6 +589,15 @@ static meshtastic_MeshPacket makeBehaviorPacket(meshtastic_PortNum portnum, Node
 static meshtastic_MeshPacket *allocBehaviorPacket(meshtastic_PortNum portnum, NodeNum to, uint8_t channel, bool wantAck)
 {
     auto packet = makeBehaviorPacket(portnum, kLocalNode, to, channel, wantAck);
+    auto *allocated = packetPool.allocCopy(packet);
+    TEST_ASSERT_NOT_NULL(allocated);
+    return allocated;
+}
+
+static meshtastic_MeshPacket *allocBehaviorPacketFrom(meshtastic_PortNum portnum, NodeNum from, NodeNum to, uint8_t channel,
+                                                      bool wantAck = false)
+{
+    auto packet = makeBehaviorPacket(portnum, from, to, channel, wantAck);
     auto *allocated = packetPool.allocCopy(packet);
     TEST_ASSERT_NOT_NULL(allocated);
     return allocated;
@@ -1216,7 +1236,10 @@ static void expectCancelOnSecondFavoriteSequentialDupe(NodeNum firstAdded, NodeN
     orig.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
 
     TEST_ASSERT_FALSE(shim->filterViaFlooding(&orig));
-    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&orig));
+    meshtastic_MeshPacket *relayed = packetPool.allocCopy(orig); // the relay copy is only made from a pool packet
+    TEST_ASSERT_NOT_NULL(relayed);
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(relayed));
+    packetPool.release(relayed);
 
     meshtastic_MeshPacket dupe1 = orig;
     dupe1.relay_node = 0xCC;
@@ -1256,7 +1279,10 @@ void test_clientBase_self_byte_collision_does_not_cancel_from_own_history(void)
     orig.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
 
     TEST_ASSERT_FALSE(shim->filterViaFlooding(&orig));
-    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&orig));
+    meshtastic_MeshPacket *relayed = packetPool.allocCopy(orig); // the relay copy is only made from a pool packet
+    TEST_ASSERT_NOT_NULL(relayed);
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(relayed));
+    packetPool.release(relayed);
 
     meshtastic_MeshPacket dupe = orig;
     dupe.relay_node = kOutdoorRelay;
@@ -1338,50 +1364,62 @@ void test_eventPolicy_reliablePrivateCoordinateStillSends(void)
 void test_eventPolicy_floodingDuplicateSuppressesCoordinateButRelaysText(void)
 {
     mockNodeDB->addNode(kRemoteNode, 0, true, 0);
-    auto coordinate = makeBehaviorPacket(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, NODENUM_BROADCAST, 0);
-    TEST_ASSERT_FALSE(shim->filterViaFlooding(&coordinate));
-    TEST_ASSERT_TRUE(shim->filterViaFlooding(&coordinate));
+    meshtastic_MeshPacket *coordinate =
+        allocBehaviorPacketFrom(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, NODENUM_BROADCAST, 0);
+    TEST_ASSERT_FALSE(shim->filterViaFlooding(coordinate));
+    TEST_ASSERT_TRUE(shim->filterViaFlooding(coordinate));
+    packetPool.release(coordinate);
     TEST_ASSERT_EQUAL_UINT32(kEventPolicyEnabled ? 0 : 1, nextHopRadio->sentPackets.size());
 
     nextHopRadio->reset();
-    auto text = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, 0);
-    TEST_ASSERT_FALSE(shim->filterViaFlooding(&text));
-    TEST_ASSERT_TRUE(shim->filterViaFlooding(&text));
+    meshtastic_MeshPacket *text = allocBehaviorPacketFrom(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, 0);
+    TEST_ASSERT_FALSE(shim->filterViaFlooding(text));
+    TEST_ASSERT_TRUE(shim->filterViaFlooding(text));
+    packetPool.release(text);
     TEST_ASSERT_EQUAL_UINT32(1, nextHopRadio->sentPackets.size());
 }
 
 void test_eventPolicy_nextHopDuplicateSuppressesEventButRelaysPrivateCoordinate(void)
 {
     mockNodeDB->addNode(kRemoteNode, 0, true, 0);
-    auto eventCoordinate = makeBehaviorPacket(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, NODENUM_BROADCAST, 0);
-    TEST_ASSERT_FALSE(shim->filterViaNextHop(&eventCoordinate));
-    TEST_ASSERT_TRUE(shim->filterViaNextHop(&eventCoordinate));
+    meshtastic_MeshPacket *eventCoordinate =
+        allocBehaviorPacketFrom(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, NODENUM_BROADCAST, 0);
+    TEST_ASSERT_FALSE(shim->filterViaNextHop(eventCoordinate));
+    TEST_ASSERT_TRUE(shim->filterViaNextHop(eventCoordinate));
+    packetPool.release(eventCoordinate);
     TEST_ASSERT_EQUAL_UINT32(kEventPolicyEnabled ? 0 : 1, nextHopRadio->sentPackets.size());
 
     nextHopRadio->reset();
-    auto privateCoordinate = makeBehaviorPacket(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, NODENUM_BROADCAST, 1);
-    TEST_ASSERT_FALSE(shim->filterViaNextHop(&privateCoordinate));
-    TEST_ASSERT_TRUE(shim->filterViaNextHop(&privateCoordinate));
+    meshtastic_MeshPacket *privateCoordinate =
+        allocBehaviorPacketFrom(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, NODENUM_BROADCAST, 1);
+    TEST_ASSERT_FALSE(shim->filterViaNextHop(privateCoordinate));
+    TEST_ASSERT_TRUE(shim->filterViaNextHop(privateCoordinate));
+    packetPool.release(privateCoordinate);
     TEST_ASSERT_EQUAL_UINT32(1, nextHopRadio->sentPackets.size());
 }
 
 void test_eventPolicy_repeatedLocalPacketSuppressesCoordinateAckButKeepsTextAck(void)
 {
     mockNodeDB->addNode(kRemoteNode, 0, true, 0);
-    auto coordinate = makeBehaviorPacket(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, kLocalNode, 0, /*wantAck=*/true);
-    TEST_ASSERT_FALSE(shim->filterViaNextHop(&coordinate));
-    TEST_ASSERT_TRUE(shim->filterViaNextHop(&coordinate));
+    meshtastic_MeshPacket *coordinate =
+        allocBehaviorPacketFrom(meshtastic_PortNum_WAYPOINT_APP, kRemoteNode, kLocalNode, 0, /*wantAck=*/true);
+    TEST_ASSERT_FALSE(shim->filterViaNextHop(coordinate));
+    TEST_ASSERT_TRUE(shim->filterViaNextHop(coordinate));
+    packetPool.release(coordinate);
     TEST_ASSERT_EQUAL_UINT32(kEventPolicyEnabled ? 0 : 1, mockRoutingModule->ackNaks.size());
 
     mockRoutingModule->ackNaks.clear();
-    auto text = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, kLocalNode, 0, /*wantAck=*/true);
-    TEST_ASSERT_FALSE(shim->filterViaNextHop(&text));
-    TEST_ASSERT_TRUE(shim->filterViaNextHop(&text));
+    meshtastic_MeshPacket *text =
+        allocBehaviorPacketFrom(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, kLocalNode, 0, /*wantAck=*/true);
+    const PacketId textId = text->id;
+    TEST_ASSERT_FALSE(shim->filterViaNextHop(text));
+    TEST_ASSERT_TRUE(shim->filterViaNextHop(text));
+    packetPool.release(text);
     TEST_ASSERT_EQUAL_UINT32(1, mockRoutingModule->ackNaks.size());
     const auto &ack = mockRoutingModule->ackNaks.front();
     TEST_ASSERT_EQUAL_INT(meshtastic_Routing_Error_NONE, std::get<0>(ack));
     TEST_ASSERT_EQUAL_HEX32(kRemoteNode, std::get<1>(ack));
-    TEST_ASSERT_EQUAL_HEX32(text.id, std::get<2>(ack));
+    TEST_ASSERT_EQUAL_HEX32(textId, std::get<2>(ack));
 }
 
 void test_eventPolicy_seededRetrySuppressesTxUntilGateOff(void)
@@ -1446,6 +1484,35 @@ void test_implicit_ack_ignores_foreign_pkt(void)
     TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
     reliableShim->clearPendingForTest();
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// An unknown physical capture cannot prove our own packet was heard, so it must not mint an implicit ACK.
+void test_implicit_ack_ignores_unknown_physical_path(void)
+{
+    auto original = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 0, /*wantAck=*/true);
+    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    mockRoutingModule->ackNaks.clear();
+
+    meshtastic_MeshPacket *overheard = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(overheard);
+    overheard->from = kLocalNode;
+    overheard->to = kRemoteNode;
+    overheard->id = original.id;
+    overheard->channel = 0;
+    overheard->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    overheard->encrypted.size = 32;
+    RxContext rx;
+    rx.flags = RX_CONTEXT_PHYSICAL;
+    TEST_ASSERT_TRUE(radioPathService.bindUnknownRxCapture(overheard, rx));
+
+    reliableShim->implicitAckForTest(overheard);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRoutingModule->ackNaks.size(),
+                                     "unknown physical capture must not generate an implicit ACK");
+    packetPool.release(overheard);
+    reliableShim->clearPendingForTest();
+}
+#endif
 
 void test_pending_does_not_cancel_radio_queue_before_first_retry(void)
 {
@@ -1611,19 +1678,21 @@ void test_retransmission_deferred_while_previous_copy_still_in_tx_queue(void)
 void test_rebroadcast_normal_broadcast_is_relayed(void)
 {
     MockRadioInterface *mockIface = installMockIface();
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    meshtastic_MeshPacket *p = allocRebroadcastCandidate(NODENUM_BROADCAST);
 
-    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(&p), "ordinary broadcast must be rebroadcast");
+    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(p), "ordinary broadcast must be rebroadcast");
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "exactly one packet should reach the radio");
+    packetPool.release(p);
 }
 
 void test_rebroadcast_no_lora_broadcast_is_not_relayed(void)
 {
     MockRadioInterface *mockIface = installMockIface();
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST_NO_LORA);
+    meshtastic_MeshPacket *p = allocRebroadcastCandidate(NODENUM_BROADCAST_NO_LORA);
 
-    TEST_ASSERT_FALSE_MESSAGE(shim->perhapsRebroadcast(&p), "no-LoRa broadcast must not be rebroadcast");
+    TEST_ASSERT_FALSE_MESSAGE(shim->perhapsRebroadcast(p), "no-LoRa broadcast must not be rebroadcast");
     TEST_ASSERT_EQUAL_MESSAGE(0, mockIface->sendCount, "no packet should be handed to the radio at all");
+    packetPool.release(p);
 }
 
 // Live bytes the packet pool reports to memaudit, so a leaked pool packet shows up as a delta.
@@ -1643,7 +1712,7 @@ void test_rebroadcast_declined_send_releases_packet(void)
 {
     MockRadioInterface *mockIface = installMockIface();
     mockIface->declineAll = true;
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    meshtastic_MeshPacket *p = allocRebroadcastCandidate(NODENUM_BROADCAST);
 
     const int32_t liveBefore = packetPoolLiveBytes();
     meshtastic_MeshPacket *probe = packetPool.allocZeroed(); // the count must move, or the check below is vacuous
@@ -1651,9 +1720,10 @@ void test_rebroadcast_declined_send_releases_packet(void)
     TEST_ASSERT_GREATER_THAN_INT32(liveBefore, packetPoolLiveBytes());
     packetPool.release(probe);
 
-    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(&p), "the rebroadcast must still be attempted");
+    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(p), "the rebroadcast must still be attempted");
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "the copy must have reached the mock radio");
     TEST_ASSERT_EQUAL_INT32_MESSAGE(liveBefore, packetPoolLiveBytes(), "the declined copy must be returned to the pool");
+    packetPool.release(p);
 }
 
 class NotedPortnumProbe : public RepeatScalingModule
@@ -1675,15 +1745,19 @@ void test_rebroadcast_declined_send_does_not_cache_portnum(void)
     NotedPortnumProbe probe;
     RepeatScalingModule *previous = repeatScalingModule;
     repeatScalingModule = &probe;
-    meshtastic_MeshPacket p = makeDecodedTextRebroadcast();
+    meshtastic_MeshPacket *p = packetPool.allocCopy(makeDecodedTextRebroadcast());
+    TEST_ASSERT_NOT_NULL(p);
+    const NodeNum from = p->from;
+    const PacketId id = p->id;
 
-    const bool attempted = shim->perhapsRebroadcast(&p);
+    const bool attempted = shim->perhapsRebroadcast(p);
     repeatScalingModule = previous; // before any assert: Unity's longjmp would skip a later restore
 
     TEST_ASSERT_TRUE(attempted);
+    packetPool.release(p);
 
     TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
-    TEST_ASSERT_EQUAL_INT32(-1, probe.lookupNotedPortnum(p.from, p.id));
+    TEST_ASSERT_EQUAL_INT32(-1, probe.lookupNotedPortnum(from, id));
 }
 
 // Control: the same text relay, accepted by the queue, is cached for its encrypted duplicates.
@@ -1693,15 +1767,19 @@ void test_rebroadcast_accepted_send_caches_portnum(void)
     NotedPortnumProbe probe;
     RepeatScalingModule *previous = repeatScalingModule;
     repeatScalingModule = &probe;
-    meshtastic_MeshPacket p = makeDecodedTextRebroadcast();
+    meshtastic_MeshPacket *p = packetPool.allocCopy(makeDecodedTextRebroadcast());
+    TEST_ASSERT_NOT_NULL(p);
+    const NodeNum from = p->from;
+    const PacketId id = p->id;
 
-    const bool attempted = shim->perhapsRebroadcast(&p);
+    const bool attempted = shim->perhapsRebroadcast(p);
     repeatScalingModule = previous; // before any assert: Unity's longjmp would skip a later restore
 
     TEST_ASSERT_TRUE(attempted);
+    packetPool.release(p);
 
     TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
-    TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TEXT_MESSAGE_APP, probe.lookupNotedPortnum(p.from, p.id));
+    TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TEXT_MESSAGE_APP, probe.lookupNotedPortnum(from, id));
 }
 
 // A direct NodeInfo reply from TrafficManagementModule is a unicast the mesh must carry back to the
@@ -1709,25 +1787,27 @@ void test_rebroadcast_accepted_send_caches_portnum(void)
 void test_rebroadcast_zeroHopUnicast_isNotRelayed(void)
 {
     MockRadioInterface *mockIface = installMockIface();
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
-    p.hop_start = 0;
-    p.hop_limit = 0;
-    p.next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode); // addressed at us to relay
+    meshtastic_MeshPacket *p = allocRebroadcastCandidate(0x33333333);
+    p->hop_start = 0;
+    p->hop_limit = 0;
+    p->next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode); // addressed at us to relay
 
-    TEST_ASSERT_FALSE_MESSAGE(shim->perhapsRebroadcast(&p), "a zero-hop unicast must not be relayed");
+    TEST_ASSERT_FALSE_MESSAGE(shim->perhapsRebroadcast(p), "a zero-hop unicast must not be relayed");
     TEST_ASSERT_EQUAL_MESSAGE(0, mockIface->sendCount, "no packet should be handed to the radio at all");
+    packetPool.release(p);
 }
 
 void test_rebroadcast_oneHopUnicast_addressedAtUs_isRelayed(void)
 {
     MockRadioInterface *mockIface = installMockIface();
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
-    p.hop_start = 1;
-    p.hop_limit = 1;
-    p.next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode);
+    meshtastic_MeshPacket *p = allocRebroadcastCandidate(0x33333333);
+    p->hop_start = 1;
+    p->hop_limit = 1;
+    p->next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode);
 
-    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(&p), "a one-hop unicast addressed at us must be relayed");
+    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(p), "a one-hop unicast addressed at us must be relayed");
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "exactly one packet should reach the radio");
+    packetPool.release(p);
 }
 
 // An already-encrypted packet never reaches perhapsEncode's TOO_LARGE check, so Router::send() is the
@@ -1900,27 +1980,36 @@ void test_event_mode_hop_behavior(void)
     p = makeRebroadcastCandidate(NODENUM_BROADCAST);
     p.hop_start = HOP_MAX;
     p.hop_limit = HOP_MAX;
+    meshtastic_MeshPacket *poolP = packetPool.allocCopy(p);
+    TEST_ASSERT_NOT_NULL(poolP);
 
-    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(poolP));
     TEST_ASSERT_EQUAL_UINT8(Default::eventModeRelayHopLimit, mockIface->lastHopLimit);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Default::eventModeRelayHopLimit + 1), mockIface->lastHopStart);
+    packetPool.release(poolP);
 
     config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
     p = makeRebroadcastCandidate(NODENUM_BROADCAST);
     p.hop_start = HOP_MAX;
     p.hop_limit = HOP_MAX;
+    poolP = packetPool.allocCopy(p);
+    TEST_ASSERT_NOT_NULL(poolP);
 
-    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p));
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(poolP));
     TEST_ASSERT_EQUAL_UINT8(Default::eventModeRelayHopLimit, mockIface->lastHopLimit);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Default::eventModeRelayHopLimit + 1), mockIface->lastHopStart);
+    packetPool.release(poolP);
 
     p = makeRebroadcastCandidate(NODENUM_BROADCAST);
     p.hop_start = 0;
     p.hop_limit = HOP_MAX;
+    poolP = packetPool.allocCopy(p);
+    TEST_ASSERT_NOT_NULL(poolP);
 
-    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&p));
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(poolP));
     TEST_ASSERT_EQUAL_UINT8(Default::eventModeRelayHopLimit, mockIface->lastHopLimit);
     TEST_ASSERT_EQUAL_UINT8(0, mockIface->lastHopStart);
+    packetPool.release(poolP);
 }
 #endif
 
@@ -2082,6 +2171,9 @@ void setup()
     printf("\n=== pending retransmission bookkeeping ===\n");
     RUN_TEST(test_implicit_ack_for_opaque_own_packet);
     RUN_TEST(test_implicit_ack_ignores_foreign_pkt);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_implicit_ack_ignores_unknown_physical_path);
+#endif
     RUN_TEST(test_pending_does_not_cancel_radio_queue_before_first_retry);
     RUN_TEST(test_pending_cancels_radio_queue_after_first_retry_for_any_budget);
     RUN_TEST(test_directed_hop_tracks_three_total_attempts);

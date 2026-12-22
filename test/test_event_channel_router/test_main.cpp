@@ -7,6 +7,7 @@
 
 #include "MeshTypes.h"
 #include "TestUtil.h"
+#include "support/PoolPacketTest.h"
 #include <unity.h>
 
 #include "airtime.h"
@@ -355,7 +356,7 @@ static void test_rx_event_channel_position_request_to_us_is_answered_on_position
     TEST_ASSERT_EQUAL_UINT32(kRemoteNode, reply.to);
     TEST_ASSERT_EQUAL_UINT32(kLocalNode, reply.from);
     TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, reply.which_payload_variant); // went out under a channel key
-    TEST_ASSERT_EQUAL(DecodeState::DECODE_SUCCESS, perhapsDecode(&reply));
+    TEST_ASSERT_EQUAL(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&reply));
     TEST_ASSERT_EQUAL_UINT8(kPrivateChannel, reply.channel); // ...the position channel's, not the event channel's
     TEST_ASSERT_EQUAL(meshtastic_PortNum_POSITION_APP, reply.decoded.portnum);
     TEST_ASSERT_EQUAL_UINT32(request.id, reply.decoded.request_id);
@@ -428,7 +429,7 @@ static void test_tx_local_coordinate_on_event_channel_is_moved_to_position_chann
     TEST_ASSERT_EQUAL_UINT32(1, captureRadio->packets.size());
 
     meshtastic_MeshPacket sent = captureRadio->packets.front();
-    TEST_ASSERT_EQUAL(DecodeState::DECODE_SUCCESS, perhapsDecode(&sent));
+    TEST_ASSERT_EQUAL(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&sent));
     TEST_ASSERT_EQUAL_UINT8(kPrivateChannel, sent.channel);
 }
 #endif
@@ -466,14 +467,15 @@ static void test_signature_mismatch_relays_opaquely_unless_it_is_an_event_coordi
 
     for (meshtastic_PortNum port : kCoordinatePorts) {
         meshtastic_MeshPacket wire = signAndEncrypt(makeDecodedPacket(port, kRemoteNode, NODENUM_BROADCAST, kEventChannel));
-        TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&wire)),
+        TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::REJECT),
+                                  static_cast<int>(testPassesRoutingAuthGate(&wire)),
                                   "an event coordinate with a bad signature must not relay");
     }
 
     meshtastic_MeshPacket text =
         signAndEncrypt(makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, kEventChannel));
     TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY),
-                              static_cast<int>(passesRoutingAuthGate(&text)),
+                              static_cast<int>(testPassesRoutingAuthGate(&text)),
                               "a non-coordinate packet with a bad signature still relays opaquely");
 }
 #endif

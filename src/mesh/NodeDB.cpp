@@ -1137,12 +1137,181 @@ void NodeDB::refreshCommittedLoraSlot()
     committedSlot = currentLoraSlot().fingerprint();
 }
 
-void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp)
+NodeRfEvidence *NodeDB::findOrCreateRfEvidence(NodeNum num)
+{
+    for (auto &e : rfEvidence)
+        if (e.num == num)
+            return &e;
+    if (num == 0)
+        return nullptr;
+    if (rfEvidence.size() >= (size_t)MAX_NUM_NODES) {
+        rfEvidence[0] = NodeRfEvidence{};
+        rfEvidence[0].num = num;
+        return &rfEvidence[0];
+    }
+    rfEvidence.push_back(NodeRfEvidence{});
+    NodeRfEvidence &e = rfEvidence.back();
+    e.num = num;
+    return &e;
+}
+
+void NodeDB::noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, bool direct)
+{
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path))
+        return;
+    NodeRfEvidence *e = findOrCreateRfEvidence(num);
+    if (!e)
+        return;
+    const uint8_t bit = (uint8_t)(1u << path.id);
+    e->heardMask |= bit;
+    if (direct)
+        e->directMask |= bit;
+    e->lastPath = path.id;
+    e->lastChannel =
+        (channel < channels.getNumChannels() && channels.channelOnPath(channel, path)) ? channel : RADIO_PATH_CHANNEL_INVALID;
+}
+
+const NodeRfEvidence *NodeDB::getRfEvidence(NodeNum num) const
+{
+    for (const auto &e : rfEvidence)
+        if (e.num == num)
+            return &e;
+    return nullptr;
+}
+
+uint8_t NodeDB::getLastHeardPath(NodeNum num) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e ? e->lastPath : RADIO_PATH_INVALID_ID;
+}
+
+uint8_t NodeDB::getLastHeardChannel(NodeNum num) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e ? e->lastChannel : RADIO_PATH_CHANNEL_INVALID;
+}
+
+uint8_t NodeDB::getHeardPathMask(NodeNum num) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e ? e->heardMask : 0;
+}
+
+uint8_t NodeDB::getDirectPathMask(NodeNum num) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e ? e->directMask : 0;
+}
+
+uint8_t NodeDB::getProvenPathMask(NodeNum num) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e ? e->provenMask : 0;
+}
+
+uint8_t NodeDB::getFailedPathMask(NodeNum num) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e ? e->failedMask : 0;
+}
+
+void NodeDB::notePathAck(NodeNum num, const PathRef &path)
+{
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path))
+        return;
+    NodeRfEvidence *e = findOrCreateRfEvidence(num);
+    if (!e)
+        return;
+    const uint8_t bit = (uint8_t)(1u << path.id);
+    e->provenMask |= bit;
+    e->failedMask &= (uint8_t)~bit;
+    e->suppressUntilMsec[path.id] = 0;
+}
+
+void NodeDB::notePathFailure(NodeNum num, const PathRef &path, uint32_t suppressUntilMsec)
+{
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path))
+        return;
+    NodeRfEvidence *e = findOrCreateRfEvidence(num);
+    if (!e)
+        return;
+    const uint8_t bit = (uint8_t)(1u << path.id);
+    e->provenMask &= (uint8_t)~bit; // a failure overrides an older ACK proof on this path
+    e->failedMask |= bit;
+    e->suppressUntilMsec[path.id] = suppressUntilMsec;
+}
+
+bool NodeDB::isPathProven(NodeNum num, const PathRef &path) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    return e && path.valid() && path.id < MAX_RADIO_PATHS && radioPathService.isLive(path) &&
+           (e->provenMask & (uint8_t)(1u << path.id)) != 0;
+}
+
+bool NodeDB::isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    if (!e || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path) ||
+        !(e->failedMask & (uint8_t)(1u << path.id)))
+        return false;
+    const uint32_t deadline = e->suppressUntilMsec[path.id];
+    if (deadline == 0)
+        return false;
+    return !Throttle::deadlinePassedAt(nowMsec, deadline);
+}
+
+bool NodeDB::getLastHeardPair(NodeNum num, uint8_t &pathId, uint8_t &channel) const
+{
+    const NodeRfEvidence *e = getRfEvidence(num);
+    if (!e || e->lastPath == RADIO_PATH_INVALID_ID)
+        return false;
+    pathId = e->lastPath;
+    channel = e->lastChannel;
+    return true;
+}
+
+void NodeDB::clearRfEvidence()
+{
+    rfEvidence.clear();
+}
+
+void NodeDB::eraseRfEvidence(NodeNum num)
+{
+    for (auto it = rfEvidence.begin(); it != rfEvidence.end(); ++it) {
+        if (it->num == num) {
+            rfEvidence.erase(it);
+            return;
+        }
+    }
+}
+
+void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp, const RxContext *rxIn)
 {
     // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
-    // has_rx_rssi-gated, as SimRadio omits it. Live slot, so a beacon-preset hear fails to match home.
+    // has_rx_rssi-gated, as SimRadio omits it.
     if (!info || mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || mp.via_mqtt)
         return;
+    if (radioPathService.hasUnknownRxCapture(&mp) || (rxIn && (rxIn->flags & RX_CONTEXT_PHYSICAL) && !rxContextIsValid(*rxIn)))
+        return;
+    const RxContext *rx = rxIn;
+    if (rx && rxContextIsValid(*rx)) {
+        if (!(rx->flags & RX_CONTEXT_AUTHENTICATED) || !radioPathService.validateRxContext(*rx))
+            return;
+        const bool channelOk =
+            !mp.pki_encrypted && mp.channel < channels.getNumChannels() && channels.channelOnPath(mp.channel, rx->path);
+        noteRfEvidence(mp.from, rx->path, channelOk ? mp.channel : RADIO_PATH_CHANNEL_INVALID, getHopsAway(mp, 1) == 0);
+        // Legacy projection follows the committed home path only; target/stale captures do not stamp home.
+        if (rx->path.id == 0) {
+            const uint16_t slot = currentLoraSlot().fingerprint();
+            if (!nodeInfoLiteHeardOnSlot(info, slot)) {
+                nodeInfoLiteSetHeardSlot(info, slot);
+                if (nodeInfoLiteHasUser(info))
+                    nodeDatabaseDirty = true;
+            }
+        }
+        return;
+    }
+    // No captured path (legacy/synthetic frame): retain the live-slot fingerprint behaviour.
     const uint16_t slot = currentLoraSlot().fingerprint();
     if (nodeInfoLiteHeardOnSlot(info, slot))
         return;
@@ -1152,11 +1321,11 @@ void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPac
         nodeDatabaseDirty = true;
 }
 
-void NodeDB::noteRfHear(const meshtastic_MeshPacket &mp)
+void NodeDB::noteRfHear(const meshtastic_MeshPacket &mp, const RxContext *rx)
 {
     if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag || !mp.from || mp.from == getNodeNum())
         return;
-    stampRfHear(getMeshNode(mp.from), mp);
+    stampRfHear(getMeshNode(mp.from), mp, rx);
 }
 
 bool NodeDB::factoryReset(bool eraseBleBonds)
@@ -2124,6 +2293,7 @@ void NodeDB::resetNodes(bool keepFavorites)
         std::fill(nodeDatabase.nodes.begin() + 1, nodeDatabase.nodes.end(), meshtastic_NodeInfoLite());
     }
     (void)ourNum;
+    clearRfEvidence();
 #if WARM_NODE_COUNT > 0
     warmStore.clear(); // warm entries are never favorites; a DB reset clears them too
 #endif
@@ -2164,6 +2334,7 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
     // Drop the node's satellite stores and warm-tier copy regardless of which tier it lived in, so
     // an explicit removal fully forgets it.
     eraseNodeSatellites(nodeNum);
+    eraseRfEvidence(nodeNum);
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
@@ -2485,6 +2656,7 @@ void NodeDB::cleanupMeshDB()
 #endif
 
                 eraseNodeSatellites(gone);
+                eraseRfEvidence(gone);
             }
             removed++;
         }
@@ -4337,7 +4509,7 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
 
 /// given a subpacket sniffed from the network, update our DB state
 /// we updateGUI and updateGUIforNode if we think our this change is big enough for a redraw
-void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
+void NodeDB::updateFrom(const meshtastic_MeshPacket &mp, const RxContext *rx)
 {
     if (mp.from == getNodeNum()) {
         LOG_DEBUG("Ignore update from self");
@@ -4386,7 +4558,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
             nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_HAS_SNR_MASK, true);
         }
 
-        stampRfHear(info, mp);
+        stampRfHear(info, mp, rx);
 
         nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_VIA_MQTT_MASK,
                            mp.via_mqtt); // Store if we received this packet via MQTT
@@ -4980,6 +5152,7 @@ meshtastic_NodeInfoLite *NodeDB::getOrCreateMeshNode(NodeNum n)
                                  evicted.role, warmProtectedCategory(evicted), nodeInfoLiteHasXeddsaSigned(&evicted));
 #endif
                 eraseNodeSatellites(evicted.num);
+                eraseRfEvidence(evicted.num);
                 // Shove the remaining nodes down the chain
                 for (int i = oldestIndex; i < numMeshNodes - 1; i++) {
                     meshNodes->at(i) = meshNodes->at(i + 1);

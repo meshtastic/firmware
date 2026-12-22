@@ -28,17 +28,21 @@
 
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
+#include "support/PoolPacketTest.h"
 #include <unity.h>
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 
 // Inside the guard: the harness builds real PKI frames through CryptoEngine entry points that a
 // PKI-excluded build does not declare.
+#include "mesh/MeshModule.h"
+#include "mesh/RadioPathService.h"
 #include "support/AuthPipelineHarness.h"
 
 void setUp(void)
 {
     pipelineHarnessSetUp();
+    radioPathService.reset();
 }
 
 void tearDown(void)
@@ -66,7 +70,8 @@ void test_remote_admin_between_other_nodes_relays_in_every_mode(void)
 
     // Sanity: the frame really is opaque to us, not merely undecodable.
     meshtastic_MeshPacket probe = adminPacket;
-    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY), static_cast<int>(passesRoutingAuthGate(&probe)));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
+                      static_cast<int>(testPassesRoutingAuthGate(&probe)));
 
     for (const auto mode : ALL_MODES) {
         const bool expect = mode != meshtastic_Config_DeviceConfig_RebroadcastMode_NONE;
@@ -448,6 +453,300 @@ void test_upgraded_copy_is_relayed_with_its_received_ciphertext(void)
     assertRelayedAsReceived(upgraded, pipelineRadio->lastSent());
 }
 
+// A decoded packet whose hop_limit is one greater than the remembered lower-hop copy; hop_start is
+// kept above hop_limit so the repeated-originator branch does not interfere.
+static meshtastic_MeshPacket makeUpgradePacket(NodeNum from, PacketId id, uint8_t hopLimit)
+{
+    meshtastic_MeshPacket p = makeDecoded(from, NODENUM_BROADCAST, meshtastic_PortNum_POSITION_APP, SMALL_PAYLOAD);
+    p.id = id;
+    p.hop_limit = hopLimit;
+    p.hop_start = hopLimit + 1;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    return p;
+}
+
+// Single path (and whole-off): an upgraded copy replaces the queued relay by sender/id/hop limit alone.
+void test_upgraded_copy_single_path_replaces_queued_relay(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    const meshtastic_MeshPacket upgraded = makeUpgradePacket(REMOTE_NODE, 0xADAF0003, 3);
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = 2;
+    pipelineRouter->remember(&lower);
+    pipelineRadio->holdInTxQueue(REMOTE_NODE, upgraded.id);
+
+    runPipelineIngress(upgraded);
+    drainPhoneQueue();
+    TEST_ASSERT_FALSE_MESSAGE(pipelineRadio->txQueueHolds(REMOTE_NODE, upgraded.id), "single path keeps wildcard queue removal");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->removeCalls, "single path uses the wildcard threshold removal");
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "single path relays the upgraded copy");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the replaced copy is consumed, not delivered");
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the replaced copy is not delivered to the phone");
+}
+
+// A higher-hop copy with no queued relay is still a duplicate, so it is filtered
+// without delivery or relay after the wildcard removal finds nothing.
+void test_upgraded_copy_without_queued_relay_is_consumed_as_dupe(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    const meshtastic_MeshPacket upgraded = makeUpgradePacket(REMOTE_NODE, 0xADAF0007, 3);
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = 2;
+    pipelineRouter->remember(&lower);
+
+    runPipelineIngress(upgraded);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->removeCalls, "wildcard removal is still attempted");
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "nothing queued, so the upgraded copy is not relayed");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the duplicate must not reach modules");
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the duplicate must not reach the phone");
+}
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void configureUpgradePathFixture(PathRef &pathA, PathRef &pathB)
+{
+    radioPathService.reset();
+    RadioPath paths[2] = {};
+    paths[0].frequencyMHz = 915.0f;
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[0].usePreset = true;
+    paths[0].slot = 1;
+    paths[0].bandwidthKHz = 250.0f;
+    paths[0].spreadFactor = 11;
+    paths[0].codingRate = 5;
+    paths[1] = paths[0];
+    paths[1].frequencyMHz = 915.5f;
+    paths[1].slot = 2;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 0x03;
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    pathA = radioPathService.refFor(0);
+    pathB = radioPathService.refFor(1);
+    TEST_ASSERT_TRUE(pathA.valid());
+    TEST_ASSERT_TRUE(pathB.valid());
+}
+
+static void runPipelineIngressWithRx(const meshtastic_MeshPacket &p, const RxContext &rx)
+{
+    meshtastic_MeshPacket *copy = packetPool.allocCopy(p);
+    TEST_ASSERT_NOT_NULL(copy);
+    if (rxContextIsValid(rx))
+        TEST_ASSERT_TRUE(radioPathService.bindRxContext(copy, rx));
+    else
+        TEST_ASSERT_TRUE(radioPathService.bindUnknownRxCapture(copy, rx));
+    pipelineRouter->enqueueReceivedMessage(copy);
+    pipelineRouter->runOnce();
+}
+
+static RxContext knownRx(const PathRef &path)
+{
+    RxContext rx;
+    rx.path = path;
+    rx.radio = 0;
+    rx.detector = 0;
+    rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+    return rx;
+}
+
+// A higher-hop duplicate heard on the same path replaces only that path's queued relay.
+void test_upgraded_copy_same_path_replaces_queued_relay(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    PathRef pathA, pathB;
+    configureUpgradePathFixture(pathA, pathB);
+    const meshtastic_MeshPacket upgraded = makeUpgradePacket(REMOTE_NODE, 0xADAF0004, 3);
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = 2;
+    pipelineRouter->remember(&lower);
+    pipelineRadio->holdInTxQueueOnPath(REMOTE_NODE, upgraded.id, pathA);
+
+    runPipelineIngressWithRx(upgraded, knownRx(pathA));
+    drainPhoneQueue();
+    TEST_ASSERT_FALSE_MESSAGE(pipelineRadio->txQueueHoldsOnPath(REMOTE_NODE, upgraded.id, pathA),
+                              "the queued relay on the same path is replaced");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->removeCalls, "same path uses path-scoped removal");
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the upgraded copy is relayed");
+}
+
+// A higher-hop duplicate heard on another path must leave the relay queued on path A alone.
+void test_upgraded_copy_other_path_keeps_queued_relay(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    PathRef pathA, pathB;
+    configureUpgradePathFixture(pathA, pathB);
+    const meshtastic_MeshPacket upgraded = makeUpgradePacket(REMOTE_NODE, 0xADAF0005, 3);
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = 2;
+    pipelineRouter->remember(&lower);
+    pipelineRadio->holdInTxQueueOnPath(REMOTE_NODE, upgraded.id, pathA);
+
+    runPipelineIngressWithRx(upgraded, knownRx(pathB));
+    TEST_ASSERT_TRUE_MESSAGE(pipelineRadio->txQueueHoldsOnPath(REMOTE_NODE, upgraded.id, pathA),
+                             "an upgraded copy on another path must not remove the queued relay");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->removeCalls, "other path still uses path-scoped removal");
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "the other-path copy must not replace the queued relay");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the declined upgrade must not be delivered as new traffic");
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the declined upgrade must not reach the phone as a second delivery");
+}
+
+// An unknown physical capture cannot prove which path was heard, so it must not remove a path-bound relay.
+void test_upgraded_copy_unknown_path_keeps_queued_relay(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    PathRef pathA, pathB;
+    configureUpgradePathFixture(pathA, pathB);
+    const meshtastic_MeshPacket upgraded = makeUpgradePacket(REMOTE_NODE, 0xADAF0006, 3);
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = 2;
+    pipelineRouter->remember(&lower);
+    pipelineRadio->holdInTxQueueOnPath(REMOTE_NODE, upgraded.id, pathA);
+
+    RxContext unknown;
+    unknown.radio = 0;
+    unknown.detector = 0;
+    unknown.flags = RX_CONTEXT_PHYSICAL;
+    runPipelineIngressWithRx(upgraded, unknown);
+    TEST_ASSERT_TRUE_MESSAGE(pipelineRadio->txQueueHoldsOnPath(REMOTE_NODE, upgraded.id, pathA),
+                             "an unknown physical arrival must not remove the path-bound queue entry");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->removeCalls, "unknown physical arrival must not request removal");
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "an unknown physical arrival must not relay a replacement");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the unknown-capture upgrade must not reach modules");
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the unknown-capture upgrade must not reach the phone");
+}
+#endif
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// A reply or NAK bound to a sideband with no channel member must never be encoded with channel index
+// 255: a NAK for an undecodable PKI frame drops cleanly when no key can PKI-encrypt it, while a reply
+// to a PKI request is encoded as PKI and carries wire channel 0.
+static void configureNoChannelSideband(AuthPipelineRouter &router, PathRef &sf9, RxContext &rx)
+{
+    radioPathService.reset();
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    initRegion();
+    channels.onConfigChanged();
+    RadioPath paths[2] = {};
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[0].usePreset = true;
+    paths[0].frequencyMHz = 869.525f;
+    paths[0].bandwidthKHz = 250.0f;
+    paths[0].spreadFactor = 11;
+    paths[0].codingRate = 5;
+    paths[1] = paths[0];
+    paths[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    paths[1].spreadFactor = 9;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 1;
+    masks[1] = 0; // SF9 has no channel member
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    sf9 = radioPathService.refFor(1);
+    TEST_ASSERT_TRUE(sf9.valid());
+    TEST_ASSERT_FALSE(channels.channelOnPath(0, sf9));
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+    rx.path = sf9;
+    rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+    (void)router;
+}
+
+void test_sidebandNoChannel_nakDropsCleanlyAndPkiReplyEncodesAsPki(void)
+{
+    PathRef sf9;
+    RxContext rx;
+    configureNoChannelSideband(*pipelineRouter, sf9, rx);
+
+    meshtastic_MeshPacket *nak =
+        pipelineRouting->allocAckNak(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, REMOTE_NODE, 0x12340001, 0, 2, nullptr, &rx);
+    TEST_ASSERT_NOT_NULL(nak);
+    PacketContext ctx;
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(nak, ctx));
+    TEST_ASSERT_TRUE(ctx.path == sf9);
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_CHANNEL_INVALID, ctx.channelIndex);
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_CHANNEL_INVALID, nak->channel);
+    const meshtastic_Routing_Error nakEncode = perhapsEncode(nak);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(meshtastic_Routing_Error_NONE, nakEncode, "NAK with no channel and no PKI key must drop");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_decoded_tag, nak->which_payload_variant,
+                              "the refused NAK must never be encoded with channel 255");
+    packetPool.release(nak);
+
+    RelayIdentity us = makeIdentity(LOCAL_NODE);
+    RelayIdentity peer = makeIdentity(REMOTE_NODE);
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->setPublicKey(REMOTE_NODE, peer.pub);
+    uint8_t priv[32];
+    memcpy(priv, us.priv, sizeof(priv));
+    crypto->setDHPrivateKey(priv);
+    config.security.private_key.size = sizeof(priv);
+    memcpy(config.security.private_key.bytes, priv, sizeof(priv));
+
+    meshtastic_MeshPacket *req = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(req);
+    req->from = REMOTE_NODE;
+    req->to = LOCAL_NODE;
+    req->id = 0x12340002;
+    req->channel = 0;
+    req->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    req->pki_encrypted = true;
+    req->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    req->decoded.payload.size = 2;
+    memcpy(req->decoded.payload.bytes, "pk", 2);
+    TEST_ASSERT_TRUE(radioPathService.bindRxContext(req, rx));
+
+    meshtastic_MeshPacket *reply = pipelineRouter->allocForSending();
+    TEST_ASSERT_NOT_NULL(reply);
+    reply->pki_encrypted = true;
+    reply->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    reply->decoded.payload.size = 2;
+    memcpy(reply->decoded.payload.bytes, "rp", 2);
+    TEST_ASSERT_TRUE(setReplyTo(reply, *req));
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(reply, ctx));
+    TEST_ASSERT_TRUE(ctx.path == sf9);
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_CHANNEL_INVALID, ctx.channelIndex);
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_CHANNEL_INVALID, reply->channel);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NONE, perhapsEncode(reply),
+                              "PKI reply on no-channel sideband must encode");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_MeshPacket_encrypted_tag, reply->which_payload_variant,
+                              "the reply must be PKI-encrypted, never channel-encoded with 255");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, reply->channel, "PKI wire channel is 0");
+    TEST_ASSERT_TRUE(reply->pki_encrypted);
+    packetPool.release(reply);
+    packetPool.release(req);
+}
+
+void test_sidebandNoChannel_nonPkiReplyDropsCleanly(void)
+{
+    PathRef sf9;
+    RxContext rx;
+    configureNoChannelSideband(*pipelineRouter, sf9, rx);
+    meshtastic_MeshPacket *req = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(req);
+    req->from = REMOTE_NODE;
+    req->to = LOCAL_NODE;
+    req->id = 0x12340003;
+    req->channel = 0;
+    req->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    req->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    TEST_ASSERT_TRUE(radioPathService.bindRxContext(req, rx));
+
+    meshtastic_MeshPacket *reply = pipelineRouter->allocForSending();
+    TEST_ASSERT_NOT_NULL(reply);
+    reply->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    reply->decoded.payload.size = 2;
+    memcpy(reply->decoded.payload.bytes, "no", 2);
+    TEST_ASSERT_TRUE(setReplyTo(reply, *req));
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_CHANNEL_INVALID, reply->channel);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_NO_CHANNEL, perhapsEncode(reply),
+                              "non-PKI reply on a no-channel sideband must not encode with 255");
+    TEST_ASSERT_EQUAL(meshtastic_MeshPacket_decoded_tag, reply->which_payload_variant);
+    packetPool.release(reply);
+    packetPool.release(req);
+}
+#endif
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -467,6 +766,15 @@ void setup()
     RUN_TEST(test_relay_decision_ignores_signature_policy);
     RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
     RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
+    RUN_TEST(test_upgraded_copy_single_path_replaces_queued_relay);
+    RUN_TEST(test_upgraded_copy_without_queued_relay_is_consumed_as_dupe);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_sidebandNoChannel_nakDropsCleanlyAndPkiReplyEncodesAsPki);
+    RUN_TEST(test_sidebandNoChannel_nonPkiReplyDropsCleanly);
+    RUN_TEST(test_upgraded_copy_same_path_replaces_queued_relay);
+    RUN_TEST(test_upgraded_copy_other_path_keeps_queued_relay);
+    RUN_TEST(test_upgraded_copy_unknown_path_keeps_queued_relay);
+#endif
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);
