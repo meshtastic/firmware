@@ -71,7 +71,7 @@ static void test_setDirection_rejectsReversal()
 static void test_setDirection_quickUTurnTakesBothTurns()
 {
     SnakeGame game;
-    game.reset(kSeed); // heading right, head (16,6)
+    game.reset(kSeed); // heading right, head (15,5)
     game.placeFoodAt(0, 0);
 
     TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_UP));
@@ -81,8 +81,8 @@ static void test_setDirection_quickUTurnTakesBothTurns()
     TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_UP, game.direction());
     TEST_ASSERT_TRUE(game.step());
     TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_LEFT, game.direction());
-    TEST_ASSERT_EQUAL_UINT8(15, game.head().x);
-    TEST_ASSERT_EQUAL_UINT8(5, game.head().y);
+    TEST_ASSERT_EQUAL_UINT8(14, game.head().x);
+    TEST_ASSERT_EQUAL_UINT8(4, game.head().y);
 
     // Queue drained: the heading holds.
     TEST_ASSERT_TRUE(game.step());
@@ -269,13 +269,13 @@ static void test_selfCollision_endsGame()
 {
     SnakeGame game;
     game.reset(kSeed);
-    TEST_ASSERT_EQUAL_UINT8(16, game.head().x); // anchor the deterministic path below
-    TEST_ASSERT_EQUAL_UINT8(6, game.head().y);
+    TEST_ASSERT_EQUAL_UINT8(15, game.head().x); // anchor the deterministic path below
+    TEST_ASSERT_EQUAL_UINT8(5, game.head().y);
 
-    // Grow to length 5 along a straight horizontal line (cells (14..18, 6)).
-    game.placeFoodAt(17, 6);
+    // Grow to length 5 along a straight horizontal line (cells (13..17, 5)).
+    game.placeFoodAt(16, 5);
     TEST_ASSERT_TRUE(game.step());
-    game.placeFoodAt(18, 6);
+    game.placeFoodAt(17, 5);
     TEST_ASSERT_TRUE(game.step());
     TEST_ASSERT_EQUAL_UINT16(5, game.length());
 

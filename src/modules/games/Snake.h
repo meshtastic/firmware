@@ -17,11 +17,11 @@
 class SnakeGame
 {
   public:
-    // Playfield dimensions in cells. At CELL_PX = 4 the default board is 128x48 and the tallest is
-    // 128x112: a 128x64 or 128x128 OLED less a 16 px score bar (see Snake.cpp for the layout).
-    static constexpr uint8_t GRID_W = 32;
-    static constexpr uint8_t GRID_H = 12; // default, and the minimum
-    static constexpr uint8_t MAX_GRID_H = 28;
+    // Playfield dimensions in cells. Sized so that at CELL_PX = 4 the board and its border exactly
+    // fill a 128x64 (default) or 128x128 (tallest) OLED below the score bar (layout in Snake.cpp).
+    static constexpr uint8_t GRID_W = 31;
+    static constexpr uint8_t GRID_H = 11; // default, and the minimum
+    static constexpr uint8_t MAX_GRID_H = 27;
 
     // Initial snake length at the start of a game.
     static constexpr uint8_t START_LEN = 3;

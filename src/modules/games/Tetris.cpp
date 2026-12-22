@@ -449,8 +449,9 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     display->drawString(rpx, y + 2 + FONT_HEIGHT_SMALL * 3 + 2, buf);
 
     // --- Left panel: NXT (next piece preview) centred in the panel ---
-    const int16_t lpanelW = ox - 2;  // pixels available left of board separator
-    const int16_t prevPx = cell - 1; // px per preview cell
+    const int16_t lpanelW = ox - x - 2; // pixels available left of board separator
+    // px per preview cell: near board size, but the 4-cell box must fit the panel
+    const int16_t prevPx = cell - 1 < lpanelW / 4 ? cell - 1 : lpanelW / 4;
     const int16_t previewW = 4 * prevPx;
     const int16_t lpx = x + (lpanelW - previewW) / 2;
     const int16_t nxtLabelY = y + 2;

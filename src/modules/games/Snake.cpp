@@ -88,7 +88,7 @@ bool SnakeGame::placeFood()
         return false; // board full -> caller treats as a win
 
     // Pick the k-th free cell (k uniform in [0, free)) via a single linear scan. Deterministic,
-    // always valid, and cheap even for the 896-cell board -- no rejection sampling / near-full special case.
+    // always valid, and cheap even for the 837-cell board -- no rejection sampling / near-full special case.
     uint16_t k = static_cast<uint16_t>(nextRandom() % free);
     for (uint16_t idx = 0; idx < cellCount; idx++) {
         if (!getOcc(idx)) {
@@ -185,10 +185,11 @@ bool SnakeGame::step()
 
 // --- Pixel layout ----------------------------------------------------------------------------
 // Each cell is CELL_PX square. The playfield is as tall as fits below a SCORE_H-pixel score bar
-// (up to MAX_GRID_H rows), bottom-aligned and centred horizontally. A frame marks every wall that
-// isn't a screen edge.
+// (up to MAX_GRID_H rows), bottom-aligned and centred horizontally. A border marks all four walls:
+// a 1 px line, then a 1 px gap so the snake doesn't merge with it.
 static constexpr int16_t CELL_PX = 4;
 static constexpr int16_t SCORE_H = 16;
+static constexpr int16_t BORDER = 2; // line + gap, each side
 
 Snake::Snake()
 {
@@ -198,7 +199,7 @@ Snake::Snake()
 void Snake::start(uint32_t seed)
 {
     if (screen && screen->getDisplayDevice())
-        game.setRows((screen->getDisplayDevice()->getHeight() - SCORE_H) / CELL_PX);
+        game.setRows((screen->getDisplayDevice()->getHeight() - SCORE_H - 2 * BORDER) / CELL_PX);
     game.reset(seed);
 }
 
@@ -289,8 +290,8 @@ void Snake::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     const int16_t boardW = SnakeGame::GRID_W * CELL_PX;
     const int16_t boardH = game.rows() * CELL_PX;
     const int16_t ox = x + (display->getWidth() - boardW) / 2;
-    const int16_t oy = y + display->getHeight() - boardH;
-    display->drawRect(ox - 1, oy - 1, boardW + 2, boardH + 2); // the walls; sides at a screen edge clip
+    const int16_t oy = y + display->getHeight() - boardH - BORDER;
+    display->drawRect(ox - BORDER, oy - BORDER, boardW + 2 * BORDER, boardH + 2 * BORDER); // the walls
 
     // After a crash the host keeps drawing the final board: blink the head to show where it ended.
     const bool hideHead = !game.isPlaying() && (millis() / 150) % 2;
