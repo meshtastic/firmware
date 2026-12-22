@@ -23,6 +23,7 @@
 #include "mesh/MeshRadio.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioPathService.h"
+#include <string>
 
 // A LockingArduinoHal, as the interface requires, that forwards everything to the suite's RecordingHal.
 // spiBeginTransaction() skips the base class, which takes spiLock: nothing here shares the bus.
@@ -56,6 +57,24 @@ class RecordingLockingHal : public LockingArduinoHal
 };
 
 static constexpr uint32_t LR20X0_TEST_IRQ_PIN = 7;
+
+class LogTextSink : public Print
+{
+  public:
+    std::string text;
+
+    size_t write(uint8_t c) override
+    {
+        text.push_back((char)c);
+        return 1;
+    }
+
+    size_t write(const uint8_t *buf, size_t size) override
+    {
+        text.append((const char *)buf, size);
+        return size;
+    }
+};
 
 class TestLr2021Interface : public LR2021Interface
 {
@@ -488,6 +507,18 @@ static void test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo()
 }
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static void test_lr2021_preparationConditionRejectsFailedCorrectionAndReboot()
+{
+    TEST_ASSERT_TRUE(shouldPrepareRadioPathsAfterDetection(true, false, false));
+    TEST_ASSERT_FALSE_MESSAGE(shouldPrepareRadioPathsAfterDetection(false, false, false),
+                              "a failed region correction must not arm paths");
+    TEST_ASSERT_FALSE_MESSAGE(shouldPrepareRadioPathsAfterDetection(true, true, false),
+                              "paths already rebuilt by correction must not be rebuilt again");
+    TEST_ASSERT_FALSE_MESSAGE(shouldPrepareRadioPathsAfterDetection(true, false, true), "a pending reboot must not arm paths");
+}
+#endif
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
 static void bootSinglePathLr2021WithHal(RecordingHal &hal, TestLr2021Interface &iface)
 {
     const bool savedTcxoOptional = portduino_config.tcxo_optional;
@@ -497,10 +528,187 @@ static void bootSinglePathLr2021WithHal(RecordingHal &hal, TestLr2021Interface &
     freshHal();
     hal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x00, 0x01, 0x18}, 1);
     hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, 0x00, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+    lr2021ScriptNoPendingIrq(hal);
     TEST_ASSERT_TRUE_MESSAGE(iface.init(), "single-path LR2021 boot");
     TEST_ASSERT_TRUE(iface.receiving());
     portduino_config.tcxo_optional = savedTcxoOptional;
     portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
+}
+#endif
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static uint32_t countOccurrences(const std::string &text, const char *needle)
+{
+    uint32_t count = 0;
+    const std::string pattern(needle);
+    for (size_t pos = text.find(pattern); pos != std::string::npos; pos = text.find(pattern, pos + pattern.size()))
+        count++;
+    return count;
+}
+
+static void test_lr2021_coldBootAutoSidebandsAfterDetection()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    const LoRaRadioType savedType = radioType;
+    radioType = NO_RADIO;
+
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.tx_power = 10;
+    config.lora.tx_enabled = true;
+    channelFile.channels_count = 1;
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch = meshtastic_Channel_init_zero;
+    ch.index = 0;
+    ch.has_settings = true;
+    ch.role = meshtastic_Channel_Role_PRIMARY;
+    ch.settings.psk.size = 1;
+    ch.settings.psk.bytes[0] = 1;
+    channels.onConfigChanged();
+    initRegion();
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.rebuildFromSettings(), "boot path table builds before detection");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "boot table has only the intended path");
+
+    bootSinglePathLr2021WithHal(hal, iface);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG)),
+                                     "cold boot before detection programs no side detectors");
+
+    radioType = LR2021_RADIO;
+    hal.transactions.clear();
+    const auto savedLogLevel = portduino_config.logoutputlevel;
+    portduino_config.logoutputlevel = level_info;
+    LogTextSink sink;
+    console->setDestination(&sink);
+    const bool prepared = prepareRadioPathsAfterDetection(&iface, false);
+    console->setDestination(&Serial);
+    portduino_config.logoutputlevel = savedLogLevel;
+
+    TEST_ASSERT_TRUE_MESSAGE(prepared, "post-detection setup succeeds");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(4, radioPathService.publishedPathCount(), "LongFast EU868 adds three sidebands");
+    const auto *side = hal.last(op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG));
+    TEST_ASSERT_NOT_NULL_MESSAGE(side, "post-detection setup programs the side detectors");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(5, side->size(), "opcode plus three side detector config bytes");
+    RadioPath armed[LR2021_MAX_DETECTORS];
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(4, iface.armedPaths(armed, LR2021_MAX_DETECTORS), "four detectors are armed");
+    const uint8_t expectedSf[] = {8, 9, 10, 11};
+    for (uint8_t i = 0; i < 4; i++)
+        TEST_ASSERT_EQUAL_UINT8(expectedSf[i], armed[i].spreadFactor);
+    const char *line = "LR2021 listen set: 4 det, main SF8, sides SF9 SF10 SF11";
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, countOccurrences(sink.text, line), "multi-detector listen set is logged at INFO once");
+    radioType = savedType;
+}
+
+static void test_lr2021_coldBootAutoSidebandFailureFallsBackToIntendedPath()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    const LoRaRadioType savedType = radioType;
+    radioType = NO_RADIO;
+
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.tx_power = 10;
+    config.lora.tx_enabled = true;
+    channelFile.channels_count = 1;
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch = meshtastic_Channel_init_zero;
+    ch.index = 0;
+    ch.has_settings = true;
+    ch.role = meshtastic_Channel_Role_PRIMARY;
+    ch.settings.psk.size = 1;
+    ch.settings.psk.bytes[0] = 1;
+    channels.onConfigChanged();
+    initRegion();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    bootSinglePathLr2021WithHal(hal, iface);
+
+    radioType = LR2021_RADIO;
+    hal.transactions.clear();
+    hal.rejectUnless(
+        op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG), [](const std::vector<uint8_t> &t) { return t.size() <= 2; },
+        RADIOLIB_LRXXXX_STAT_1_CMD_FAIL);
+    const auto savedLogLevel = portduino_config.logoutputlevel;
+    portduino_config.logoutputlevel = level_info;
+    LogTextSink sink;
+    console->setDestination(&sink);
+    const bool prepared = prepareRadioPathsAfterDetection(&iface, false);
+    console->setDestination(&Serial);
+    portduino_config.logoutputlevel = savedLogLevel;
+
+    TEST_ASSERT_TRUE_MESSAGE(prepared, "fallback leaves the radio usable on the intended path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "fallback keeps only the intended path");
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.singlePath(), "fallback goes back to single-path mode");
+    RadioPath armed[LR2021_MAX_DETECTORS];
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, iface.armedPaths(armed, LR2021_MAX_DETECTORS), "one intended detector is armed");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(11, armed[0].spreadFactor, "intended LongFast SF is restored");
+    TEST_ASSERT_TRUE_MESSAGE(iface.receiving(), "fallback arms receive");
+    TEST_ASSERT_FALSE_MESSAGE(iface.rxOfflineNow(), "fallback leaves RX online");
+    TEST_ASSERT_FALSE_MESSAGE(iface.disabledNow(), "fallback does not disable the radio");
+    TEST_ASSERT_TRUE_MESSAGE(sink.text.find("LR2021 automatic sideband setup failed") != std::string::npos, "failure is logged");
+    TEST_ASSERT_TRUE_MESSAGE(sink.text.find("LR2021 listen set:") == std::string::npos, "single detector stays silent");
+    radioType = savedType;
+}
+
+static void test_lr2021_regionCorrectionRebuildSkipsSecondSetup()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    const LoRaRadioType savedType = radioType;
+    radioType = NO_RADIO;
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.tx_power = 10;
+    config.lora.tx_enabled = true;
+    channelFile.channels_count = 1;
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch = meshtastic_Channel_init_zero;
+    ch.index = 0;
+    ch.has_settings = true;
+    ch.role = meshtastic_Channel_Role_PRIMARY;
+    ch.settings.psk.size = 1;
+    ch.settings.psk.bytes[0] = 1;
+    channels.onConfigChanged();
+    initRegion();
+    radioType = LR2021_RADIO;
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    TEST_ASSERT_EQUAL_UINT8(4, radioPathService.publishedPathCount());
+
+    const bool savedTcxoOptional = portduino_config.tcxo_optional;
+    const int savedDio3Voltage = portduino_config.dio3_tcxo_voltage;
+    portduino_config.tcxo_optional = false;
+    portduino_config.dio3_tcxo_voltage = 0;
+    freshHal();
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x00, 0x01, 0x18}, 1);
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, 0x00, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+    lr2021ScriptNoPendingIrq(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    portduino_config.tcxo_optional = savedTcxoOptional;
+    portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
+
+    hal.transactions.clear();
+    const uint32_t generation = radioPathService.generation();
+    TEST_ASSERT_TRUE(prepareRadioPathsAfterDetection(&iface, true));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(generation, radioPathService.generation(), "already rebuilt paths are not rebuilt again");
+    TEST_ASSERT_TRUE_MESSAGE(hal.transactions.empty(), "already programmed listen set is not reconfigured again");
+    RadioPath armed[LR2021_MAX_DETECTORS];
+    TEST_ASSERT_EQUAL_UINT8(4, iface.armedPaths(armed, LR2021_MAX_DETECTORS));
+    radioType = savedType;
 }
 #endif
 
@@ -913,6 +1121,14 @@ static void runLr20x0InterfaceTests()
 #endif
     RUN_TEST(test_lr20x0_interface_reconfigure_ldroCommandCount);
     RUN_TEST(test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    RUN_TEST(test_lr2021_preparationConditionRejectsFailedCorrectionAndReboot);
+#endif
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    RUN_TEST(test_lr2021_coldBootAutoSidebandsAfterDetection);
+    RUN_TEST(test_lr2021_coldBootAutoSidebandFailureFallsBackToIntendedPath);
+    RUN_TEST(test_lr2021_regionCorrectionRebuildSkipsSecondSetup);
+#endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr2021_singlePathRecoverySendsNoExtraCommands);
     RUN_TEST(test_lr2021_recoveryDuringTxScanKeepsTargetSf);

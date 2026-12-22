@@ -10,9 +10,7 @@
 
 constexpr uint8_t RADIO_PATH_CHANNEL_INVALID = 0xff;
 
-#ifndef RADIO_PATHS_AUTO_SIDEBANDS
-#define RADIO_PATHS_AUTO_SIDEBANDS 0
-#endif
+enum class RadioPathRebuildMode : uint8_t { Full = 0, IntendedOnly = 1 };
 
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
 /// Whole feature off: single-path stub; calls fold away so no sidecar/hook/listen-set code is emitted.
@@ -21,7 +19,7 @@ class RadioPathService
   public:
     void reset() {}
     bool publish(const RadioPath *, uint8_t) { return true; }
-    bool rebuildFromSettings() { return true; }
+    bool rebuildFromSettings(RadioPathRebuildMode = RadioPathRebuildMode::Full) { return true; }
     PathRef beaconPathForTarget(uint8_t) const { return PathRef{}; }
     uint8_t publishedPathCount() const { return 1; }
     PathRef refFor(uint8_t id) const { return id == 0 ? PathRef{1, 0} : PathRef{}; }
@@ -89,7 +87,7 @@ class RadioPathService : public RadioPathHook
     bool publish(const RadioPath *paths, uint8_t count);
 
     // Rebuild the local table from committed LoRa/channel/beacon settings (path 0 mesh, targets 1..4).
-    bool rebuildFromSettings();
+    bool rebuildFromSettings(RadioPathRebuildMode mode = RadioPathRebuildMode::Full);
     PathRef beaconPathForTarget(uint8_t targetIndex) const;
     uint8_t publishedPathCount() const;
 

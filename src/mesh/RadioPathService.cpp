@@ -214,7 +214,7 @@ static bool sameBeaconPhy(const RadioPath &a, const RadioPath &b)
            std::fabs(a.bandwidthKHz - b.bandwidthKHz) < 1e-4f && a.power == b.power;
 }
 
-bool RadioPathService::rebuildFromSettings()
+bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
 {
     RadioPathResolveOptions options;
     options.licensed = devicestate.owner.is_licensed;
@@ -249,7 +249,7 @@ bool RadioPathService::rebuildFromSettings()
     const RegionInfo *homeRegion = getRegion(homePath.region);
     const uint32_t homeSlot = radioPathResolveFrequencySlot(config.lora, rawLead, homeRegion);
 
-    if (moduleConfig.has_mesh_beacon) {
+    if (mode != RadioPathRebuildMode::IntendedOnly && moduleConfig.has_mesh_beacon) {
         const auto &bcfg = moduleConfig.mesh_beacon;
         const uint8_t targetCount = bcfg.broadcast_targets_count > 4 ? 4 : bcfg.broadcast_targets_count;
         if (targetCount == 0)
@@ -296,7 +296,8 @@ bool RadioPathService::rebuildFromSettings()
 
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     // Automatic side detectors require a detected LR2021; never put a single-PHY SX126x/SX12xx into multipath.
-    if (radioType == LR2021_RADIO && count < MAX_RADIO_PATHS && homeRegion && !homeRegion->wideLora) {
+    if (mode == RadioPathRebuildMode::Full && radioType == LR2021_RADIO && count < MAX_RADIO_PATHS && homeRegion &&
+        !homeRegion->wideLora) {
         const uint8_t baseCount = count;
         ListenCandidate candidates[MAX_RADIO_PATHS];
         uint8_t candidateCount = 0;

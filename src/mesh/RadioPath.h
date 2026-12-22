@@ -5,6 +5,10 @@
 #include "mesh/generated/meshtastic/config.pb.h"
 #include <cstdint>
 
+#ifndef RADIO_PATHS_AUTO_SIDEBANDS
+#define RADIO_PATHS_AUTO_SIDEBANDS 0
+#endif
+
 // Path capacity per board class; constrained boards reduce it explicitly.
 #if defined(USE_LR2021) || defined(ARCH_PORTDUINO)
 constexpr uint8_t MAX_RADIO_PATHS = 8;

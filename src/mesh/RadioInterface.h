@@ -476,6 +476,13 @@ class RadioInterface
 
 std::unique_ptr<RadioInterface> initLoRa();
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+/// True only when detection may rebuild paths and program the listen set: correction succeeded and reboot is not pending.
+bool shouldPrepareRadioPathsAfterDetection(bool correctionOk, bool pathsAlreadyRebuilt, bool rebootScheduled);
+/// Rebuild paths and program the listen set after an LR2021 detection; falls back to the intended path alone on failure.
+bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebuilt);
+#endif
+
 // True if pin belongs to the LoRa radio (its driver's pins, SPI bus or front end); config must not reuse it.
 bool isRadioPin(uint32_t pin);
 

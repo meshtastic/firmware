@@ -383,9 +383,48 @@ extern SPIClass SPI1;
 #endif
 #endif
 
-static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora, bool supportsSubGhz,
-                                            bool rebootAfter)
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+bool shouldPrepareRadioPathsAfterDetection(bool correctionOk, bool pathsAlreadyRebuilt, bool rebootScheduled)
 {
+    return correctionOk && !pathsAlreadyRebuilt && !rebootScheduled;
+}
+#endif
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static bool rebuildAndProgramRadioPaths(RadioInterface *rIf, RadioPathRebuildMode mode)
+{
+    if (!radioPathService.rebuildFromSettings(mode)) {
+        LOG_ERROR("Radio path rebuild failed (%s)", mode == RadioPathRebuildMode::IntendedOnly ? "intended path" : "listen set");
+        return false;
+    }
+    if (!rIf->reconfigure()) {
+        LOG_ERROR("Radio listen-set program failed");
+        return false;
+    }
+    return true;
+}
+
+bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebuilt)
+{
+    if (pathsAlreadyRebuilt || !rIf || radioType != LR2021_RADIO)
+        return true;
+    if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::Full))
+        return true;
+    LOG_ERROR("LR2021 automatic sideband setup failed; using intended path only");
+    if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::IntendedOnly)) {
+        LOG_ERROR("LR2021 radio listening on intended path only");
+        return true;
+    }
+    LOG_ERROR("LR2021 intended-path listen setup failed");
+    return false;
+}
+#endif
+
+static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora, bool supportsSubGhz,
+                                            bool rebootAfter, bool *pathsRebuilt = nullptr)
+{
+    if (pathsRebuilt)
+        *pathsRebuilt = false;
     const RadioDiscoveryCorrection correction =
         radioDiscoveryRegionCorrection(config.lora.region, identified, wideLora, supportsSubGhz);
     if (!correction.applies)
@@ -395,7 +434,16 @@ static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified
     config.lora.region = correction.region;
     RadioInterface::clampConfigLora(config.lora);
     initRegion();
-    if (!radioPathService.rebuildFromSettings()) {
+    bool rebuilt = radioPathService.rebuildFromSettings();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool intendedOnly = false;
+    if (!rebuilt && radioType == LR2021_RADIO) {
+        LOG_ERROR("Region correction listen-set rebuild failed; retrying intended path only");
+        rebuilt = radioPathService.rebuildFromSettings(RadioPathRebuildMode::IntendedOnly);
+        intendedOnly = rebuilt;
+    }
+#endif
+    if (!rebuilt) {
         LOG_ERROR("Region correction rebuild failed; keeping region");
         config.lora = previousLora;
         initRegion();
@@ -406,10 +454,22 @@ static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified
         nodeDB->refreshCommittedLoraSlot();
     }
     if (rebootAfter) {
+        if (pathsRebuilt)
+            *pathsRebuilt = true;
         rebootAtMsec = Time::timerEndsAtMillis(5000);
         return true;
     }
     if (rIf && !rIf->reconfigure()) {
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        if (radioType == LR2021_RADIO && !intendedOnly) {
+            LOG_ERROR("Region correction listen-set program failed; retrying intended path only");
+            if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::IntendedOnly)) {
+                if (pathsRebuilt)
+                    *pathsRebuilt = true;
+                return true;
+            }
+        }
+#endif
         LOG_WARN("Reconfigure failed, rebooting");
         if (screen) {
             screen->showSimpleBanner("Rebooting...");
@@ -417,6 +477,8 @@ static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified
         rebootAtMsec = Time::timerEndsAtMillis(5000);
         return false;
     }
+    if (pathsRebuilt)
+        *pathsRebuilt = true;
     return true;
 }
 
@@ -718,12 +780,21 @@ std::unique_ptr<RadioInterface> initLoRa()
 #endif
 
     // check if the radio chip matches the selected region after successful identification
-    if (!applyDiscoveredRegionCorrection(rIf.get(), rIf != nullptr, rIf && rIf->wideLora(), rIf && rIf->supportsSubGhz(),
-                                         false)) {
+    bool pathsRebuilt = false;
+    const bool correctionOk = applyDiscoveredRegionCorrection(rIf.get(), rIf != nullptr, rIf && rIf->wideLora(),
+                                                              rIf && rIf->supportsSubGhz(), false, &pathsRebuilt);
+    if (!correctionOk) {
         LOG_ERROR("Region correction failed; radio disabled, region unsaved");
         if (rIf)
             rIf->disable();
     }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (rIf && radioType == LR2021_RADIO &&
+        shouldPrepareRadioPathsAfterDetection(correctionOk, pathsRebuilt, rebootAtMsec != 0)) {
+        if (!prepareRadioPathsAfterDetection(rIf.get(), pathsRebuilt))
+            LOG_ERROR("Radio path setup failed after detection");
+    }
+#endif
     return rIf;
 }
 
