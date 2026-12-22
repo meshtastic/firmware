@@ -215,13 +215,17 @@ class AuthPipelineRouter : public ReliableRouter
 class AuthPipelineRoutingModule : public RoutingModule
 {
   public:
-    void sendAckNak(meshtastic_Routing_Error error, NodeNum to, PacketId idFrom, ChannelIndex, uint8_t = 0, bool = false,
+    bool sendAckNak(meshtastic_Routing_Error error, NodeNum to, PacketId idFrom, ChannelIndex, uint8_t = 0, bool = false,
                     const meshtastic_MeshPacket * = nullptr) override
     {
-        ackCalls++;
+        ackCalls++; // attempts, queued or not
+        if (failAckQueue)
+            return false; // pool-empty / duty-cycle / queue-full: nothing was queued
         lastAckNak = {error, to, idFrom};
+        return true;
     }
     uint32_t ackCalls = 0;
+    bool failAckQueue = false;
     struct AckNak {
         meshtastic_Routing_Error error;
         NodeNum to;
@@ -414,6 +418,7 @@ void setUp(void)
     pipelineRouter->txRelayCanceled = 0;
     pipelineRadio->reset();
     pipelineRouting->ackCalls = 0;
+    pipelineRouting->failAckQueue = false;
     pipelineModule->calls = 0;
     pipelineMqtt->clearQueue();
     while (meshtastic_MeshPacket *queued = pipelineService->getForPhone())
@@ -2792,6 +2797,99 @@ void test_C34_licensed_node_does_not_answer_pki_shaped_frame(void)
     TEST_ASSERT_TRUE_MESSAGE(wantsNoChannelAnswer(&dm), "the same frame is answered when not licensed");
 }
 
+
+// C35: CodeRabbit on PR #12780. nakUndecodable() recorded the (from, id) dedup entry before queueing
+// the answer, so an answer that never queued (pool empty, duty cycle, TX queue full) still suppressed
+// every later copy - the sender retransmitted into the same silence #12633 is about. The record is now
+// written only after sendAckNak() reports the answer queued, so a failed attempt is retried on the
+// next copy and still answered only once.
+void test_C35_failed_answer_queue_does_not_burn_the_dedup(void)
+{
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE;
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3500035;
+    dm.channel = 0xFE; // a channel hash we do not hold (C32)
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    dm.encrypted.size = 16;
+    memset(dm.encrypted.bytes, 0xA5, dm.encrypted.size);
+
+    pipelineRouting->failAckQueue = true;
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "the answer was attempted");
+
+    pipelineRouting->failAckQueue = false;
+    runPipelineIngress(dm); // the sender's retransmission must still get its answer
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, pipelineRouting->ackCalls, "a failed queue must not suppress the retry");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, pipelineRouting->ackCalls, "once queued, one answer per sender and id");
+}
+
+// C36: CodeRabbit on PR #12780. The dedup record did not distinguish the error, so a NO_CHANNEL answer
+// suppressed a later PKI_UNKNOWN_PUBKEY for the same (from, id) - blocking the signal that makes the
+// sender transmit its NodeInfo and recover key exchange - and the other way round. The error is now
+// part of the dedup key: each answer goes out once, neither suppresses the other.
+void test_C36_no_channel_and_pki_unknown_do_not_suppress_each_other(void)
+{
+    // Unknown-channel frame (C32's shape) and PKI frame from a sender whose key we do not hold
+    // (C23's shape, local key set so the decryptor takes the PKI path), same sender and id,
+    // NO_CHANNEL first.
+    uint8_t localPub[32], localPriv[32];
+    crypto->generateKeyPair(localPub, localPriv);
+    crypto->setDHPrivateKey(localPriv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, localPub);
+    mockNodeDB->addNode(REMOTE_NODE); // heard of, but no key yet
+
+    meshtastic_MeshPacket channelDm = meshtastic_MeshPacket_init_zero;
+    channelDm.from = REMOTE_NODE;
+    channelDm.to = LOCAL_NODE;
+    channelDm.id = 0xC3600036;
+    channelDm.channel = 0xFE;
+    channelDm.want_ack = true;
+    channelDm.hop_start = 3;
+    channelDm.hop_limit = 3;
+    channelDm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    channelDm.encrypted.size = 16;
+    memset(channelDm.encrypted.bytes, 0xA5, channelDm.encrypted.size);
+
+    meshtastic_MeshPacket pkiDm = channelDm;
+    pkiDm.channel = 0; // PKI packets carry no channel hash
+    pkiDm.encrypted.size = 40;
+    memset(pkiDm.encrypted.bytes, 0x5A, pkiDm.encrypted.size);
+
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL), gateVerdict(channelDm));
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY), gateVerdict(pkiDm));
+
+    runPipelineIngress(channelDm);
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+
+    runPipelineIngress(pkiDm);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, pipelineRouting->ackCalls, "NO_CHANNEL must not suppress PKI_UNKNOWN_PUBKEY");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, pipelineRouting->lastAckNak.error);
+
+    runPipelineIngress(channelDm);
+    runPipelineIngress(pkiDm);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, pipelineRouting->ackCalls, "each answer still only once");
+
+    // Reverse order, fresh id: PKI_UNKNOWN_PUBKEY first must not suppress NO_CHANNEL.
+    channelDm.id = 0xC3610036;
+    pkiDm.id = channelDm.id;
+    runPipelineIngress(pkiDm);
+    TEST_ASSERT_EQUAL_UINT32(3, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, pipelineRouting->lastAckNak.error);
+
+    runPipelineIngress(channelDm);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(4, pipelineRouting->ackCalls, "PKI_UNKNOWN_PUBKEY must not suppress NO_CHANNEL");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+}
+
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
 // can't tell a signer from an impersonator replaying its (public) key. Only the write is refused.
 void test_N5_unsigned_unicast_nodeinfo_from_signer_does_not_change_name(void)
@@ -3419,6 +3517,8 @@ void setup()
     RUN_TEST(test_C32_unknown_channel_dm_is_answered_with_no_channel);
     RUN_TEST(test_C33_undecodable_channel_dm_is_answered_with_no_channel);
     RUN_TEST(test_C34_licensed_node_does_not_answer_pki_shaped_frame);
+    RUN_TEST(test_C35_failed_answer_queue_does_not_burn_the_dedup);
+    RUN_TEST(test_C36_no_channel_and_pki_unknown_do_not_suppress_each_other);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

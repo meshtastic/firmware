@@ -250,10 +250,11 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /**
      * Send an ack or a nak packet back towards whoever sent idFrom
      */
-    void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
+    /** @return true if the ack/nak was allocated and accepted for sending (queued or delivered locally). */
+    bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
                     bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
 
-    /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id). */
+    /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id, err). */
     void nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err);
 
   private:
@@ -296,11 +297,14 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     OpaqueUplink opaqueUplinkSeen[opaqueUplinkCapacity] = {};
     uint8_t opaqueUplinkNext = 0;
 
-    /// (from, id) of the undecodable frames the gate answered, so that a later copy of one is not answered again.
-    /// The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop that copy.
+    /// (from, id, err) of the undecodable frames the gate answered, so that a later copy of one is not answered
+    /// again. The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop
+    /// that copy. The error is part of the key: a NO_CHANNEL answer must not suppress the PKI_UNKNOWN_PUBKEY
+    /// answer (the sender's key-recovery signal) for the same frame, or the other way round.
     struct UndecodableAnswer {
         NodeNum from;
         PacketId id;
+        meshtastic_Routing_Error err;
     };
     static constexpr uint8_t undecodableAnswerCapacity = 8;
     UndecodableAnswer undecodableAnswered[undecodableAnswerCapacity] = {};

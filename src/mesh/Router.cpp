@@ -465,26 +465,29 @@ meshtastic_Routing_Error Router::refusalFor(NodeNum from, PacketId id) const
 /**
  * Send an ack or a nak packet back towards whoever sent idFrom
  */
-void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
+bool Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
                         bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
 {
-    routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+    return routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
 }
 
 void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err)
 {
     for (const auto &answered : undecodableAnswered) {
-        if (answered.from == p->from && answered.id == p->id)
-            return; // a later copy of a frame already answered
+        if (answered.from == p->from && answered.id == p->id && answered.err == err)
+            return; // a later copy of a frame already answered this way
     }
-    undecodableAnswered[undecodableAnswerNext] = {p->from, p->id};
-    undecodableAnswerNext = (undecodableAnswerNext + 1) % undecodableAnswerCapacity;
 
     if (err == meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY)
         LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
     else
         LOG_INFO("Undecodable packet from 0x%08x, send NO_CHANNEL", p->from);
-    sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p));
+    // Record the answer only once it is actually queued: a pool-empty, duty-cycle or queue-full
+    // failure must not burn the dedup slot, or the sender's retransmission is never answered.
+    if (!sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p)))
+        return;
+    undecodableAnswered[undecodableAnswerNext] = {p->from, p->id, err};
+    undecodableAnswerNext = (undecodableAnswerNext + 1) % undecodableAnswerCapacity;
 }
 
 void Router::abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p)

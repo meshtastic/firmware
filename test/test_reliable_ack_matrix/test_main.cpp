@@ -198,7 +198,7 @@ class MockRoutingModule : public RoutingModule
         float rxSnr;
     };
 
-    void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
+    bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
                     bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
     {
         ackNaks.emplace_back(err, to, idFrom, chIndex, hopLimit, ackWantsAck);
@@ -207,6 +207,7 @@ class MockRoutingModule : public RoutingModule
                 {true, relaySource->relay_node, relaySource->has_rx_rssi, relaySource->rx_rssi, relaySource->rx_snr});
         else
             relaySources.push_back({false, NO_RELAY_NODE, false, 0, 0.0f});
+        return true;
     }
 
     std::list<std::tuple<meshtastic_Routing_Error, NodeNum, PacketId, ChannelIndex, uint8_t, bool>> ackNaks;
@@ -219,12 +220,13 @@ class MockRoutingModule : public RoutingModule
 class LoopbackRoutingModule : public MockRoutingModule
 {
   public:
-    void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
+    bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
                     bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
     {
         MockRoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
         if (loopback)
-            RoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+            return RoutingModule::sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+        return true;
     }
 
     bool loopback = false;
