@@ -36,5 +36,5 @@ int logWithWarnCoded();
 int logWithErrorCoded();
 int logWithAllCoded();
 int logWithAllCodedButMuted();
-void logFromTextOnlyFile();
+bool logWithNoFlagsDefined(); // false when the build defines the flags, so no file is without them
 void logSharedFromAnotherFile();

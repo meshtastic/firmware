@@ -142,15 +142,31 @@ template <bool Literal, char Level, Text F> __attribute__((always_inline)) inlin
         return fmt;
 }
 
+/// Calls port.log(). -Wformat-security reports a coded format with no values; the macro's dead branch checks the literal.
+template <class Port, class... Args>
+__attribute__((always_inline)) inline void forward(Port &port, const char *level, const char *format, Args... args)
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-security"
+    port.log(level, format, args...);
+#pragma GCC diagnostic pop
+}
+
 } // namespace logcode
 
-// Only a string literal stringizes to something starting with a quote; __builtin_constant_p keeps the rest compiling.
+// Only a literal is coded: spelled with a leading quote and a constant ("..." + n at run time is not).
 #define LOG_CODE_FORMAT(letter, fmt)                                                                                             \
-    logcode::pick<(#fmt[0] == '"'), letter, logcode::Text<sizeof(#fmt)>(__builtin_constant_p(fmt) ? (fmt) : "")>(fmt)
+    logcode::pick<(#fmt[0] == '"') && __builtin_constant_p(fmt), letter,                                                         \
+                  logcode::Text<sizeof(#fmt)>(__builtin_constant_p(fmt) ? (fmt) : "")>(fmt)
 
-// Logs through DEBUG_PORT with a coded format. The branch never taken is there for the compiler's format check.
+// Logs through DEBUG_PORT with a coded format. The "if (false)" call is there for the compiler's format check, which
+// GCC skips in the unused arm of "?:".
 #define LOG_CODED(...) LOG_CODED_(__VA_ARGS__)
 #define LOG_CODED_(level, letter, fmt, ...)                                                                                      \
-    (false ? DEBUG_PORT.log(level, fmt, ##__VA_ARGS__) : DEBUG_PORT.log(level, LOG_CODE_FORMAT(letter, fmt), ##__VA_ARGS__))
+    __extension__({                                                                                                              \
+        if (false)                                                                                                               \
+            DEBUG_PORT.log(level, fmt, ##__VA_ARGS__);                                                                           \
+        logcode::forward(DEBUG_PORT, level, LOG_CODE_FORMAT(letter, fmt), ##__VA_ARGS__);                                        \
+    })
 
 #endif

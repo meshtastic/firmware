@@ -7,11 +7,13 @@
  * strings below were worked out by bin/log_codes.py, not by the header. Each level has its own flag, a
  * default build must pass the text through untouched, and DEBUG_MUTE must still win.
  *
- * The regressions guarded: a flag coding a level it does not name; arguments evaluated twice (the macro
- * names them twice, once only to check the format); a call with a run-time format failing to compile or
- * being coded; a "[Tag] " lost from the front of a line; and one message stored once per call site.
+ * The regressions guarded: a flag coding a level it does not name, or a default turned on; arguments
+ * evaluated twice (the macro names them twice, once only to check the format); a call with a run-time format
+ * failing to compile or being coded; a literal plus a run-time offset coded as an empty message; a "[Tag] "
+ * lost from the front of a line; and one message stored once per call site.
  *
- * The flags are read when a file includes DebugConfiguration.h, so each flag set has its own file.
+ * The flags are read when a file includes DebugConfiguration.h, so each flag set has its own file, and
+ * unflagged.cpp sets none.
  */
 #undef MESHTASTIC_LOG_CODE_DEBUG
 #undef MESHTASTIC_LOG_CODE_INFO
@@ -101,6 +103,16 @@ void test_all_flags_leave_crit_and_trace_as_text()
     expectLevels(logWithAllCoded, true, true, true, true);
 }
 
+void test_a_file_that_sets_no_flags_logs_text()
+{
+    if (!logWithNoFlagsDefined())
+        TEST_IGNORE_MESSAGE("this build sets the log code flags for every file");
+    const char *const expected[] = {"debug %d", "info %d", "warn %d", "error %d"};
+    TEST_ASSERT_EQUAL_size_t(4, logCapture.lines.size());
+    for (int i = 0; i < 4; i++)
+        TEST_ASSERT_EQUAL_STRING(expected[i], logCapture.lines[i].format);
+}
+
 void test_debug_mute_wins_over_codes()
 {
     TEST_ASSERT_EQUAL_INT(0, logWithAllCodedButMuted());
@@ -155,16 +167,30 @@ void test_run_time_format_stays_text()
     TEST_ASSERT_EQUAL_PTR(variable, logCapture.lines[2].format);
 }
 
+// Both start with a quote or a bracket without being a literal the header may code.
+void test_literal_with_run_time_offset_stays_text()
+{
+    const size_t offset = logCapture.lines.size() + 5; // 5, but only known when it runs
+    LOG_INFO("skip %d left" + offset, 1);
+    LOG_INFO(("in parentheses %d"), 2);
+
+    TEST_ASSERT_EQUAL_STRING("%d left", logCapture.lines[0].format);
+    TEST_ASSERT_EQUAL_STRING("1 left", logCapture.lines[0].text.c_str());
+    TEST_ASSERT_EQUAL_STRING("in parentheses %d", logCapture.lines[1].format);
+}
+
+void test_literal_from_a_macro_is_coded()
+{
+#define MACRO_FORMAT "from a macro %d"
+    LOG_INFO(MACRO_FORMAT, 3);
+#undef MACRO_FORMAT
+    TEST_ASSERT_EQUAL_STRING("~SoqUJ0 %d", only().format);
+}
+
 void test_log_text_keeps_one_message()
 {
     LOG_INFO(LOG_TEXT("kept %d"), 1);
     TEST_ASSERT_EQUAL_STRING("kept %d", only().format);
-}
-
-void test_text_only_file_stays_text()
-{
-    logFromTextOnlyFile();
-    TEST_ASSERT_EQUAL_STRING("info %d", only().format);
 }
 
 void test_one_message_is_stored_once()
@@ -185,6 +211,7 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_no_flags_keeps_every_level_as_text);
+    RUN_TEST(test_a_file_that_sets_no_flags_logs_text);
     RUN_TEST(test_debug_flag_codes_debug_and_radio_debug_only);
     RUN_TEST(test_info_flag_codes_info_only);
     RUN_TEST(test_warn_flag_codes_warn_only);
@@ -197,8 +224,9 @@ void setup()
     RUN_TEST(test_percent_and_starred_specifiers);
     RUN_TEST(test_tag_stays_in_front_of_the_code);
     RUN_TEST(test_run_time_format_stays_text);
+    RUN_TEST(test_literal_with_run_time_offset_stays_text);
+    RUN_TEST(test_literal_from_a_macro_is_coded);
     RUN_TEST(test_log_text_keeps_one_message);
-    RUN_TEST(test_text_only_file_stays_text);
     RUN_TEST(test_one_message_is_stored_once);
     exit(UNITY_END());
 }

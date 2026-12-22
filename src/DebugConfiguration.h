@@ -78,7 +78,7 @@ extern MemGet memGet;
 #endif
 
 // Set to 1 to log that level as short codes and save flash; bin/log_codes.py turns them back into text.
-// CRIT and TRACE stay text, as does a file that defines MESHTASTIC_LOG_TEXT_ONLY before its includes.
+// CRIT and TRACE stay text.
 #ifndef MESHTASTIC_LOG_CODE_DEBUG
 #define MESHTASTIC_LOG_CODE_DEBUG 0
 #endif
@@ -93,8 +93,7 @@ extern MemGet memGet;
 #endif
 // Keeps one message as text: LOG_WARN(LOG_TEXT("..."), value)
 #define LOG_TEXT(format) (format)
-#if !defined(MESHTASTIC_LOG_TEXT_ONLY) &&                                                                                        \
-    (MESHTASTIC_LOG_CODE_DEBUG || MESHTASTIC_LOG_CODE_INFO || MESHTASTIC_LOG_CODE_WARN || MESHTASTIC_LOG_CODE_ERROR)
+#if MESHTASTIC_LOG_CODE_DEBUG || MESHTASTIC_LOG_CODE_INFO || MESHTASTIC_LOG_CODE_WARN || MESHTASTIC_LOG_CODE_ERROR
 #include "LogCode.h" // defines LOG_CODED when the compiler has C++20
 #endif
 
