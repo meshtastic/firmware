@@ -5,7 +5,12 @@
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+#include "PacketPool.h"
+#endif
 #include "PositionPrecision.h"
+#include "RadioPathHook.h"
+#include "RadioPathService.h"
 #include "UptimeClock.h"
 #include "gps/RTC.h"
 
@@ -50,6 +55,27 @@ static_assert(MESHTASTIC_AEAD_OVERHEAD == CryptoEngine::AEAD_TAG_SIZE,
 // I think this is right, one packet for each of the three fifos + one packet being currently assembled for TX or RX
 // And every TX packet might have a retransmission packet or an ack alive at any moment
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+#ifdef ARCH_PORTDUINO
+#define MAX_PACKETS                                                                                                              \
+    (MAX_RX_TOPHONE + MAX_RX_FROMRADIO + 2 * MAX_TX_QUEUE +                                                                      \
+     2) // max number of packets which can be in flight (either queued from reception or queued for sending)
+static MemoryDynamic<meshtastic_MeshPacket> dynamicPool("pktpool(live)");
+Allocator<meshtastic_MeshPacket> &packetPool = dynamicPool;
+#elif defined(ARCH_STM32WL) || defined(BOARD_HAS_PSRAM)
+#define MAX_PACKETS                                                                                                              \
+    (MAX_RX_TOPHONE + MAX_RX_FROMRADIO + 2 * MAX_TX_QUEUE +                                                                      \
+     2) // max number of packets which can be in flight (either queued from reception or queued for sending)
+static MemoryDynamic<meshtastic_MeshPacket> dynamicPool("pktpool(live)");
+Allocator<meshtastic_MeshPacket> &packetPool = dynamicPool;
+#else
+#define MAX_PACKETS_STATIC                                                                                                       \
+    (MAX_RX_TOPHONE + MAX_RX_FROMRADIO + 2 * MAX_TX_QUEUE +                                                                      \
+     2) // max number of packets which can be in flight (either queued from reception or queued for sending)
+static MemoryPool<meshtastic_MeshPacket, MAX_PACKETS_STATIC> staticPool("pktpool(live)");
+Allocator<meshtastic_MeshPacket> &packetPool = staticPool;
+#endif
+#else
 #ifdef ARCH_PORTDUINO
 // Portduino (native) targets can use dynamic memory pools with runtime-configurable sizes
 #define MAX_PACKETS                                                                                                              \
@@ -57,8 +83,9 @@ static_assert(MESHTASTIC_AEAD_OVERHEAD == CryptoEngine::AEAD_TAG_SIZE,
      2) // max number of packets which can be in flight (either queued from reception or queued for sending)
 
 // Live in-flight packet bytes are tracked under "pktpool(live)" in the MemAudit breakdown
-static MemoryDynamic<meshtastic_MeshPacket> dynamicPool("pktpool(live)");
-Allocator<meshtastic_MeshPacket> &packetPool = dynamicPool;
+static MemoryDynamic<PacketEnvelope> dynamicPool("pktpool(live)");
+static PacketAllocator packetAllocator(dynamicPool);
+Allocator<meshtastic_MeshPacket> &packetPool = packetAllocator;
 #elif defined(ARCH_STM32WL) || defined(BOARD_HAS_PSRAM)
 // On STM32 and boards with PSRAM, there isn't enough heap left over for the rest of the firmware if we allocate this statically.
 // For now, make it dynamic again.
@@ -67,8 +94,9 @@ Allocator<meshtastic_MeshPacket> &packetPool = dynamicPool;
      2) // max number of packets which can be in flight (either queued from reception or queued for sending)
 
 // Live in-flight packet bytes are tracked under "pktpool(live)" in the MemAudit breakdown
-static MemoryDynamic<meshtastic_MeshPacket> dynamicPool("pktpool(live)");
-Allocator<meshtastic_MeshPacket> &packetPool = dynamicPool;
+static MemoryDynamic<PacketEnvelope> dynamicPool("pktpool(live)");
+static PacketAllocator packetAllocator(dynamicPool);
+Allocator<meshtastic_MeshPacket> &packetPool = packetAllocator;
 #else
 // Embedded targets use static memory pools with compile-time constants
 #define MAX_PACKETS_STATIC                                                                                                       \
@@ -76,8 +104,10 @@ Allocator<meshtastic_MeshPacket> &packetPool = dynamicPool;
      2) // max number of packets which can be in flight (either queued from reception or queued for sending)
 
 // Static pool RAM is BSS, not heap; "pktpool(live)" still shows in-flight packet bytes
-static MemoryPool<meshtastic_MeshPacket, MAX_PACKETS_STATIC> staticPool("pktpool(live)");
-Allocator<meshtastic_MeshPacket> &packetPool = staticPool;
+static MemoryPool<PacketEnvelope, MAX_PACKETS_STATIC> staticPool("pktpool(live)");
+static PacketAllocator packetAllocator(staticPool);
+Allocator<meshtastic_MeshPacket> &packetPool = packetAllocator;
+#endif
 #endif
 
 static uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1] __attribute__((__aligned__));

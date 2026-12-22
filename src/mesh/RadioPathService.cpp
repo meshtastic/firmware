@@ -1,0 +1,702 @@
+#include "configuration.h"
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+#include "BeaconTargetResolver.h"
+#include "Channels.h"
+#include "DisplayFormatters.h"
+#include "MeshTypes.h"
+#include "NodeDB.h"
+#include "RadioInterface.h"
+#include "RadioPathService.h"
+#include "Router.h"
+#include "Throttle.h"
+#include "UptimeClock.h"
+#include "concurrency/LockGuard.h"
+#include "configuration.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <pb_encode.h>
+
+RadioPathService radioPathService;
+
+void RadioPathService::reset()
+{
+    {
+        concurrency::LockGuard guard(&lock);
+        for (auto &entry : entries)
+            entry = Entry{};
+        pathCount = 0;
+        for (auto &ref : beaconTargets)
+            ref = PathRef{};
+        for (auto &lead : leadChannels)
+            lead = RADIO_PATH_CHANNEL_INVALID;
+        appliedBeacon = BeaconSnapshot{};
+        appliedBeaconValid = false;
+        receivePlacedMask = 0;
+        singlePathCache.store(true, std::memory_order_relaxed);
+        // Serials stay monotonic across reset so an old reference cannot alias a fresh path.
+    }
+    channels.clearPathTable();
+}
+
+RadioPathService::Entry *RadioPathService::findLocked(PathRef ref)
+{
+    if (!ref.valid() || ref.id >= MAX_RADIO_PATHS)
+        return nullptr;
+    Entry &entry = entries[ref.id];
+    if (!entry.valid || entry.generation != ref.generation)
+        return nullptr;
+    return &entry;
+}
+
+const RadioPathService::Entry *RadioPathService::findLocked(PathRef ref) const
+{
+    if (!ref.valid() || ref.id >= MAX_RADIO_PATHS)
+        return nullptr;
+    const Entry &entry = entries[ref.id];
+    if (!entry.valid || entry.generation != ref.generation)
+        return nullptr;
+    return &entry;
+}
+
+bool RadioPathService::retainLocked(PathRef ref)
+{
+    Entry *entry = findLocked(ref);
+    if (!entry || entry->refs == UINT16_MAX)
+        return false;
+    entry->refs++;
+    return true;
+}
+
+bool RadioPathService::releaseLocked(PathRef ref)
+{
+    Entry *entry = findLocked(ref);
+    if (!entry || entry->refs == 0)
+        return false;
+    entry->refs--;
+    return true;
+}
+
+bool RadioPathService::isPinnedLocked() const
+{
+    for (const auto &entry : entries)
+        if (entry.valid && entry.refs)
+            return true;
+    return false;
+}
+
+void RadioPathService::updateSinglePathCacheLocked()
+{
+    uint8_t selectable = 0;
+    for (uint8_t i = 0; i < pathCount; i++) {
+        bool canReceive = entries[i].role != RadioPathRole::BeaconTarget;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX)
+        canReceive = canReceive || (receivePlacedMask & (uint8_t)(1u << i));
+#endif
+        if (entries[i].valid && canReceive)
+            selectable++;
+    }
+    singlePathCache.store(selectable <= 1, std::memory_order_relaxed);
+}
+
+bool RadioPathService::publish(const RadioPath *paths, uint8_t count)
+{
+    if (!paths || count > MAX_RADIO_PATHS)
+        return false;
+    concurrency::LockGuard guard(&lock);
+    if (isPinnedLocked() || commitSerial == UINT32_MAX)
+        return false;
+    commitSerial++;
+    for (auto &entry : entries)
+        entry = Entry{};
+    for (uint8_t i = 0; i < count; i++) {
+        entries[i].path = paths[i];
+        entries[i].generation = commitSerial;
+        entries[i].valid = true;
+        entries[i].role = i == 0 ? RadioPathRole::Intended : RadioPathRole::Derived;
+    }
+    pathCount = count;
+    receivePlacedMask = 0;
+    updateSinglePathCacheLocked();
+    return true;
+}
+
+void RadioPathService::captureBeaconSnapshot()
+{
+    BeaconSnapshot snap;
+    const bool enabled = moduleConfig.has_mesh_beacon;
+    snap.enabled = enabled;
+    if (enabled) {
+        snap.count = moduleConfig.mesh_beacon.broadcast_targets_count > 4 ? 4 : moduleConfig.mesh_beacon.broadcast_targets_count;
+        for (uint8_t i = 0; i < snap.count; i++) {
+            const auto &bt = moduleConfig.mesh_beacon.broadcast_targets[i];
+            snap.targets[i].has_preset = bt.has_preset;
+            snap.targets[i].preset = bt.preset;
+            snap.targets[i].region = bt.region;
+            snap.targets[i].has_channel_index = bt.has_channel_index;
+            snap.targets[i].channel_index = bt.channel_index;
+            snap.targets[i].has_frequency_slot = bt.has_frequency_slot;
+            snap.targets[i].frequency_slot = bt.frequency_slot;
+        }
+    }
+    appliedBeacon = snap;
+    appliedBeaconValid = true;
+}
+
+bool RadioPathService::beaconPathsChanged() const
+{
+    concurrency::LockGuard guard(&lock);
+    if (!appliedBeaconValid)
+        return true;
+    const bool enabled = moduleConfig.has_mesh_beacon;
+    if (appliedBeacon.enabled != enabled)
+        return true;
+    if (!enabled)
+        return false;
+    const uint8_t count =
+        moduleConfig.mesh_beacon.broadcast_targets_count > 4 ? 4 : moduleConfig.mesh_beacon.broadcast_targets_count;
+    if (appliedBeacon.count != count)
+        return true;
+    for (uint8_t i = 0; i < count; i++) {
+        const auto &bt = moduleConfig.mesh_beacon.broadcast_targets[i];
+        const auto &old = appliedBeacon.targets[i];
+        if (old.has_preset != bt.has_preset || old.preset != bt.preset || old.region != bt.region ||
+            old.has_channel_index != bt.has_channel_index || old.channel_index != bt.channel_index ||
+            old.has_frequency_slot != bt.has_frequency_slot || old.frequency_slot != bt.frequency_slot)
+            return true;
+    }
+    return false;
+}
+
+uint32_t RadioPathService::generation() const
+{
+    concurrency::LockGuard guard(&lock);
+    return commitSerial;
+}
+
+uint32_t RadioPathService::channelRevision() const
+{
+    concurrency::LockGuard guard(&lock);
+    return commitSerial;
+}
+
+uint8_t RadioPathService::publishedPathCount() const
+{
+    concurrency::LockGuard guard(&lock);
+    return pathCount;
+}
+
+bool RadioPathService::singlePath() const
+{
+    return singlePathCache.load(std::memory_order_relaxed);
+}
+
+void RadioPathService::setCommitSerialForTest(uint32_t serial)
+{
+    concurrency::LockGuard guard(&lock);
+    commitSerial = serial;
+}
+
+PathRef RadioPathService::refFor(uint8_t id) const
+{
+    concurrency::LockGuard guard(&lock);
+    if (id >= MAX_RADIO_PATHS || !entries[id].valid)
+        return PathRef{};
+    return PathRef{entries[id].generation, id};
+}
+
+static bool sameBeaconPhy(const RadioPath &a, const RadioPath &b)
+{
+    return a.region == b.region && a.slot == b.slot && a.preset == b.preset && a.usePreset == b.usePreset &&
+           a.spreadFactor == b.spreadFactor && a.codingRate == b.codingRate && a.syncWord == b.syncWord &&
+           a.preambleLength == b.preambleLength && a.flags == b.flags && std::fabs(a.frequencyMHz - b.frequencyMHz) < 1e-4f &&
+           std::fabs(a.bandwidthKHz - b.bandwidthKHz) < 1e-4f && a.power == b.power;
+}
+
+bool RadioPathService::rebuildFromSettings()
+{
+    RadioPathResolveOptions options;
+    options.licensed = devicestate.owner.is_licensed;
+#ifdef REGULATORY_LORA_REGIONCODE
+    options.regulatoryPin = REGULATORY_LORA_REGIONCODE;
+#endif
+
+    RadioPath paths[MAX_RADIO_PATHS];
+    uint8_t count = 0;
+    uint8_t targetIds[4] = {RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID};
+    uint8_t pathChannels[MAX_RADIO_PATHS] = {};
+    pathChannels[0] = channels.getNumChannels() ? channels.getPrimaryIndex() : 0;
+    uint8_t channelMasks[MAX_NUM_CHANNELS] = {};
+    int8_t parentIds[MAX_RADIO_PATHS];
+    for (auto &parent : parentIds)
+        parent = -1;
+
+    const char *rawLead = channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
+    RadioPathResolution res;
+    if (!resolveRadioPath(config.lora, rawLead, options, true, res)) {
+        LOG_WARN("Radio paths: no home path");
+        return false;
+    }
+    paths[count++] = res.path;
+    const RadioPath homePath = res.path;
+    for (uint8_t ch = 0; ch < channels.getNumChannels() && ch < MAX_NUM_CHANNELS; ch++) {
+        const meshtastic_Channel &c = channels.getByIndex((ChannelIndex)ch);
+        if (c.has_settings && c.role != meshtastic_Channel_Role_DISABLED)
+            channelMasks[ch] |= 1u; // every enabled configured channel defaults to the home path
+    }
+
+    const RegionInfo *homeRegion = getRegion(homePath.region);
+    const uint32_t homeSlot = radioPathResolveFrequencySlot(config.lora, rawLead, homeRegion);
+
+    if (moduleConfig.has_mesh_beacon) {
+        const auto &bcfg = moduleConfig.mesh_beacon;
+        const uint8_t targetCount = bcfg.broadcast_targets_count > 4 ? 4 : bcfg.broadcast_targets_count;
+        if (targetCount == 0)
+            targetIds[0] = 0; // empty target list beacons on the running home path
+        for (uint8_t ti = 0; ti < targetCount; ti++) {
+            const auto &bt = bcfg.broadcast_targets[ti];
+            const BeaconTargetResolution resolved = resolveBeaconTarget(config.lora, channels, homeSlot, &bt);
+            if (resolved.skip != BeaconTargetSkip::None)
+                continue;
+            const BeaconTarget &tgt = resolved.target;
+            if (tgt.homeRadio && tgt.slot == homeSlot) {
+                // Same running radio and slot: use path 0, which carries the running frequency (including override).
+                targetIds[ti] = 0;
+                channelMasks[tgt.channelIndex] |= 1u;
+                continue;
+            }
+            meshtastic_Config_LoRaConfig probe = config.lora;
+            probe.use_preset = tgt.usePreset;
+            probe.modem_preset = tgt.preset;
+            probe.region = tgt.region;
+            probe.override_frequency = 0;
+            probe.channel_num = tgt.channelNum;
+            if (!resolveRadioPath(probe, tgt.channelName, options, true, res))
+                continue;
+            uint8_t existing = RADIO_PATH_INVALID_ID;
+            for (uint8_t i = 0; i < count; i++)
+                if (sameBeaconPhy(paths[i], res.path)) {
+                    existing = i;
+                    break;
+                }
+            if (existing != RADIO_PATH_INVALID_ID) {
+                targetIds[ti] = existing;
+                channelMasks[tgt.channelIndex] |= (uint8_t)(1u << existing);
+                continue;
+            }
+            if (count >= MAX_RADIO_PATHS)
+                break;
+            targetIds[ti] = count;
+            pathChannels[count] = tgt.channelIndex;
+            channelMasks[tgt.channelIndex] |= (uint8_t)(1u << count);
+            paths[count++] = res.path;
+        }
+    }
+
+    // Automatic sidebands do not inherit parent masks. A channel explicitly named for the preset
+    // matching a sideband's bandwidth/SF and frequency belongs to that sideband only; blank/ordinary
+    // named channels stay on path 0.
+    radioPathAssignSidebandChannels(paths, parentIds, count, channelMasks, pathChannels, channels);
+
+    if (!publish(paths, count)) {
+        LOG_WARN("Path rebuild deferred: busy");
+        return false;
+    }
+    const uint32_t revision = channelRevision();
+    channels.applyPathTable(paths, count, channelMasks, revision);
+    {
+        concurrency::LockGuard guard(&lock);
+        for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++)
+            leadChannels[i] = i < count ? pathChannels[i] : RADIO_PATH_CHANNEL_INVALID;
+        for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++) {
+            if (i >= count) {
+                entries[i].role = RadioPathRole::BeaconTarget;
+                continue;
+            }
+            entries[i].role =
+                i == 0 ? RadioPathRole::Intended : (parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
+        }
+        for (uint8_t i = 0; i < 4; i++)
+            beaconTargets[i] =
+                targetIds[i] == RADIO_PATH_INVALID_ID ? PathRef{} : PathRef{entries[targetIds[i]].generation, targetIds[i]};
+        updateSinglePathCacheLocked();
+        captureBeaconSnapshot();
+    }
+    return true;
+}
+
+void RadioPathService::noteReceivePlacedPaths(const PathRef *refs, uint8_t count)
+{
+    concurrency::LockGuard guard(&lock);
+    receivePlacedMask = 0;
+    if (refs)
+        for (uint8_t i = 0; i < count && i < MAX_RADIO_PATHS; i++) {
+            const Entry *entry = refs[i].valid() && refs[i].id < MAX_RADIO_PATHS ? findLocked(refs[i]) : nullptr;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
+            if (entry && entry->role == RadioPathRole::BeaconTarget)
+                continue;
+#endif
+            if (entry)
+                receivePlacedMask |= (uint8_t)(1u << refs[i].id);
+        }
+    updateSinglePathCacheLocked();
+}
+
+PathRef RadioPathService::beaconPathForTarget(uint8_t targetIndex) const
+{
+    concurrency::LockGuard guard(&lock);
+    if (targetIndex >= 4)
+        return PathRef{};
+    return beaconTargets[targetIndex];
+}
+
+bool RadioPathService::resolve(PathRef ref, RadioPath &out) const
+{
+    concurrency::LockGuard guard(&lock);
+    const Entry *entry = findLocked(ref);
+    if (!entry)
+        return false;
+    out = entry->path;
+    return true;
+}
+
+bool RadioPathService::isLive(PathRef ref) const
+{
+    concurrency::LockGuard guard(&lock);
+    return findLocked(ref) != nullptr;
+}
+
+uint8_t RadioPathService::leadChannelForPath(PathRef ref) const
+{
+    concurrency::LockGuard guard(&lock);
+    const Entry *entry = findLocked(ref);
+    if (!entry || ref.id >= pathCount)
+        return RADIO_PATH_CHANNEL_INVALID;
+    return leadChannels[ref.id];
+}
+
+uint8_t RadioPathService::copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const
+{
+    if (!paths || !refs || maxCount == 0)
+        return 0;
+    concurrency::LockGuard guard(&lock);
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < pathCount && i < maxCount && i < MAX_RADIO_PATHS; i++) {
+        if (!entries[i].valid)
+            continue;
+        paths[n] = entries[i].path;
+        refs[n] = PathRef{entries[i].generation, i};
+        n++;
+    }
+    return n;
+}
+
+PathRef RadioPathService::intendedPath() const
+{
+    return refFor(0);
+}
+
+uint8_t RadioPathService::packetPathRank(const meshtastic_MeshPacket &p) const
+{
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    if (lookup != PacketContextLookup::Present || !ctx.path.valid() || !isLive(ctx.path))
+        return 1; // no path, unknown or stale: default rank, behind the live intended path
+    return ctx.path.id == 0 ? 0 : 1;
+}
+
+bool RadioPathService::retainPath(PathRef ref)
+{
+    return retain(ref);
+}
+
+void RadioPathService::releasePath(PathRef ref)
+{
+    release(ref);
+}
+
+uint32_t RadioPathService::rxAirtimeMs(const RxContext &rx, uint32_t totalPacketLen, uint8_t rxCR, bool hasCRC,
+                                       bool headerInfoValid) const
+{
+    if (!rxContextIsValid(rx) || singlePath())
+        return 0;
+    RadioPath path;
+    if (!resolve(rx.path, path))
+        return 0;
+    if (headerInfoValid && rxCR >= 1 && rxCR <= 7) {
+        uint8_t cr = rxCR;
+        if (cr < 5)
+            cr += 4;
+        else if (cr == 7)
+            cr = 8;
+        path.codingRate = cr;
+        if (hasCRC)
+            path.flags |= RADIO_PATH_FLAG_CRC;
+        else
+            path.flags &= ~RADIO_PATH_FLAG_CRC;
+    }
+    return radioPathTimeOnAirMsec(path, totalPacketLen);
+}
+
+PathRef RadioPathService::pathOfPacket(const meshtastic_MeshPacket &p) const
+{
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("Refuse path lookup: non-pool packet");
+        return PathRef{};
+    }
+    if (singlePath() || lookup == PacketContextLookup::NoContext)
+        return PathRef{};
+    if (ctx.path.valid() && isLive(ctx.path))
+        return ctx.path;
+    return PathRef{};
+}
+
+RadioPathRole RadioPathService::pathRole(PathRef ref) const
+{
+    concurrency::LockGuard guard(&lock);
+    const Entry *entry = findLocked(ref);
+    return entry ? entry->role : RadioPathRole::BeaconTarget;
+}
+
+bool RadioPathService::pathReceives(PathRef ref) const
+{
+    if (!ref.valid() || ref.id >= MAX_RADIO_PATHS)
+        return false;
+    if (ref.id == 0)
+        return true; // the intended path is always the node's receive anchor
+    concurrency::LockGuard guard(&lock);
+    return findLocked(ref) && (receivePlacedMask & (uint8_t)(1u << ref.id));
+}
+
+uint8_t RadioPathService::intendedLeadChannel() const
+{
+    const PathRef home = intendedPath();
+    if (home.valid()) {
+        const uint8_t lead = leadChannelForPath(home);
+        if (lead != RADIO_PATH_CHANNEL_INVALID)
+            return lead;
+    }
+    return channels.getPrimaryIndex();
+}
+
+uint8_t RadioPathService::channelForPath(PathRef ref, uint8_t requested)
+{
+    bool valid = false;
+    uint8_t lead = RADIO_PATH_CHANNEL_INVALID;
+    {
+        concurrency::LockGuard guard(&lock);
+        valid = findLocked(ref) != nullptr;
+        if (valid && ref.id < pathCount)
+            lead = leadChannels[ref.id];
+    }
+    if (!valid)
+        return channels.getPrimaryIndex();
+    if (requested < channels.getNumChannels() && channels.channelOnPath(requested, ref))
+        return requested;
+    if (lead < channels.getNumChannels() && channels.channelOnPath(lead, ref))
+        return lead;
+    return RADIO_PATH_CHANNEL_INVALID;
+}
+
+bool RadioPathService::retain(PathRef ref)
+{
+    concurrency::LockGuard guard(&lock);
+    return retainLocked(ref);
+}
+
+bool RadioPathService::release(PathRef ref)
+{
+    concurrency::LockGuard guard(&lock);
+    return releaseLocked(ref);
+}
+
+bool RadioPathService::isPinned() const
+{
+    concurrency::LockGuard guard(&lock);
+    return isPinnedLocked();
+}
+
+bool RadioPathService::bindPacket(meshtastic_MeshPacket *p, PathRef path, uint8_t channelIndex, int16_t wireHashOverride,
+                                  uint8_t hopOverride, uint32_t expiryMs, PathRef fallbackPath)
+{
+    PacketContext before;
+    if (packetPool.lookupPacketContext(p, before) == PacketContextLookup::NotPool)
+        return false;
+    bool updated = false;
+    {
+        concurrency::LockGuard guard(&lock);
+        const Entry *entry = findLocked(path);
+        if (!entry || (entry->refs == UINT16_MAX && before.path != path))
+            return false;
+        const bool fallbackOk = findLocked(fallbackPath) != nullptr;
+        packetPool.updatePacketContext(p, [&](PacketContext &ctx) {
+            if (ctx.path != before.path || ctx.flags != before.flags)
+                return false;
+            if (ctx.path.valid())
+                releaseLocked(ctx.path);
+            if (!retainLocked(path))
+                return false;
+            ctx = PacketContext{};
+            ctx.path = path;
+            ctx.fallbackPath = fallbackOk ? fallbackPath : PathRef{};
+            ctx.expiryMs = expiryMs;
+            ctx.wireHashOverride = wireHashOverride;
+            ctx.hopOverride = hopOverride;
+            ctx.channelIndex = channelIndex;
+            ctx.flags = PACKET_CONTEXT_BOUND;
+            updated = true;
+            return true;
+        });
+    }
+    return updated;
+}
+
+bool RadioPathService::validatePacketContext(const PacketContext &ctx) const
+{
+    if (!ctx.path.valid())
+        return false;
+    {
+        concurrency::LockGuard guard(&lock);
+        if (!findLocked(ctx.path))
+            return false;
+    }
+    if (ctx.expiryMs && Throttle::deadlinePassedAt(Time::stampMillis(), ctx.expiryMs))
+        return false;
+    return true;
+}
+
+bool RadioPathService::validatePacketContext(const meshtastic_MeshPacket *p) const
+{
+    PacketContext ctx;
+    if (packetPool.lookupPacketContext(p, ctx) != PacketContextLookup::Present)
+        return false;
+    return validatePacketContext(ctx);
+}
+
+void RadioPathService::releasePacket(meshtastic_MeshPacket *p)
+{
+    concurrency::LockGuard guard(&lock);
+    packetPool.updatePacketContext(p, [&](PacketContext &ctx) {
+        if (ctx.path.valid())
+            releaseLocked(ctx.path);
+        ctx = PacketContext{};
+        return true;
+    });
+}
+
+bool RadioPathService::bindRxContext(meshtastic_MeshPacket *p, const RxContext &rx)
+{
+    PacketContext before;
+    if (packetPool.lookupPacketContext(p, before) == PacketContextLookup::NotPool)
+        return false;
+    bool updated = false;
+    {
+        concurrency::LockGuard guard(&lock);
+        if (!rxContextIsValid(rx))
+            return false;
+        const Entry *entry = findLocked(rx.path);
+        if (!entry || (entry->refs == UINT16_MAX && before.path != rx.path))
+            return false;
+        packetPool.updatePacketContext(p, [&](PacketContext &ctx) {
+            if (ctx.path != before.path || ctx.flags != before.flags)
+                return false;
+            if (ctx.path.valid())
+                releaseLocked(ctx.path);
+            if (!retainLocked(rx.path))
+                return false;
+            ctx = PacketContext{};
+            ctx.path = rx.path;
+            ctx.rxAirtimeMs = rx.airtimeMs;
+            ctx.rxRadio = rx.radio;
+            ctx.rxDetector = rx.detector;
+            ctx.rxFlags = rx.flags;
+            ctx.flags = PACKET_CONTEXT_RX_TAGGED;
+            updated = true;
+            return true;
+        });
+    }
+    return updated;
+}
+
+bool RadioPathService::bindUnknownRxCapture(meshtastic_MeshPacket *p, const RxContext &rx)
+{
+    PacketContext ignored;
+    if (packetPool.lookupPacketContext(p, ignored) == PacketContextLookup::NotPool)
+        return false;
+    if (!(rx.flags & RX_CONTEXT_PHYSICAL) || rxContextIsValid(rx))
+        return false;
+    concurrency::LockGuard guard(&lock);
+    bool updated = false;
+    packetPool.updatePacketContext(p, [&](PacketContext &ctx) {
+        if (ctx.path.valid())
+            releaseLocked(ctx.path);
+        ctx = PacketContext{};
+        ctx.rxAirtimeMs = rx.airtimeMs;
+        ctx.rxRadio = rx.radio;
+        ctx.rxDetector = rx.detector;
+        ctx.rxFlags = (uint8_t)(rx.flags & ~RX_CONTEXT_VALID);
+        ctx.flags = PACKET_CONTEXT_RX_UNKNOWN;
+        updated = true;
+        return true;
+    });
+    return updated;
+}
+
+bool RadioPathService::hasUnknownRxCapture(const meshtastic_MeshPacket *p) const
+{
+    PacketContext ctx;
+    if (packetPool.lookupPacketContext(p, ctx) != PacketContextLookup::Present)
+        return false;
+    return (ctx.flags & PACKET_CONTEXT_RX_UNKNOWN) != 0;
+}
+
+RxContext RadioPathService::rxContextFor(const meshtastic_MeshPacket *p) const
+{
+    PacketContext ctx;
+    if (packetPool.lookupPacketContext(p, ctx) != PacketContextLookup::Present)
+        return RxContext{};
+    if (!(ctx.flags & PACKET_CONTEXT_RX_TAGGED) || !ctx.path.valid() || !(ctx.rxFlags & RX_CONTEXT_VALID))
+        return RxContext{};
+    RxContext rx;
+    rx.path = ctx.path;
+    rx.airtimeMs = ctx.rxAirtimeMs;
+    rx.radio = ctx.rxRadio;
+    rx.detector = ctx.rxDetector;
+    rx.flags = ctx.rxFlags;
+    return rx;
+}
+
+bool RadioPathService::validateRxContext(const RxContext &rx) const
+{
+    if (!rxContextIsValid(rx))
+        return false;
+    concurrency::LockGuard guard(&lock);
+    return findLocked(rx.path) != nullptr;
+}
+
+bool RadioPathService::markRxAuthenticated(meshtastic_MeshPacket *p)
+{
+    bool updated = false;
+    packetPool.updatePacketContext(p, [&](PacketContext &ctx) {
+        if (!(ctx.flags & PACKET_CONTEXT_RX_TAGGED) || !ctx.path.valid() || !(ctx.rxFlags & RX_CONTEXT_VALID))
+            return false;
+        ctx.rxFlags |= RX_CONTEXT_AUTHENTICATED;
+        updated = true;
+        return true;
+    });
+    return updated;
+}
+
+void radioPathOnPacketFree(const PathRef &ref)
+{
+    radioPathService.release(ref);
+}
+
+bool radioPathOnPacketClone(const PathRef &ref)
+{
+    return radioPathService.retain(ref);
+}
+
+#endif

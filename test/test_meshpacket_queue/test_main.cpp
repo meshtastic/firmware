@@ -225,6 +225,29 @@ static void test_overdue_late_packet_evicted_before_lower_priority_normal_packet
     drain(q);
 }
 
+// Front reservation is atomic: a future tx_after holds the packet in the queue and reports the
+// remaining delay; once due the same call removes it, and an empty queue reports no wait.
+static void test_reserveFrontReady_checksDeadlineAndReservesAtomically(void)
+{
+    Time::setTestMillis(1000);
+    MeshPacketQueue q(2);
+
+    uint32_t waitMs = 123;
+    TEST_ASSERT_NULL(q.reserveFrontReady(1000, waitMs));
+    TEST_ASSERT_EQUAL_UINT32(0, waitMs);
+
+    meshtastic_MeshPacket *p = makePacket(0x9001, 1500);
+    TEST_ASSERT_TRUE(q.enqueue(p));
+    TEST_ASSERT_NULL_MESSAGE(q.reserveFrontReady(1000, waitMs), "a not-yet-due front must stay queued");
+    TEST_ASSERT_EQUAL_UINT32(500, waitMs);
+    TEST_ASSERT_EQUAL_PTR(p, q.getFront());
+
+    TEST_ASSERT_EQUAL_PTR_MESSAGE(p, q.reserveFrontReady(1500, waitMs), "a due front must be reserved");
+    TEST_ASSERT_EQUAL_UINT32(0, waitMs);
+    TEST_ASSERT_TRUE(q.empty());
+    packetPool.release(p);
+}
+
 void setup()
 {
     delay(10);
@@ -238,6 +261,7 @@ void setup()
     RUN_TEST(test_evicts_most_overdue_late_packet_even_when_back_packet_is_future);
     RUN_TEST(test_high_priority_packet_evicts_future_default_late_packet);
     RUN_TEST(test_overdue_late_packet_evicted_before_lower_priority_normal_packet);
+    RUN_TEST(test_reserveFrontReady_checksDeadlineAndReservesAtomically);
     exit(UNITY_END());
 }
 

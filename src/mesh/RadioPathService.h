@@ -1,0 +1,188 @@
+#pragma once
+
+#include "RadioPath.h"
+#include "RadioPathHook.h"
+#include "concurrency/Lock.h"
+#include <atomic>
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+#include "Channels.h"
+#endif
+
+constexpr uint8_t RADIO_PATH_CHANNEL_INVALID = 0xff;
+
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+/// Whole feature off: single-path stub; calls fold away so no sidecar/hook/listen-set code is emitted.
+class RadioPathService
+{
+  public:
+    void reset() {}
+    bool publish(const RadioPath *, uint8_t) { return true; }
+    bool rebuildFromSettings() { return true; }
+    PathRef beaconPathForTarget(uint8_t) const { return PathRef{}; }
+    uint8_t publishedPathCount() const { return 1; }
+    PathRef refFor(uint8_t id) const { return id == 0 ? PathRef{1, 0} : PathRef{}; }
+    bool resolve(PathRef, RadioPath &) const { return false; }
+    bool isLive(PathRef ref) const { return ref.valid(); }
+    bool singlePath() const { return true; }
+    void noteReceivePlacedPaths(const PathRef *, uint8_t) {}
+    uint8_t leadChannelForPath(PathRef ref) const
+    {
+        return ref.valid() && ref.id == 0 ? channels.getPrimaryIndex() : RADIO_PATH_CHANNEL_INVALID;
+    }
+    uint8_t intendedLeadChannel() const { return channels.getPrimaryIndex(); }
+    PathRef intendedPath() const { return PathRef{1, 0}; }
+    float activeDutyCycleLimit() const { return 100.0f; }
+    RadioPathRole pathRole(PathRef) const { return RadioPathRole::Intended; }
+    bool pathReceives(PathRef ref) const { return ref.valid() && ref.id == 0; }
+    uint32_t txPacketTimeMsec(RadioInterface &, const meshtastic_MeshPacket &) const { return 0; }
+    uint8_t copyPublishedPaths(RadioPath *, PathRef *, uint8_t) const { return 0; }
+    uint8_t channelForPath(PathRef, uint8_t requested) { return requested; }
+    bool prepareTx(RadioInterface &, meshtastic_MeshPacket &) { return true; }
+    void finishTx(RadioInterface &, meshtastic_MeshPacket &, TxOutcome) {}
+    float txDutyCycleLimit(const RadioInterface &, const meshtastic_MeshPacket &) const { return 100.0f; }
+    bool usesTargetPathDutyLimit(const meshtastic_MeshPacket &) const { return false; }
+    uint8_t packetPathRank(const meshtastic_MeshPacket &) const { return 0; }
+    bool selectTx(meshtastic_MeshPacket &, const TxIntent &) { return false; }
+    uint8_t channelForPacket(const meshtastic_MeshPacket &p) const { return p.channel; }
+    PathRef pathOfPacket(const meshtastic_MeshPacket &) const { return PathRef{}; }
+    bool retainPath(PathRef) { return false; }
+    void releasePath(PathRef) {}
+    RxContext captureRx(const RadioInterface &, const RxStatus &) const { return RxContext{}; }
+    uint32_t rxAirtimeMs(const RxContext &, uint32_t, uint8_t, bool, bool) const { return 0; }
+    bool retain(PathRef) { return false; }
+    bool release(PathRef) { return false; }
+    bool isPinned() const { return false; }
+    uint32_t generation() const { return 0; }
+    uint32_t channelRevision() const { return 0; }
+    bool beaconPathsChanged() const { return false; }
+    bool bindPacket(meshtastic_MeshPacket *, PathRef, uint8_t = RADIO_PATH_CHANNEL_INVALID, int16_t = -1, uint8_t = 0xff,
+                    uint32_t = 0, PathRef = PathRef{})
+    {
+        return true;
+    }
+    bool validatePacketContext(const meshtastic_MeshPacket *) const { return false; }
+    bool validatePacketContext(const PacketContext &) const { return false; }
+    void releasePacket(meshtastic_MeshPacket *) {}
+    bool bindRxContext(meshtastic_MeshPacket *, const RxContext &) { return false; }
+    bool bindUnknownRxCapture(meshtastic_MeshPacket *, const RxContext &) { return false; }
+    bool hasUnknownRxCapture(const meshtastic_MeshPacket *) const { return false; }
+    RxContext rxContextFor(const meshtastic_MeshPacket *) const { return RxContext{}; }
+    bool validateRxContext(const RxContext &) const { return false; }
+    bool markRxAuthenticated(meshtastic_MeshPacket *) { return false; }
+    void setCommitSerialForTest(uint32_t) {}
+};
+inline RadioPathService radioPathService;
+#else
+// Fixed RF generation table with one commit serial: stale references fail lookup by serial.
+class RadioPathService : public RadioPathHook
+{
+  public:
+    void reset();
+
+    // Publish a new table; rejects overflow or replacement while any generation reference is pinned.
+    bool publish(const RadioPath *paths, uint8_t count);
+
+    // Rebuild the local table from committed LoRa/channel/beacon settings (path 0 mesh, targets 1..4).
+    bool rebuildFromSettings();
+    PathRef beaconPathForTarget(uint8_t targetIndex) const;
+    uint8_t publishedPathCount() const;
+
+    PathRef refFor(uint8_t id) const;
+    bool resolve(PathRef ref, RadioPath &out) const;
+    bool isLive(PathRef ref) const;
+    /// Single-path fast path: hooks are inert with zero or one published path.
+    bool singlePath() const;
+    /// Report which paths the radio placed as receive detectors (affects effective single-path mode).
+    void noteReceivePlacedPaths(const PathRef *refs, uint8_t count);
+    uint8_t leadChannelForPath(PathRef ref) const;
+    uint8_t intendedLeadChannel() const;
+    /// Projection of the one configured intended mesh path.
+    PathRef intendedPath() const;
+    RadioPathRole pathRole(PathRef ref) const;
+    /// True when the path is receive-placed (intended path always receives; side paths need receivePlacedMask).
+    bool pathReceives(PathRef ref) const;
+    /// Snapshot published path entries and refs in id order; returns count copied.
+    uint8_t copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const;
+    uint8_t channelForPath(PathRef ref, uint8_t requested);
+
+    /// Queue rank: intended path 0, every other path 1; no/unknown/stale path uses 1.
+    uint8_t packetPathRank(const meshtastic_MeshPacket &p) const;
+    PathRef pathOfPacket(const meshtastic_MeshPacket &p) const override;
+    bool retainPath(PathRef ref) override;
+    void releasePath(PathRef ref) override;
+    uint32_t rxAirtimeMs(const RxContext &rx, uint32_t totalPacketLen, uint8_t rxCR, bool hasCRC,
+                         bool headerInfoValid) const override;
+
+    bool retain(PathRef ref);
+    bool release(PathRef ref);
+    bool isPinned() const;
+
+    uint32_t generation() const;
+    uint32_t channelRevision() const;
+    /// True when beacon target settings differ from the last successful path rebuild.
+    bool beaconPathsChanged() const;
+
+    bool bindPacket(meshtastic_MeshPacket *p, PathRef path, uint8_t channelIndex = RADIO_PATH_CHANNEL_INVALID,
+                    int16_t wireHashOverride = -1, uint8_t hopOverride = 0xff, uint32_t expiryMs = 0,
+                    PathRef fallbackPath = PathRef{});
+    bool validatePacketContext(const meshtastic_MeshPacket *p) const;
+    bool validatePacketContext(const PacketContext &ctx) const;
+    void releasePacket(meshtastic_MeshPacket *p);
+
+    bool bindRxContext(meshtastic_MeshPacket *p, const RxContext &rx);
+    bool bindUnknownRxCapture(meshtastic_MeshPacket *p, const RxContext &rx);
+    bool hasUnknownRxCapture(const meshtastic_MeshPacket *p) const;
+    RxContext rxContextFor(const meshtastic_MeshPacket *p) const;
+    bool validateRxContext(const RxContext &rx) const;
+    bool markRxAuthenticated(meshtastic_MeshPacket *p);
+
+    void setCommitSerialForTest(uint32_t serial);
+
+  private:
+    struct Entry {
+        RadioPath path;
+        uint32_t generation = 0;
+        uint16_t refs = 0;
+        bool valid = false;
+        RadioPathRole role = RadioPathRole::Intended;
+    };
+
+    mutable concurrency::Lock lock;
+    Entry entries[MAX_RADIO_PATHS];
+    uint32_t commitSerial = 0;
+    uint8_t receivePlacedMask = 0;
+    std::atomic<bool> singlePathCache{true};
+    uint8_t pathCount = 0;
+    PathRef beaconTargets[4];
+    uint8_t leadChannels[MAX_RADIO_PATHS] = {};
+    struct BeaconTargetSnapshot {
+        bool has_preset = false;
+        meshtastic_Config_LoRaConfig_ModemPreset preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+        meshtastic_Config_LoRaConfig_RegionCode region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+        bool has_channel_index = false;
+        uint32_t channel_index = 0;
+        bool has_frequency_slot = false;
+        uint32_t frequency_slot = 0;
+    };
+    struct BeaconSnapshot {
+        bool enabled = false;
+        uint8_t count = 0;
+        BeaconTargetSnapshot targets[4];
+    };
+    BeaconSnapshot appliedBeacon;
+    bool appliedBeaconValid = false;
+    const RadioInterface *txActiveIface = nullptr;
+    bool txSwitched = false;
+
+    Entry *findLocked(PathRef ref);
+    const Entry *findLocked(PathRef ref) const;
+    bool retainLocked(PathRef ref);
+    bool releaseLocked(PathRef ref);
+    bool isPinnedLocked() const;
+    void updateSinglePathCacheLocked();
+    void captureBeaconSnapshot();
+};
+
+#endif
+
+extern RadioPathService radioPathService;

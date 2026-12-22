@@ -3,12 +3,16 @@
 // and buildListenSet() in src/mesh/RadioListenSet.cpp.
 // Pins documented slot centres, regional limits, modulation and detector placement so
 // invalid candidates cannot be programmed.
+// RadioPathService::publish(), bindPacket() and PacketAllocator radio copies must
+// retain live generations and reject stale references without leaking ownership.
 #include "BeaconTargetResolver.h"
 #include "Channels.h"
 #include "DisplayFormatters.h"
+#include "MeshTypes.h"
 #include "NodeDB.h"
 #include "RadioListenSet.h"
 #include "RadioPath.h"
+#include "RadioPathService.h"
 #include "TestUtil.h"
 #include <algorithm>
 #include <cmath>
@@ -644,6 +648,98 @@ void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
     TEST_ASSERT_GREATER_OR_EQUAL_INT(5, countOmissionReason(plan, ListenOmissionReason::AutoSidebandsDisabled));
 }
 
+void test_radioPathService_boundedTableBusyCommitAndStaleRefs()
+{
+    radioPathService.reset();
+    RadioPath paths[MAX_RADIO_PATHS + 1];
+    for (uint8_t i = 0; i <= MAX_RADIO_PATHS; i++)
+        paths[i] = makePath(915.0f + i);
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.publish(paths, MAX_RADIO_PATHS + 1), "overflow must be rejected");
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, MAX_RADIO_PATHS));
+    const PathRef ref = radioPathService.refFor(0);
+    TEST_ASSERT_TRUE(ref.valid());
+    RadioPath snap;
+    TEST_ASSERT_TRUE(radioPathService.resolve(ref, snap));
+    TEST_ASSERT_TRUE(radioPathService.retain(ref));
+    TEST_ASSERT_TRUE(radioPathService.isPinned());
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.publish(paths, 1), "a pinned generation must block replacement");
+    TEST_ASSERT_TRUE(radioPathService.release(ref));
+    TEST_ASSERT_FALSE(radioPathService.isPinned());
+
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    const PathRef secondRef = radioPathService.refFor(0);
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.resolve(ref, snap), "stale generation must fail even with id reuse");
+    TEST_ASSERT_TRUE(radioPathService.resolve(secondRef, snap));
+    TEST_ASSERT_EQUAL_FLOAT(915.0f, snap.frequencyMHz);
+
+    const uint32_t savedSerial = radioPathService.generation();
+    radioPathService.setCommitSerialForTest(0xffffffffu);
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.publish(paths, 2), "generation wrap must not alias old references");
+    TEST_ASSERT_TRUE(radioPathService.resolve(secondRef, snap));
+    radioPathService.setCommitSerialForTest(savedSerial);
+}
+
+void test_packetAllocator_sidecarLifecycleAndClone()
+{
+    radioPathService.reset();
+    RadioPath path = makePath(915.0f);
+    TEST_ASSERT_TRUE(radioPathService.publish(&path, 1));
+    const PathRef ref = radioPathService.refFor(0);
+
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    PacketContext ctx;
+    TEST_ASSERT_EQUAL((int)PacketContextLookup::NoContext, (int)packetPool.lookupPacketContext(p, ctx));
+    TEST_ASSERT_FALSE(ctx.path.valid());
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(p, ref, 3, 0x42, 1, 0));
+    TEST_ASSERT_EQUAL((int)PacketContextLookup::Present, (int)packetPool.lookupPacketContext(p, ctx));
+    TEST_ASSERT_TRUE(radioPathService.validatePacketContext(p));
+    TEST_ASSERT_TRUE(radioPathService.isPinned());
+
+    meshtastic_MeshPacket *plainCopy = packetPool.allocCopy(*p);
+    TEST_ASSERT_NOT_NULL(plainCopy);
+    PacketContext plainCtx;
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(plainCopy, plainCtx));
+    TEST_ASSERT_FALSE_MESSAGE(plainCtx.path.valid(), "ordinary allocCopy must not copy path intent");
+    packetPool.release(plainCopy);
+
+    meshtastic_MeshPacket *radioCopy = packetPool.allocRadioCopy(*p);
+    TEST_ASSERT_NOT_NULL(radioCopy);
+    PacketContext radioCtx;
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(radioCopy, radioCtx));
+    TEST_ASSERT_TRUE(radioCtx.path == ref);
+    TEST_ASSERT_EQUAL_INT16(0x42, radioCtx.wireHashOverride);
+    TEST_ASSERT_EQUAL_UINT8(1, radioCtx.hopOverride);
+    TEST_ASSERT_TRUE(radioPathService.validatePacketContext(radioCopy));
+
+    packetPool.release(p);
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.isPinned(), "the explicit radio clone still pins its generation");
+    packetPool.release(radioCopy);
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.isPinned(), "both releases must drop their refs exactly once");
+
+    meshtastic_MeshPacket stack = meshtastic_MeshPacket_init_zero;
+    TEST_ASSERT_FALSE_MESSAGE(packetPool.owns(&stack),
+                              "a stack packet is not a pool packet; sidecar lookup is never called on it");
+}
+
+void test_radioPathService_generationInvalidatesBoundContext()
+{
+    radioPathService.reset();
+    RadioPath path = makePath(915.0f);
+    TEST_ASSERT_TRUE(radioPathService.publish(&path, 1));
+    const PathRef first = radioPathService.refFor(0);
+    RxContext oldRx;
+    oldRx.path = first;
+    oldRx.flags = RX_CONTEXT_VALID;
+    TEST_ASSERT_TRUE(radioPathService.validateRxContext(oldRx));
+    TEST_ASSERT_TRUE(radioPathService.publish(&path, 1));
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.validateRxContext(oldRx), "a new generation must invalidate old arrivals");
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.bindPacket(p, first), "stale generation must not bind new packets");
+    packetPool.release(p);
+    TEST_ASSERT_FALSE(radioPathService.isPinned());
+}
+
 #endif
 
 static void configureBeaconDedupFixture(uint8_t channelCount)
@@ -735,6 +831,9 @@ void setup()
     RUN_TEST(test_lr2021ListenSet_validatorBudgetAndPinPermissiveCases);
     RUN_TEST(test_lr2021ListenSet_builderSidebandPreference);
     RUN_TEST(test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds);
+    RUN_TEST(test_radioPathService_boundedTableBusyCommitAndStaleRefs);
+    RUN_TEST(test_packetAllocator_sidecarLifecycleAndClone);
+    RUN_TEST(test_radioPathService_generationInvalidatesBoundContext);
 #endif
     RUN_TEST(test_beaconTargetResolverReportsDistinctSkipReasons);
     exit(UNITY_END());

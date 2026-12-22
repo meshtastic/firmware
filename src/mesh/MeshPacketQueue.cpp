@@ -1,11 +1,14 @@
 #include "MeshPacketQueue.h"
 #include "NodeDB.h"
+#include "RadioPathService.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
+#include "concurrency/LockGuard.h"
 #include "configuration.h"
 #include <assert.h>
 
 #include <algorithm>
+#include <cstring>
 
 /// @return the priority of the specified packet
 inline uint32_t getPriority(const meshtastic_MeshPacket *p)
@@ -15,7 +18,7 @@ inline uint32_t getPriority(const meshtastic_MeshPacket *p)
 }
 
 /// @return "true" if "p1" is ordered before "p2"
-bool CompareMeshPacketFunc(const meshtastic_MeshPacket *p1, const meshtastic_MeshPacket *p2)
+bool CompareMeshPacketFunc(const meshtastic_MeshPacket *p1, uint8_t rank1, const meshtastic_MeshPacket *p2, uint8_t rank2)
 {
     assert(p1 && p2);
 
@@ -25,15 +28,31 @@ bool CompareMeshPacketFunc(const meshtastic_MeshPacket *p1, const meshtastic_Mes
     }
 
     auto p1p = getPriority(p1), p2p = getPriority(p2);
-    // If priorities differ, use that
-    // for equal priorities, prefer packets already on mesh.
-    return (p1p != p2p) ? (p1p > p2p) : (!isFromUs(p1) && isFromUs(p2));
+    if (p1p != p2p)
+        return p1p > p2p;
+    if (rank1 != rank2)
+        return rank1 < rank2;
+    // For equal priority and rank, prefer packets already on mesh.
+    return !isFromUs(p1) && isFromUs(p2);
+}
+
+static uint8_t packetPathRank(const meshtastic_MeshPacket *p)
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    (void)p;
+    return 0;
+#else
+    if (radioPathService.singlePath())
+        return 0;
+    return radioPathService.packetPathRank(*p);
+#endif
 }
 
 MeshPacketQueue::MeshPacketQueue(size_t _maxLen) : maxLen(_maxLen) {}
 
 bool MeshPacketQueue::empty()
 {
+    concurrency::LockGuard guard(&lock);
     return queue.empty();
 }
 
@@ -69,9 +88,16 @@ void fixPriority(meshtastic_MeshPacket *p)
 /** enqueue a packet, return false if full */
 bool MeshPacketQueue::enqueue(meshtastic_MeshPacket *p, bool *dropped)
 {
+    const uint8_t rank = packetPathRank(p);
+    concurrency::LockGuard guard(&lock);
+    return enqueueLocked(p, rank, dropped);
+}
+
+bool MeshPacketQueue::enqueueLocked(meshtastic_MeshPacket *p, uint8_t rank, bool *dropped)
+{
     // no space - try to replace a lower priority packet in the queue
     if (queue.size() >= maxLen) {
-        bool replaced = replaceLowerPriorityPacket(p);
+        bool replaced = replaceLowerPriorityPacketLocked(p, rank);
         if (!replaced) {
             LOG_WARN("TX queue is full, and there is no lower-priority packet available to evict in favour of 0x%08x", p->id);
         }
@@ -86,38 +112,107 @@ bool MeshPacketQueue::enqueue(meshtastic_MeshPacket *p, bool *dropped)
     }
 
     // Find the correct position using upper_bound to maintain a stable order
-    auto it = std::upper_bound(queue.begin(), queue.end(), p, CompareMeshPacketFunc);
-    queue.insert(it, p); // Insert packet at the found position
+    const QueueEntry incoming{p, rank};
+    auto it = std::upper_bound(queue.begin(), queue.end(), incoming, [](const QueueEntry &lhs, const QueueEntry &rhs) {
+        return CompareMeshPacketFunc(lhs.packet, lhs.pathRank, rhs.packet, rhs.pathRank);
+    });
+    queue.insert(it, incoming); // Insert packet at the found position
     return true;
 }
 
 meshtastic_MeshPacket *MeshPacketQueue::dequeue()
 {
-    if (empty()) {
+    concurrency::LockGuard guard(&lock);
+    if (queue.empty()) {
         return NULL;
     }
 
-    auto *p = queue.front();
+    auto *p = queue.front().packet;
     queue.erase(queue.begin()); // Remove the highest-priority packet
     return p;
 }
 
 meshtastic_MeshPacket *MeshPacketQueue::getFront()
 {
-    if (empty()) {
+    concurrency::LockGuard guard(&lock);
+    if (queue.empty()) {
         return NULL;
     }
 
-    auto *p = queue.front();
+    return queue.front().packet;
+}
+
+bool MeshPacketQueue::frontSnapshot(meshtastic_MeshPacket &out, PathRef *boundPath) const
+{
+    concurrency::LockGuard guard(&lock);
+    if (queue.empty())
+        return false;
+    out = *queue.front().packet;
+    if (boundPath) {
+        *boundPath = PathRef{};
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+        PacketContext ctx;
+        if (packetPool.lookupPacketContext(queue.front().packet, ctx) == PacketContextLookup::Present && ctx.path.valid())
+            *boundPath = ctx.path;
+#endif
+    }
+    return true;
+}
+
+bool MeshPacketQueue::frontIs(const meshtastic_MeshPacket *p) const
+{
+    concurrency::LockGuard guard(&lock);
+    return !queue.empty() && queue.front().packet == p;
+}
+
+static bool samePacketIdentity(const meshtastic_MeshPacket &a, const meshtastic_MeshPacket &b)
+{
+    meshtastic_MeshPacket ac = a;
+    meshtastic_MeshPacket bc = b;
+    ac.tx_after = 0;
+    bc.tx_after = 0;
+    return memcmp(&ac, &bc, sizeof(ac)) == 0;
+}
+
+bool MeshPacketQueue::updateFrontTxAfter(const meshtastic_MeshPacket &expected, uint32_t txAfter)
+{
+    concurrency::LockGuard guard(&lock);
+    if (queue.empty() || !samePacketIdentity(*queue.front().packet, expected))
+        return false;
+    queue.front().packet->tx_after = txAfter;
+    return true;
+}
+
+meshtastic_MeshPacket *MeshPacketQueue::reserveFrontReady(uint32_t now, uint32_t &waitMs)
+{
+    waitMs = 0;
+    concurrency::LockGuard guard(&lock);
+    if (queue.empty())
+        return nullptr;
+    meshtastic_MeshPacket *p = queue.front().packet;
+    if (p->tx_after && !Throttle::deadlinePassedAt(now, p->tx_after)) {
+        waitMs = p->tx_after - now;
+        return nullptr;
+    }
+    queue.erase(queue.begin());
     return p;
 }
 
-/** Get a packet from this queue. Returns a pointer to the packet, or NULL if not found. */
-meshtastic_MeshPacket *MeshPacketQueue::getPacketFromQueue(NodeNum from, PacketId id)
+static bool queuePacketMatchesPath(const meshtastic_MeshPacket *p, const PathRef *path)
 {
+    if (!path)
+        return true;
+    PacketContext ctx;
+    return packetPool.lookupPacketContext(p, ctx) == PacketContextLookup::Present && ctx.path.valid() && ctx.path == *path;
+}
+
+/** Get a packet from this queue. Returns a pointer to the packet, or NULL if not found. */
+meshtastic_MeshPacket *MeshPacketQueue::getPacketFromQueue(NodeNum from, PacketId id, const PathRef *path)
+{
+    concurrency::LockGuard guard(&lock);
     for (auto it = queue.begin(); it != queue.end(); it++) {
-        auto p = (*it);
-        if (getFrom(p) == from && p->id == id) {
+        auto p = it->packet;
+        if (getFrom(p) == from && p->id == id && queuePacketMatchesPath(p, path)) {
             return p;
         }
     }
@@ -127,12 +222,14 @@ meshtastic_MeshPacket *MeshPacketQueue::getPacketFromQueue(NodeNum from, PacketI
 
 /** Attempt to find and remove a packet from this queue.  Returns a pointer to the removed packet, or NULL if not found */
 meshtastic_MeshPacket *MeshPacketQueue::remove(NodeNum from, PacketId id, bool tx_normal, bool tx_late, uint8_t hop_limit_lt,
-                                               NodeNum addressed_to)
+                                               NodeNum addressed_to, const PathRef *path)
 {
+    concurrency::LockGuard guard(&lock);
     for (auto it = queue.begin(); it != queue.end(); it++) {
-        auto p = (*it);
+        auto p = it->packet;
         if (getFrom(p) == from && p->id == id && ((tx_normal && !p->tx_after) || (tx_late && p->tx_after)) &&
-            (!hop_limit_lt || p->hop_limit < hop_limit_lt) && (!addressed_to || p->to == addressed_to)) {
+            (!hop_limit_lt || p->hop_limit < hop_limit_lt) && (!addressed_to || p->to == addressed_to) &&
+            queuePacketMatchesPath(p, path)) {
             queue.erase(it);
             return p;
         }
@@ -142,23 +239,23 @@ meshtastic_MeshPacket *MeshPacketQueue::remove(NodeNum from, PacketId id, bool t
 }
 
 /* Attempt to find a packet from this queue. Return true if it was found. */
-bool MeshPacketQueue::find(const NodeNum from, const PacketId id)
+bool MeshPacketQueue::find(const NodeNum from, const PacketId id, const PathRef *path)
 {
-    return getPacketFromQueue(from, id) != NULL;
+    return getPacketFromQueue(from, id, path) != NULL;
 }
 
 /**
  * Attempt to find a lower-priority packet in the queue and replace it with the provided one.
  * @return True if the replacement succeeded, false otherwise
  */
-bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
+bool MeshPacketQueue::replaceLowerPriorityPacketLocked(meshtastic_MeshPacket *p, uint8_t pathRank)
 {
     if (queue.empty()) {
         return false; // No packets to replace
     }
 
     const uint32_t now = Time::getMillis();
-    auto *backPacket = queue.back();
+    auto *backPacket = queue.back().packet;
 
     // 1. First, scan the entire queue for the most-overdue eligible late packet (not just queue.back(),
     // which holds the most recently clamped lowest-priority late packet). Late packets have already
@@ -169,7 +266,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
     auto overdueIt = queue.end();
     uint32_t victimElapsed = 0;
     for (auto it = queue.begin(); it != queue.end(); ++it) {
-        auto *candidate = *it;
+        auto *candidate = it->packet;
         if (!candidate->tx_after || !Throttle::deadlinePassedAt(now, candidate->tx_after))
             continue;
         const uint32_t elapsed = now - candidate->tx_after;
@@ -181,7 +278,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
         }
     }
     if (overdueIt != queue.end()) {
-        auto *victim = *overdueIt;
+        auto *victim = overdueIt->packet;
         int32_t dt = -(int32_t)victimElapsed;
         if (p->tx_after) {
             LOG_WARN("Dropping late packet 0x%08x with TX delay %dms to make room in the TX queue for packet 0x%08x with "
@@ -194,7 +291,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
         }
         queue.erase(overdueIt);
         packetPool.release(victim);
-        enqueue(p);
+        enqueueLocked(p, pathRank);
         return true;
     }
 
@@ -205,7 +302,7 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
                  p->id);
         queue.pop_back();
         packetPool.release(backPacket);
-        enqueue(p);
+        enqueueLocked(p, pathRank);
         return true;
     }
 
@@ -214,21 +311,21 @@ bool MeshPacketQueue::replaceLowerPriorityPacket(meshtastic_MeshPacket *p)
         LOG_WARN("Dropping packet 0x%08x to make room in the TX queue for higher-priority packet 0x%08x", backPacket->id, p->id);
         queue.pop_back();
         packetPool.release(backPacket);
-        enqueue(p);
+        enqueueLocked(p, pathRank);
         return true;
     }
 
     if (backPacket->tx_after) {
         auto it = queue.end();
-        auto refPacket = *--it;
-        for (; refPacket->tx_after && it != queue.begin(); refPacket = *--it)
+        auto *refPacket = (--it)->packet;
+        for (; refPacket->tx_after && it != queue.begin(); refPacket = (--it)->packet)
             ;
         if (!refPacket->tx_after && refPacket->priority < p->priority) {
             LOG_WARN("Dropping non-late packet 0x%08x to make room in the TX queue for higher-priority packet 0x%08x",
                      refPacket->id, p->id);
             queue.erase(it);
             packetPool.release(refPacket);
-            enqueue(p);
+            enqueueLocked(p, pathRank);
             return true;
         }
     }
