@@ -2764,6 +2764,34 @@ void test_C33_undecodable_channel_dm_is_answered_with_no_channel(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "nobody is waiting for an answer");
 }
 
+// C34: CodeRabbit on PR #12780. The licensed screening above must not depend on PKI support: in a
+// MESHTASTIC_EXCLUDE_PKI build the PKI-shape helper and its check in wantsNoChannelAnswer() were both compiled
+// out, so a licensed node answered NO_CHANNEL to a PKI-shaped channel-0 frame from an unknown sender - a frame
+// it never tried a key on. The shape check is now compiled in either build. This pins the predicate directly,
+// because the native harness builds with PKI support; the excluded build is covered by compiling Router.cpp
+// with MESHTASTIC_EXCLUDE_PKI=1. An unlicensed node still answers the same frame (C27's stale-key case, and
+// the unknown-key answer is wantsUnknownPublicKeyAnswer()'s, checked first in the gate).
+void test_C34_licensed_node_does_not_answer_pki_shaped_frame(void)
+{
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE; // unknown sender: no node, no key, no known license status
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3400034;
+    dm.channel = 0; // PKI packets carry no channel hash
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    dm.encrypted.size = MESHTASTIC_PKC_OVERHEAD + 16; // large enough to be PKI-shaped
+    memset(dm.encrypted.bytes, 0xA5, dm.encrypted.size);
+
+    owner.is_licensed = true;
+    TEST_ASSERT_FALSE_MESSAGE(wantsNoChannelAnswer(&dm), "a licensed node tried no key, so none is stale");
+
+    owner.is_licensed = false;
+    TEST_ASSERT_TRUE_MESSAGE(wantsNoChannelAnswer(&dm), "the same frame is answered when not licensed");
+}
+
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
 // can't tell a signer from an impersonator replaying its (public) key. Only the write is refused.
 void test_N5_unsigned_unicast_nodeinfo_from_signer_does_not_change_name(void)
@@ -3390,6 +3418,7 @@ void setup()
     RUN_TEST(test_C31_signature_mismatch_on_a_zero_hash_channel_is_not_uplinked_as_pki);
     RUN_TEST(test_C32_unknown_channel_dm_is_answered_with_no_channel);
     RUN_TEST(test_C33_undecodable_channel_dm_is_answered_with_no_channel);
+    RUN_TEST(test_C34_licensed_node_does_not_answer_pki_shaped_frame);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

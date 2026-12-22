@@ -1288,14 +1288,16 @@ static bool signedDataFits(meshtastic_Data *d)
 }
 #endif
 
-#if !(MESHTASTIC_EXCLUDE_PKI)
-/** An encrypted unicast to us on channel 0, large enough to be PKI: the frames the decryptor tries the sender's key on. */
+/** An encrypted unicast to us on channel 0, large enough to be PKI: the frames the decryptor tries the sender's key on.
+ * Shape only, so it stays available without PKI support: a licensed node must still recognise such a frame to
+ * leave it unanswered (wantsNoChannelAnswer()). */
 static bool isPkiToUs(const meshtastic_MeshPacket *p)
 {
     return p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag && p->channel == 0 && isToUs(p) && !isFromUs(p) &&
            !isBroadcast(p->to) && p->encrypted.size > MESHTASTIC_PKC_OVERHEAD;
 }
 
+#if !(MESHTASTIC_EXCLUDE_PKI)
 /** The decryptor's own lookup (hot, warm and key-proven cold tier). */
 static bool holdKeyForDecrypt(NodeNum n)
 {
@@ -1329,11 +1331,10 @@ bool wantsNoChannelAnswer(const meshtastic_MeshPacket *p)
     // sender it knows to be unlicensed.
     if (owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed)
         return false;
-#if !(MESHTASTIC_EXCLUDE_PKI)
-    // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale.
+    // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale. The shape
+    // check is not PKI support, so this screening holds in MESHTASTIC_EXCLUDE_PKI builds too.
     if (owner.is_licensed && isPkiToUs(p))
         return false;
-#endif
     return true;
 }
 
