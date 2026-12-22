@@ -37,6 +37,11 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     Derived &self() { return static_cast<Derived &>(*this); }
     const Derived &self() const { return static_cast<const Derived &>(*this); }
 
+    void handleBatchedReading(const meshtastic_MeshPacket &mp, meshtastic_Telemetry &t) override
+    {
+        self().handleReceivedProtobuf(mp, &t);
+    }
+
     std::unique_ptr<TelemetryStore<TMetrics>> history;
     TelemetryScheduler schedule;
     uint32_t fitReadMs = 0;                                       // autofit read interval, 0 = the configured one fits

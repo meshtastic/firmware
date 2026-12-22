@@ -20,7 +20,15 @@ enum TelemetrySleepSlot : uint8_t {
 class BaseTelemetryModule
 {
   public:
-    virtual ~BaseTelemetryModule() { unregisterForSharedSleep(); }
+    BaseTelemetryModule() { addReadingReceiver(this); }
+    virtual ~BaseTelemetryModule()
+    {
+        unregisterForSharedSleep();
+        removeReadingReceiver(this);
+    }
+
+    /// A reading another node sent in a batch, given to every telemetry module as if it had come alone
+    static void deliverBatchedReading(const meshtastic_MeshPacket &mp, meshtastic_Telemetry &t);
 
   protected:
     bool isSensorOrRouterRole() const
@@ -121,7 +129,15 @@ class BaseTelemetryModule
         return store->push(metrics, time, deltaSecs);
     }
 
+    /// Handle another node's reading as a received Telemetry packet; each module keeps only its own kind
+    virtual void handleBatchedReading(const meshtastic_MeshPacket &mp, meshtastic_Telemetry &t) {}
+
   private:
+    static void addReadingReceiver(BaseTelemetryModule *m);
+    static void removeReadingReceiver(BaseTelemetryModule *m);
+    static constexpr uint8_t MAX_READING_RECEIVERS = 5; // Device, Environment, Air Quality, Power, Health
+    static BaseTelemetryModule *readingReceivers[MAX_READING_RECEIVERS];
+    static uint8_t numReadingReceivers;
     static constexpr uint8_t MAX_SLEEP_PARTICIPANTS = 4;
     static BaseTelemetryModule *sleepParticipants[MAX_SLEEP_PARTICIPANTS];
     static uint8_t numSleepParticipants;

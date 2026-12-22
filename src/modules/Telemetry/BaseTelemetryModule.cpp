@@ -97,6 +97,31 @@ static void writeSleepState(uint32_t sleepMs)
 BaseTelemetryModule *BaseTelemetryModule::sleepParticipants[MAX_SLEEP_PARTICIPANTS] = {};
 bool BaseTelemetryModule::sentToMeshThisWake = false;
 uint8_t BaseTelemetryModule::numSleepParticipants = 0;
+BaseTelemetryModule *BaseTelemetryModule::readingReceivers[MAX_READING_RECEIVERS] = {};
+uint8_t BaseTelemetryModule::numReadingReceivers = 0;
+
+void BaseTelemetryModule::addReadingReceiver(BaseTelemetryModule *m)
+{
+    if (numReadingReceivers < MAX_READING_RECEIVERS)
+        readingReceivers[numReadingReceivers++] = m;
+}
+
+void BaseTelemetryModule::removeReadingReceiver(BaseTelemetryModule *m)
+{
+    for (uint8_t i = 0; i < numReadingReceivers; i++) {
+        if (readingReceivers[i] != m)
+            continue;
+        readingReceivers[i] = readingReceivers[--numReadingReceivers];
+        readingReceivers[numReadingReceivers] = nullptr;
+        return;
+    }
+}
+
+void BaseTelemetryModule::deliverBatchedReading(const meshtastic_MeshPacket &mp, meshtastic_Telemetry &t)
+{
+    for (uint8_t i = 0; i < numReadingReceivers; i++)
+        readingReceivers[i]->handleBatchedReading(mp, t);
+}
 
 void BaseTelemetryModule::registerForSharedSleep()
 {
