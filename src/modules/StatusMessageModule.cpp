@@ -10,14 +10,13 @@ StatusMessageModule *statusMessageModule;
 
 int32_t StatusMessageModule::runOnce()
 {
-    // Taken before reading the config, so a save from the nRF52 BLE callback mid-run stays pending
-    const bool pending = broadcastPending;
-    broadcastPending = false;
+    // Taken in one step and before reading the config, so a save from the nRF52 BLE callback mid-run stays pending
+    const bool pending = broadcastPending.exchange(false);
     const bool hasStatus = moduleConfig.has_statusmessage && moduleConfig.statusmessage.node_status[0] != '\0';
     if ((hasStatus || pending) && !sendStatus(hasStatus) && pending) {
-        // A change (and a clear, which is sent only once) must not wait for the next 12 h broadcast
-        broadcastPending = true;
-        return kSendRetryMs;
+        // A change (and a clear, which is sent only once) must not wait for the next 12 h broadcast.
+        // Already set again: a save made during the send, which keeps its own shorter delay.
+        return broadcastPending.exchange(true) ? MESHMODULE_MIN_BROADCAST_DELAY_MS : kSendRetryMs;
     }
 
     // run() applies our return value, which would undo a mid-run reschedule()'s setIntervalFromNow()

@@ -12,7 +12,8 @@
  *  - a cleared status is never broadcast, so other nodes keep showing the old one
  *  - re-saving an unchanged status triggers a needless broadcast
  *  - a refused send (duty cycle, no interface) drops the change, so a clear is never sent
- *  - a save from the nRF52 BLE callback during a broadcast is lost for 12 h
+ *  - a save from the nRF52 BLE callback during a broadcast is lost for 12 h, or, when that broadcast is
+ *    refused, waits out the 5 min retry instead of its own 30 s delay
  */
 
 #include "TestUtil.h"
@@ -309,6 +310,30 @@ static void test_StatusMessage_saveDuringBroadcast_staysScheduled(void)
     TEST_ASSERT_EQUAL_STRING("Second", decodeStatus(mockRouter->sentPackets[1]).status);
 }
 
+/**
+ * The same mid-broadcast save, but the send it lands in is refused. The refusal's 5 min retry delay is
+ * for the older change; returning it would push the new save's 30 s deadline back to 5 min.
+ * Killed by: returning kSendRetryMs for every refused pending send.
+ */
+static void test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay(void)
+{
+    resetConfig(nullptr);
+    StatusMessageModuleTestShim module;
+    statusMessageModule = &module;
+
+    adminSetStatus("First");
+    mockRouter->nextResult = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
+    mockRouter->onSend = [] { adminSetStatus("Second"); };
+    TEST_ASSERT_EQUAL_INT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.runOnce());
+    TEST_ASSERT_EQUAL(0, mockRouter->sentPackets.size());
+
+    mockRouter->onSend = nullptr;
+    mockRouter->nextResult = ERRNO_OK;
+    TEST_ASSERT_EQUAL_INT32(StatusMessageModule::kBroadcastIntervalMs, module.runOnce());
+    TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_STRING("Second", decodeStatus(mockRouter->sentPackets[0]).status);
+}
+
 STATUS_TEST_ENTRY void setup()
 {
     delay(10);
@@ -319,6 +344,7 @@ STATUS_TEST_ENTRY void setup()
     RUN_TEST(test_StatusMessage_adminUnchanged_doesNotReschedule);
     RUN_TEST(test_StatusMessage_refusedClear_staysPendingAndRetries);
     RUN_TEST(test_StatusMessage_saveDuringBroadcast_staysScheduled);
+    RUN_TEST(test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay);
     exit(UNITY_END());
 }
 

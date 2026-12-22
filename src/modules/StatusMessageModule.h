@@ -2,6 +2,7 @@
 #if !MESHTASTIC_EXCLUDE_STATUS
 #include "SinglePortModule.h"
 #include "configuration.h"
+#include <atomic>
 
 class StatusMessageModule : public SinglePortModule, private concurrency::OSThread
 {
@@ -36,7 +37,7 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
     // Returns whether the broadcast was handed to the mesh
     bool sendStatus(bool hasStatus);
 
-    bool broadcastPending = false;
+    std::atomic<bool> broadcastPending{false}; // set from the BLE task on nRF52
 
   protected:
     /** Called to handle a particular incoming message. The cached most-recent
