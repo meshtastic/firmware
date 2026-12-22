@@ -31,7 +31,14 @@ import os
 
 Import("env")
 
-env.Append(LINKFLAGS=["-flto", "-flto-partition=1to1"])
+env.Append(
+    LINKFLAGS=[
+        "-flto",
+        "-flto-partition=1to1",
+        "-ffunction-sections",
+        "-fdata-sections",
+    ]
+)
 
 # The ISR -fno-lto re-compiles below run with the global env, which lacks the framework's
 # bundled-library include dirs -- and those libs cross-include each other (Wire pulls in
