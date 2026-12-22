@@ -658,10 +658,11 @@ static void test_presetsStd_hasTenEntries()
     TEST_ASSERT_EQUAL_PTR(PROFILE_STD.presets, us->getAvailablePresets());
 }
 
-static void test_presetsEU868_hasSevenEntries()
+static void test_presetsEU868_hasElevenEntries()
 {
+    // The seven LoRa presets plus the four GFSK ones (SX126x only; other chips fall back to the region default)
     const RegionInfo *eu = getRegion(meshtastic_Config_LoRaConfig_RegionCode_EU_868);
-    TEST_ASSERT_EQUAL(7, eu->getNumPresets());
+    TEST_ASSERT_EQUAL(11, eu->getNumPresets());
     TEST_ASSERT_EQUAL_PTR(PROFILE_EU868.presets, eu->getAvailablePresets());
 }
 
@@ -3041,7 +3042,7 @@ void setup()
 
     // RegionInfo preset list integrity
     RUN_TEST(test_presetsStd_hasTenEntries);
-    RUN_TEST(test_presetsEU868_hasSevenEntries);
+    RUN_TEST(test_presetsEU868_hasElevenEntries);
     RUN_TEST(test_presetsUndef_hasOneEntry);
     RUN_TEST(test_defaultPresetIsInAvailablePresets);
     RUN_TEST(test_regionFieldsAreSane);
