@@ -903,6 +903,7 @@ static void test_takTrackerPli_belowFullPrecision_phoneStillGetsPosition()
 }
 
 // A power-saving tracker arms deep sleep after a send; a refused one must arm it too, or it stays awake with GPS on.
+// A second refusal must leave the armed sleep alone, or refusals faster than its 5 s deadline postpone it forever.
 // Arming announces the sleep to the phone, which is what this counts; the module is rebuilt per test, so the armed
 // sleep never reaches runOnce().
 static void test_takTrackerPli_refusalStillArmsPowerSavingSleep()
@@ -912,6 +913,8 @@ static void test_takTrackerPli_refusalStillArmsPowerSavingSleep()
     setPrimaryPrecision(31);
     TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gateService->notificationCount, "a refused send left the tracker awake");
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gateService->notificationCount, "a second refusal re-armed the sleep");
 }
 
 void setUp(void) {}

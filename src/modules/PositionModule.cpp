@@ -429,7 +429,8 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
 #ifndef MESHTASTIC_EXCLUDE_ATAK
     // A PLI can't say its fix is coarse, so a TAK Tracker sends one only at full precision (never on a public key)
     if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER && precision < 32) {
-        armTrackerSleep(); // nothing to send until the channel changes, so a power-saving tracker still sleeps
+        if (!sleepOnNextExecution) // keep an armed sleep's deadline: refusals can repeat faster than it
+            armTrackerSleep();     // nothing to send until the channel changes, so a power-saving tracker still sleeps
         return false;
     }
 #endif
@@ -485,7 +486,7 @@ void PositionModule::announceSleep()
         notification->level = meshtastic_LogRecord_Level_INFO;
         notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
         notification->time = getValidTime(RTCQualityFromNet);
-        sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
+        sprintf(notification->message, "Sleeping for %us in a moment",
                 Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
                     1000U);
         service->sendClientNotification(notification);
