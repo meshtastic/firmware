@@ -104,9 +104,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      *
      * NOTE: This method will free the provided packet (even if we return an error code)
      */
-    // preserveChannel: p->channel is an explicit selection (ack/nak answers), so the
-    // destination-channel inference below must not replace it - notably primary index 0,
-    // which inference would otherwise rewrite to the destination's stored channel.
+    // preserveChannel: p->channel is an explicit selection (undecodable/PKI answers on primary),
+    // so destination-channel inference must not replace it - notably primary index 0, which
+    // inference would otherwise rewrite to the destination's stored channel.
     ErrorCode sendLocal(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO, bool preserveChannel = false);
 
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
@@ -255,7 +255,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     /** @return true if the ack/nak was allocated and accepted for sending (queued or delivered locally). */
     bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr, bool preserveChannel = false);
 
     /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id, err). */
     void nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err);
@@ -321,7 +321,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * nRF52 task stack on a config save. Does not consume p; the caller's existing free path is
      * unchanged.
      */
-    void deliverLocal(meshtastic_MeshPacket *p, RxSource src);
+    /// @return false only when a nested deferral was dropped (copy alloc failed / queue full).
+    bool deliverLocal(meshtastic_MeshPacket *p, RxSource src);
 
     /// Depth of handleReceived() frames currently on the stack. >0 means a module is dispatching,
     /// so a locally-sent loopback packet must be deferred rather than handled synchronously.

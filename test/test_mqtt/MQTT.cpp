@@ -105,7 +105,7 @@ class MockRoutingModule : public RoutingModule
 {
   public:
     bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr, bool preserveChannel = false) override
     {
         (void)ackWantsAck;
         (void)relaySource;

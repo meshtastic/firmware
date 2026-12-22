@@ -216,14 +216,14 @@ class AuthPipelineRoutingModule : public RoutingModule
 {
   public:
     bool sendAckNak(meshtastic_Routing_Error error, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr, bool preserveChannel = false) override
     {
         ackCalls++; // attempts, queued or not
         if (failAckQueue)
             return false; // pool-empty / duty-cycle / queue-full: nothing was queued
         lastAckNak = {error, to, idFrom};
         if (useRealSendAckNak) // follow the answer through sendLocal() to the radio (C37)
-            return RoutingModule::sendAckNak(error, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+            return RoutingModule::sendAckNak(error, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, preserveChannel);
         return true;
     }
     uint32_t ackCalls = 0;
@@ -243,10 +243,13 @@ class AuthPipelineModule : public SinglePortModule
     ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override
     {
         calls++;
+        if (hook)
+            hook(); // C40: send from inside module dispatch, so loopback must defer
         lastAckProofStatus = mp.ack_proof_status;
         return ProcessMessage::CONTINUE;
     }
     uint32_t calls = 0;
+    void (*hook)() = nullptr;
     meshtastic_MeshPacket_AckProofStatus lastAckProofStatus = meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
 };
 
@@ -424,6 +427,7 @@ void setUp(void)
     pipelineRouting->failAckQueue = false;
     pipelineRouting->useRealSendAckNak = false;
     pipelineModule->calls = 0;
+    pipelineModule->hook = nullptr;
     pipelineMqtt->clearQueue();
     while (meshtastic_MeshPacket *queued = pipelineService->getForPhone())
         packetPool.release(queued);
@@ -2897,8 +2901,8 @@ void test_C36_no_channel_and_pki_unknown_do_not_suppress_each_other(void)
 // C37: CodeRabbit on PR #12780. nakUndecodable() asks for the primary channel (index 0), but
 // sendLocal() treated index 0 as "no preference" and inferred the destination's stored channel:
 // a sender last heard on secondary channel 1 got its NO_CHANNEL answer on channel 1, which it may
-// not hold - the exact silence the answer exists to break. Ack/nak channels are explicit selections
-// now and survive sendLocal(); ordinary default-channel messages keep the inference.
+// not hold - the exact silence the answer exists to break. The undecodable answer pins its channel
+// explicitly and survives sendLocal(); ordinary default-channel messages keep the inference (C38).
 void test_C37_no_channel_answer_stays_on_primary_when_sender_known_on_secondary(void)
 {
     // A real secondary channel, so inference to it would encode and send rather than fail.
@@ -2953,6 +2957,108 @@ void test_C37_no_channel_answer_stays_on_primary_when_sender_known_on_secondary(
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRadio->sendCalls);
     TEST_ASSERT_EQUAL_MESSAGE(secondaryHash, pipelineRadio->lastSent.channel,
                               "default-channel inference is unchanged for ordinary messages");
+}
+
+// C38: CodeRabbit on PR #12780. C37's blanket preserve broke ordinary PKI ACKs: a decoded PKI
+// request carries channel 0 unresolved, and inference is what selects the sender's stored
+// secondary - the only channel it shares. Pinning is now opt-in per caller (undecodable and
+// PKI_UNKNOWN/NO_CHANNEL answers on primary); an ordinary ACK still infers.
+void test_C38_ordinary_pki_ack_infers_sender_stored_channel(void)
+{
+    meshtastic_Channel secondary = meshtastic_Channel_init_default;
+    secondary.index = 1;
+    secondary.has_settings = true;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(secondary.settings.name, "second", sizeof(secondary.settings.name) - 1);
+    secondary.settings.psk.size = 32;
+    memset(secondary.settings.psk.bytes, 0xAB, secondary.settings.psk.size);
+    channelFile.channels[1] = secondary;
+    if (channelFile.channels_count < 2)
+        channelFile.channels_count = 2;
+    channels.onConfigChanged();
+    const int16_t primaryHash = channels.setActiveByIndex(0);
+    const int16_t secondaryHash = channels.setActiveByIndex(1);
+    TEST_ASSERT_NOT_EQUAL(primaryHash, secondaryHash);
+
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->getMeshNode(REMOTE_NODE)->channel = 1; // sender shares only the secondary
+
+    // Decoded PKI DM as sniffReceived() sees it: want_ack, channel 0 unresolved.
+    meshtastic_MeshPacket dm = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.id = 0xC3800038;
+    dm.channel = 0;
+    dm.want_ack = true;
+    dm.pki_encrypted = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+
+    pipelineRouting->useRealSendAckNak = true;
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, pipelineRouting->lastAckNak.error);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "the ACK reached the radio");
+    TEST_ASSERT_EQUAL_MESSAGE(secondaryHash, pipelineRadio->lastSent.channel,
+                              "ordinary PKI ACK must infer the sender's stored channel, not pin primary");
+}
+
+// C39: CodeRabbit on PR #12780. wantsUnknownPublicKeyAnswer() screened only senders known to be
+// unlicensed, so a licensed owner still answered PKI-shaped want_ack frames from unknown/licensed
+// senders with PKI_UNKNOWN_PUBKEY - traffic a licensed node must not serve. Same screening as
+// wantsNoChannelAnswer() now: licensed + PKI-shaped is never answered.
+void test_C39_licensed_node_does_not_answer_unknown_key_pki(void)
+{
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE; // unknown sender: no key held, license status not known
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3900039;
+    dm.channel = 0;
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    dm.encrypted.size = MESHTASTIC_PKC_OVERHEAD + 16;
+    memset(dm.encrypted.bytes, 0xA5, dm.encrypted.size);
+
+    owner.is_licensed = true;
+    TEST_ASSERT_FALSE_MESSAGE(wantsUnknownPublicKeyAnswer(&dm), "a licensed node does not answer PKI-shaped frames");
+
+    owner.is_licensed = false;
+    TEST_ASSERT_TRUE_MESSAGE(wantsUnknownPublicKeyAnswer(&dm), "the same frame is answered when not licensed");
+}
+
+// C40: CodeRabbit on PR #12780. sendAckNak() reported success on ERRNO_SHOULD_RELEASE, but that
+// also covered deliverLocal() dropping a nested loopback (deferred queue full / copy alloc
+// failed) - the dedup slot burned for an answer nobody received. The delivery result now
+// propagates: queued/sync-delivered is true, dropped is false.
+static bool c40Results[5] = {};
+static uint8_t c40Pending[5] = {};
+void test_C40_dropped_loopback_answer_reports_failure(void)
+{
+    const uint32_t droppedBefore = pipelineRouter->deferredLocalDropped;
+    pipelineModule->hook = []() {
+        for (int i = 0; i < 5; i++) { // deferred queue holds 4; the fifth loopback drops
+            c40Results[i] =
+                pipelineRouting->RoutingModule::sendAckNak(meshtastic_Routing_Error_NONE, LOCAL_NODE, 0xC4000000 + i, 0);
+            c40Pending[i] = pipelineRouter->deferredLocalPending();
+        }
+    };
+
+    meshtastic_MeshPacket dm = makeDecoded(REMOTE_NODE, LOCAL_NODE, meshtastic_PortNum_POSITION_APP, SMALL_PAYLOAD);
+    dm.id = 0xC4000040;
+    dm.hop_limit = 2;
+    dm.hop_start = 3;
+    dm.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    runPipelineIngress(channelEncode(dm)); // module hook runs nested inside dispatch
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32_MESSAGE(1, pipelineModule->calls, "ingress must reach module dispatch");
+
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, c40Pending[0], "first loopback must defer, not drop or run inline");
+    for (int i = 0; i < 4; i++)
+        TEST_ASSERT_TRUE_MESSAGE(c40Results[i], "deferred loopback answers count as delivered");
+    TEST_ASSERT_FALSE_MESSAGE(c40Results[4], "a dropped loopback must not report success");
+    TEST_ASSERT_EQUAL_UINT32(droppedBefore + 1, pipelineRouter->deferredLocalDropped);
+
+    // Top-level self answer still delivers synchronously and reports success.
+    TEST_ASSERT_TRUE(pipelineRouting->RoutingModule::sendAckNak(meshtastic_Routing_Error_NONE, LOCAL_NODE, 0xC4000041, 0));
 }
 
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
@@ -3585,6 +3691,9 @@ void setup()
     RUN_TEST(test_C35_failed_answer_queue_does_not_burn_the_dedup);
     RUN_TEST(test_C36_no_channel_and_pki_unknown_do_not_suppress_each_other);
     RUN_TEST(test_C37_no_channel_answer_stays_on_primary_when_sender_known_on_secondary);
+    RUN_TEST(test_C38_ordinary_pki_ack_infers_sender_stored_channel);
+    RUN_TEST(test_C39_licensed_node_does_not_answer_unknown_key_pki);
+    RUN_TEST(test_C40_dropped_loopback_answer_reports_failure);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

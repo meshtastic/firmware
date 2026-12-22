@@ -466,9 +466,9 @@ meshtastic_Routing_Error Router::refusalFor(NodeNum from, PacketId id) const
  * Send an ack or a nak packet back towards whoever sent idFrom
  */
 bool Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
+                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource, bool preserveChannel)
 {
-    return routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+    return routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, preserveChannel);
 }
 
 void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err)
@@ -484,7 +484,9 @@ void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_E
         LOG_INFO("Undecodable packet from 0x%08x, send NO_CHANNEL", p->from);
     // Record the answer only once it is actually queued: a pool-empty, duty-cycle or queue-full
     // failure must not burn the dedup slot, or the sender's retransmission is never answered.
-    if (!sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p)))
+    // Primary is explicit here: the sender may not hold the channel it was last heard on.
+    if (!sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p), false, nullptr,
+                    true))
         return;
     undecodableAnswered[undecodableAnswerNext] = {p->from, p->id, err};
     undecodableAnswerNext = (undecodableAnswerNext + 1) % undecodableAnswerCapacity;
@@ -524,7 +526,8 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src, bool preserv
         printPacket("Enqueued local", p);
         // Preserve the trusted origin explicitly. Queueing used to erase src and make a local
         // phone/module packet indistinguishable from remote already-decoded ingress.
-        deliverLocal(p, src);
+        if (!deliverLocal(p, src))
+            return ERRNO_LOCAL_DROPPED; // loopback dropped; caller releases, must not dedup/report delivered
         return ERRNO_SHOULD_RELEASE;
     } else if (!iface) {
         // We must be sending to remote nodes also, fail if no interface found
@@ -1323,7 +1326,10 @@ bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p)
 {
     if (!p->want_ack || !isPkiFromUnknownKey(p))
         return false; // nobody is waiting for the answer
-    // RoutingModule::handleReceivedProtobuf() screened frames before sniffReceived() answered one; the gate answers earlier.
+    // A licensed node tries no PKI, so it does not answer PKI-shaped frames at all - the same
+    // screening wantsNoChannelAnswer() applies, including senders not known to be unlicensed.
+    if (owner.is_licensed && isPkiToUs(p))
+        return false;
     return !(owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed);
 }
 
@@ -1606,7 +1612,7 @@ bool Router::dequeueDeferredLocal(DeferredLocal &out)
     return true;
 }
 
-void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
+bool Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
 {
     // Top level: handle synchronously, exactly as before the depth guard existed.
     bool nested;
@@ -1616,7 +1622,7 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
     }
     if (!nested) {
         handleReceived(p, src);
-        return;
+        return true;
     }
 
     // Nested: a module sent this from inside callModules(). Defer a copy so the outermost
@@ -1634,13 +1640,13 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
                 queued = enqueueDeferredLocal(copy, src);
         }
         if (queued)
-            return;
+            return true;
         if (!stillNested) {
             // The drain finished first, so nothing would pick this up. Go through handleReceived()
             // rather than dispatchReceived() so a loopback from its modules still defers.
             handleReceived(copy, src);
             packetPool.release(copy);
-            return;
+            return true;
         }
     }
 
@@ -1653,6 +1659,7 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
 #ifdef PIO_UNIT_TESTING
     deferredLocalDropped++;
 #endif
+    return false;
 }
 
 /**

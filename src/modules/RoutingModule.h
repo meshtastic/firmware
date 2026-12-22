@@ -13,9 +13,13 @@ class RoutingModule : public ProtobufModule<meshtastic_Routing>
      */
     RoutingModule();
 
-    /** @return true if the ack/nak was allocated and accepted for sending (queued or delivered locally). */
+    /** @return true if the ack/nak was allocated and accepted for sending (queued or delivered locally).
+     * preserveChannel pins chIndex as an explicit selection (undecodable/PKI answers on primary);
+     * ordinary acks leave it false so a decoded PKI request's unresolved channel 0 still infers
+     * the sender's stored channel. */
     virtual bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                            bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
+                            bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                            bool preserveChannel = false);
 
     meshtastic_MeshPacket *allocAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex,
                                        uint8_t hopLimit = 0, const meshtastic_MeshPacket *relaySource = nullptr);

@@ -64,7 +64,7 @@ meshtastic_MeshPacket *RoutingModule::allocReply()
 }
 
 bool RoutingModule::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                               bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
+                               bool ackWantsAck, const meshtastic_MeshPacket *relaySource, bool preserveChannel)
 {
     auto p = allocAckNak(err, to, idFrom, chIndex, hopLimit, relaySource);
     if (!p)
@@ -73,12 +73,10 @@ bool RoutingModule::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketI
     // Allow the caller to set want_ack on this ACK packet if it's important that the ACK be delivered reliably
     p->want_ack = ackWantsAck;
 
-    // Every ack/nak caller passes the channel the answer must go on (the request's channel, or
-    // primary for undecodable/PKI answers); index 0 is explicit there, not "no preference".
-    const ErrorCode result = router->sendLocal(p, RX_SRC_RADIO, true);
-    if (result == ERRNO_SHOULD_RELEASE) { // we sometimes send directly to the local node
+    const ErrorCode result = router->sendLocal(p, RX_SRC_RADIO, preserveChannel);
+    if (result == ERRNO_SHOULD_RELEASE || result == ERRNO_LOCAL_DROPPED) { // local node: caller releases
         packetPool.release(p);
-        return true; // delivered locally
+        return result == ERRNO_SHOULD_RELEASE; // dropped loopback is not delivered
     }
     return result == ERRNO_OK; // queued; duty-cycle / queue-full / disabled drops report false
 }
