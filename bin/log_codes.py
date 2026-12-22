@@ -8,20 +8,17 @@
 
 A code is decoded only where the device puts one, at the start of a message: after the log line's
 prefix and tag, if it has them. Values are not escaped on the device, so a line that can be split into
-values in more than one way is left as it is, with a note. A text value holding line breaks is joined
-up again; while one is open the lines are held until it closes, another message starts, the longest
-message the firmware can log is passed, or nothing arrives for a second.
+values in more than one way is left as it is, with a note. So is a message whose text value is not
+closed on its line, because the value holds a line break or the line was cut: it is called incomplete.
 """
 
 import argparse
 import csv
 import os
-import queue
 import re
 import shutil
 import struct
 import sys
-import threading
 from pathlib import Path
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
@@ -70,11 +67,6 @@ NUMBERS = {
     "a": rf"[-+]?0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?[pP][-+]?\d+|{SPECIAL}",
     "A": rf"[-+]?0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?[pP][-+]?\d+|{SPECIAL}",
 }
-# The longest message the firmware can log is one printBuf of 512 bytes (portduino); the line limit keeps
-# the wait for a value that never closes short. HOLD_SECONDS is how long "decode" waits for more of one.
-MAX_MESSAGE = 512
-MAX_LINES = 32
-HOLD_SECONDS = 1.0
 
 
 class LogCodeError(Exception):
@@ -323,11 +315,11 @@ class Values:
     def count(self, pad_right=False, open_end=False):
         """Fill self.after[i][pos], the ways (up to 2) that values i onwards split body[pos:].
 
-        With open_end, count instead whether the line stops inside a text value that is still to close: the
+        With open_end, count instead whether the line stops inside a text value that is not closed: the
         last value of a message always may, and any other one when no quote followed by a space is left.
         """
         body, size = self.body, len(self.body)
-        rest = len(body.rstrip())
+        rest = len(body.rstrip(" \t\r"))
         after = [0 if open_end else int(pos >= rest) for pos in range(size + 1)]
         self.after = [after]
         for index in range(len(self.specs) - 1, -1, -1):
@@ -383,7 +375,7 @@ def fill(fmt, values, newline="\n"):
 
 
 def split_line(text):
-    """A line, or several joined, as (body, colour codes left at its end, line ending)."""
+    """A line as (body, colour codes left at its end, line ending)."""
     body = text.rstrip("\r\n")
     end = len(body)
     while True:
@@ -404,12 +396,12 @@ def message_of(body, rows):
     return code, row
 
 
-def decode_message(text, rows):
-    """Decode a message, its line ending included. Returns the new text and whether a value is still open."""
-    body, colour, ending = split_line(text)
+def decode_line(line, rows):
+    """Decode one line, its ending included. Unknown codes stay; what cannot be told is noted, not guessed."""
+    body, colour, ending = split_line(line)
     code, row = message_of(body, rows)
     if not code:
-        return text, False
+        return line
     fmt = row["format"]
     values = Values(fmt, body, code.end())
     pad_right = False
@@ -420,67 +412,14 @@ def decode_message(text, rows):
     if ways == 1:
         found, stop = values.split(pad_right)
         newline = "\r\n" if ending.endswith("\r\n") else "\n"
-        return body[: code.start()] + fill(fmt, found, newline) + body[stop:] + colour + ending, False
+        return body[: code.start()] + fill(fmt, found, newline) + body[stop:] + colour + ending
     if ways:
-        return f"{body}{colour} [log_codes: values are ambiguous for {fmt!r}]{ending}", False
-    if values.count(open_end=True):
-        return text, True
-    return f"{body}{colour} [log_codes: values do not fit {fmt!r}]{ending}", False
-
-
-class Decoder:
-    """Decodes a log line by line, holding back a message whose text value goes on to the next line."""
-
-    def __init__(self, rows):
-        self.rows = rows
-        self.held = []
-
-    def flush(self):
-        """Give up on a held message: its lines as they came."""
-        text, self.held = "".join(self.held), []
-        return text
-
-    def starts_message(self, line):
-        body = split_line(line)[0]
-        if PREFIX.match(body).group("level"):
-            return True
-        # Without a header on the held message, a known code is all that marks the next one.
-        if PREFIX.match(self.held[0]).group("level"):
-            return False
-        return message_of(body, self.rows)[0] is not None
-
-    def too_long(self, text):
-        message = split_line(text[PREFIX.match(text).end() :])[0]
-        return len(message.replace("\r\n", "\n")) > MAX_MESSAGE
-
-    def push(self, line):
-        """Take one line with its ending; return what can be printed now."""
-        out = ""
-        if self.held:
-            if not self.starts_message(line):
-                self.held.append(line)
-                text = "".join(self.held)
-                if self.too_long(text):
-                    return self.flush()
-                decoded, is_open = decode_message(text, self.rows)
-                if not is_open:
-                    self.held = []
-                    return decoded
-                return self.flush() if len(self.held) >= MAX_LINES else ""
-            out = self.flush()
-        decoded, is_open = decode_message(line, self.rows)
-        # A line without an ending is the last one; there is nothing to wait for.
-        if is_open and line.endswith("\n") and not self.too_long(line):
-            self.held = [line]
-            return out
-        return out + decoded
-
-
-def decode_line(text, rows):
-    """Decode a whole piece of log: one line, or the lines of one message."""
-    decoder = Decoder(rows)
-    lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
-    return "".join(map(decoder.push, lines)) + decoder.flush()
+        problem = f"values are ambiguous for {fmt!r}"
+    elif values.count(open_end=True):
+        problem = f"message is incomplete: {fmt!r}"
+    else:
+        problem = f"values do not fit {fmt!r}"
+    return f"{body}{colour} [log_codes: {problem}]{ending}"
 
 
 def cmd_list(args):
@@ -537,26 +476,11 @@ def cmd_merge(args):
 
 
 def cmd_decode(args):
-    decoder = Decoder(read_list(args.list))
+    rows = read_list(args.list)
     handle = open(args.log, "rb") if args.log else sys.stdin.buffer
-    lines = queue.Queue(maxsize=1000)
-
-    def read():
-        for raw in iter(handle.readline, b""):
-            lines.put(raw)
-        lines.put(b"")
-
-    # Reading on a thread lets a held message go out when the log falls quiet.
-    threading.Thread(target=read, daemon=True).start()
-    while True:
-        try:
-            raw = lines.get(timeout=HOLD_SECONDS if decoder.held else None)
-        except queue.Empty:
-            raw = None  # nothing for a while
-        sys.stdout.write(decoder.push(raw.decode("utf-8", "replace")) if raw else decoder.flush())
+    for raw in iter(handle.readline, b""):
+        sys.stdout.write(decode_line(raw.decode("utf-8", "replace"), rows))
         sys.stdout.flush()
-        if raw == b"":  # end of input
-            break
 
 
 def main(argv=None):

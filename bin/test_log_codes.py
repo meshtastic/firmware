@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -90,7 +89,7 @@ int main(int argc, char **)
     LOG('I', ("in parentheses %d"), 4);
     LOG('I', MACRO_FORMAT, 5);
     LOG('D', "left [%*d] [% d] [% 5d] [%+.2f] [%#x] [%c]", -5, 3, 42, 7, 2.5, 255u, 'x');
-    LOG('I', "text %s then %d", "two\nlines, \"quoted\"\n\nand a gap", 6);
+    LOG('I', "text %s then %d", "lines, \"quoted\" \" and a gap", 6);
     LOG('W', "first line\nsecond line %d", 7);
     LOG('I', "[\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5] too long %d", 8);
 }
@@ -226,9 +225,18 @@ class DecodeTest(unittest.TestCase):
                 f"{message} [log_codes: values do not fit 'heard %s at %d dB']\n",
             )
 
-    def test_value_still_open_at_the_end_is_printed_as_it_came(self):
-        for values in (' "abc', ' "abc\n', ' "abc\r\nfoo\r\n'):
-            self.assertUnchanged(HEADER + coded("I", "heard %s at %d dB", values))
+    def test_a_message_whose_value_is_not_closed_is_incomplete(self):
+        for fmt, values in (
+            ("got %s", ' "two'),
+            ("got %s", ' "cut" short'),
+            ("heard %s at %d dB", ' "abc'),
+            ("%s/%s", ' "a" "b'),
+        ):
+            message = HEADER + coded("I", fmt, values)
+            self.assertEqual(
+                self.decode(message + "\r\n"),
+                f"{message} [log_codes: message is incomplete: {fmt!r}]\r\n",
+            )
 
     def test_a_second_code_on_a_line_is_not_decoded(self):
         line = f'{coded("I", "heard %s at %d dB")} "a" -3 {self.idle}'
@@ -262,40 +270,11 @@ class DecodeTest(unittest.TestCase):
 
     def test_lost_line_end_leaves_the_line_as_it_is(self):
         cut = coded("I", "heard %s at %d dB", ' "ab')
-        self.assertUnchanged(f"{cut}INFO  | ??:??:?? 2 [Router] {self.idle}\n")
-
-    def test_text_value_with_line_breaks_is_joined(self):
-        name = "two\r\nlines\r\n\r\nand a gap"
-        line = f'\x1b[32m{HEADER}{coded("I", "heard %s at %d dB")} "{name}" 7\r\n'
+        line = f"{cut}INFO  | ??:??:?? 2 [Router] {self.idle}"
         self.assertEqual(
-            self.decode(line), f"\x1b[32m{HEADER}heard {name} at 7 dB\r\n"
+            self.decode(line + "\n"),
+            f"{line} [log_codes: message is incomplete: 'heard %s at %d dB']\n",
         )
-
-    def test_a_code_on_a_later_line_of_a_value_is_part_of_it(self):
-        value = f"x\r\n{self.idle}"
-        line = f'{HEADER}{coded("I", "got %s")} "{value}"\r\n'
-        self.assertEqual(self.decode(line), f"{HEADER}got {value}\r\n")
-
-    def test_a_new_message_releases_a_held_one(self):
-        cut = f'{HEADER}{coded("I", "got %s")} "cut\n'
-        self.assertEqual(
-            self.decode(f"{cut}{HEADER}{self.idle}\n"), f"{cut}{HEADER}idle\n"
-        )
-        # Without headers, the next known code at the start of a line is the next message.
-        cut = f'{coded("I", "got %s")} "cut\n'
-        self.assertEqual(self.decode(f"{cut}{self.idle}\n"), f"{cut}idle\n")
-
-    def test_joining_is_limited_to_one_message_of_the_firmware(self):
-        def message(value):
-            return f'{HEADER}{coded("I", "got %s")} "{value}"\n'
-
-        def decoded(value):
-            return f"{HEADER}got {value}\n"
-
-        self.assertEqual(self.decode(message("\n" * 31)), decoded("\n" * 31))
-        self.assertUnchanged(message("\n" * 32))
-        self.assertEqual(self.decode(message("\n" + "a" * 490)), decoded("\n" + "a" * 490))
-        self.assertUnchanged(message("\n" + "a" * 520))
 
     def test_numbers_must_look_like_what_printf_wrote(self):
         good = {
@@ -391,7 +370,8 @@ class StreamTest(unittest.TestCase):
         self.assertIn("\x1b[32midle", lines[2])
         self.assertIn("\x1b[32m~zzzzz3 4", lines[3])
         self.assertIn("boot noise", lines[4])
-        self.assertTrue(lines[5].endswith('"cut'), lines[5])
+        self.assertIn('"cut', lines[5])
+        self.assertIn("message is incomplete", lines[5])
         self.assertEqual(run("decode", self.dir / "l.csv", log)[1], result.stdout.decode())
 
     def decode_command(self, fmt, data, timeout=None):
@@ -406,10 +386,10 @@ class StreamTest(unittest.TestCase):
 
     def test_line_endings_go_out_as_they_came_in(self):
         heard = coded("I", "a\nb %s")
-        data = f'{HEADER}{heard} "1\r\n2"\r\nplain\n\r\n{heard} "3"'.encode()
+        data = f'{HEADER}{heard} "1 2"\r\nplain\n\r\n{heard} "3"'.encode()
         self.assertEqual(
             self.decode_command("a\nb %s", data),
-            f"{HEADER}a\r\nb 1\r\n2\r\nplain\n\r\na\nb 3".encode(),
+            f"{HEADER}a\r\nb 1 2\r\nplain\n\r\na\nb 3".encode(),
         )
 
     def test_long_lines_are_parsed_in_time(self):
@@ -418,45 +398,16 @@ class StreamTest(unittest.TestCase):
         head = HEADER + coded("I", ETH_FORMAT)
         many = ' "' + 'a" "' * 1500
         for values, note in (
-            (many + "unterminated", None),
-            (many + '" x', None),
+            (many + "unterminated", b"incomplete"),
+            (many + '" x', b"incomplete"),
             (many + '"', b"ambiguous"),
         ):
             data = f"{head}{values}\n".encode()
-            out = self.decode_command(ETH_FORMAT, data, timeout=20)
-            if note:
-                self.assertIn(note, out)
-            else:
-                self.assertEqual(out, data)
+            self.assertIn(note, self.decode_command(ETH_FORMAT, data, timeout=20))
         values = ["GET", "/api/" + "x" * 4000, "?", "q=1", "10.0.0.1"]
         data = head + "".join(f' "{value}"' for value in values)
         out = self.decode_command(ETH_FORMAT, data.encode(), timeout=20)
         self.assertEqual(out.decode(), HEADER + ETH_FORMAT % tuple(values))
-
-    def test_a_held_message_goes_out_when_the_log_goes_quiet(self):
-        log_codes.write_list(rows_for(("I", "got %s")), self.dir / "l.csv")
-        line = f'{HEADER}{coded("I", "got %s")} "open\n'.encode()
-        process = subprocess.Popen(
-            [sys.executable, ROOT / "bin" / "log_codes.py", "decode", self.dir / "l.csv"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        try:
-            process.stdin.write(line)
-            process.stdin.flush()
-            got = []
-            reader = threading.Thread(
-                target=lambda: got.append(process.stdout.readline()), daemon=True
-            )
-            reader.start()
-            reader.join(10)
-            # The input is still open, so only the quiet spell can have released it.
-            self.assertEqual(got, [line])
-        finally:
-            process.stdin.close()
-            process.wait(10)
-            process.stdout.close()
-
 
 class ListTest(unittest.TestCase):
     def setUp(self):
