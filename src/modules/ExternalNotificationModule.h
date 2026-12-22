@@ -121,6 +121,8 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     /// Plain GPIO buzzer pulse for a ringtone preview, kept apart from the nag cycle so outputs 0 and 1 stay off.
     bool buzzerPulseArmed = false;
     uint32_t buzzerPulseEnd = 0;
+    /// Ringtone preview melody, one-shot and kept out of buzzerShouldAlert so an incoming text does not nag
+    bool ringtonePreviewPlaying = false;
 
     bool isSilenced = false;
     bool buzzerShouldAlert = false;

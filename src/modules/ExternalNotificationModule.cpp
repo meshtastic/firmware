@@ -181,23 +181,28 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
         // Play RTTTL over the I2S speaker (no piezo on this board).
-        if (canBuzz() && buzzerShouldAlert) {
+        if (canBuzz() && (buzzerShouldAlert || ringtonePreviewPlaying)) {
             if (nrf52RtttlPlayer.isPlaying()) {
                 nrf52RtttlPlayer.play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
-                nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
+            } else {
+                ringtonePreviewPlaying = false;
+                if (buzzerShouldAlert && isNagging && !Throttle::deadlinePassed(nagCycleCutoff))
+                    nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
             }
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
         }
 #endif
 #if !MESHTASTIC_EXCLUDE_RTTTL
         // now let the PWM buzzer play
-        if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() && buzzerShouldAlert) {
+        if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() &&
+            (buzzerShouldAlert || ringtonePreviewPlaying)) {
             if (rtttl::isPlaying()) {
                 rtttl::play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
-                // start the song again if we have time left
-                rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
+            } else {
+                // A preview plays once; only an alert starts the song again while there is time left
+                ringtonePreviewPlaying = false;
+                if (buzzerShouldAlert && isNagging && !Throttle::deadlinePassed(nagCycleCutoff))
+                    rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
             }
             // we need fast updates to play the RTTTL
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
@@ -335,6 +340,7 @@ void ExternalNotificationModule::stopNow()
     // Clearing isNagging disarms the cycle; nagCycleCutoff is never read without it.
     isNagging = false;
     buzzerPulseArmed = false;
+    ringtonePreviewPlaying = false;
     buzzerShouldAlert = false;
 
 #ifdef HAS_I2S
@@ -672,11 +678,11 @@ void ExternalNotificationModule::handlePlayRingtone()
     // song has ended.
     stopNow();
     if (moduleConfig.external_notification.use_i2s_as_buzzer || moduleConfig.external_notification.use_pwm) {
-        buzzerShouldAlert = true;
+        ringtonePreviewPlaying = true;
     } else {
 #if defined(HAS_I2S_SPEAKER_NRF52)
         // These boards play the melody on an I2S speaker without either buzzer mode flag.
-        buzzerShouldAlert = true;
+        ringtonePreviewPlaying = true;
         nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
 #else
         // A plain GPIO buzzer has no melody to play, so pulse only the buzzer output once.
