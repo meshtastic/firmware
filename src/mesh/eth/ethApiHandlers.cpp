@@ -350,7 +350,7 @@ void handleApiClient(IStreamReadWrite &client)
         bool keepAlive;
         // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
         if (!webHostAllowed(req.host.c_str()) || !webOriginAllowed(req.origin.c_str(), req.host.c_str())) {
-            LOG_WARN("ETH API: host %.64s / origin %.64s refused", req.host.c_str(), req.origin.c_str());
+            LOG_WARN("ETH API: refused host %.64s origin %.64s", req.host.c_str(), req.origin.c_str());
             sendError(client, 403, "Forbidden", "origin not allowed");
             keepAlive = false;
         } else if (req.path == "/api/v1/fromradio") {

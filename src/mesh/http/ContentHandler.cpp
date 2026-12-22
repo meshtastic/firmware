@@ -76,7 +76,7 @@ static void originMiddleware(HTTPRequest *req, HTTPResponse *res, std::function<
         next();
         return;
     }
-    LOG_WARN("Web request for host %.64s from origin %.64s refused", host.c_str(), origin.c_str());
+    LOG_WARN("Web: refused host %.64s origin %.64s", host.c_str(), origin.c_str());
     if (req->getResolvedNode()->_nodeType == WEBSOCKET)
         refuseWebSocketUpgrade();
     res->setStatusCode(403);
