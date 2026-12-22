@@ -1213,30 +1213,14 @@ bool CannedMessageModule::canResendTo(NodeNum targetDest, ChannelIndex targetCha
         return false;
     }
 
-    const bool forcedPki = nodeDB && sendsAsPki(normalized);
-    const ChannelIndex sentChannel = (targetChannel < MAX_NUM_CHANNELS) ? targetChannel : 0;
-    // Match Router::sendLocal() + Router::perhapsEncode(): when sendText() does not force PKI,
-    // channel 0 resolves through the peer's stored node channel before PKC/channel selection.
-    ChannelIndex effectiveChannel = sentChannel;
-    if (!forcedPki && effectiveChannel == 0 && nodeDB) {
-        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(normalized);
-        if (node && node->channel) {
-            effectiveChannel = node->channel;
-        }
-    }
-
 #if !(MESHTASTIC_EXCLUDE_PKI)
-    bool specialNonPkiChannel = false;
-    if (!forcedPki && effectiveChannel < MAX_NUM_CHANNELS && effectiveChannel < channels.getNumChannels()) {
-        const char *chName = channels.getName(effectiveChannel);
-        specialNonPkiChannel = strcasecmp(chName, Channels::serialChannel) == 0 || strcasecmp(chName, Channels::gpioChannel) == 0;
-    }
-
+    // Match Router::wouldEncryptWithPKC() for TEXT_MESSAGE_APP: the 'serial'/'gpio' PKC exemption applies only to
+    // SERIAL_APP / REMOTE_HARDWARE_APP, so normal text DMs always take the PKC path when we hold a 32-byte key.
     const bool routerUsesPkc =
 #if ARCH_PORTDUINO
         !portduino_config.force_simradio &&
 #endif
-        !owner.is_licensed && config.security.private_key.size == 32 && !specialNonPkiChannel;
+        !owner.is_licensed && config.security.private_key.size == 32;
 
     if (routerUsesPkc) {
         meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
@@ -1244,13 +1228,24 @@ bool CannedMessageModule::canResendTo(NodeNum targetDest, ChannelIndex targetCha
     }
 #endif
 
-    // Non-PKI path (Ham mode, missing local private key, MESHTASTIC_EXCLUDE_PKI, force_simradio, or serial/gpio
-    // channel): Router::perhapsEncode() rejects any packet with p->pki_encrypted == true (PKI_FAILED).
-    if (forcedPki) {
+    // Non-PKI path (Ham mode, missing local private key, MESHTASTIC_EXCLUDE_PKI, or force_simradio):
+    // Router::perhapsEncode() rejects any packet with p->pki_encrypted == true (PKI_FAILED).
+    const bool forcedPki = nodeDB && sendsAsPki(normalized);
+    if (forcedPki || targetChannel >= MAX_NUM_CHANNELS) {
         return false;
     }
 
-    return targetChannel < MAX_NUM_CHANNELS && isEnabledChannel(effectiveChannel);
+    // Match Router::sendLocal() + getEffectiveChannelIndex(): when sendText() does not force PKI,
+    // channel 0 resolves through the peer's stored node channel.
+    ChannelIndex effectiveChannel = targetChannel;
+    if (effectiveChannel == 0 && nodeDB) {
+        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(normalized);
+        if (node && node->channel) {
+            effectiveChannel = node->channel;
+        }
+    }
+
+    return isEnabledChannel(effectiveChannel);
 }
 
 void CannedMessageModule::resendText(NodeNum targetDest, ChannelIndex targetChannel, const char *message, uint32_t sourceSeq)

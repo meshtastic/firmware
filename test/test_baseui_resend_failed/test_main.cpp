@@ -1069,17 +1069,17 @@ void test_ham_mode_and_serial_gpio_channels_match_router_pki_rules()
     TEST_ASSERT_TRUE(testCanned->canResendTo(PEER_B, 0));
     peerB->channel = 0;
 
-    // 2) Normal non-Ham node: 'serial' and 'gpio' channels skip PKC unless sendText() forced pki_encrypted.
+    // 2) Normal non-Ham node: 'serial' and 'gpio' channels do not exempt TEXT_MESSAGE_APP DMs from PKC.
     owner.is_licensed = false;
     enableSecondaryChannel(2, "serial");
     enableSecondaryChannel(4, "GPIO");
-    TEST_ASSERT_TRUE(testCanned->canResendTo(PEER_B, 2));
-    TEST_ASSERT_TRUE(testCanned->canResendTo(PEER_B, 4));
+    TEST_ASSERT_FALSE(testCanned->canResendTo(PEER_B, 2));
+    TEST_ASSERT_FALSE(testCanned->canResendTo(PEER_B, 4));
     peerB->channel = 2;
-    TEST_ASSERT_TRUE(testCanned->canResendTo(PEER_B, 0));
+    TEST_ASSERT_FALSE(testCanned->canResendTo(PEER_B, 0));
     peerB->channel = 0;
 
-    // Disabled 'serial' channel blocks keyless & warm-only DMs, but hot-key DM still forces PKI on channel 0.
+    // Hot-key and warm-only DMs take the PKC path regardless of channel state, while keyless DMs remain blocked.
     channels.getByIndex(2).role = meshtastic_Channel_Role_DISABLED;
     TEST_ASSERT_FALSE(testCanned->canResendTo(PEER_B, 2));
     TEST_ASSERT_TRUE(testCanned->canResendTo(PEER_A, 2));
@@ -1088,7 +1088,7 @@ void test_ham_mode_and_serial_gpio_channels_match_router_pki_rules()
     uint8_t warmKey[32];
     fillValidPeerKey(warmKey, 0xD0);
     TEST_ASSERT_TRUE(nodeDB->warmStore.absorb(PEER_WARM, 100, warmKey));
-    TEST_ASSERT_FALSE(testCanned->canResendTo(PEER_WARM, 2));
+    TEST_ASSERT_TRUE(testCanned->canResendTo(PEER_WARM, 2));
 #endif
 }
 
