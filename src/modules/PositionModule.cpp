@@ -412,6 +412,15 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
     // Set the class precision value for this particular packet.
     precision = getPositionPrecisionForChannel(channel);
 
+#ifndef MESHTASTIC_EXCLUDE_ATAK
+    // A PLI can't say its fix is coarse, so a TAK Tracker sends one only at full precision (never on a public key)
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER && precision < 32) {
+        if (!sleepOnNextExecution) // keep an armed sleep's deadline: refusals can repeat faster than it
+            armTrackerSleep();     // nothing to send until the channel changes, so a power-saving tracker still sleeps
+        return false;
+    }
+#endif
+
     meshtastic_MeshPacket *p = allocPositionPacket(precision);
     if (p == nullptr) {
         LOG_DEBUG("allocPositionPacket returned a nullptr");
@@ -437,25 +446,29 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
         return false;
     }
 
-    if (IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
-                  meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) &&
-        config.power.is_power_saving) {
-        meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-        if (notification) {
-            notification->level = meshtastic_LogRecord_Level_INFO;
-            notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
-            notification->time = getValidTime(RTCQualityFromNet);
-            sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
-                    Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
-                        1000U);
-            service->sendClientNotification(notification);
-        }
-        sleepOnNextExecution = true;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-
+    armTrackerSleep();
     return true;
+}
+
+void PositionModule::armTrackerSleep()
+{
+    if (!IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
+                   meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) ||
+        !config.power.is_power_saving)
+        return;
+    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
+    if (notification) {
+        notification->level = meshtastic_LogRecord_Level_INFO;
+        notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
+        notification->time = getValidTime(RTCQualityFromNet);
+        sprintf(notification->message, "Sleeping for %us in a moment",
+                Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
+                    1000U);
+        service->sendClientNotification(notification);
+    }
+    sleepOnNextExecution = true;
+    LOG_DEBUG("Start next execution in 5s, then sleep");
+    setIntervalFromNow(FIVE_SECONDS_MS);
 }
 
 #define RUNONCE_INTERVAL 5000;
