@@ -19,6 +19,7 @@
 #include <cstring>
 #include <unity.h>
 
+#include "FSCommon.h"
 #include "configuration.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
@@ -149,6 +150,12 @@ void setUp(void)
     config = meshtastic_LocalConfig_init_zero;
     moduleConfig = meshtastic_LocalModuleConfig_init_zero;
     myNodeInfo.my_node_num = LOCAL_NODE;
+    // Start each test from an empty node DB. The constructor otherwise reloads the nodes.proto the previous test
+    // saved, and the node list grows across the suite until it spills to the warm tier. The global nodeDatabase
+    // outlives each NodeDB and loadProto() leaves it untouched when the file is missing, so clear it too.
+    FSCom.remove(nodeDatabaseFileName);
+    FSCom.remove("/prefs/warm.dat");
+    nodeDatabase.nodes.clear();
     testNodeDB = new NodeDB();
     nodeDB = testNodeDB;
     myNodeInfo.my_node_num = LOCAL_NODE;
