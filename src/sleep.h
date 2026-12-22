@@ -71,4 +71,11 @@ void enableModemSleep();
 #ifdef ARCH_ESP32
 void enableLoraInterrupt();
 bool shouldLoraWake(uint32_t msecToWake);
+
+/// Bracket a radio IRQ attach/detach (RadioLibInterface::enableInterrupt/disableInterrupt) so it cannot
+/// drop the armed LoRa light-sleep wake: Begin takes the wake lock, End re-arms the wake if one is
+/// armed, then releases. Begin returns false in ISR context, where the level check in doLightSleep()
+/// covers the already-latched IRQ instead; End(false) is a no-op.
+bool loraWakeGuardBegin();
+void loraWakeGuardEnd(bool held);
 #endif
