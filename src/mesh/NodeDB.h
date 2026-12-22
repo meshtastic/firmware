@@ -429,9 +429,9 @@ class NodeDB
     bool updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex = 0, bool xeddsaSigned = false,
                     bool pkiEncrypted = false);
 
-    /// A channel slot's key or name changed: its holders proved the old one, so their channel no longer counts.
-    /// @return true if any node lost its proof, so the node database needs saving.
-    bool forgetChannelProof(uint8_t channelIndex);
+    /// The channel settings changed: a stored channel was proved under the old ones, so none counts until proved again.
+    /// @return true if the node database needs saving: a proof cleared now, or one cleared earlier not yet on disk.
+    bool forgetChannelProofs();
 
     /*
      * Sets a node either favorite or unfavorite. Returns true if the node ends
@@ -947,7 +947,7 @@ extern uint32_t error_address;
 #define NODEINFO_BITFIELD_HEARD_SLOT_BITS 12
 #define NODEINFO_BITFIELD_HEARD_SLOT_MASK (((1u << NODEINFO_BITFIELD_HEARD_SLOT_BITS) - 1) << NODEINFO_BITFIELD_HEARD_SLOT_SHIFT)
 // Set when channel was learned from channel-encrypted traffic, which took that slot's key. Clear: the
-// channel is only the default 0, predates this bit (PKI NodeInfo used to set 0), or the slot changed since.
+// channel is only the default 0, predates this bit (PKI NodeInfo used to set 0), or the channels changed since.
 #define NODEINFO_BITFIELD_CHANNEL_PROVEN_SHIFT 24
 #define NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK (1u << NODEINFO_BITFIELD_CHANNEL_PROVEN_SHIFT)
 // Bits 25..31 reserved for future single-bit flags.

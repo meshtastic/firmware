@@ -668,7 +668,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
 
 #ifdef FSCom
         // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
-        if (!XModemAdapter::isValidFilename(r->delete_file_request)) {
+        if (!isValidFilename(r->delete_file_request)) {
             LOG_WARN("Refusing to delete unsafe path");
             myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
             break;
@@ -1448,39 +1448,8 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
     return true;
 }
 
-namespace
-{
-/// What a channel slot decodes with. A node that proved the slot before any of this changed has not proved it now.
-struct ChannelSlotIdentity {
-    CryptoKey key;
-    char name[32];
-    bool aead;
-};
-
-ChannelSlotIdentity channelSlotIdentity(ChannelIndex i)
-{
-    ChannelSlotIdentity id = {};
-    id.key = channels.getKey(i); // disabled is length -1; a secondary without a PSK resolves to the primary's key
-    strncpy(id.name, channels.getName(i), sizeof(id.name) - 1);
-    id.aead = channels.isAEADEnabled(i);
-    return id;
-}
-
-bool sameChannelSlot(const ChannelSlotIdentity &a, const ChannelSlotIdentity &b)
-{
-    return a.key.length == b.key.length && memcmp(a.key.bytes, b.key.bytes, sizeof(a.key.bytes)) == 0 &&
-           strcmp(a.name, b.name) == 0 && a.aead == b.aead;
-}
-} // namespace
-
 void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
 {
-    // One slot's change can move others: secondaries without a PSK use the primary's key.
-    ChannelSlotIdentity before[MAX_NUM_CHANNELS];
-    const ChannelIndex slots = channels.getNumChannels() < MAX_NUM_CHANNELS ? channels.getNumChannels() : MAX_NUM_CHANNELS;
-    for (ChannelIndex i = 0; i < slots; i++)
-        before[i] = channelSlotIdentity(i);
-
     channels.setChannel(cc);
     if (channels.ensureLicensedOperation()) {
         warnLicensedMode();
@@ -1489,18 +1458,15 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     // resolves a secondary channel's key against the primary, so it must see the post-update primaryIndex;
     // running the clamp first could evaluate secondaries against the previous primary and skip the clamp/warning.
     channels.onConfigChanged(); // tell the radios about this change
+    // A channel proved under the old settings must be proved again. Saved with the channels, so a hard reset
+    // cannot load the new ones beside the old proofs.
     int saveWhat = SEGMENT_CHANNELS;
-    for (ChannelIndex i = 0; i < slots; i++) {
-        if (sameChannelSlot(before[i], channelSlotIdentity(i)))
-            continue;
-        // Saved with the new key: after a hard reset the new key must not load beside the old proof.
-        if (nodeDB->forgetChannelProof(i))
-            saveWhat |= SEGMENT_NODEDATABASE;
+    if (nodeDB->forgetChannelProofs())
+        saveWhat |= SEGMENT_NODEDATABASE;
 #if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
-        if (storeForwardModule)
-            storeForwardModule->forgetChannel(i);
+    if (storeForwardModule)
+        storeForwardModule->stopReplay(); // it would go on to send broadcasts stored under the new settings
 #endif
-    }
 
     // Persist the public-key precision clamp for all channels that may be affected (e.g. secondaries
     // that inherit a now-public primary key) and warn the client once if anything was coarsened.
@@ -2044,11 +2010,16 @@ AdminModule::AdminModule() : ProtobufModule("Admin", meshtastic_PortNum_ADMIN_AP
     // boundChannel = Channels::adminChannel;
 }
 
+// On the 64-bit clock: a 32-bit age repeats every ~49.7 days, and a key issued then would read as fresh again.
+bool AdminModule::sessionPasskeyYoungerThan(uint32_t ms) const
+{
+    return Time::getMillisMonotonic() - session_time < ms;
+}
+
 void AdminModule::setPassKey(meshtastic_AdminMessage *res)
 {
-    // Regenerate once there is no session yet or the current key is older than 150s. session_time
-    // holds millis(); the Throttle check is rollover-safe, unlike the previous seconds comparison.
-    if (!sessionPasskeyValid || !Throttle::isWithinTimespanMs(session_time, 150 * 1000UL)) {
+    // Regenerate once there is no session yet or the current key is older than 150s.
+    if (!sessionPasskeyValid || !sessionPasskeyYoungerThan(150 * 1000UL)) {
         // Session passkey authenticates admin replies, so it must be unpredictable: prefer the
         // hardware RNG, falling back to the seeded CSPRNG only when no hardware source exists.
         // Hold cryptLock like the signing path does: this runs on the admin receive path, which on
@@ -2059,7 +2030,7 @@ void AdminModule::setPassKey(meshtastic_AdminMessage *res)
             if (!HardwareRNG::fill(session_passkey, sizeof(session_passkey)))
                 CryptRNG.rand(session_passkey, sizeof(session_passkey));
         }
-        session_time = millis();
+        session_time = Time::getMillisMonotonic();
         sessionPasskeyValid = true;
     }
     memcpy(res->session_passkey.bytes, session_passkey, 8);
@@ -2077,7 +2048,7 @@ bool AdminModule::checkPassKey(meshtastic_AdminMessage *res)
               in[2], in[3], in[4], in[5], in[6], in[7], session_passkey[0], session_passkey[1], session_passkey[2],
               session_passkey[3], session_passkey[4], session_passkey[5], session_passkey[6], session_passkey[7]);
     // Key is valid for 300s from issue; sessionPasskeyValid guards an unissued session.
-    return (sessionPasskeyValid && Throttle::isWithinTimespanMs(session_time, 300 * 1000UL) && res->session_passkey.size == 8 &&
+    return (sessionPasskeyValid && sessionPasskeyYoungerThan(300 * 1000UL) && res->session_passkey.size == 8 &&
             memcmp(res->session_passkey.bytes, session_passkey, 8) == 0);
 }
 

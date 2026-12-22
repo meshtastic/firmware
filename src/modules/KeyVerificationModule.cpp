@@ -295,6 +295,8 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
     hash.update(senderKey, 32);
     hash.update(owner.public_key.bytes, owner.public_key.size);
     hash.finalize(hash1, 32);
+    memcpy(comparedKey, senderKey, 32);
+    hasComparedKey = true;
 
     // generate hash2
     hash.reset();
@@ -365,6 +367,8 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
 
     hash.update(remotePublic.bytes, 32);
     hash.finalize(hash1, 32);
+    memcpy(comparedKey, remotePublic.bytes, 32);
+    hasComparedKey = true;
 
     hash.reset();
     hash.update(&currentNonce, sizeof(currentNonce));
@@ -436,6 +440,8 @@ void KeyVerificationModule::resetToIdle()
 {
     memset(hash1, 0, 32);
     memset(hash2, 0, 32);
+    memset(comparedKey, 0, 32);
+    hasComparedKey = false;
     memset(message, 0, sizeof(message)); // so a later session never shows this one's code
     if (sessionFromRemote)
         lastRemoteSessionMs = Time::skipZero(Time::getMillis()); // start the cooldown when the session ends, not when it opened
@@ -450,6 +456,12 @@ void KeyVerificationModule::resetToIdle()
     crypto->clearPendingPublicKey();
 }
 
+void KeyVerificationModule::forgetNode(NodeNum n)
+{
+    if (n != 0 && n == currentRemoteNode)
+        resetToIdle();
+}
+
 void KeyVerificationModule::commitVerifiedRemoteNode()
 {
     // Only commit once the handshake has reached the user's final confirmation: the security
@@ -458,25 +470,36 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
         LOG_WARN("Key verification not awaiting confirmation, not committing");
         return;
     }
-    // An initiator that did not know the responder can reach this with no NodeDB entry for it: this
-    // module consumes the hash2 reply, so the routing module never sniffs it into NodeDB. The pending
-    // key that reply carried is then the only record, and the user has just confirmed it, so create the
-    // entry from it.
-    meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
-    const bool hasPending = crypto->getPendingPublicKey(currentRemoteNode, pending);
-    meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentRemoteNode);
-    if (!node && hasPending) {
-        nodeDB->commitRemoteKey(currentRemoteNode, pending.bytes, NodeDB::KeyCommitTrust::ManuallyVerified);
-        node = nodeDB->getMeshNode(currentRemoteNode);
-    }
-    if (!node) {
-        LOG_WARN("Attempted to commit key, but unknown node");
+    if (!hasComparedKey) {
+        LOG_WARN("Key verification: no compared key");
+        resetToIdle();
         return;
     }
-    // If we only held the peer's key as a pending (unverified) key during the handshake, commit it to
-    // NodeDB now that the user has confirmed the verification, so future PKI traffic can use it.
-    if (node->public_key.size != 32 && hasPending)
-        node->public_key = pending;
+    // A session that started without a key for the peer compared the one it carried, held as the pending
+    // key. Only such a session may install a key; any other compared a row that has since gone or lost
+    // its key, and confirming it must not put that key back.
+    meshtastic_NodeInfoLite_public_key_t pending = {0, {0}};
+    const bool bootstrap = crypto->getPendingPublicKey(currentRemoteNode, pending) && memcmp(pending.bytes, comparedKey, 32) == 0;
+    // An initiator that did not know the responder can reach this with no NodeDB entry for it: this module
+    // consumes the hash2 reply, so the routing module never sniffs it into NodeDB.
+    meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(currentRemoteNode);
+    if (!node && bootstrap)
+        node = nodeDB->getOrCreateMeshNode(currentRemoteNode); // a warm-tier row returns with its key, checked below
+    if (!node || (node->public_key.size != 32 && !bootstrap)) {
+        LOG_WARN("Key verification: no key for 0x%08x", currentRemoteNode);
+        resetToIdle();
+        return;
+    }
+    // Mark only the key the numbers were computed over. A NodeInfo heard during the handshake can fill
+    // an empty key slot with another key, and the user's confirmation says nothing about that one.
+    if (node->public_key.size != 32) {
+        node->public_key.size = 32;
+        memcpy(node->public_key.bytes, comparedKey, 32);
+    } else if (memcmp(node->public_key.bytes, comparedKey, 32) != 0) {
+        LOG_WARN("Key verification: key of 0x%08x changed", currentRemoteNode);
+        resetToIdle();
+        return;
+    }
     node->bitfield |= NODEINFO_BITFIELD_IS_KEY_MANUALLY_VERIFIED_MASK;
     // Re-commit via the bare-key primitive: writing the same bytes back is a no-op for the hot
     // store, but it routes the TrafficManagement write-through. ManuallyVerified: the user just
@@ -486,8 +509,7 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
     LOG_INFO("Node 0x%08x manually verified with security number %u", currentRemoteNode, currentSecurityNumber);
     if (nodeInfoModule)
         nodeInfoModule->sendOurNodeInfo(currentRemoteNode, false, node->channel, true);
-    crypto->clearPendingPublicKey();
-    currentState = KEY_VERIFICATION_IDLE;
+    resetToIdle(); // the session is over; also clears the pending key
     // Persist the committed key and verified flag so manual verification survives a reboot.
     nodeDB->saveToDisk(SEGMENT_NODEDATABASE);
 }
