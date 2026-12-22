@@ -109,7 +109,7 @@ class STM32WLx_ModuleWrapper : public STM32WLx_Module
 
 class RadioLibInterface : public RadioInterface, protected concurrency::NotifiedWorkerThread
 {
-    MeshPacketQueue txQueue = MeshPacketQueue(MAX_TX_QUEUE);
+    MeshPacketQueue txQueue{MAX_TX_QUEUE};
 
   protected:
     /// Used as our notification from the ISR
@@ -125,20 +125,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     PacketConfig_t getPacketConfig() const
     {
         return {.lora = {.preambleLength = preambleLength,
-                         .implicitHeader = false,
-                         .crcEnabled = true,
-                         // We use auto LDRO, meaning it is enabled if the symbol time is >= 16msec
-                         .ldrOptimize = (1 << sf) / bw >= 16}};
+                         .implicitHeader = (resolvedPath.flags & RADIO_PATH_FLAG_EXPLICIT_HEADER) == 0,
+                         .crcEnabled = (resolvedPath.flags & RADIO_PATH_FLAG_CRC) != 0,
+                         .ldrOptimize = (resolvedPath.flags & RADIO_PATH_FLAG_LDRO) != 0}};
     }
-
-    /**
-     * We use a meshtastic sync word, but hashed with the Channel name.  For releases before 1.2 we used 0x12 (or for very old
-     * loads 0x14) Note: do not use 0x34 - that is reserved for lorawan
-     *
-     * We now use 0x2b (so that someday we can possibly use NOT 2b - because that would be funny pun).  We will be staying with
-     * this code for a long time.
-     */
-    const uint8_t syncWord = 0x2b;
 
     float currentLimit = 100; // 100mA OCP - Should be acceptable for RFM95/SX127x chipset.
 
@@ -171,6 +161,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /// are _trying_ to receive a packet currently (note - we might just be waiting for one)
     bool isReceiving = false;
+    /// Ingress paused during a path-table owner transaction until resumePathWork()/startReceive().
+    volatile bool rxPaused = false;
 
     /// has the radio IRQ ever been armed? latches true and is never cleared, so ISR context only reads it
     volatile bool isrEverArmed = false;
@@ -318,6 +310,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /// Set by a driver's startReceive() when it gives up and leaves RX off; cleared once RX is armed again.
     bool rxOffline = false;
 
+    /// Owner TX attempt state: captured airtime.
+    uint32_t txCapturedAirtimeMsec = 0;
+
     /**
      * Debugging counts
      */
@@ -388,16 +383,26 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     virtual bool isSending();
 
+    void dropPathWork() override;
+    void resumePathWork() override;
+
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) override;
 
     /** Like cancelSending(), but only if the queued packet is addressed to `to` */
     virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+    bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+    bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path) override;
 
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override;
 
     uint8_t packetsInTxQueue() { return txQueue.getMaxLen() - txQueue.getFree(); }
+
+#ifdef PIO_UNIT_TESTING
+    void clearTxQueueForTest();
+#endif
 
     /**
      * Update the noise floor measurement by sampling RSSI from a slow path.
@@ -442,13 +447,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * random timer with certain min. and max. settings
      * @return Timestamp after which the packet may be sent
      */
-    void startTransmitTimer(bool withDelay = true, bool allowShorten = false);
+    void startTransmitTimer(bool withDelay, bool allowShorten, uint32_t slotMsec);
 
     /**
      * timer scaled to SNR of to be flooded packet
      * @return Timestamp after which the packet may be sent
      */
-    void startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten = false);
+    void startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten, uint32_t slotMsec);
 
     /** Detach the sent packet and undo its pre-TX switch; the caller re-arms RX, then finishSentPacket(). */
     meshtastic_MeshPacket *handleTransmitInterrupt();
@@ -463,6 +468,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         uint8_t rxCR;         // the LoRa header's raw coding rate, read with the frame
         bool hasCRC;          // the LoRa header's CRC flag, likewise
         bool headerInfoValid; // false where the chip would not report them
+        RxContext rx;         // captured path/radio identity, pinned until delivered or dropped
     };
 
     /** Read out and deliver the frame behind RX_DONE; with captured, deliver one the readout task already took */
@@ -689,7 +695,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /**
      * If the packet is not already in the late rebroadcast window, move it there
      */
-    void clampToLateRebroadcastWindow(NodeNum from, PacketId id);
+    void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override;
+    void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path) override;
 
     /**
      * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
@@ -697,6 +704,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
 
     bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) override;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path) override;
+#endif
 
     /** Retire RX_DONE and CRC_ERR, and the chip's copy of the frame, for a frame nothing will read out. readData() clears
      * its own, so this is for the early outs in handleReceiveInterrupt() that return before it: left latched, they would

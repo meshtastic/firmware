@@ -410,6 +410,67 @@ float RadioPathService::activeDutyCycleLimit() const
     return limit;
 }
 
+static bool sameTxPath(const RadioPath &a, const RadioPath &b)
+{
+    return std::fabs(a.frequencyMHz - b.frequencyMHz) < 1e-4f && std::fabs(a.bandwidthKHz - b.bandwidthKHz) < 1e-4f &&
+           a.spreadFactor == b.spreadFactor && a.codingRate == b.codingRate && a.syncWord == b.syncWord &&
+           a.preambleLength == b.preambleLength && a.flags == b.flags && a.region == b.region && a.slot == b.slot;
+}
+
+bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p)
+{
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("Drop TX 0x%08x: non-pool packet", p.id);
+        return false;
+    }
+    const bool single = singlePath();
+    if (lookup == PacketContextLookup::NoContext || !(ctx.flags & PACKET_CONTEXT_BOUND) || !ctx.path.valid() ||
+        (single && ctx.expiryMs == 0))
+        return true; // ordinary traffic is inert; only beacon-owned packets are validated/switched
+    if (!validatePacketContext(&p)) {
+        if (single)
+            LOG_WARN("Drop beacon 0x%08x: stale path", p.id);
+        else
+            LOG_WARN("Drop TX 0x%08x: stale path", p.id);
+        return false;
+    }
+    if (single && pathRole(ctx.path) != RadioPathRole::BeaconTarget)
+        return true; // beacon target sharing the home PHY needs validation, no retune
+    RadioPath target;
+    if (!resolve(ctx.path, target))
+        return false;
+    if (!sameTxPath(target, iface.getResolvedPath())) {
+        // Arm restoration before programming: a partial driver failure may have moved the PHY.
+        txActiveIface = &iface;
+        txSwitched = true;
+        if (!iface.reconfigureWithPath(target, ctx.path)) {
+            if (single)
+                LOG_WARN("Beacon TX target program failed, drop 0x%08x", p.id);
+            else
+                LOG_WARN("TX target program failed, drop 0x%08x", p.id);
+            return false;
+        }
+    }
+    return true;
+}
+
+void RadioPathService::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
+{
+    if (txActiveIface == &iface) {
+        txActiveIface = nullptr;
+        if (txSwitched) {
+            txSwitched = false;
+            if (!iface.reconfigure()) {
+                LOG_ERROR("Restore listen path failed; radio offline");
+                iface.disable();
+            }
+        }
+    }
+    (void)outcome;
+}
+
 uint8_t RadioPathService::packetPathRank(const meshtastic_MeshPacket &p) const
 {
     PacketContext ctx;
@@ -417,6 +478,37 @@ uint8_t RadioPathService::packetPathRank(const meshtastic_MeshPacket &p) const
     if (lookup != PacketContextLookup::Present || !ctx.path.valid() || !isLive(ctx.path))
         return 1; // no path, unknown or stale: default rank, behind the live intended path
     return ctx.path.id == 0 ? 0 : 1;
+}
+
+bool RadioPathService::usesTargetPathDutyLimit(const meshtastic_MeshPacket &p) const
+{
+    if (!singlePath())
+        return true;
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    return lookup == PacketContextLookup::Present && ctx.path.valid() && (ctx.flags & PACKET_CONTEXT_BOUND) &&
+           ctx.expiryMs != 0 && pathRole(ctx.path) == RadioPathRole::BeaconTarget;
+}
+
+float RadioPathService::txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p) const
+{
+    (void)iface;
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    if (lookup == PacketContextLookup::NotPool) {
+        LOG_ERROR("Refuse TX duty check: non-pool packet");
+        return 0.0f;
+    }
+    const bool single = singlePath();
+    if (!usesTargetPathDutyLimit(p))
+        return getEffectiveDutyCycle(myRegion); // one path is held to the committed region alone
+    RadioPath target;
+    bool haveTarget = false;
+    const bool beaconTarget =
+        (ctx.flags & PACKET_CONTEXT_BOUND) && ctx.expiryMs != 0 && pathRole(ctx.path) == RadioPathRole::BeaconTarget;
+    if (lookup == PacketContextLookup::Present && ctx.path.valid() && (!single || beaconTarget))
+        haveTarget = resolve(ctx.path, target);
+    return getEffectiveDutyCycle(haveTarget ? &target : nullptr);
 }
 
 bool RadioPathService::retainPath(PathRef ref)
@@ -501,6 +593,24 @@ bool RadioPathService::pathReceives(PathRef ref) const
         return true; // the intended path is always the node's receive anchor
     concurrency::LockGuard guard(&lock);
     return findLocked(ref) && (receivePlacedMask & (uint8_t)(1u << ref.id));
+}
+
+uint32_t RadioPathService::txPacketTimeMsec(RadioInterface &iface, const meshtastic_MeshPacket &p) const
+{
+    uint32_t totalLen = 0;
+    if (p.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
+        totalLen = p.encrypted.size + sizeof(PacketHeader);
+    } else {
+        uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1];
+        const size_t numbytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p.decoded);
+        totalLen = numbytes + sizeof(PacketHeader);
+    }
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
+    RadioPath path;
+    if (!singlePath() && lookup == PacketContextLookup::Present && ctx.path.valid() && resolve(ctx.path, path))
+        return radioPathTimeOnAirMsec(path, totalLen);
+    return iface.getPacketTime(totalLen, false);
 }
 
 uint8_t RadioPathService::intendedLeadChannel() const

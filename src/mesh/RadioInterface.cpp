@@ -921,18 +921,37 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     size_t numbytes = p->which_payload_variant == meshtastic_MeshPacket_decoded_tag
                           ? pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p->decoded)
                           : p->encrypted.size + MESHTASTIC_HEADER_LENGTH;
-    uint32_t packetAirtime = getPacketTime(numbytes + sizeof(PacketHeader));
+    RadioPath attempt;
+    bool haveAttempt = false;
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(p, ctx);
+    if (lookup == PacketContextLookup::NotPool)
+        LOG_ERROR("Retry timing: non-pool packet");
+    else if (!radioPathService.singlePath() && lookup == PacketContextLookup::Present && ctx.path.valid() &&
+             radioPathService.resolve(ctx.path, attempt))
+        haveAttempt = true;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (!haveAttempt && !radioPathService.singlePath() && radioPathService.resolve(radioPathService.intendedPath(), attempt))
+        haveAttempt = true;
+#endif
+    uint32_t packetAirtime = haveAttempt ? radioPathTimeOnAirMsec(attempt, (uint32_t)(numbytes + sizeof(PacketHeader)))
+                                         : getPacketTime((uint32_t)(numbytes + sizeof(PacketHeader)));
+    uint32_t slotMs = haveAttempt ? slotTimeForPath(attempt) : slotTimeMsec;
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
-    // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotTimeMsec +
+    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotMs +
            PROCESSING_TIME_MSEC;
 }
 
 /** The delay to use when we want to send something */
-uint32_t RadioInterface::getTxDelayMsec()
+uint32_t RadioInterface::getTxDelayMsec(const meshtastic_MeshPacket *p)
+{
+    return getTxDelayMsec(slotTimeForPacket(p));
+}
+
+uint32_t RadioInterface::getTxDelayMsec(uint32_t slotMsec)
 {
     /** We wait a random multiple of 'slotTimes' (see definition in header file) in order to avoid collisions.
     The pool to take a random multiple from is the contention window (CW), which size depends on the
@@ -940,7 +959,7 @@ uint32_t RadioInterface::getTxDelayMsec()
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, pow_of_2(CWsize)) * slotTimeMsec;
+    return random(0, pow_of_2(CWsize)) * slotMsec;
 }
 
 /** The CW size to use when calculating SNR_based delays */
@@ -956,11 +975,16 @@ uint8_t RadioInterface::getCWsize(float snr)
 }
 
 /** The worst-case SNR_based packet delay */
-uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
+uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr, const meshtastic_MeshPacket *p)
+{
+    return getTxDelayMsecWeightedWorst(snr, slotTimeForPacket(p));
+}
+
+uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr, uint32_t slotMsec)
 {
     uint8_t CWsize = getCWsize(snr);
-    // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax * slotTimeMsec) + pow_of_2(CWsize) * slotTimeMsec;
+    // offset the maximum delay for routers: (2 * CWmax * slotMsec)
+    return (2 * CWmax * slotMsec) + pow_of_2(CWsize) * slotMsec;
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -992,6 +1016,11 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 /** The delay to use when we want to flood a message */
 uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
+    return getTxDelayMsecWeighted(p, slotTimeForPacket(p));
+}
+
+uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p, uint32_t slotMsec)
+{
     //  high SNR = large CW size (Long Delay)
     //  low SNR = small CW size (Short Delay)
     float snr = p->rx_snr;
@@ -999,11 +1028,11 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
     uint8_t CWsize = getCWsize(snr);
     // LOG_DEBUG("rx_snr of %f so setting CWsize to:%d", snr, CWsize);
     if (shouldRebroadcastEarlyLikeRouter(p)) {
-        delay = random(0, 2 * CWsize) * slotTimeMsec;
+        delay = random(0, 2 * CWsize) * slotMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
     } else {
-        // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(0, pow_of_2(CWsize)) * slotTimeMsec;
+        // offset the maximum delay for routers: (2 * CWmax * slotMsec)
+        delay = (2 * CWmax * slotMsec) + random(0, pow_of_2(CWsize)) * slotMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 
@@ -1570,32 +1599,35 @@ bool RadioInterface::applyModemConfig()
   - MAC processing time (measured on T-beam) */
 uint8_t RadioInterface::getCadSymbolCount() const
 {
-    return myRegion->wideLora ? getCadSymbolCountWideLora() : getCadSymbolCountSubGhz();
+    return getRegion(resolvedPath.region)->wideLora ? getCadSymbolCountWideLora() : getCadSymbolCountSubGhz();
 }
 
 uint32_t RadioInterface::computeSlotTimeMsec()
 {
-    float sumPropagationTurnaroundMACTime = 0.2 + 0.4 + 7; // in milliseconds
-    float symbolTime = pow_of_2(sf) / bw;                  // in milliseconds
+    return slotTimeForPath(resolvedPath);
+}
 
-    if (myRegion->wideLora) {
+uint32_t RadioInterface::slotTimeForPath(const RadioPath &path) const
+{
+    float sumPropagationTurnaroundMACTime = 0.2 + 0.4 + 7;              // in milliseconds
+    float symbolTime = pow_of_2(path.spreadFactor) / path.bandwidthKHz; // in milliseconds
+    const RegionInfo *region = getRegion(path.region);
+    const bool wide = region && region->wideLora;
+    const uint8_t cad = wide ? getCadSymbolCountWideLora() : getCadSymbolCountSubGhz();
+
+    if (wide) {
         // SX1280 datasheet rev 3.3: CAD duration = (cadSymbolNum + (2*SF + 3) / 32) * Ts, the trailing
         // term being the post-scan processing window. Float division: as ints it truncates to 0 for
         // every legal SF. SX1280, LR1120 and LR2021 all run here, so take the count from the driver.
-        return (getCadSymbolCount() + (2.0f * sf + 3) / 32) * symbolTime + sumPropagationTurnaroundMACTime;
+        return (cad + (2.0f * path.spreadFactor + 3) / 32) * symbolTime + sumPropagationTurnaroundMACTime;
     } else {
         // CAD duration for SX127x is max. 2.25 symbols, for SX126x it is number of symbols + 0.5 symbol.
         // getCadSymbolCount() reports the symbols the scan really runs.
-        return max(2.25, getCadSymbolCount() + 0.5) * symbolTime + sumPropagationTurnaroundMACTime;
+        return max(2.25, cad + 0.5) * symbolTime + sumPropagationTurnaroundMACTime;
     }
 }
 
-/**
- * Some regulatory regions limit xmit power.
- * This function should be called by subclasses after setting their desired power.  It might lower it.
- * Re-derives `power` from config each call so a re-init that runs it twice cannot subtract PA gain twice.
- */
-void RadioInterface::limitPower(int8_t loraMaxPower)
+uint32_t RadioInterface::slotTimeForPathRef(const PathRef &pathRef) const
 {
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     if (!radioPathService.singlePath()) {
@@ -1666,17 +1698,28 @@ void RadioInterface::limitPower(int8_t loraMaxPower, int8_t loraMinPower)
 #endif
     if (txPower > loraMaxPower) // Clamp power to maximum defined level
         txPower = loraMaxPower;
-    if (txPower < INT8_MIN) // The driver raises this to its own floor
-        txPower = INT8_MIN;
+    if (txPower < loraMinPower) // INT8_MIN unless the driver passes its own floor
+        txPower = loraMinPower;
     power = (int8_t)txPower;
 
     LOG_INFO("Final Tx power: %d dBm", power);
 }
 
-void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p)
+void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p, const RxContext &rx)
 {
     if (router) {
         p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        if (rxContextIsValid(rx)) {
+            if (!radioPathService.bindRxContext(p, rx)) {
+                LOG_WARN("Drop RX 0x%08x: stale path", p->id);
+                packetPool.release(p);
+                return;
+            }
+        } else if ((rx.flags & RX_CONTEXT_PHYSICAL) && !radioPathService.bindUnknownRxCapture(p, rx)) {
+            LOG_WARN("Drop RX 0x%08x: untaggable capture", p->id);
+            packetPool.release(p);
+            return;
+        }
         router->enqueueReceivedMessage(p);
     }
 }

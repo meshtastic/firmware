@@ -1,13 +1,16 @@
-// RadioInterface/RadioLibInterface configuration, receive-state, and early-relay helpers.
+// RadioInterface/RadioLibInterface configuration, receive-state, early-relay and launch-duty helpers.
 //
-// Why: modem parameters, slot selection, and stale-IRQ handling decide whether the radio hears
-// and transmits on the right channel; RadioInterface::shouldRebroadcastEarlyLikeRouter() in
-// src/mesh/RadioInterface.cpp decides whether CLIENT_BASE jumps into the early ROUTER contention
-// window for a directly heard favorited sender while excluding infrastructure roles (ROUTER,
-// ROUTER_LATE, CLIENT_BASE) favorited for Zero-Cost Hops.
-// Regressions guarded: a preset clamp, a slot formula, a stale RX flag re-arming a frame too
-// early, or roof CLIENT_BASE nodes dogpiling the early ROUTER window on packets originated by a
-// favorited hilltop infrastructure node.
+// Why: modem parameters, slot selection, stale-IRQ handling and RadioLibInterface::startSend()'s
+// duty gate in src/mesh/RadioLibInterface.cpp decide whether the radio hears and transmits on the
+// right channel; RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp
+// decides whether CLIENT_BASE jumps into the early ROUTER contention window for a directly heard
+// favorited sender while excluding infrastructure roles (ROUTER, ROUTER_LATE, CLIENT_BASE) favorited
+// for Zero-Cost Hops. The launch gate applies to several paths only.
+// Regressions guarded: a preset clamp, a slot formula, a stale RX flag re-arming a frame too early,
+// roof CLIENT_BASE nodes dogpiling the early ROUTER window on packets from a favorited hilltop
+// infrastructure node, a queued packet stranded after a launch duty drop, a one-path node refused by
+// the target-aware launch gate, and the transmit timer not re-planned when a lead-path packet takes
+// the queue front.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -19,6 +22,7 @@
 #include "PowerMon.h"
 #include "RadioInterface.h"
 #include "RadioLibInterface.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
@@ -29,6 +33,9 @@
 
 #include "meshtastic/config.pb.h"
 #include "support/MockMeshService.h"
+#ifdef ARCH_PORTDUINO
+#include "platform/portduino/PortduinoGlue.h"
+#endif
 
 static MockMeshService *mockMeshService;
 
@@ -95,11 +102,9 @@ class TestableRadioInterface : public RadioInterface
     uint8_t getSf() const { return sf; }
     float getBw() const { return bw; }
     int8_t getPower() const { return power; }
-    void limitPowerPublic(int8_t loraMaxPower)
-    {
-        resolvedPath.power = config.lora.tx_power; // limitPower() starts from the resolved path, not the config
-        limitPower(loraMaxPower);
-    }
+    void limitPowerPublic(int8_t maxPower, int8_t minPower = INT8_MIN) { limitPower(maxPower, minPower); }
+    void setRequestedPowerPublic(int8_t dbm) { resolvedPath.power = dbm; } // limitPower() starts from the resolved path
+    bool reconfigureWithPathPublic(const RadioPath &path) { return reconfigureWithPath(path); }
 
     size_t beginSendingPublic(meshtastic_MeshPacket *p) { return beginSending(p); }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
@@ -266,6 +271,7 @@ static void presetConfig(meshtastic_Config_LoRaConfig_RegionCode region, meshtas
 static void test_applyModemConfig_tunesTheDocumentedSlotForEveryRegionAndPreset()
 {
     PrimaryNamed named(""); // the default channel: a blank name hashes as the preset name
+    devicestate.owner.is_licensed = true;
     unsigned checked = 0;
     for (const RegionInfo *r = regions; r->code != meshtastic_Config_LoRaConfig_RegionCode_UNSET; r++) {
         for (const meshtastic_Config_LoRaConfig_ModemPreset *p = r->getAvailablePresets(); *p != MODEM_PRESET_END; p++) {
@@ -288,6 +294,7 @@ static void test_applyModemConfig_tunesTheDocumentedSlotForEveryRegionAndPreset(
             checked++;
         }
     }
+    devicestate.owner.is_licensed = false;
     TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(0, checked, "the region table was walked");
 }
 
@@ -295,6 +302,7 @@ static void test_applyModemConfig_tunesTheDocumentedSlotForEveryRegionAndPreset(
 static void test_applyModemConfig_overrideSlotPastCountStaysInBand()
 {
     PrimaryNamed named("Home");
+    devicestate.owner.is_licensed = true; // ITU2_70CM is a licensed amateur region
     config.lora = meshtastic_Config_LoRaConfig_init_zero;
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_ITU2_70CM;
     config.lora.use_preset = false;
@@ -309,8 +317,8 @@ static void test_applyModemConfig_overrideSlotPastCountStaysInBand()
     TEST_ASSERT_TRUE_MESSAGE(testRadio->getFreq() + testRadio->getBw() / 2000 <= 450.0f, "the slot must end inside the band");
 }
 
-/** An unclamped out-of-range pin (already persisted) is dropped: the radio derives, and a valid non-default preset
- *  (MediumFast on US, whose default is LongFast) is kept rather than reset by the failed pin. */
+/** An unclamped out-of-range pin (already persisted) makes the radio derive its slot, but programming leaves
+ *  the operator config untouched, and a valid non-default preset (MediumFast on US) is kept rather than reset. */
 static void test_applyModemConfig_outOfRangePinDerives()
 {
     PrimaryNamed named("");
@@ -324,14 +332,155 @@ static void test_applyModemConfig_outOfRangePinDerives()
     TEST_ASSERT_EQUAL_UINT32(derived, testRadio->getChannelNum());
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, config.lora.modem_preset,
                               "a failed pin must not cost the preset");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, config.lora.channel_num, "the failed pin is dropped");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(999, config.lora.channel_num, "programming must not edit the committed config");
     TEST_ASSERT_TRUE_MESSAGE(RadioInterface::uses_default_frequency_slot, "the radio tunes the derived slot");
+}
+
+/** Programming resolves an effective path but never edits config.lora, so readback and save stay committed. */
+static void test_applyModemConfig_programmingLeavesCommittedConfigAlone()
+{
+    PrimaryNamed named("Home");
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 500; // invalid for EU_868
+    config.lora.spread_factor = 11;
+    config.lora.coding_rate = 5;
+    config.lora.tx_power = 30; // above EU_868's 27 dBm limit
+    config.lora.channel_num = 5000;
+    const meshtastic_Config_LoRaConfig committed = config.lora;
+
+    testRadio->reconfigure();
+
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&committed, &config.lora, sizeof(committed), "programming must not edit config.lora");
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 250.0f, testRadio->getBw());
+    TEST_ASSERT_EQUAL_INT8(27, testRadio->getPower());
+    TEST_ASSERT_EQUAL_UINT32(0, testRadio->getChannelNum());
+
+    // Resolving another candidate must not disturb the committed path either.
+    meshtastic_Config_LoRaConfig other = committed;
+    other.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    other.bandwidth = 125;
+    other.channel_num = 0;
+    other.tx_power = 10;
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(other, "Other", RadioPathResolveOptions{}, false, res));
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&committed, &config.lora, sizeof(committed), "another candidate must not edit config.lora");
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 869.525f, testRadio->getResolvedPath().frequencyMHz);
+    TEST_ASSERT_EQUAL_INT8(27, testRadio->getResolvedPath().power);
+}
+
+/** Driver PA compensation starts from the resolved path power every call, so repeated calls do not subtract twice. */
+static void test_limitPower_appliesCompensationOnce()
+{
+#ifdef ARCH_PORTDUINO
+    PrimaryNamed named("");
+    presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 0);
+    config.lora.tx_power = 20;
+    const size_t savedPoints = portduino_config.num_pa_points;
+    const uint16_t savedGain = portduino_config.tx_gain_lora[0];
+    portduino_config.num_pa_points = 1;
+    portduino_config.tx_gain_lora[0] = 7;
+
+    testRadio->reconfigure();
+    TEST_ASSERT_EQUAL_INT8(20, testRadio->getResolvedPath().power);
+    testRadio->limitPowerPublic(22);
+    TEST_ASSERT_EQUAL_INT8(13, testRadio->getPower());
+    testRadio->limitPowerPublic(22);
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(13, testRadio->getPower(), "a second driver call must not subtract the PA gain twice");
+
+    devicestate.owner.is_licensed = true;
+    testRadio->reconfigure();
+    testRadio->limitPowerPublic(22);
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(20, testRadio->getPower(), "licensed operation bypasses PA compensation");
+    config.lora.tx_power = 30;
+    testRadio->reconfigure();
+    TEST_ASSERT_EQUAL_INT8(30, testRadio->getResolvedPath().power);
+    testRadio->limitPowerPublic(22);
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(22, testRadio->getPower(), "chip maximum still applies when licensed");
+    devicestate.owner.is_licensed = false;
+
+    portduino_config.num_pa_points = savedPoints;
+    portduino_config.tx_gain_lora[0] = savedGain;
+#endif
+}
+
+/** An explicit target path programs the interface without consulting or editing config.lora. */
+static void test_reconfigureWithPath_programsTargetWithoutConfig()
+{
+    PrimaryNamed named("Home");
+    presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 0);
+    config.lora.tx_power = 17;
+    const meshtastic_Config_LoRaConfig committed = config.lora;
+    testRadio->reconfigure();
+    const RadioPath homePath = testRadio->getResolvedPath();
+
+    meshtastic_Config_LoRaConfig target = meshtastic_Config_LoRaConfig_init_zero;
+    target.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    target.use_preset = true;
+    target.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    target.tx_power = 10;
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(target, "Target", RadioPathResolveOptions{}, true, res));
+    TEST_ASSERT_TRUE(testRadio->reconfigureWithPathPublic(res.path));
+
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&committed, &config.lora, sizeof(committed), "target programming must not edit config.lora");
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, res.path.frequencyMHz, testRadio->getFreq());
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, res.path.bandwidthKHz, testRadio->getBw());
+    TEST_ASSERT_EQUAL_UINT8(res.path.spreadFactor, testRadio->getSf());
+    TEST_ASSERT_EQUAL_UINT8(res.path.codingRate, testRadio->getCr());
+    TEST_ASSERT_EQUAL_INT8(10, testRadio->getPower());
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, res.path.frequencyMHz, testRadio->getResolvedPath().frequencyMHz);
+
+    TEST_ASSERT_TRUE(testRadio->reconfigureWithPathPublic(homePath));
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, homePath.frequencyMHz, testRadio->getFreq());
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_US, testRadio->getResolvedPath().region);
+}
+
+/** An admin edit landing while a target path is programmed survives the restore to home. */
+static void test_reconfigureWithPath_editMidSwitchSurvivesHomeRestore()
+{
+    PrimaryNamed named("Home");
+    presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 0);
+    testRadio->reconfigure();
+
+    meshtastic_Config_LoRaConfig target = meshtastic_Config_LoRaConfig_init_zero;
+    target.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    target.use_preset = true;
+    target.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    target.tx_power = 17;
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(target, "Home", RadioPathResolveOptions{}, true, res));
+    TEST_ASSERT_TRUE(testRadio->reconfigureWithPathPublic(res.path));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW;
+    TEST_ASSERT_TRUE(testRadio->reconfigure());
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, testRadio->getResolvedPath().preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, testRadio->getResolvedPath().region);
+}
+
+/** limitPower enforces the chip minimum output; SX126x/STM32WL call it with -9 dBm. */
+static void test_limitPower_enforcesMinimumOutput()
+{
+    PrimaryNamed named("");
+    presetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 0);
+    config.lora.tx_power = -20;
+    testRadio->reconfigure();
+    TEST_ASSERT_EQUAL_INT8(-20, testRadio->getResolvedPath().power);
+
+    testRadio->limitPowerPublic(22, -9);
+    TEST_ASSERT_EQUAL_INT8(-9, testRadio->getPower());
+    testRadio->limitPowerPublic(22);
+    TEST_ASSERT_EQUAL_INT8(-20, testRadio->getPower());
 }
 
 /** A region that names its own slot keeps it, whatever the channel is called: the custom name is not a rule. */
 static void test_clampConfigLora_outOfRangePin_regionSlotOutranksACustomName()
 {
     PrimaryNamed named("NYMesh");
+    devicestate.owner.is_licensed = true; // ITU2_70CM is a licensed amateur region
     presetConfig(meshtastic_Config_LoRaConfig_RegionCode_ITU2_70CM, meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW, 999);
 
     RadioInterface::clampConfigLora(config.lora);
@@ -774,6 +923,8 @@ class TestableRadioLibInterface : public RadioLibInterface
 
     // What getPacketTime() answers, so checkStaleRxFlags() has a max-packet window to time against
     uint32_t packetTimeMs = 0;
+    uint32_t launchCount = 0;
+    meshtastic_MeshPacket *lastLaunchedPacket = nullptr;
 
     void setModem(uint8_t spreadFactor, float bandwidth, uint8_t codingRate)
     {
@@ -886,6 +1037,18 @@ class TestableRadioLibInterface : public RadioLibInterface
     void addReceiveMetadata(meshtastic_MeshPacket *) override {}
     void setRadioIsr(void (*)()) override {}
     void clearRadioIsr() override {}
+
+    // Launch test seams: a successful startSend() records its packet without a chip behind it.
+    void configHardwareForSend() override {}
+    int16_t launchTransmit(size_t) override
+    {
+        lastLaunchedPacket = sendingPacket;
+        launchCount++;
+        return RADIOLIB_ERR_NONE;
+    }
+    void runThreadForTest() { run(); }
+    void clearSendingPacketForTest() { sendingPacket = nullptr; }
+    long pendingTxDelayForTest() { return tillRun(millis()); }
 };
 
 static TestableRadioLibInterface *makeTestableRadioLibInterface()
@@ -1592,7 +1755,7 @@ static const uint16_t kL1Pro1wGain[22] = {18, 18, 18, 18, 18, 18, 17, 17, 17, 17
 static void test_limitPower_curveVeryLowRequestStaysLow()
 {
     PaGainScope scope(22, kL1Pro1wGain);
-    config.lora.tx_power = -115; // -115 - 18 = -133 wrapped to +123 in int8_t
+    testRadio->setRequestedPowerPublic(-115); // -115 - 18 = -133 wrapped to +123 in int8_t
     testRadio->limitPowerPublic(12);
     TEST_ASSERT_LESS_OR_EQUAL_INT(-9, testRadio->getPower()); // at or below the SX126x floor
 }
@@ -1601,7 +1764,7 @@ static void test_limitPower_singleGainVeryLowRequestStaysLow()
 {
     const uint16_t gain[1] = {25}; // EBYTE E22-900M33S
     PaGainScope scope(1, gain);
-    config.lora.tx_power = -110; // -110 - 25 = -135 wrapped to +121 in int8_t
+    testRadio->setRequestedPowerPublic(-110); // -110 - 25 = -135 wrapped to +121 in int8_t
     testRadio->limitPowerPublic(8);
     TEST_ASSERT_LESS_OR_EQUAL_INT(-9, testRadio->getPower());
 }
@@ -1609,10 +1772,10 @@ static void test_limitPower_singleGainVeryLowRequestStaysLow()
 static void test_limitPower_curveNormalRequestsUnchanged()
 {
     PaGainScope scope(22, kL1Pro1wGain);
-    config.lora.tx_power = 20;
+    testRadio->setRequestedPowerPublic(20);
     testRadio->limitPowerPublic(12);
     TEST_ASSERT_EQUAL_INT(2, testRadio->getPower());
-    config.lora.tx_power = 30; // US limit; the curve asks for 14, the ceiling holds it at 12
+    testRadio->setRequestedPowerPublic(30); // US limit; the curve asks for 14, the ceiling holds it at 12
     testRadio->limitPowerPublic(12);
     TEST_ASSERT_EQUAL_INT(12, testRadio->getPower());
 }
@@ -1624,6 +1787,7 @@ void setUp(void)
 
     // RadioInterface computes slotTimeMsec during construction and expects myRegion to be valid.
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    devicestate.owner.is_licensed = false;
     initRegion();
 
     testRadio = new TestableRadioInterface();
@@ -2047,6 +2211,172 @@ static void test_cadHandoffRxEnded_falseWithoutAHandoff()
     delete radioIf;
 }
 
+static meshtastic_MeshPacket *makeDutyTestPacket(PacketId id, meshtastic_MeshPacket_Priority pri, NodeNum from)
+{
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    p->from = from;
+    p->to = 0x22222222;
+    p->id = id;
+    p->priority = pri;
+    p->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    p->encrypted.size = 8;
+    return p;
+}
+
+static void releaseLaunchedForTest(TestableRadioLibInterface *radioIf)
+{
+    if (radioIf->lastLaunchedPacket) {
+        radioIf->clearSendingPacketForTest();
+        packetPool.release(radioIf->lastLaunchedPacket);
+        radioIf->lastLaunchedPacket = nullptr;
+    }
+}
+
+// The launch duty gate: on multi-path it must drop an over-limit front
+// and arm the next queued packet instead of stranding it until an unrelated radio event. A one-path
+// node must skip this second gate entirely.
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void test_startSend_dutyDrop_armsNextQueuedPacket()
+{
+    static AirTime dutyAir;
+    AirTime *savedAirTime = airTime;
+    const meshtastic_Config_LoRaConfig savedLora = config.lora;
+    airTime = &dutyAir;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.tx_enabled = true;
+    config.lora.override_duty_cycle = false;
+    initRegion();
+
+    radioPathService.reset();
+    RadioPath home, side;
+    home.region = side.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    RadioPath paths[2] = {home, side};
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    const PathRef placed[2] = {radioPathService.refFor(0), radioPathService.refFor(1)};
+    radioPathService.noteReceivePlacedPaths(placed, 2);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+
+    auto *radioIf = new TestableRadioLibInterface();
+    radioIf->packetTimeMs = 400000; // 11.1% prospective airtime, over EU_868's 10%
+    meshtastic_MeshPacket *first = makeDutyTestPacket(0x71001001, meshtastic_MeshPacket_Priority_HIGH, 0x11111111);
+    meshtastic_MeshPacket *second = makeDutyTestPacket(0x71001002, meshtastic_MeshPacket_Priority_DEFAULT, 0x22222222);
+    bool sent = radioIf->send(first) == ERRNO_OK && radioIf->send(second) == ERRNO_OK;
+    if (sent)
+        radioIf->runThreadForTest();
+    const uint32_t launchesAfterDrop = radioIf->launchCount;
+    const bool secondStillQueued = radioIf->launchCount == 0 && packetPool.owns(second);
+
+    radioIf->packetTimeMs = 40; // second is admitted
+    if (sent)
+        radioIf->runThreadForTest();
+    const uint32_t launchesAfterNext = radioIf->launchCount;
+    const PacketId launchedId = radioIf->lastLaunchedPacket ? radioIf->lastLaunchedPacket->id : 0;
+    releaseLaunchedForTest(radioIf);
+    delete radioIf;
+    radioPathService.reset();
+    airTime = savedAirTime;
+    config.lora = savedLora;
+    initRegion();
+
+    TEST_ASSERT_TRUE_MESSAGE(sent, "both packets queue");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, launchesAfterDrop, "the over-limit front must not launch");
+    TEST_ASSERT_TRUE_MESSAGE(secondStillQueued, "the allowed packet must remain queued for its own timer");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, launchesAfterNext, "the drop must arm the next packet");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0x71001002, launchedId, "the next packet launches, not the dropped one");
+}
+
+// A lead-path packet taking the front must shorten the timer to the new front's SF7 slot/delay.
+static void test_setTransmitDelay_replansTimerForLeadFront()
+{
+    static AirTime timerAir;
+    AirTime *savedAirTime = airTime;
+    const meshtastic_Config_LoRaConfig savedLora = config.lora;
+    airTime = &timerAir;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.tx_enabled = true;
+    config.lora.override_duty_cycle = true;
+    initRegion();
+
+    radioPathService.reset();
+    RadioPath lead, side;
+    lead.region = side.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    lead.preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+    lead.spreadFactor = 7;
+    side.preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    side.spreadFactor = 11;
+    RadioPath paths[2] = {lead, side};
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    const PathRef leadRef = radioPathService.refFor(0);
+    const PathRef sideRef = radioPathService.refFor(1);
+    const PathRef placed[2] = {leadRef, sideRef};
+    radioPathService.noteReceivePlacedPaths(placed, 2);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+
+    auto *radioIf = new TestableRadioLibInterface();
+    meshtastic_MeshPacket *sideRelay = makeDutyTestPacket(0x71001201, meshtastic_MeshPacket_Priority_HIGH, 0);
+    sideRelay->rx_snr = 5.0f;
+    sideRelay->rx_rssi = -80;
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(sideRelay, sideRef, 0));
+    meshtastic_MeshPacket *leadLocal = makeDutyTestPacket(0x71001202, meshtastic_MeshPacket_Priority_HIGH, 0);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(leadLocal, leadRef, 0));
+
+    bool queued = radioIf->send(sideRelay) == ERRNO_OK;
+    const long beforeLeadMs = queued ? radioIf->pendingTxDelayForTest() : 0;
+    queued = queued && radioIf->send(leadLocal) == ERRNO_OK;
+    const long afterLeadMs = queued ? radioIf->pendingTxDelayForTest() : 0;
+    radioIf->clearTxQueueForTest();
+    delete radioIf;
+    radioPathService.reset();
+    airTime = savedAirTime;
+    config.lora = savedLora;
+    initRegion();
+
+    TEST_ASSERT_TRUE_MESSAGE(queued, "both packets queue");
+    TEST_ASSERT_GREATER_THAN_MESSAGE(500L, beforeLeadMs, "side SF11 relay draws its long delay first");
+    TEST_ASSERT_LESS_THAN_MESSAGE(beforeLeadMs, afterLeadMs, "lead front re-plans the timer earlier");
+    TEST_ASSERT_TRUE_MESSAGE(afterLeadMs <= 63L, "lead SF7 local delay is bounded by its slot");
+}
+#endif
+
+static void test_startSend_onePathSkipsLaunchDutyGate()
+{
+    static AirTime nearLimit;
+    AirTime *savedAirTime = airTime;
+    const meshtastic_Config_LoRaConfig savedLora = config.lora;
+    airTime = &nearLimit;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.tx_enabled = true;
+    config.lora.override_duty_cycle = false;
+    initRegion();
+    radioPathService.reset(); // one receive path
+    // 359999 ms/hour is 9.999972%, under EU_868's 10%. A 400 s packet would exceed it only if the
+    // extra launch gate or prospective admission airtime ran on one path.
+    nearLimit.logAirtime(TX_LOG, 359999);
+
+    auto *radioIf = new TestableRadioLibInterface();
+    radioIf->packetTimeMs = 400000;
+    meshtastic_MeshPacket *p = makeDutyTestPacket(0x71001101, meshtastic_MeshPacket_Priority_DEFAULT, 0x11111111);
+    const bool queued = radioIf->send(p) == ERRNO_OK;
+    if (queued)
+        radioIf->runThreadForTest();
+    const uint32_t launches = radioIf->launchCount;
+    const PacketId launchedId = radioIf->lastLaunchedPacket ? radioIf->lastLaunchedPacket->id : 0;
+    releaseLaunchedForTest(radioIf);
+    delete radioIf;
+    radioPathService.reset();
+    airTime = savedAirTime;
+    config.lora = savedLora;
+    initRegion();
+
+    TEST_ASSERT_TRUE_MESSAGE(queued, "packet queues");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, launches, "one-path node sends the packet");
+    TEST_ASSERT_EQUAL_HEX32(0x71001101, launchedId);
+}
+
 void setup()
 {
     delay(10);
@@ -2090,6 +2420,11 @@ void setup()
     RUN_TEST(test_applyModemConfig_tunesTheDocumentedSlotForEveryRegionAndPreset);
     RUN_TEST(test_applyModemConfig_overrideSlotPastCountStaysInBand);
     RUN_TEST(test_applyModemConfig_outOfRangePinDerives);
+    RUN_TEST(test_applyModemConfig_programmingLeavesCommittedConfigAlone);
+    RUN_TEST(test_limitPower_appliesCompensationOnce);
+    RUN_TEST(test_reconfigureWithPath_programsTargetWithoutConfig);
+    RUN_TEST(test_reconfigureWithPath_editMidSwitchSurvivesHomeRestore);
+    RUN_TEST(test_limitPower_enforcesMinimumOutput);
     RUN_TEST(test_clampConfigLora_outOfRangePin_regionSlotOutranksACustomName);
     RUN_TEST(test_clampConfigLora_outOfRangePin_channelHashRegionHashesTheName);
     RUN_TEST(test_clampConfigLora_inRangePinIsKept);
@@ -2130,6 +2465,11 @@ void setup()
     RUN_TEST(test_cadHandoffRxEnded_everyFramelessEndCounts);
     RUN_TEST(test_cadHandoffRxEnded_anRxStillRunningDoesNotCount);
     RUN_TEST(test_cadHandoffRxEnded_falseWithoutAHandoff);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_startSend_dutyDrop_armsNextQueuedPacket);
+    RUN_TEST(test_setTransmitDelay_replansTimerForLeadFront);
+#endif
+    RUN_TEST(test_startSend_onePathSkipsLaunchDutyGate);
     RUN_TEST(test_preambleHold_isSizedForTheWorstCaseFrame);
     RUN_TEST(test_preambleHold_fallsBackWhenTheRadioCannotTimeTheFrame);
     RUN_TEST(test_preambleHold_fallbackIsScaledToTheWorstCaseCodingRate);

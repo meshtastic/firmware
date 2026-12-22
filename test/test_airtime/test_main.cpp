@@ -8,9 +8,12 @@
 #include "Arduino.h"
 #include "MeshRadio.h"
 #include "NodeDB.h"
+#include "RadioPath.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include "airtime.h"
+#include "mesh/RadioInterface.h"
+#include "mesh/RadioPathHook.h"
 #include "mesh/Router.h"
 #include <cstdint>
 #include <cstdio>
@@ -1110,6 +1113,43 @@ void test_router_send_gate_uses_the_whole_duty_cycle()
                              "the hard gate still admits at 70% of the allowance");
     TEST_ASSERT_TRUE_MESSAGE(Router::airUtilAllowsTx(duty, duty), "exactly the duty cycle is admitted");
     TEST_ASSERT_FALSE_MESSAGE(Router::airUtilAllowsTx(duty + 0.01f, duty), "over the duty cycle is refused");
+    TEST_ASSERT_FALSE_MESSAGE(Router::airUtilAllowsTx(duty - 0.05f, duty, (uint32_t)(MS_IN_HOUR * 0.10f)),
+                              "a prospective packet that crosses the allowance is refused");
+    TEST_ASSERT_TRUE_MESSAGE(Router::airUtilAllowsTx(duty - 0.05f, duty, (uint32_t)(MS_IN_HOUR * 0.0004f)),
+                             "a prospective packet inside the allowance is admitted");
+}
+
+class DutyTestRadio : public RadioInterface
+{
+  public:
+    ErrorCode send(meshtastic_MeshPacket *) override { return ERRNO_OK; }
+    uint32_t getPacketTime(uint32_t, bool) override { return 0; }
+};
+
+// With the whole radio-paths feature excluded, the path hook fan-out must still return the regional
+// duty limit, so Router::send() rejects a saturated restricted region (startSend has
+// no-duty-gate behaviour when the feature is off).
+void test_radioPathHook_txDutyCycleLimit_keepsRegionalAdmission()
+{
+    Time::setTestMillis(0);
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.override_duty_cycle = false;
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    initRegion();
+    const float duty = getEffectiveDutyCycle();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 10.0f, duty);
+
+    DutyTestRadio iface;
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    const float hookDuty = RadioPathHooks::txDutyCycleLimit(iface, *p);
+    packetPool.release(p);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, duty, hookDuty, "the hook duty limit must use the regional limit");
+
+    AirTime a;
+    a.logAirtime(TX_LOG, (uint32_t)(MS_IN_HOUR * 0.20f)); // 20% TX utilisation exceeds EU_868's 10% duty limit
+    TEST_ASSERT_FALSE_MESSAGE(Router::airUtilAllowsTx(a.utilizationTXPercent(), hookDuty),
+                              "a saturated restricted region must refuse TX admission");
 }
 
 // getEffectiveDutyCycle() special-cases EU_866 by role. Every other region -
@@ -1134,6 +1174,49 @@ void test_effective_duty_cycle_special_case_is_eu_866_only()
     TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, eu868Client, eu868Router, "EU_868 must NOT be role-dependent");
 
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+}
+
+// A packet aimed at another region's path obeys the strictest of home and target.
+void test_effective_duty_cycle_for_target_path_uses_strictest_limit()
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    const RadioPath usPath = [] {
+        RadioPath p{};
+        p.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+        return p;
+    }();
+    const RadioPath eu868Path = [] {
+        RadioPath p{};
+        p.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+        return p;
+    }();
+    const RadioPath eu866Path = [] {
+        RadioPath p{};
+        p.region = meshtastic_Config_LoRaConfig_RegionCode_EU_866;
+        return p;
+    }();
+    const RadioPath unsetPath = [] {
+        RadioPath p{};
+        p.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+        return p;
+    }();
+
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    initRegion();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 10.0f, getEffectiveDutyCycle(&eu868Path));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.5f, getEffectiveDutyCycle(&eu866Path));
+    TEST_ASSERT_TRUE(getEffectiveDutyCycle(&usPath) >= 100.0f);
+    TEST_ASSERT_TRUE(getEffectiveDutyCycle(&unsetPath) >= 100.0f);
+    TEST_ASSERT_TRUE(getEffectiveDutyCycle(static_cast<const RadioPath *>(nullptr)) >= 100.0f);
+
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    initRegion();
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, 10.0f, getEffectiveDutyCycle(&usPath), "home limit still applies");
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.5f, getEffectiveDutyCycle(&eu866Path));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 10.0f, getEffectiveDutyCycle(&unsetPath));
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, 10.0f, getEffectiveDutyCycle(&eu866Path), "EU_866 router allowance");
 }
 
 // --- getSilentMinutes() ------------------------------------------------------
@@ -1453,6 +1536,7 @@ void setup()
     RUN_TEST(test_isTxAllowedAirUtil_allows_when_the_region_is_unlimited);
     RUN_TEST(test_isTxAllowedAirUtil_blocks_at_half_the_duty_cycle);
     RUN_TEST(test_router_send_gate_uses_the_whole_duty_cycle);
+    RUN_TEST(test_radioPathHook_txDutyCycleLimit_keepsRegionalAdmission);
     RUN_TEST(test_effective_duty_cycle_special_case_is_eu_866_only);
     RUN_TEST(test_getSilentMinutes_returns_zero_when_already_under_the_limit);
     RUN_TEST(test_getSilentMinutes_returns_a_full_hour_when_nothing_ages_out);
