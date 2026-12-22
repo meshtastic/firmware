@@ -12,6 +12,7 @@ class PressProbe : public TrackballInterruptBase
 {
   public:
     PressProbe() : TrackballInterruptBase("tbpress") {}
+    using TrackballInterruptBase::directionTapCounts;
     using TrackballInterruptBase::PressResult;
     using TrackballInterruptBase::updatePress;
 };
@@ -144,6 +145,77 @@ void test_repeat_emitted_at_clock_zero_still_waits()
     TEST_ASSERT_TRUE(PressProbe::PressResult::LongRepeat == tb.updatePress(false, 0, true));
 }
 
+// --- Direction taps between two polls (directionTapCounts) ---
+
+void test_direction_held_counts(void)
+{
+    TEST_ASSERT_TRUE(PressProbe::directionTapCounts(true, 1010, 1000)); // held: even right after a release
+}
+
+void test_direction_first_tap_counts(void)
+{
+    TEST_ASSERT_TRUE(PressProbe::directionTapCounts(false, 1000, 0)); // no release seen yet
+}
+
+void test_direction_bounce_after_release_is_not_a_tap(void)
+{
+    TEST_ASSERT_FALSE(PressProbe::directionTapCounts(false, 1030, 1000)); // 30 ms: the release's bounce
+    TEST_ASSERT_FALSE(PressProbe::directionTapCounts(false, 1040, 1000)); // 40 ms: still
+    TEST_ASSERT_TRUE(PressProbe::directionTapCounts(false, 1041, 1000));  // a new, quick tap
+    TEST_ASSERT_TRUE(PressProbe::directionTapCounts(false, 1200, 1000));
+}
+
+void test_direction_tap_across_the_millis_wrap(void)
+{
+    TEST_ASSERT_TRUE(PressProbe::directionTapCounts(false, 50, UINT32_MAX - 100));
+    TEST_ASSERT_FALSE(PressProbe::directionTapCounts(false, 5, UINT32_MAX - 10));
+}
+
+// --- Direction presses counted in the interrupt (DirectionPressCounter, TB_COUNT_PRESSES) ---
+
+constexpr uint32_t STABLE_MS = 20;
+
+void test_counter_counts_a_press_once(void)
+{
+    DirectionPressCounter c;
+    c.edge(true, 1000, STABLE_MS);
+    c.edge(false, 1100, STABLE_MS);
+    TEST_ASSERT_EQUAL_UINT8(1, c.count);
+}
+
+void test_counter_ignores_bounces(void)
+{
+    DirectionPressCounter c;
+    c.edge(true, 1000, STABLE_MS);
+    c.edge(false, 1003, STABLE_MS); // press bounce
+    c.edge(true, 1006, STABLE_MS);
+    c.edge(false, 1100, STABLE_MS); // release
+    c.edge(true, 1105, STABLE_MS);  // release bounce
+    c.edge(false, 1108, STABLE_MS);
+    TEST_ASSERT_EQUAL_UINT8(1, c.count);
+}
+
+void test_counter_counts_quick_taps(void)
+{
+    // Five taps 60 ms apart, between two polls a second apart: all of them reach the poll
+    DirectionPressCounter c;
+    for (uint32_t t = 1000; t < 1300; t += 60) {
+        c.edge(true, t, STABLE_MS);
+        c.edge(false, t + 30, STABLE_MS);
+    }
+    TEST_ASSERT_EQUAL_UINT8(5, c.count);
+}
+
+void test_counter_saturates(void)
+{
+    DirectionPressCounter c;
+    for (uint32_t i = 0; i < 300; i++) {
+        c.edge(true, 1000 + i * 100, STABLE_MS);
+        c.edge(false, 1050 + i * 100, STABLE_MS);
+    }
+    TEST_ASSERT_EQUAL_UINT8(255, c.count);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -158,6 +230,14 @@ void setup()
     RUN_TEST(test_hold_across_the_millis_wrap);
     RUN_TEST(test_long_hold_released_before_first_poll_is_not_short);
     RUN_TEST(test_repeat_emitted_at_clock_zero_still_waits);
+    RUN_TEST(test_direction_held_counts);
+    RUN_TEST(test_direction_first_tap_counts);
+    RUN_TEST(test_direction_bounce_after_release_is_not_a_tap);
+    RUN_TEST(test_direction_tap_across_the_millis_wrap);
+    RUN_TEST(test_counter_counts_a_press_once);
+    RUN_TEST(test_counter_ignores_bounces);
+    RUN_TEST(test_counter_counts_quick_taps);
+    RUN_TEST(test_counter_saturates);
     exit(UNITY_END());
 }
 

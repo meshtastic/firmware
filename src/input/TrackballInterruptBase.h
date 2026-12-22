@@ -16,6 +16,22 @@
 #define TB_THRESHOLD 0
 #endif
 
+/// A direction key's presses counted from its edges (TB_COUNT_PRESSES): a press is the pin going low after being stable
+/// at least stableMs, as the bounces of a press or a release come within it. Fed by the interrupt, read by the poll
+struct DirectionPressCounter {
+    volatile uint8_t count = 0;
+    volatile uint32_t lastEdgeTime = 0;
+    volatile bool low = false;
+
+    void edge(bool pinLow, uint32_t nowMs, uint32_t stableMs)
+    {
+        if (pinLow && !low && nowMs - lastEdgeTime >= stableMs && count < 255)
+            count = count + 1;
+        low = pinLow;
+        lastEdgeTime = nowMs;
+    }
+};
+
 class TrackballInterruptBase : public Observable<const InputEvent *>, public concurrency::OSThread
 {
   public:
@@ -55,6 +71,11 @@ class TrackballInterruptBase : public Observable<const InputEvent *>, public con
     /// intPressHandler(), pinLow is the debounced pin state now (pull-up: pressed reads low).
     PressResult updatePress(bool irqLatched, uint32_t irqTimeMs, bool pinLow);
 
+    /// A direction key whose interrupt fired since the last poll: true when it counts as a press, held now, or its edge
+    /// (edgeTimeMs) more than DIRECTION_BOUNCE_MS after the last release seen (lastReleaseMs, 0: none). Earlier edges
+    /// are that release's bounce. Hardware-free, for the unit tests
+    static bool directionTapCounts(bool held, uint32_t edgeTimeMs, uint32_t lastReleaseMs);
+
     // Long press detection for press button
     uint32_t pressStartTime = 0;
     uint32_t directionStartTime = 0;
@@ -65,6 +86,7 @@ class TrackballInterruptBase : public Observable<const InputEvent *>, public con
     uint32_t lastDirectionPressEventTime = 0;
     static const uint32_t LONG_PRESS_DURATION = 500;        // ms
     static const uint32_t LONG_PRESS_REPEAT_INTERVAL = 300; // ms - interval between repeated long press events
+    static const uint32_t DIRECTION_BOUNCE_MS = 40;         // ms - edges this soon after a release are its bounce
 
   private:
     input_broker_event _eventDown = INPUT_BROKER_NONE;
@@ -83,6 +105,20 @@ class TrackballInterruptBase : public Observable<const InputEvent *>, public con
     volatile uint32_t lastPressInterruptTime = 0;
     uint32_t pressIrqSeen = 0;
     bool longPressRepeatSent = false;
+    // When a direction key was last seen released (0: not yet): an edge soon after it is the release's bounce
+    uint32_t lastDirectionRelease = 0;
+
+#if defined(TB_COUNT_PRESSES) && !TB_THRESHOLD
+    // TB_COUNT_PRESSES (a board's choice): the direction keys interrupt on both edges, and the interrupt counts the
+    // presses, so every tap reaches the poll however late it runs (a busy e-ink board polls a second apart). A press is
+    // the pin going low after being stable for PRESS_STABLE_MS: the bounces of a press or a release come within it.
+    // Index: up, down, left, right
+    DirectionPressCounter counters[4];
+    uint32_t lastRepeatTime = 0;
+    static const uint32_t PRESS_STABLE_MS = 20;
+    static const uint32_t DIRECTION_REPEAT_MS = 150;
+    void countEdge(int index, uint8_t pin);
+#endif
 
 #if TB_THRESHOLD
     volatile uint8_t left_counter = 0;
