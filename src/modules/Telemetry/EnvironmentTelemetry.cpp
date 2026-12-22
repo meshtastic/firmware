@@ -173,6 +173,7 @@ static TelemetrySensor *commandSensor = nullptr;
 namespace
 {
 EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Mesh;
+EnvironmentTelemetryModule::DisplayMetric gDisplayMetric = EnvironmentTelemetryModule::DisplayMetric::Auto;
 } // namespace
 
 static constexpr uint16_t TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY = 0x8002;
@@ -193,89 +194,32 @@ void EnvironmentTelemetryModule::setDisplaySource(DisplaySource source)
     }
 }
 
-void EnvironmentTelemetryModule::clearMeasurementPacket()
+EnvironmentTelemetryModule::DisplayMetric EnvironmentTelemetryModule::getDisplayMetric()
 {
-    if (lastMeasurementPacket != nullptr) {
-        packetPool.release(lastMeasurementPacket);
-        lastMeasurementPacket = nullptr;
-    }
+    return gDisplayMetric;
 }
 
-bool EnvironmentTelemetryModule::shouldDisplayRemoteNode(NodeNum nodeNum) const
+void EnvironmentTelemetryModule::setDisplayMetric(DisplayMetric metric)
 {
-    if (nodeNum == 0 || nodeNum == nodeDB->getNodeNum()) {
-        return false;
-    }
-
-    switch (getDisplaySource()) {
-    case DisplaySource::LocalSensor:
-        return false;
-    case DisplaySource::Mesh:
-        return true;
-    case DisplaySource::FavoriteNodesOnly:
-        return nodeDB->isFavorite(nodeNum);
-    }
-
-    return false;
-}
-
-bool EnvironmentTelemetryModule::shouldKeepCurrentRemoteDisplay() const
-{
-    if (lastMeasurementPacket == nullptr) {
-        return false;
-    }
-
-    return shouldDisplayRemoteNode(getFrom(lastMeasurementPacket));
-}
-
-bool EnvironmentTelemetryModule::shouldDisplayLocalMeasurement() const
-{
-    switch (getDisplaySource()) {
-    case DisplaySource::LocalSensor:
-        return true;
-    case DisplaySource::Mesh:
-        return !shouldKeepCurrentRemoteDisplay();
-    case DisplaySource::FavoriteNodesOnly:
-        return false;
-    }
-
-    return false;
-}
-
-bool EnvironmentTelemetryModule::refreshLocalMeasurementPacket()
-{
-    meshtastic_Telemetry local = meshtastic_Telemetry_init_zero;
-    if (!getEnvironmentTelemetry(&local)) {
-        return false;
-    }
-
-    meshtastic_MeshPacket *localPacket = allocDataProtobuf(local);
-    if (localPacket == nullptr) {
-        return false;
-    }
-
-    clearMeasurementPacket();
-    lastMeasurementPacket = packetPool.allocCopy(*localPacket);
-    packetPool.release(localPacket);
-    return lastMeasurementPacket != nullptr;
+    gDisplayMetric = metric;
 }
 
 void EnvironmentTelemetryModule::refreshDisplayedMeasurement()
 {
-    if (shouldDisplayLocalMeasurement()) {
-        if (lastMeasurementPacket != nullptr &&
-            Throttle::isWithinTimespanMs(lastLocalDisplayRefreshMs, LOCAL_DISPLAY_REFRESH_INTERVAL_MS)) {
-            return;
-        }
-        lastLocalDisplayRefreshMs = millis();
-        if (!refreshLocalMeasurementPacket()) {
-            clearMeasurementPacket();
-        }
+    // Only "this node" shows live values: in Mesh a refresh every second would always be the newest
+    if (getDisplaySource() != DisplaySource::LocalSensor ||
+        (lastLocalDisplayRefreshMs != 0 &&
+         Throttle::isWithinTimespanMs(lastLocalDisplayRefreshMs, LOCAL_DISPLAY_REFRESH_INTERVAL_MS)))
         return;
-    }
+    lastLocalDisplayRefreshMs = Time::skipZero(millis());
 
-    if (!shouldKeepCurrentRemoteDisplay()) {
-        clearMeasurementPacket();
+    meshtastic_Telemetry local = meshtastic_Telemetry_init_zero;
+    if (!getEnvironmentTelemetry(&local))
+        return;
+    meshtastic_MeshPacket *localPacket = allocDataProtobuf(local);
+    if (localPacket != nullptr) {
+        readings.storeLocal(*localPacket);
+        packetPool.release(localPacket);
     }
 }
 
@@ -538,176 +482,120 @@ bool EnvironmentTelemetryModule::wantUIFrame()
     return moduleConfig.telemetry.environment_screen_enabled;
 }
 
+namespace
+{
+using EnvMetric = EnvironmentTelemetryModule::DisplayMetric;
+
+bool decodeEnvironment(const meshtastic_MeshPacket *packet, meshtastic_Telemetry &telemetry)
+{
+    return packet &&
+           pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size, &meshtastic_Telemetry_msg,
+                                &telemetry) &&
+           telemetry.which_variant == meshtastic_Telemetry_environment_metrics_tag;
+}
+
+telemetryscreen::Row envRow(EnvMetric metric, const char *label, const String &value, const char *unit)
+{
+    return {(uint8_t)metric, label, value, unit};
+}
+
+// Every reading the packet carries, in display order
+std::vector<telemetryscreen::Row> environmentRows(meshtastic_EnvironmentMetrics &e)
+{
+    // Bound the float metrics before String(float) renders them (see UnitConversions::displaySafeFloat)
+    for (float *f : {&e.temperature, &e.relative_humidity, &e.barometric_pressure, &e.voltage, &e.current, &e.lux, &e.white_lux,
+                     &e.weight, &e.distance, &e.radiation})
+        *f = UnitConversions::displaySafeFloat(*f);
+
+    std::vector<telemetryscreen::Row> rows;
+    if (e.has_temperature) {
+        const bool f = moduleConfig.telemetry.environment_display_fahrenheit;
+        rows.push_back(envRow(EnvMetric::Temperature, "Temp",
+                              String(f ? UnitConversions::CelsiusToFahrenheit(e.temperature) : e.temperature, 1),
+                              f ? "°F" : "°C"));
+    }
+    if (e.has_relative_humidity)
+        rows.push_back(envRow(EnvMetric::Humidity, "Hum", String(e.relative_humidity, 0), "%"));
+    if (e.barometric_pressure != 0)
+        rows.push_back(envRow(EnvMetric::Pressure, "Prss", String(e.barometric_pressure, 0), "hPa"));
+    if (e.has_iaq) {
+        // UBA/BSEC wording, matching Meshtastic-Apple's Iaq enum: this is a VOC proxy, not a
+        // particulate AQI, so EPA's health words belong to the index that actually is one.
+        rows.push_back(envRow(EnvMetric::IAQ, "IAQ", String(e.iaq), ""));
+        rows.back().caption = airquality::iaqBandLabelShort(airquality::iaqBand(e.iaq));
+    }
+    if (e.has_voltage)
+        rows.push_back(envRow(EnvMetric::Voltage, "Volt", String(e.voltage, 1), "V"));
+    if (e.has_current)
+        rows.push_back(envRow(EnvMetric::Current, "Curr", String(e.current, 0), "mA"));
+    if (e.lux != 0)
+        rows.push_back(envRow(EnvMetric::Light, "Light", String(e.lux, 0), "lx"));
+    if (e.white_lux != 0)
+        rows.push_back(envRow(EnvMetric::WhiteLight, "White", String(e.white_lux, 0), "lx"));
+    if (e.weight != 0)
+        rows.push_back(envRow(EnvMetric::Weight, "Weight", String(e.weight, 1), "kg"));
+    if (e.distance != 0)
+        rows.push_back(envRow(EnvMetric::Level, "Level", String(e.distance, 0), "mm"));
+    if (e.radiation != 0)
+        rows.push_back(envRow(EnvMetric::Radiation, "Rad", String(e.radiation, 2), "µR/h"));
+    return rows;
+}
+} // namespace
+
+std::vector<EnvironmentTelemetryModule::DisplayMetric> EnvironmentTelemetryModule::availableMetrics() const
+{
+    std::vector<DisplayMetric> metrics;
+    uint32_t atMs;
+    meshtastic_Telemetry telemetry;
+    if (decodeEnvironment(readings.shown(getDisplaySource(), atMs), telemetry))
+        for (const telemetryscreen::Row &r : environmentRows(telemetry.variant.environment_metrics))
+            metrics.push_back((DisplayMetric)r.metric);
+    return metrics;
+}
+
 #if HAS_SCREEN
 void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
-    // === Setup display ===
-    display->clear();
-    display->setFont(FONT_SMALL);
-    display->setTextAlignment(TEXT_ALIGN_LEFT);
-    int line = 1;
-
-    // === Set Title
-    const char *titleStr = (graphics::currentResolution == graphics::ScreenResolution::High) ? "Environment" : "Env.";
-
-    // === Header ===
-    graphics::drawCommonHeader(display, x, y, titleStr);
-
-    // === Row spacing setup ===
-    const int rowHeight = FONT_HEIGHT_SMALL - 4;
-    int currentY = graphics::getTextPositions(display)[line++];
-
-    // === Show "No Telemetry" if no data available ===
-    if (!lastMeasurementPacket) {
-        display->drawString(x, currentY, "No Telemetry");
-        return;
-    }
-
-    // Decode the telemetry message from the latest received packet
-    const meshtastic_Data &p = lastMeasurementPacket->decoded;
+    uint32_t atMs;
+    bool isLocal;
+    const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs, &isLocal);
     meshtastic_Telemetry telemetry;
-    if (!pb_decode_from_bytes(p.payload.bytes, p.payload.size, &meshtastic_Telemetry_msg, &telemetry)) {
-        display->drawString(x, currentY, "No Telemetry");
-        return;
-    }
+    const bool decoded = decodeEnvironment(packet, telemetry);
+    const std::vector<telemetryscreen::Row> rows =
+        decoded ? environmentRows(telemetry.variant.environment_metrics) : std::vector<telemetryscreen::Row>();
 
-    // Bound the float metrics before String(float) renders them (see UnitConversions::displaySafeFloat);
-    // the stored packet is always the environment variant.
-    {
-        auto &e = telemetry.variant.environment_metrics;
-        e.temperature = UnitConversions::displaySafeFloat(e.temperature);
-        e.relative_humidity = UnitConversions::displaySafeFloat(e.relative_humidity);
-        e.barometric_pressure = UnitConversions::displaySafeFloat(e.barometric_pressure);
-        e.voltage = UnitConversions::displaySafeFloat(e.voltage);
-        e.current = UnitConversions::displaySafeFloat(e.current);
-        e.lux = UnitConversions::displaySafeFloat(e.lux);
-        e.white_lux = UnitConversions::displaySafeFloat(e.white_lux);
-        e.weight = UnitConversions::displaySafeFloat(e.weight);
-        e.distance = UnitConversions::displaySafeFloat(e.distance);
-        e.radiation = UnitConversions::displaySafeFloat(e.radiation);
-    }
-
+    // === IAQ alert: banner above 150, buzzer above 200 ===
+    // Only our own sensor's reading may touch the alert state. In Mesh display mode this frame also
+    // draws remote nodes, and letting a remote one re-arm the ladder would replay the banner
+    // and buzzer for local air that has not recovered. Each sample alerts at most once, so a
+    // last-known reading kept on screen after a failed read cannot repeat it.
     const auto &m = telemetry.variant.environment_metrics;
-
-    // Check if any telemetry field has valid data
-    bool hasAny = m.has_temperature || m.has_relative_humidity || m.barometric_pressure != 0 || m.has_iaq || m.voltage != 0 ||
-                  m.current != 0 || m.lux != 0 || m.white_lux != 0 || m.weight != 0 || m.distance != 0 || m.radiation != 0;
-
-    if (!hasAny) {
-        display->drawString(x, currentY, "No Telemetry");
-        return;
-    }
-
-    // === First line: Show sender name + time since received (left), and first metric (right) ===
-    const bool isLocalTelemetry = (getFrom(lastMeasurementPacket) == nodeDB->getNodeNum());
-    const char *sender = isLocalTelemetry ? "Local Sensor" : getSenderShortName(*lastMeasurementPacket);
-    String leftStr = String(sender);
-    if (!isLocalTelemetry) {
-        uint32_t agoSecs = service->GetTimeSinceMeshPacket(lastMeasurementPacket);
-        String agoStr = (agoSecs > 864000) ? "?"
-                        : (agoSecs > 3600) ? String(agoSecs / 3600) + "h"
-                        : (agoSecs > 60)   ? String(agoSecs / 60) + "m"
-                                           : String(agoSecs) + "s";
-        leftStr += " (" + agoStr + ")";
-    }
-    display->drawString(x, currentY, leftStr); // Left side: who and when
-
-    // === Collect sensor readings as label strings (no icons) ===
-    std::vector<String> entries;
-
-    if (m.has_temperature) {
-        String tempStr = moduleConfig.telemetry.environment_display_fahrenheit
-                             ? "Tmp: " + String(UnitConversions::CelsiusToFahrenheit(m.temperature), 1) + "°F"
-                             : "Tmp: " + String(m.temperature, 1) + "°C";
-        entries.push_back(tempStr);
-    }
-    if (m.has_relative_humidity)
-        entries.push_back("Hum: " + String(m.relative_humidity, 0) + "%");
-    if (m.barometric_pressure != 0)
-        entries.push_back("Prss: " + String(m.barometric_pressure, 0) + " hPa");
-    if (m.has_iaq) {
-        // UBA/BSEC wording, matching Meshtastic-Apple's Iaq enum: this is a VOC proxy, not a
-        // particulate AQI, so EPA's health words belong to the index that actually is one.
+    if (decoded && m.has_iaq && isLocal && atMs != lastAlertSampleMs) {
         const airquality::IaqBand band = airquality::iaqBand(m.iaq);
-        const bool wide = graphics::currentResolution == graphics::ScreenResolution::High;
-        String aqi = "IAQ: " + String(m.iaq) + " (" +
-                     String(wide ? airquality::iaqBandLabel(band) : airquality::iaqBandLabelShort(band)) + ")";
-
-        // Thresholds are unchanged: banner above 150, buzzer above 200. Both land exactly on a
-        // band start under the new cuts, so the relabel moves no behaviour.
-        String bannerMsg;
-        uint8_t alertBand = 0; // 0 = below the banner threshold
-        if (m.iaq > 150) {
-            bannerMsg = String(airquality::iaqBandLabel(band)) + " IAQ";
-            alertBand = (uint8_t)band - (uint8_t)airquality::IaqBand::LightlyPolluted;
-        }
-
-        entries.push_back(aqi);
-
-        // === IAQ alert logic ===
-        // Only our own reading may touch the alert state. In Mesh display mode this frame also
-        // draws remote nodes, and letting a remote one re-arm the ladder would replay the banner
-        // and buzzer for local air that has not recovered.
-        if (isLocalTelemetry) {
-            if (!alertBand) {
-                lastAlertBand = 0; // back under the threshold: re-arm escalation
-            } else {
-                // A step up in band bypasses the cooldown: a fast climb through two bands would
-                // otherwise show only the first banner and never reach the buzzer.
-                const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
-                if (alertBand > lastAlertBand || cooledDown) {
-                    LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg.c_str());
-                    screen->showSimpleBanner(bannerMsg.c_str(), 3000);
-
-                    // Only buzz if IAQ is over 200
-                    if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute()) {
-                        playLongBeep();
-                    }
-
-                    lastAlertMs = Time::skipZero(Time::getMillis());
-                    lastAlertBand = alertBand;
-                }
+        const uint8_t alertBand = m.iaq > 150 ? (uint8_t)band - (uint8_t)airquality::IaqBand::LightlyPolluted : 0;
+        if (!alertBand) {
+            lastAlertBand = 0; // back under the threshold: re-arm escalation
+        } else {
+            // A step up in band bypasses the cooldown: a fast climb through two bands would
+            // otherwise show only the first banner and never reach the buzzer.
+            const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
+            if (alertBand > lastAlertBand || cooledDown) {
+                const String bannerMsg = String(airquality::iaqBandLabel(band)) + " IAQ";
+                LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg.c_str());
+                screen->showSimpleBanner(bannerMsg.c_str(), 3000);
+                if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute())
+                    playLongBeep();
+                lastAlertMs = Time::skipZero(Time::getMillis());
+                lastAlertBand = alertBand;
+                lastAlertSampleMs = atMs;
             }
         }
     }
-    if (m.voltage != 0 || m.current != 0)
-        entries.push_back(String(m.voltage, 1) + "V / " + String(m.current, 0) + "mA");
-    if (m.lux != 0)
-        entries.push_back("Light: " + String(m.lux, 0) + "lx");
-    if (m.white_lux != 0)
-        entries.push_back("White: " + String(m.white_lux, 0) + "lx");
-    if (m.weight != 0)
-        entries.push_back("Weight: " + String(m.weight, 0) + "kg");
-    if (m.distance != 0)
-        entries.push_back("Level: " + String(m.distance, 0) + "mm");
-    if (m.radiation != 0)
-        entries.push_back("Rad: " + String(m.radiation, 2) + " µR/h");
 
-    // === Show first available metric on top-right of first line ===
-    if (!entries.empty()) {
-        String valueStr = entries.front();
-        int rightX = SCREEN_WIDTH - display->getStringWidth(valueStr);
-        display->drawString(rightX, currentY, valueStr);
-        entries.erase(entries.begin()); // Remove from queue
-    }
-
-    // === Advance to next line for remaining telemetry entries ===
-    currentY += rowHeight;
-
-    // === Draw remaining entries in 2-column format (left and right) ===
-    for (size_t i = 0; i < entries.size(); i += 2) {
-        // Left column
-        display->drawString(x, currentY, entries[i]);
-
-        // Right column if it exists
-        if (i + 1 < entries.size()) {
-            int rightX = SCREEN_WIDTH / 2;
-            display->drawString(rightX, currentY, entries[i + 1]);
-        }
-
-        currentY += rowHeight;
-    }
-    graphics::drawCommonFooter(display, x, y);
+    const int selected = telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)EnvMetric::Temperature});
+    const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Environment" : "Env.";
+    telemetryscreen::draw(display, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
+                          getDisplaySource());
 }
 #endif
 
@@ -743,13 +631,7 @@ bool EnvironmentTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPac
         // pull last-known values across reboots and replays.
         nodeDB->updateTelemetry(getFrom(&mp), *t, RX_SRC_RADIO);
 
-        const NodeNum senderNode = getFrom(&mp);
-        if (shouldDisplayRemoteNode(senderNode)) {
-            clearMeasurementPacket();
-            lastMeasurementPacket = packetPool.allocCopy(mp);
-        } else if (!shouldKeepCurrentRemoteDisplay()) {
-            refreshDisplayedMeasurement();
-        }
+        readings.storeRemote(mp);
     }
 
     return false; // Let others look at this message also if they want
@@ -919,6 +801,7 @@ bool EnvironmentTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
                 p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
             else
                 p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
+            readings.storeLocal(*p);
             if (phoneOnly) {
                 LOG_INFO("Send packet to phone");
                 service->sendToPhone(p);

@@ -58,6 +58,9 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/EnvironmentTelemetry.h"
 #endif
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+#include "modules/Telemetry/AirQualityTelemetry.h"
+#endif
 #include "security/LockdownDisplay.h"
 
 #if !MESHTASTIC_EXCLUDE_GPS
@@ -2205,19 +2208,25 @@ int Screen::handleUIFrameEvent(const UIFrameEvent *event)
     return 0;
 }
 
-// Only the environmental telemetry frame answers SELECT with a menu. A module frame that has none
-// must not claim the press, or every frame matched after it in the dispatch chain is unreachable.
-static bool moduleFrameHasMenu(size_t frame)
+// Only the environmental and air quality telemetry frames answer SELECT with a menu. A module frame that
+// has none must not claim the press, or every frame matched after it in the dispatch chain is unreachable.
+enum class ModuleFrameMenu { None, Environment, AirQuality };
+static ModuleFrameMenu moduleFrameMenu(size_t frame)
 {
-#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
     // moduleFrames bounds the module-frame region, before favorites are appended; its leading slots
     // are nullptr padding for the built-in frames, so only a non-null entry is a real module frame.
     const MeshModule *module = frame < moduleFrames.size() ? moduleFrames.at(frame) : nullptr;
-    return module != nullptr && environmentTelemetryModule != nullptr && environmentTelemetryModule->ownsFrame(module);
-#else
-    (void)frame;
-    return false;
+    if (module == nullptr)
+        return ModuleFrameMenu::None;
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+    if (environmentTelemetryModule != nullptr && environmentTelemetryModule->ownsFrame(module))
+        return ModuleFrameMenu::Environment;
 #endif
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+    if (airQualityTelemetryModule != nullptr && airQualityTelemetryModule->ownsFrame(module))
+        return ModuleFrameMenu::AirQuality;
+#endif
+    return ModuleFrameMenu::None;
 }
 
 int Screen::handleInputEvent(const InputEvent *event)
@@ -2441,8 +2450,10 @@ int Screen::handleInputEvent(const InputEvent *event)
                             menuHandler::textMessageBaseMenu();
                         }
                     }
-                } else if (moduleFrameHasMenu(this->ui->getUiState()->currentFrame)) {
+                } else if (moduleFrameMenu(this->ui->getUiState()->currentFrame) == ModuleFrameMenu::Environment) {
                     menuHandler::environmentTelemetryMenu();
+                } else if (moduleFrameMenu(this->ui->getUiState()->currentFrame) == ModuleFrameMenu::AirQuality) {
+                    menuHandler::airQualityTelemetryMenu();
                 } else if (framesetInfo.positions.firstFavorite != 255 &&
                            this->ui->getUiState()->currentFrame >= framesetInfo.positions.firstFavorite &&
                            this->ui->getUiState()->currentFrame <= framesetInfo.positions.lastFavorite) {

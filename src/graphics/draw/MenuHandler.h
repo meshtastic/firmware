@@ -49,6 +49,10 @@ class menuHandler
         NumberTest,
         EnvironmentTelemetryMenu,
         EnvironmentTelemetrySourceMenu,
+        EnvironmentTelemetryMetricMenu,
+        AirQualityTelemetryMenu,
+        AirQualityTelemetrySourceMenu,
+        AirQualityTelemetryMetricMenu,
         WifiToggleMenu,
         BluetoothToggleMenu,
         ScreenOptionsMenu,
@@ -137,6 +141,10 @@ class menuHandler
     static void numberTest();
     static void environmentTelemetryMenu();
     static void environmentTelemetrySourceMenu();
+    static void environmentTelemetryMetricMenu();
+    static void airQualityTelemetryMenu();
+    static void airQualityTelemetrySourceMenu();
+    static void airQualityTelemetryMetricMenu();
     static void wifiBaseMenu();
     static void wifiToggleMenu();
     static void screenOptionsMenu();

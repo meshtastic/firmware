@@ -24,6 +24,34 @@
 
 static constexpr uint16_t TX_HISTORY_KEY_AIR_QUALITY_TELEMETRY = 0x8004;
 
+AirQualityTelemetryModule *airQualityTelemetryModule = nullptr;
+
+namespace
+{
+AirQualityTelemetryModule::DisplaySource gAqDisplaySource = AirQualityTelemetryModule::DisplaySource::Mesh;
+AirQualityTelemetryModule::DisplayMetric gAqDisplayMetric = AirQualityTelemetryModule::DisplayMetric::Auto;
+} // namespace
+
+AirQualityTelemetryModule::DisplaySource AirQualityTelemetryModule::getDisplaySource()
+{
+    return gAqDisplaySource;
+}
+
+void AirQualityTelemetryModule::setDisplaySource(DisplaySource source)
+{
+    gAqDisplaySource = source;
+}
+
+AirQualityTelemetryModule::DisplayMetric AirQualityTelemetryModule::getDisplayMetric()
+{
+    return gAqDisplayMetric;
+}
+
+void AirQualityTelemetryModule::setDisplayMetric(DisplayMetric metric)
+{
+    gAqDisplayMetric = metric;
+}
+
 // Sensors
 #include "AirQualityBands.h"
 #include "Sensor/AddI2CSensorTemplate.h"
@@ -340,127 +368,97 @@ bool AirQualityTelemetryModule::wantUIFrame()
     return moduleConfig.telemetry.air_quality_screen_enabled;
 }
 
+namespace
+{
+using Metric = AirQualityTelemetryModule::DisplayMetric;
+
+bool decodeAirQuality(const meshtastic_MeshPacket *packet, meshtastic_Telemetry &telemetry)
+{
+    return packet &&
+           pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size, &meshtastic_Telemetry_msg,
+                                &telemetry) &&
+           telemetry.which_variant == meshtastic_Telemetry_air_quality_metrics_tag;
+}
+
+telemetryscreen::Row row(Metric metric, const char *label, const String &value, const char *unit)
+{
+    return {(uint8_t)metric, label, value, unit};
+}
+
+// Every reading the packet carries, in display order
+std::vector<telemetryscreen::Row> airQualityRows(meshtastic_AirQualityMetrics &m)
+{
+    // Same String(float) stack-overflow guard as EnvironmentTelemetry: their raw bytes are unvalidated on decode
+    for (float *f : {&m.form_formaldehyde, &m.pm_voc_idx, &m.pm_nox_idx, &m.pm_temperature, &m.pm_humidity, &m.co2_temperature,
+                     &m.co2_humidity, &m.form_temperature, &m.form_humidity})
+        *f = UnitConversions::displaySafeFloat(*f);
+
+    std::vector<telemetryscreen::Row> rows;
+    if (m.has_pm10_standard)
+        rows.push_back(row(Metric::PM1, "PM1", String(m.pm10_standard), "ug/m3"));
+    if (m.has_pm25_standard) {
+        rows.push_back(row(Metric::PM25, "PM2.5", String(m.pm25_standard), "ug/m3"));
+        rows.back().caption = airquality::pmBandLabel(airquality::pm25Band(m.pm25_standard));
+    }
+    if (m.has_pm100_standard) {
+        rows.push_back(row(Metric::PM10, "PM10", String(m.pm100_standard), "ug/m3"));
+        rows.back().caption = airquality::pmBandLabel(airquality::pm100Band(m.pm100_standard));
+    }
+    if (m.has_co2)
+        rows.push_back(row(Metric::CO2, "CO2", String(m.co2), "ppm"));
+    if (m.has_form_formaldehyde)
+        rows.push_back(row(Metric::HCHO, "HCHO", String(m.form_formaldehyde, 0), "ppb"));
+    // The gas indexes last: relative to the sensor's own history, so they mislead on their own
+    if (m.has_pm_voc_idx) {
+        const uint16_t voc = airquality::indexFromFloat(m.pm_voc_idx);
+        rows.push_back(row(Metric::VOC, "VOC", String(voc), ""));
+        // VOC has published bands; 100 is the device's own baseline and stays bare
+        rows.back().caption = airquality::vocBandLabel(airquality::vocBand(voc));
+    }
+    if (m.has_pm_nox_idx)
+        rows.push_back(row(Metric::NOx, "NOx", String(airquality::indexFromFloat(m.pm_nox_idx)), ""));
+
+    // One temperature and humidity per node: the particulate sensor's first, then the CO2 or HCHO sensor's
+    if (m.has_pm_temperature || m.has_co2_temperature || m.has_form_temperature) {
+        const float c = m.has_pm_temperature ? m.pm_temperature : m.has_co2_temperature ? m.co2_temperature : m.form_temperature;
+        const bool f = moduleConfig.telemetry.environment_display_fahrenheit;
+        rows.push_back(
+            row(Metric::Temperature, "Temp", String(f ? UnitConversions::CelsiusToFahrenheit(c) : c, 1), f ? "°F" : "°C"));
+    }
+    if (m.has_pm_humidity || m.has_co2_humidity || m.has_form_humidity) {
+        const float rh = m.has_pm_humidity ? m.pm_humidity : m.has_co2_humidity ? m.co2_humidity : m.form_humidity;
+        rows.push_back(row(Metric::Humidity, "Hum", String(rh, 0), "%"));
+    }
+    return rows;
+}
+} // namespace
+
+std::vector<AirQualityTelemetryModule::DisplayMetric> AirQualityTelemetryModule::availableMetrics() const
+{
+    std::vector<DisplayMetric> metrics;
+    uint32_t atMs;
+    meshtastic_Telemetry telemetry;
+    if (decodeAirQuality(readings.shown(getDisplaySource(), atMs), telemetry))
+        for (const telemetryscreen::Row &r : airQualityRows(telemetry.variant.air_quality_metrics))
+            metrics.push_back((DisplayMetric)r.metric);
+    return metrics;
+}
+
 #if HAS_SCREEN
 void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
-    // === Setup display ===
-    display->clear();
-    display->setFont(FONT_SMALL);
-    display->setTextAlignment(TEXT_ALIGN_LEFT);
-    int line = 1;
-
-    // === Set Title
-    const char *titleStr = (graphics::currentResolution == graphics::ScreenResolution::High) ? "Air Quality" : "AQ.";
-
-    // === Header ===
-    graphics::drawCommonHeader(display, x, y, titleStr);
-
-    // === Row spacing setup ===
-    const int rowHeight = FONT_HEIGHT_SMALL - 4;
-    int currentY = graphics::getTextPositions(display)[line++];
-
-    // === Show "No Telemetry" if no data available ===
-    if (!lastMeasurementPacket) {
-        display->drawString(x, currentY, "No Telemetry");
-        return;
-    }
-
-    // Decode the telemetry message from the latest received packet
-    const meshtastic_Data &p = lastMeasurementPacket->decoded;
+    uint32_t atMs;
+    const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs);
     meshtastic_Telemetry telemetry;
-    if (!pb_decode_from_bytes(p.payload.bytes, p.payload.size, &meshtastic_Telemetry_msg, &telemetry)) {
-        display->drawString(x, currentY, "No Telemetry");
-        return;
-    }
+    const bool decoded = decodeAirQuality(packet, telemetry);
+    const std::vector<telemetryscreen::Row> rows =
+        decoded ? airQualityRows(telemetry.variant.air_quality_metrics) : std::vector<telemetryscreen::Row>();
 
-    // Same String(float) stack-overflow guard as EnvironmentTelemetry: these are the floats
-    // rendered here, and their raw bytes are unvalidated on decode.
-    telemetry.variant.air_quality_metrics.form_formaldehyde =
-        UnitConversions::displaySafeFloat(telemetry.variant.air_quality_metrics.form_formaldehyde);
-    telemetry.variant.air_quality_metrics.pm_voc_idx =
-        UnitConversions::displaySafeFloat(telemetry.variant.air_quality_metrics.pm_voc_idx);
-    telemetry.variant.air_quality_metrics.pm_nox_idx =
-        UnitConversions::displaySafeFloat(telemetry.variant.air_quality_metrics.pm_nox_idx);
-
-    const auto &m = telemetry.variant.air_quality_metrics;
-
-    // === Collect sensor readings as label strings (no icons) ===
-    std::vector<String> entries;
-
-    // Units only where there is room: on a 128px screen "PM2.5: 27ug/m3" is wider than a column.
-    const bool roomy = graphics::currentResolution == graphics::ScreenResolution::High;
-    const String ug = roomy ? "ug/m3" : "";
-
-    if (m.has_pm10_standard)
-        entries.push_back("PM1: " + String(m.pm10_standard) + ug);
-    if (m.has_pm25_standard)
-        entries.push_back("PM2.5: " + String(m.pm25_standard) + ug);
-    if (m.has_pm100_standard)
-        entries.push_back("PM10: " + String(m.pm100_standard) + ug);
-    if (m.has_co2)
-        entries.push_back("CO2: " + String(m.co2) + (roomy ? "ppm" : ""));
-    if (m.has_form_formaldehyde)
-        entries.push_back("HCHO: " + String(m.form_formaldehyde) + (roomy ? "ppb" : ""));
-    if (m.has_pm_voc_idx) {
-        const uint16_t voc = airquality::indexFromFloat(m.pm_voc_idx);
-        String vocStr = "VOC: " + String(voc);
-        // Band word only where there is room; 100 is the device's own baseline and is left bare.
-        if (graphics::currentResolution == graphics::ScreenResolution::High) {
-            if (const char *band = airquality::vocBandLabel(airquality::vocBand(voc))) {
-                String withBand = vocStr + " (" + String(band) + ")";
-                if (display->getStringWidth(withBand) < SCREEN_WIDTH / 2) // must fit one column
-                    vocStr = withBand;
-            }
-        }
-        entries.push_back(vocStr);
-    }
-    // No band for NOx: its baseline is 1, not 100, and Sensirion publishes nothing to band it with.
-    if (m.has_pm_nox_idx)
-        entries.push_back("NOx: " + String(airquality::indexFromFloat(m.pm_nox_idx)));
-
-    // The render list is the gate: a field that draws can never report "No Telemetry".
-    if (entries.empty()) {
-        display->drawString(x, currentY, "No Telemetry");
-        return;
-    }
-
-    // === First line: Show sender name + time since received (left), and first metric (right) ===
-    const char *sender = getSenderShortName(*lastMeasurementPacket);
-    uint32_t agoSecs = service->GetTimeSinceMeshPacket(lastMeasurementPacket);
-    String agoStr = (agoSecs > 864000) ? "?"
-                    : (agoSecs > 3600) ? String(agoSecs / 3600) + "h"
-                    : (agoSecs > 60)   ? String(agoSecs / 60) + "m"
-                                       : String(agoSecs) + "s";
-
-    String leftStr = String(sender) + " (" + agoStr + ")";
-    display->drawString(x, currentY, leftStr); // Left side: who and when
-
-    // === Show first available metric on top-right of first line, if it clears the sender ===
-    const int gap = 4;
-    if (!entries.empty() && display->getStringWidth(leftStr) + gap + display->getStringWidth(entries.front()) <= SCREEN_WIDTH) {
-        String valueStr = entries.front();
-        int rightX = SCREEN_WIDTH - display->getStringWidth(valueStr);
-        display->drawString(rightX, currentY, valueStr);
-        entries.erase(entries.begin()); // Remove from queue
-    }
-
-    // === Advance to next line for remaining telemetry entries ===
-    currentY += rowHeight;
-
-    // === Draw remaining entries two to a row, or one to a row when a pair would overlap ===
-    for (size_t i = 0; i < entries.size();) {
-        display->drawString(x, currentY, entries[i]);
-        const int rightX = SCREEN_WIDTH / 2;
-        if (i + 1 < entries.size() && display->getStringWidth(entries[i]) + gap <= rightX &&
-            rightX + display->getStringWidth(entries[i + 1]) <= SCREEN_WIDTH) {
-            display->drawString(rightX, currentY, entries[i + 1]);
-            i += 2;
-        } else {
-            i += 1;
-        }
-        currentY += rowHeight;
-    }
-    graphics::drawCommonFooter(display, x, y);
+    const int selected =
+        telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)Metric::PM25, (uint8_t)Metric::CO2});
+    const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Air Quality" : "AQ";
+    telemetryscreen::draw(display, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
+                          getDisplaySource());
 }
 #endif
 
@@ -487,11 +485,10 @@ bool AirQualityTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPack
         if (t->variant.air_quality_metrics.has_pm_voc_idx || t->variant.air_quality_metrics.has_pm_nox_idx)
             LOG_INFO("VOC=%.0f, NOx=%.0f", t->variant.air_quality_metrics.pm_voc_idx, t->variant.air_quality_metrics.pm_nox_idx);
 #endif
-        // release previous packet before occupying a new spot
-        if (lastMeasurementPacket != nullptr)
-            packetPool.release(lastMeasurementPacket);
-
-        lastMeasurementPacket = packetPool.allocCopy(mp);
+        // A request sets the variant with no fields: it is not a reading, so it must not replace the shown one
+        static const meshtastic_AirQualityMetrics empty = meshtastic_AirQualityMetrics_init_zero;
+        if (memcmp(&t->variant.air_quality_metrics, &empty, sizeof(empty)) != 0)
+            readings.storeRemote(mp);
     }
 
     return false; // Let others look at this message also if they want
@@ -608,11 +605,7 @@ bool AirQualityTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
             else
                 p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
 
-            // release previous packet before occupying a new spot
-            if (lastMeasurementPacket != nullptr)
-                packetPool.release(lastMeasurementPacket);
-
-            lastMeasurementPacket = packetPool.allocCopy(*p);
+            readings.storeLocal(*p);
             if (phoneOnly) {
                 LOG_INFO("Sending packet to phone");
                 service->sendToPhone(p);
