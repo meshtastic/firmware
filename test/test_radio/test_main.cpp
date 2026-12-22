@@ -872,7 +872,9 @@ class FakeIrqRadio : public PhysicalLayer
   public:
     uint32_t irqFlags = 0;
     RadioLibTime_t timeOnAirUsec = 0; // what calculateTimeOnAir() answers; 0 reads as an error
-    uint8_t lastCodingRate = 0;       // the CR it was asked to time, so a caller's worst case is visible
+    RadioLibTime_t timeOnAirUsecBySf[13] = {};
+    bool useTimeOnAirBySf = false;
+    uint8_t lastCodingRate = 0; // the CR it was asked to time, so a caller's worst case is visible
     bool lastCrcEnabled = false;
 
     FakeIrqRadio()
@@ -896,6 +898,8 @@ class FakeIrqRadio : public PhysicalLayer
     {
         lastCodingRate = dr.lora.codingRate;
         lastCrcEnabled = pc.lora.crcEnabled;
+        if (useTimeOnAirBySf && dr.lora.spreadingFactor < 13)
+            return timeOnAirUsecBySf[dr.lora.spreadingFactor];
         return timeOnAirUsec;
     }
     Module *getMod() override { return nullptr; }
@@ -945,6 +949,32 @@ class TestableRadioLibInterface : public RadioLibInterface
     bool preambleHoldPeekablePublic() { return preambleHoldPeekable(); }
     void setPreambleLength(uint16_t len) { preambleLength = len; }
     bool receiveDetectedPublic(uint16_t irq) { return receiveDetected(irq, kFakeHeaderValid, kFakePreambleDetected); }
+    void checkCadHandoffTimeoutPublic() { checkCadHandoffTimeout(); }
+    void setCadHandoffStart(uint32_t ms) { cadHandoffRxStart = ms; }
+    uint32_t cadHandoffStart() const { return cadHandoffRxStart; }
+
+    RadioPath armedPaths[2];
+    uint8_t armedCount = 0;
+    void setArmedPaths(const RadioPath *paths, uint8_t count)
+    {
+        armedCount = count > 2 ? 2 : count;
+        for (uint8_t i = 0; i < armedCount; i++)
+            armedPaths[i] = paths[i];
+    }
+    uint8_t armedReceivePaths(RadioPath *out, uint8_t maxCount) const override
+    {
+        if (!out || maxCount == 0)
+            return 0;
+        const uint8_t count = armedCount ? armedCount : 1;
+        const uint8_t n = count < maxCount ? count : maxCount;
+        if (!armedCount) {
+            out[0] = resolvedPath;
+        } else {
+            for (uint8_t i = 0; i < n; i++)
+                out[i] = armedPaths[i];
+        }
+        return n;
+    }
 
     // Chip IRQ masks, as each driver passes its own to receiveDetected()
     static constexpr uint16_t kFakeHeaderValid = 1 << 1;
@@ -2165,6 +2195,184 @@ static void test_checkStaleRxFlags_loneStaleHeaderErrRetiresItsPreambleToo()
     delete radioIf;
 }
 
+static RadioPath rxTimeoutPath(uint8_t sf, float bw, uint16_t preamble = 16)
+{
+    RadioPath path;
+    path.spreadFactor = sf;
+    path.bandwidthKHz = bw;
+    path.preambleLength = preamble;
+    path.codingRate = 5;
+    path.flags = RADIO_PATH_FLAG_EXPLICIT_HEADER | RADIO_PATH_FLAG_CRC;
+    return path;
+}
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void prepareArmedSf7Sf11(TestableRadioLibInterface &radioIf, FakeIrqRadio &phy)
+{
+    const RadioPath paths[2] = {rxTimeoutPath(7, 125.0f), rxTimeoutPath(11, 125.0f)};
+    radioIf.setArmedPaths(paths, 2);
+    radioIf.setModem(7, 125.0f, 5);
+    phy.useTimeOnAirBySf = true;
+    phy.timeOnAirUsecBySf[7] = 200000;   // 200 ms
+    phy.timeOnAirUsecBySf[11] = 2000000; // 2000 ms
+}
+
+static void test_receiveMaxFrameMsec_usesSlowestArmedSf()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 200; // the SF7 window only
+    prepareArmedSf7Sf11(*radioIf, phy);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2000, radioIf->maxRxFrameMsecPublic(), "the slowest armed SF sets the hold");
+    TEST_ASSERT_EQUAL_UINT8(8, phy.lastCodingRate);
+    TEST_ASSERT_TRUE(phy.lastCrcEnabled);
+
+    delete radioIf;
+}
+
+static void test_checkStaleRxFlags_usesSlowestArmedSf()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 123; // single-SF stale window, much shorter than side SF11
+    prepareArmedSf7Sf11(*radioIf, phy);
+    const uint32_t header = phy.getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_VALID);
+
+    Time::setTestMillis(1000);
+    phy.irqFlags = header;
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32(1000, radioIf->rxFlagsSeenMs);
+
+    // Past the SF7 window, still inside the SF11 one: keep the header latched.
+    Time::setTestMillis(1201);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1000, radioIf->rxFlagsSeenMs, "a side SF11 header is not stale at the SF7 window");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(header, phy.irqFlags & header, "the SF11 header must stay latched");
+
+    // Past the SF11 window: now the header has no frame behind it, so re-arm.
+    Time::setTestMillis(3001);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf->rxFlagsSeenMs, "the SF11 header is stale after its own window");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+static void test_receiveDetectedHeaderHold_usesSlowestArmedSf()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 200;
+    prepareArmedSf7Sf11(*radioIf, phy);
+
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(radioIf->receiveDetectedPublic(TestableRadioLibInterface::kFakeHeaderValid));
+    Time::setTestMillis(1201);
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->receiveDetectedPublic(TestableRadioLibInterface::kFakeHeaderValid),
+                             "a header is kept inside the slowest armed SF window");
+    Time::setTestMillis(3001);
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->receiveDetectedPublic(TestableRadioLibInterface::kFakeHeaderValid),
+                              "a header with no RX_DONE is ignored after the slowest armed SF window");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+static void test_preambleHold_usesSlowestArmedSf()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 200;
+    prepareArmedSf7Sf11(*radioIf, phy);
+
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(radioIf->receiveDetectedPublic(TestableRadioLibInterface::kFakePreambleDetected));
+    Time::setTestMillis(1201);
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->preambleHoldActivePublic(), "the hold lasts for the slowest armed SF frame");
+    Time::setTestMillis(3001);
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->preambleHoldActivePublic(), "the hold ends after the slowest armed SF frame");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+static void test_preambleHoldPeekable_usesSlowestArmedSf()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 200;
+    prepareArmedSf7Sf11(*radioIf, phy);
+
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(radioIf->receiveDetectedPublic(TestableRadioLibInterface::kFakePreambleDetected));
+    Time::setTestMillis(1050); // past SF7 header grace (~31 ms), before SF11's (~496 ms)
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->preambleHoldPeekablePublic(), "a side SF11 frame may still show its header");
+    Time::setTestMillis(1500);
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->preambleHoldPeekablePublic(), "past the slowest armed SF grace, the CAD may settle it");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+static void test_checkCadHandoffTimeout_usesSlowestArmedSf()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 200;
+    prepareArmedSf7Sf11(*radioIf, phy);
+    radioIf->setCadHandoffStart(1000);
+
+    Time::setTestMillis(1500); // past 2 x SF7, inside 2 x SF11 (4000 ms)
+    radioIf->checkCadHandoffTimeoutPublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1000, radioIf->cadHandoffStart(), "the handoff timeout is not the SF7 window");
+    Time::setTestMillis(5001);
+    radioIf->checkCadHandoffTimeoutPublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf->cadHandoffStart(), "the handoff times out after the slowest armed SF window");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+#endif
+
+static void test_receiveTimeouts_onePathUnchanged()
+{
+    FakeIrqRadio phy;
+    phy.useTimeOnAirBySf = true;
+    phy.timeOnAirUsecBySf[7] = 200000;
+    phy.timeOnAirUsecBySf[11] = 2000000;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->setModem(7, 125.0f, 5);
+    radioIf->setPreambleLength(16);
+    radioIf->packetTimeMs = 123;
+    const RadioPath side = rxTimeoutPath(11, 125.0f);
+    radioIf->setArmedPaths(&side, 1);
+
+    // One armed path keeps the resolved-modem calculations, ignoring the reported side path.
+    TEST_ASSERT_EQUAL_UINT32(200, radioIf->maxRxFrameMsecPublic());
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(radioIf->receiveDetectedPublic(TestableRadioLibInterface::kFakePreambleDetected));
+    Time::setTestMillis(1031);
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->preambleHoldPeekablePublic(), "one path uses the resolved SF7 grace");
+    Time::setTestMillis(3001);
+    TEST_ASSERT_FALSE(radioIf->preambleHoldActivePublic());
+
+    phy.irqFlags = phy.getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_VALID);
+    Time::setTestMillis(1000);
+    radioIf->checkStaleRxFlags();
+    Time::setTestMillis(1124); // 124 ms since header, past the 123 ms single-path window
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf->rxFlagsSeenMs);
+
+    radioIf->setCadHandoffStart(1000);
+    Time::setTestMillis(1247); // past 2 x 123 ms, before 2 x 2000 ms
+    radioIf->checkCadHandoffTimeoutPublic();
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf->cadHandoffStart());
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
 // cadHandoffRxEnded() in src/mesh/RadioLibInterface.cpp: whether a CAD->RX handoff's RX has ended without a frame, so
 // the radio thread must end the handoff and re-arm. The readout task used to clear a damaged header's CRC_ERR or
 // HEADER_ERR and return, which left the handoff open and the chip possibly in standby until checkCadHandoffTimeout()
@@ -2462,6 +2670,15 @@ void setup()
     RUN_TEST(test_checkStaleRxFlags_headerAfterPreambleRestartsTheWindow);
     RUN_TEST(test_checkStaleRxFlags_validHeaderAfterHeaderErrRestartsTheWindow);
     RUN_TEST(test_checkStaleRxFlags_loneStaleHeaderErrRetiresItsPreambleToo);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_receiveMaxFrameMsec_usesSlowestArmedSf);
+    RUN_TEST(test_checkStaleRxFlags_usesSlowestArmedSf);
+    RUN_TEST(test_receiveDetectedHeaderHold_usesSlowestArmedSf);
+    RUN_TEST(test_preambleHold_usesSlowestArmedSf);
+    RUN_TEST(test_preambleHoldPeekable_usesSlowestArmedSf);
+    RUN_TEST(test_checkCadHandoffTimeout_usesSlowestArmedSf);
+#endif
+    RUN_TEST(test_receiveTimeouts_onePathUnchanged);
     RUN_TEST(test_cadHandoffRxEnded_everyFramelessEndCounts);
     RUN_TEST(test_cadHandoffRxEnded_anRxStillRunningDoesNotCount);
     RUN_TEST(test_cadHandoffRxEnded_falseWithoutAHandoff);

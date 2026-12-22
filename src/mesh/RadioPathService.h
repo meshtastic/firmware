@@ -10,6 +10,10 @@
 
 constexpr uint8_t RADIO_PATH_CHANNEL_INVALID = 0xff;
 
+#ifndef RADIO_PATHS_AUTO_SIDEBANDS
+#define RADIO_PATHS_AUTO_SIDEBANDS 0
+#endif
+
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
 /// Whole feature off: single-path stub; calls fold away so no sidecar/hook/listen-set code is emitted.
 class RadioPathService
@@ -39,6 +43,8 @@ class RadioPathService
     uint8_t channelForPath(PathRef, uint8_t requested) { return requested; }
     bool prepareTx(RadioInterface &, meshtastic_MeshPacket &) { return true; }
     void finishTx(RadioInterface &, meshtastic_MeshPacket &, TxOutcome) {}
+    bool txAttemptActive(const RadioInterface &) const { return false; }
+    void noteTxListenSetLost(const RadioInterface &) {}
     float txDutyCycleLimit(const RadioInterface &, const meshtastic_MeshPacket &) const { return 100.0f; }
     bool usesTargetPathDutyLimit(const meshtastic_MeshPacket &) const { return false; }
     uint8_t packetPathRank(const meshtastic_MeshPacket &) const { return 0; }
@@ -109,6 +115,10 @@ class RadioPathService : public RadioPathHook
 
     bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p) override;
     void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome) override;
+    /// True between a successful prepareTx() and its finishTx() for this interface.
+    bool txAttemptActive(const RadioInterface &iface) const;
+    /// Record that recovery during the active attempt lost the multi-detector listen set.
+    void noteTxListenSetLost(const RadioInterface &iface);
     float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p) const override;
     /// True when target-aware duty gating applies: multi-path, or a bound beacon target on one receive path.
     bool usesTargetPathDutyLimit(const meshtastic_MeshPacket &p) const;
@@ -185,6 +195,7 @@ class RadioPathService : public RadioPathHook
     bool appliedBeaconValid = false;
     const RadioInterface *txActiveIface = nullptr;
     bool txSwitched = false;
+    bool txListenSetLost = false;
 
     Entry *findLocked(PathRef ref);
     const Entry *findLocked(PathRef ref) const;

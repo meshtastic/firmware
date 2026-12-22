@@ -298,9 +298,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Chip-specific recovery of a chip that lost its state to a reset/brownout. Returns true if reprogrammed. */
     virtual bool recoverChipStateLoss() { return false; }
 
+    /** Whether the last chip recovery already armed receive with the restored listen set. */
+    virtual bool recoveryArmedReceive() const { return false; }
+
     /** Throttled recoverChipStateLoss(), so a dead chip can't stall the RX/TX hot paths with repeated begin(). */
     bool maybeRecoverChipStateLoss();
 
+    bool chipRecoveryActive = false;
     uint32_t lastChipRecoveryMs = 0;
 
     /// Consecutive recovery attempts that never got RX armed again, before rebooting to re-run init()
@@ -497,6 +501,24 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     uint32_t preambleHoldStart = 0;
     // Whether a look has found HEADER_VALID since this hold began, which makes it a frame rather than a bare preamble.
     bool preambleHoldHeaderSeen = false;
+
+    /**
+     * Paths the radio is currently armed to receive, in detector order. The base single-PHY driver answers
+     * its resolved path once; a multi-detector driver overrides this with the set it actually programmed.
+     */
+    virtual uint8_t armedReceivePaths(RadioPath *out, uint8_t maxCount) const
+    {
+        if (!out || maxCount == 0)
+            return 0;
+        out[0] = resolvedPath;
+        return 1;
+    }
+
+    /** Airtime in milliseconds for totalPacketLen on one receive path at codingRate, with or without CRC. */
+    uint32_t receivePathPacketMsec(const RadioPath &path, uint32_t totalPacketLen, uint8_t codingRate, bool crcEnabled) const;
+
+    /** Longest packet time at totalPacketLen across the armed receive paths; one path uses getPacketTime. */
+    uint32_t receiveMaxPacketTimeMsec(uint32_t totalPacketLen);
 
     /** Airtime of the longest frame we could be receiving: 255 bytes at CR 4/8 with CRC, whatever our own CR. */
     uint32_t maxRxFrameMsec();

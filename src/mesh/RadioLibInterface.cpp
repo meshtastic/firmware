@@ -197,8 +197,59 @@ bool RadioLibInterface::canSendImmediately()
         return true;
 }
 
+uint32_t RadioLibInterface::receivePathPacketMsec(const RadioPath &path, uint32_t totalPacketLen, uint8_t codingRate,
+                                                  bool crcEnabled) const
+{
+    DataRate_t dr = {};
+    dr.lora.spreadingFactor = path.spreadFactor;
+    dr.lora.bandwidth = path.bandwidthKHz;
+    dr.lora.codingRate = codingRate;
+    PacketConfig_t pc = {};
+    pc.lora.preambleLength = path.preambleLength;
+    pc.lora.implicitHeader = (path.flags & RADIO_PATH_FLAG_EXPLICIT_HEADER) == 0;
+    pc.lora.crcEnabled = crcEnabled;
+    pc.lora.ldrOptimize = (path.flags & RADIO_PATH_FLAG_LDRO) != 0;
+    const RadioLibTime_t usec = iface->calculateTimeOnAir(modemType, dr, pc, totalPacketLen);
+    if (!isRadioLibTimeError(usec))
+        return (usec + 999) / 1000;
+    RadioPath fallback = path;
+    fallback.codingRate = codingRate;
+    if (crcEnabled)
+        fallback.flags |= RADIO_PATH_FLAG_CRC;
+    else
+        fallback.flags &= (uint16_t)~RADIO_PATH_FLAG_CRC;
+    return radioPathTimeOnAirMsec(fallback, totalPacketLen);
+}
+
+uint32_t RadioLibInterface::receiveMaxPacketTimeMsec(uint32_t totalPacketLen)
+{
+    RadioPath paths[MAX_RADIO_PATHS];
+    const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
+    if (count <= 1)
+        return getPacketTime(totalPacketLen);
+    uint32_t maxMsec = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        const uint32_t msec = receivePathPacketMsec(paths[i], totalPacketLen, paths[i].codingRate, true);
+        if (msec > maxMsec)
+            maxMsec = msec;
+    }
+    return maxMsec ? maxMsec : getPacketTime(totalPacketLen);
+}
+
 uint32_t RadioLibInterface::maxRxFrameMsec()
 {
+    RadioPath paths[MAX_RADIO_PATHS];
+    const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
+    if (count > 1) {
+        uint32_t maxMsec = 0;
+        for (uint8_t i = 0; i < count; i++) {
+            const uint32_t msec = receivePathPacketMsec(paths[i], MAX_LORA_PAYLOAD_LEN, 8, true);
+            if (msec > maxMsec)
+                maxMsec = msec;
+        }
+        if (maxMsec)
+            return maxMsec;
+    }
     // A sender's header can carry any CR up to 4/8, and a hold starts before that header can be read.
     DataRate_t dr = getDataRate();
     const uint8_t ourCR = dr.lora.codingRate;
@@ -238,8 +289,20 @@ bool RadioLibInterface::preambleHoldPeekable()
 {
     // A frame we could decode has shown its header by now, so what is left is noise or LoRa we cannot read. Neither is
     // worth the rest of a max-frame hold: let the pre-TX CAD listen and decide (#11933).
-    return preambleHoldActive() && !preambleHoldHeaderSeen &&
-           Throttle::hasElapsed(preambleHoldStart, preambleHeaderGraceMsec(sf, bw, preambleLength));
+    RadioPath paths[MAX_RADIO_PATHS];
+    const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
+    uint32_t graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
+    if (count > 1) {
+        graceMsec = 0;
+        for (uint8_t i = 0; i < count; i++) {
+            const uint32_t grace = preambleHeaderGraceMsec(paths[i].spreadFactor, paths[i].bandwidthKHz, paths[i].preambleLength);
+            if (grace > graceMsec)
+                graceMsec = grace;
+        }
+        if (!graceMsec)
+            graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
+    }
+    return preambleHoldActive() && !preambleHoldHeaderSeen && Throttle::hasElapsed(preambleHoldStart, graceMsec);
 }
 
 bool RadioLibInterface::receiveDetected(uint16_t irq, unsigned long syncWordHeaderValidFlag, unsigned long preambleDetectedFlag)
@@ -1377,7 +1440,7 @@ void RadioLibInterface::checkCadHandoffTimeout()
 {
     // Backstop to the chip's own cadTimeout, which is the primary bound. Doubled so the hardware always
     // expires first; this only catches an RX whose timer stopped on a header that never completed.
-    const uint32_t maxPacketTimeMsec = getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
+    const uint32_t maxPacketTimeMsec = receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
     if (cadHandoffRxStart && Throttle::hasElapsed(cadHandoffRxStart, 2 * maxPacketTimeMsec)) {
         LOG_WARN("CAD>RX timeout");
         cadHandoffRxStart = 0;
@@ -1419,7 +1482,7 @@ void RadioLibInterface::checkStaleRxFlags()
         return;
     }
 
-    const uint32_t maxPacketTimeMsec = getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
+    const uint32_t maxPacketTimeMsec = receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
     switch (staleRxFlagAction(validSeen, errSeen, headerErrWedgesRx(), Time::getMillis() - rxFlagsSeenMs, maxPacketTimeMsec)) {
     case StaleRxFlagAction::Keep:
         break;
@@ -1461,7 +1524,7 @@ void RadioLibInterface::periodicRadioMaintenance()
     if (rxOffline) {
         LOG_WARN("Radio RX offline, retrying");
         RadioSequence seq(this); // a re-init and the arm that follows it are one sequence
-        if (maybeRecoverChipStateLoss())
+        if (maybeRecoverChipStateLoss() && !recoveryArmedReceive())
             startReceive();
         return; // a chip just re-inited (or still dead) has no use for an AGC reset this tick
     }
@@ -1489,6 +1552,8 @@ void RadioLibInterface::periodicRadioMaintenance()
 
 bool RadioLibInterface::maybeRecoverChipStateLoss()
 {
+    if (chipRecoveryActive)
+        return false;
     // One attempt per window: the transient resets this recovers from need a single re-init, and a
     // chip that stays dead must not stall the TX/RX paths with a begin() attempt on every call
     if (lastChipRecoveryMs && Throttle::isWithinTimespanMs(lastChipRecoveryMs, 30 * 1000UL)) {
@@ -1511,7 +1576,9 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     LOG_ERROR("Radio chip state lost mid-operation, re-init");
     RadioSequence seq(this); // begin() and the chip setup behind it must not be split by a readout
+    chipRecoveryActive = true;
     bool recovered = recoverChipStateLoss();
+    chipRecoveryActive = false;
     LOG_INFO("Radio re-init %s", recovered ? "succeeded" : "failed");
     return recovered;
 }

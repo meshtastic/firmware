@@ -250,19 +250,22 @@ template <typename T> bool LR20x0Interface<T>::init()
         }
     }
 
+    bool rxArmed = true;
     if (res == RADIOLIB_ERR_NONE) {
         boundBusyWait();
-        startReceive(); // start receiving
+        rxArmed = armReceive(); // start receiving
     }
 
     lr20x0LastFreqMHz = getFreq();
-    return res == RADIOLIB_ERR_NONE;
+    return res == RADIOLIB_ERR_NONE && rxArmed;
 }
 
 template <typename T> bool LR20x0Interface<T>::reconfigure()
 {
     // A readout between these calls would clear the flags they set up, or move the chip out from under them
     RadioSequence seq(this);
+    const bool deferStartReceive = deferReconfigureStartReceive;
+    deferReconfigureStartReceive = false;
     // Propagated to the return value below, separately from the chip-programming outcome, so a
     // base-class failure isn't masked as success.
     const bool reconfigureSuccess = RadioLibInterface::reconfigure();
@@ -292,7 +295,8 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
         if (!fullBegin(freq))
             return false;
 
-        startReceive();
+        if (!deferStartReceive)
+            startReceive();
         return reconfigureSuccess;
     }
 
@@ -373,7 +377,8 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
         LOG_INFO("LR20x0 recovered after re-init");
     }
 
-    startReceive();
+    if (!deferStartReceive)
+        startReceive();
     lr20x0LastFreqMHz = freq;
     return reconfigureSuccess;
 }
@@ -627,10 +632,11 @@ template <typename T> bool LR20x0Interface<T>::readFifoLevel(uint16_t cmd, uint1
 // For power draw measurements, helpful to force radio to stay sleeping
 // #define SLEEP_ONLY
 
-template <typename T> void LR20x0Interface<T>::startReceive()
+template <typename T> bool LR20x0Interface<T>::armReceive()
 {
 #ifdef SLEEP_ONLY
     sleep();
+    return true;
 #else
 
     int16_t err = trySetStandby();
@@ -646,6 +652,8 @@ template <typename T> void LR20x0Interface<T>::startReceive()
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("StartReceive error: %d", err);
         if (maybeRecoverChipStateLoss()) {
+            if (recoveryArmedReceive())
+                return true;
             lora.setPreambleLength(preambleLength);
             err = lora.startReceive(RADIOLIB_LR2021_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS,
                                     RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
@@ -656,7 +664,7 @@ template <typename T> void LR20x0Interface<T>::startReceive()
         // No assert: leave RX off rather than reboot; periodicRadioMaintenance() re-arms it, throttled
         LOG_ERROR("LR20x0 RX offline %s%d", radioLibErr, err);
         rxOffline = true;
-        return;
+        return false;
     }
 
     RadioLibInterface::startReceive();
@@ -665,7 +673,13 @@ template <typename T> void LR20x0Interface<T>::startReceive()
     // Must be done AFTER starting receive, because startReceive clears (possibly stale) interrupt pending register bits
     enableInterrupt(isrRxLevel0);
     checkRxDoneIrqFlag();
+    return true;
 #endif
+}
+
+template <typename T> void LR20x0Interface<T>::startReceive()
+{
+    (void)armReceive();
 }
 
 template <typename T> uint8_t LR20x0Interface<T>::readChipMode()
@@ -793,7 +807,7 @@ template <typename T> bool LR20x0Interface<T>::isChannelActive()
     // Times the RX that follows a detection. lr20xx_driver calls this field PLL steps of 31.25 us (the
     // datasheet's "32 MHz periods" disagrees); RadioLib scales it as 30.52, so we land ~2% long.
     const RadioLibTime_t cadRxTimeoutUsec =
-        (RadioLibTime_t)getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader), false) * 1000;
+        (RadioLibTime_t)receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader)) * 1000;
     // SetLoraCadParams exit mode: 0x00 CAD only, 0x01 RX on detection, 0x10 TX when clear, as on LR11x0. RadioLib's
     // RADIOLIB_LR2021_CAD_EXIT_MODE_RX is 0x02, which the chip refuses with a processing error (-706), so no scan runs.
     static constexpr uint8_t CAD_EXIT_MODE_RX = 0x01;

@@ -42,6 +42,11 @@ template <class T> class LR20x0Interface : public RadioLibInterface
      * Specific module instance
      */
     T lora;
+    /// When set, the next reconfigure() leaves RX arming to the caller (used to arm only after detector map publish).
+    bool deferReconfigureStartReceive = false;
+
+    /** Chip-side re-init shared by the band-hop and recovery paths: front-end GPIOs, begin(), CRC, RF switch, RX gain */
+    bool fullBegin(float freq);
 
     int16_t getCurrentRSSI() override;
 
@@ -65,6 +70,9 @@ template <class T> class LR20x0Interface : public RadioLibInterface
      * Start waiting to receive a message
      */
     virtual void startReceive() override;
+
+    /** Arm continuous RX; returns false when the chip rejects it and leaves rxOffline set. */
+    bool armReceive();
 
     /**
      *  We override to turn on transmitter power as needed.
@@ -103,9 +111,6 @@ template <class T> class LR20x0Interface : public RadioLibInterface
   private:
     /** A FIFO's fill level in bytes, from GET_TX_FIFO_LEVEL or GET_RX_FIFO_LEVEL; false on SPI failure */
     bool readFifoLevel(uint16_t cmd, uint16_t &level);
-
-    /** Chip-side re-init shared by the band-hop and recovery paths: front-end GPIOs, begin(), CRC, RF switch, RX gain */
-    bool fullBegin(float freq);
 
     /** Board LF PA table after begin(); HF keeps RadioLib default. Warn-only on setOutputPower miss. */
     void applyCustomLfPaTable(float freq);

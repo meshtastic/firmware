@@ -6,6 +6,7 @@
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
+#include "RadioListenSet.h"
 #include "RadioPathService.h"
 #include "Router.h"
 #include "Throttle.h"
@@ -293,6 +294,46 @@ bool RadioPathService::rebuildFromSettings()
         }
     }
 
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    // Automatic side detectors require a detected LR2021; never put a single-PHY SX126x/SX12xx into multipath.
+    if (radioType == LR2021_RADIO && count < MAX_RADIO_PATHS && homeRegion && !homeRegion->wideLora) {
+        const uint8_t baseCount = count;
+        ListenCandidate candidates[MAX_RADIO_PATHS];
+        uint8_t candidateCount = 0;
+        uint8_t reservedIds = 0;
+        for (uint8_t i = 0; i < baseCount; i++) {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
+            if (i != 0) {
+                reservedIds |= (uint8_t)(1u << i);
+                continue;
+            }
+#endif
+            candidates[candidateCount].path = paths[i];
+            candidates[candidateCount].pathId = i;
+            candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Intended : ListenCandidateKind::Explicit;
+            candidates[candidateCount].order = i;
+            candidateCount++;
+        }
+        ListenSetBuildOptions options;
+        options.autoSidebands = true;
+        options.reservedPathIds = reservedIds;
+        const ListenSetPlan plan = buildListenSet(candidates, candidateCount, options);
+        for (uint8_t o = 0; o < plan.omissionCount; o++) {
+            const ListenSetOmission &omitted = plan.omissions[o];
+            LOG_INFO("Sideband omitted path %u SF%u reason %u", (unsigned)omitted.pathId, (unsigned)omitted.spreadFactor,
+                     (unsigned)omitted.reason);
+        }
+        for (uint8_t e = 0; e < plan.count && count < MAX_RADIO_PATHS; e++) {
+            const ListenSetEntry &entry = plan.entries[e];
+            if (entry.pathId < baseCount)
+                continue; // existing intended/target paths stay authoritative
+            parentIds[count] = 0;
+            pathChannels[count] = RADIO_PATH_CHANNEL_INVALID; // no members unless a matching channel claims it
+            paths[count++] = entry.path;
+        }
+    }
+#endif
+
     // Automatic sidebands do not inherit parent masks. A channel explicitly named for the preset
     // matching a sideband's bandwidth/SF and frequency belongs to that sideband only; blank/ordinary
     // named channels stay on path 0.
@@ -419,6 +460,11 @@ static bool sameTxPath(const RadioPath &a, const RadioPath &b)
 
 bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p)
 {
+    auto beginAttempt = [&]() {
+        txActiveIface = &iface;
+        txSwitched = false;
+        txListenSetLost = false;
+    };
     PacketContext ctx;
     const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
     if (lookup == PacketContextLookup::NotPool) {
@@ -427,8 +473,10 @@ bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p
     }
     const bool single = singlePath();
     if (lookup == PacketContextLookup::NoContext || !(ctx.flags & PACKET_CONTEXT_BOUND) || !ctx.path.valid() ||
-        (single && ctx.expiryMs == 0))
+        (single && ctx.expiryMs == 0)) {
+        beginAttempt();
         return true; // ordinary traffic is inert; only beacon-owned packets are validated/switched
+    }
     if (!validatePacketContext(&p)) {
         if (single)
             LOG_WARN("Drop beacon 0x%08x: stale path", p.id);
@@ -436,14 +484,16 @@ bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p
             LOG_WARN("Drop TX 0x%08x: stale path", p.id);
         return false;
     }
-    if (single && pathRole(ctx.path) != RadioPathRole::BeaconTarget)
+    if (single && pathRole(ctx.path) != RadioPathRole::BeaconTarget) {
+        beginAttempt();
         return true; // beacon target sharing the home PHY needs validation, no retune
+    }
     RadioPath target;
     if (!resolve(ctx.path, target))
         return false;
+    beginAttempt();
     if (!sameTxPath(target, iface.getResolvedPath())) {
         // Arm restoration before programming: a partial driver failure may have moved the PHY.
-        txActiveIface = &iface;
         txSwitched = true;
         if (!iface.reconfigureWithPath(target, ctx.path)) {
             if (single)
@@ -456,18 +506,32 @@ bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p
     return true;
 }
 
+bool RadioPathService::txAttemptActive(const RadioInterface &iface) const
+{
+    return txActiveIface == &iface;
+}
+
+void RadioPathService::noteTxListenSetLost(const RadioInterface &iface)
+{
+    if (txActiveIface == &iface)
+        txListenSetLost = true;
+}
+
 void RadioPathService::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
 {
     if (txActiveIface == &iface) {
         txActiveIface = nullptr;
-        if (txSwitched) {
-            txSwitched = false;
+        const bool restore = txSwitched || txListenSetLost;
+        txSwitched = false;
+        txListenSetLost = false;
+        if (restore) {
             if (!iface.reconfigure()) {
                 LOG_ERROR("Restore listen path failed; radio offline");
                 iface.disable();
             }
         }
     }
+    (void)p;
     (void)outcome;
 }
 

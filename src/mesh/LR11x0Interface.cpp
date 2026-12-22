@@ -812,7 +812,7 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
     // UM Table 8-8: the timeout bounds the RX that follows a detection, so use one max-length airtime.
     // RadioLib scales it by 30.52 us against a real 31.25, landing ~2% long - not worth pre-compensating.
     const RadioLibTime_t cadRxTimeoutUsec =
-        (RadioLibTime_t)getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader), false) * 1000;
+        (RadioLibTime_t)receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader)) * 1000;
     ChannelScanConfig_t cfg = {.cad = {.symNum = symNum,
                                        .detPeak = detPeak,
                                        // PARAM_DEFAULT lands on 10 in RadioLib, which is SWSD003's CAD_DETECT_MIN
