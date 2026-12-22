@@ -91,7 +91,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
         LOG_DEBUG("UDP broadcast from: %s, len=%u", packet.remoteIP().toString().c_str(), packetLength);
 #endif
         if (!rxQueue.push(packet.data(), packetLength))
-            LOG_WARN("UDP receive queue full or datagram too long (len=%u), dropping", packetLength);
+            LOG_WARN("UDP drop: queue full or len %u too long", packetLength);
     }
 
     int32_t runOnce() override
