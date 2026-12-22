@@ -59,6 +59,8 @@
 #include "airtime.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
+#include "mesh/RadioPath.h"
+#include "mesh/RadioPathService.h"
 #include "mesh/Router.h"
 #include "mesh/TransmitHistory.h"
 #include "mesh/mesh-pb-constants.h"
@@ -100,18 +102,36 @@ class MockRouter : public Router
 
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
+        PacketContext ctx;
+        PathRef bound;
+        uint8_t channelIndex = RADIO_PATH_CHANNEL_INVALID;
+        if (packetPool.lookupPacketContext(p, ctx) == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_BOUND)) {
+            bound = ctx.path;
+            channelIndex = ctx.channelIndex;
+        }
         sentPackets.push_back(*p);
+        sentPaths.push_back(bound);
+        sentChannels.push_back(channelIndex);
         packetPool.release(p); // released here either way: the interface owns the packet it declined
         return sendResult;
     }
 
     ErrorCode sendResult = ERRNO_OK;
 
+    void clearSent()
+    {
+        sentPackets.clear();
+        sentPaths.clear();
+        sentChannels.clear();
+    }
+
     // The broadcast loopback copy lands here; release rather than queue into fromRadioQueue, which
     // nothing drains in tests.
     void enqueueReceivedMessage(meshtastic_MeshPacket *p) override { packetPool.release(p); }
 
     std::vector<meshtastic_MeshPacket> sentPackets;
+    std::vector<PathRef> sentPaths;
+    std::vector<uint8_t> sentChannels;
 };
 
 NodeInfoModuleTestShim *mod = nullptr;
@@ -169,6 +189,7 @@ void setUp(void)
     strncpy(owner.short_name, "sw", sizeof(owner.short_name) - 1);
 
     radioGeneration = 1;
+    radioPathService.reset();
     mod = new NodeInfoModuleTestShim();
     nodeInfoModule = mod;
 
@@ -176,7 +197,7 @@ void setUp(void)
     // stamp that settling send left behind: every test starts unthrottled, and the ones that need a
     // refusal arm the floor themselves.
     mod->runOnce();
-    mockRouter->sentPackets.clear();
+    mockRouter->clearSent();
     delete transmitHistory;
     transmitHistory = nullptr;
     transmitHistory = TransmitHistory::getInstance();
@@ -439,6 +460,241 @@ static void test_newNodeNumber_announcesAtOnce_despiteASendUnderTheOldNumber(voi
     TEST_ASSERT_EQUAL_HEX32(oldNum, nodeDB->getNodeNum());
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static RadioPath makeNodeInfoHomePath()
+{
+    RadioPath p;
+    p.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    p.preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    p.usePreset = true;
+    p.frequencyMHz = 915.0f;
+    p.bandwidthKHz = 250.0f;
+    p.spreadFactor = 11;
+    p.codingRate = 5;
+    p.preambleLength = 16;
+    p.syncWord = RADIO_PATH_SYNC_WORD;
+    p.flags = RADIO_PATH_FLAG_EXPLICIT_HEADER | RADIO_PATH_FLAG_CRC;
+    p.slot = 1;
+    return p;
+}
+
+// home path 0 on channel 0; side path 1 on channel 1 when sideHasChannel, otherwise no member.
+static void configureNodeInfoPaths(PathRef &homeRef, PathRef &sideRef, bool sideHasChannel)
+{
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    channelFile.channels_count = 2;
+    auto &main = channelFile.channels[0];
+    main = meshtastic_Channel_init_zero;
+    main.index = 0;
+    main.has_settings = true;
+    main.role = meshtastic_Channel_Role_PRIMARY;
+    strncpy(main.settings.name, "Main", sizeof(main.settings.name) - 1);
+    main.settings.psk.size = 1;
+    main.settings.psk.bytes[0] = 1;
+    main.settings.uplink_enabled = main.settings.downlink_enabled = true;
+    auto &sideChannel = channelFile.channels[1];
+    sideChannel = meshtastic_Channel_init_zero;
+    sideChannel.index = 1;
+    sideChannel.has_settings = true;
+    sideChannel.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(sideChannel.settings.name, "Side", sizeof(sideChannel.settings.name) - 1);
+    sideChannel.settings.psk.size = 1;
+    sideChannel.settings.psk.bytes[0] = 2;
+    sideChannel.settings.uplink_enabled = sideChannel.settings.downlink_enabled = true;
+    channels.onConfigChanged();
+
+    if (sideHasChannel) {
+        // Build through rebuildFromSettings() so the side path's lead channel is populated.
+        moduleConfig.has_mesh_beacon = true;
+        moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+        auto &bt = moduleConfig.mesh_beacon.broadcast_targets[0];
+        bt.has_channel_index = true;
+        bt.channel_index = 1;
+        bt.has_preset = true;
+        bt.preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW;
+        TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+        homeRef = radioPathService.refFor(0);
+        sideRef = radioPathService.beaconPathForTarget(0);
+        TEST_ASSERT_TRUE(homeRef.valid() && sideRef.valid());
+        const PathRef placed[2] = {homeRef, sideRef};
+        radioPathService.noteReceivePlacedPaths(placed, 2);
+        TEST_ASSERT_EQUAL_UINT8(1, radioPathService.channelForPath(sideRef, 0));
+    } else {
+        RadioPath home = makeNodeInfoHomePath();
+        RadioPath side = home;
+        side.preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW;
+        side.spreadFactor = 10;
+        RadioPath paths[2] = {home, side};
+        TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+        homeRef = radioPathService.refFor(0);
+        sideRef = radioPathService.refFor(1);
+        const PathRef placed[2] = {homeRef, sideRef};
+        radioPathService.noteReceivePlacedPaths(placed, 2);
+        uint8_t masks[MAX_NUM_CHANNELS] = {};
+        masks[0] = 1u;
+        masks[1] = 1u; // side path has no channel member
+        channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    }
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+}
+
+static RxContext nodeInfoRxFor(const PathRef &path)
+{
+    RxContext rx;
+    rx.path = path;
+    rx.radio = 0;
+    rx.detector = 1;
+    rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+    return rx;
+}
+
+static void clearNodeInfoRouter()
+{
+    mockRouter->clearSent();
+}
+
+void test_nodeInfo_arrivalReplyUsesSidebandPath(void)
+{
+    PathRef home, side;
+    configureNodeInfoPaths(home, side, true);
+    RxContext rx = nodeInfoRxFor(side);
+    const NodeNum peer = 0x12345678;
+    TEST_ASSERT_TRUE(mod->sendOurNodeInfo(peer, false, 0, true, &rx));
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPaths.size());
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentPaths[0] == side, "NodeInfo reply must bind the arrival side path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, mockRouter->sentChannels[0], "reply takes the channel that belongs to the side path");
+    TEST_ASSERT_EQUAL_HEX32(peer, mockRouter->sentPackets[0].to);
+    TEST_ASSERT_EQUAL_UINT8(1, mockRouter->sentPackets[0].channel);
+}
+
+void test_nodeInfo_sidebandNoMemberDropsWithoutFallback(void)
+{
+    PathRef home, side;
+    configureNodeInfoPaths(home, side, false);
+    RxContext rx = nodeInfoRxFor(side);
+    TEST_ASSERT_FALSE_MESSAGE(mod->sendOurNodeInfo(0x12345678, false, 0, true, &rx),
+                              "a sideband with no member channel cannot carry a channel NodeInfo");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "do not fall back to the intended SF");
+    TEST_ASSERT_TRUE(mockRouter->sentPaths.empty());
+    // A repeated request on the same path does not try another SF either.
+    TEST_ASSERT_FALSE(mod->sendOurNodeInfo(0x12345678, false, 0, true, &rx));
+    TEST_ASSERT_EQUAL_UINT32(0, mockRouter->sentPackets.size());
+}
+
+void test_nodeInfo_broadcastStaysIntendedPath(void)
+{
+    PathRef home, side;
+    configureNodeInfoPaths(home, side, true);
+    TEST_ASSERT_TRUE(mod->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false));
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPaths.size());
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentPaths[0] == home, "a broadcast NodeInfo stays on intended path 0");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, mockRouter->sentChannels[0], "broadcast uses the intended channel");
+}
+
+void test_nodeInfo_onePathIgnoresArrivalPath(void)
+{
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    channelFile.channels_count = 1;
+    auto &main = channelFile.channels[0];
+    main = meshtastic_Channel_init_zero;
+    main.index = 0;
+    main.has_settings = true;
+    main.role = meshtastic_Channel_Role_PRIMARY;
+    strncpy(main.settings.name, "Main", sizeof(main.settings.name) - 1);
+    main.settings.psk.size = 1;
+    main.settings.psk.bytes[0] = 1;
+    main.settings.uplink_enabled = main.settings.downlink_enabled = true;
+    channels.onConfigChanged();
+    radioPathService.reset();
+    RadioPath home = makeNodeInfoHomePath();
+    TEST_ASSERT_TRUE(radioPathService.publish(&home, 1));
+    TEST_ASSERT_TRUE(radioPathService.singlePath());
+    PathRef homeRef = radioPathService.refFor(0);
+    const RxContext rx = nodeInfoRxFor(homeRef);
+    const NodeNum peer = 0x12345678;
+    TEST_ASSERT_TRUE_MESSAGE(mod->sendOurNodeInfo(peer, false, 0, true, &rx), "a one path send goes out");
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_FALSE_MESSAGE(mockRouter->sentPaths[0].valid(), "one path does not bind an arrival path");
+    TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_CHANNEL_INVALID, mockRouter->sentChannels[0]);
+    TEST_ASSERT_EQUAL_UINT8(0, mockRouter->sentPackets[0].channel);
+}
+
+void test_nodeInfo_sideAnswerLeavesBroadcastAndHistoryAlone(void)
+{
+    PathRef home, side;
+    configureNodeInfoPaths(home, side, true);
+    const uint32_t sentinel = 4321;
+    mod->armBroadcastCountdownForTests(sentinel);
+    const uint32_t beforeHistory = transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP);
+    RxContext rx = nodeInfoRxFor(side);
+    TEST_ASSERT_TRUE(mod->sendOurNodeInfo(0x12345678, false, 0, true, &rx));
+    TEST_ASSERT_TRUE(mockRouter->sentPaths[0] == side);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(sentinel, (uint32_t)mod->broadcastCountdownMsForTests(),
+                                     "a side answer must not postpone the intended-path broadcast");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(beforeHistory, transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP),
+                                     "a side answer must not stamp path 0's TransmitHistory");
+}
+
+void test_nodeInfo_path0FloorSurvivesRestartOnMultiPath(void)
+{
+    PathRef home, side;
+    configureNodeInfoPaths(home, side, true);
+    transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+    Time::advanceTestMillis(60 * 1000);
+
+    // A fresh module has RAM side-path stamps at zero; path 0 must still read TransmitHistory.
+    auto *restarted = new NodeInfoModuleTestShim();
+    nodeInfoModule = restarted;
+    TEST_ASSERT_FALSE_MESSAGE(restarted->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false),
+                              "path 0 floor holds from TransmitHistory after restart");
+    Time::advanceTestMillis(kThirtyMinMs + 1000);
+    TEST_ASSERT_TRUE_MESSAGE(restarted->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false),
+                             "path 0 announces once the restored floor passes");
+    nodeInfoModule = mod;
+    delete restarted;
+}
+
+void test_nodeInfo_rateLimitIsPerPath(void)
+{
+    PathRef home, side;
+    configureNodeInfoPaths(home, side, true);
+    const uint32_t sentinel = 4321;
+    mod->armBroadcastCountdownForTests(sentinel);
+    TEST_ASSERT_TRUE(mod->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false));
+    TEST_ASSERT_TRUE(mockRouter->sentPaths[0] == home);
+    clearNodeInfoRouter();
+
+    Time::advanceTestMillis(30 * 1000); // inside path 0's floor, but path 1 has nothing sent
+    RxContext rx = nodeInfoRxFor(side);
+    const NodeNum peer = 0x12345678;
+    TEST_ASSERT_TRUE_MESSAGE(mod->sendOurNodeInfo(peer, false, 0, true, &rx),
+                             "a NodeInfo on path 0 must not block the answer on path 1");
+    TEST_ASSERT_TRUE(mockRouter->sentPaths[0] == side);
+    clearNodeInfoRouter();
+
+    Time::advanceTestMillis(30 * 1000); // 30 s since the path-1 answer, 60 s since path-0 broadcast
+    TEST_ASSERT_FALSE_MESSAGE(mod->sendOurNodeInfo(peer, false, 0, true, &rx),
+                              "the 60 s interactive limit still applies on the same path");
+    TEST_ASSERT_EQUAL_UINT32(0, mockRouter->sentPackets.size());
+
+    Time::advanceTestMillis(31 * 1000);
+    TEST_ASSERT_TRUE_MESSAGE(mod->sendOurNodeInfo(peer, false, 0, true, &rx), "same-path window has passed");
+    TEST_ASSERT_TRUE(mockRouter->sentPaths[0] == side);
+    TEST_ASSERT_FALSE_MESSAGE(mod->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false),
+                              "the 30 minute floor still holds on path 0");
+}
+#endif
+
 static void test_aRequestRefusedByTheFloor_isAnsweredOnceTheFloorPasses(void)
 {
     const NodeNum requester = 0x2b3f99c6;
@@ -479,6 +735,15 @@ NI_TEST_ENTRY void setup()
     RUN_TEST(test_coerceUserId_rewritesOnlyAMismatchedId);
     RUN_TEST(test_newNodeNumber_announcesAtOnce_despiteASendUnderTheOldNumber);
     RUN_TEST(test_aRequestRefusedByTheFloor_isAnsweredOnceTheFloorPasses);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_nodeInfo_arrivalReplyUsesSidebandPath);
+    RUN_TEST(test_nodeInfo_sidebandNoMemberDropsWithoutFallback);
+    RUN_TEST(test_nodeInfo_broadcastStaysIntendedPath);
+    RUN_TEST(test_nodeInfo_onePathIgnoresArrivalPath);
+    RUN_TEST(test_nodeInfo_sideAnswerLeavesBroadcastAndHistoryAlone);
+    RUN_TEST(test_nodeInfo_path0FloorSurvivesRestartOnMultiPath);
+    RUN_TEST(test_nodeInfo_rateLimitIsPerPath);
+#endif
     exit(UNITY_END());
 }
 NI_TEST_ENTRY void loop() {}

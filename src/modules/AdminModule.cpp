@@ -114,6 +114,11 @@ static void writeSecret(char *buf, size_t bufsz, const char *currentVal)
  */
 bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r)
 {
+    return handleReceivedProtobuf(mp, r, RxContext{});
+}
+
+bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r, const RxContext &rx)
+{
     // if handled == false, then let others look at this message also if they want
     bool handled = false;
     assert(r);
@@ -160,11 +165,13 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
+    const RxContext *arrival = rxContextIsValid(rx) ? &rx : nullptr;
+    const char *channelName = arrival ? channels.getNameForPath(mp.channel, rx.path) : ch->settings.name;
     const bool isResponse = messageIsResponse(r);
     // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
     const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);
     if (toClient && !isResponse)
-        service->handleFromRadio(&mp);
+        service->handleFromRadio(&mp, arrival);
     if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
         // local client, which PhoneAPI has already gated.
@@ -179,7 +186,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         }
         LOG_TRACE("Allow admin response message");
         if (toClient)
-            service->handleFromRadio(&mp);
+            service->handleFromRadio(&mp, arrival);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the
         // mesh: RF, MQTT and UDP ingress drop it, and the source gate above rejects
@@ -202,7 +209,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
 #endif
-    } else if (!mp.pki_encrypted && strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+    } else if (!mp.pki_encrypted && strcasecmp(channelName, Channels::adminChannel) == 0) {
         // Channel-encrypted only: a PKI DM decodes as channel 0, so a primary named "admin" would let any keyed node in.
         if (!config.security.admin_channel_enabled) {
             LOG_INFO("Ignore admin channel, legacy admin disabled");
@@ -2121,7 +2128,9 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     const ChannelIndex channel = getEffectiveChannelIndex(&p);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     const bool haveDestKey = nodeDB->copyPublicKey(p.to, destKey);
-    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey);
+    // This arrives as the phone's stack scratch packet: explicitly unbound, not a pool lookup.
+    PacketContext unboundCtx;
+    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey, &unboundCtx);
 #endif
 
     // One entry per request (a client sends N indexed get_channel requests, each answered once, so

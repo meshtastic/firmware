@@ -3,6 +3,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "NodeStatus.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "TransmitHistory.h"
 #include "UptimeClock.h"
@@ -21,6 +22,11 @@ NodeInfoModule *nodeInfoModule;
 static constexpr uint32_t NodeInfoReplySuppressSeconds = USERPREFS_NODEINFO_REPLY_SUPPRESS_SECS;
 
 bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_User *pptr)
+{
+    return handleReceivedProtobuf(mp, pptr, RxContext{});
+}
+
+bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_User *pptr, const RxContext &rx)
 {
     suppressReplyForCurrentRequest = false;
 
@@ -81,16 +87,20 @@ bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
     return false; // Let others look at this message also if they want
 }
 
-bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t channel, bool _shorterTimeout)
+bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t channel, bool _shorterTimeout,
+                                     const RxContext *arrival)
 {
     // cancel any not yet sent (now stale) position packets
     if (prevPacketId) // if we wrap around to zero, we'll simply fail to cancel in that rare case (no big deal)
         service->cancelSending(prevPacketId);
     shorterTimeout = _shorterTimeout;
     deferHistoryStamp = true;
+    const RxContext *replyArrival = (!radioPathService.singlePath() && arrival && rxContextIsValid(*arrival)) ? arrival : nullptr;
+    replyArrivalPending = replyArrival;
     DEBUG_HEAP_BEFORE;
     meshtastic_MeshPacket *p = allocReply();
     DEBUG_HEAP_AFTER("NodeInfoModule::sendOurNodeInfo", p);
+    replyArrivalPending = nullptr;
     deferHistoryStamp = false;
 
     if (p) { // Check whether we didn't ignore it
@@ -109,6 +119,36 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
             p->channel = channel;
         }
 
+        if (replyArrival) {
+            if (!radioPathService.validateRxContext(*replyArrival)) {
+                LOG_WARN("Drop NodeInfo 0x%08x: stale arrival path", p->id);
+                packetPool.release(p);
+                shorterTimeout = false;
+                return false;
+            }
+            const ChannelIndex replyChannel = radioPathService.channelForPath(replyArrival->path, p->channel);
+            if (replyChannel == RADIO_PATH_CHANNEL_INVALID) {
+                const uint8_t pathBit = replyArrival->path.id < MAX_RADIO_PATHS ? (uint8_t)(1u << replyArrival->path.id) : 0;
+                if (!(noMemberWarnedMask & pathBit)) {
+                    LOG_WARN("NodeInfo 0x%08x not sent: no channel member on arrival path %u", p->id,
+                             (unsigned)replyArrival->path.id);
+                    noMemberWarnedMask |= pathBit;
+                }
+                packetPool.release(p);
+                shorterTimeout = false;
+                return false;
+            }
+            if (!radioPathService.bindPacket(p, replyArrival->path, replyChannel)) {
+                LOG_WARN("Drop NodeInfo 0x%08x: no arrival path", p->id);
+                packetPool.release(p);
+                shorterTimeout = false;
+                return false;
+            }
+            p->channel = replyChannel;
+            if (replyArrival->path.id < MAX_RADIO_PATHS)
+                noMemberWarnedMask &= (uint8_t)~(1u << replyArrival->path.id);
+        }
+
         prevPacketId = p->id;
 
         const ErrorCode res = service->sendToMesh(p);
@@ -119,15 +159,37 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
             LOG_WARN("NodeInfo send rejected (err=%d)", res);
             return false;
         }
-        if (transmitHistory)
-            transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
-        // Our NodeInfo just went on the air, so the routine broadcast is due a full interval from now
-        // rather than from the last tick - an ad-hoc send otherwise leaves the periodic copy right behind it.
-        setIntervalFromNow(
-            Default::getConfiguredOrDefaultMs(config.device.node_info_broadcast_secs, default_node_info_broadcast_secs));
+        const uint8_t sentPathId = (replyArrival && replyArrival->path.id < MAX_RADIO_PATHS) ? replyArrival->path.id : 0;
+        stampNodeInfoSent(sentPathId);
+        // Only a send on path 0 re-arms the routine broadcast; side answers must not postpone it.
+        if (radioPathService.singlePath() || sentPathId == 0)
+            setIntervalFromNow(
+                Default::getConfiguredOrDefaultMs(config.device.node_info_broadcast_secs, default_node_info_broadcast_secs));
         return true;
     }
     return false;
+}
+
+uint8_t NodeInfoModule::ratePathForCurrentReply() const
+{
+    if (radioPathService.singlePath())
+        return 0;
+    RxContext rx;
+    if (replyArrivalPending && rxContextIsValid(*replyArrivalPending))
+        rx = *replyArrivalPending;
+    else if (currentRequest)
+        rx = radioPathService.rxContextFor(currentRequest);
+    return (rxContextIsValid(rx) && rx.path.id < MAX_RADIO_PATHS) ? rx.path.id : 0;
+}
+
+void NodeInfoModule::stampNodeInfoSent(uint8_t pathId)
+{
+    if (radioPathService.singlePath() || pathId == 0) {
+        if (transmitHistory)
+            transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+    } else if (pathId < MAX_RADIO_PATHS) {
+        lastSentPathMsec[pathId] = Time::skipZero(Time::getMillis());
+    }
 }
 
 void NodeInfoModule::triggerImmediateNodeInfoCheck()
@@ -168,7 +230,11 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
         if (hamMs < timeoutMs)
             timeoutMs = hamMs;
     }
-    uint32_t lastNodeInfo = transmitHistory ? transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP) : 0;
+    const uint8_t ratePath = ratePathForCurrentReply();
+    uint32_t lastNodeInfo =
+        (radioPathService.singlePath() || ratePath == 0)
+            ? (transmitHistory ? transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP) : 0)
+            : lastSentPathMsec[ratePath];
     if (!shorterTimeout && lastNodeInfo && Throttle::isWithinTimespanMs(lastNodeInfo, timeoutMs)) {
         LOG_DEBUG("Skip send NodeInfo since we sent it <%us ago", timeoutMs / 1000);
         ignoreRequest = true; // Mark it as ignored for MeshModule
@@ -195,8 +261,8 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
         // The framework sends its own reply, so stamp here for that path. sendOurNodeInfo() stamps
         // after the router accepts the packet instead - a send that never went out must not throttle
         // the next one, and the floor it would sit out is 30 minutes.
-        if (transmitHistory && !deferHistoryStamp)
-            transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+        if (!deferHistoryStamp)
+            stampNodeInfoSent(ratePath);
         // Only an answered request starts the 12-hour window: one the floor refused must be answered later.
         if (isReplyingToExternalRequest) {
             lastNodeInfoSeen[getFrom(currentRequest)] = Time::getUptimeSecs();

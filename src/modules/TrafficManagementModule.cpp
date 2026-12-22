@@ -8,6 +8,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PositionPrecision.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "TypeConversions.h"
 #include "airtime.h"
@@ -1498,6 +1499,25 @@ bool TrafficManagementModule::shouldRespondToNodeInfo(const meshtastic_MeshPacke
     if (!sendResponse)
         return true;
 
+    const RxContext arrivalRx = radioPathService.rxContextFor(p);
+    ChannelIndex replyChannel = p->channel;
+    if (rxContextIsValid(arrivalRx)) {
+        if (!radioPathService.validateRxContext(arrivalRx)) {
+            TM_LOG_DEBUG("NodeInfo direct response: stale arrival path, forwarding request");
+            return false;
+        }
+        replyChannel = radioPathService.channelForPath(arrivalRx.path, p->channel);
+        if (replyChannel == RADIO_PATH_CHANNEL_INVALID) {
+            const uint8_t pathBit = arrivalRx.path.id < MAX_RADIO_PATHS ? (uint8_t)(1u << arrivalRx.path.id) : 0;
+            if (!(nodeInfoNoMemberWarnedMask & pathBit)) {
+                TM_LOG_WARN("NodeInfo direct response not sent: no channel member on arrival path %u",
+                            (unsigned)arrivalRx.path.id);
+                nodeInfoNoMemberWarnedMask |= pathBit;
+            }
+            return false;
+        }
+    }
+
     // Throttle the spoofed reply (per requester + per target + 1 s global floor; checked here so a
     // request declined above never spends the budget). false forwards the request instead of consuming
     // it. Rationale in https://meshtastic.org/docs/development/reference/traffic-management-internals "Throttling direct
@@ -1545,7 +1565,16 @@ bool TrafficManagementModule::shouldRespondToNodeInfo(const meshtastic_MeshPacke
     // grant exactly the hops the request spent reaching us so the reply can get back.
     reply->from = p->to;
     reply->to = getFrom(p);
-    reply->channel = p->channel;
+    reply->channel = replyChannel;
+    if (rxContextIsValid(arrivalRx)) {
+        if (!radioPathService.bindPacket(reply, arrivalRx.path, replyChannel)) {
+            TM_LOG_WARN("NodeInfo direct response dropped: arrival path unavailable");
+            packetPool.release(reply);
+            return false;
+        }
+        if (arrivalRx.path.id < MAX_RADIO_PATHS)
+            nodeInfoNoMemberWarnedMask &= (uint8_t)~(1u << arrivalRx.path.id);
+    }
     reply->decoded.request_id = p->id;
     reply->hop_limit = (hopsAway > 0) ? static_cast<uint8_t>(hopsAway) : 0;
     // hop_start is set explicitly because Router::send() only sets it for isFromUs(),

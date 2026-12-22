@@ -31,6 +31,13 @@ template <class T> class ProtobufModule : protected SinglePortModule
      */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, T *decoded) = 0;
 
+    /// Context-aware protobuf handler: modules that need the explicit arrival context override this overload.
+    virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, T *decoded, const RxContext &rx)
+    {
+        (void)rx;
+        return handleReceivedProtobuf(mp, decoded);
+    }
+
     /**
      * Return a mesh packet which has been preinited with a particular protobuf data payload and port number.
      * You can then send this packet (after customizing any of the payload fields you might need) with
@@ -69,12 +76,7 @@ template <class T> class ProtobufModule : protected SinglePortModule
     }
 
   private:
-    /** Called to handle a particular incoming message
-
-    @return ProcessMessage::STOP if you've guaranteed you've handled this message and no other handlers should be considered for
-    it
-    */
-    virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override
+    ProcessMessage decodeReceived(const meshtastic_MeshPacket &mp, const RxContext &rx)
     {
         // FIXME - we currently update position data in the DB only if the message was a broadcast or destined to us
         // it would be better to update even if the message was destined to others.
@@ -96,6 +98,19 @@ template <class T> class ProtobufModule : protected SinglePortModule
             }
         }
 
-        return handleReceivedProtobuf(mp, decoded) ? ProcessMessage::STOP : ProcessMessage::CONTINUE;
+        return handleReceivedProtobuf(mp, decoded, rx) ? ProcessMessage::STOP : ProcessMessage::CONTINUE;
+    }
+
+    /** Called to handle a particular incoming message
+
+    @return ProcessMessage::STOP if you've guaranteed you've handled this message and no other handlers should be considered for
+    it
+    */
+    virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override { return decodeReceived(mp, RxContext{}); }
+
+    virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp, RxSource src, const RxContext &rx) override
+    {
+        (void)src;
+        return decodeReceived(mp, rx);
     }
 };

@@ -13,6 +13,11 @@ RoutingModule *routingModule;
 
 bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Routing *r)
 {
+    return handleReceivedProtobuf(mp, r, RxContext{});
+}
+
+bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Routing *r, const RxContext &rx)
+{
     bool maybePKI = mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag && mp.channel == 0 && !isBroadcast(mp.to);
     // Beginning of logic whether to drop the packet based on Rebroadcast mode
     if (mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag &&
@@ -44,7 +49,7 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
     // Note: we are careful not to send back packets that started with the phone back to the phone
     if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0) && !adminDelivers) {
         printPacket("Delivering rx packet", &mp);
-        service->handleFromRadio(&mp);
+        service->handleFromRadio(&mp, rxContextIsValid(rx) ? &rx : nullptr);
     }
 
     return false; // Let others look at this message also if they want
@@ -64,9 +69,9 @@ meshtastic_MeshPacket *RoutingModule::allocReply()
 }
 
 void RoutingModule::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                               bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
+                               bool ackWantsAck, const meshtastic_MeshPacket *relaySource, const RxContext *arrival)
 {
-    auto p = allocAckNak(err, to, idFrom, chIndex, hopLimit, relaySource);
+    auto p = allocAckNak(err, to, idFrom, chIndex, hopLimit, relaySource, arrival);
     if (!p)
         return;
 
@@ -97,9 +102,10 @@ uint8_t RoutingModule::getHopLimitForResponse(const meshtastic_MeshPacket &mp)
 }
 
 meshtastic_MeshPacket *RoutingModule::allocAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex,
-                                                  uint8_t hopLimit, const meshtastic_MeshPacket *relaySource)
+                                                  uint8_t hopLimit, const meshtastic_MeshPacket *relaySource,
+                                                  const RxContext *arrival)
 {
-    return MeshModule::allocAckNak(err, to, idFrom, chIndex, hopLimit, relaySource);
+    return MeshModule::allocAckNak(err, to, idFrom, chIndex, hopLimit, relaySource, arrival);
 }
 
 RoutingModule::RoutingModule() : ProtobufModule("routing", meshtastic_PortNum_ROUTING_APP, &meshtastic_Routing_msg)

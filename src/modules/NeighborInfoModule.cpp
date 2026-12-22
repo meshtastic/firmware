@@ -2,6 +2,7 @@
 #include "Default.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "RadioPathService.h"
 #include "UptimeClock.h"
 #include "gps/RTC.h"
 #include <Throttle.h>
@@ -126,13 +127,17 @@ Will be used for broadcast.
 */
 int32_t NeighborInfoModule::runOnce()
 {
-    if (moduleConfig.neighbor_info.transmit_over_lora &&
-        (!channels.isDefaultChannel(channels.getPrimaryIndex()) || !RadioInterface::uses_default_frequency_slot) &&
-        airTime->isTxAllowedChannelUtil(true) && airTime->isTxAllowedAirUtil()) {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    const ChannelIndex lead = channels.getPrimaryIndex();
+#else
+    const ChannelIndex lead = radioPathService.intendedLeadChannel();
+#endif
+    const bool eligiblePath = moduleConfig.neighbor_info.transmit_over_lora &&
+                              (!channels.isDefaultChannel(lead) || !RadioInterface::uses_default_frequency_slot);
+    if (eligiblePath && airTime->isTxAllowedChannelUtil(true) && airTime->isTxAllowedAirUtil())
         sendNeighborInfo(NODENUM_BROADCAST, false);
-    } else {
+    else
         sendNeighborInfo(NODENUM_BROADCAST_NO_LORA, false);
-    }
     return Default::getConfiguredOrDefaultMs(moduleConfig.neighbor_info.update_interval, default_neighbor_info_broadcast_secs);
 }
 

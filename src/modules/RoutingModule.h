@@ -14,10 +14,12 @@ class RoutingModule : public ProtobufModule<meshtastic_Routing>
     RoutingModule();
 
     virtual void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                            bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
+                            bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                            const RxContext *arrival = nullptr);
 
     meshtastic_MeshPacket *allocAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex,
-                                       uint8_t hopLimit = 0, const meshtastic_MeshPacket *relaySource = nullptr);
+                                       uint8_t hopLimit = 0, const meshtastic_MeshPacket *relaySource = nullptr,
+                                       const RxContext *arrival = nullptr);
 
     // Given the hopStart and hopLimit upon reception of a request, return the hop limit to use for the response
     uint8_t getHopLimitForResponse(const meshtastic_MeshPacket &mp);
@@ -33,6 +35,7 @@ class RoutingModule : public ProtobufModule<meshtastic_Routing>
     @return true if you've guaranteed you've handled this message and no other handlers should be considered for it
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Routing *p) override;
+    virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Routing *p, const RxContext &rx) override;
 
     /** Messages can be received that have the want_response bit set.  If set, this callback will be invoked
      * so that subclasses can (optionally) send a response back to the original sender.  */

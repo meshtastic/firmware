@@ -79,7 +79,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     @return true if you've guaranteed you've handled this message and no other handlers should be considered for it
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_KeyVerification *p);
-    // virtual meshtastic_MeshPacket *allocReply() override;
+    virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_KeyVerification *p, const RxContext &rx);
 
     // rather than add to the craziness that is the admin module, just handle those requests here.
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
@@ -113,6 +113,8 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     uint8_t salt[COMMITMENT_SIZE] = {0}; // responder: revealed once the initiator's hash1 matches
     bool hasCommitment = false;          // this session's reply carried a commitment, not hash2
     char message[40] = {0};
+    /// Arrival path of the latest accepted handshake packet, used for the follow-on M3 and final NodeInfo.
+    RxContext currentRemoteRx;
 
     void processSecurityNumber(uint32_t number, uint32_t requestId = 0);       // requestId: the client packet that carried it
     void computeHash1(uint32_t number, const uint8_t *peerKey, bool isSender); // sets hash1 and comparedKey

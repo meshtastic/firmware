@@ -3,6 +3,7 @@
 #include "Channels.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "RadioPathService.h"
 #include "configuration.h"
 #include "modules/RoutingModule.h"
 #include <algorithm>
@@ -55,7 +56,8 @@ int32_t MeshModule::setStartDelay()
 }
 
 meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex,
-                                               uint8_t hopLimit, const meshtastic_MeshPacket *relaySource)
+                                               uint8_t hopLimit, const meshtastic_MeshPacket *relaySource,
+                                               const RxContext *arrival)
 {
     meshtastic_Routing c = meshtastic_Routing_init_default;
 
@@ -78,6 +80,25 @@ meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, Nod
     p->to = to;
     p->decoded.request_id = idFrom;
     p->channel = chIndex;
+    RxContext rx;
+    if (arrival && rxContextIsValid(*arrival))
+        rx = *arrival;
+    else if (currentRequest)
+        rx = radioPathService.rxContextFor(currentRequest);
+    if (rxContextIsValid(rx)) {
+        if (!radioPathService.validateRxContext(rx)) {
+            LOG_WARN("Drop reply 0x%08x: stale arrival path", p->id);
+            packetPool.release(p);
+            return nullptr;
+        }
+        const ChannelIndex replyChannel = radioPathService.channelForPath(rx.path, chIndex);
+        if (!radioPathService.bindPacket(p, rx.path, replyChannel)) {
+            LOG_WARN("Drop reply 0x%08x: no arrival path", p->id);
+            packetPool.release(p);
+            return nullptr;
+        }
+        p->channel = replyChannel;
+    }
     // When this ack reports an overheard rebroadcast of our own packet, carry that copy's relaying node
     // and the link metrics (RSSI/SNR) we heard it at, so the phone can attribute them to the relayer. The
     // ack is delivered locally (to == us), so Router::send() is bypassed and won't overwrite these.
@@ -113,14 +134,18 @@ meshtastic_MeshPacket *MeshModule::allocErrorResponse(meshtastic_Routing_Error e
     if (!r) // pool exhausted; callers treat a null reply as "no response"
         return nullptr;
 
-    setReplyTo(r, *p);
+    if (!setReplyTo(r, *p)) {
+        packetPool.release(r);
+        return nullptr;
+    }
 
     return r;
 }
 
-void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src)
+void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, const RxContext &rx)
 {
     // LOG_DEBUG("In call modules");
+    const bool captured = rxContextIsValid(rx);
     bool moduleFound = false;
 
     // We now allow **encrypted** packets to pass through the modules
@@ -163,7 +188,10 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src)
             /// Also: if a packet comes in on the local PC interface, we don't check for bound channels, because it is TRUSTED and
             /// it needs to to be able to fetch the initial admin packets without yet knowing any channels.
 
-            bool rxChannelOk = !pi.boundChannel || (mp.from == 0) || (ch && strcasecmp(ch->settings.name, pi.boundChannel) == 0);
+            const char *boundName = ch ? (captured ? channels.getNameForPath(mp.channel, rx.path) : ch->settings.name) : nullptr;
+            bool rxChannelOk = !pi.boundChannel || (mp.from == 0) || (ch && strcasecmp(boundName, pi.boundChannel) == 0);
+            if (rxChannelOk && captured && ch && !mp.pki_encrypted && !channels.channelOnPath(mp.channel, rx.path))
+                rxChannelOk = false;
 
             if (!rxChannelOk) {
                 // no one should have already replied!
@@ -175,7 +203,7 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src)
                 } else
                     printPacket("packet on wrong channel, but can't respond", &mp);
             } else {
-                ProcessMessage handled = pi.handleReceived(mp);
+                ProcessMessage handled = pi.handleReceived(mp, src, rx);
 
                 // Possibly send replies (but only if the message was directed to us specifically, i.e. not for promiscious
                 // sniffing) also: we only let the one module send a reply, once that happens, remaining modules are not
@@ -237,8 +265,9 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src)
             // SECURITY NOTE! I considered sending back a different error code if we didn't find the psk (i.e. !isDecoded)
             // but opted NOT TO.  Because it is not a good idea to let remote nodes 'probe' to find out which PSKs were "good" vs
             // bad.
+            const RxContext *arrival = rxContextIsValid(rx) ? &rx : nullptr;
             routingModule->sendAckNak(meshtastic_Routing_Error_NO_RESPONSE, getFrom(&mp), mp.id, mp.channel,
-                                      routingModule->getHopLimitForResponse(mp));
+                                      routingModule->getHopLimitForResponse(mp), false, nullptr, arrival);
         }
     } else if (currentReply && toUs) {
         printPacket("Send refusal", currentReply);
@@ -272,8 +301,12 @@ void MeshModule::sendResponse(const meshtastic_MeshPacket &req)
 {
     auto r = allocReply();
     if (r) {
-        setReplyTo(r, req);
-        currentReply = r;
+        if (setReplyTo(r, req)) {
+            currentReply = r;
+        } else {
+            LOG_WARN("Drop response: no arrival path");
+            packetPool.release(r);
+        }
     } else {
         // Ignore - this is now expected behavior for routing module (because it ignores some replies)
         // LOG_WARN("Client requested response but this module did not provide");
@@ -283,11 +316,21 @@ void MeshModule::sendResponse(const meshtastic_MeshPacket &req)
 /** set the destination and packet parameters of packet p intended as a reply to a particular "to" packet
  * This ensures that if the request packet was sent reliably, the reply is sent that way as well.
  */
-void setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
+bool setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
 {
     assert(p->which_payload_variant == meshtastic_MeshPacket_decoded_tag); // Should already be set by now
-    p->to = getFrom(&to);    // Make sure that if we are sending to the local node, we use our local node addr, not 0
-    p->channel = to.channel; // Use the same channel that the request came in on
+    p->to = getFrom(&to); // Make sure that if we are sending to the local node, we use our local node addr, not 0
+    const RxContext rx = radioPathService.rxContextFor(&to);
+    if (rxContextIsValid(rx)) {
+        if (!radioPathService.validateRxContext(rx))
+            return false; // stale arrival path: never fall back to the committed channel
+        const ChannelIndex replyChannel = radioPathService.channelForPath(rx.path, to.channel);
+        if (!radioPathService.bindPacket(p, rx.path, replyChannel))
+            return false;
+        p->channel = replyChannel;
+    } else {
+        p->channel = to.channel; // Use the same channel that the request came in on
+    }
     p->hop_limit = routingModule->getHopLimitForResponse(to);
 
     // No need for an ack if we are just delivering locally (it just generates an ignored ack)
@@ -295,6 +338,7 @@ void setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
     if (p->priority == meshtastic_MeshPacket_Priority_UNSET)
         p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
     p->decoded.request_id = to.id;
+    return true;
 }
 
 bool MeshModule::isLoaded(const char *moduleName)

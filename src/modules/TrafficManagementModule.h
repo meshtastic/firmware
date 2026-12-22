@@ -384,6 +384,7 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
     DirectResponseThrottleEntry directRequesterSeen[kDirectResponseTrackedNodes] = {};
     DirectResponseThrottleEntry directTargetSeen[kDirectResponseTrackedNodes] = {};
     uint32_t lastDirectResponseMs = 0;
+    uint8_t nodeInfoNoMemberWarnedMask = 0;
     /// True (and records the send) when a spoofed direct reply to `requester` for `target` is within
     /// every throttle window; false throttles it. Caller must NOT hold cacheLock (this takes it).
     bool directResponseAllowed(NodeNum requester, NodeNum target, uint32_t nowMs);
