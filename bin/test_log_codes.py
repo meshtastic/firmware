@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bin"))
 
 import log_codes  # noqa: E402
+import readprops  # noqa: E402
 
 # Logs each message once. Built with -DCODED it sends the coded format, without it the text.
 # The line header is shaped like the firmware's, since a code is only read where the device puts one.
@@ -28,6 +29,8 @@ PROGRAM = r"""
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+
+#define VERSION "2.8.4.1555946"
 
 struct Console {
     void log(const char *level, const char *format, ...) __attribute__((format(printf, 3, 4)))
@@ -40,6 +43,7 @@ struct Console {
         va_end(args);
 #ifdef CODED
         logcode::keepOnOneLine(line, message);
+        logcode::addVersion(line, message, sizeof(message), VERSION);
 #endif
         printf("%s | ??:??:?? 1 %s", level, message);
     }
@@ -606,6 +610,114 @@ class ListTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("g++"), "needs g++ 10 or later")
+class VersionTest(unittest.TestCase):
+    """The " ~v<version>" a coded line ends with, and the list it picks."""
+
+    OLD, NEW = "2.8.4.1555946", "2.8.5.0a1b2c3"
+    # Two messages that share a code, so only the version tells which one a line holds.
+    FIRST, SECOND = "clash 116839", "clash 1114786"
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def list_of(self, name, *messages, folder=None):
+        path = (folder or self.dir) / name
+        log_codes.write_list(rows_for(*messages), path)
+        return path
+
+    def decode(self, log, *lists):
+        path = self.dir / "capture.log"
+        path.write_text(log, newline="")
+        status, out, err = run("decode", *lists, path)
+        self.assertEqual(status, 0, err)
+        return out
+
+    def test_no_version_form_of_the_build_looks_like_a_code(self):
+        built = readprops.readProps(str(ROOT / "version.properties"))["long"]
+        with mock.patch("subprocess.check_output", side_effect=OSError):
+            without_git = readprops.readProps(str(ROOT / "version.properties"))["long"]
+        forms = [built, without_git, built + "-d", "10.12.100.abcdef0123", "2.8.4.1234567"]
+        for version in forms:
+            tail = f" ~v{version}"
+            self.assertIsNone(log_codes.CODE.search(tail), tail)
+            self.assertEqual(log_codes.IMAGE_CODE.findall(tail.encode() + b"\0"), [], tail)
+            self.assertEqual(log_codes.LINE_VERSION.search("x" + tail).group(1), version)
+            name = f"firmware-heltec-v3-{version}.log-codes.csv"
+            self.assertEqual(log_codes.FILE_VERSION.findall(name)[-1], version)
+
+    def test_the_version_picks_the_list(self):
+        self.assertEqual(log_codes.code_of("I", self.FIRST), log_codes.code_of("I", self.SECOND))
+        lists = [
+            self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", self.FIRST)),
+            self.list_of(f"firmware-a-{self.NEW}.log-codes.csv", ("I", self.SECOND)),
+        ]
+        line = HEADER + coded("I", self.FIRST)
+        log = f"{line} ~v{self.NEW}\n{line} ~v{self.OLD}\n"
+        self.assertEqual(self.decode(log, *lists), f"{HEADER}{self.SECOND}\n{HEADER}{self.FIRST}\n")
+
+    def test_a_folder_of_lists_and_two_boards_of_one_version(self):
+        folder = self.dir / "lists"
+        folder.mkdir()
+        self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "one"), folder=folder)
+        self.list_of(f"firmware-b-{self.OLD}.log-codes.csv", ("I", "two"), folder=folder)
+        log = "".join(f"{HEADER}{coded('I', text)} ~v{self.OLD}\n" for text in ("one", "two"))
+        self.assertEqual(self.decode(log, folder), f"{HEADER}one\n{HEADER}two\n")
+
+    def test_a_version_without_a_list_is_noted_once(self):
+        path = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "n %d"))
+        line = HEADER + coded("I", "n %d", " 5")
+        unknown = HEADER + coded("I", "not listed")
+        log = (
+            f"{unknown} ~v{self.NEW}\n{line} ~v{self.NEW}\r\n{line} ~v{self.OLD}\n"
+            f"{line} ~v9.9.9\n{line} ~v9.9.9\n{line}\n"
+        )
+        note = "[log_codes: no list for version {}, using the lists given]"
+        self.assertEqual(
+            self.decode(log, path),
+            f"{unknown} ~v{self.NEW} {note.format(self.NEW)}\n{HEADER}n 5\r\n{HEADER}n 5\n"
+            f"{HEADER}n 5 {note.format('9.9.9')}\n{HEADER}n 5\n{HEADER}n 5\n",
+        )
+
+    def test_a_list_without_a_version_in_its_name_is_noted(self):
+        path = self.list_of("list.csv", ("I", "idle"))
+        line = f"{HEADER}{coded('I', 'idle')} ~v{self.OLD}\n"
+        note = f" [log_codes: no list for version {self.OLD}, using the lists given]"
+        self.assertEqual(self.decode(line * 2, path), f"{HEADER}idle{note}\n{HEADER}idle\n")
+
+    def test_only_the_last_version_on_the_line_is_taken(self):
+        path = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "name %s"))
+        line = HEADER + coded("I", "name %s", ' "x ~v1.2.3"')
+        self.assertEqual(
+            self.decode(f"{line} ~v{self.OLD}\n{line}\n", path),
+            f"{HEADER}name x ~v1.2.3\n" * 2,
+        )
+
+    def test_a_text_line_keeps_what_looks_like_a_version(self):
+        path = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "idle"))
+        log = "INFO  | ??:??:?? 1 [Router] got ~v1.2.3\nplain ~v9.9.9\n"
+        self.assertEqual(self.decode(log, path), log)
+
+    def test_a_cut_message_still_shows_its_version(self):
+        path = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "said %s on %d"))
+        line = f"{HEADER}{coded('I', 'said %s on %d', ' \"a long te')} ~v{self.OLD}"
+        self.assertEqual(
+            self.decode(line + "\n", path),
+            f"{line} [log_codes: message is incomplete: 'said %s on %d']\n",
+        )
+
+    def test_a_file_that_is_no_list_is_refused(self):
+        (self.dir / "other.csv").write_text("a,b\n1,2\n")
+        status, _, err = run("decode", self.dir)
+        self.assertEqual(status, 1)
+        self.assertIn("not a list of log codes", err)
+        empty = self.dir / "empty"
+        empty.mkdir()
+        status, _, err = run("decode", empty)
+        self.assertEqual(status, 1)
+        self.assertIn("no lists", err)
+
+
 class RoundTripTest(unittest.TestCase):
     """The same program built both ways: the decoded coded log must be the text log."""
 
@@ -620,7 +732,7 @@ class RoundTripTest(unittest.TestCase):
             cls.binary[name] = cls.dir / name
             result = subprocess.run([str(cls.binary[name])], check=True, capture_output=True)
             cls.output[name] = result.stdout
-        cls.list = cls.dir / "log-codes.csv"
+        cls.list = cls.dir / "firmware-host-2.8.4.1555946.log-codes.csv"
         cls.status, _, cls.err = run(
             "list", cls.binary["coded"], "-o", cls.list, "--src", cls.dir
         )
@@ -662,6 +774,16 @@ class RoundTripTest(unittest.TestCase):
         built = compile_program(self.dir, "wrong", wrong, ["-DCODED"] + STRICT)
         self.assertNotEqual(built.returncode, 0)
         self.assertIn("-Werror=format", built.stderr)
+
+    def test_every_coded_line_ends_with_the_version(self):
+        lines = self.output["coded"].split(b"\n")
+        coded_line = re.compile(rb"\| \?\?:\?\?:\?\? 1 (\[[^]]*\] )?~[0-9A-Za-z_-]{6}")
+        found = [line for line in lines if coded_line.search(line)]
+        self.assertGreater(len(found), 20)
+        for line in found:
+            self.assertTrue(line.endswith(b" ~v2.8.4.1555946"), line)
+        self.assertNotIn(b"2 left ~v", self.output["coded"])
+        self.assertNotIn(b"~v2", self.output["text"])
 
     def test_a_coded_message_is_one_line(self):
         self.assertIn(b' "x\x1eINFO  | ??:??:?? 1 ~ukobk1 ', self.output["coded"])

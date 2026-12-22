@@ -4,13 +4,17 @@
   log_codes.py list firmware.elf -o log-codes.csv       messages coded in an image
   log_codes.py check log-codes.csv firmware.elf         fail on a clash or a code missing from the list
   log_codes.py merge released.csv log-codes.csv         add new rows to the first list; none are ever removed
-  log_codes.py decode log-codes.csv [capture.log]       print a log (or stdin) with the messages in full
+  log_codes.py decode LIST... [capture.log]             print a log (or stdin) with the messages in full
 
 A code is decoded only where the device puts one, at the start of a message: after the log line's
 prefix and tag, if it has them. Values are not escaped on the device, so a line that can be split into
 values in more than one way is left as it is, with a note. A coded message is always one line: the
 device sends 0x1E for a line break inside a value, and decode turns it back. A message whose text value
 is not closed on its line was cut: it is called incomplete.
+
+The device ends each coded line with " ~v<version>". decode takes it off and reads the line with the list
+whose file name holds that version. A LIST is a .csv file or a folder of them. A version that none of
+them names is noted once, and the lists given are used.
 """
 
 import argparse
@@ -20,6 +24,7 @@ import re
 import shutil
 import struct
 import sys
+from collections import ChainMap
 from pathlib import Path
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
@@ -50,6 +55,11 @@ PREFIX = re.compile(
 )
 # What the device sends for a line break inside a value, so that a coded message stays one line.
 BREAK = "\x1e"
+# A version as bin/readprops.py makes it: "2.8.4.1555946", or "2.8.4" without git. "-d" would mark a dirty tree.
+VERSION = r"\d+\.\d+\.\d+(?:\.[0-9a-f]{7,40})?(?:-d)?"
+# What src/LogCode.h ends a coded line with. Only the last on a line counts: a value may hold such text.
+LINE_VERSION = re.compile(rf" ~v({VERSION})$")
+FILE_VERSION = re.compile(rf"(?<![\d.]){VERSION}")
 LEVEL_LETTERS = {"DEBUG": "D", "INFO ": "I", "WARN ": "W", "ERROR": "E"}
 SPECIAL = r"[-+]?(?:inf|INF|nan|NAN)"
 DECIMAL = r"\d+(?:\.\d*)?"
@@ -103,13 +113,35 @@ def add_row(rows, row):
 def read_list(path):
     rows = {}
     with open(path, newline="", encoding="utf-8", errors="surrogateescape") as handle:
-        for row in csv.DictReader(handle):
+        reader = csv.DictReader(handle)
+        if reader.fieldnames and not {"code", "level", "format"} <= set(reader.fieldnames):
+            raise LogCodeError(f"{path}: not a list of log codes")
+        for row in reader:
             if row["code"] != code_of(row["level"], row["format"]):
                 raise LogCodeError(
                     f"{path}: ~{row['code']} does not match its message {row['format']!r}"
                 )
             add_row(rows, row)
     return rows
+
+
+def read_lists(paths):
+    """All rows of the lists, and those of each version a file name holds. A folder gives its .csv files."""
+    rows, versions = {}, {}
+    for path in map(Path, paths):
+        files = sorted(path.glob("*.csv")) if path.is_dir() else [path]
+        if not files:
+            raise LogCodeError(f"{path}: no lists in this folder")
+        for file in files:
+            found = read_list(file)
+            for code, row in found.items():
+                rows.setdefault(code, row)
+            named = FILE_VERSION.findall(file.name)
+            if named:
+                merged = versions.setdefault(named[-1], {})
+                for row in found.values():
+                    add_row(merged, row)
+    return rows, versions
 
 
 def write_rows(rows, handle):
@@ -399,14 +431,31 @@ def message_of(body, rows):
     return code, row
 
 
-def decode_line(line, rows):
-    """Decode one line, its ending included. Unknown codes stay; what cannot be told is noted, not guessed."""
+def decode_line(line, rows, versions=None, noted=None):
+    """Decode one line, its ending included. Unknown codes stay; what cannot be told is noted, not guessed.
+
+    versions maps a version to its rows. A line's version that is not in it is noted, once if noted is a set.
+    """
     body, colour, ending = split_line(line)
-    code, row = message_of(body, rows)
-    if not code:
+    version = LINE_VERSION.search(body)
+    text = body[: version.start()] if version else body
+    if not CODE.match(text, PREFIX.match(text).end()):
         return line
+    note = ""
+    if version and versions is not None:
+        name = version.group(1)
+        if name in versions:
+            rows = ChainMap(versions[name], rows)
+        elif noted is None or name not in noted:
+            note = f" [log_codes: no list for version {name}, using the lists given]"
+            if noted is not None:
+                noted.add(name)
+    unchanged = f"{body}{colour}{note}{ending}"
+    code, row = message_of(text, rows)
+    if not code:
+        return unchanged
     fmt = row["format"]
-    values = Values(fmt, body, code.end())
+    values = Values(fmt, text, code.end())
     pad_right = False
     ways = values.count()
     if not ways and any(spec[1] == "*" for spec in values.specs):
@@ -415,14 +464,14 @@ def decode_line(line, rows):
     if ways == 1:
         found, stop = values.split(pad_right)
         newline = "\r\n" if ending.endswith("\r\n") else "\n"
-        return body[: code.start()] + fill(fmt, found, newline) + body[stop:] + colour + ending
+        return text[: code.start()] + fill(fmt, found, newline) + text[stop:] + colour + note + ending
     if ways:
         problem = f"values are ambiguous for {fmt!r}"
     elif values.count(open_end=True):
         problem = f"message is incomplete: {fmt!r}"
     else:
         problem = f"values do not fit {fmt!r}"
-    return f"{body}{colour} [log_codes: {problem}]{ending}"
+    return f"{body}{colour} [log_codes: {problem}]{note}{ending}"
 
 
 def cmd_list(args):
@@ -479,10 +528,17 @@ def cmd_merge(args):
 
 
 def cmd_decode(args):
-    rows = read_list(args.list)
-    handle = open(args.log, "rb") if args.log else sys.stdin.buffer
+    lists, logs = [args.list], []
+    for path in args.more:
+        (lists if path.endswith(".csv") or os.path.isdir(path) else logs).append(path)
+    if len(logs) > 1:
+        raise LogCodeError(f"one log at a time: {', '.join(logs)}")
+    rows, versions = read_lists(lists)
+    noted = set()
+    handle = open(logs[0], "rb") if logs else sys.stdin.buffer
     for raw in iter(handle.readline, b""):
-        sys.stdout.write(decode_line(raw.decode("utf-8", "replace"), rows))
+        line = raw.decode("utf-8", "replace")
+        sys.stdout.write(decode_line(line, rows, versions, noted))
         sys.stdout.flush()
 
 
@@ -515,8 +571,10 @@ def main(argv=None):
     cmd.set_defaults(run=cmd_merge)
 
     cmd = commands.add_parser("decode", help="decode a log")
-    cmd.add_argument("list")
-    cmd.add_argument("log", nargs="?")
+    cmd.add_argument("list", help="a list, or a folder of lists")
+    cmd.add_argument(
+        "more", nargs="*", help="more lists or folders, and at most one log; else stdin"
+    )
     cmd.set_defaults(run=cmd_decode)
 
     args = parser.parse_args(argv)

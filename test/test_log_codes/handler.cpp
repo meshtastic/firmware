@@ -58,6 +58,11 @@ bool logRoutesAreCoded()
 #endif
 }
 
+std::string versionSuffix()
+{
+    return logRoutesAreCoded() ? std::string(" ~v") + optstr(APP_VERSION) : std::string();
+}
+
 std::string printedByConsole(const char *format, ...)
 {
     Sink sink;

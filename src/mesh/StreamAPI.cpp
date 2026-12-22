@@ -275,6 +275,7 @@ void StreamAPI::emitLogRecord(meshtastic_LogRecord_Level level, const char *src,
     if (num_printed > 0 && fromRadioScratchLog.log_record.message[num_printed - 1] ==
                                '\n') // Strip any ending newline, because we have records for framing instead.
         fromRadioScratchLog.log_record.message[num_printed - 1] = '\0';
+    LOG_ADD_VERSION(format, fromRadioScratchLog.log_record.message, sizeof(fromRadioScratchLog.log_record.message));
     // nanopb refuses to encode invalid UTF-8
     sanitizeUtf8(fromRadioScratchLog.log_record.message, sizeof(fromRadioScratchLog.log_record.message));
 

@@ -7,6 +7,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <utility>
 
 namespace logcode
@@ -51,14 +53,34 @@ constexpr size_t tagLength(const char *s)
     return 0;
 }
 
+/// Whether a format, as the logger gets it, is a coded one.
+constexpr bool isCoded(const char *format)
+{
+    return format[tagLength(format)] == '~';
+}
+
 /// A coded message holds no text of its own, so a line break before its end came from a value: 0x1E stands for it.
 inline void keepOnOneLine(const char *format, char *message)
 {
-    if (format[tagLength(format)] != '~')
+    if (!isCoded(format))
         return;
     for (; *message; message++)
         if (*message == '\n' && message[1])
             *message = 0x1E;
+}
+
+/// Ends a coded message with " ~v<version>", ahead of its line end. The message is cut if that is what it takes.
+__attribute__((noinline)) inline void addVersion(const char *format, char *message, size_t size, const char *version)
+{
+    if (!isCoded(format))
+        return;
+    size_t len = strlen(message);
+    const bool newline = len && message[len - 1] == '\n';
+    len -= newline;
+    const size_t tail = strlen(version) + 3 + newline; // " ~v", the version and the line end
+    if (len + tail >= size)
+        len = size - tail - 1;
+    snprintf(message + len, size - len, " ~v%s%s", version, newline ? "\n" : "");
 }
 
 /// Writes the coded form of fmt to out (when not null) and returns its size, terminator included.

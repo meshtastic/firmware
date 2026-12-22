@@ -131,11 +131,12 @@ bool Syslog::vlogf(uint16_t pri, const char *appName, const char *fmt, va_list a
     if (needed < 0)
         return false; // encoding error
 
-    auto message = std::unique_ptr<char[]>(new char[static_cast<size_t>(needed) + 1]);
+    auto message = std::unique_ptr<char[]>(new char[static_cast<size_t>(needed) + 1 + LOG_VERSION_ROOM]);
     int written = vsnprintf(message.get(), static_cast<size_t>(needed) + 1, fmt, args);
     if (written < 0)
         return false;
     LOG_ONE_LINE(fmt, message.get());
+    LOG_ADD_VERSION(fmt, message.get(), static_cast<size_t>(needed) + 1 + LOG_VERSION_ROOM);
 
     return this->_sendLog(pri, appName, message.get());
 }
