@@ -5,6 +5,8 @@
 // rolled from one direction to the next rarely reads as centred at a 50 ms poll, so the new direction
 // must fire once the old one lets go; otherwise the press is lost (and a game of Snake with it). While
 // a direction is held, brushing a neighbour must neither fire nor hijack the repeat.
+// noteDirectionRelease() covers polls whose one event went to the press button: a release missed there
+// makes the next press of the same direction look like a continued hold, and it is lost.
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include "input/TrackballInterruptBase.h"
@@ -17,6 +19,7 @@ class PressProbe : public TrackballInterruptBase
 {
   public:
     PressProbe() : TrackballInterruptBase("tbpress") {}
+    using TrackballInterruptBase::noteDirectionRelease;
     using TrackballInterruptBase::PressResult;
     using TrackballInterruptBase::TB_ACTION_DOWN;
     using TrackballInterruptBase::TB_ACTION_LEFT;
@@ -219,6 +222,49 @@ void test_direction_repeat_ignores_a_brushed_neighbour()
     TEST_ASSERT_EQUAL_INT(4, repeats); // at 500, 650, 800 and 950 ms
 }
 
+// UP let go on a poll claimed by the press button, then pressed again before the next one.
+void test_direction_repress_after_release_on_a_press_poll_emits()
+{
+    PressProbe tb;
+    tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW);
+
+    Time::advanceTestMillis(POLL_MS);
+    tb.noteDirectionRelease(0);
+
+    Time::advanceTestMillis(POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_UP, tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW));
+
+    // The new press is an ordinary hold from here on.
+    Time::advanceTestMillis(POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_NONE, tb.updateDirection(PressProbe::TB_ACTION_NONE, UP_LOW));
+}
+
+// Rolled UP to LEFT during a claimed poll, which also uses up LEFT's interrupt.
+void test_direction_roll_during_a_press_poll_emits_the_new_direction()
+{
+    PressProbe tb;
+    tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW);
+
+    Time::advanceTestMillis(POLL_MS);
+    tb.noteDirectionRelease(LEFT_LOW);
+
+    Time::advanceTestMillis(POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_LEFT, tb.updateDirection(PressProbe::TB_ACTION_NONE, LEFT_LOW));
+}
+
+// Still down through the claimed poll: no release, so no second event.
+void test_direction_held_through_a_press_poll_does_not_reemit()
+{
+    PressProbe tb;
+    tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW);
+
+    Time::advanceTestMillis(POLL_MS);
+    tb.noteDirectionRelease(UP_LOW);
+
+    Time::advanceTestMillis(POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_NONE, tb.updateDirection(PressProbe::TB_ACTION_NONE, UP_LOW));
+}
+
 // A pin that was already low before the press (a trackball at rest can do this) is not a new press.
 void test_direction_pin_low_since_before_the_press_does_not_take_over()
 {
@@ -248,6 +294,9 @@ void setup()
     RUN_TEST(test_direction_roll_without_centring_emits_the_new_direction);
     RUN_TEST(test_direction_roll_with_overlap_emits_the_new_direction);
     RUN_TEST(test_direction_repeat_ignores_a_brushed_neighbour);
+    RUN_TEST(test_direction_repress_after_release_on_a_press_poll_emits);
+    RUN_TEST(test_direction_roll_during_a_press_poll_emits_the_new_direction);
+    RUN_TEST(test_direction_held_through_a_press_poll_does_not_reemit);
     RUN_TEST(test_direction_pin_low_since_before_the_press_does_not_take_over);
     exit(UNITY_END());
 }

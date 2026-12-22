@@ -51,7 +51,7 @@ TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched
     staleLowMask &= lowMask;
 
     // The held direction wins while it stays down, so brushing a neighbour neither fires nor repeats.
-    if (heldDirection != TB_ACTION_NONE && (lowMask & directionBit(heldDirection))) {
+    if (heldDirection != TB_ACTION_NONE && !heldReleased && (lowMask & directionBit(heldDirection))) {
         if (directionInterval < DIRECTION_REPEAT_THRESHOLD)
             directionInterval++;
         if (directionInterval < DIRECTION_REPEAT_THRESHOLD || !Throttle::hasElapsed(directionStartTime, LONG_PRESS_DURATION))
@@ -62,7 +62,7 @@ TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched
 
     TrackballInterruptBaseActionType next = TB_ACTION_NONE;
     if (heldDirection != TB_ACTION_NONE) {
-        // Released: a direction pressed meanwhile takes over, as when rolling a stick without centring it.
+        // Released: a direction pressed since takes over, as when rolling a stick without centring it.
         for (auto a : {TB_ACTION_UP, TB_ACTION_DOWN, TB_ACTION_LEFT, TB_ACTION_RIGHT}) {
             if (lowMask & ~staleLowMask & directionBit(a)) {
                 next = a;
@@ -74,12 +74,20 @@ TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched
         next = latched;
 
     heldDirection = next;
+    heldReleased = false;
     directionInterval = 0;
     if (next != TB_ACTION_NONE) {
         directionStartTime = Time::skipZero(Time::getMillis());
         staleLowMask = lowMask & ~directionBit(next);
     }
     return next;
+}
+
+void TrackballInterruptBase::noteDirectionRelease(uint8_t lowMask)
+{
+    staleLowMask &= lowMask;
+    if (!(lowMask & directionBit(heldDirection)))
+        heldReleased = true;
 }
 
 void TrackballInterruptBase::init(uint8_t pinDown, uint8_t pinUp, uint8_t pinLeft, uint8_t pinRight, uint8_t pinPress,
@@ -183,13 +191,15 @@ int32_t TrackballInterruptBase::runOnce()
         }
     }
 #else
-    // A press event already claimed this poll: a direction must not overwrite the tap.
-    if (e.inputEvent == INPUT_BROKER_NONE) {
-        auto lowBit = [](uint8_t pin, TrackballInterruptBaseActionType a) -> uint8_t {
-            return (pin != 255 && !digitalRead(pin)) ? directionBit(a) : 0;
-        };
-        const uint8_t lowMask = lowBit(_pinUp, TB_ACTION_UP) | lowBit(_pinDown, TB_ACTION_DOWN) |
-                                lowBit(_pinLeft, TB_ACTION_LEFT) | lowBit(_pinRight, TB_ACTION_RIGHT);
+    auto lowBit = [](uint8_t pin, TrackballInterruptBaseActionType a) -> uint8_t {
+        return (pin != 255 && !digitalRead(pin)) ? directionBit(a) : 0;
+    };
+    const uint8_t lowMask = lowBit(_pinUp, TB_ACTION_UP) | lowBit(_pinDown, TB_ACTION_DOWN) | lowBit(_pinLeft, TB_ACTION_LEFT) |
+                            lowBit(_pinRight, TB_ACTION_RIGHT);
+    if (e.inputEvent != INPUT_BROKER_NONE) {
+        // A press event already claimed this poll: a direction must not overwrite the tap.
+        noteDirectionRelease(lowMask);
+    } else {
         switch (updateDirection(this->action, lowMask)) {
         case TB_ACTION_UP:
             e.inputEvent = this->_eventUp;

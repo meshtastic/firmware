@@ -58,6 +58,9 @@ class TrackballInterruptBase : public Observable<const InputEvent *>, public con
     /// Direction state machine, hardware-free so it can be unit tested. latched is the last direction
     /// interrupt (or TB_ACTION_NONE), lowMask the directionBit()s of the pins reading low now.
     TrackballInterruptBaseActionType updateDirection(TrackballInterruptBaseActionType latched, uint8_t lowMask);
+    /// For a poll whose event is already claimed by a press: record a release without emitting, so the
+    /// next updateDirection() sees a re-press as new.
+    void noteDirectionRelease(uint8_t lowMask);
     static constexpr uint8_t directionBit(TrackballInterruptBaseActionType a)
     {
         return (a >= TB_ACTION_UP && a <= TB_ACTION_RIGHT) ? 1u << (a - TB_ACTION_UP) : 0;
@@ -69,7 +72,8 @@ class TrackballInterruptBase : public Observable<const InputEvent *>, public con
     uint8_t directionInterval = 0;
     bool pressDetected = false;
     TrackballInterruptBaseActionType heldDirection = TB_ACTION_NONE;
-    uint8_t staleLowMask = 0; // pins low since before heldDirection was pressed: not new presses
+    bool heldReleased = false; // heldDirection let go on a poll that couldn't emit
+    uint8_t staleLowMask = 0;  // pins low since before heldDirection was pressed: not new presses
     uint32_t lastLongPressEventTime = 0;
     uint32_t lastDirectionPressEventTime = 0;
     static const uint32_t LONG_PRESS_DURATION = 500;        // ms
