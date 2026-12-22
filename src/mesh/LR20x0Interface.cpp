@@ -5,6 +5,7 @@
 #include "LR20x0Interface.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include <algorithm>
 
 // Keep LR20x0 naming while RadioLib exposes LR2021 symbols.
 #ifndef LR20x0
@@ -191,6 +192,9 @@ template <typename T> bool LR20x0Interface<T>::init()
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
         return false;
 
+    if (res == RADIOLIB_ERR_NONE)
+        noteProgrammedTxPower(power);
+
     if (res == RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
         // to avoid the TCXO startup time on each TX/RX transition.
@@ -251,12 +255,28 @@ template <typename T> bool LR20x0Interface<T>::init()
     }
 
     if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         boundBusyWait();
         startReceive(); // start receiving
     }
 
     lr20x0LastFreqMHz = getFreq();
     return res == RADIOLIB_ERR_NONE;
+}
+
+template <typename T> int8_t LR20x0Interface<T>::clipChipOutputPower(int8_t targetDbm)
+{
+    // LR2021::checkOutputPower() uses cached highFreq before setFrequency()/begin(), so derive bounds from getFreq()
+    if (isLr20x0HighBand(getFreq())) {
+        return std::clamp<int8_t>(targetDbm, -19, 12);
+    }
+    return std::clamp<int8_t>(targetDbm, -9, 22);
+}
+
+template <typename T> int16_t LR20x0Interface<T>::applyRuntimeTxPower(int8_t targetDbm)
+{
+    selectLfPaTable(getFreq());
+    return lora.setOutputPower(targetDbm);
 }
 
 template <typename T> bool LR20x0Interface<T>::reconfigure()
@@ -351,6 +371,8 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
             LOG_ERROR("LR20x0 setOutputPower %d dBm @ %.3f MHz %s%d", power, freq, radioLibErr, err);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             standbySuccess = false;
+        } else {
+            noteProgrammedTxPower(power);
         }
 
         // Warn-only, as in LR11x0: a rejected gain mode is cosmetic and not a lost-state signature, so
@@ -419,6 +441,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
         delay(10); // same TCXO settle window as init()
 
         rxArmedContinuous = false; // begin() resets the chip
+        programmedTxPowerValid = false;
         int res = lora.begin(freq, bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
         if (res == RADIOLIB_ERR_SPI_CMD_FAILED) {
             LOG_WARN("LR20x0 band-hop begin SPI_CMD_FAILED, retrying");
@@ -435,6 +458,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             return false;
         }
+        noteProgrammedTxPower(power);
 
         applyRegulator();
         applyCustomLfPaTable(freq);

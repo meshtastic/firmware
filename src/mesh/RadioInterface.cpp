@@ -1,5 +1,6 @@
 #include "RadioInterface.h"
 #include "Channels.h"
+#include "Default.h"
 #include "DisplayFormatters.h"
 #include "LLCC68Interface.h"
 #include "LR1110Interface.h"
@@ -903,21 +904,9 @@ uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 /** Returns true if we should rebroadcast early like a ROUTER */
 bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 {
+    (void)p;
     // If we are a ROUTER, we always rebroadcast early
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
-        return true;
-    }
-
-    // CLIENT_BASE always relays its favorites' packets, so relaying one heard directly early costs no extra airtime.
-    // A favorite that hears only the base needs that relay as its implicit ACK before its retransmissions run out.
-    // Ask the packet history, not the queued copy: our copy's hops no longer show how the packet reached us
-    // (a favorite router's relay keeps its hop_limit, event mode caps hop_start).
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && nodeDB && router &&
-        nodeDB->isFavorite(p->from) && router->wasHeardFromSender(p->id, p->from)) {
-        return true;
-    }
-
-    return false;
+    return config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER;
 }
 
 /** The delay to use when we want to flood a message */
@@ -1609,60 +1598,153 @@ uint32_t RadioInterface::computeSlotTimeMsec()
     }
 }
 
-/**
- * Some regulatory regions limit xmit power.
- * This function should be called by subclasses after setting their desired power.  It might lower it.
- * Re-derives `power` from config each call so a re-init that runs it twice cannot subtract PA gain twice.
- */
-void RadioInterface::limitPower(int8_t loraMaxPower)
+namespace
 {
-    power = config.lora.tx_power; // applyModemConfig() writes the resolved value back here
-    uint8_t maxPower = 255;       // No limit
+NodeNum fillInSenderKey(const meshtastic_MeshPacket *p)
+{
+    return (p->from == 0 && nodeDB) ? nodeDB->getNodeNum() : p->from;
+}
 
-    if (myRegion->powerLimit)
-        maxPower = myRegion->powerLimit;
+#if !HAS_LORA_FEM
+struct PaGainTable {
+    const uint16_t *gains = nullptr;
+    size_t count = 0;
+};
 
-    if ((power > maxPower) && !devicestate.owner.is_licensed) {
-        LOG_INFO("Lower Tx power: regulatory limits");
-        power = maxPower;
-    }
+PaGainTable getBoardPaGainTable()
+{
+#ifdef ARCH_PORTDUINO
+    return {portduino_config.tx_gain_lora, portduino_config.num_pa_points};
+#else
+    static const uint16_t tx_gain[NUM_PA_POINTS] = {TX_GAIN_LORA};
+    return {tx_gain, NUM_PA_POINTS};
+#endif
+}
+#endif
+} // namespace
 
+int8_t RadioInterface::computeChipPower(int16_t requestedDbm, int8_t loraMaxPower, bool logInfo)
+{
+    int16_t chipPower = requestedDbm;
 #if HAS_LORA_FEM
     if (!devicestate.owner.is_licensed) {
-        power = loraFEMInterface.powerConversion(power);
+        const int8_t clampedInput = static_cast<int8_t>(std::clamp<int16_t>(chipPower, -128, 127));
+        chipPower = loraFEMInterface.powerConversion(clampedInput, logInfo);
     }
 #else
-// todo:All entries containing "lora fem" are grouped together above.
-#ifdef ARCH_PORTDUINO
-    size_t num_pa_points = portduino_config.num_pa_points;
-    const uint16_t *tx_gain = portduino_config.tx_gain_lora;
-#else
-    size_t num_pa_points = NUM_PA_POINTS;
-    const uint16_t tx_gain[NUM_PA_POINTS] = {TX_GAIN_LORA};
-#endif
-
-    if (num_pa_points == 1) {
-        if (tx_gain[0] > 0 && !devicestate.owner.is_licensed) {
-            LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", power, tx_gain[0]);
-            power -= tx_gain[0];
+    const PaGainTable table = getBoardPaGainTable();
+    if (table.count == 1) {
+        if (table.gains && table.gains[0] > 0 && !devicestate.owner.is_licensed) {
+            if (logInfo)
+                LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", (int)chipPower, table.gains[0]);
+            chipPower -= static_cast<int16_t>(table.gains[0]);
         }
-    } else if (!devicestate.owner.is_licensed) {
-        // we have an array of PA gain values.  Find the highest power setting that works.
-        for (int radio_dbm = 0; radio_dbm < (int)num_pa_points; radio_dbm++) {
-            if (((radio_dbm + tx_gain[radio_dbm]) > power) ||
-                ((radio_dbm == (int)(num_pa_points - 1)) && ((radio_dbm + tx_gain[radio_dbm]) <= power))) {
+    } else if (table.gains && !devicestate.owner.is_licensed) {
+        // we have an array of PA gain values. Find the highest power setting that works.
+        for (int radio_dbm = 0; radio_dbm < (int)table.count; radio_dbm++) {
+            if (((radio_dbm + (int)table.gains[radio_dbm]) > chipPower) ||
+                ((radio_dbm == (int)(table.count - 1)) && ((radio_dbm + (int)table.gains[radio_dbm]) <= chipPower))) {
                 // we've exceeded the power limit, or hit the max we can do
-                LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", power, tx_gain[radio_dbm]);
-                power -= tx_gain[radio_dbm];
+                if (logInfo)
+                    LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", (int)chipPower, table.gains[radio_dbm]);
+                chipPower -= static_cast<int16_t>(table.gains[radio_dbm]);
                 break;
             }
         }
     }
 #endif
-    if (power > loraMaxPower) // Clamp power to maximum defined level
-        power = loraMaxPower;
+    if (chipPower > loraMaxPower) // Clamp power to maximum defined level
+        chipPower = loraMaxPower;
+    return static_cast<int8_t>(std::clamp<int16_t>(chipPower, -128, 127));
+}
 
-    LOG_INFO("Final Tx power: %d dBm", power);
+int16_t RadioInterface::estimateRadiatedPower(int8_t chipPower) const
+{
+#if HAS_LORA_FEM
+    if (!devicestate.owner.is_licensed)
+        return loraFEMInterface.estimateRadiatedPower(chipPower);
+    return chipPower;
+#else
+    const PaGainTable table = getBoardPaGainTable();
+    if (!table.gains || table.count == 0 || devicestate.owner.is_licensed)
+        return chipPower;
+    if (table.count == 1)
+        return static_cast<int16_t>(chipPower) + static_cast<int16_t>(table.gains[0]);
+    const int idx = std::clamp<int>(chipPower, 0, static_cast<int>(table.count) - 1);
+    return static_cast<int16_t>(chipPower) + static_cast<int16_t>(table.gains[idx]);
+#endif
+}
+
+/**
+ * Some regulatory regions limit xmit power.
+ * This function should be called by subclasses after setting their desired power.  It might lower it.
+ * Re-derives `power` and `fillInPower` from config each call so a re-init that runs it twice cannot subtract PA gain twice.
+ */
+void RadioInterface::limitPower(int8_t loraMaxPower)
+{
+    int16_t requestedDbm = config.lora.tx_power; // applyModemConfig() writes the resolved value back here
+    uint8_t maxPower = 255;                      // No limit
+
+    if (myRegion->powerLimit)
+        maxPower = myRegion->powerLimit;
+
+    if ((requestedDbm > maxPower) && !devicestate.owner.is_licensed) {
+        LOG_INFO("Lower Tx power: regulatory limits");
+        requestedDbm = maxPower;
+    }
+
+    power = clipChipOutputPower(computeChipPower(requestedDbm, loraMaxPower, /*logInfo=*/true));
+    const int16_t achievedErp = estimateRadiatedPower(power);
+    const int16_t fillInTargetErp = achievedErp - USERPREFS_CLIENT_BASE_FILLIN_ATTENUATION_DB;
+    const int8_t clippedFillIn = clipChipOutputPower(computeChipPower(fillInTargetErp, loraMaxPower, /*logInfo=*/false));
+    fillInPower = std::min(clippedFillIn, power);
+
+    LOG_INFO("Final Tx power: %d dBm (fill-in: %d dBm)", power, fillInPower);
+}
+
+void RadioInterface::markFillInPacket(const meshtastic_MeshPacket *p, bool reducedPower)
+{
+    if (!p)
+        return;
+    const NodeNum sender = fillInSenderKey(p);
+    FillInTag *freeSlot = nullptr;
+    for (auto &tag : fillInTags) {
+        if (tag.pkt == p) {
+            tag.from = sender;
+            tag.id = p->id;
+            tag.reducedPower = reducedPower;
+            return;
+        }
+        if (!tag.pkt && !freeSlot)
+            freeSlot = &tag;
+    }
+    FillInTag *slot = freeSlot ? freeSlot : &fillInTags[0];
+    *slot = {p, sender, p->id, reducedPower};
+}
+
+bool RadioInterface::isFillInPacket(const meshtastic_MeshPacket *p, bool *reducedPowerOut) const
+{
+    if (!p)
+        return false;
+    const NodeNum sender = fillInSenderKey(p);
+    for (const auto &tag : fillInTags) {
+        if (tag.pkt == p && tag.from == sender && tag.id == p->id) {
+            if (reducedPowerOut)
+                *reducedPowerOut = tag.reducedPower;
+            return true;
+        }
+    }
+    return false;
+}
+
+void RadioInterface::clearFillInPacket(const meshtastic_MeshPacket *p)
+{
+    if (!p)
+        return;
+    for (auto &tag : fillInTags) {
+        if (tag.pkt == p)
+            tag = {};
+    }
 }
 
 void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p)

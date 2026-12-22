@@ -3,6 +3,7 @@
 #include "SafeFile.h"
 #include "concurrency/LockGuard.h"
 #include "power/PowerHAL.h"
+#include <algorithm>
 
 #if defined(ARCH_ESP32)
 #include <driver/gpio.h>
@@ -404,46 +405,77 @@ bool LoRaFEMInterface::addLnaAutoSample(int16_t rssiLnaOn, int16_t rssiLnaOff)
     return windowDone;
 }
 
-int8_t LoRaFEMInterface::powerConversion(int8_t loraOutputPower)
+namespace
+{
+struct FemGainTable {
+    const uint16_t *gains = nullptr;
+    uint16_t count = 0;
+};
+
+FemGainTable getFemGainTable(LoRaFEMType femType)
+{
+#ifdef HELTEC_V4
+    static constexpr uint16_t gc1109_tx_gain[] = {11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+                                                  11, 11, 11, 11, 11, 10, 10, 9,  9,  8,  7};
+    static constexpr uint16_t kct8103l_tx_gain[] = {13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+                                                    13, 13, 13, 12, 12, 11, 11, 10, 9,  8,  7};
+    if (femType == GC1109_PA) {
+        return {gc1109_tx_gain, static_cast<uint16_t>(sizeof(gc1109_tx_gain) / sizeof(gc1109_tx_gain[0]))};
+    }
+    if (femType == KCT8103L_PA) {
+        return {kct8103l_tx_gain, static_cast<uint16_t>(sizeof(kct8103l_tx_gain) / sizeof(kct8103l_tx_gain[0]))};
+    }
+    return {};
+#elif defined(ARCH_PORTDUINO)
+    (void)femType;
+    return {portduino_config.tx_gain_lora, portduino_config.num_pa_points};
+#else
+    (void)femType;
+    static const uint16_t tx_gain[NUM_PA_POINTS] = {TX_GAIN_LORA};
+    return {tx_gain, NUM_PA_POINTS};
+#endif
+}
+} // namespace
+
+int8_t LoRaFEMInterface::powerConversion(int8_t loraOutputPower, bool logInfo)
 {
 #if defined(RF_PA_DETECT_PIN)
     if (!high_power_pa) {
         return loraOutputPower;
     }
 #endif
-#ifdef HELTEC_V4
-    const uint16_t gc1109_tx_gain[] = {11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 9, 9, 8, 7};
-    const uint16_t kct8103l_tx_gain[] = {13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 12, 12, 11, 11, 10, 9, 8, 7};
-    const uint16_t *tx_gain;
-    uint16_t tx_gain_num;
-    if (fem_type == GC1109_PA) {
-        tx_gain = gc1109_tx_gain;
-        tx_gain_num = sizeof(gc1109_tx_gain) / sizeof(gc1109_tx_gain[0]);
-    } else if (fem_type == KCT8103L_PA) {
-        tx_gain = kct8103l_tx_gain;
-        tx_gain_num = sizeof(kct8103l_tx_gain) / sizeof(kct8103l_tx_gain[0]);
-    } else {
+    const FemGainTable table = getFemGainTable(fem_type);
+    if (!table.gains || table.count == 0) {
         return loraOutputPower;
     }
-#else
-#ifdef ARCH_PORTDUINO
-    const uint16_t *tx_gain = portduino_config.tx_gain_lora;
-    uint16_t tx_gain_num = portduino_config.num_pa_points;
-#else
-    const uint16_t tx_gain[NUM_PA_POINTS] = {TX_GAIN_LORA};
-    uint16_t tx_gain_num = NUM_PA_POINTS;
-#endif
-#endif
-    for (int radio_dbm = 0; radio_dbm < tx_gain_num; radio_dbm++) {
-        if (((radio_dbm + tx_gain[radio_dbm]) > loraOutputPower) ||
-            ((radio_dbm == (tx_gain_num - 1)) && ((radio_dbm + tx_gain[radio_dbm]) <= loraOutputPower))) {
+    int16_t adjusted = loraOutputPower;
+    for (int radio_dbm = 0; radio_dbm < table.count; radio_dbm++) {
+        if (((radio_dbm + table.gains[radio_dbm]) > loraOutputPower) ||
+            ((radio_dbm == (table.count - 1)) && ((radio_dbm + table.gains[radio_dbm]) <= loraOutputPower))) {
             // we've exceeded the power limit, or hit the max we can do
-            LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", loraOutputPower, tx_gain[radio_dbm]);
-            loraOutputPower -= tx_gain[radio_dbm];
+            if (logInfo) {
+                LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", loraOutputPower, table.gains[radio_dbm]);
+            }
+            adjusted = static_cast<int16_t>(loraOutputPower) - static_cast<int16_t>(table.gains[radio_dbm]);
             break;
         }
     }
-    return loraOutputPower;
+    return static_cast<int8_t>(std::clamp<int16_t>(adjusted, -128, 127));
+}
+
+int16_t LoRaFEMInterface::estimateRadiatedPower(int8_t chipPower) const
+{
+#if defined(RF_PA_DETECT_PIN)
+    if (!high_power_pa) {
+        return chipPower;
+    }
+#endif
+    const FemGainTable table = getFemGainTable(fem_type);
+    if (!table.gains || table.count == 0) {
+        return chipPower;
+    }
+    const int idx = std::clamp<int>(chipPower, 0, static_cast<int>(table.count) - 1);
+    return static_cast<int16_t>(chipPower) + static_cast<int16_t>(table.gains[idx]);
 }
 
 #endif

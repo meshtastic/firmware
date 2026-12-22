@@ -123,6 +123,9 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     bool rxArmedContinuous = false;
     bool resumeRunningReceive() override;
 
+    int8_t clipChipOutputPower(int8_t targetDbm) override;
+    int16_t applyRuntimeTxPower(int8_t targetDbm) override;
+
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
 

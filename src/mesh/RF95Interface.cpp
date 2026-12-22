@@ -205,6 +205,7 @@ bool RF95Interface::reinitChip()
         power = 17;
 #endif
 
+    programmedTxPowerValid = false; // begin() resets the chip
     int res = lora->begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
     LOG_INFO("RF95 init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
@@ -214,12 +215,38 @@ bool RF95Interface::reinitChip()
     LOG_INFO("Bandwidth set to %f", bw);
     LOG_INFO("Power output set to %d", power);
 
-    if (res == RADIOLIB_ERR_NONE)
+    if (res == RADIOLIB_ERR_NONE) {
+        noteProgrammedTxPower(power);
         res = lora->setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    }
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("RF95 re-init failed %s%d", radioLibErr, res);
     return res == RADIOLIB_ERR_NONE;
+}
+
+int8_t RF95Interface::clipChipOutputPower(int8_t targetDbm)
+{
+    if (!lora)
+        return targetDbm;
+    int8_t clipped = targetDbm;
+#ifdef USE_RF95_RFO
+    lora->checkOutputPower(targetDbm, &clipped, true);
+#else
+    lora->checkOutputPower(targetDbm, &clipped, false);
+#endif
+    return clipped;
+}
+
+int16_t RF95Interface::applyRuntimeTxPower(int8_t targetDbm)
+{
+    if (!lora)
+        return RADIOLIB_ERR_UNKNOWN;
+#ifdef USE_RF95_RFO
+    return lora->setOutputPower(targetDbm, true);
+#else
+    return lora->setOutputPower(targetDbm);
+#endif
 }
 
 void RF95Interface::clearRadioIsr()
@@ -279,15 +306,12 @@ int16_t RF95Interface::programModemParams()
         power = 17;
 #endif
 
-#ifdef USE_RF95_RFO
-    err = lora->setOutputPower(power, true);
-#else
-    err = lora->setOutputPower(power);
-#endif
+    err = applyRuntimeTxPower(power);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("RF95 setOutputPower(%d) %s%d", power, radioLibErr, err);
         return err;
     }
+    noteProgrammedTxPower(power);
 
     return RADIOLIB_ERR_NONE;
 }
