@@ -404,11 +404,17 @@ class NodeDB
 
     /// One owner transaction for a committed radio config: canonicalise, publish channels/region,
     /// reprogram the radio through its interface, and refresh the committed slot on success.
-    /// Returns false and takes the radio offline when programming fails.
-    bool applyCommittedRadioConfig();
+    /// Returns false and takes the radio offline when programming fails. When sideband default
+    /// channels changed, sets *sidebandChannelsChanged so the caller saves channels and nodes too.
+    bool applyCommittedRadioConfig(bool *sidebandChannelsChanged = nullptr);
 
     /// Owner transaction for beacon target changes: rebuild paths, refresh applied RX identity, clear evidence.
     bool applyCommittedBeaconConfig();
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    /// Record the current LoRa settings as the last committed baseline for default sideband channel sync.
+    void noteCommittedLoraSettings();
+#endif
 
     /// given a subpacket sniffed from the network, update our DB state
     /// we updateGUI and updateGUIforNode if we think our this change is big enough for a redraw
@@ -848,6 +854,22 @@ class NodeDB
 
     /// The slot this radio is committed to; see refreshCommittedLoraSlot().
     uint16_t committedSlot = 0;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    struct SidebandLoraBaseline {
+        bool valid = false;
+        meshtastic_Config_LoRaConfig_RegionCode region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+        bool usePreset = false;
+        meshtastic_Config_LoRaConfig_ModemPreset preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+        uint32_t bandwidth = 0;
+        uint8_t spreadFactor = 0;
+        uint32_t channelNum = 0;
+        float overrideFrequency = 0;
+    };
+    SidebandLoraBaseline sidebandLoraBaseline;
+    bool sidebandChannelsSavePending = false;
+    bool loraSidebandSettingsChanged(const meshtastic_Config_LoRaConfig &lora) const;
+    bool syncSidebandChannelsForSettings(bool consumeFresh);
+#endif
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
     bool loraSlotTransient = false;
 #endif
@@ -903,6 +925,9 @@ class NodeDB
     /// Set once the constructor's loadFromDisk() returns. Before that, a resave would write defaults over segments
     /// still on flash, so formatAndResave() waits.
     bool settingsLoaded = false;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool channelFileInstalled = false;
+#endif
 
     bool saveChannelsToDisk();
     bool saveDeviceStateToDisk();

@@ -335,18 +335,41 @@ bool radioPathPresetForBandwidthAndSf(meshtastic_Config_LoRaConfig_RegionCode re
     return false;
 }
 
-bool radioPathPresetMatchesDefaultFrequency(const RadioPath &path, meshtastic_Config_LoRaConfig_ModemPreset preset)
+const char *radioPathSidebandChannelName(const RadioPath &path)
 {
-    const RegionInfo *region = getRegion(path.region);
-    if (!region || region->code != path.region || !region->supportsPreset(preset))
-        return false;
+    meshtastic_Config_LoRaConfig_ModemPreset preset;
+    if (!radioPathPresetForBandwidthAndSf(path.region, path.bandwidthKHz, path.spreadFactor, preset))
+        return nullptr;
+    const char *name = DisplayFormatters::getModemPresetDisplayName(preset, false, true);
+    return name && strcmp(name, "Invalid") != 0 ? name : nullptr;
+}
+
+uint32_t radioPathPresetDefaultSlot(meshtastic_Config_LoRaConfig_RegionCode regionCode,
+                                    meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    const RegionInfo *region = getRegion(regionCode);
+    if (!region || region->code != regionCode || !region->supportsPreset(preset))
+        return 0;
     meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
     probe.region = region->code;
     probe.use_preset = true;
     probe.modem_preset = preset;
     probe.channel_num = 0;
     probe.override_frequency = 0;
-    const uint32_t slot = radioPathResolveFrequencySlot(probe, "", region);
+    return radioPathResolveFrequencySlot(probe, "", region);
+}
+
+uint32_t radioPathSlotNumber(const RadioPath &path)
+{
+    return path.slot == RADIO_PATH_SLOT_OVERRIDE ? 0 : path.slot + 1;
+}
+
+bool radioPathPresetMatchesDefaultFrequency(const RadioPath &path, meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    const RegionInfo *region = getRegion(path.region);
+    const uint32_t slot = radioPathPresetDefaultSlot(path.region, preset);
+    if (!region || region->code != path.region || !slot)
+        return false;
     const float bwKHz = modemPresetToBwKHz(preset, region->wideLora);
     const float width = region->profile->spacing + (region->profile->padding * 2) + (bwKHz / 1000.0f);
     if (!(width > 0.0f))
@@ -356,35 +379,48 @@ bool radioPathPresetMatchesDefaultFrequency(const RadioPath &path, meshtastic_Co
     return std::fabs(frequency - path.frequencyMHz) < 1e-3f;
 }
 
-bool radioPathSidebandChannelMatch(const RadioPath &path, const meshtastic_Channel &channel)
+bool radioPathSidebandChannelMatch(const RadioPath &path, const meshtastic_Channel &channel, bool *offDefaultSlot)
 {
     if (!channel.has_settings || channel.role == meshtastic_Channel_Role_DISABLED || channel.settings.name[0] == '\0')
         return false;
     meshtastic_Config_LoRaConfig_ModemPreset preset;
-    if (!radioPathPresetForBandwidthAndSf(path.region, path.bandwidthKHz, path.spreadFactor, preset) ||
-        !radioPathPresetMatchesDefaultFrequency(path, preset))
+    if (!radioPathPresetForBandwidthAndSf(path.region, path.bandwidthKHz, path.spreadFactor, preset))
         return false;
-    return strcmp(channel.settings.name, DisplayFormatters::getModemPresetDisplayName(preset, false, true)) == 0;
+    if (strcmp(channel.settings.name, DisplayFormatters::getModemPresetDisplayName(preset, false, true)) != 0)
+        return false;
+    if (offDefaultSlot)
+        *offDefaultSlot = !radioPathPresetMatchesDefaultFrequency(path, preset);
+    return true;
 }
 
 void radioPathAssignSidebandChannels(const RadioPath *paths, const int8_t *parentIds, uint8_t count, uint8_t *channelMasks,
-                                     uint8_t *pathChannels, Channels &channels)
+                                     uint8_t *pathChannels, Channels &channels, bool *offDefaultSlots)
 {
     if (!paths || !parentIds || !channelMasks || count == 0)
         return;
+    if (offDefaultSlots)
+        for (uint8_t i = 0; i < count; i++)
+            offDefaultSlots[i] = false;
     const uint8_t primary = channels.getPrimaryIndex();
     for (uint8_t i = 1; i < count; i++) {
         if (parentIds[i] < 0 || parentIds[i] >= MAX_RADIO_PATHS)
             continue;
+        bool matched = false;
+        bool offDefault = false;
         for (uint8_t ch = 0; ch < MAX_NUM_CHANNELS && ch < channels.getNumChannels(); ch++) {
-            if (ch == primary || !radioPathSidebandChannelMatch(paths[i], channels.getByIndex(ch)))
+            bool channelOffDefault = false;
+            if (ch == primary || !radioPathSidebandChannelMatch(paths[i], channels.getByIndex(ch), &channelOffDefault))
                 continue;
+            matched = true;
+            offDefault = offDefault || channelOffDefault;
             // A sideband takes the channel off path 0; an explicit beacon target that named it keeps its bit.
             channelMasks[ch] &= (uint8_t)~1u;
             channelMasks[ch] |= (uint8_t)(1u << i);
             if (pathChannels && pathChannels[i] == 0xff)
                 pathChannels[i] = ch;
         }
+        if (offDefaultSlots && matched)
+            offDefaultSlots[i] = offDefault;
     }
 }
 

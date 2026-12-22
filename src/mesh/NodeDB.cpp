@@ -720,6 +720,9 @@ NodeDB::NodeDB()
     }
 
     resetRadioConfig(); // If bogus settings got saved, then fix them
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    noteCommittedLoraSettings();
+#endif
     // nodeDB->LOG_DEBUG("region=%d, NODENUM=0x%x, dbsize=%d", config.lora.region, myNodeInfo.my_node_num, numMeshNodes);
 
     // Uncomment below to always enable UDP broadcasts
@@ -829,8 +832,14 @@ NodeDB::NodeDB()
     // with no-key UNSET defaults. Runtime reconfiguration (admin set) still persists normally.
     if (!configDecodeFailed && configCRC != crc32Buffer(&config, sizeof(config)))
         saveWhat |= SEGMENT_CONFIG;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (channelFileCRC != crc32Buffer(&channelFile, sizeof(channelFile)) || channelFileInstalled)
+        saveWhat |= SEGMENT_CHANNELS;
+    channelFileInstalled = false;
+#else
     if (channelFileCRC != crc32Buffer(&channelFile, sizeof(channelFile)))
         saveWhat |= SEGMENT_CHANNELS;
+#endif
 
     if (config.position.gps_enabled) {
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
@@ -1016,11 +1025,64 @@ bool NodeDB::resetRadioConfig(bool is_fresh_install)
     return true;
 }
 
-bool NodeDB::applyCommittedRadioConfig()
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+void NodeDB::noteCommittedLoraSettings()
 {
+    const meshtastic_Config_LoRaConfig &lora = config.lora;
+    sidebandLoraBaseline.valid = true;
+    sidebandLoraBaseline.region = lora.region;
+    sidebandLoraBaseline.usePreset = lora.use_preset;
+    sidebandLoraBaseline.preset = lora.modem_preset;
+    sidebandLoraBaseline.bandwidth = lora.bandwidth;
+    sidebandLoraBaseline.spreadFactor = lora.spread_factor;
+    sidebandLoraBaseline.channelNum = lora.channel_num;
+    sidebandLoraBaseline.overrideFrequency = lora.override_frequency;
+}
+
+bool NodeDB::loraSidebandSettingsChanged(const meshtastic_Config_LoRaConfig &lora) const
+{
+    if (!sidebandLoraBaseline.valid)
+        return false;
+    if (sidebandLoraBaseline.region != lora.region || sidebandLoraBaseline.usePreset != lora.use_preset ||
+        sidebandLoraBaseline.channelNum != lora.channel_num || sidebandLoraBaseline.overrideFrequency != lora.override_frequency)
+        return true;
+    if (lora.use_preset)
+        return sidebandLoraBaseline.preset != lora.modem_preset;
+    return sidebandLoraBaseline.bandwidth != lora.bandwidth || sidebandLoraBaseline.spreadFactor != lora.spread_factor;
+}
+
+bool NodeDB::syncSidebandChannelsForSettings(bool consumeFresh)
+{
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    if (consumeFresh)
+        (void)channels.takeFreshDefaultsPending();
+    if (!channels.syncDefaultSidebandChannels(presets, count))
+        return false;
+    channels.onConfigChanged();
+    (void)forgetChannelProofs();
+    return true;
+}
+#endif
+
+bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged)
+{
+    if (sidebandChannelsChanged)
+        *sidebandChannelsChanged = false;
     if (router)
         router->drainRadioPathWork();
     RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (config.has_lora)
+        RadioInterface::clampConfigLora(config.lora);
+    if (radioType == LR2021_RADIO && loraSidebandSettingsChanged(config.lora)) {
+        initRegion();
+        if (syncSidebandChannelsForSettings(false))
+            sidebandChannelsSavePending = true;
+    }
+    if (sidebandChannelsChanged)
+        *sidebandChannelsChanged = sidebandChannelsSavePending;
+#endif
     if (!resetRadioConfig()) {
         LOG_ERROR("Radio path rebuild failed; radio disabled, settings unsaved");
         if (rIf)
@@ -1037,8 +1099,13 @@ bool NodeDB::applyCommittedRadioConfig()
             rIf->disable();
         }
     }
-    if (ok)
+    if (ok) {
         refreshCommittedLoraSlot();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        noteCommittedLoraSettings();
+        sidebandChannelsSavePending = false;
+#endif
+    }
     // Keep readers paused through publication of the committed slot as well as channels/paths.
     if (router)
         router->resumeRadioPathWork();
@@ -1376,6 +1443,9 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
     installDefaultChannels();
     // third, write everything to disk
     saveToDisk();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    channelFileInstalled = false;
+#endif
     if (eraseBleBonds) {
         LOG_INFO("Erase BLE bonds");
 #ifdef ARCH_ESP32
@@ -2260,6 +2330,20 @@ void NodeDB::installDefaultChannels()
     LOG_INFO("Install default ChannelFile");
     memset(&channelFile, 0, sizeof(meshtastic_ChannelFile));
     channelFile.version = DEVICESTATE_CUR_VER;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (radioType == LR2021_RADIO) {
+        channelFileInstalled = true;
+        channels.initDefaults();
+        if (owner.is_licensed)
+            channels.ensureLicensedOperation();
+        channels.onConfigChanged();
+        if (config.has_lora)
+            RadioInterface::clampConfigLora(config.lora);
+        initRegion();
+        (void)syncSidebandChannelsForSettings(true);
+        noteCommittedLoraSettings();
+    }
+#endif
 }
 
 void NodeDB::resetNodes(bool keepFavorites)
@@ -2928,7 +3012,8 @@ void NodeDB::clampLoadedLoraConfig()
     // Coerce LoRa config fields derived from presets while bootstrapping.
     // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
     if (config.has_lora) {
-        // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
+        // A fresh install has no channel table yet (initDefaults() fills it later), unless automatic
+        // sidebands installed the default channels early for a known LR2021 radio; fixing up a slot of an
         // empty table would write getByIndex()'s shared dummy channel
         if (channels.getNumChannels() > 0) {
             // A table with no PRIMARY would hash whatever slot 0 holds, and the slot it picks is saved
@@ -3576,8 +3661,21 @@ bool NodeDB::reloadFromDisk()
     }
 
     // Push the now-real config through the same owner transaction as an admin/UI commit.
-    if (!applyCommittedRadioConfig())
+    bool sidebandChannelsChanged = false;
+    if (!applyCommittedRadioConfig(&sidebandChannelsChanged))
         LOG_ERROR("Reconfigure failed after unlock; radio disabled until reboot");
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    else {
+        int saveWhat = 0;
+        if (sidebandChannelsChanged)
+            saveWhat |= SEGMENT_CHANNELS | SEGMENT_NODEDATABASE;
+        if (channelFileInstalled)
+            saveWhat |= SEGMENT_CHANNELS;
+        channelFileInstalled = false;
+        if (saveWhat)
+            saveToDisk(saveWhat);
+    }
+#endif
     return true;
 }
 
@@ -5539,6 +5637,17 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
             }
             if (restoreWhat & SEGMENT_CHANNELS)
                 channels.onConfigChanged();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+            if (radioType == LR2021_RADIO && channels.getNumChannels() > 0 &&
+                (restoreWhat & (SEGMENT_CONFIG | SEGMENT_CHANNELS))) {
+                if (config.has_lora)
+                    RadioInterface::clampConfigLora(config.lora);
+                initRegion();
+                if (syncSidebandChannelsForSettings(true))
+                    restoreWhat |= SEGMENT_CHANNELS | SEGMENT_NODEDATABASE;
+            }
+            noteCommittedLoraSettings();
+#endif
 
             // Restore reboots without going through MeshService::reloadConfig(), which is where the
             // committed slot is otherwise re-read.

@@ -170,12 +170,27 @@ bool validateRadioPathConfig(const meshtastic_Config_LoRaConfig &candidate, Radi
 bool radioPathPresetForBandwidthAndSf(meshtastic_Config_LoRaConfig_RegionCode region, float bandwidthKHz, uint8_t spreadFactor,
                                       meshtastic_Config_LoRaConfig_ModemPreset &preset);
 
+struct AutoSidebandPreset {
+    char name[12] = {};
+    uint8_t spreadFactor = 0;
+};
+
+// The full display name of the region-offered preset matching a sideband's bandwidth and SF.
+const char *radioPathSidebandChannelName(const RadioPath &path);
+
+// The 1-based default frequency slot of an offered preset in a region, or 0 when unavailable.
+uint32_t radioPathPresetDefaultSlot(meshtastic_Config_LoRaConfig_RegionCode regionCode,
+                                    meshtastic_Config_LoRaConfig_ModemPreset preset);
+
+// The 1-based frequency slot of a path, or 0 when the path uses an override frequency.
+uint32_t radioPathSlotNumber(const RadioPath &path);
+
 // True when that preset's default channel frequency slot is the frequency the path is on.
 bool radioPathPresetMatchesDefaultFrequency(const RadioPath &path, meshtastic_Config_LoRaConfig_ModemPreset preset);
 
-// A configured channel belongs to a sideband only when it has an explicit name equal to that preset's
-// default name and the preset's default frequency slot is the sideband's frequency.
-bool radioPathSidebandChannelMatch(const RadioPath &path, const meshtastic_Channel &channel);
+// A configured channel belongs to a sideband when it has an explicit name equal to that preset's default
+// name. When offDefaultSlot is non-null it reports whether the path is off that preset's default slot.
+bool radioPathSidebandChannelMatch(const RadioPath &path, const meshtastic_Channel &channel, bool *offDefaultSlot = nullptr);
 
 class Channels;
 
@@ -183,7 +198,7 @@ class Channels;
 // non-primary channels, taking them off path 0 while preserving any explicit beacon-target bit.
 // Updates pathChannels[i] with the first channel claimed when it is still invalid and pathChannels is non-null.
 void radioPathAssignSidebandChannels(const RadioPath *paths, const int8_t *parentIds, uint8_t count, uint8_t *channelMasks,
-                                     uint8_t *pathChannels, Channels &channels);
+                                     uint8_t *pathChannels, Channels &channels, bool *offDefaultSlots = nullptr);
 
 const RegionInfo *
 radioPathEffectiveRegion(const meshtastic_Config_LoRaConfig &candidate,

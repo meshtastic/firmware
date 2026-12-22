@@ -418,6 +418,21 @@ bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebui
     LOG_ERROR("LR2021 intended-path listen setup failed");
     return false;
 }
+
+bool applyFreshSidebandChannelsAfterDetection()
+{
+    const bool fresh = channels.takeFreshDefaultsPending();
+    if (!fresh || radioType != LR2021_RADIO)
+        return false;
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    if (!channels.syncDefaultSidebandChannels(presets, count))
+        return false;
+    channels.onConfigChanged();
+    if (nodeDB)
+        nodeDB->saveToDisk(SEGMENT_CHANNELS);
+    return true;
+}
 #endif
 
 static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora, bool supportsSubGhz,
@@ -452,6 +467,9 @@ static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified
     if (nodeDB) {
         nodeDB->saveToDisk(SEGMENT_CONFIG);
         nodeDB->refreshCommittedLoraSlot();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        nodeDB->noteCommittedLoraSettings();
+#endif
     }
     if (rebootAfter) {
         if (pathsRebuilt)
@@ -779,6 +797,12 @@ std::unique_ptr<RadioInterface> initLoRa()
     }
 #endif
 
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (rIf && radioType == LR2021_RADIO)
+        applyFreshSidebandChannelsAfterDetection();
+    else
+        (void)channels.takeFreshDefaultsPending();
+#endif
     // check if the radio chip matches the selected region after successful identification
     bool pathsRebuilt = false;
     const bool correctionOk = applyDiscoveredRegionCorrection(rIf.get(), rIf != nullptr, rIf && rIf->wideLora(),

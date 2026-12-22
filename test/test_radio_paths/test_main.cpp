@@ -41,6 +41,10 @@
 #include <cmath>
 #include <cstring>
 #include <pb_encode.h>
+#include <string>
+#if ARCH_PORTDUINO
+#include "platform/portduino/PortduinoGlue.h"
+#endif
 
 static MockMeshService *mockService;
 static uint8_t savedLicense;
@@ -1083,9 +1087,28 @@ static void configureChannelPathFixture()
 }
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+class SlotLogCapture : public Print
+{
+  public:
+    std::string text;
+
+    size_t write(uint8_t c) override
+    {
+        text.push_back((char)c);
+        return 1;
+    }
+
+    size_t write(const uint8_t *buf, size_t size) override
+    {
+        text.append((const char *)buf, size);
+        return size;
+    }
+};
+
 struct SidebandFixture {
     RadioPath paths[MAX_RADIO_PATHS] = {};
     PathRef refs[MAX_RADIO_PATHS] = {};
+    bool offDefault[MAX_RADIO_PATHS] = {};
     uint8_t count = 0;
 };
 
@@ -1094,7 +1117,7 @@ struct SidebandFixture {
 // exercises the real membership/slot rules independently of the compile-time auto-sidebands switch.
 static void configureSidebandFixture(SidebandFixture &f, meshtastic_Config_LoRaConfig_RegionCode region,
                                      meshtastic_Config_LoRaConfig_ModemPreset parentPreset, const char *secondaryName = nullptr,
-                                     const char *primaryName = nullptr)
+                                     const char *primaryName = nullptr, uint32_t channelNum = 0, float overrideFrequency = 0)
 {
     radioPathService.reset();
     moduleConfig = meshtastic_LocalModuleConfig_init_zero;
@@ -1104,6 +1127,8 @@ static void configureSidebandFixture(SidebandFixture &f, meshtastic_Config_LoRaC
     config.lora.use_preset = true;
     config.lora.modem_preset = parentPreset;
     config.lora.coding_rate = 8; // verify derived sidebands keep the parent's intended coding rate
+    config.lora.channel_num = channelNum;
+    config.lora.override_frequency = overrideFrequency;
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
     channelFile.channels_count = secondaryName ? 2 : 1;
     meshtastic_Channel &primary = channelFile.channels[0];
@@ -1158,7 +1183,7 @@ static void configureSidebandFixture(SidebandFixture &f, meshtastic_Config_LoRaC
     parentIds[0] = -1;
     for (uint8_t i = 1; i < f.count; i++)
         parentIds[i] = 0;
-    radioPathAssignSidebandChannels(f.paths, parentIds, f.count, masks, nullptr, channels);
+    radioPathAssignSidebandChannels(f.paths, parentIds, f.count, masks, nullptr, channels, f.offDefault);
     TEST_ASSERT_TRUE(radioPathService.publish(f.paths, f.count));
     channels.applyPathTable(f.paths, f.count, masks, radioPathService.channelRevision());
     for (uint8_t i = 0; i < f.count; i++)
@@ -1246,7 +1271,412 @@ void test_sidebandEU868_movesMediumFastChannelToSf9Only(void)
     TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)(1u << sf9), channels.pathMaskFor(1),
                                     "MediumFast channel mask is the sideband bit only");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, channels.pathMaskFor(0), "blank channel mask stays path 0 only");
+    TEST_ASSERT_FALSE_MESSAGE(f.offDefault[sf9], "EU_868 250 kHz presets share the default slot");
+    TEST_ASSERT_EQUAL_UINT32(1, radioPathSlotNumber(f.paths[sf9]));
+    TEST_ASSERT_EQUAL_UINT32(1, radioPathPresetDefaultSlot(f.paths[sf9].region, f.paths[sf9].preset));
 }
+
+void test_sidebandHandSetSlotJoinsAndIsMarkedOffDefaultSlot(void)
+{
+    SidebandFixture f;
+    configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
+                             "MediumSlow", nullptr, 48);
+    const uint8_t sf10 = sidebandIdForSf(f, 10);
+    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(1, f.refs[sf10]), "hand-set slot still joins the matching SF10 sideband");
+    TEST_ASSERT_FALSE(channels.channelOnPath(1, f.refs[0]));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)(1u << sf10), channels.pathMaskFor(1), "hand-set slot channel belongs only to SF10");
+    TEST_ASSERT_TRUE_MESSAGE(f.offDefault[sf10], "hand-set slot off the preset default is marked");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(48, radioPathSlotNumber(f.paths[sf10]), "node slot is available");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(52, radioPathPresetDefaultSlot(f.paths[sf10].region, f.paths[sf10].preset),
+                                     "preset default slot is available");
+}
+
+void test_sidebandHandSetDefaultSlotJoinsWithoutMark(void)
+{
+    SidebandFixture f;
+    configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
+                             "MediumSlow", nullptr, 52);
+    const uint8_t sf10 = sidebandIdForSf(f, 10);
+    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(1, f.refs[sf10]), "the preset's default slot still joins SF10");
+    TEST_ASSERT_FALSE_MESSAGE(f.offDefault[sf10], "the preset's default slot set by hand is not marked");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(52, radioPathSlotNumber(f.paths[sf10]), "node slot is available");
+    TEST_ASSERT_TRUE(radioPathPresetMatchesDefaultFrequency(f.paths[sf10], f.paths[sf10].preset));
+}
+
+void test_sidebandOverrideFrequencyJoinsAndIsMarked(void)
+{
+    SidebandFixture f;
+    configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
+                             "MediumFast", nullptr, 0, 915.0f);
+    const uint8_t sf9 = sidebandIdForSf(f, 9);
+    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(1, f.refs[sf9]), "override frequency still joins the matching SF9 sideband");
+    TEST_ASSERT_FALSE(channels.channelOnPath(1, f.refs[0]));
+    TEST_ASSERT_TRUE_MESSAGE(f.offDefault[sf9], "override frequency off the preset default is marked");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioPathSlotNumber(f.paths[sf9]), "override frequency has no slot number");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(45, radioPathPresetDefaultSlot(f.paths[sf9].region, f.paths[sf9].preset),
+                                     "preset default slot is available");
+    TEST_ASSERT_FALSE(radioPathPresetMatchesDefaultFrequency(f.paths[sf9], f.paths[sf9].preset));
+}
+
+#if RADIO_PATHS_AUTO_SIDEBANDS
+void test_sidebandRebuildMarksOffDefaultSlotAndLogsOnce(void)
+{
+    const LoRaRadioType savedType = radioType;
+    radioType = LR2021_RADIO;
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 48;
+    config.lora.tx_enabled = true;
+    channelFile.channels_count = 2;
+    meshtastic_Channel &primary = channelFile.channels[0];
+    primary = meshtastic_Channel_init_zero;
+    primary.index = 0;
+    primary.has_settings = true;
+    primary.role = meshtastic_Channel_Role_PRIMARY;
+    primary.settings.psk.size = 1;
+    primary.settings.psk.bytes[0] = 1;
+    meshtastic_Channel &secondary = channelFile.channels[1];
+    secondary = meshtastic_Channel_init_zero;
+    secondary.index = 1;
+    secondary.has_settings = true;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(secondary.settings.name, "MediumSlow", sizeof(secondary.settings.name) - 1);
+    secondary.settings.psk.size = 1;
+    secondary.settings.psk.bytes[0] = 1;
+    channels.onConfigChanged();
+    initRegion();
+
+    const auto savedLogLevel = portduino_config.logoutputlevel;
+    portduino_config.logoutputlevel = level_info;
+    SlotLogCapture capture;
+    console->setDestination(&capture);
+    const bool rebuilt = radioPathService.rebuildFromSettings();
+    console->setDestination(&Serial);
+    portduino_config.logoutputlevel = savedLogLevel;
+    radioType = savedType;
+
+    TEST_ASSERT_TRUE(rebuilt);
+    uint8_t sf10Id = RADIO_PATH_INVALID_ID;
+    for (uint8_t id = 1; id < radioPathService.publishedPathCount(); id++) {
+        RadioPath path;
+        TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(id), path));
+        if (path.spreadFactor == 10) {
+            sf10Id = id;
+            TEST_ASSERT_TRUE_MESSAGE(radioPathService.pathSidebandOffDefaultSlot(radioPathService.refFor(id)),
+                                     "SF10 path joined off its default slot is marked");
+            TEST_ASSERT_EQUAL_UINT32(48, radioPathSlotNumber(path));
+        } else {
+            TEST_ASSERT_FALSE(radioPathService.pathSidebandOffDefaultSlot(radioPathService.refFor(id)));
+        }
+    }
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(RADIO_PATH_INVALID_ID, sf10Id, "fixture has an SF10 sideband");
+    TEST_ASSERT_TRUE(channels.channelOnPath(1, radioPathService.refFor(sf10Id)));
+    TEST_ASSERT_FALSE(channels.channelOnPath(1, radioPathService.refFor(0)));
+    const char *line = "Sideband channel MediumSlow is on slot 48, not its default slot 52 (SF10)";
+    TEST_ASSERT_TRUE_MESSAGE(capture.text.find(line) != std::string::npos, "off-default sideband join is logged at INFO");
+}
+#endif
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static void
+setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode region,
+                            meshtastic_Config_LoRaConfig_ModemPreset preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
+                            uint32_t channelNum = 0)
+{
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = region;
+    owner = meshtastic_User_init_zero;
+    channels.initDefaults();
+    config.has_lora = true;
+    config.lora.region = region;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = preset;
+    config.lora.channel_num = channelNum;
+    config.lora.tx_enabled = true;
+    channels.onConfigChanged();
+    initRegion();
+    radioType = LR2021_RADIO;
+}
+
+static bool runFreshSidebandSyncWithoutDisk()
+{
+    NodeDB *saved = nodeDB;
+    nodeDB = nullptr;
+    const bool changed = applyFreshSidebandChannelsAfterDetection();
+    nodeDB = saved;
+    return changed;
+}
+
+static bool applyPresetChangeAndSync(meshtastic_Config_LoRaConfig_RegionCode region,
+                                     meshtastic_Config_LoRaConfig_ModemPreset preset, uint32_t channelNum = 0)
+{
+    config.lora.region = region;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = preset;
+    config.lora.channel_num = channelNum;
+    channels.onConfigChanged();
+    initRegion();
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    const bool changed = channels.syncDefaultSidebandChannels(presets, count);
+    if (changed)
+        channels.onConfigChanged();
+    return changed;
+}
+
+static void test_sidebandDefaultChannels_freshStartCreatesNearestFirst(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+    TEST_ASSERT_FALSE_MESSAGE(channels.takeFreshDefaultsPending(), "fresh default creation is consumed once");
+
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channels.getByIndex(0).role);
+    TEST_ASSERT_EQUAL_STRING("", channels.getByIndex(0).settings.name);
+    TEST_ASSERT_EQUAL_UINT8(1, channels.getByIndex(0).settings.psk.size);
+    TEST_ASSERT_EQUAL_UINT8(0x01, channels.getByIndex(0).settings.psk.bytes[0]);
+
+    const char *expectedNames[] = {"MediumSlow", "MediumFast", "ShortSlow"};
+    for (uint8_t slot = 1; slot <= 3; slot++) {
+        const meshtastic_Channel &ch = channels.getByIndex(slot);
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, ch.role);
+        TEST_ASSERT_EQUAL_STRING(expectedNames[slot - 1], ch.settings.name);
+        TEST_ASSERT_EQUAL_UINT8(0, ch.settings.psk.size);
+        TEST_ASSERT_FALSE(ch.settings.uplink_enabled);
+        TEST_ASSERT_FALSE(ch.settings.downlink_enabled);
+        TEST_ASSERT_TRUE(ch.settings.has_module_settings);
+        TEST_ASSERT_EQUAL_UINT32(0, ch.settings.module_settings.position_precision);
+        TEST_ASSERT_FALSE(ch.settings.module_settings.is_muted);
+    }
+    for (uint8_t slot = 4; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    const uint8_t sf10Id = 3;
+    const uint8_t sf9Id = 2;
+    const uint8_t sf8Id = 1;
+    TEST_ASSERT_TRUE(channels.channelOnPath(1, radioPathService.refFor(sf10Id)));
+    TEST_ASSERT_TRUE(channels.channelOnPath(2, radioPathService.refFor(sf9Id)));
+    TEST_ASSERT_TRUE(channels.channelOnPath(3, radioPathService.refFor(sf8Id)));
+    TEST_ASSERT_FALSE(channels.channelOnPath(1, radioPathService.refFor(0)));
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(1));
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(2));
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(3));
+    TEST_ASSERT_FALSE_MESSAGE(runFreshSidebandSyncWithoutDisk(), "no ordinary-boot recreation after the fresh flag is consumed");
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_customPrimaryLicensedAndWideGetNone(void)
+{
+    const LoRaRadioType savedType = radioType;
+
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    meshtastic_Channel primary = channels.getByIndex(0);
+    strncpy(primary.settings.name, "Home", sizeof(primary.settings.name) - 1);
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    TEST_ASSERT_FALSE(runFreshSidebandSyncWithoutDisk());
+    for (uint8_t slot = 1; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    primary = channels.getByIndex(0);
+    primary.settings.psk.size = 16;
+    memset(primary.settings.psk.bytes, 0x42, 16);
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    TEST_ASSERT_FALSE(runFreshSidebandSyncWithoutDisk());
+    for (uint8_t slot = 1; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    owner.is_licensed = true;
+    TEST_ASSERT_FALSE(runFreshSidebandSyncWithoutDisk());
+    for (uint8_t slot = 1; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+    owner.is_licensed = false;
+
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_LORA_24);
+    TEST_ASSERT_FALSE(runFreshSidebandSyncWithoutDisk());
+    for (uint8_t slot = 1; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_deletedStaysUntilSettingsChange(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+
+    meshtastic_Channel deleted = channels.getByIndex(2);
+    deleted.role = meshtastic_Channel_Role_DISABLED;
+    channels.setChannel(deleted);
+    channels.onConfigChanged();
+    TEST_ASSERT_FALSE(runFreshSidebandSyncWithoutDisk());
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(2).role,
+                              "deleted side channel stays deleted");
+
+    TEST_ASSERT_TRUE_MESSAGE(applyPresetChangeAndSync(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                                      meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST),
+                             "a preset change adds missing side channel");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(2).role,
+                              "the settings change fills a side channel again");
+    TEST_ASSERT_EQUAL_STRING("ShortFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_UINT8(0, channels.getByIndex(2).settings.psk.size);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_presetChangeRenamesAndRemoves(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+
+    TEST_ASSERT_TRUE(applyPresetChangeAndSync(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST));
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("ShortFast", channels.getByIndex(2).settings.name,
+                                     "obsolete firmware channel renamed to the missing new side preset");
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+
+    TEST_ASSERT_TRUE(applyPresetChangeAndSync(meshtastic_Config_LoRaConfig_RegionCode_EU_868,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("LongMod", channels.getByIndex(1).settings.name,
+                                     "firmware channel renamed to the only matching EU LongSlow sideband preset");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(2).role, "surplus firmware channel removed");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(3).role, "surplus firmware channel removed");
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_userModifiedAndExistingNamesUntouched(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+
+    meshtastic_Channel muted = channels.getByIndex(3);
+    muted.settings.module_settings.is_muted = true;
+    channels.setChannel(muted);
+    meshtastic_Channel userShortFast = meshtastic_Channel_init_zero;
+    userShortFast.index = 5;
+    userShortFast.has_settings = true;
+    userShortFast.role = meshtastic_Channel_Role_SECONDARY;
+    userShortFast.settings.psk.size = 1;
+    userShortFast.settings.psk.bytes[0] = 2;
+    strncpy(userShortFast.settings.name, "ShortFast", sizeof(userShortFast.settings.name) - 1);
+    channels.setChannel(userShortFast);
+    channels.onConfigChanged();
+
+    TEST_ASSERT_TRUE(applyPresetChangeAndSync(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                              meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST));
+    TEST_ASSERT_TRUE_MESSAGE(channels.getByIndex(3).settings.module_settings.is_muted, "user-modified channel stays untouched");
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("ShortFast", channels.getByIndex(5).settings.name, "existing user name stays untouched");
+    TEST_ASSERT_EQUAL_UINT8(2, channels.getByIndex(5).settings.psk.bytes[0]);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(2).role,
+                              "obsolete firmware slot removed when the user already supplies the name");
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_isDefaultUnderKeyInheritance(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(1));
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(2));
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(3));
+
+    meshtastic_Channel primary = channels.getByIndex(0);
+    primary.settings.psk.size = 16;
+    memset(primary.settings.psk.bytes, 0x5A, 16);
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL_UINT8(16, channels.getKey(1).length);
+    TEST_ASSERT_EQUAL_UINT8(0x5A, channels.getKey(1).bytes[0]);
+    TEST_ASSERT_FALSE_MESSAGE(channels.isDefaultChannel(1), "private primary inherited key is not default");
+    TEST_ASSERT_FALSE(channels.isDefaultChannel(2));
+    TEST_ASSERT_FALSE(channels.isDefaultChannel(3));
+    TEST_ASSERT_FALSE(channels.isDefaultChannel(0));
+
+    primary.settings.psk.size = 0;
+    memset(primary.settings.psk.bytes, 0, sizeof(primary.settings.psk.bytes));
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, channels.getKey(1).length, "side channel inherits an unencrypted primary");
+    TEST_ASSERT_FALSE_MESSAGE(channels.isDefaultChannel(1), "an unencrypted side channel is not the default-key channel");
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_privatePrimaryFollowsSlotAndPreset()
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+    meshtastic_Channel primary = channels.getByIndex(0);
+    primary.settings.psk.size = 16;
+    memset(primary.settings.psk.bytes, 0x42, 16);
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    nodeDB->noteCommittedLoraSettings();
+
+    config.lora.channel_num = 48;
+    bool changed = false;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig(&changed));
+    TEST_ASSERT_FALSE_MESSAGE(changed, "slot change keeps the existing side channels unchanged");
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(1).role);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(2).role);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(3).role);
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    TEST_ASSERT_EQUAL_UINT8(16, channels.getKey(1).length);
+    TEST_ASSERT_EQUAL_UINT8(0x42, channels.getKey(1).bytes[0]);
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    changed = false;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig(&changed));
+    TEST_ASSERT_TRUE_MESSAGE(changed, "preset change renames firmware side channels under a private primary");
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(1).role);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(2).role);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(3).role);
+    TEST_ASSERT_EQUAL_UINT8(16, channels.getKey(1).length);
+    TEST_ASSERT_EQUAL_UINT8(0x42, channels.getKey(3).bytes[0]);
+    for (uint8_t slot = 4; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+    primary = channels.getByIndex(0);
+    strncpy(primary.settings.name, "Home", sizeof(primary.settings.name) - 1);
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    nodeDB->noteCommittedLoraSettings();
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    changed = false;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig(&changed));
+    TEST_ASSERT_TRUE_MESSAGE(changed, "preset change renames firmware side channels under a named primary");
+    TEST_ASSERT_EQUAL_STRING("Home", channels.getByIndex(0).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    for (uint8_t slot = 4; slot < MAX_NUM_CHANNELS; slot++)
+        TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
+    radioType = savedType;
+}
+#endif
 
 static void configureBeaconTargetOriginFixture(bool secondTarget, PathRef &targetA, PathRef &targetB)
 {
@@ -1441,19 +1871,23 @@ void test_sidebandEU868_primaryChannelNeverLeavesPath0(void)
     TEST_ASSERT_TRUE(radioPathService.resolve(f.refs[sf9], side));
 }
 
-void test_sidebandUS_leavesMediumFastChannelOnPath0(void)
+void test_sidebandUS_movesMediumFastChannelAndMarksOffDefaultSlot(void)
 {
     SidebandFixture f;
     configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
                              "MediumFast");
     const uint8_t sf9 = sidebandIdForSf(f, 9);
     TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, (int)f.paths[sf9].preset,
-                                  "SF9 still carries the matching preset for naming");
+                                  "SF9 carries the matching preset for naming");
     TEST_ASSERT_FALSE_MESSAGE(radioPathPresetMatchesDefaultFrequency(f.paths[sf9], f.paths[sf9].preset),
                               "US LongFast slot differs from MediumFast's default slot");
-    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(1, f.refs[0]), "US MediumFast channel stays on path 0");
-    TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, f.refs[sf9]), "US MediumFast channel is not moved to SF9");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, channels.pathMaskFor(1), "US MediumFast channel keeps path-0-only mask");
+    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(1, f.refs[sf9]), "US MediumFast channel joins SF9");
+    TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, f.refs[0]), "US MediumFast channel leaves path 0");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)(1u << sf9), channels.pathMaskFor(1), "US MediumFast channel mask is SF9 only");
+    TEST_ASSERT_TRUE_MESSAGE(f.offDefault[sf9], "US MediumFast join is marked off its default slot");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(20, radioPathSlotNumber(f.paths[sf9]), "node slot is available");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(45, radioPathPresetDefaultSlot(f.paths[sf9].region, f.paths[sf9].preset),
+                                     "preset default slot is available");
 }
 
 void test_sidebandEU868_decodesMediumFastOnlyOnItsSideband(void)
@@ -2876,13 +3310,28 @@ void setup()
     RUN_TEST(test_sidebandDerivation_namesMatchPresetAndKeepParentRf);
     RUN_TEST(test_sidebandNoMatchingPreset_keepsParentIdentity);
     RUN_TEST(test_sidebandEU868_movesMediumFastChannelToSf9Only);
+    RUN_TEST(test_sidebandHandSetSlotJoinsAndIsMarkedOffDefaultSlot);
+    RUN_TEST(test_sidebandHandSetDefaultSlotJoinsWithoutMark);
+    RUN_TEST(test_sidebandOverrideFrequencyJoinsAndIsMarked);
+#if RADIO_PATHS_AUTO_SIDEBANDS
+    RUN_TEST(test_sidebandRebuildMarksOffDefaultSlotAndLogsOnce);
+#endif
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    RUN_TEST(test_sidebandDefaultChannels_freshStartCreatesNearestFirst);
+    RUN_TEST(test_sidebandDefaultChannels_customPrimaryLicensedAndWideGetNone);
+    RUN_TEST(test_sidebandDefaultChannels_deletedStaysUntilSettingsChange);
+    RUN_TEST(test_sidebandDefaultChannels_presetChangeRenamesAndRemoves);
+    RUN_TEST(test_sidebandDefaultChannels_userModifiedAndExistingNamesUntouched);
+    RUN_TEST(test_sidebandDefaultChannels_isDefaultUnderKeyInheritance);
+    RUN_TEST(test_sidebandDefaultChannels_privatePrimaryFollowsSlotAndPreset);
+#endif
     RUN_TEST(test_origin_dmOnReceivePlacedBeaconTarget);
     RUN_TEST(test_origin_txOnlyBeaconTargetNeverChosen);
     RUN_TEST(test_origin_unprovenTargetWithoutWantAckFallsBackToIntended);
     RUN_TEST(test_origin_targetProbeFallbackAndSuppression);
     RUN_TEST(test_origin_pkiDmHeardOnlyOnTargetStaysThereNoFallback);
     RUN_TEST(test_sidebandEU868_primaryChannelNeverLeavesPath0);
-    RUN_TEST(test_sidebandUS_leavesMediumFastChannelOnPath0);
+    RUN_TEST(test_sidebandUS_movesMediumFastChannelAndMarksOffDefaultSlot);
     RUN_TEST(test_sidebandEU868_decodesMediumFastOnlyOnItsSideband);
     RUN_TEST(test_sidebandWithNoChannel_doesNotDecodeAndRelaysOpaque);
     RUN_TEST(test_sidebandEU868_sendsOnChannelSfAndChannel0StaysIntended);

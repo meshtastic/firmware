@@ -127,6 +127,15 @@ class Channels
     // Returns true if the channel has the default name and PSK
     bool isDefaultChannel(ChannelIndex chIndex);
 
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    /// Fill path from the automatic sideband path this channel belongs to, if any.
+    bool sidebandPathForChannel(ChannelIndex chIndex, RadioPath &path);
+    /// Create, rename or remove firmware-made default sideband channels for the given presets.
+    bool syncDefaultSidebandChannels(const AutoSidebandPreset *presets, uint8_t count);
+    /// Consume the flag set by initDefaults() for once-per-fresh-start default channels.
+    bool takeFreshDefaultsPending();
+#endif
+
     // Returns true if this channel's effective key is publicly decryptable (open or well-known/default PSK).
     bool usesPublicKey(ChannelIndex chIndex);
     // Returns true if the channel is "well known": its PSK is absent or a
@@ -174,6 +183,11 @@ class Channels
     int16_t pathHashCache[MAX_NUM_CHANNELS][MAX_RADIO_PATHS] = {};
     uint32_t pathHashRevision = 0;
     bool pathHashReady = false;
+#endif
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool freshDefaultsPending = false;
+#endif
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 
     const char *nameOnPath(ChannelIndex chIndex, const RadioPath &path);
     int16_t computePathHash(ChannelIndex chIndex, const RadioPath &path);

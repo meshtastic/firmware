@@ -214,7 +214,17 @@ static bool sameBeaconPhy(const RadioPath &a, const RadioPath &b)
            std::fabs(a.bandwidthKHz - b.bandwidthKHz) < 1e-4f && a.power == b.power;
 }
 
-bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
+struct BuiltRadioPaths {
+    RadioPath paths[MAX_RADIO_PATHS];
+    int8_t parentIds[MAX_RADIO_PATHS];
+    uint8_t pathChannels[MAX_RADIO_PATHS] = {};
+    uint8_t channelMasks[MAX_NUM_CHANNELS] = {};
+    uint8_t targetIds[4] = {RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID};
+    bool offDefaultSlots[MAX_RADIO_PATHS] = {};
+    uint8_t count = 0;
+};
+
+static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, bool logOmissions)
 {
     RadioPathResolveOptions options;
     options.licensed = devicestate.owner.is_licensed;
@@ -222,15 +232,9 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
     options.regulatoryPin = REGULATORY_LORA_REGIONCODE;
 #endif
 
-    RadioPath paths[MAX_RADIO_PATHS];
-    uint8_t count = 0;
-    uint8_t targetIds[4] = {RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID, RADIO_PATH_INVALID_ID};
-    uint8_t pathChannels[MAX_RADIO_PATHS] = {};
-    pathChannels[0] = channels.getNumChannels() ? channels.getPrimaryIndex() : 0;
-    uint8_t channelMasks[MAX_NUM_CHANNELS] = {};
-    int8_t parentIds[MAX_RADIO_PATHS];
-    for (auto &parent : parentIds)
+    for (auto &parent : out.parentIds)
         parent = -1;
+    out.pathChannels[0] = channels.getNumChannels() ? channels.getPrimaryIndex() : 0;
 
     const char *rawLead = channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
     RadioPathResolution res;
@@ -238,12 +242,12 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
         LOG_WARN("Radio paths: no home path");
         return false;
     }
-    paths[count++] = res.path;
+    out.paths[out.count++] = res.path;
     const RadioPath homePath = res.path;
     for (uint8_t ch = 0; ch < channels.getNumChannels() && ch < MAX_NUM_CHANNELS; ch++) {
         const meshtastic_Channel &c = channels.getByIndex((ChannelIndex)ch);
         if (c.has_settings && c.role != meshtastic_Channel_Role_DISABLED)
-            channelMasks[ch] |= 1u; // every enabled configured channel defaults to the home path
+            out.channelMasks[ch] |= 1u; // every enabled configured channel defaults to the home path
     }
 
     const RegionInfo *homeRegion = getRegion(homePath.region);
@@ -253,7 +257,7 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
         const auto &bcfg = moduleConfig.mesh_beacon;
         const uint8_t targetCount = bcfg.broadcast_targets_count > 4 ? 4 : bcfg.broadcast_targets_count;
         if (targetCount == 0)
-            targetIds[0] = 0; // empty target list beacons on the running home path
+            out.targetIds[0] = 0; // empty target list beacons on the running home path
         for (uint8_t ti = 0; ti < targetCount; ti++) {
             const auto &bt = bcfg.broadcast_targets[ti];
             const BeaconTargetResolution resolved = resolveBeaconTarget(config.lora, channels, homeSlot, &bt);
@@ -262,8 +266,8 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
             const BeaconTarget &tgt = resolved.target;
             if (tgt.homeRadio && tgt.slot == homeSlot) {
                 // Same running radio and slot: use path 0, which carries the running frequency (including override).
-                targetIds[ti] = 0;
-                channelMasks[tgt.channelIndex] |= 1u;
+                out.targetIds[ti] = 0;
+                out.channelMasks[tgt.channelIndex] |= 1u;
                 continue;
             }
             meshtastic_Config_LoRaConfig probe = config.lora;
@@ -275,30 +279,30 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
             if (!resolveRadioPath(probe, tgt.channelName, options, true, res))
                 continue;
             uint8_t existing = RADIO_PATH_INVALID_ID;
-            for (uint8_t i = 0; i < count; i++)
-                if (sameBeaconPhy(paths[i], res.path)) {
+            for (uint8_t i = 0; i < out.count; i++)
+                if (sameBeaconPhy(out.paths[i], res.path)) {
                     existing = i;
                     break;
                 }
             if (existing != RADIO_PATH_INVALID_ID) {
-                targetIds[ti] = existing;
-                channelMasks[tgt.channelIndex] |= (uint8_t)(1u << existing);
+                out.targetIds[ti] = existing;
+                out.channelMasks[tgt.channelIndex] |= (uint8_t)(1u << existing);
                 continue;
             }
-            if (count >= MAX_RADIO_PATHS)
+            if (out.count >= MAX_RADIO_PATHS)
                 break;
-            targetIds[ti] = count;
-            pathChannels[count] = tgt.channelIndex;
-            channelMasks[tgt.channelIndex] |= (uint8_t)(1u << count);
-            paths[count++] = res.path;
+            out.targetIds[ti] = out.count;
+            out.pathChannels[out.count] = tgt.channelIndex;
+            out.channelMasks[tgt.channelIndex] |= (uint8_t)(1u << out.count);
+            out.paths[out.count++] = res.path;
         }
     }
 
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     // Automatic side detectors require a detected LR2021; never put a single-PHY SX126x/SX12xx into multipath.
-    if (mode == RadioPathRebuildMode::Full && radioType == LR2021_RADIO && count < MAX_RADIO_PATHS && homeRegion &&
+    if (mode == RadioPathRebuildMode::Full && radioType == LR2021_RADIO && out.count < MAX_RADIO_PATHS && homeRegion &&
         !homeRegion->wideLora) {
-        const uint8_t baseCount = count;
+        const uint8_t baseCount = out.count;
         ListenCandidate candidates[MAX_RADIO_PATHS];
         uint8_t candidateCount = 0;
         uint8_t reservedIds = 0;
@@ -309,62 +313,163 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
                 continue;
             }
 #endif
-            candidates[candidateCount].path = paths[i];
+            candidates[candidateCount].path = out.paths[i];
             candidates[candidateCount].pathId = i;
             candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Intended : ListenCandidateKind::Explicit;
             candidates[candidateCount].order = i;
             candidateCount++;
         }
-        ListenSetBuildOptions options;
-        options.autoSidebands = true;
-        options.reservedPathIds = reservedIds;
-        const ListenSetPlan plan = buildListenSet(candidates, candidateCount, options);
-        for (uint8_t o = 0; o < plan.omissionCount; o++) {
-            const ListenSetOmission &omitted = plan.omissions[o];
-            LOG_INFO("Sideband omitted path %u SF%u reason %u", (unsigned)omitted.pathId, (unsigned)omitted.spreadFactor,
-                     (unsigned)omitted.reason);
+        ListenSetBuildOptions listenOptions;
+        listenOptions.autoSidebands = true;
+        listenOptions.reservedPathIds = reservedIds;
+        const ListenSetPlan plan = buildListenSet(candidates, candidateCount, listenOptions);
+        if (logOmissions) {
+            for (uint8_t o = 0; o < plan.omissionCount; o++) {
+                const ListenSetOmission &omitted = plan.omissions[o];
+                LOG_INFO("Sideband omitted path %u SF%u reason %u", (unsigned)omitted.pathId, (unsigned)omitted.spreadFactor,
+                         (unsigned)omitted.reason);
+            }
         }
-        for (uint8_t e = 0; e < plan.count && count < MAX_RADIO_PATHS; e++) {
+        for (uint8_t e = 0; e < plan.count && out.count < MAX_RADIO_PATHS; e++) {
             const ListenSetEntry &entry = plan.entries[e];
             if (entry.pathId < baseCount)
                 continue; // existing intended/target paths stay authoritative
-            parentIds[count] = 0;
-            pathChannels[count] = RADIO_PATH_CHANNEL_INVALID; // no members unless a matching channel claims it
-            paths[count++] = entry.path;
+            out.parentIds[out.count] = 0;
+            out.pathChannels[out.count] = RADIO_PATH_CHANNEL_INVALID; // no members unless a matching channel claims it
+            out.paths[out.count++] = entry.path;
         }
     }
 #endif
 
     // Automatic sidebands do not inherit parent masks. A channel explicitly named for the preset
-    // matching a sideband's bandwidth/SF and frequency belongs to that sideband only; blank/ordinary
-    // named channels stay on path 0.
-    radioPathAssignSidebandChannels(paths, parentIds, count, channelMasks, pathChannels, channels);
+    // matching a sideband's bandwidth/SF belongs to that sideband only; blank/ordinary
+    // named channels stay on path 0. The slot match only marks an off-default-slot join.
+    radioPathAssignSidebandChannels(out.paths, out.parentIds, out.count, out.channelMasks, out.pathChannels, channels,
+                                    out.offDefaultSlots);
+    return true;
+}
 
-    if (!publish(paths, count)) {
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static void logOffDefaultSidebandChannels(const BuiltRadioPaths &built)
+{
+    for (uint8_t i = 1; i < built.count; i++) {
+        if (!built.offDefaultSlots[i] || built.pathChannels[i] == RADIO_PATH_CHANNEL_INVALID ||
+            built.pathChannels[i] >= channels.getNumChannels())
+            continue;
+        const RadioPath &path = built.paths[i];
+        meshtastic_Config_LoRaConfig_ModemPreset preset;
+        if (!radioPathPresetForBandwidthAndSf(path.region, path.bandwidthKHz, path.spreadFactor, preset))
+            continue;
+        const uint32_t defaultSlot = radioPathPresetDefaultSlot(path.region, preset);
+        if (!defaultSlot)
+            continue;
+        const char *name = channels.getByIndex(built.pathChannels[i]).settings.name;
+        const uint32_t slot = radioPathSlotNumber(path);
+        if (slot)
+            LOG_INFO("Sideband channel %s is on slot %u, not its default slot %u (SF%u)", name, (unsigned)slot,
+                     (unsigned)defaultSlot, (unsigned)path.spreadFactor);
+        else
+            LOG_INFO("Sideband channel %s is on a custom frequency %.3f MHz, not its default slot %u (SF%u)", name,
+                     (double)path.frequencyMHz, (unsigned)defaultSlot, (unsigned)path.spreadFactor);
+    }
+}
+#endif
+
+bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
+{
+    BuiltRadioPaths built;
+    if (!buildRadioPaths(mode, built, true))
+        return false;
+
+    if (!publish(built.paths, built.count)) {
         LOG_WARN("Path rebuild deferred: busy");
         return false;
     }
     const uint32_t revision = channelRevision();
-    channels.applyPathTable(paths, count, channelMasks, revision);
+    channels.applyPathTable(built.paths, built.count, built.channelMasks, revision);
     {
         concurrency::LockGuard guard(&lock);
         for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++)
-            leadChannels[i] = i < count ? pathChannels[i] : RADIO_PATH_CHANNEL_INVALID;
+            leadChannels[i] = i < built.count ? built.pathChannels[i] : RADIO_PATH_CHANNEL_INVALID;
         for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++) {
-            if (i >= count) {
+            if (i >= built.count) {
                 entries[i].role = RadioPathRole::BeaconTarget;
+                entries[i].sidebandOffDefaultSlot = false;
                 continue;
             }
-            entries[i].role =
-                i == 0 ? RadioPathRole::Intended : (parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
+            entries[i].role = i == 0 ? RadioPathRole::Intended
+                                     : (built.parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
+            entries[i].sidebandOffDefaultSlot = built.offDefaultSlots[i];
         }
         for (uint8_t i = 0; i < 4; i++)
-            beaconTargets[i] =
-                targetIds[i] == RADIO_PATH_INVALID_ID ? PathRef{} : PathRef{entries[targetIds[i]].generation, targetIds[i]};
+            beaconTargets[i] = built.targetIds[i] == RADIO_PATH_INVALID_ID
+                                   ? PathRef{}
+                                   : PathRef{entries[built.targetIds[i]].generation, built.targetIds[i]};
         updateSinglePathCacheLocked();
         captureBeaconSnapshot();
     }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    logOffDefaultSidebandChannels(built);
+#endif
     return true;
+}
+
+bool RadioPathService::pathSidebandOffDefaultSlot(PathRef ref) const
+{
+    concurrency::LockGuard guard(&lock);
+    const Entry *entry = findLocked(ref);
+    return entry && entry->sidebandOffDefaultSlot;
+}
+
+uint8_t RadioPathService::automaticSidebandPresets(AutoSidebandPreset *out, uint8_t maxCount) const
+{
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (!out || maxCount == 0 || radioType != LR2021_RADIO)
+        return 0;
+    BuiltRadioPaths built;
+    if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
+        return 0;
+    const uint8_t intendedSf = built.paths[0].spreadFactor;
+    struct PresetChoice {
+        const char *name;
+        uint8_t spreadFactor;
+    };
+    PresetChoice choices[MAX_RADIO_PATHS];
+    uint8_t choiceCount = 0;
+    for (uint8_t i = 1; i < built.count && choiceCount < MAX_RADIO_PATHS; i++) {
+        if (built.parentIds[i] < 0)
+            continue;
+        const char *name = radioPathSidebandChannelName(built.paths[i]);
+        if (!name || !*name)
+            continue;
+        bool duplicate = false;
+        for (uint8_t j = 0; j < choiceCount; j++)
+            if (strcmp(choices[j].name, name) == 0) {
+                duplicate = true;
+                break;
+            }
+        if (!duplicate)
+            choices[choiceCount++] = {name, built.paths[i].spreadFactor};
+    }
+    auto distance = [intendedSf](uint8_t sf) { return sf > intendedSf ? sf - intendedSf : intendedSf - sf; };
+    std::stable_sort(choices, choices + choiceCount, [&](const PresetChoice &a, const PresetChoice &b) {
+        const int da = distance(a.spreadFactor);
+        const int db = distance(b.spreadFactor);
+        return da != db ? da < db : a.spreadFactor < b.spreadFactor;
+    });
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < choiceCount && n < maxCount; i++) {
+        out[n] = AutoSidebandPreset{};
+        strncpy(out[n].name, choices[i].name, sizeof(out[n].name) - 1);
+        out[n].spreadFactor = choices[i].spreadFactor;
+        n++;
+    }
+    return n;
+#else
+    (void)out;
+    (void)maxCount;
+    return 0;
+#endif
 }
 
 void RadioPathService::noteReceivePlacedPaths(const PathRef *refs, uint8_t count)

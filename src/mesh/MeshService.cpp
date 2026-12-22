@@ -188,15 +188,18 @@ void MeshService::commitConfig(int saveWhat)
     // module config, device state, or the node database (e.g. favoriting a node) have no reason
     // to re-init the LoRa chip - skip it there to avoid an unnecessary and risky SPI reconfigure.
     bool commitOk = true;
+    bool sidebandChannelsChanged = false;
     if (saveWhat & (SEGMENT_CONFIG | SEGMENT_CHANNELS)) {
         // The owner transaction canonicalises settings, publishes channels/region and reprograms the radio.
-        commitOk = nodeDB->applyCommittedRadioConfig();
+        commitOk = nodeDB->applyCommittedRadioConfig(&sidebandChannelsChanged);
         configChanged.notifyObservers(NULL);
     }
     if (commitOk && (saveWhat & SEGMENT_MODULECONFIG) && nodeDB) {
         commitOk = nodeDB->applyCommittedBeaconConfig();
     }
     if (commitOk) {
+        if (sidebandChannelsChanged)
+            saveWhat |= SEGMENT_CHANNELS | SEGMENT_NODEDATABASE;
         if (nodeDB)
             nodeDB->saveToDisk(saveWhat);
     } else

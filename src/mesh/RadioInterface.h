@@ -481,6 +481,10 @@ std::unique_ptr<RadioInterface> initLoRa();
 bool shouldPrepareRadioPathsAfterDetection(bool correctionOk, bool pathsAlreadyRebuilt, bool rebootScheduled);
 /// Rebuild paths and program the listen set after an LR2021 detection; falls back to the intended path alone on failure.
 bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebuilt);
+#if RADIO_PATHS_AUTO_SIDEBANDS
+/// Write fresh-start default sideband channels once after detection; returns true when channels changed.
+bool applyFreshSidebandChannelsAfterDetection();
+#endif
 #endif
 
 // True if pin belongs to the LoRa radio (its driver's pins, SPI bus or front end); config must not reuse it.

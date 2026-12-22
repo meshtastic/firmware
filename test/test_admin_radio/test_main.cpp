@@ -2424,6 +2424,9 @@ class NodeDBTestShim // NodeDB names it a friend
 {
   public:
     static void setDirty(bool dirty) { nodeDB->nodeDatabaseDirty = dirty; }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    static void installDefaultChannels() { nodeDB->installDefaultChannels(); }
+#endif
 };
 
 class StoreForwardModuleTestShim : public StoreForwardModule // StoreForwardModule names it a friend
@@ -2465,6 +2468,221 @@ static void test_set_channel_forgets_every_channel_proof()
     sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
     TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "nothing pending, no node database write");
 }
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static void setupAdminSidebandFixture()
+{
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    owner = meshtastic_User_init_zero;
+    channels.initDefaults();
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.version = DEVICESTATE_CUR_VER; // or the next boot discards the saved config as too old
+    config.has_lora = true;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 0;
+    config.lora.tx_power = 10;
+    config.lora.tx_enabled = true;
+    channels.onConfigChanged();
+    initRegion();
+    radioType = LR2021_RADIO;
+    channels.takeFreshDefaultsPending();
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    TEST_ASSERT_TRUE(channels.syncDefaultSidebandChannels(presets, count));
+    channels.onConfigChanged();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_TRUE(channels.channelOnPath(1, radioPathService.refFor(3)));
+    nodeDB->noteCommittedLoraSettings();
+}
+
+static void loadSavedChannelFile(meshtastic_ChannelFile &saved)
+{
+    saved = meshtastic_ChannelFile_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(channelFileName, meshtastic_ChannelFile_size, sizeof(meshtastic_ChannelFile),
+                                        &meshtastic_ChannelFile_msg, &saved));
+}
+
+static void test_sidebandDefaultChannels_warningsIgnoreInheritedKeyAndOwnSideName()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    capturedWarnings.clear();
+
+    sendSetChannel(channels.getByIndex(1));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, (uint32_t)capturedWarnings.size(),
+                                     "unchanged side channel with default inherited key warns nothing");
+
+    meshtastic_Channel primary = channels.getByIndex(0);
+    primary.settings.psk.size = 16;
+    memset(primary.settings.psk.bytes, 0x33, 16);
+    sendSetChannel(primary);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(1).role,
+                              "private primary leaves firmware side channels in place");
+    TEST_ASSERT_EQUAL_UINT8(16, channels.getKey(1).length);
+    TEST_ASSERT_FALSE_MESSAGE(channels.isDefaultChannel(1), "private-key side channel is not default");
+    capturedWarnings.clear();
+    sendSetChannel(channels.getByIndex(1));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, (uint32_t)capturedWarnings.size(),
+                                     "side channel inheriting a real private key warns nothing");
+
+    primary = channels.getByIndex(0);
+    primary.settings.psk.size = 0;
+    memset(primary.settings.psk.bytes, 0, sizeof(primary.settings.psk.bytes));
+    sendSetChannel(primary);
+    capturedWarnings.clear();
+    sendSetChannel(channels.getByIndex(1));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, warningsContaining("blank PSK (no encryption)"),
+                                  "an inherited unencrypted primary keeps the blank PSK warning");
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedWarnings.size());
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_configChangeSyncsAndSaves()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+
+    meshtastic_Config c =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, true, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    c.payload_variant.lora.tx_power = 10;
+    c.payload_variant.lora.tx_enabled = true;
+    testAdmin->handleSetConfig(c, false);
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    meshtastic_ChannelFile saved = meshtastic_ChannelFile_init_zero;
+    loadSavedChannelFile(saved);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", saved.channels[2].settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", saved.channels[3].settings.name);
+
+    sendSetChannel(makeChannel(3, meshtastic_Channel_Role_DISABLED, "", nullptr, 0));
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(3).role, "user deleted side channel");
+    meshtastic_Config powerOnly =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, true, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    powerOnly.payload_variant.lora.tx_power = 15;
+    powerOnly.payload_variant.lora.tx_enabled = true;
+    testAdmin->handleSetConfig(powerOnly, false);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(3).role,
+                              "unrelated edit does not recreate a deleted side channel");
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_reloadConfigPresetChangeSavesChannelsAndNodeDB()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    owner.public_key.size = 32; // let the node database save below reach disk
+    memset(owner.public_key.bytes, 0x11, 32);
+
+    // A direct config edit as the device menus do, then the ordinary settings commit with no AdminModule.
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    FSCom.remove(channelFileName);
+    FSCom.remove(nodeDatabaseFileName);
+    service->reloadConfig(SEGMENT_CONFIG);
+
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(channelFileName), "channel file saved with the commit");
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(nodeDatabaseFileName), "node database saved with the commit");
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(configFileName), "config saved");
+    meshtastic_ChannelFile saved = meshtastic_ChannelFile_init_zero;
+    loadSavedChannelFile(saved);
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", saved.channels[1].settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", saved.channels[2].settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", saved.channels[3].settings.name);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_defaultInstallSavedThenBooted(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    radioType = LR2021_RADIO;
+    // Factory reset clears the region on this build; exercise the same default channel install with a configured region.
+    NodeDBTestShim::installDefaultChannels();
+    nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS | SEGMENT_NODEDATABASE);
+    radioType = NO_RADIO; // the next boot loads the saved files before radio detection
+    NodeDB *booted = new NodeDB();
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region, "boot kept the saved config");
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    TEST_ASSERT_EQUAL_UINT8(0, channels.getByIndex(1).settings.psk.size);
+    delete booted;
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_coldInstallThenDetectionCreatesFreshSides(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    radioType = NO_RADIO;
+    NodeDBTestShim::installDefaultChannels();
+    TEST_ASSERT_EQUAL_UINT8(0, channels.getNumChannels());
+    TEST_ASSERT_TRUE(nodeDB->resetRadioConfig());
+    TEST_ASSERT_EQUAL_UINT8(MAX_NUM_CHANNELS, channels.getNumChannels());
+    radioType = LR2021_RADIO;
+    TEST_ASSERT_TRUE(applyFreshSidebandChannelsAfterDetection());
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_restoreBackupAddsSides()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    meshtastic_ChannelFile single = meshtastic_ChannelFile_init_zero;
+    single.version = DEVICESTATE_CUR_VER;
+    single.channels_count = MAX_NUM_CHANNELS;
+    for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
+        single.channels[i] = meshtastic_Channel_init_zero;
+        single.channels[i].index = i;
+        single.channels[i].has_settings = true;
+        single.channels[i].role = meshtastic_Channel_Role_DISABLED;
+    }
+    single.channels[0] = channels.getByIndex(0);
+    channelFile = single;
+    TEST_ASSERT_TRUE(nodeDB->backupPreferences(meshtastic_AdminMessage_BackupLocation_FLASH));
+
+    radioType = LR2021_RADIO;
+    TEST_ASSERT_TRUE(nodeDB->restorePreferences(meshtastic_AdminMessage_BackupLocation_FLASH, SEGMENT_CONFIG | SEGMENT_CHANNELS));
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    meshtastic_ChannelFile saved = meshtastic_ChannelFile_init_zero;
+    loadSavedChannelFile(saved);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", saved.channels[2].settings.name);
+    FSCom.remove(backupFileName);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_corruptChannelFileInstallsSidesWhenRadioKnown()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    radioType = LR2021_RADIO;
+    nodeDB->saveToDisk(SEGMENT_CONFIG);
+    File corrupt = FSCom.open(channelFileName, FILE_O_WRITE);
+    TEST_ASSERT_TRUE(corrupt);
+    const uint8_t garbage[] = {0xff, 0xff, 0xff};
+    corrupt.write(garbage, sizeof(garbage));
+    corrupt.close();
+
+    NodeDB *booted = new NodeDB();
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    delete booted;
+    radioType = savedType;
+}
+#endif
 
 static void test_warn_singleChannel_variantName_oneSpecificMessage()
 {
@@ -3395,6 +3613,15 @@ void setup()
 
     // Channel-configuration warning + coalescing
     RUN_TEST(test_set_channel_forgets_every_channel_proof);
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    RUN_TEST(test_sidebandDefaultChannels_warningsIgnoreInheritedKeyAndOwnSideName);
+    RUN_TEST(test_sidebandDefaultChannels_configChangeSyncsAndSaves);
+    RUN_TEST(test_sidebandDefaultChannels_reloadConfigPresetChangeSavesChannelsAndNodeDB);
+    RUN_TEST(test_sidebandDefaultChannels_defaultInstallSavedThenBooted);
+    RUN_TEST(test_sidebandDefaultChannels_coldInstallThenDetectionCreatesFreshSides);
+    RUN_TEST(test_sidebandDefaultChannels_restoreBackupAddsSides);
+    RUN_TEST(test_sidebandDefaultChannels_corruptChannelFileInstallsSidesWhenRadioKnown);
+#endif
     RUN_TEST(test_warn_singleChannel_variantName_oneSpecificMessage);
     RUN_TEST(test_warn_singleChannel_nameAndPsk_collapsedToCatchAll);
     RUN_TEST(test_warn_cleanChannel_noMessage);

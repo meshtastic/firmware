@@ -23,6 +23,8 @@ class RadioPathService
     PathRef beaconPathForTarget(uint8_t) const { return PathRef{}; }
     uint8_t publishedPathCount() const { return 1; }
     PathRef refFor(uint8_t id) const { return id == 0 ? PathRef{1, 0} : PathRef{}; }
+    bool pathSidebandOffDefaultSlot(PathRef) const { return false; }
+    uint8_t automaticSidebandPresets(AutoSidebandPreset *, uint8_t) const { return 0; }
     bool resolve(PathRef, RadioPath &) const { return false; }
     bool isLive(PathRef ref) const { return ref.valid(); }
     bool singlePath() const { return true; }
@@ -98,6 +100,10 @@ class RadioPathService : public RadioPathHook
     bool singlePath() const;
     /// Report which paths the radio placed as receive detectors (affects effective single-path mode).
     void noteReceivePlacedPaths(const PathRef *refs, uint8_t count);
+    /// True when this path was joined by a sideband channel on a non-default frequency slot.
+    bool pathSidebandOffDefaultSlot(PathRef ref) const;
+    /// Automatic sideband presets with names, nearest to the intended SF first.
+    uint8_t automaticSidebandPresets(AutoSidebandPreset *out, uint8_t maxCount) const;
     uint8_t leadChannelForPath(PathRef ref) const;
     uint8_t intendedLeadChannel() const;
     /// Projection of the one configured intended mesh path.
@@ -164,6 +170,7 @@ class RadioPathService : public RadioPathHook
         uint32_t generation = 0;
         uint16_t refs = 0;
         bool valid = false;
+        bool sidebandOffDefaultSlot = false;
         RadioPathRole role = RadioPathRole::Intended;
     };
 

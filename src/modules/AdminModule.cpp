@@ -863,6 +863,13 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
             warnLicensedMode();
             channelsSanitized = true;
         }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        if (radioType == LR2021_RADIO && owner.is_licensed && channels.syncDefaultSidebandChannels(nullptr, 0)) {
+            channels.onConfigChanged();
+            nodeDB->forgetChannelProofs();
+            channelsSanitized = true;
+        }
+#endif
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
         if (owner.is_licensed && config.lora.region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
             identityUpdated = nodeDB->generateCryptoKeyPair();
@@ -2000,6 +2007,11 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     if (channels.ensureLicensedOperation()) {
         warnLicensedMode();
     }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (radioType == LR2021_RADIO && channels.syncDefaultSidebandChannels(nullptr, 0)) {
+        nodeDB->forgetChannelProofs();
+    }
+#endif
     channels.onConfigChanged();
 
     if (strcmp(p.call_sign, "N0CALL") == 0) {
@@ -2424,6 +2436,23 @@ void AdminModule::warnOnChannelSet(const meshtastic_Channel &cc)
         return;
 
     bool blankPsk = (cc.settings.psk.size == 0 && !owner.is_licensed);
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool matchesOwnSidebandPath = false;
+    RadioPath sidePath;
+    if (channels.sidebandPathForChannel(cc.index, sidePath)) {
+        const char *sidePresetName = radioPathSidebandChannelName(sidePath);
+        matchesOwnSidebandPath = sidePresetName && strcmp(cc.settings.name, sidePresetName) == 0;
+        if (cc.settings.psk.size == 0 && channels.getKey(cc.index).length > 0)
+            blankPsk = false;
+    }
+    if (matchesOwnSidebandPath) {
+        if (blankPsk)
+            queueChannelWarning(cc.index, false, true, meshtastic_ClientNotification_NotificationType_CHANNEL_BLANK_PSK,
+                                "Channel %d '%s' has a blank PSK (no encryption) instead of default key", // max 100 bytes
+                                cc.index, cc.settings.name);
+        return;
+    }
+#endif
 
     if (!config.lora.use_preset) { // custom or unset preset can mistype things too
         const char *mistypePreset = nullptr;
