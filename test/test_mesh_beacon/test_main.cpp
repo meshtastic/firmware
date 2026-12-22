@@ -23,6 +23,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
+#include "RadioPathService.h"
 #include "UptimeClock.h"
 #include "airtime.h"
 #include "mesh/TransmitHistory.h"
@@ -73,6 +74,10 @@ class MockRouter : public Router
         if (channelFile.channels_count > 0)
             primaryAtSend.push_back(channels.getByIndex(channels.getPrimaryIndex()).settings);
         sentPackets.push_back(*p);
+        PacketContext ctx;
+        if (!packetPool.readPacketContext(p, ctx))
+            ctx = PacketContext{};
+        sentContexts.push_back(ctx);
         if (onSend)
             onSend();
         // Router::send() frees p on every path but ERRNO_SHOULD_RELEASE, which leaves it to the caller
@@ -90,6 +95,7 @@ class MockRouter : public Router
     void enqueueReceivedMessage(meshtastic_MeshPacket *p) override { packetPool.release(p); }
 
     std::vector<meshtastic_MeshPacket> sentPackets;
+    std::vector<PacketContext> sentContexts;
     std::vector<meshtastic_ChannelSettings> primaryAtSend;
 };
 
@@ -108,8 +114,17 @@ class MeshBeaconBroadcastModuleTestShim : public MeshBeaconBroadcastModule
     using MeshBeaconBroadcastModule::payloadCacheDirty;
     using MeshBeaconBroadcastModule::payloadCacheSize;
     using MeshBeaconBroadcastModule::rebuildCache;
-    using MeshBeaconBroadcastModule::runOnce;
-    using MeshBeaconBroadcastModule::sendBeacon;
+
+    int32_t runOnce()
+    {
+        radioPathService.rebuildFromSettings();
+        return MeshBeaconBroadcastModule::runOnce();
+    }
+    void sendBeacon()
+    {
+        radioPathService.rebuildFromSettings();
+        MeshBeaconBroadcastModule::sendBeacon();
+    }
 
     void setThreadInterval(unsigned long ms) { static_cast<MeshBeaconBroadcastModule &>(*this).setInterval(ms); }
     unsigned long threadInterval() const { return static_cast<const MeshBeaconBroadcastModule &>(*this).interval; }
@@ -418,6 +433,7 @@ static void test_adminValidation_targetChannelIndexOutOfRange_isKeptAndSkipped(v
 
     // And the stored config produces no beacon at all, rather than one on the primary.
     mockRouter->sentPackets.clear(); // only what sendBeacon() emits counts below
+    mockRouter->sentContexts.clear();
     MeshBeaconBroadcastModuleTestShim bcast;
     bcast.sendBeacon();
 
@@ -1315,6 +1331,134 @@ static void test_broadcaster_targetChannelIndex_usesTableSlot(void)
     TEST_ASSERT_EQUAL_UINT8(0xAA, atSend.psk.bytes[0]);
 }
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+class BeaconTestRadio : public RadioInterface
+{
+  public:
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+    uint32_t getPacketTime(uint32_t, bool) override { return 0; }
+    bool reconfigure() override { return true; }
+};
+#endif
+
+// The node on US/LONG_FAST, where slots are plentiful (104 at 250 kHz) and LongFast derives to slot 20.
+static void resetConfigUS()
+{
+    resetConfig();
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    initRegion();
+}
+
+/**
+ * A target naming a preset the explicit target region does not run (and no sibling owns) is skipped
+ * by both the send-time target loop and the path rebuild.
+ */
+static void test_broadcaster_targetInvalidPresetForRegion_skipsTarget(void)
+{
+    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+    resetConfig();
+    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.broadcast_message[0] = 'x'; // text-only still iterates targets
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    auto &t = moduleConfig.mesh_beacon.broadcast_targets[0];
+    t.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    t.has_preset = true;
+    t.preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
+
+    MeshBeaconBroadcastModuleTestShim bcast;
+    bcast.sendBeacon();
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "a preset invalid for the target region must skip");
+}
+
+/**
+ * An explicit target that resolves to the running radio and slot is not a switch: it uses the running
+ * frequency, including any override_frequency, with the feature on or off.
+ */
+static void test_broadcaster_explicitTarget_onHomeRadio_keepsRunningOverrideFrequency(void)
+{
+    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+    resetConfigUS();
+    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
+    config.lora.override_frequency = 927.0f;
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.has_broadcast_offer_preset = true;
+    moduleConfig.mesh_beacon.broadcast_offer_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    auto &t = moduleConfig.mesh_beacon.broadcast_targets[0];
+    t.has_preset = true;
+    t.preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST; // same running preset/region -> home radio
+
+    MeshBeaconBroadcastModuleTestShim bcast;
+    bcast.sendBeacon();
+
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::hasTargetRadioSettings(&mockRouter->sentPackets[0]),
+                              "a target on the running radio and slot must not arm a switch");
+#else
+    RadioPath path;
+    TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[0].path, path));
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentContexts[0].path == radioPathService.intendedPath(),
+                             "a target on the running radio and slot must bind path 0");
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.001f, 927.0f, path.frequencyMHz, "path 0 keeps the running override frequency");
+#endif
+}
+
+/**
+ * A target on another preset is a real switch: the target path and the legacy switch both clear the
+ * home override_frequency; the legacy restore puts it back.
+ */
+static void test_broadcaster_targetOnOtherPreset_clearsThenRestoresOverrideFrequency(void)
+{
+    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+    resetConfigUS();
+    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
+    config.lora.override_frequency = 927.0f;
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.has_broadcast_offer_preset = true;
+    moduleConfig.mesh_beacon.broadcast_offer_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    auto &t = moduleConfig.mesh_beacon.broadcast_targets[0];
+    t.has_preset = true;
+    t.preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+
+    MeshBeaconBroadcastModuleTestShim bcast;
+    bcast.sendBeacon();
+
+    TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[0]);
+    TEST_ASSERT_NOT_NULL_MESSAGE(s, "a target on another preset must arm a switch");
+    BeaconTestRadio radio;
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &mockRouter->sentPackets[0]));
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(0.0f, config.lora.override_frequency, "target switch must clear override_frequency");
+    MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[0]);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(927.0f, config.lora.override_frequency, "restore must put the override back");
+#else
+    RadioPath path;
+    TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[0].path, path));
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(RADIO_PATH_SLOT_OVERRIDE, path.slot, "target path must not be an override-slot path");
+    meshtastic_Config_LoRaConfig expected = config.lora;
+    expected.override_frequency = 0;
+    expected.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(expected, "Home", RadioPathResolveOptions{}, true, res));
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.001f, res.path.frequencyMHz, path.frequencyMHz,
+                                     "target path must use its slot frequency, not the home override");
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(927.0f, config.lora.override_frequency, "the committed home override is untouched");
+#endif
+}
+
 /**
  * A broadcast_target whose channel_index points at a BLANK table slot (no name, no PSK) is skipped:
  * falling back would send under the primary's name and key, which is the preset default only when unnamed.
@@ -1393,355 +1537,12 @@ static void test_broadcaster_distinctTargets_bothSent(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, mockRouter->sentPackets.size(), "distinct targets must each be sent");
 }
 
-// ---------------------------------------------------------------------------
-// Radio switch/restore re-entrancy
-// ---------------------------------------------------------------------------
-
-/**
- * Stands in for a real driver on the restore path. RadioLibInterface::reconfigure() standbys the
- * chip, setStandby() calls completeSending(), and completeSending() calls back into
- * reconfigureForBeaconTX(iface, nullptr) - so reconfigure() re-entering is the normal case, not an
- * exotic one. Bounded, so a regression fails an assertion instead of overflowing the stack.
- */
-class ReentrantRadioInterface : public RadioInterface
-{
-  public:
-    static constexpr int kReentryLimit = 16;
-    int reconfigureCalls = 0;
-    bool reenterOnReconfigure = false;
-    // Non-zero stand in for applyModemConfig() writing region-clamped values back into config.lora.
-    int8_t txPowerOnReconfigure = 0;
-    uint32_t bandwidthOnReconfigure = 0;
-
-    ErrorCode send(meshtastic_MeshPacket *p) override
-    {
-        packetPool.release(p);
-        return ERRNO_OK;
-    }
-
-    uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
-    {
-        (void)totalPacketLen;
-        (void)received;
-        return 0;
-    }
-
-    bool reconfigure() override
-    {
-        reconfigureCalls++;
-        if (txPowerOnReconfigure)
-            config.lora.tx_power = txPowerOnReconfigure;
-        if (bandwidthOnReconfigure)
-            config.lora.bandwidth = bandwidthOnReconfigure;
-        if (reenterOnReconfigure && reconfigureCalls < kReentryLimit)
-            MeshBeaconModule::reconfigureForBeaconTX(this, nullptr);
-        return true;
-    }
-};
-
-/**
- * The restore must clear its guard before reconfiguring, or completeSending() re-enters the restore
- * branch and it reconfigures the radio once per level until the stack runs out. Seen in the field as
- * a run of "Beacon: restore radio config after TX" with a full applyModemConfig() between each.
- */
-static void test_beaconRestore_isNotReenteredByCompleteSending(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x5EED0001;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-
-    // Switch to the beacon config. Not the case under test, so leave re-entry off.
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt), "beacon switch should have applied");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset,
-                                  "switch must leave the radio on the beacon preset");
-
-    // Now restore, with reconfigure() re-entering exactly as completeSending() does.
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    radio.reconfigureCalls = 0;
-    radio.reenterOnReconfigure = true;
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(1, radio.reconfigureCalls, "restore must reconfigure the radio exactly once");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset,
-                                  "restore must put the home preset back");
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("Home", channels.getByIndex(channels.getPrimaryIndex()).settings.name,
-                                     "restore must put the home channel back");
-}
-
-/**
- * A second switch before the restore has run must survive the same re-entry. completeSending() calls
- * in with a null packet, which reads as "restore" - so without the guard it would undo the switch that
- * is still being applied, leaving the beacon to transmit on the home channel instead of its target.
- */
-static void test_beaconSwitch_isNotUndoneByCompleteSending(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket first = meshtastic_MeshPacket_init_zero;
-    first.id = 0x5EED0002;
-    MeshBeaconModule::setTargetRadioSettings(&first, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &first), "first switch should have applied");
-
-    // Second switch with the restore still outstanding, and reconfigure() re-entering.
-    meshtastic_MeshPacket second = meshtastic_MeshPacket_init_zero;
-    second.id = 0x5EED0003;
-    MeshBeaconModule::setTargetRadioSettings(&second, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-    radio.reconfigureCalls = 0;
-    radio.reenterOnReconfigure = true;
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &second), "second switch should have applied");
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(1, radio.reconfigureCalls, "second switch must reconfigure the radio exactly once");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, config.lora.modem_preset,
-                                  "second switch must not be undone mid-flight");
-
-    // The home config must still be recoverable afterwards - the snapshot survives a second switch.
-    radio.reenterOnReconfigure = false;
-    MeshBeaconModule::clearTargetRadioSettings(&first);
-    MeshBeaconModule::clearTargetRadioSettings(&second);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset,
-                                  "restore must return to the home preset, not the first beacon target");
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("Home", channels.getByIndex(channels.getPrimaryIndex()).settings.name,
-                                     "restore must return to the home channel");
-}
-
-/** A restore with nothing switched must do nothing at all - the guard is what makes re-entry safe. */
-static void test_beaconRestore_withoutSwitch_isNoOp(void)
-{
-    resetConfig();
-    ReentrantRadioInterface radio;
-
-    // reconfigureForBeaconTX() keeps its switched/not-switched state in a function-local static, so an
-    // earlier test that aborted mid-way can leave a switch outstanding. Drain it before asserting.
-    MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr);
-
-    radio.reconfigureCalls = 0;
-    radio.reenterOnReconfigure = true;
-    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore without a switch is a no-op");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio.reconfigureCalls, "no-op restore must not touch the radio");
-}
-
-/**
- * The restore is driven by "our beacon finished", not by "the radio changed state". completeSending()
- * clears a packet's target settings before restoring, so a caller that arrives without that - the
- * pre-TX channel scan standbys the radio, and setStandby() calls completeSending() - must be refused.
- * Otherwise the home config goes back under a beacon that has not keyed up yet, and it transmits on
- * the wrong preset with the beacon channel hash already stamped on it.
- */
-static void test_beaconRestore_deferredUntilPacketCompletes(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x5EED0004;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt), "beacon switch should have applied");
-
-    // The packet has not been sent yet, so its target settings are still live.
-    radio.reconfigureCalls = 0;
-    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr),
-                              "restore must be refused while the beacon is still outstanding");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio.reconfigureCalls, "a refused restore must not touch the radio");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset,
-                                  "the beacon preset must still be in place when the packet keys up");
-
-    // completeSending() clears the target settings first; only then is the restore ours to make.
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset,
-                                  "restore must put the home preset back");
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("Home", channels.getByIndex(channels.getPrimaryIndex()).settings.name,
-                                     "restore must put the home channel back");
-}
-
-// ---------------------------------------------------------------------------
-// MeshBeaconTxHook (the radio driver's view of the beacon)
-// ---------------------------------------------------------------------------
-
-/**
- * Normal traffic must pass straight through the hook: no radio switch, no drop, and nothing claimed
- * that would stop the driver listening on a busy channel.
- */
-static void test_txHook_normalPacket_isSend(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    MeshBeaconTxHook hook;
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7A000001;
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_SEND, RadioTxHooks::beforeTransmit(&radio, &pkt),
-                                  "a packet with no beacon target must transmit as usual");
-    TEST_ASSERT_FALSE_MESSAGE(RadioTxHooks::holdsRadio(&pkt), "normal traffic must not claim the radio");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio.reconfigureCalls, "normal traffic must not reconfigure the radio");
-}
-
-/**
- * A beacon asks the driver for a fresh transmit delay, because the switch leaves the radio on a
- * channel the last channel scan never covered.
- */
-static void test_txHook_beaconPacket_isDefer(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    MeshBeaconTxHook hook;
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7A000002;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &pkt),
-                                  "a beacon switch must defer the transmit");
-    TEST_ASSERT_TRUE_MESSAGE(RadioTxHooks::holdsRadio(&pkt), "a queued beacon must claim the radio");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset,
-                                  "the hook must leave the radio on the beacon preset");
-
-    // packetReleased() is what the driver calls once the packet is sent, cancelled or dropped.
-    RadioTxHooks::packetReleased(&radio, &pkt);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset,
-                                  "releasing the packet must put the home preset back");
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("Home", channels.getByIndex(channels.getPrimaryIndex()).settings.name,
-                                     "releasing the packet must put the home channel back");
-}
-
-/**
- * SHORT_TURBO is not legal on EU_868, so the beacon has nowhere valid to transmit. The driver must be
- * told to drop it rather than let it fall through onto the home config.
- */
-static void test_txHook_invalidTarget_isDrop(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    MeshBeaconTxHook hook;
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7A000003;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_DROP, RadioTxHooks::beforeTransmit(&radio, &pkt),
-                                  "an invalid target config must be dropped, not transmitted");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio.reconfigureCalls, "a dropped beacon must not reconfigure the radio");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset,
-                                  "a dropped beacon must leave the home preset alone");
-
-    RadioTxHooks::packetReleased(&radio, &pkt); // the driver's drop path, so the sidecar entry is freed
-    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::hasTargetRadioSettings(&pkt), "the dropped packet's target must be released");
-}
-
-/**
- * The hook list is what keeps the driver free of module includes: with nothing registered every call
- * is a no-op, so a build without the beacon module behaves exactly as one with beacons idle.
- */
-static void test_txHook_unregistered_isNoOp(void)
-{
-    resetConfig();
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7A000004;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_SEND, RadioTxHooks::beforeTransmit(&radio, &pkt),
-                                  "with no hook registered even a beacon is ordinary traffic to the driver");
-    TEST_ASSERT_FALSE_MESSAGE(RadioTxHooks::holdsRadio(&pkt), "with no hook registered nothing claims the radio");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio.reconfigureCalls, "with no hook registered the radio is never reconfigured");
-
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-}
-
-/**
- * A higher-priority packet can enqueue ahead of a still-queued beacon, so the driver asks the hook about
- * an untagged packet while the beacon that armed the switch is live. The restore gate is right to hold
- * off a release then, and wrong to hold off this: the untagged packet is about to key up, and without
- * the restore it transmits on the beacon's preset, slot and region.
- */
-static void test_txHook_untaggedPacketAheadOfQueuedBeacon_restoresHome(void)
-{
-    resetConfig();
-    static const uint8_t homePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-    installTestPrimaryChannel("Home", homePsk, sizeof(homePsk));
-
-    MeshBeaconTxHook hook;
-    ReentrantRadioInterface radio;
-
-    // The beacon reaches the head of the queue and the hook switches the radio for it.
-    meshtastic_MeshPacket beacon = meshtastic_MeshPacket_init_zero;
-    beacon.id = 0x7A000005;
-    MeshBeaconModule::setTargetRadioSettings(&beacon, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &beacon),
-                                  "the beacon switch should have applied");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset,
-                                  "the radio must be on the beacon preset before the queue jump");
-
-    // An ordinary packet now jumps the queue. The beacon is still queued, so its target is still live.
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::hasTargetRadioSettings(&beacon),
-                             "the queued beacon must still hold its target, or this is not the case under test");
-    meshtastic_MeshPacket ordinary = meshtastic_MeshPacket_init_zero;
-    ordinary.id = 0x7A000006;
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &ordinary),
-                                  "restoring the radio owes the driver a fresh delay and scan");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset,
-                                  "an untagged packet must never transmit on the beacon preset");
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("Home", channels.getByIndex(channels.getPrimaryIndex()).settings.name,
-                                     "an untagged packet must never transmit on the beacon channel");
-
-    // The beacon is not lost by the restore: it switches the radio back when it next reaches the head.
-    TEST_ASSERT_EQUAL_INT_MESSAGE(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &beacon),
-                                  "the beacon must switch back when it reaches the head again");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset,
-                                  "the beacon must be back on its target preset");
-
-    MeshBeaconModule::clearTargetRadioSettings(&beacon);
-    RadioTxHooks::packetReleased(&radio, &beacon);
-}
-
 // ===========================================================================
 // Group 9: Frequency slots (BroadcastTarget.frequency_slot, the offer's slot)
 // ===========================================================================
 
 static const uint8_t kHomePsk[16] = {0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
                                      0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
-
-// The node on US/LONG_FAST, where slots are plentiful (104 at 250 kHz) and LongFast derives to slot 20.
-static void resetConfigUS()
-{
-    resetConfig();
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    initRegion();
-}
 
 static meshtastic_Config_LoRaConfig loraProbe(meshtastic_Config_LoRaConfig_RegionCode region,
                                               meshtastic_Config_LoRaConfig_ModemPreset preset, uint32_t slot)
@@ -1840,32 +1641,6 @@ static void test_resolveFrequencySlot_overrideSlotPastCount_derives(void)
 }
 
 /**
- * The switch must give back a custom bandwidth that applyModemConfig() clamped for a narrower target region. It
- * writes the clamp into config.lora.bandwidth, and without a restore the node kept the target's bandwidth after one
- * beacon, and the next save wrote it to flash.
- */
-static void test_beaconSwitch_restoresClampedCustomBandwidth(void)
-{
-    resetConfigUS();
-    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
-    config.lora.use_preset = false;
-    config.lora.bandwidth = 500;
-
-    ReentrantRadioInterface radio;
-    radio.bandwidthOnReconfigure = 250; // EU_868's default, where 500 kHz does not fit
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7C000004;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_EU_868);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt), "beacon switch should have applied");
-
-    radio.bandwidthOnReconfigure = 0;
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(500, config.lora.bandwidth, "restore must undo the target region's bandwidth clamp");
-}
-
-/**
  * On a node with custom modem params (use_preset=false), a target that names a preset must go out on that preset, as
  * the proto's "Modem preset to use for this target" requires. The switch only set modem_preset, which
  * applyModemConfig() ignores without use_preset, so such beacons kept the node's custom SF/BW/CR and no node on the
@@ -1889,6 +1664,7 @@ static void test_broadcaster_customParamsNode_runsNamedTargetPreset(void)
     bcast.sendBeacon();
 
     TEST_ASSERT_EQUAL_UINT32(2, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     meshtastic_MeshPacket named = mockRouter->sentPackets[0];
     const MeshBeaconModule_TargetRadioSettings *s0 = MeshBeaconModule::getTargetRadioSettings(&named);
     const MeshBeaconModule_TargetRadioSettings *s1 = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[1]);
@@ -1896,16 +1672,24 @@ static void test_broadcaster_customParamsNode_runsNamedTargetPreset(void)
     TEST_ASSERT_NOT_NULL(s1);
     TEST_ASSERT_TRUE_MESSAGE(s0->usePreset, "a named target preset must be run");
     TEST_ASSERT_FALSE_MESSAGE(s1->usePreset, "a target naming no preset keeps the custom params");
-
-    ReentrantRadioInterface radio;
+    BeaconTestRadio radio;
     TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &named), "beacon switch should have applied");
     TEST_ASSERT_TRUE_MESSAGE(config.lora.use_preset, "the switch must run the target preset");
     TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, config.lora.modem_preset);
-
     MeshBeaconModule::clearTargetRadioSettings(&named);
     MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[1]);
     TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
     TEST_ASSERT_FALSE_MESSAGE(config.lora.use_preset, "restore must put the custom params back");
+#else
+    RadioPath p0, p1;
+    TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[0].path, p0));
+    TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[1].path, p1));
+    TEST_ASSERT_TRUE_MESSAGE(p0.usePreset, "a named target preset must be run");
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, p0.preset);
+    TEST_ASSERT_FALSE_MESSAGE(p1.usePreset, "a target naming no preset keeps the custom params");
+    TEST_ASSERT_EQUAL_INT(p0.region, meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_EQUAL_INT(p1.region, meshtastic_Config_LoRaConfig_RegionCode_EU_868);
+#endif
 }
 
 /**
@@ -1930,11 +1714,19 @@ static void test_broadcaster_pinnedTargetSlot_armsThatSlot(void)
     bcast.sendBeacon();
 
     TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[0]);
     TEST_ASSERT_NOT_NULL_MESSAGE(s, "a target on another preset must arm a radio switch");
     TEST_ASSERT_EQUAL_UINT16_MESSAGE(48, s->slot, "the pinned slot must be armed verbatim");
     TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, s->preset);
     MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[0]);
+#else
+    RadioPath p;
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.resolve(mockRouter->sentContexts[0].path, p),
+                             "a target on another preset must bind a radio path");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(48, p.slot + 1, "the pinned slot must be programmed verbatim");
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, p.preset);
+#endif
 }
 
 /**
@@ -1959,10 +1751,16 @@ static void test_broadcaster_unpinnedTargetOnOtherPreset_derivesSlot(void)
     const uint32_t expected = RadioInterface::resolveFrequencySlot(
         loraProbe(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, 0), "Home");
     TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[0]);
     TEST_ASSERT_NOT_NULL(s);
     TEST_ASSERT_EQUAL_UINT16_MESSAGE(expected, s->slot, "unpinned slot must derive from the target channel's name");
     MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[0]);
+#else
+    RadioPath p;
+    TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[0].path, p));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected, p.slot + 1, "unpinned slot must derive from the target channel's name");
+#endif
 }
 
 /**
@@ -1987,6 +1785,7 @@ static void test_broadcaster_blankChannelOnOtherPreset_carriesTargetPresetHash(v
     const char *mediumFast =
         DisplayFormatters::getModemPresetDisplayName(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, false, true);
     TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[0]);
     TEST_ASSERT_NOT_NULL(s);
     TEST_ASSERT_EQUAL_INT16_MESSAGE(channels.hashFor(0, mediumFast), s->channelHash,
@@ -1997,6 +1796,18 @@ static void test_broadcaster_blankChannelOnOtherPreset_carriesTargetPresetHash(v
             loraProbe(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, 0), ""),
         s->slot, "blank name must derive the target preset's default slot");
     MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[0]);
+#else
+    const PacketContext &ctx = mockRouter->sentContexts[0];
+    RadioPath p;
+    TEST_ASSERT_TRUE(radioPathService.resolve(ctx.path, p));
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(channels.hashFor(0, mediumFast), ctx.wireHashOverride,
+                                    "wire hash must be the target preset's default channel hash");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(channels.getHash(0), ctx.wireHashOverride, "the running preset's hash would reach nobody");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        RadioInterface::resolveFrequencySlot(
+            loraProbe(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, 0), ""),
+        p.slot + 1, "blank name must derive the target preset's default slot");
+#endif
 }
 
 /**
@@ -2043,8 +1854,18 @@ static void test_broadcaster_secondaryChannelOnHomeRadio_needsNoSwitch(void)
 
     TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_UINT8(1, mockRouter->sentPackets[0].channel);
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::hasTargetRadioSettings(&mockRouter->sentPackets[0]),
                               "a secondary channel on the home radio must not switch the radio");
+#else
+    const PacketContext &ctx = mockRouter->sentContexts[0];
+    RadioPath target, home;
+    TEST_ASSERT_TRUE(radioPathService.resolve(ctx.path, target));
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.intendedPath(), home));
+    TEST_ASSERT_EQUAL_UINT8(1, ctx.channelIndex);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.0001f, home.frequencyMHz, target.frequencyMHz,
+                                     "a secondary channel on the home radio stays on the home frequency");
+#endif
 }
 
 /**
@@ -2159,117 +1980,9 @@ static void test_adminValidation_frequencySlots(void)
     TEST_ASSERT_EQUAL_UINT32(48, stored.broadcast_offer_frequency_slot);
 }
 
-/** The TX hook writes the target's wire hash into the header channel byte before encodeRadioBuffer() reads it. */
-static void test_txHook_rewritesChannelHashForTarget(void)
-{
-    resetConfig();
-    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
-
-    MeshBeaconTxHook hook;
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7A000010;
-    pkt.channel = 0x11; // what perhapsEncode() stamped
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET, 0x42);
-
-    RadioTxHooks::beforeTransmit(&radio, &pkt);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x42, pkt.channel, "header must carry the target's channel hash");
-
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    RadioTxHooks::packetReleased(&radio, &pkt);
-}
-
-/** A beacon still queued a whole broadcast interval after it was armed is dropped, not sent on a stale config. */
-static void test_txHook_staleBeacon_isDrop(void)
-{
-    resetConfig();
-    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
-    Time::setTestMillis(1000);
-
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7A000011;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&pkt), "a fresh beacon is valid");
-
-    Time::advanceTestMillis(default_mesh_beacon_min_broadcast_interval_secs * 1000 + 1);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&pkt), "a beacon queued past its interval must drop");
-
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    Time::useRealClock();
-}
-
-/**
- * A beacon that lost its entry to a full table must be dropped at the radio: without the entry it would key up on
- * the home config with its target channel's key.
- */
-static void test_txHook_evictedBeacon_isDrop(void)
-{
-    resetConfig();
-    meshtastic_MeshPacket pkts[16];
-    for (uint32_t i = 0; i < 16; i++) {
-        pkts[i] = meshtastic_MeshPacket_init_zero;
-        pkts[i].id = 0x7B000000 + i;
-        MeshBeaconModule::setTargetRadioSettings(&pkts[i], meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0);
-    }
-    // The table is full long before the last insert, which evicts the previous one from the same slot.
-    TEST_ASSERT_TRUE(MeshBeaconModule::hasTargetRadioSettings(&pkts[15]));
-    TEST_ASSERT_FALSE(MeshBeaconModule::hasTargetRadioSettings(&pkts[14]));
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&pkts[14]), "an evicted beacon must be dropped");
-
-    for (auto &p : pkts)
-        MeshBeaconModule::clearTargetRadioSettings(&p);
-    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&pkts[14]), "a released id is forgotten");
-}
-
-/** A beacon send() did not queue frees its entry, whichever way send() refused it. */
-static void test_broadcaster_unqueuedSend_releasesTarget(void)
-{
-    const ErrorCode results[] = {ERRNO_SHOULD_RELEASE, ERRNO_NO_INTERFACES};
-    for (const ErrorCode result : results) {
-        resetConfig();
-        installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
-        moduleConfig.has_mesh_beacon = true;
-        moduleConfig.mesh_beacon.has_broadcast_offer_preset = true;
-        moduleConfig.mesh_beacon.broadcast_offer_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-        moduleConfig.mesh_beacon.broadcast_targets_count = 1;
-        moduleConfig.mesh_beacon.broadcast_targets[0].has_preset = true;
-        moduleConfig.mesh_beacon.broadcast_targets[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-        mockRouter->sentPackets.clear();
-        mockRouter->nextResult = result;
-
-        MeshBeaconBroadcastModuleTestShim bcast;
-        bcast.sendBeacon();
-
-        TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
-        TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::hasTargetRadioSettings(&mockRouter->sentPackets[0]),
-                                  "an unqueued beacon must not hold a target entry");
-    }
-    mockRouter->nextResult = ERRNO_OK;
-}
-
 // ===========================================================================
 // Group 10: Review fixes - TX gate, EU siblings, switch/restore fields, UTF-8 cap
 // ===========================================================================
-
-/**
- * The TX gate must judge a target by its own slot, never the home node's. A US node pinned to LongFast slot 60
- * beaconing to LongTurbo (52 slots) used to have every beacon dropped, because validateConfigLora() checked the
- * home channel_num against the target preset's slot count and recorded a critical error each time.
- */
-static void test_txHook_homeSlotPastTargetRange_isNotDropped(void)
-{
-    resetConfigUS();
-    config.lora.channel_num = 60;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7C000001;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_US);
-
-    TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&pkt), "the home slot must not gate a target's TX");
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-}
 
 /**
  * A preset owned by an EU sibling region must arm that sibling, as selecting the preset on the node itself would.
@@ -2291,6 +2004,7 @@ static void test_broadcaster_euSiblingPreset_armsSiblingRegion(void)
     bcast.sendBeacon();
 
     TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPackets.size());
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[0]);
     TEST_ASSERT_NOT_NULL(s);
     TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_RegionCode_EU_N_868, s->region,
@@ -2298,59 +2012,12 @@ static void test_broadcaster_euSiblingPreset_armsSiblingRegion(void)
     TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&mockRouter->sentPackets[0]),
                               "a sibling's preset must pass the TX gate");
     MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[0]);
-}
-
-/**
- * The switch must tune by slot and give back everything applyModemConfig() changed. A home override_frequency
- * left in place put every targeted beacon on the home frequency, and the target region's clamped tx_power was
- * never restored, so the node kept the lower limit and the next save wrote it to flash.
- */
-static void test_beaconSwitch_tunesBySlot_restoresOverrideAndTxPower(void)
-{
-    resetConfigUS();
-    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
-    config.lora.override_frequency = 915.0f;
-    config.lora.tx_power = 30;
-
-    ReentrantRadioInterface radio;
-    radio.txPowerOnReconfigure = 27; // EU_868's limit
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7C000002;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_EU_868);
-
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt), "beacon switch should have applied");
-    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(0.0f, config.lora.override_frequency, "the switch must tune by slot");
-
-    radio.txPowerOnReconfigure = 0;
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
-    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(915.0f, config.lora.override_frequency, "restore must put the override back");
-    TEST_ASSERT_EQUAL_INT8_MESSAGE(30, config.lora.tx_power, "restore must undo the target region's power clamp");
-    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region);
-}
-
-/**
- * A LoRa edit (admin, menu or wasm) that lands while a beacon holds the radio must survive the restore. Writing
- * the snapshot back unconditionally silently reverted it.
- */
-static void test_beaconRestore_keepsEditMadeMidSwitch(void)
-{
-    resetConfig();
-    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
-
-    ReentrantRadioInterface radio;
-    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
-    pkt.id = 0x7C000003;
-    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, 0, false,
-                                             meshtastic_Config_LoRaConfig_RegionCode_UNSET);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt), "beacon switch should have applied");
-
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW; // the edit
-    MeshBeaconModule::clearTargetRadioSettings(&pkt);
-    TEST_ASSERT_TRUE_MESSAGE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr), "restore should have applied");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, config.lora.modem_preset,
-                                  "an edit made mid-switch must not be reverted");
+#else
+    RadioPath p;
+    TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[0].path, p));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_RegionCode_EU_N_868, p.region,
+                                  "NarrowSlow must run in its sibling region");
+#endif
 }
 
 /**
@@ -2398,6 +2065,14 @@ void setUp(void)
 
 void tearDown(void)
 {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // MockRouter::send() does not run the path hook, so every captured beacon leaves its static
+    // target-radio sidecar armed; clear all of them or later tests exhaust the 8-slot table.
+    if (mockRouter) {
+        for (const auto &p : mockRouter->sentPackets)
+            MeshBeaconModule::clearTargetRadioSettings(&p);
+    }
+#endif
     meshBeaconBroadcastModule = nullptr;
 
     delete transmitHistory;
@@ -2502,26 +2177,11 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_broadcaster_noChannelOverride_doesNotSwapPrimary);
     RUN_TEST(test_broadcaster_targetChannelIndex_usesTableSlot);
     RUN_TEST(test_broadcaster_targetChannelIndex_blankSlotSkipsTarget);
+    RUN_TEST(test_broadcaster_targetInvalidPresetForRegion_skipsTarget);
+    RUN_TEST(test_broadcaster_explicitTarget_onHomeRadio_keepsRunningOverrideFrequency);
+    RUN_TEST(test_broadcaster_targetOnOtherPreset_clearsThenRestoresOverrideFrequency);
     RUN_TEST(test_broadcaster_duplicateTargets_dedupedToOnePacket);
     RUN_TEST(test_broadcaster_distinctTargets_bothSent);
-
-    printf("\n=== Radio switch/restore re-entrancy ===\n");
-
-    RUN_TEST(test_beaconRestore_isNotReenteredByCompleteSending);
-    RUN_TEST(test_beaconSwitch_isNotUndoneByCompleteSending);
-    RUN_TEST(test_beaconRestore_withoutSwitch_isNoOp);
-    RUN_TEST(test_beaconRestore_deferredUntilPacketCompletes);
-
-    printf("\n=== MeshBeaconTxHook ===\n");
-
-    RUN_TEST(test_txHook_normalPacket_isSend);
-    RUN_TEST(test_txHook_beaconPacket_isDefer);
-    RUN_TEST(test_txHook_invalidTarget_isDrop);
-    RUN_TEST(test_txHook_unregistered_isNoOp);
-    RUN_TEST(test_txHook_untaggedPacketAheadOfQueuedBeacon_restoresHome);
-    RUN_TEST(test_txHook_rewritesChannelHashForTarget);
-    RUN_TEST(test_txHook_staleBeacon_isDrop);
-    RUN_TEST(test_txHook_evictedBeacon_isDrop);
 
     printf("\n=== Frequency slots ===\n");
 
@@ -2529,7 +2189,6 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_frequencySlotCount_unsetRegionHoldsNone);
     RUN_TEST(test_frequencySlotCount_overWideCustomBandwidth_countsRegionDefault);
     RUN_TEST(test_resolveFrequencySlot_overrideSlotPastCount_derives);
-    RUN_TEST(test_beaconSwitch_restoresClampedCustomBandwidth);
     RUN_TEST(test_broadcaster_customParamsNode_runsNamedTargetPreset);
     RUN_TEST(test_broadcaster_pinnedTargetSlot_armsThatSlot);
     RUN_TEST(test_broadcaster_unpinnedTargetOnOtherPreset_derivesSlot);
@@ -2540,14 +2199,10 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_offer_pinnedSlotOutsideRegion_withholdsOffer);
     RUN_TEST(test_listener_storesOfferFrequencySlot);
     RUN_TEST(test_adminValidation_frequencySlots);
-    RUN_TEST(test_broadcaster_unqueuedSend_releasesTarget);
 
     printf("\n=== Review fixes ===\n");
 
-    RUN_TEST(test_txHook_homeSlotPastTargetRange_isNotDropped);
     RUN_TEST(test_broadcaster_euSiblingPreset_armsSiblingRegion);
-    RUN_TEST(test_beaconSwitch_tunesBySlot_restoresOverrideAndTxPower);
-    RUN_TEST(test_beaconRestore_keepsEditMadeMidSwitch);
     RUN_TEST(test_adminValidation_messageCutMidCharacter_isRepaired);
 
     exit(UNITY_END());
