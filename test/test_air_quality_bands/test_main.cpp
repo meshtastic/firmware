@@ -110,6 +110,23 @@ void test_voc_and_iaq_disagree_at_the_same_number()
     TEST_ASSERT_TRUE(iaqBand(100) == IaqBand::Good);
 }
 
+void test_pm_bands_follow_who_limits()
+{
+    // Each WHO limit is the top of its band; IT3 for PM2.5 is 37.5, so 37 is still Moderate and 38 is Poor.
+    TEST_ASSERT_TRUE(pm25Band(15) == PmBand::Good);
+    TEST_ASSERT_TRUE(pm25Band(16) == PmBand::Fair);
+    TEST_ASSERT_TRUE(pm25Band(37) == PmBand::Moderate);
+    TEST_ASSERT_TRUE(pm25Band(38) == PmBand::Poor);
+    TEST_ASSERT_TRUE(pm25Band(75) == PmBand::VeryPoor);
+    TEST_ASSERT_TRUE(pm25Band(76) == PmBand::Extreme);
+    TEST_ASSERT_TRUE(pm100Band(45) == PmBand::Good);
+    TEST_ASSERT_TRUE(pm100Band(46) == PmBand::Fair);
+    TEST_ASSERT_TRUE(pm100Band(150) == PmBand::VeryPoor);
+    TEST_ASSERT_TRUE(pm100Band(151) == PmBand::Extreme);
+    // A value past uint32_t / 10 must not wrap back into Good.
+    TEST_ASSERT_TRUE(pm25Band(UINT32_MAX) == PmBand::Extreme);
+}
+
 void test_index_from_float_stays_in_range()
 {
     // A packet can carry any float; the conversion must never leave uint16_t's range.
@@ -137,6 +154,7 @@ void setup()
     RUN_TEST(test_voc_boundaries);
     RUN_TEST(test_voc_baseline_is_not_annotated);
     RUN_TEST(test_voc_and_iaq_disagree_at_the_same_number);
+    RUN_TEST(test_pm_bands_follow_who_limits);
     RUN_TEST(test_index_from_float_stays_in_range);
 
     exit(UNITY_END());

@@ -34,7 +34,7 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
 
   public:
     using DisplaySource = telemetryscreen::Source;
-    // The reading drawn large on the screen; Auto picks CO2 when present, else PM2.5
+    // The reading drawn large on the screen; Auto picks PM2.5 (with its WHO band) when present, else CO2
     enum class DisplayMetric : uint8_t { Auto = 0, PM25, PM10, PM1, CO2, VOC, NOx, HCHO, Temperature, Humidity };
 
     AirQualityTelemetryModule()

@@ -36,4 +36,12 @@ VocBand vocBand(uint16_t vocIdx);
 uint16_t indexFromFloat(float idx);
 const char *vocBandLabel(VocBand b); // nullptr for Normal: the baseline is not annotated
 
+// WHO 2021 air quality guideline (AQG) and its interim targets IT4-IT1, 24-hour means in ug/m3. WHO names no bands, so
+// the words are the European AQI's. A single reading is compared as is: how the air is now, not a 24-hour exposure.
+enum class PmBand : uint8_t { Good, Fair, Moderate, Poor, VeryPoor, Extreme };
+
+PmBand pm25Band(uint32_t ugm3);  // AQG 15, IT4 25, IT3 37.5, IT2 50, IT1 75
+PmBand pm100Band(uint32_t ugm3); // AQG 45, IT4 50, IT3 75, IT2 100, IT1 150
+const char *pmBandLabel(PmBand b);
+
 } // namespace airquality

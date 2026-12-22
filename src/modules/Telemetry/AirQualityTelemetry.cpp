@@ -383,12 +383,19 @@ std::vector<telemetryscreen::Row> airQualityRows(meshtastic_AirQualityMetrics &m
     std::vector<telemetryscreen::Row> rows;
     if (m.has_pm10_standard)
         rows.push_back(row(Metric::PM1, "PM1", String(m.pm10_standard), "ug/m3"));
-    if (m.has_pm25_standard)
+    if (m.has_pm25_standard) {
         rows.push_back(row(Metric::PM25, "PM2.5", String(m.pm25_standard), "ug/m3"));
-    if (m.has_pm100_standard)
+        rows.back().caption = airquality::pmBandLabel(airquality::pm25Band(m.pm25_standard));
+    }
+    if (m.has_pm100_standard) {
         rows.push_back(row(Metric::PM10, "PM10", String(m.pm100_standard), "ug/m3"));
+        rows.back().caption = airquality::pmBandLabel(airquality::pm100Band(m.pm100_standard));
+    }
     if (m.has_co2)
         rows.push_back(row(Metric::CO2, "CO2", String(m.co2), "ppm"));
+    if (m.has_form_formaldehyde)
+        rows.push_back(row(Metric::HCHO, "HCHO", String(m.form_formaldehyde, 0), "ppb"));
+    // The gas indexes last: relative to the sensor's own history, so they mislead on their own
     if (m.has_pm_voc_idx) {
         const uint16_t voc = airquality::indexFromFloat(m.pm_voc_idx);
         rows.push_back(row(Metric::VOC, "VOC", String(voc), ""));
@@ -397,8 +404,6 @@ std::vector<telemetryscreen::Row> airQualityRows(meshtastic_AirQualityMetrics &m
     }
     if (m.has_pm_nox_idx)
         rows.push_back(row(Metric::NOx, "NOx", String(airquality::indexFromFloat(m.pm_nox_idx)), ""));
-    if (m.has_form_formaldehyde)
-        rows.push_back(row(Metric::HCHO, "HCHO", String(m.form_formaldehyde, 0), "ppb"));
 
     // One temperature and humidity per node: the particulate sensor's first, then the CO2 or HCHO sensor's
     if (m.has_pm_temperature || m.has_co2_temperature || m.has_form_temperature) {
@@ -437,7 +442,7 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
         decoded ? airQualityRows(telemetry.variant.air_quality_metrics) : std::vector<telemetryscreen::Row>();
 
     const int selected =
-        telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)Metric::CO2, (uint8_t)Metric::PM25});
+        telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)Metric::PM25, (uint8_t)Metric::CO2});
     const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Air Quality" : "AQ";
     telemetryscreen::draw(display, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
                           getDisplaySource());
