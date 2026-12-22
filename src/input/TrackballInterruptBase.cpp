@@ -52,6 +52,12 @@ TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched
 
     // The held direction wins while it stays down, so brushing a neighbour neither fires nor repeats.
     if (heldDirection != TB_ACTION_NONE && !heldReleased && (lowMask & directionBit(heldDirection))) {
+        if (latched == heldDirection) {
+            // A new edge on the held pin: let go and pressed again between polls.
+            directionInterval = 0;
+            directionStartTime = Time::skipZero(Time::getMillis());
+            return heldDirection;
+        }
         if (directionInterval < DIRECTION_REPEAT_THRESHOLD)
             directionInterval++;
         if (directionInterval < DIRECTION_REPEAT_THRESHOLD || !Throttle::hasElapsed(directionStartTime, LONG_PRESS_DURATION))
@@ -61,8 +67,9 @@ TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched
     }
 
     TrackballInterruptBaseActionType next = TB_ACTION_NONE;
-    if (heldDirection != TB_ACTION_NONE) {
+    if (heldDirection != TB_ACTION_NONE && !(lowMask & directionBit(latched))) {
         // Released: a direction pressed since takes over, as when rolling a stick without centring it.
+        // Only a fallback, since the latch knows which press came last.
         for (auto a : {TB_ACTION_UP, TB_ACTION_DOWN, TB_ACTION_LEFT, TB_ACTION_RIGHT}) {
             if (lowMask & ~staleLowMask & directionBit(a)) {
                 next = a;
@@ -200,7 +207,11 @@ int32_t TrackballInterruptBase::runOnce()
         // A press event already claimed this poll: a direction must not overwrite the tap.
         noteDirectionRelease(lowMask);
     } else {
-        switch (updateDirection(this->action, lowMask)) {
+        // Consume the latch: a click in progress keeps action alive across polls, which would re-emit.
+        const TrackballInterruptBaseActionType latched = this->action;
+        if (directionBit(latched))
+            this->action = TB_ACTION_NONE;
+        switch (updateDirection(latched, lowMask)) {
         case TB_ACTION_UP:
             e.inputEvent = this->_eventUp;
             break;
@@ -234,7 +245,9 @@ int32_t TrackballInterruptBase::runOnce()
     // Only update lastEvent for non-press actions or completed press actions
     if (this->action != TB_ACTION_PRESSED || !pressDetected) {
         lastEvent = action;
-        if (!pressDetected) {
+        // A direction still latched here hasn't been consumed (a press claimed this poll, or the edge just
+        // arrived): leave it for the next poll, which drops it if the pin has gone high.
+        if (!pressDetected && !directionBit(this->action)) {
             this->action = TB_ACTION_NONE;
         }
     }

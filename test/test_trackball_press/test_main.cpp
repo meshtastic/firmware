@@ -7,6 +7,8 @@
 // a direction is held, brushing a neighbour must neither fire nor hijack the repeat.
 // noteDirectionRelease() covers polls whose one event went to the press button: a release missed there
 // makes the next press of the same direction look like a continued hold, and it is lost.
+// The interrupt latch outranks the pin scan: it alone knows which press came last, and it is the only
+// sign of a release and re-press that both fell between two polls.
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include "input/TrackballInterruptBase.h"
@@ -252,6 +254,37 @@ void test_direction_roll_during_a_press_poll_emits_the_new_direction()
     TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_LEFT, tb.updateDirection(PressProbe::TB_ACTION_NONE, LEFT_LOW));
 }
 
+// Both down by the next poll, LEFT last: the scan order would pick UP and leave LEFT marked stale.
+void test_direction_latch_outranks_scan_order_after_a_release()
+{
+    PressProbe tb;
+    tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW);
+
+    Time::advanceTestMillis(POLL_MS);
+    tb.noteDirectionRelease(0);
+
+    Time::advanceTestMillis(POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_LEFT, tb.updateDirection(PressProbe::TB_ACTION_LEFT, UP_LOW | LEFT_LOW));
+}
+
+// No poll saw the pin high, so the new edge is the only evidence of the second tap. It also restarts
+// the hold, so the repeat is timed from the second press.
+void test_direction_repress_between_polls_emits_and_restarts_the_hold()
+{
+    PressProbe tb;
+    tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW);
+
+    Time::advanceTestMillis(LONG_PRESS_MS - POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_UP, tb.updateDirection(PressProbe::TB_ACTION_UP, UP_LOW));
+
+    for (uint32_t t = POLL_MS; t < LONG_PRESS_MS; t += POLL_MS) {
+        Time::advanceTestMillis(POLL_MS);
+        TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_NONE, tb.updateDirection(PressProbe::TB_ACTION_NONE, UP_LOW));
+    }
+    Time::advanceTestMillis(POLL_MS);
+    TEST_ASSERT_EQUAL_INT(PressProbe::TB_ACTION_UP, tb.updateDirection(PressProbe::TB_ACTION_NONE, UP_LOW));
+}
+
 // Still down through the claimed poll: no release, so no second event.
 void test_direction_held_through_a_press_poll_does_not_reemit()
 {
@@ -296,6 +329,8 @@ void setup()
     RUN_TEST(test_direction_repeat_ignores_a_brushed_neighbour);
     RUN_TEST(test_direction_repress_after_release_on_a_press_poll_emits);
     RUN_TEST(test_direction_roll_during_a_press_poll_emits_the_new_direction);
+    RUN_TEST(test_direction_latch_outranks_scan_order_after_a_release);
+    RUN_TEST(test_direction_repress_between_polls_emits_and_restarts_the_hold);
     RUN_TEST(test_direction_held_through_a_press_poll_does_not_reemit);
     RUN_TEST(test_direction_pin_low_since_before_the_press_does_not_take_over);
     exit(UNITY_END());
