@@ -1,6 +1,7 @@
 // PositionModule's broadcast-policy and conversion helpers (src/modules/PositionModule.cpp):
 // positionWithinPrecisionCell(), effectiveBroadcastIntervalMs(), shouldSendPositionToPhone(),
-// copyAltitudeFields(), groundSpeedKmhToCmPerSec() and allocAtakPli()'s speed field.
+// copyAltitudeFields(), groundSpeedKmhToCmPerSec() and allocAtakPli()'s speed field, and when allocPositionPacket()
+// lets a TAK Tracker send its PLI.
 //
 // Why: these decide how often a node sends its position and what the payload carries.
 // Regression guarded: jitter inside the precision cell counted as movement, the stationary
@@ -766,6 +767,156 @@ static void test_allocReply_client_answersPositionRequest()
     TEST_ASSERT_FALSE(gateModule->requestIgnored());
 }
 
+// A TAK Tracker sends its position as a TAK V2 PLI, which has no field to say the fix was coarsened, so ATAK would
+// draw a reduced-precision fix as an exact point. So sendOurPosition() lets a TAK Tracker send a PLI only on a channel
+// at full precision, which a public key never is (getPositionPrecisionForChannel() caps it); otherwise it sends no PLI
+// at all (and no POSITION_APP in its place). The gate is on the mesh send only: the tracker's own phone still gets its
+// position. A refusal still arms a power-saving tracker's sleep, which otherwise follows only a send.
+// Regression guarded: a PLI built from the exact fix going out on a coarse or publicly-decryptable channel (the
+// callsign beside the user's exact location), a private full-precision secondary blocked because the primary is
+// public, the full-precision case losing its exact fix, the phone copy refused, and a power-saving tracker kept awake
+// with GPS on.
+static bool sentTakPli(meshtastic_TAKPacketV2 &tak)
+{
+    for (const auto &p : gateRouter->sentPackets) {
+        if (p.decoded.portnum != meshtastic_PortNum_ATAK_PLUGIN_V2)
+            continue;
+        const auto &data = p.decoded.payload;
+        tak = meshtastic_TAKPacketV2_init_zero;
+        return data.size > 1 && data.bytes[0] == 0xff &&
+               pb_decode_from_bytes(data.bytes + 1, data.size - 1, &meshtastic_TAKPacketV2_msg, &tak);
+    }
+    return false;
+}
+
+static void setPrimaryPrecision(uint32_t precision)
+{
+    meshtastic_Channel &primary = channelFile.channels[0];
+    primary.settings.has_module_settings = true;
+    primary.settings.module_settings.position_precision = precision;
+    channels.onConfigChanged();
+}
+
+static void usePublicPrimaryKey()
+{
+    meshtastic_Channel &primary = channelFile.channels[0];
+    primary.settings.psk.size = 1;
+    primary.settings.psk.bytes[0] = 1; // the default key
+    channels.onConfigChanged();
+}
+
+// A second private channel at this precision, at index 1.
+static void addPrivateSecondary(uint32_t precision)
+{
+    channelFile.channels_count = 2;
+    meshtastic_Channel &secondary = channelFile.channels[1];
+    secondary = channelFile.channels[0];
+    secondary.index = 1;
+    secondary.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(secondary.settings.name, "team", sizeof(secondary.settings.name) - 1);
+    secondary.settings.psk.size = 32;
+    for (size_t i = 0; i < secondary.settings.psk.size; ++i)
+        secondary.settings.psk.bytes[i] = static_cast<uint8_t>(0x40 + i);
+    secondary.settings.has_module_settings = true;
+    secondary.settings.module_settings.position_precision = precision;
+    channels.onConfigChanged();
+}
+
+static void installTakTracker()
+{
+    installGateFixture();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
+}
+
+static void assertNoPositionSent()
+{
+    meshtastic_TAKPacketV2 tak;
+    TEST_ASSERT_FALSE_MESSAGE(sentTakPli(tak), "a TAK Tracker sent a PLI below full precision");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, positionSends(), "a POSITION_APP went out in the PLI's place");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gateService->notificationCount, "sleep announced without power saving");
+}
+
+static void test_takTrackerPli_fullPrecisionPrivateChannel_sendsExactFix()
+{
+    installTakTracker();
+    setPrimaryPrecision(32);
+    TEST_ASSERT_TRUE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    meshtastic_TAKPacketV2 tak;
+    TEST_ASSERT_TRUE_MESSAGE(sentTakPli(tak), "no TAK PLI reached the router");
+    TEST_ASSERT_EQUAL_INT32(407825770, tak.latitude_i);
+    TEST_ASSERT_EQUAL_INT32(-1192084390, tak.longitude_i);
+}
+
+static void test_takTrackerPli_belowFullPrecision_sendsNothing()
+{
+    installTakTracker();
+    setPrimaryPrecision(31);
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    assertNoPositionSent();
+}
+
+// Configured at full precision, but a public key caps the channel's precision.
+static void test_takTrackerPli_publicChannel_sendsNothing()
+{
+    installTakTracker();
+    setPrimaryPrecision(32);
+    usePublicPrimaryKey();
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    assertNoPositionSent();
+}
+
+// Only the channel the PLI goes out on matters: a public primary does not block a private full-precision secondary.
+static void test_takTrackerPli_privateSecondaryBesidePublicPrimary_sendsExactFix()
+{
+    installTakTracker();
+    usePublicPrimaryKey();
+    addPrivateSecondary(32);
+    TEST_ASSERT_TRUE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 1));
+    meshtastic_TAKPacketV2 tak;
+    TEST_ASSERT_TRUE_MESSAGE(sentTakPli(tak), "a public primary blocked the private secondary's PLI");
+    TEST_ASSERT_EQUAL_INT32(407825770, tak.latitude_i);
+}
+
+// The primary is private and at full precision, but a send asked for on another channel goes out at that
+// channel's precision.
+static void test_takTrackerPli_sendOnCoarserChannel_sendsNothing()
+{
+    installTakTracker();
+    setPrimaryPrecision(32);
+    addPrivateSecondary(13);
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 1));
+    assertNoPositionSent();
+}
+
+// The phone copy is local and always at full precision, so the mesh gate must not reach it.
+static void test_takTrackerPli_belowFullPrecision_phoneStillGetsPosition()
+{
+    installTakTracker();
+    setPrimaryPrecision(31);
+    gateModule->runOnce();
+    meshtastic_MeshPacket *toPhone = gateService->getForPhone();
+    TEST_ASSERT_NOT_NULL_MESSAGE(toPhone, "the tracker's own phone lost its position");
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_ATAK_PLUGIN_V2, toPhone->decoded.portnum);
+    gateService->releaseToPool(toPhone);
+    meshtastic_TAKPacketV2 tak;
+    TEST_ASSERT_FALSE_MESSAGE(sentTakPli(tak), "a PLI went to the mesh below full precision");
+}
+
+// A power-saving tracker arms deep sleep after a send; a refused one must arm it too, or it stays awake with GPS on.
+// A second refusal must leave the armed sleep alone, or refusals faster than its 5 s deadline postpone it forever.
+// Arming announces the sleep to the phone, which is what this counts; the module is rebuilt per test, so the armed
+// sleep never reaches runOnce().
+static void test_takTrackerPli_refusalStillArmsPowerSavingSleep()
+{
+    installTakTracker();
+    config.power.is_power_saving = true;
+    setPrimaryPrecision(31);
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gateService->notificationCount, "a refused send left the tracker awake");
+    TEST_ASSERT_FALSE(gateModule->sendOurPosition(NODENUM_BROADCAST, false, 0));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gateService->notificationCount, "a second refusal re-armed the sleep");
+}
+
 void setUp(void) {}
 
 void tearDown(void)
@@ -812,6 +963,13 @@ void setup()
     RUN_TEST(test_directSendWhileSharing_reArmsNotice);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);
     RUN_TEST(test_trySmartBroadcast_sharingOff_isQuiet);
+    RUN_TEST(test_takTrackerPli_fullPrecisionPrivateChannel_sendsExactFix);
+    RUN_TEST(test_takTrackerPli_belowFullPrecision_sendsNothing);
+    RUN_TEST(test_takTrackerPli_publicChannel_sendsNothing);
+    RUN_TEST(test_takTrackerPli_privateSecondaryBesidePublicPrimary_sendsExactFix);
+    RUN_TEST(test_takTrackerPli_sendOnCoarserChannel_sendsNothing);
+    RUN_TEST(test_takTrackerPli_belowFullPrecision_phoneStillGetsPosition);
+    RUN_TEST(test_takTrackerPli_refusalStillArmsPowerSavingSleep);
     exit(UNITY_END());
 }
 
