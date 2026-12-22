@@ -187,15 +187,6 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket(uint32_t atPrecision)
         return nullptr;
     }
 
-#ifndef MESHTASTIC_EXCLUDE_ATAK
-    // A PLI can't say its fix is coarse, so a TAK Tracker sends one only on a private primary at full precision
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER &&
-        (atPrecision < 32 || channels.usesPublicKey(channels.getPrimaryIndex()))) {
-        LOG_WARN("Skip TAK PLI: needs private primary, full precision");
-        return nullptr;
-    }
-#endif
-
     const meshtastic_NodeInfoLite *node = service->refreshLocalMeshNode(); // should guarantee there is now a position
 
     // configuration of POSITION packet
@@ -435,6 +426,14 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
     // Set the class precision value for this particular packet.
     precision = getPositionPrecisionForChannel(channel);
 
+#ifndef MESHTASTIC_EXCLUDE_ATAK
+    // A PLI can't say its fix is coarse, so a TAK Tracker sends one only at full precision (never on a public key)
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER && precision < 32) {
+        armTrackerSleep(); // nothing to send until the channel changes, so a power-saving tracker still sleeps
+        return false;
+    }
+#endif
+
     meshtastic_MeshPacket *p = allocPositionPacket(precision);
     if (p == nullptr) {
         LOG_DEBUG("allocPositionPacket returned a nullptr");
@@ -460,19 +459,23 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
         return false;
     }
 
-    if (IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
-                  meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) &&
-        config.power.is_power_saving) {
-        sleepOnNextExecution = true;
-        sleepHeldOff = recentInputHoldsOffSleep();
-        if (sleepHeldOff)
-            LOG_DEBUG("Position sent, sleep held off while user input is recent");
-        else
-            announceSleep();
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-
+    armTrackerSleep();
     return true;
+}
+
+void PositionModule::armTrackerSleep()
+{
+    if (!IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
+                   meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) ||
+        !config.power.is_power_saving)
+        return;
+    sleepOnNextExecution = true;
+    sleepHeldOff = recentInputHoldsOffSleep();
+    if (sleepHeldOff)
+        LOG_DEBUG("Sleep held off while user input is recent");
+    else
+        announceSleep();
+    setIntervalFromNow(FIVE_SECONDS_MS);
 }
 
 void PositionModule::announceSleep()
