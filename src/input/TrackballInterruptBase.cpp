@@ -76,7 +76,7 @@ TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched
     heldDirection = next;
     directionInterval = 0;
     if (next != TB_ACTION_NONE) {
-        directionStartTime = Time::getMillis();
+        directionStartTime = Time::skipZero(Time::getMillis());
         staleLowMask = lowMask & ~directionBit(next);
     }
     return next;
