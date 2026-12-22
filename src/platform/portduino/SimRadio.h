@@ -33,6 +33,9 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) override;
 
+    /** Like cancelSending(), but only if the queued packet is addressed to `to` */
+    virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
 
@@ -61,6 +64,9 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
     bool isReceiving = true;
 
   private:
+    /** Release a packet taken out of txQueue by a cancel; returns whether one was taken */
+    bool releaseCancelled(meshtastic_MeshPacket *p, PacketId id);
+
     void setTransmitDelay();
 
     /** random timer with certain min. and max. settings */

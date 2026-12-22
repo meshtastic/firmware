@@ -63,6 +63,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     void generateVerificationCode(char *); // fills char with the user readable verification code
     uint32_t getCurrentRemoteNode() { return currentRemoteNode; }
     void commitVerifiedRemoteNode(); // Commit a pending key to NodeDB and mark the node manually verified
+    void forgetNode(NodeNum n);      // n was removed from NodeDB: end any session with it, so its confirmation can't restore it
 
   protected:
     /* Called to handle a particular incoming message
@@ -95,6 +96,9 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     KeyVerificationState currentState = KEY_VERIFICATION_IDLE;
     uint8_t hash1[32] = {0}; //
     uint8_t hash2[32] = {0}; //
+    // The peer key that went into hash1, the only key the user's confirmation can vouch for.
+    uint8_t comparedKey[32] = {0};
+    bool hasComparedKey = false;
     char message[40] = {0};
 
     void processSecurityNumber(uint32_t);

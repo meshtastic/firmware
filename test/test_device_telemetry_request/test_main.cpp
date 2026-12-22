@@ -22,8 +22,10 @@
 #include "configuration.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
+#include "modules/Telemetry/AirQualityTelemetry.h"
 #include "modules/Telemetry/DeviceTelemetry.h"
 #include "modules/Telemetry/EnvironmentTelemetry.h"
+#include "modules/Telemetry/PowerTelemetry.h"
 #include "support/MockMeshService.h"
 
 namespace
@@ -43,10 +45,40 @@ class EnvironmentProbe : public EnvironmentTelemetryModule
     using EnvironmentTelemetryModule::handleReceivedProtobuf;
 };
 
+class PowerProbe : public PowerTelemetryModule
+{
+  public:
+    using PowerTelemetryModule::handleReceivedProtobuf;
+    const meshtastic_MeshPacket *storedPacket() const { return lastMeasurementPacket; }
+    void clearStoredPacket()
+    {
+        if (lastMeasurementPacket != nullptr) {
+            packetPool.release(lastMeasurementPacket);
+            lastMeasurementPacket = nullptr;
+        }
+    }
+};
+
+class AirQualityProbe : public AirQualityTelemetryModule
+{
+  public:
+    using AirQualityTelemetryModule::handleReceivedProtobuf;
+    const meshtastic_MeshPacket *storedPacket() const { return lastMeasurementPacket; }
+    void clearStoredPacket()
+    {
+        if (lastMeasurementPacket != nullptr) {
+            packetPool.release(lastMeasurementPacket);
+            lastMeasurementPacket = nullptr;
+        }
+    }
+};
+
 NodeDB *testNodeDB;
 MockMeshService *mockService;
 DeviceProbe *deviceProbe;
 EnvironmentProbe *environmentProbe;
+PowerProbe *powerProbe;
+AirQualityProbe *airQualityProbe;
 
 void blank(meshtastic_Telemetry &t, pb_size_t variant)
 {
@@ -70,13 +102,27 @@ void environmentReading(meshtastic_Telemetry &t, float temperature)
     t.variant.environment_metrics.temperature = temperature;
 }
 
+void powerReading(meshtastic_Telemetry &t, float ch1Voltage)
+{
+    blank(t, meshtastic_Telemetry_power_metrics_tag);
+    t.variant.power_metrics.has_ch1_voltage = true;
+    t.variant.power_metrics.ch1_voltage = ch1Voltage;
+}
+
+void airQualityReading(meshtastic_Telemetry &t, uint32_t pm25)
+{
+    blank(t, meshtastic_Telemetry_air_quality_metrics_tag);
+    t.variant.air_quality_metrics.has_pm25_standard = true;
+    t.variant.air_quality_metrics.pm25_standard = pm25;
+}
+
 // Hand a module a decoded request from `from`, as ProtobufModule::handleReceived() does after decoding it.
-template <typename Probe> void receiveRequest(Probe *probe, NodeNum from, meshtastic_Telemetry *t)
+template <typename Probe> void receiveRequest(Probe *probe, NodeNum from, meshtastic_Telemetry *t, uint32_t packetId = 0x0BADF00D)
 {
     meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
     p.from = from;
     p.to = LOCAL_NODE;
-    p.id = 0x0BADF00D;
+    p.id = packetId;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p.decoded.portnum = meshtastic_PortNum_TELEMETRY_APP;
     p.decoded.want_response = true;
@@ -110,12 +156,20 @@ void setUp(void)
     service = mockService;
     deviceProbe = new DeviceProbe();
     environmentProbe = new EnvironmentProbe();
+    powerProbe = new PowerProbe();
+    airQualityProbe = new AirQualityProbe();
     // The requester is no favorite, so the sensor screen keeps no copy of its packet: the module never frees one.
     EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
 }
 
 void tearDown(void)
 {
+    airQualityProbe->clearStoredPacket();
+    delete airQualityProbe;
+    airQualityProbe = nullptr;
+    powerProbe->clearStoredPacket();
+    delete powerProbe;
+    powerProbe = nullptr;
     delete environmentProbe;
     environmentProbe = nullptr;
     delete deviceProbe;
@@ -205,6 +259,66 @@ void test_environment_reading_is_stored()
     TEST_ASSERT_EQUAL_FLOAT(30.0f, stored.temperature);
 }
 
+// An empty power metrics request leaves the last stored measurement packet untouched.
+void test_empty_power_request_keeps_stored_measurement()
+{
+    meshtastic_Telemetry seed;
+    powerReading(seed, 12.4f);
+    receiveRequest(powerProbe, REQUESTER, &seed, 0x1001);
+    TEST_ASSERT_NOT_NULL(powerProbe->storedPacket());
+    TEST_ASSERT_EQUAL_UINT32(0x1001, powerProbe->storedPacket()->id);
+
+    meshtastic_Telemetry request;
+    blank(request, meshtastic_Telemetry_power_metrics_tag);
+    receiveRequest(powerProbe, REQUESTER, &request, 0x1002);
+    TEST_ASSERT_NOT_NULL(powerProbe->storedPacket());
+    TEST_ASSERT_EQUAL_UINT32(0x1001, powerProbe->storedPacket()->id);
+}
+
+// A power telemetry message that carries a reading replaces the stored measurement packet.
+void test_power_reading_is_stored()
+{
+    meshtastic_Telemetry seed;
+    powerReading(seed, 12.4f);
+    receiveRequest(powerProbe, REQUESTER, &seed, 0x1001);
+
+    meshtastic_Telemetry reading;
+    powerReading(reading, 13.8f);
+    receiveRequest(powerProbe, REQUESTER, &reading, 0x1003);
+    TEST_ASSERT_NOT_NULL(powerProbe->storedPacket());
+    TEST_ASSERT_EQUAL_UINT32(0x1003, powerProbe->storedPacket()->id);
+}
+
+// An empty air quality request leaves the last stored measurement packet untouched.
+void test_empty_air_quality_request_keeps_stored_measurement()
+{
+    meshtastic_Telemetry seed;
+    airQualityReading(seed, 42);
+    receiveRequest(airQualityProbe, REQUESTER, &seed, 0x2001);
+    TEST_ASSERT_NOT_NULL(airQualityProbe->storedPacket());
+    TEST_ASSERT_EQUAL_UINT32(0x2001, airQualityProbe->storedPacket()->id);
+
+    meshtastic_Telemetry request;
+    blank(request, meshtastic_Telemetry_air_quality_metrics_tag);
+    receiveRequest(airQualityProbe, REQUESTER, &request, 0x2002);
+    TEST_ASSERT_NOT_NULL(airQualityProbe->storedPacket());
+    TEST_ASSERT_EQUAL_UINT32(0x2001, airQualityProbe->storedPacket()->id);
+}
+
+// An air quality telemetry message that carries a reading replaces the stored measurement packet.
+void test_air_quality_reading_is_stored()
+{
+    meshtastic_Telemetry seed;
+    airQualityReading(seed, 42);
+    receiveRequest(airQualityProbe, REQUESTER, &seed, 0x2001);
+
+    meshtastic_Telemetry reading;
+    airQualityReading(reading, 17);
+    receiveRequest(airQualityProbe, REQUESTER, &reading, 0x2003);
+    TEST_ASSERT_NOT_NULL(airQualityProbe->storedPacket());
+    TEST_ASSERT_EQUAL_UINT32(0x2003, airQualityProbe->storedPacket()->id);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -214,6 +328,10 @@ void setup()
     RUN_TEST(test_reading_with_only_voltage_is_stored);
     RUN_TEST(test_empty_environment_request_keeps_stored_metrics);
     RUN_TEST(test_environment_reading_is_stored);
+    RUN_TEST(test_empty_power_request_keeps_stored_measurement);
+    RUN_TEST(test_power_reading_is_stored);
+    RUN_TEST(test_empty_air_quality_request_keeps_stored_measurement);
+    RUN_TEST(test_air_quality_reading_is_stored);
     exit(UNITY_END());
 }
 
