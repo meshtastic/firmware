@@ -28,6 +28,12 @@
 extern ScanI2C::DeviceAddress cardkb_found;
 extern uint8_t kb_model;
 
+static bool gIsKbI2cKeypadLocked = false;
+
+bool isKbI2cKeypadLocked()
+{
+    return gIsKbI2cKeypadLocked;
+}
 #if defined(T_DECK_PRO)
 // KB_INT falls when the TCA8418 queues a key event; the poll is only a fallback for an edge that never came
 static constexpr uint32_t TCA_FALLBACK_POLL_MS = 1000;
@@ -342,6 +348,23 @@ int32_t KbI2cBase::runOnce()
         InputEvent e = {};
         while (TCAKeyboard->hasEvent()) {
             char nextEvent = TCAKeyboard->dequeueEvent();
+
+            if (nextEvent == TCA8418KeyboardBase::KEYPAD_LOCK) {
+                isKeypadLockedState = !isKeypadLockedState;
+                gIsKbI2cKeypadLocked = isKeypadLockedState;
+                e.inputEvent = INPUT_BROKER_ANYKEY;
+                e.kbchar = isKeypadLockedState ? INPUT_BROKER_MSG_KEYPAD_LOCK_ON : INPUT_BROKER_MSG_KEYPAD_LOCK_OFF;
+                e.source = this->_originName;
+                this->notifyObservers(&e);
+                TCAKeyboard->trigger();
+                continue;
+            }
+
+            if (isKeypadLockedState) {
+                TCAKeyboard->trigger();
+                continue;
+            }
+
             e.inputEvent = INPUT_BROKER_ANYKEY;
             e.kbchar = 0x00;
             e.source = this->_originName;
@@ -413,6 +436,10 @@ int32_t KbI2cBase::runOnce()
             case TCA8418KeyboardBase::TAB:
                 e.inputEvent = INPUT_BROKER_ANYKEY;
                 e.kbchar = INPUT_BROKER_MSG_TAB;
+                break;
+            case TCA8418KeyboardBase::OPEN_FREETEXT:
+                e.inputEvent = INPUT_BROKER_ANYKEY;
+                e.kbchar = INPUT_BROKER_MSG_OPEN_FREETEXT;
                 break;
             case TCA8418KeyboardBase::FUNCTION_F1:
                 e.inputEvent = INPUT_BROKER_FN_F1;
@@ -764,6 +791,8 @@ int32_t KbI2cBase::runOnce()
 #endif
 #if defined(MESHTASTIC_INCLUDE_INKHUD)
     return std::min<uint32_t>(100, dueMs); // CardKB hands out one key per read, so 300 ms makes typing crawl
+#elif defined(FAST_I2C_KB)
+    return std::min<uint32_t>(50, dueMs);
 #else
     return std::min<uint32_t>(300, dueMs);
 #endif
