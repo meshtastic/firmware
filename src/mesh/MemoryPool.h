@@ -1,13 +1,21 @@
 #pragma once
 
 #include <Arduino.h>
+#include <algorithm>
 #include <assert.h>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "PointerQueue.h"
 #include "configuration.h" // For LOG_WARN, LOG_DEBUG, LOG_HEAP
 #include "memory/MemAudit.h"
+
+struct PacketContext;
+void resetPacketContext(PacketContext &out);
+
+enum class PacketContextLookup : uint8_t { NotPool, NoContext, Present };
 
 template <class T> class Allocator
 {
@@ -69,6 +77,48 @@ template <class T> class Allocator
         return UniqueAllocation(allocCopy(src, maxWait), deleter);
     }
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    /// Whole feature off: no pool-attached packet sidecar; every pointer is a valid unbound packet.
+    PacketContextLookup lookupPacketContext(const T *, PacketContext &out) const
+    {
+        resetPacketContext(out);
+        return PacketContextLookup::NoContext;
+    }
+    bool readPacketContext(const T *, PacketContext &) const { return false; }
+    template <typename F> bool updatePacketContext(T *, F &&) { return false; }
+    bool owns(const T *) const { return false; }
+    T *allocRadioCopy(const T &src) { return allocCopy(src); }
+#else
+    /// Optional pool-attached sidecar access, copied or updated under the pool lock.
+    /// lookupPacketContext distinguishes non-pool pointers from pool packets with no sidecar data.
+    virtual PacketContextLookup lookupPacketContext(const T *p, PacketContext &out) const
+    {
+        (void)p;
+        (void)out;
+        return PacketContextLookup::NotPool;
+    }
+    virtual bool readPacketContext(const T *p, PacketContext &out) const
+    {
+        (void)p;
+        (void)out;
+        return false;
+    }
+    virtual bool updatePacketContext(T *p, const std::function<bool(PacketContext &)> &fn)
+    {
+        (void)p;
+        (void)fn;
+        return false;
+    }
+    virtual bool owns(const T *p) const
+    {
+        (void)p;
+        return false;
+    }
+
+    /// Explicit radio clone carries the sidecar/ref; ordinary allocCopy does not.
+    virtual T *allocRadioCopy(const T &src) { return allocCopy(src); }
+#endif
+
     /// Return a buffer for use by others
     virtual void release(T *p) = 0;
 
@@ -94,6 +144,10 @@ template <class T> class Allocator
  */
 template <class T> class MemoryDynamic : public Allocator<T>
 {
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    std::vector<T *> live;
+#endif
+
   public:
     explicit MemoryDynamic(const char *auditTag = nullptr) : Allocator<T>(auditTag) {}
 
@@ -103,11 +157,20 @@ template <class T> class MemoryDynamic : public Allocator<T>
         if (p == nullptr)
             return;
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+        auto it = std::find(live.begin(), live.end(), p);
+        if (it != live.end())
+            live.erase(it);
+#endif
         LOG_HEAP("Freeing 0x%x", p);
 
         this->auditAdd(-(int32_t)sizeof(T));
         free(p);
     }
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    bool owns(const T *p) const override { return p && std::find(live.begin(), live.end(), p) != live.end(); }
+#endif
 
   protected:
     // Alloc some storage
@@ -118,6 +181,9 @@ template <class T> class MemoryDynamic : public Allocator<T>
             LOG_WARN("malloc(%u) failed, heap exhausted", (unsigned)sizeof(T));
             return nullptr;
         }
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+        live.push_back(p);
+#endif
         this->auditAdd((int32_t)sizeof(T));
         return p;
     }
@@ -159,6 +225,20 @@ template <class T, int MaxSize> class MemoryPool : public Allocator<T>
             LOG_WARN("Pointer 0x%x not from our pool", p);
         }
     }
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    bool owns(const T *p) const override
+    {
+        if (!p)
+            return false;
+        const uintptr_t addr = (uintptr_t)p;
+        const uintptr_t base = (uintptr_t)pool;
+        const uintptr_t end = base + sizeof(pool);
+        if (addr < base || addr >= end || (addr - base) % sizeof(T) != 0)
+            return false;
+        return used[(addr - base) / sizeof(T)];
+    }
+#endif
 
   protected:
     // Alloc some storage from our static pool
