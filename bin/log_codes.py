@@ -8,8 +8,9 @@
 
 A code is decoded only where the device puts one, at the start of a message: after the log line's
 prefix and tag, if it has them. Values are not escaped on the device, so a line that can be split into
-values in more than one way is left as it is, with a note. So is a message whose text value is not
-closed on its line, because the value holds a line break or the line was cut: it is called incomplete.
+values in more than one way is left as it is, with a note. A coded message is always one line: the
+device sends 0x1E for a line break inside a value, and decode turns it back. A message whose text value
+is not closed on its line was cut: it is called incomplete.
 """
 
 import argparse
@@ -47,6 +48,8 @@ PREFIX = re.compile(
     r"(?:\[heap \d+\] )?(?:\[[^\]\x1b]*\] )?"
     rf"(?:{ANSI.pattern})*"
 )
+# What the device sends for a line break inside a value, so that a coded message stays one line.
+BREAK = "\x1e"
 LEVEL_LETTERS = {"DEBUG": "D", "INFO ": "I", "WARN ": "W", "ERROR": "E"}
 SPECIAL = r"[-+]?(?:inf|INF|nan|NAN)"
 DECIMAL = r"\d+(?:\.\d*)?"
@@ -369,7 +372,7 @@ class Values:
 
 
 def fill(fmt, values, newline="\n"):
-    values = iter(values)
+    values = (value.replace(BREAK, newline) for value in values)
     body = re.sub(r"\r?\n", lambda _: newline, fmt[len(tag_of(fmt)) :])
     return SPECIFIER.sub(lambda m: "%" if m.group(0) == "%%" else next(values), body)
 

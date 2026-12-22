@@ -37,4 +37,8 @@ int logWithErrorCoded();
 int logWithAllCoded();
 int logWithAllCodedButMuted();
 bool logWithNoFlagsDefined(); // false when the build defines the flags, so no file is without them
+// The firmware's own routes, in handler.cpp. LogCapture above stands in front of them; these go through them.
+bool logRoutesAreCoded();
+std::string printedByConsole(const char *format, ...);
+std::string sentAsRecord(const char *format, ...);
 void logSharedFromAnotherFile();

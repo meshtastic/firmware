@@ -96,6 +96,12 @@ extern MemGet memGet;
 #if MESHTASTIC_LOG_CODE_DEBUG || MESHTASTIC_LOG_CODE_INFO || MESHTASTIC_LOG_CODE_WARN || MESHTASTIC_LOG_CODE_ERROR
 #include "LogCode.h" // defines LOG_CODED when the compiler has C++20
 #endif
+// Every route a formatted log message takes calls this, to keep a coded one on one line.
+#ifdef LOG_CODED
+#define LOG_ONE_LINE(format, message) logcode::keepOnOneLine(format, message)
+#else
+#define LOG_ONE_LINE(format, message) ((void)0)
+#endif
 
 // USE_SEGGER no longer maps LOG_* to SEGGER_RTT_printf(): it has no float
 // support, and a skipped %f leaves its argument on the va_list, so a later %s

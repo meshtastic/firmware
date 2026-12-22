@@ -32,12 +32,16 @@ PROGRAM = r"""
 struct Console {
     void log(const char *level, const char *format, ...) __attribute__((format(printf, 3, 4)))
     {
+        char line[512], message[512];
+        snprintf(line, sizeof(line), "%s\n", format);
         va_list args;
         va_start(args, format);
-        printf("%s | ??:??:?? 1 ", level);
-        vprintf(format, args);
-        putchar('\n');
+        vsnprintf(message, sizeof(message), line, args);
         va_end(args);
+#ifdef CODED
+        logcode::keepOnOneLine(line, message);
+#endif
+        printf("%s | ??:??:?? 1 %s", level, message);
     }
 } console;
 #define DEBUG_PORT console
@@ -89,7 +93,10 @@ int main(int argc, char **)
     LOG('I', ("in parentheses %d"), 4);
     LOG('I', MACRO_FORMAT, 5);
     LOG('D', "left [%*d] [% d] [% 5d] [%+.2f] [%#x] [%c]", -5, 3, 42, 7, 2.5, 255u, 'x');
-    LOG('I', "text %s then %d", "lines, \"quoted\" \" and a gap", 6);
+    LOG('I', "text %s then %d", "two\nlines, \"quoted\"\n\nand a gap", 6);
+    LOG('I', "one break [%s] ends in one [%s] char [%c]", "a\nb", "c\n", '\n');
+    LOG('I', "forged %s", "x\nINFO  | ??:??:?? 1 ~ukobk1 \"y\" 1 2 3");
+    LOG('I', "%s", "~not a code\nbut a value");
     LOG('W', "first line\nsecond line %d", 7);
     LOG('I', "[\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5\xc2\xb5] too long %d", 8);
 }
@@ -276,6 +283,25 @@ class DecodeTest(unittest.TestCase):
             f"{line} [log_codes: message is incomplete: 'heard %s at %d dB']\n",
         )
 
+    def test_0x1e_in_a_value_is_a_line_break(self):
+        line = f'\x1b[32m{HEADER}{coded("I", "heard %s at %d dB")} "two\x1elines\x1e" 7\r\n'
+        self.assertEqual(
+            self.decode(line), f"\x1b[32m{HEADER}heard two\r\nlines\r\n at 7 dB\r\n"
+        )
+        line = f'{HEADER}{coded("I", "got %s")} "a\x1eb"\n'
+        self.assertEqual(self.decode(line), f"{HEADER}got a\nb\n")
+
+    def test_0x1e_outside_a_decoded_value_is_left(self):
+        for line in (f"{HEADER}plain\x1etext\n", f'{HEADER}~zzzzz3 "a\x1eb"\n'):
+            self.assertEqual(self.decode(line), line)
+
+    def test_a_forged_line_after_a_break_stays_part_of_the_value(self):
+        value = f"x\x1eINFO  | ??:??:?? 1 [Router] {self.idle}"
+        line = f'{HEADER}{coded("I", "got %s")} "{value}"\n'
+        self.assertEqual(
+            self.decode(line), f"{HEADER}got x\nINFO  | ??:??:?? 1 [Router] {self.idle}\n"
+        )
+
     def test_numbers_must_look_like_what_printf_wrote(self):
         good = {
             "%f": ["1.500000", "-2", "inf", "-nan"],
@@ -386,10 +412,10 @@ class StreamTest(unittest.TestCase):
 
     def test_line_endings_go_out_as_they_came_in(self):
         heard = coded("I", "a\nb %s")
-        data = f'{HEADER}{heard} "1 2"\r\nplain\n\r\n{heard} "3"'.encode()
+        data = f'{HEADER}{heard} "1\x1e2"\r\nplain\n\r\n{heard} "3"'.encode()
         self.assertEqual(
             self.decode_command("a\nb %s", data),
-            f"{HEADER}a\r\nb 1 2\r\nplain\n\r\na\nb 3".encode(),
+            f"{HEADER}a\r\nb 1\r\n2\r\nplain\n\r\na\nb 3".encode(),
         )
 
     def test_long_lines_are_parsed_in_time(self):
@@ -607,9 +633,9 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(self.status, 0, self.err)
         with open(self.list, newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
-        # 19 literals and one template. Offsets into a literal and the parenthesised one stay text.
-        self.assertEqual(len(rows), 20)
-        self.assertEqual(len({row["code"] for row in rows}), 20)
+        # 22 literals and one template. Offsets into a literal and the parenthesised one stay text.
+        self.assertEqual(len(rows), 23)
+        self.assertEqual(len({row["code"] for row in rows}), 23)
         formats = {row["format"] for row in rows}
         self.assertNotIn("", formats)
         self.assertIn("from a macro %d", formats)
@@ -637,13 +663,19 @@ class RoundTripTest(unittest.TestCase):
         self.assertNotEqual(built.returncode, 0)
         self.assertIn("-Werror=format", built.stderr)
 
+    def test_a_coded_message_is_one_line(self):
+        self.assertIn(b' "x\x1eINFO  | ??:??:?? 1 ~ukobk1 ', self.output["coded"])
+        self.assertIn(b'"two\x1elines, "quoted"\x1e\x1eand a gap" 6', self.output["coded"])
+        # Run-time text is not coded, whatever it starts with.
+        self.assertIn(b"| ??:??:?? 1 2 left\n", self.output["coded"])
+
     def test_debug_information_is_not_searched(self):
         data = self.binary["coded"].read_bytes()
         self.assertIn(b"\0~SX1262\0", data)
         self.assertNotIn(b"SX1262", log_codes.IMAGE_CODE.findall(log_codes.loaded_bytes(data)))
         status, out, err = run("check", self.list, self.binary["coded"])
         self.assertEqual(status, 0, out + err)
-        self.assertIn(": 20 codes, 0 not in the list", out)
+        self.assertIn(": 23 codes, 0 not in the list", out)
 
     def test_long_text_is_not_in_the_coded_binary(self):
         data = log_codes.loaded_bytes(self.binary["coded"].read_bytes())

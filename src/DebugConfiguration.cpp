@@ -135,6 +135,7 @@ bool Syslog::vlogf(uint16_t pri, const char *appName, const char *fmt, va_list a
     int written = vsnprintf(message.get(), static_cast<size_t>(needed) + 1, fmt, args);
     if (written < 0)
         return false;
+    LOG_ONE_LINE(fmt, message.get());
 
     return this->_sendLog(pri, appName, message.get());
 }

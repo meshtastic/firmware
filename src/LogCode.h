@@ -51,6 +51,16 @@ constexpr size_t tagLength(const char *s)
     return 0;
 }
 
+/// A coded message holds no text of its own, so a line break before its end came from a value: 0x1E stands for it.
+inline void keepOnOneLine(const char *format, char *message)
+{
+    if (format[tagLength(format)] != '~')
+        return;
+    for (; *message; message++)
+        if (*message == '\n' && message[1])
+            *message = 0x1E;
+}
+
 /// Writes the coded form of fmt to out (when not null) and returns its size, terminator included.
 constexpr size_t encode(char level, const char *fmt, char *out)
 {

@@ -14,6 +14,10 @@
  *
  * The flags are read when a file includes DebugConfiguration.h, so each flag set has its own file, and
  * unflagged.cpp sets none.
+ *
+ * A coded message is also one line on every route: the handler sends 0x1E for a line break in a value, or a
+ * received text could start a line of its own. handler.cpp logs through the firmware's handler as this build
+ * compiled it, so those tests expect 0x1E with a log code flag set for the whole build, and no change without.
  */
 #undef MESHTASTIC_LOG_CODE_DEBUG
 #undef MESHTASTIC_LOG_CODE_INFO
@@ -206,6 +210,53 @@ void test_one_message_is_stored_once()
         TEST_ASSERT_EQUAL_PTR(logCapture.lines[0].format, line.format);
 }
 
+// "\036" is 0x1E. The expected text is the first with the flags set for the build, the second without.
+#define ON_DEVICE(coded, plain) (logRoutesAreCoded() ? (coded) : (plain))
+
+void test_line_breaks_in_a_coded_message_become_0x1e()
+{
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("~x \"a\036b\"\n", "~x \"a\nb\"\n"), printedByConsole("~x \"%s\"\n", "a\nb").c_str());
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("~x \"a\036b\036\036c\" 1\n", "~x \"a\nb\n\nc\" 1\n"),
+                             printedByConsole("~x \"%s\" %d\n", "a\nb\n\nc", 1).c_str());
+    // A value ending in a break, also with nothing but the line's end after it.
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("~x \"a\036\"\n", "~x \"a\n\"\n"), printedByConsole("~x \"%s\"\n", "a\n").c_str());
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("~x \036\n", "~x \n\n"), printedByConsole("~x %c\n", '\n').c_str());
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("[TM] ~x \"a\036b\"\n", "[TM] ~x \"a\nb\"\n"),
+                             printedByConsole("[TM] ~x \"%s\"\n", "a\nb").c_str());
+}
+
+void test_a_forged_log_line_in_a_value_cannot_start_a_line()
+{
+    const char *forged = "hi\nINFO  | ??:??:?? 1 ~fake";
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("~x \"hi\036INFO  | ??:??:?? 1 ~fake\"\n", "~x \"hi\nINFO  | ??:??:?? 1 ~fake\"\n"),
+                             printedByConsole("~x \"%s\"\n", forged).c_str());
+}
+
+void test_a_message_cut_to_the_buffer_keeps_its_line_end()
+{
+    std::string value;
+    for (int i = 0; i < 100; i++)
+        value += "abcdefg\n"; // longer than the 512 bytes of the portduino buffer
+    const std::string out = printedByConsole("~x \"%s\"\n", value.c_str());
+
+    TEST_ASSERT_EQUAL_size_t(511, out.size());
+    TEST_ASSERT_EQUAL_INT('\n', out.back());
+    TEST_ASSERT_EQUAL(ON_DEVICE(true, false), out.find('\n') == out.size() - 1);
+}
+
+void test_an_uncoded_message_keeps_its_line_breaks()
+{
+    TEST_ASSERT_EQUAL_STRING("plain a\nb\n", printedByConsole("plain %s\n", "a\nb").c_str());
+    // Run-time text starting with "~" is a value, not a code.
+    TEST_ASSERT_EQUAL_STRING("~a\nb\n", printedByConsole("%s\n", "~a\nb").c_str());
+    TEST_ASSERT_EQUAL_STRING("plain a\nb", sentAsRecord("plain %s\n", "a\nb").c_str());
+}
+
+void test_serial_api_record_of_a_coded_message_is_one_line()
+{
+    TEST_ASSERT_EQUAL_STRING(ON_DEVICE("~x \"a\036b\036\"", "~x \"a\nb\n\""), sentAsRecord("~x \"%s\"\n", "a\nb\n").c_str());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -228,6 +279,11 @@ void setup()
     RUN_TEST(test_literal_from_a_macro_is_coded);
     RUN_TEST(test_log_text_keeps_one_message);
     RUN_TEST(test_one_message_is_stored_once);
+    RUN_TEST(test_line_breaks_in_a_coded_message_become_0x1e);
+    RUN_TEST(test_a_forged_log_line_in_a_value_cannot_start_a_line);
+    RUN_TEST(test_a_message_cut_to_the_buffer_keeps_its_line_end);
+    RUN_TEST(test_an_uncoded_message_keeps_its_line_breaks);
+    RUN_TEST(test_serial_api_record_of_a_coded_message_is_one_line);
     exit(UNITY_END());
 }
 
