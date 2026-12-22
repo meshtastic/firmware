@@ -471,6 +471,20 @@ def load_boot_logo(source, target, env):
         # Copy the logo to the `data/boot` directory
         env.Execute(f"cp {source_path} {dest_path}")
 
+# A build with coded log levels writes the list that decodes its logs, and fails if two messages share a code.
+def list_log_codes(source, target, env):
+    script = join(env["PROJECT_DIR"], "bin", "log_codes.py")
+    elf = str(target[0])
+    out = env.subst("$BUILD_DIR/${PROGNAME}.log-codes.csv")
+    for args in (["list", elf, "-o", out], ["check", out, elf]):
+        if subprocess.call([env.subst("$PYTHONEXE"), script] + args):
+            return 1
+    return 0
+
+defines = [d if isinstance(d, (tuple, list)) else (d, 1) for d in env.get("CPPDEFINES", [])]
+if any(str(name).startswith("MESHTASTIC_LOG_CODE_") and str(value) != "0" for name, value in defines):
+    env.AddPostAction("$BUILD_DIR/${PROGNAME}${PROGSUFFIX}", list_log_codes)
+
 # Load the boot logo on TFT builds
 if ("HAS_TFT", 1) in env.get("CPPDEFINES", []):
     env.AddPreAction(f"$BUILD_DIR/{lfsbin}", load_boot_logo)
