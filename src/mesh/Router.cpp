@@ -483,7 +483,7 @@ void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_E
     if (err == meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY)
         LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
     else
-        LOG_INFO("PKI packet from 0x%08x does not decrypt with the key we hold, send NO_CHANNEL", p->from);
+        LOG_INFO("Undecodable packet from 0x%08x, send NO_CHANNEL", p->from);
     sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p));
 }
 
@@ -954,17 +954,21 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
         // told.
         if (wantsUnknownPublicKeyAnswer(p))
             return RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY;
-        // A key we hold that does not decrypt is stale on one side. No retransmission decodes either, so the sender is
+        // No retransmission decodes either - a stale key, or a channel frame that does not read - so the sender is
         // told instead of retrying until it gives up.
-        if (wantsStaleKeyAnswer(p))
+        if (wantsNoChannelAnswer(p))
             return RoutingAuthVerdict::NAK_NO_CHANNEL;
         LOG_WARN("Decryptable packet failed decoding, drop");
         return RoutingAuthVerdict::REJECT;
     }
 
-    // Only an explicit unknown-channel result remains eligible for opaque relay.
-    if (state == DecodeState::DECODE_OPAQUE)
+    // A frame on a channel we do not hold, addressed to us and asking for an answer, is told so; relaying it
+    // onward cannot deliver it. Anything else unknown-channel remains eligible for opaque relay.
+    if (state == DecodeState::DECODE_OPAQUE) {
+        if (wantsNoChannelAnswer(p))
+            return RoutingAuthVerdict::NAK_NO_CHANNEL;
         return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
+    }
     storeRoutingAuthCache(wire, authCandidate);
     return RoutingAuthVerdict::ACCEPT;
 }
@@ -1317,14 +1321,20 @@ bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p)
     return !(owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed);
 }
 
-bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
+bool wantsNoChannelAnswer(const meshtastic_MeshPacket *p)
 {
+    if (!p->want_ack || !isToUs(p) || isFromUs(p) || p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        return false; // nobody is waiting for the answer
+    // The same licensed screening as wantsUnknownPublicKeyAnswer(): a licensed node does not serve a
+    // sender it knows to be unlicensed.
+    if (owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed)
+        return false;
 #if !(MESHTASTIC_EXCLUDE_PKI)
     // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale.
-    return p->want_ack && !owner.is_licensed && isPkiToUs(p) && holdKeyForDecrypt(p->from);
-#else
-    return false;
+    if (owner.is_licensed && isPkiToUs(p))
+        return false;
 #endif
+    return true;
 }
 
 #if !(MESHTASTIC_EXCLUDE_PKI)

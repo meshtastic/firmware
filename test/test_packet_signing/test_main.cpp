@@ -2429,7 +2429,7 @@ void test_C26_a_sender_whose_key_is_in_the_warm_store_is_answered_no_channel(voi
 }
 #endif
 
-// C27: Router::passesRoutingAuthGate() and wantsStaleKeyAnswer() in src/mesh/Router.cpp. A node that is factory reset
+// C27: Router::passesRoutingAuthGate() and wantsNoChannelAnswer() in src/mesh/Router.cpp. A node that is factory reset
 // or reflashed gets a new key pair, and a peer that still holds its old public key cannot decrypt its PKI DMs. 2.7
 // answered such a want_ack DM with NO_CHANNEL, which stopped the sender's retransmissions and told its user the
 // message could not be read. Since the gate began dropping undecodable frames ahead of ReliableRouter::sniffReceived()
@@ -2667,6 +2667,101 @@ void test_C31_signature_mismatch_on_a_zero_hash_channel_is_not_uplinked_as_pki(v
     runPipelineIngress(wire);
     TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the mismatch is still relayed over LoRa");
     TEST_ASSERT_EQUAL_MESSAGE(0, pipelineMqtt->queueSize(), "a signature mismatch must not be uplinked as a PKI DM");
+}
+
+// C32: the channel half of #12633. A want_ack unicast on a channel hash we do not hold is opaque to us, and
+// relayOpaquePacket() refuses a frame addressed to us, so since the gate began deciding ahead of
+// ReliableRouter::sniffReceived() (#10967) it was dropped in silence and the sender retransmitted until it gave
+// up. 2.7 answered NO_CHANNEL. The answer is restored, once per sender and id (C25), and the frame itself is
+// still not relayed, delivered or remembered. A frame that asked for no ack stays silent, and the same frame
+// addressed elsewhere stays relay-only (C6).
+void test_C32_unknown_channel_dm_is_answered_with_no_channel(void)
+{
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE;
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3200032;
+    dm.channel = 0xFE; // a channel hash we do not hold (C6)
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    dm.encrypted.size = 16;
+    memset(dm.encrypted.bytes, 0xA5, dm.encrypted.size);
+
+    meshtastic_MeshPacket verdictCopy = dm;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL),
+                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRouting->lastAckNak.to);
+    TEST_ASSERT_EQUAL_HEX32(dm.id, pipelineRouting->lastAckNak.idFrom);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_NULL(pipelineService->getForPhone());
+    TEST_ASSERT_FALSE(pipelineRouter->historyContains(&dm));
+
+    runPipelineIngress(dm); // the sender's retransmission, or a copy from another relay
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "one answer per sender and id");
+
+    meshtastic_MeshPacket unacked = dm;
+    unacked.id += 2;
+    unacked.want_ack = false;
+    verdictCopy = unacked;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::OPAQUE_RELAY_ONLY),
+                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    runPipelineIngress(unacked);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "nobody is waiting for an answer");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "opaque packet addressed to us must not be relayed");
+}
+
+// C33: the other channel half of #12633. The hash matches a channel we hold but the frame does not decode - a
+// foreign PSK colliding with our hash, or a sender on a stale channel key. That is DECODE_FAILURE, not opaque,
+// and addressed to us it was rejected in silence since #10967. A want_ack frame is answered NO_CHANNEL once;
+// without want_ack it stays silent. The same frame to broadcast stays relay-only (C17), because a colliding
+// foreign broadcast is indistinguishable from tampering and may be ours to carry.
+void test_C33_undecodable_channel_dm_is_answered_with_no_channel(void)
+{
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE;
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3300033;
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    const int16_t hash = channels.setActiveByIndex(0);
+    TEST_ASSERT_GREATER_OR_EQUAL_MESSAGE(0, hash, "no usable primary channel");
+    dm.channel = (uint8_t)hash; // collides with our channel 0, but the ciphertext below is not ours (C17)
+    dm.encrypted.size = 16;
+    memset(dm.encrypted.bytes, 0xA5, dm.encrypted.size);
+
+    meshtastic_MeshPacket verdictCopy = dm;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::NAK_NO_CHANNEL),
+                      static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NO_CHANNEL, pipelineRouting->lastAckNak.error);
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRouting->lastAckNak.to);
+    TEST_ASSERT_EQUAL_HEX32(dm.id, pipelineRouting->lastAckNak.idFrom);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_NULL(pipelineService->getForPhone());
+    TEST_ASSERT_FALSE(pipelineRouter->historyContains(&dm));
+
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "one answer per sender and id");
+
+    meshtastic_MeshPacket unacked = dm;
+    unacked.id += 2;
+    unacked.want_ack = false;
+    verdictCopy = unacked;
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&verdictCopy)));
+    runPipelineIngress(unacked);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouting->ackCalls, "nobody is waiting for an answer");
 }
 
 // C5: the packet survives (C4) but the identity claim inside it must not land - the pubkey guard
@@ -3293,6 +3388,8 @@ void setup()
     RUN_TEST(test_C29_signature_failing_our_key_to_or_from_us_is_rejected);
     RUN_TEST(test_C30_only_key_dependent_signature_failures_relay_opaquely);
     RUN_TEST(test_C31_signature_mismatch_on_a_zero_hash_channel_is_not_uplinked_as_pki);
+    RUN_TEST(test_C32_unknown_channel_dm_is_answered_with_no_channel);
+    RUN_TEST(test_C33_undecodable_channel_dm_is_answered_with_no_channel);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

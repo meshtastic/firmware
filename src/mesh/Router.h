@@ -419,9 +419,9 @@ bool isPkiFromUnknownKey(const meshtastic_MeshPacket *p);
 /** Such a frame that asked for an answer and whose sender we may answer: answered with PKI_UNKNOWN_PUBKEY. */
 bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p);
 
-/** The same frame from a sender whose key we do hold, asking for an answer: one side's key is stale. Answered with
- * NO_CHANNEL. */
-bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p);
+/** An undecodable encrypted unicast to us asking for an answer - a stale key, a channel we do not hold, or a
+ * channel frame that does not read. Answered with NO_CHANNEL. */
+bool wantsNoChannelAnswer(const meshtastic_MeshPacket *p);
 
 extern Router *router;
 
