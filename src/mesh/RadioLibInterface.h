@@ -564,6 +564,14 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      *  there the next readout would start with the dropped frame's bytes. */
     virtual void discardUnreadRxFrame() {}
 
+    /** False when the chip's RX FIFO holds fewer than len bytes, which readData() would pad out with filler and pass as a
+     *  clean frame. Asked just before readData(); a chip without a FIFO, or one that cannot tell, answers true. */
+    virtual bool rxFifoHoldsFrame(size_t len)
+    {
+        (void)len;
+        return true;
+    }
+
     /// RadioLib returns its negative RADIOLIB_ERR_* codes through the same unsigned microsecond count it
     /// returns durations in, so an error reads as 4294967ms of airtime for one packet and takes the node
     /// off the air until it reboots (#11935). The codes are int16_t, so they wrap to the top of the
