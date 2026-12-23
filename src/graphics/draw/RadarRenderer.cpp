@@ -2,7 +2,7 @@
 #if HAS_SCREEN
 #include "MeshService.h"
 #include "NodeDB.h"
-#include "RadarLabelLayout.h"
+#include "RadarFullLayout.h"
 #include "RadarRenderer.h"
 #include "UIRenderer.h"
 #include "gps/GeoCoord.h"

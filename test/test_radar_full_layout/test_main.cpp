@@ -1,7 +1,7 @@
-// graphics::placeLabel (RadarLabelLayout.h): radar-only labels stay on screen and never overlap when nodes cluster.
+// graphics::placeLabel (RadarFullLayout.h): radar-only labels stay on screen and never overlap when nodes cluster.
 #include "Arduino.h"
 #include "TestUtil.h"
-#include "graphics/draw/RadarLabelLayout.h"
+#include "graphics/draw/RadarFullLayout.h"
 #include <unity.h>
 #include <vector>
 
