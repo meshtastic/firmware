@@ -200,8 +200,10 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     virtual void perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *) {}
 
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
     /** Called by send() with each encrypted frame we transmit, so a retransmitting router can record its wire form. */
     virtual void noteWireForm(const meshtastic_MeshPacket *) {}
+#endif
 
     /**
      * Determine if hop_limit should be decremented for a relay operation.
@@ -243,12 +245,6 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /// Swap p's decoded payload for an already encoded frame, so send() transmits those bytes instead of re-encoding.
     static void useEncodedPayload(meshtastic_MeshPacket *p, const pb_byte_t *bytes, pb_size_t size, uint8_t channel,
                                   bool pkiEncrypted);
-
-    /**
-     * The decoded Data and channel index the auth gate authenticated for p, copied from the cache
-     * when it still matches p. False on a miss (the MQTT task can replace the slot).
-     */
-    bool authenticatedDataFor(const meshtastic_MeshPacket &p, meshtastic_Data &data, uint8_t &channelIndex);
 
     /// The received frame set by ReceivedFrameScope, or nullptr outside one.
     const meshtastic_MeshPacket *receivedFrame = nullptr;

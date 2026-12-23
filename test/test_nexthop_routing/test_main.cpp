@@ -394,7 +394,7 @@ class ReliableRouterTestShim : public ReliableRouter
     {
         PendingPacket *entry = findPendingPacket(from, id);
         TEST_ASSERT_NOT_NULL(entry);
-        return entry->wire.size();
+        return entry->wireSize;
     }
 
     void implicitAckForTest(const meshtastic_MeshPacket *p) { perhapsAckOurRelayedPacket(p); }

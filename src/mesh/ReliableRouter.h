@@ -41,11 +41,13 @@ class ReliableRouter : public NextHopRouter
     virtual void perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *p) override;
 
   private:
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
     /**
-     * Does the copy the auth gate decoded carry the same message as the frame noteWireForm() recorded?
+     * Does the overheard copy decode to the same message as the frame noteWireForm() recorded?
      * On a match, channelIndex is the local channel index the recorded frame decoded on.
      */
     bool sameContentAsRecorded(const PendingPacket &old, const meshtastic_MeshPacket &p, uint8_t &channelIndex);
+#endif
 
     /**
      * Should this packet be ACKed with a want_ack for reliable delivery?
