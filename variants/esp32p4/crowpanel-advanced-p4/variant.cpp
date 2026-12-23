@@ -1,15 +1,72 @@
 #include "variant.h"
 #include "Arduino.h"
 #include "Wire.h"
+#include <driver/i2c_master.h>
 #include <esp32-hal-periman.h>
+
+#ifdef HAS_STC8_BATTERY
+namespace
+{
+i2c_master_bus_handle_t stc8BusHandle = nullptr;
+i2c_master_dev_handle_t stc8DevHandle = nullptr;
+
+bool ensureStc8I2c()
+{
+    if (stc8DevHandle != nullptr) {
+        return true;
+    }
+
+    if (i2c_master_get_bus_handle(I2C_NUM_0, &stc8BusHandle) != ESP_OK) {
+        i2c_master_bus_config_t busConfig = {};
+        busConfig.i2c_port = I2C_NUM_0;
+        busConfig.sda_io_num = static_cast<gpio_num_t>(I2C_SDA);
+        busConfig.scl_io_num = static_cast<gpio_num_t>(I2C_SCL);
+        busConfig.clk_source = I2C_CLK_SRC_DEFAULT;
+        busConfig.glitch_ignore_cnt = 7;
+        busConfig.flags.enable_internal_pullup = true;
+        if (i2c_new_master_bus(&busConfig, &stc8BusHandle) != ESP_OK) {
+            stc8BusHandle = nullptr;
+            return false;
+        }
+    }
+
+    i2c_device_config_t devConfig = {};
+    devConfig.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    devConfig.device_address = STC8_I2C_SLAVE_DEV_ADDR;
+    devConfig.scl_speed_hz = 400000;
+    if (i2c_master_bus_add_device(stc8BusHandle, &devConfig, &stc8DevHandle) != ESP_OK) {
+        stc8DevHandle = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool stc8ReadWrite(const uint8_t *writeData, size_t writeSize, uint8_t *readData, size_t readSize)
+{
+    if (!ensureStc8I2c()) {
+        return false;
+    }
+
+    esp_err_t err = i2c_master_transmit_receive(stc8DevHandle, writeData, writeSize, readData, readSize, 100);
+    if (err == ESP_OK) {
+        return true;
+    }
+
+    i2c_master_bus_reset(stc8BusHandle);
+    err = i2c_master_transmit_receive(stc8DevHandle, writeData, writeSize, readData, readSize, 100);
+    return err == ESP_OK;
+}
+} // namespace
+#endif
 
 #ifdef CROWPANEL_ADV_P4_50
 void stc8_gpio_set_level(int gpio, unsigned char level)
 {
-    Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
-    Wire.write(STC8_REG_ADDR_SET_GPIO + gpio);
-    Wire.write(level);
-    Wire.endTransmission();
+    if (!ensureStc8I2c()) {
+        return;
+    }
+    uint8_t payload[2] = {static_cast<uint8_t>(STC8_REG_ADDR_SET_GPIO + gpio), level};
+    i2c_master_transmit(stc8DevHandle, payload, sizeof(payload), 100);
 }
 #endif
 
@@ -19,23 +76,12 @@ bool stc8_battery_info_get(Stc8BatteryInfo *info)
     if (!info)
         return false;
 
-    // Probe presence with a standard STOP transaction before using repeated-start
-    Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
-    if (Wire.endTransmission(true) != 0) {
-        return false;
-    }
-
     uint8_t raw[11];
     for (size_t i = 0; i < 11; i++) {
-        Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
-        Wire.write(STC8_REG_ADDR_BATTERY + i);
-        if (Wire.endTransmission(false) != 0 || Wire.requestFrom((int)STC8_I2C_SLAVE_DEV_ADDR, 1) != 1) {
-            // Reset nonStop/bus state if repeated-start fails mid-transfer
-            Wire.beginTransmission(STC8_I2C_SLAVE_DEV_ADDR);
-            Wire.endTransmission(true);
+        uint8_t reg = STC8_REG_ADDR_BATTERY + i;
+        if (!stc8ReadWrite(&reg, 1, &raw[i], 1)) {
             return false;
         }
-        raw[i] = Wire.read();
     }
     info->adc_voltage = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
     info->bat_voltage = (uint32_t)raw[4] | ((uint32_t)raw[5] << 8) | ((uint32_t)raw[6] << 16) | ((uint32_t)raw[7] << 24);
