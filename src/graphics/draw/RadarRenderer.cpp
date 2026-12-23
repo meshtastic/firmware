@@ -314,6 +314,10 @@ static void drawNodeLabels(OLEDDisplay *display, const uint8_t *font, const std:
     for (size_t i = 0; i < nodes.size(); i++) {
         char name[10] = "";
         nodeLabel(name, sizeof(name), nodes[i]);
+        for (char *c = name; *c; c++) {
+            if (*c == '\n' || *c == '\r')
+                *c = ' ';
+        }
         const int w = display->getStringWidth(name);
         const int px = (markers[i].x0 + markers[i].x1) / 2;
         const int py = (markers[i].y0 + markers[i].y1) / 2;
@@ -546,6 +550,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // smallest available font, right-aligned flush inside the SE arc point.
     // All 3 rings labelled; the outer ring number echoes the header scale.
     // -----------------------------------------------------------------------
+    std::vector<LabelBox> takenBoxes = {{radarCX, radarCY, radarCX + 1, radarCY + 1}};
     if (currentResolution == ScreenResolution::High) {
         display->setFont(FONT_SMALL_LOCAL);
         display->setTextAlignment(TEXT_ALIGN_CENTER);
@@ -559,6 +564,8 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
             const int lx = radarCX + (int)(ringR * sinf(oppNBrg));
             const int ly = radarCY - (int)(ringR * cosf(oppNBrg)) - kRingFontH;
             display->drawString(lx, ly, ringLabel);
+            const int halfW = display->getStringWidth(ringLabel) / 2 + 1;
+            takenBoxes.push_back({lx - halfW, ly, lx + halfW, ly + kRingFontH});
         }
     }
 
@@ -567,7 +574,6 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // Top edge of the N glyph just touches ring 3 from inside; on compact
     // panels a tiny N sits midway between the two rings.
     // -----------------------------------------------------------------------
-    LabelBox northBox = {0, 0, 0, 0};
     {
         const float northBrg = -headingRad;
         const uint8_t *nFont = compact ? FONT_TINY : shortPanel ? FONT_SMALL_LOCAL : FONT_SMALL;
@@ -579,7 +585,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
         display->setTextAlignment(TEXT_ALIGN_CENTER);
         display->drawString(nx, ny - nHalfH, "N");
         const int nHalfW = display->getStringWidth("N") / 2 + 1;
-        northBox = {nx - nHalfW, ny - nHalfH, nx + nHalfW, ny + nHalfH};
+        takenBoxes.push_back({nx - nHalfW, ny - nHalfH, nx + nHalfW, ny + nHalfH});
     }
 
     // Own-node marker: single pixel at centre.
@@ -607,7 +613,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
 
     if (labelsOnly) {
         drawNodeLabels(display, FONT_SMALL_LOCAL, markerBoxes, plottedNodes, {x, y + headerH, x + sw, y + sh - listFooterH},
-                       {northBox});
+                       takenBoxes);
         graphics::drawCommonFooter(display, x, y, false);
         return;
     }

@@ -64,6 +64,14 @@ void test_stays_inside_bounds_near_an_edge(void)
     TEST_ASSERT_TRUE(out.x0 >= 0 && out.y0 >= 0 && out.x1 <= 200 && out.y1 <= 200);
 }
 
+void test_respects_a_one_pixel_box(void)
+{
+    const std::vector<LabelBox> taken = {{100, 100, 101, 101}};
+    LabelBox out;
+    TEST_ASSERT_TRUE(placeLabel(95, 100, kR, kW, kH, kScreen, taken, out));
+    TEST_ASSERT_FALSE(graphics::boxesOverlap(out, taken[0]));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -74,6 +82,7 @@ void setup()
     RUN_TEST(test_never_overlaps_a_taken_box);
     RUN_TEST(test_drops_label_when_boxed_in);
     RUN_TEST(test_stays_inside_bounds_near_an_edge);
+    RUN_TEST(test_respects_a_one_pixel_box);
     exit(UNITY_END());
 }
 
