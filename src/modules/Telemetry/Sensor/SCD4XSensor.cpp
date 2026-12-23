@@ -19,7 +19,12 @@ namespace
 // or anything unidentified it is idle and needs the full init.
 bool sensorStayedPowered()
 {
-#if defined(ARCH_NRF52)
+// A board that switches a peripheral rail off before sleeping may power the sensor from it, which the reset reason
+// can't tell, so it always gets the full init.
+// TODO: untested on such a board (e.g. a RAK4631 with the sensor on the switched 3V3 rail)
+#if defined(PIN_3V3_EN) || defined(PIN_POWER_EN) || defined(VEXT_ENABLE)
+    return false;
+#elif defined(ARCH_NRF52)
     return readResetReason() & (POWER_RESETREAS_OFF_Msk | POWER_RESETREAS_SREQ_Msk);
 #elif defined(ARCH_ESP32)
     return esp_reset_reason() == ESP_RST_DEEPSLEEP || esp_reset_reason() == ESP_RST_SW;
