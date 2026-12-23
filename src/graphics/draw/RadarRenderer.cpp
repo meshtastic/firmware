@@ -301,6 +301,12 @@ static void plotNode(OLEDDisplay *display, int cx, int cy, int radius, float bea
     drawMarker(display, px, py, markerIdx);
 }
 
+/** True for markers drawn with the 2x2 pen, whose ink sits half a pixel below their centre. */
+static bool penMarker(uint8_t sym)
+{
+    return thickMarkers() && sym != 0 && sym != 3 && sym != 8;
+}
+
 /** Short name beside each marker, closest first; a label with no free spot is dropped, its marker stays. */
 static void drawNodeLabels(OLEDDisplay *display, const uint8_t *font, const std::vector<LabelBox> &markers,
                            const std::vector<const meshtastic_NodeInfoLite *> &nodes, const LabelBox &bounds,
@@ -327,7 +333,7 @@ static void drawNodeLabels(OLEDDisplay *display, const uint8_t *font, const std:
         display->setColor(BLACK);
         display->fillRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
         display->setColor(WHITE);
-        display->drawString(box.x0, box.y0 - 1, name);
+        display->drawString(box.x0, box.y0 - 1 + (penMarker((uint8_t)i) ? 1 : 0), name);
         taken.push_back(box);
     }
 }
