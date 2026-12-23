@@ -619,6 +619,14 @@ void portduinoSetup()
         }
     }
 
+    // The Virtual panel has no hardware, so display and touch settings left in the config must not claim any.
+    if (portduino_config.displayPanel == virtual_screen) {
+        for (auto *pin : portduino_config.all_pins)
+            if (pin->config_section == "Display" || pin->config_section == "Touchscreen")
+                pin->enabled = false;
+        portduino_config.touchscreenModule = no_touchscreen;
+    }
+
 #ifndef ARCH_PORTDUINO_WASM
     if (!wisblockResolve() && !configCheck)
         exit(EXIT_FAILURE);

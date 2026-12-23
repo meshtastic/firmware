@@ -39,6 +39,7 @@ bool displayOnSpi()
     case x11:
     case fb:
     case hub75:
+    case virtual_screen:
         return false;
     default:
         return true;
