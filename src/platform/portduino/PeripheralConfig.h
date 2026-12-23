@@ -29,6 +29,7 @@ void peripheralsRead(const YAML::Node &config);
 std::vector<pinMapping *> peripheralPins();
 std::vector<std::string> peripheralProblems();
 
+bool displayOnSpi();
 bool peripheralConfigured(const std::string &section);
 std::string peripheralSpidev(const std::string &section);
 int peripheralInt(const std::string &section, const std::string &key, int fallback);

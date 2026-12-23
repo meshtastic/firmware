@@ -36,7 +36,9 @@ On macOS or Windows (WSL), use Docker:
 ENV=native-baseui-nrf52
 docker build -t meshtastic-native-test -f Dockerfile.test .
 docker run -it --name virtual-display -p 4403:4403 -v "$PWD:/src:ro" meshtastic-native-test bash -c "
-  mkdir -p /tmp/fw && cp -a /src/. /tmp/fw && cd /tmp/fw &&
+  mkdir -p /tmp/fw && cd /tmp/fw &&
+  find . -mindepth 1 -maxdepth 1 ! -name .pio -exec rm -rf {} + &&
+  tar -C /src --exclude=./.pio -c . | tar -x &&
   pio run -e $ENV &&
   .pio/build/$ENV/meshtasticd -c variants/native/portduino/virtual-display.yaml"
 ```

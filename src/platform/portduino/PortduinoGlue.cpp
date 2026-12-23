@@ -481,6 +481,17 @@ std::string cleanupNameForAutoconf(std::string name)
     return name;
 }
 
+// The Virtual panel has no hardware, so display and touch settings left in the config must not claim any.
+static void releaseVirtualPanelHardware()
+{
+    if (portduino_config.displayPanel != virtual_screen)
+        return;
+    for (auto *pin : portduino_config.all_pins)
+        if (pin->config_section == "Display" || pin->config_section == "Touchscreen")
+            pin->enabled = false;
+    portduino_config.touchscreenModule = no_touchscreen;
+}
+
 /** apps run under portduino can optionally define a portduinoSetup() to
  * use portduino specific init code (such as gpioBind) to setup portduino on their host machine,
  * before running 'arduino' code.
@@ -619,13 +630,7 @@ void portduinoSetup()
         }
     }
 
-    // The Virtual panel has no hardware, so display and touch settings left in the config must not claim any.
-    if (portduino_config.displayPanel == virtual_screen) {
-        for (auto *pin : portduino_config.all_pins)
-            if (pin->config_section == "Display" || pin->config_section == "Touchscreen")
-                pin->enabled = false;
-        portduino_config.touchscreenModule = no_touchscreen;
-    }
+    releaseVirtualPanelHardware();
 
 #ifndef ARCH_PORTDUINO_WASM
     if (!wisblockResolve() && !configCheck)
@@ -885,6 +890,7 @@ void portduinoSetup()
 
             if (loadConfig((portduino_config.available_directory + product_config).c_str())) {
                 std::cout << "autoconf: Using " << product_config << " as config file for " << autoconf_product << std::endl;
+                releaseVirtualPanelHardware(); // the product file can set display pins too
             } else {
                 std::cerr << "autoconf: Unable to use " << product_config << " as config file for " << autoconf_product
                           << std::endl;
