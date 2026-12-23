@@ -11,6 +11,9 @@
 // applyRegulator() in the same file must send SetRegMode from STBY_RC, the only mode the LR2021 takes it in, and read
 // the verdict itself so a refusal cannot fail the next command: a Mesh-Tracker X1 failed init() that way and booted
 // with no radio interface.
+//
+// Leaving RX with standby must empty the RX FIFO: it appends, so what a cut-off frame left there is read out
+// as the start of the next frame, which then fails to decode.
 
 #include "RecordingHal.h"
 #include "TestUtil.h"
@@ -63,6 +66,7 @@ class TestLr2021Interface : public LR2021Interface
     using LR20x0Interface<LR2021>::applyRegulator;
     using LR20x0Interface<LR2021>::isChannelActive;
     using LR20x0Interface<LR2021>::launchTransmit;
+    using LR20x0Interface<LR2021>::startReceive;
 
     // The plain chip command: setStandbyXOSC() would also latch XOSC standby into the suite's shared driver.
     int16_t chipStandby(uint8_t mode) { return lora.standby(mode); }
@@ -199,6 +203,33 @@ static void test_lr20x0_applyRegulator_keeps_a_refused_SetRegMode_to_itself()
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.setCrc());
 }
 
+// Re-arming a running RX clears the FIFO between the standby that stops it and the SetRx that restarts it.
+static void test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    iface.startReceive();
+    hal.transactions.clear();
+    iface.startReceive();
+
+    const auto lastIndexOf = [&hal](uint16_t opcode) {
+        const std::vector<uint8_t> op = op16(opcode);
+        int last = -1;
+        for (size_t i = 0; i < hal.transactions.size(); i++) {
+            const auto &t = hal.transactions[i];
+            if (t.size() >= 2 && t[0] == op[0] && t[1] == op[1])
+                last = (int)i;
+        }
+        return last;
+    };
+    const int standby = lastIndexOf(RADIOLIB_LR2021_CMD_SET_STANDBY);
+    const int clear = lastIndexOf(RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO);
+    const int setRx = lastIndexOf(RADIOLIB_LR2021_CMD_SET_RX);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT_MESSAGE(0, standby, "no standby before the re-arm");
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(standby, clear, "RX FIFO not cleared after the standby");
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(clear, setRx, "RX FIFO cleared after RX was re-armed");
+}
+
 static void runLr20x0InterfaceTests()
 {
     RUN_TEST(test_lr20x0_isChannelActive_starts_a_cad_the_chip_accepts);
@@ -208,4 +239,5 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_isChannelActive_reports_a_refused_cad_free);
     RUN_TEST(test_lr20x0_applyRegulator_sends_SetRegMode_from_standby_rc);
     RUN_TEST(test_lr20x0_applyRegulator_keeps_a_refused_SetRegMode_to_itself);
+    RUN_TEST(test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo);
 }
