@@ -98,10 +98,13 @@ extern MemGet memGet;
 #endif
 // Every route a formatted log message takes uses these, to keep a coded one on one line and end it with the version,
 // which names the list that reads it. The version is added here, not stored in each message.
+#ifndef LOG_CODE_VERSION
+#define LOG_CODE_VERSION optstr(APP_VERSION) // the build adds "@owner/repo" when not meshtastic/firmware
+#endif
 #ifdef LOG_CODED
 #define LOG_ONE_LINE(format, message) logcode::keepOnOneLine(format, message)
-#define LOG_ADD_VERSION(format, message, size, length) logcode::addVersion(format, message, size, length, optstr(APP_VERSION))
-#define LOG_VERSION_ROOM (sizeof(" ~v") + strlen(optstr(APP_VERSION)))
+#define LOG_ADD_VERSION(format, message, size, length) logcode::addVersion(format, message, size, length, LOG_CODE_VERSION)
+#define LOG_VERSION_ROOM (sizeof(" ~v") + strlen(LOG_CODE_VERSION))
 #else
 #define LOG_ONE_LINE(format, message) ((void)0)
 #define LOG_ADD_VERSION(format, message, size, length) ((void)(length))

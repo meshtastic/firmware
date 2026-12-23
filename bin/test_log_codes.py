@@ -721,7 +721,25 @@ class VersionTest(unittest.TestCase):
             self.assertEqual(log_codes.IMAGE_CODE.findall(tail.encode() + b"\0"), [], tail)
             self.assertEqual(log_codes.LINE_VERSION.search("x" + tail).group(2), version)
             name = f"firmware-heltec-v3-{version}.log-codes.csv"
-            self.assertEqual(log_codes.FILE_VERSION.findall(name)[-1], version)
+            self.assertEqual([m.group(0) for m in log_codes.FILE_VERSION.finditer(name)][-1], version)
+
+    def test_a_fork_names_its_repository(self):
+        path = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "n %d"))
+        line = HEADER + coded("I", "n %d", " 5")
+        log = f"{line} ~v{self.OLD}@NomDeTom/MeshtasticFirmware\n"
+        self.assertEqual(self.decode(log, path), f"{HEADER}n 5\n")
+        for tail in ("@x/y.z", "@a-b/c_d", ""):
+            self.assertEqual(log_codes.LINE_VERSION.search(f"x ~v{self.OLD}{tail}").group(2), self.OLD)
+            self.assertIsNone(log_codes.CODE.search(f" ~v{self.OLD}{tail}"))
+
+    def test_a_build_without_its_own_list_uses_the_lists_of_its_release(self):
+        released = self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", self.FIRST))
+        newer = self.list_of(f"firmware-a-{self.NEW}.log-codes.csv", ("I", self.SECOND))
+        line = f"{HEADER}{coded('I', self.FIRST)}"
+        fork = "2.8.4.deadbee"
+        log = f"{line} ~v{fork}@someone/firmware\n{line} ~v{fork}@someone/firmware\n"
+        note = f" [log_codes: no list for version {fork} of someone/firmware, using the lists for 2.8.4]"
+        self.assertEqual(self.decode(log, newer, released), f"{HEADER}{self.FIRST}{note}\n{HEADER}{self.FIRST}\n")
 
     def test_the_version_picks_the_list(self):
         self.assertEqual(log_codes.code_of("I", self.FIRST), log_codes.code_of("I", self.SECOND))

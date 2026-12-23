@@ -14,9 +14,11 @@ coded message is always one line: the device sends 0x1E for a line break inside 
 turns it back. A message whose text value is not closed on its line was cut: it is called incomplete.
 
 The device ends each coded line with " ~v<version>", or " ~V<version>" if the message lost text to a
-buffer: that one is left as it is, as incomplete. decode takes the version off and reads the line with the
-list whose file name holds it, and no other: a code missing there is noted and left. A LIST is a .csv file
-or a folder of them. A version that none of them names is noted once, and the lists given are used.
+buffer: that one is left as it is, as incomplete. A build from another repository than meshtastic/firmware
+adds "@owner/repo" to it. decode takes the version off and reads the line with the list whose file name
+holds it, and no other: a code missing there is noted and left. A LIST is a .csv file or a folder of them.
+For a version that none of them names, such as a fork's own build, the lists of the same release ("2.8.4")
+are used, else all the lists given, and that is noted once.
 """
 
 import argparse
@@ -26,6 +28,7 @@ import re
 import shutil
 import struct
 import sys
+from collections import ChainMap
 from pathlib import Path
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
@@ -62,10 +65,12 @@ PREFIX = re.compile(
 # What the device sends for a line break inside a value, so that a coded message stays one line.
 BREAK = "\x1e"
 # A version as bin/readprops.py makes it: "2.8.4.1555946", or "2.8.4" without git. "-d" would mark a dirty tree.
-VERSION = r"\d+\.\d+\.\d+(?:\.[0-9a-f]{7,40})?(?:-d)?"
+VERSION = r"(\d+\.\d+\.\d+)(?:\.[0-9a-f]{7,40})?(?:-d)?"
+REPO = r"[\w.-]+/[\w.-]+"
 # What src/LogCode.h ends a coded line with, "V" for a message that was cut. Only the last on a line counts:
 # a value may hold such text.
-LINE_VERSION = re.compile(rf" ~([vV])({VERSION})$")
+# Groups: the mark, the version, its release, and the repository a fork adds.
+LINE_VERSION = re.compile(rf" ~([vV])({VERSION})(?:@({REPO}))?$")
 FILE_VERSION = re.compile(rf"(?<![\d.]){VERSION}")
 LEVEL_LETTERS = {"DEBUG": "D", "INFO ": "I", "WARN ": "W", "ERROR": "E"}
 SPECIAL = r"[-+]?(?:inf|INF|nan|NAN)"
@@ -143,7 +148,7 @@ def read_lists(paths):
             found = read_list(file)
             for code, row in found.items():
                 rows.setdefault(code, row)
-            named = FILE_VERSION.findall(file.name)
+            named = [match.group(0) for match in FILE_VERSION.finditer(file.name)]
             if named:
                 merged = versions.setdefault(named[-1], {})
                 for row in found.values():
@@ -455,16 +460,23 @@ def decode_line(line, rows, versions=None, noted=None):
         return line
     note = ""
     if version and versions is not None:
-        name = version.group(2)
+        name, release = version.group(2), version.group(3)
+        where = f"{name} of {version.group(4)}" if version.group(4) else name
+        same = [rows_of for named, rows_of in versions.items() if FILE_VERSION.match(named).group(1) == release]
         if name in versions:
             # Another version may use the code for another message, so its lists are no help.
             rows = versions[name]
             if start.group(1) not in rows:
-                return f"{body}{colour} [log_codes: not in the lists for version {name}]{ending}"
-        elif noted is None or name not in noted:
-            note = f" [log_codes: no list for version {name}, using the lists given]"
-            if noted is not None:
-                noted.add(name)
+                return f"{body}{colour} [log_codes: not in the lists for version {where}]{ending}"
+        else:
+            if same:
+                # A build of the same release, such as a fork's with a pin moved, most likely shares its messages.
+                rows = ChainMap(*same)
+            if noted is None or name not in noted:
+                used = f"the lists for {release}" if same else "the lists given"
+                note = f" [log_codes: no list for version {where}, using {used}]"
+                if noted is not None:
+                    noted.add(name)
     unchanged = f"{body}{colour}{note}{ending}"
     code, row = message_of(text, rows)
     if not code:

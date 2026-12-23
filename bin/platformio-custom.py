@@ -362,6 +362,12 @@ try:
 except subprocess.CalledProcessError:
     repo_owner = "unknown"
 
+# What a coded log line ends with: the version, and the repository if it is not meshtastic/firmware.
+log_code_version = verObj["long"]
+log_code_repo = re.sub(r"^.*[:@]", "", repo_owner)  # an ssh remote's "git@github.com:" goes
+if re.fullmatch(r"[\w.-]+/[\w.-]+", log_code_repo) and log_code_repo.lower() != "meshtastic/firmware":
+    log_code_version += "@" + log_code_repo
+
 jsonLoc = env["PROJECT_DIR"] + "/userPrefs.jsonc"
 with open(jsonLoc) as f:
     jsonStr = re.sub("//.*","", f.read(), flags=re.MULTILINE)
@@ -420,6 +426,11 @@ flags = [
         "-DAPP_REPO=" + repo_owner,
         "-DBUILD_EPOCH=" + str(build_epoch),
     ] + pref_flags
+
+defines = [d if isinstance(d, (tuple, list)) else (d, 1) for d in env.get("CPPDEFINES", [])]
+log_codes_on = any(str(name).startswith("MESHTASTIC_LOG_CODE_") and str(value) != "0" for name, value in defines)
+if log_codes_on:
+    flags.append("-DLOG_CODE_VERSION=" + env.StringifyMacro(log_code_version))
 
 print("Using flags:")
 for flag in flags:
@@ -481,8 +492,7 @@ def list_log_codes(source, target, env):
         env.get("CPPDEFINES", []),
     )
 
-defines = [d if isinstance(d, (tuple, list)) else (d, 1) for d in env.get("CPPDEFINES", [])]
-if any(str(name).startswith("MESHTASTIC_LOG_CODE_") and str(value) != "0" for name, value in defines):
+if log_codes_on:
     env.AddPostAction("$BUILD_DIR/${PROGNAME}${PROGSUFFIX}", list_log_codes)
 
 # Load the boot logo on TFT builds

@@ -118,7 +118,7 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
 #ifdef LOG_CODED
     if (versioned) {
         Print::write(cut ? " ~V" : " ~v", 3);
-        Print::write(optstr(APP_VERSION), strlen(optstr(APP_VERSION)));
+        Print::write(LOG_CODE_VERSION, strlen(LOG_CODE_VERSION));
         Print::write("\n", 1);
     }
 #endif
