@@ -7,8 +7,27 @@
 #include "SCD4XSensor.h"
 #include "SPILock.h"
 #include "SafeFile.h"
+#ifdef ARCH_ESP32
+#include <esp_system.h>
+#endif
 
 #define SCD4X_NO_ERROR 0
+
+namespace
+{
+// The last reset left the sensor powered (deep sleep wake, software reset): it may still be measuring. After a power-on
+// or anything unidentified it is idle and needs the full init.
+bool sensorStayedPowered()
+{
+#if defined(ARCH_NRF52)
+    return readResetReason() & (POWER_RESETREAS_OFF_Msk | POWER_RESETREAS_SREQ_Msk);
+#elif defined(ARCH_ESP32)
+    return esp_reset_reason() == ESP_RST_DEEPSLEEP || esp_reset_reason() == ESP_RST_SW;
+#else
+    return false;
+#endif
+}
+} // namespace
 
 SCD4XSensor::SCD4XSensor() : TelemetrySensor(meshtastic_TelemetrySensorType_SCD4X, "SCD4X") {}
 
@@ -127,8 +146,14 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (error != SCD4X_NO_ERROR || !dataReady) {
         LOG_ERROR("SCD4X: Data is not ready");
+        // The kept measurement was not running after all: start it the full way, again on the next read if this fails
+        if (keptAtInit && stopMeasurement() && startMeasurement()) {
+            keptAtInit = false;
+            co2MeasureStarted = millis();
+        }
         return false;
     }
+    keptAtInit = false;
 
     error = scd4x.readMeasurement(co2, temperature, humidity);
 
@@ -198,16 +223,18 @@ bool SCD4XSensor::keepRunningMeasurement()
 {
     // Still measuring from before a reboot or deep sleep: keep it, so its readings carry on without a restart and the
     // ~35 s wait for the first one. Only commands allowed in idle and periodic mode (datasheet 3.5): new data means it is
-    // measuring, and is read now since a read empties it. An idle sensor also answers with no data, so that gets a full init
+    // measuring, and is read now since a read empties it. No data is common while measuring (often the next reading is
+    // still due), but an idle sensor answers the same, so that is kept only if the sensor stayed powered
     bool dataReady = false;
-    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR || !dataReady)
+    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR || (!dataReady && !sensorStayedPowered()))
         return false;
-    if (scd4x.readMeasurement(initCo2, initTemperature, initHumidity) == SCD4X_NO_ERROR && initCo2 > 0) {
+    if (dataReady && scd4x.readMeasurement(initCo2, initTemperature, initHumidity) == SCD4X_NO_ERROR && initCo2 > 0) {
         hasInitReading = true;
         initReadingAt = millis();
     }
     LOG_INFO("%s: kept measuring", sensorName);
     state = SCD4X_MEASUREMENT;
+    keptAtInit = !dataReady;                        // no data yet: unconfirmed until a read gets some
     co2MeasureStarted = millis() - SCD4X_WARMUP_MS; // already past its first reading
     return true;
 }
