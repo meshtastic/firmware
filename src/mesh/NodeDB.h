@@ -785,7 +785,7 @@ class NodeDB
     /// Stamp (or re-stamp) a node's RAM arrival record; used instead of writing a non-epoch into
     /// last_heard whenever the wall clock is untrusted.
     void recordHeardWhileClockUntrusted(NodeNum num, uint32_t heardAtUptimeSecs);
-    /// Drop the node's RAM arrival stamp once a trusted epoch supersedes it.
+    /// Drop the node's RAM arrival stamp: a trusted epoch supersedes it, or the node was removed.
     void forgetHeardAt(NodeNum num);
 
     /// addFromContact's anti-eviction stamp: a real epoch when the clock is trusted, otherwise a

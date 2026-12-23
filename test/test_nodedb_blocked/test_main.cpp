@@ -269,6 +269,43 @@ static void test_sinceLastSeen_usesUptimeStampWhileClockUntrusted(void)
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, sinceLastSeen(db->getMeshNode(heard)));
 }
 
+// A removed node takes its uptime stamp with it. Left behind, the stamp would age the node from the
+// removed arrival when a contact or a new packet stores that number again.
+static void test_removeNodeByNum_forgetsUptimeStamp(void)
+{
+    constexpr NodeNum removed = 0x70000011;
+    db->seedSelf();
+    db->push(removed, 0, false, false, /*withUser=*/true, /*withKey=*/true);
+    db->stampUntrusted(removed, Time::getUptimeSecs());
+
+    db->removeNodeByNum(removed);
+    db->push(removed, getTime() - 3600, false, false, /*withUser=*/true, /*withKey=*/true);
+
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(3600, sinceLastSeen(db->getMeshNode(removed)));
+}
+
+// A database reset does the same for every node it clears, while a favourite it keeps is still aged
+// from its stamp.
+static void test_resetNodes_forgetsUptimeStampsOfClearedNodes(void)
+{
+    constexpr NodeNum cleared = 0x70000012;
+    constexpr NodeNum favorite = 0x70000013;
+    db->seedSelf();
+    db->push(cleared, 0, false, false, /*withUser=*/true, /*withKey=*/true);
+    db->push(favorite, getTime() - 3600, /*favorite=*/true, false, /*withUser=*/true, /*withKey=*/true);
+    db->stampUntrusted(cleared, Time::getUptimeSecs());
+    db->stampUntrusted(favorite, Time::getUptimeSecs());
+
+    uint32_t stamp;
+    db->resetNodes(/*keepFavorites=*/true);
+    TEST_ASSERT_FALSE(db->getHeardAtUptimeSecs(cleared, stamp));
+    TEST_ASSERT_NOT_NULL(db->getMeshNode(favorite));
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(1, sinceLastSeen(db->getMeshNode(favorite)));
+
+    db->resetNodes(/*keepFavorites=*/false);
+    TEST_ASSERT_FALSE(db->getHeardAtUptimeSecs(favorite, stamp));
+}
+
 // Ignored handling: an ignored node survives eviction (like a favourite), and is
 // never purged by cleanupMeshDB even with no user info (a block set by bare ID).
 static void test_ignored_survivesEvictionAndCleanup(void)
@@ -458,6 +495,8 @@ NDB_TEST_ENTRY void setup()
     RUN_TEST(test_eviction_preservesFavorite);
     RUN_TEST(test_eviction_prefersCurrentBootStampOverPost2038Epoch);
     RUN_TEST(test_sinceLastSeen_usesUptimeStampWhileClockUntrusted);
+    RUN_TEST(test_removeNodeByNum_forgetsUptimeStamp);
+    RUN_TEST(test_resetNodes_forgetsUptimeStampsOfClearedNodes);
     RUN_TEST(test_ignored_survivesEvictionAndCleanup);
     RUN_TEST(test_protectedCap_refusesBeyondLimit);
     RUN_TEST(test_removeNodeByNum_absentNodeOnFullDb);

@@ -2047,6 +2047,10 @@ void NodeDB::resetNodes(bool keepFavorites)
         std::fill(nodeDatabase.nodes.begin() + 1, nodeDatabase.nodes.end(), meshtastic_NodeInfoLite());
     }
     (void)ourNum;
+    // A stamp outliving its node would age whatever is next stored under that number.
+    for (auto &h : heardAt)
+        if (!keepFavorites || !getMeshNode(h.num))
+            h = {};
 #if WARM_NODE_COUNT > 0
     warmStore.clear(); // warm entries are never favorites; a DB reset clears them too
 #endif
@@ -2083,6 +2087,7 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
     // Drop the node's satellite stores and warm-tier copy regardless of which tier it lived in, so
     // an explicit removal fully forgets it.
     eraseNodeSatellites(nodeNum);
+    forgetHeardAt(nodeNum);
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
