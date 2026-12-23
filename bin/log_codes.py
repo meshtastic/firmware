@@ -604,13 +604,18 @@ def post_link(elf, out, lib_compile_flag="", defines=()):
         report_rows(rows)
         if not check_image(elf, data, rows):  # before writing: a failed build keeps the last good list
             raise LogCodeError("codes missing from the list, or none found")
-        write_list(rows, out)
+        if rows:  # an empty list would only hide that there is none
+            write_list(rows, out)
     except (LogCodeError, OSError) as error:
         print(f"log_codes: {error}", file=sys.stderr)
         return 1
     if not rows and not muted:
         # Not a failure: a compiler older than C++20 builds every level as text, as documented.
-        print("log_codes: warning: nothing in this image is coded; codes need C++20", file=sys.stderr)
+        print(
+            f"log_codes: warning: nothing in {elf} is coded, so there is no list; "
+            "codes need C++20, and the file read must hold the program's symbols",
+            file=sys.stderr,
+        )
     return 0
 
 

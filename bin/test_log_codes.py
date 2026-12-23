@@ -155,6 +155,15 @@ def hook_calls():
     return {n.func.id for n in ast.walk(function) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 
 
+def hook_target():
+    """What bin/platformio-custom.py runs that function after, or None if nothing registers it."""
+    tree = ast.parse((ROOT / "bin" / "platformio-custom.py").read_text())
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        if ast.unparse(call.func) == "env.AddPostAction" and ast.unparse(call.args[1]) == "list_log_codes":
+            return ast.literal_eval(call.args[0])
+    return None
+
+
 def image_of(*messages, codes=None):
     """Bytes standing for an ELF: a symbol name per message, and the coded strings the image would hold."""
     data = b""
@@ -621,6 +630,7 @@ class ListTest(unittest.TestCase):
 
     def test_the_build_lists_and_checks_in_one_step(self):
         self.assertEqual(hook_calls() & {"post_link", "str"}, {"post_link", "str"})
+        self.assertEqual(hook_target(), "$BUILD_DIR/${PROGNAME}${PROGSUFFIX}")
         status, err = self.post_link(image_of(("I", "one"), ("W", "two %d")))
         self.assertEqual(status, 0, err)
         self.assertEqual(len(log_codes.read_list(self.dir / "out.csv")), 2)
@@ -645,7 +655,8 @@ class ListTest(unittest.TestCase):
     def test_a_compiler_that_cannot_code_gets_a_warning_not_a_failure(self):
         status, err = self.post_link(b"an image built as text")
         self.assertEqual(status, 0, err)
-        self.assertIn("warning: nothing in this image is coded", err)
+        self.assertRegex(err, r"warning: nothing in .*firmware\.elf is coded")
+        self.assertFalse((self.dir / "out.csv").exists(), "an empty list must not be written")
         for defines in ([("DEBUG_MUTE", 1)], ["DEBUG_MUTE"]):
             status, err = self.post_link(b"a muted image", defines=defines)
             self.assertEqual(status, 0, err)

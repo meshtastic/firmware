@@ -212,6 +212,11 @@ jobs:
         timeout-minutes: 5
         run: ./bin/test-config-check.sh .pio/build/coverage/meshtasticd
 
+      - name: Log code tool tests
+        # The C++ macros and the Python decoder must work out the same code for a message. This compiles both sides'
+        # test messages with g++, so it needs C++20 but no firmware build.
+        run: python3 bin/test_log_codes.py
+
       - name: Shared-state checker self-test
         # Fixtures that write nothing / exactly what they declare / something undeclared /
         # a declared write they never make, asserting CLEAN / CLEAN / DIRTY / MISSING. A
