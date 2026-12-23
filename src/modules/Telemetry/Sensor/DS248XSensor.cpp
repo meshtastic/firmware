@@ -54,6 +54,11 @@ void DS248XSensor::printROM(const uint8_t *rom)
              rom[5], rom[6], rom[7]);
 }
 
+bool DS248XSensor::searchROM(uint8_t *rom)
+{
+    return resetAndSearchOneWire(ds248x, rom);
+}
+
 bool DS248XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 {
     _address = dev->address.address;
@@ -93,7 +98,7 @@ bool DS248XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
                     // Scratch buffer: a failed pass must not erase a ROM found on an earlier one
                     uint8_t foundROM[8]{};
-                    if (ds248x.OneWireSearch(foundROM)) {
+                    if (searchROM(foundROM)) {
                         memcpy(ds2482800Data.ds248xData[channel].rom, foundROM, sizeof(foundROM));
                         LOG_INFO("%s: One-wire rom detected on channel %u (%u/%u)", sensorName, channel, retry, numRetries);
                         printROM(ds2482800Data.ds248xData[channel].rom);
@@ -136,7 +141,7 @@ bool DS248XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
             // TODO - This will detect a ROM and will always read the same throughout runtime for the DS2484
             // If someone connects more than one one-wire temperature sensor, currently it will
             // only read the first one (we only have one temperature to report)
-            if (!ds248x.OneWireSearch(ds248xData.rom)) {
+            if (!searchROM(ds248xData.rom)) {
                 LOG_WARN("%s: no one-wire rom detected (%u/%u)", sensorName, retry, numRetries);
                 initError = true;
             } else {

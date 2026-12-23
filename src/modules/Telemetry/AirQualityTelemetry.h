@@ -89,6 +89,8 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
                                                                  meshtastic_AdminMessage *response) override;
     void i2cScanFinished(ScanI2C *i2cScanner);
 
+    meshtastic_MeshPacket *lastMeasurementPacket; // protected for test probes
+
   private:
     /// Stop for good, and stop counting in the shared deep sleep
     int32_t disableTelemetry()
@@ -122,7 +124,6 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     /// Power-saving SENSOR: tell a connected client the node is about to sleep
     /// The configured cadence, then with the read interval autofit to the mesh packet
     /// Recompute fitReadMs from the newest stored readings
-    meshtastic_MeshPacket *lastMeasurementPacket;
 
     // Readings on the read cadence; the mesh publishes these rather than reading again. Never null
     // once openHistory() has run.

@@ -65,6 +65,8 @@ class PowerTelemetryModule : private concurrency::OSThread,
     bool getPowerTelemetry(meshtastic_Telemetry *m);
     virtual meshtastic_MeshPacket *allocReply() override;
 
+    meshtastic_MeshPacket *lastMeasurementPacket; // protected for test probes
+
   private:
     friend class ScheduledTelemetryModule<PowerTelemetryModule, meshtastic_PowerMetrics>;
     static constexpr const char *TAG = "Power";
@@ -88,7 +90,6 @@ class PowerTelemetryModule : private concurrency::OSThread,
         return disable();
     }
 
-    meshtastic_MeshPacket *lastMeasurementPacket;
 };
 
 #endif

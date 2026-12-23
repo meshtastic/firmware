@@ -6,6 +6,10 @@
 // mark an unverified key as manually verified and persist it.
 // Regression guarded: processSecurityNumber() accepting a hash mismatch, and a stale session that
 // never returns to IDLE.
+// Also: the final code reaching the clients. Comparing it is what catches a substituted key, and a node
+// driven from an app has no screen to show it on, only the KeyVerificationFinal notification. The
+// initiator's notification lost its code when the final prompt moved to the BaseUI menu, and
+// verification_characters, the field the web client displays, was never filled on either side.
 #include "MeshTypes.h" // before TestUtil.h
 #include "TestUtil.h"
 #include <cstring>
@@ -258,6 +262,46 @@ void test_handshake_right_number_marks_both_sides_verified(void)
     TEST_ASSERT_TRUE(verified(NODE_A));
 }
 
+void test_handshake_final_code_reaches_both_clients(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = exchangeToNumberPicker(number);
+
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    serviceMock->notes.clear();
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL(1, testRouter->packets.size());
+    meshtastic_MeshPacket m3 = testRouter->packets.back();
+    m3.from = NODE_A;
+    m3.to = NODE_B;
+
+    switchTo(NODE_B, ownerB);
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+
+    const meshtastic_ClientNotification *initiator = nullptr, *responder = nullptr;
+    for (const auto &n : serviceMock->notes) {
+        if (n.which_payload_variant != meshtastic_ClientNotification_key_verification_final_tag)
+            continue;
+        if (n.payload_variant.key_verification_final.isSender)
+            initiator = &n;
+        else
+            responder = &n;
+    }
+    TEST_ASSERT_NOT_NULL_MESSAGE(initiator, "the initiator's client must get the final prompt");
+    TEST_ASSERT_NOT_NULL_MESSAGE(responder, "the responder's client must get the final prompt");
+
+    const char *initiatorCode = initiator->payload_variant.key_verification_final.verification_characters;
+    const char *responderCode = responder->payload_variant.key_verification_final.verification_characters;
+    TEST_ASSERT_EQUAL_MESSAGE(9, strlen(initiatorCode), "the initiator's client must get the code to compare");
+    TEST_ASSERT_EQUAL_MESSAGE(9, strlen(responderCode), "the responder's client must get the code to compare");
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(initiatorCode, responderCode, "with the right keys, both sides show the same code");
+    // Clients that show the notification text, such as the Android app, read the code from there.
+    TEST_ASSERT_NOT_NULL(strstr(initiator->message, initiatorCode));
+    TEST_ASSERT_NOT_NULL(strstr(responder->message, responderCode));
+}
+
 void test_handshake_wrong_number_does_not_verify(void)
 {
     uint32_t number = 0;
@@ -270,6 +314,170 @@ void test_handshake_wrong_number_does_not_verify(void)
 
     TEST_ASSERT_TRUE(admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce));
     TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a wrong security number must never commit the key");
+}
+
+// commitVerifiedRemoteNode() marks only the key the security number was computed over. An initiator
+// that has no key for the responder compares the one carried in the reply, and a NodeInfo heard while
+// the user is still on the final prompt can fill the empty key slot with a different key. Marking
+// whatever key the slot then held let another channel member get their own key shown as verified
+// under the responder's node number. The bootstrap test is the control: with no interference it
+// commits exactly the compared key.
+//
+// Regression guarded: dropping the comparison against comparedKey fails the "replaced" test;
+// leaving the empty slot unfilled fails the control's key check.
+//
+// Runs a handshake from NODE_A to the user's final prompt and returns the nonce for DO_VERIFY. With
+// `bootstrap`, NODE_A holds no key for NODE_B and compares the one carried in the reply.
+uint64_t handshakeToFinalPrompt(bool bootstrap)
+{
+    if (bootstrap)
+        testNodeDB->getMeshNode(NODE_B)->public_key.size = 0;
+    uint32_t number = 0;
+    const uint64_t nonce = exchangeToNumberPicker(number);
+    switchTo(NODE_A, ownerA);
+    TEST_ASSERT_TRUE(admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number));
+    return nonce;
+}
+
+// Runs a bootstrap handshake to the user's DO_VERIFY. With `replaced`, a NodeInfo for NODE_B carrying
+// another key lands while the user decides.
+void bootstrapToVerify(bool replaced)
+{
+    uint8_t otherPub[32], otherPriv[32];
+    crypto->generateKeyPair(otherPub, otherPriv);
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    if (replaced) {
+        meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
+        peer->public_key.size = 32;
+        memcpy(peer->public_key.bytes, otherPub, 32);
+    }
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+}
+
+// Takes NODE_B out of the hot store the way eviction does, without removeNodeByNum().
+void dropHotRow(NodeNum n)
+{
+    for (size_t i = 0; i < testNodeDB->getNumMeshNodes(); i++) {
+        if (testNodeDB->meshNodes->at(i).num != n)
+            continue;
+        testNodeDB->meshNodes->at(i) = testNodeDB->meshNodes->at(testNodeDB->numMeshNodes - 1);
+        testNodeDB->meshNodes->at(--testNodeDB->numMeshNodes) = meshtastic_NodeInfoLite_init_zero;
+        return;
+    }
+    TEST_FAIL_MESSAGE("no hot row to drop");
+}
+
+void test_handshake_bootstrap_verifies_the_compared_key(void)
+{
+    bootstrapToVerify(false);
+    meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
+    TEST_ASSERT_TRUE(verified(NODE_B));
+    TEST_ASSERT_EQUAL(32, peer->public_key.size);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ownerB.public_key.bytes, peer->public_key.bytes, 32,
+                                     "the bootstrap must commit the compared key");
+}
+
+void test_handshake_does_not_verify_a_key_that_replaced_the_compared_one(void)
+{
+    bootstrapToVerify(true);
+    TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a key the numbers were not computed over was marked verified");
+}
+
+// A confirmation still open when its peer's row goes away must not bring the row back, verified.
+//
+// Removal: removeNodeByNum() ends the session through KeyVerificationModule::forgetNode(). Without that,
+// a bootstrap confirmation finds no row and its pending key, and recreates the node the user removed.
+// Regression guarded: dropping the forgetNode() call from removeNodeByNum().
+void test_handshake_confirmation_does_not_restore_a_removed_node(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    testNodeDB->removeNodeByNum(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_NULL_MESSAGE(testNodeDB->getMeshNode(NODE_B), "the removed node came back on confirmation");
+}
+
+// Any other loss of the row, here an eviction that kept nothing in the warm tier: a session that
+// compared a key from an existing row has no pending key, and commitVerifiedRemoteNode() creates a row
+// only from a pending key matching the compared one, as before the compared key was kept.
+// Regression guarded: creating the missing row from the compared key alone.
+void test_handshake_confirmation_does_not_recreate_a_vanished_row(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(false);
+    dropHotRow(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_NULL_MESSAGE(testNodeDB->getMeshNode(NODE_B), "a row that went away mid-session was recreated");
+}
+
+// The same for a full NodeDB reset, after which traffic re-admits the peer without a key. resetNodes()
+// ends the session, so the bootstrap's pending key cannot be put back into the successor row.
+// Regression guarded: dropping the forgetNode() call from resetNodes().
+void test_handshake_confirmation_does_not_restore_a_key_cleared_by_a_reset(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    testNodeDB->resetNodes();
+    testNodeDB->getOrCreateMeshNode(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a confirmation from before the reset verified the successor row");
+    TEST_ASSERT_EQUAL_MESSAGE(0, testNodeDB->getMeshNode(NODE_B)->public_key.size, "the cleared key was put back");
+}
+
+// A session that compared a key from an existing row, whose row was then evicted and re-admitted
+// without a key. Only a bootstrap session, holding the compared key as its pending key, may fill an
+// empty slot, as only the pending key could before.
+// Regression guarded: filling an empty slot from the compared key in any session.
+void test_handshake_confirmation_does_not_fill_a_row_that_lost_its_key(void)
+{
+    const uint64_t nonce = handshakeToFinalPrompt(false);
+    dropHotRow(NODE_B);
+    testNodeDB->getOrCreateMeshNode(NODE_B);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a re-admitted row was given the compared key and verified");
+    TEST_ASSERT_EQUAL_MESSAGE(0, testNodeDB->getMeshNode(NODE_B)->public_key.size,
+                              "the compared key was put into the re-admitted row");
+}
+
+// The row was demoted to the warm tier during the session, and the warm copy holds another key (one
+// written after the comparison, then evicted). Re-admission restores that key, and the comparison
+// against comparedKey must see it rather than the compared key written over it.
+// Regression guarded: recreating the row through commitRemoteKey(comparedKey), which restores the warm
+// row and overwrites its key before anything compares it.
+void test_handshake_does_not_verify_over_a_warm_row_with_another_key(void)
+{
+    uint8_t otherPub[32], otherPriv[32];
+    crypto->generateKeyPair(otherPub, otherPriv);
+    const uint64_t nonce = handshakeToFinalPrompt(true);
+    dropHotRow(NODE_B);
+    TEST_ASSERT_TRUE(testNodeDB->warmStore.absorb(NODE_B, 1, otherPub));
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    meshtastic_NodeInfoLite *peer = testNodeDB->getMeshNode(NODE_B);
+    if (peer) {
+        TEST_ASSERT_FALSE_MESSAGE(verified(NODE_B), "a key the numbers were not computed over was marked verified");
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(otherPub, peer->public_key.bytes, 32, "the warm row's key was overwritten");
+    }
+}
+
+// The device screen confirms through commitVerifiedRemoteNode() alone, without the DO_VERIFY path's
+// resetToIdle(). The session must still end there: a node left as currentRemoteNode would have its later
+// removal or a NodeDB reset restart the remote-session cooldown, refusing the next request.
+// Regression guarded: the commit setting IDLE without resetToIdle().
+void test_handshake_screen_confirmation_ends_the_session(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = exchangeToNumberPicker(number);
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL(1, testRouter->packets.size());
+    meshtastic_MeshPacket m3 = testRouter->packets.back();
+    m3.from = NODE_A;
+    m3.to = NODE_B;
+
+    switchTo(NODE_B, ownerB);
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+    moduleB->commitVerifiedRemoteNode();
+    TEST_ASSERT_TRUE(verified(NODE_A));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, moduleB->getCurrentRemoteNode(), "the confirmed session was left open");
 }
 
 void test_handshake_timeout_returns_to_idle(void)
@@ -291,7 +499,16 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_handshake_right_number_marks_both_sides_verified);
+    RUN_TEST(test_handshake_final_code_reaches_both_clients);
     RUN_TEST(test_handshake_wrong_number_does_not_verify);
+    RUN_TEST(test_handshake_bootstrap_verifies_the_compared_key);
+    RUN_TEST(test_handshake_does_not_verify_a_key_that_replaced_the_compared_one);
+    RUN_TEST(test_handshake_confirmation_does_not_restore_a_removed_node);
+    RUN_TEST(test_handshake_confirmation_does_not_recreate_a_vanished_row);
+    RUN_TEST(test_handshake_confirmation_does_not_restore_a_key_cleared_by_a_reset);
+    RUN_TEST(test_handshake_confirmation_does_not_fill_a_row_that_lost_its_key);
+    RUN_TEST(test_handshake_does_not_verify_over_a_warm_row_with_another_key);
+    RUN_TEST(test_handshake_screen_confirmation_ends_the_session);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());
 }
