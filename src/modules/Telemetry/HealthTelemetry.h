@@ -66,6 +66,8 @@ class HealthTelemetryModule : private concurrency::OSThread,
     bool getHealthTelemetry(meshtastic_Telemetry *m);
     virtual meshtastic_MeshPacket *allocReply() override;
 
+    meshtastic_MeshPacket *lastMeasurementPacket; // protected for test probes
+
   private:
     friend class ScheduledTelemetryModule<HealthTelemetryModule, meshtastic_HealthMetrics>;
     static constexpr const char *TAG = "Health";
@@ -89,7 +91,6 @@ class HealthTelemetryModule : private concurrency::OSThread,
         return disable();
     }
 
-    meshtastic_MeshPacket *lastMeasurementPacket;
 };
 
 #endif

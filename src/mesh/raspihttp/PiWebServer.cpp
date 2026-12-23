@@ -64,6 +64,7 @@ mail:   marchammermann@googlemail.com
 #include "airtime.h"
 #include "graphics/Screen.h"
 #include "main.h"
+#include "mesh/WebOrigin.h"
 #include "mesh/wifi/WiFiAPClient.h"
 #include "sleep.h"
 #include <openssl/bn.h>
@@ -80,7 +81,10 @@ mail:   marchammermann@googlemail.com
 #include <string>
 
 #include "PortduinoFS.h"
+#include "platform/portduino/MainLoopCalls.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include <memory>
+#include <vector>
 
 #define DEFAULT_REALM "default_realm"
 #define PREFIX ""
@@ -240,6 +244,36 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
     }
 }
 
+// Ulfius calls the handlers on its own threads; the PhoneAPI behind them runs on the main loop only.
+static MainLoopCalls *webCalls;
+static constexpr uint32_t WEB_CALL_TIMEOUT_MS = 5000;
+
+// Refuses a page from an origin this node does not allow, before any endpoint (the WebSocket upgrade included) runs.
+// user_data is the instance's scheme, so a page on http://<node> cannot drive the HTTPS API.
+static int callbackOriginGate(const struct _u_request *req, struct _u_response *res, void *user_data)
+{
+    const char *origin = u_map_get_case(req->map_header, "Origin");
+    const char *host = u_map_get_case(req->map_header, "Host");
+    // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
+    // IGNORE, not CONTINUE, leaves callback_position at 0, which callback_static_file needs to serve a file.
+    if (webHostAllowed(host) && webOriginAllowed(origin, host, strcmp(static_cast<const char *>(user_data), "https") == 0))
+        return U_CALLBACK_IGNORE;
+    LOG_WARN("Web: refused host %.64s origin %.64s", host ? host : "", origin ? origin : "");
+    ulfius_set_string_body_response(res, 403, "origin not allowed");
+    return U_CALLBACK_COMPLETE;
+}
+
+// Lets an allowed page from another origin read the response; callbackOriginGate has refused any other.
+static void setCorsHeaders(const struct _u_request *req, struct _u_response *res, const char *methods)
+{
+    const char *origin = u_map_get_case(req->map_header, "Origin");
+    if (origin && *origin) {
+        ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", origin);
+        ulfius_add_header_to_response(res, "Vary", "Origin");
+    }
+    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", methods);
+}
+
 /*
  * Adapt the radioapi to the Webservice handleAPIv1ToRadio
  * Trigger : WebGui(SAVE)->WebServcice->phoneApi
@@ -250,8 +284,7 @@ int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, vo
 
     ulfius_add_header_to_response(res, "Content-Type", "application/x-protobuf");
     ulfius_add_header_to_response(res, "Access-Control-Allow-Headers", "Content-Type");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", "*");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", "PUT, OPTIONS");
+    setCorsHeaders(req, res, "PUT, OPTIONS");
     ulfius_add_header_to_response(res, "X-Protobuf-Schema",
                                   "https://raw.githubusercontent.com/meshtastic/protobufs/master/meshtastic/mesh.proto");
 
@@ -260,21 +293,28 @@ int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, vo
         return U_CALLBACK_COMPLETE;
     }
 
-    byte buffer[MAX_TO_FROM_RADIO_SIZE];
     // ulfius allocates binary_body at exactly binary_body_length bytes (NULL for a body-less
     // PUT), and the framework accepts bodies larger than our buffer, so clamp both directions.
     size_t s = req->binary_body ? req->binary_body_length : 0;
-    if (s > sizeof(buffer))
-        s = sizeof(buffer);
-    if (s > 0)
-        memcpy(buffer, req->binary_body, s);
-
-    // FIXME* Problem with portdunio loosing mountpoint maybe because of running in a real sep. thread
-
-    portduinoVFS->mountpoint(configWeb.rootPath);
+    if (s > MAX_TO_FROM_RADIO_SIZE)
+        s = MAX_TO_FROM_RADIO_SIZE;
+    // A copy the main loop owns: the request is gone if the call times out.
+    const uint8_t *in = static_cast<const uint8_t *>(req->binary_body);
+    auto body = std::make_shared<std::vector<uint8_t>>(in, in + s);
+    auto *api = static_cast<HttpAPI *>(user_data);
 
     LOG_DEBUG("Received %d bytes from PUT request", s);
-    static_cast<HttpAPI *>(user_data)->handleToRadio(buffer, s);
+    const bool ran = webCalls->run(
+        [api, body] {
+            // FIXME* Problem with portdunio loosing mountpoint maybe because of running in a real sep. thread
+            portduinoVFS->mountpoint(configWeb.rootPath);
+            api->handleToRadio(body->data(), body->size());
+        },
+        WEB_CALL_TIMEOUT_MS);
+    if (!ran) {
+        ulfius_set_string_body_response(res, 503, "busy");
+        return U_CALLBACK_COMPLETE;
+    }
     LOG_DEBUG("end web->radio  ");
     return U_CALLBACK_COMPLETE;
 }
@@ -291,8 +331,7 @@ int handleAPIv1FromRadio(const struct _u_request *req, struct _u_response *res, 
 
     // Status code is 200 OK by default.
     ulfius_add_header_to_response(res, "Content-Type", "application/x-protobuf");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", "*");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", "GET");
+    setCorsHeaders(req, res, "GET");
     ulfius_add_header_to_response(res, "X-Protobuf-Schema",
                                   "https://raw.githubusercontent.com/meshtastic/protobufs/master/meshtastic/mesh.proto");
 
@@ -301,27 +340,38 @@ int handleAPIv1FromRadio(const struct _u_request *req, struct _u_response *res, 
         return U_CALLBACK_COMPLETE;
     }
 
-    uint8_t txBuf[MAX_STREAM_BUF_SIZE];
-    uint32_t len = 1;
-
-    if (valueAll == "true") {
-        while (len) {
-            len = static_cast<HttpAPI *>(user_data)->getFromRadio(txBuf);
-            ulfius_set_response_properties(res, U_OPT_STATUS, 200, U_OPT_BINARY_BODY, txBuf, len);
-            const char *tmpa = (const char *)txBuf;
-            ulfius_set_string_body_response(res, 200, tmpa);
-            // LOG_DEBUG("\n----webAPI response all:----");
-            // LOG_DEBUG(tmpa);
-            // LOG_DEBUG(".");
-        }
-        // Otherwise, just return one protobuf
+    // Filled on the main loop; owned here too, so a timed-out call cannot write to a dead frame.
+    struct FromRadio {
+        std::vector<uint8_t> buf = std::vector<uint8_t>(MAX_STREAM_BUF_SIZE + 1); // + 1: the "all" reply reads it as a string
+        uint32_t len = 0;
+    };
+    auto out = std::make_shared<FromRadio>();
+    auto *api = static_cast<HttpAPI *>(user_data);
+    const bool all = valueAll == "true";
+    const bool ran = webCalls->run(
+        [api, out, all] {
+            if (all) {
+                // Each reply overwrote the last, so only the final, empty one was ever sent.
+                uint32_t len = 1;
+                while (len)
+                    len = api->getFromRadio(out->buf.data());
+                out->len = len;
+            } else {
+                out->len = api->getFromRadio(out->buf.data());
+            }
+        },
+        WEB_CALL_TIMEOUT_MS);
+    if (!ran) {
+        ulfius_set_string_body_response(res, 503, "busy");
+        return U_CALLBACK_COMPLETE;
+    }
+    const char *tmpa = (const char *)out->buf.data();
+    if (all) {
+        ulfius_set_response_properties(res, U_OPT_STATUS, 200, U_OPT_BINARY_BODY, out->buf.data(), out->len);
+        ulfius_set_string_body_response(res, 200, tmpa);
     } else {
-        len = static_cast<HttpAPI *>(user_data)->getFromRadio(txBuf);
-        const char *tmpa = (const char *)txBuf;
-        ulfius_set_binary_body_response(res, 200, tmpa, len);
-        // LOG_DEBUG("\n----webAPI response:");
-        // LOG_DEBUG(tmpa);
-        // LOG_DEBUG(".");
+        // Otherwise, just return one protobuf
+        ulfius_set_binary_body_response(res, 200, tmpa, out->len);
     }
 
     // LOG_DEBUG("end radio->web", len);
@@ -540,7 +590,7 @@ PiWebServerThread::PiWebServerThread()
         configWeb.url_prefix = "";
         configWeb.rootPath = strdup(portduinoVFS->mountpoint());
 
-        addEndpoints(&instanceWeb);
+        addEndpoints(&instanceWeb, "https");
 
         // thats for serving without SSL
         // retssl = ulfius_start_framework(&instanceWeb);
@@ -564,7 +614,7 @@ PiWebServerThread::PiWebServerThread()
         plainBindAddress.sin_addr.s_addr = htonl(bindAll ? INADDR_ANY : INADDR_LOOPBACK);
         if (plainPort > 0 && ulfius_init_instance(&instanceWebPlain, plainPort, &plainBindAddress, DEFAULT_REALM) == U_OK) {
             plainInstanceReady = true;
-            addEndpoints(&instanceWebPlain);
+            addEndpoints(&instanceWebPlain, "http");
             if (ulfius_start_framework(&instanceWebPlain) == U_OK)
                 LOG_INFO("Web Server framework started without TLS on %s port: %i ", bindAll ? "all interfaces" : "loopback",
                          plainPort);
@@ -576,9 +626,11 @@ PiWebServerThread::PiWebServerThread()
     }
 }
 
-void PiWebServerThread::addEndpoints(struct _u_instance *instance)
+void PiWebServerThread::addEndpoints(struct _u_instance *instance, const char *scheme)
 {
-    u_map_put(instance->default_headers, "Access-Control-Allow-Origin", "*");
+    if (!webCalls)
+        webCalls = new MainLoopCalls(); // here, on the main thread, before ulfius starts calling handlers
+    ulfius_add_endpoint_by_val(instance, "*", NULL, "/*", 0, &callbackOriginGate, const_cast<char *>(scheme));
     // Maximum body size sent by the client is 1 Kb
     instance->max_post_body_size = 1024;
     ulfius_add_endpoint_by_val(instance, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);

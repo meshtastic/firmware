@@ -6,6 +6,7 @@
 #include "UptimeClock.h"
 #include "ethApiHandlers.h"
 #include "mesh/PhoneAPI.h"
+#include "mesh/WebOrigin.h"
 #include <Arduino.h>
 #include <vector>
 
@@ -41,6 +42,8 @@ struct Request {
     String path;
     String query; // raw "key=val&..." (without leading '?'), empty if none
     long contentLength = 0;
+    String origin; // empty when the client sent none, as non-browser clients do
+    String host;
 };
 
 // One keep-alive connection (see handleApiClient()); the response that reaches either bound says Connection: close.
@@ -110,23 +113,26 @@ static bool parseRequest(IStreamReadWrite &client, Request &req, uint32_t deadli
         req.query.remove(0);
     }
 
-    // Headers until blank line. Only Content-Length is interesting for now.
+    // Headers until blank line. Only Content-Length, Origin and Host are interesting.
     size_t hdrCount = 0;
     while (hdrCount++ < MAX_HEADER_LINES) {
         if (!readLine(client, line, deadlineMs))
             return false;
         if (line.length() == 0)
             return true; // end of headers
-        if (line.length() >= 16) {
-            // Case-insensitive prefix match for "Content-Length:"
-            String head = line.substring(0, 15);
-            head.toLowerCase();
-            if (head == "content-length:") {
-                String v = line.substring(15);
-                v.trim();
-                req.contentLength = v.toInt();
-            }
-        }
+        const int colon = line.indexOf(':');
+        if (colon <= 0)
+            continue;
+        String name = line.substring(0, colon);
+        name.toLowerCase();
+        String value = line.substring(colon + 1);
+        value.trim();
+        if (name == "content-length")
+            req.contentLength = value.toInt();
+        else if (name == "origin")
+            req.origin = value;
+        else if (name == "host")
+            req.host = value;
     }
     return false; // too many headers
 }
@@ -158,9 +164,14 @@ static void writeStatusLine(IStreamReadWrite &client, int status, const char *re
     client.print("\r\n");
 }
 
-static void writeCorsHeaders(IStreamReadWrite &client, const char *allowMethods)
+// Lets an allowed page from another origin read the response; handleApiClient() has refused any other.
+static void writeCorsHeaders(IStreamReadWrite &client, const Request &req, const char *allowMethods)
 {
-    client.print("Access-Control-Allow-Origin: *\r\n");
+    if (req.origin.length() > 0) {
+        client.print("Access-Control-Allow-Origin: ");
+        client.print(req.origin);
+        client.print("\r\nVary: Origin\r\n");
+    }
     client.print("Access-Control-Allow-Headers: Content-Type\r\n");
     client.print("Access-Control-Allow-Methods: ");
     client.print(allowMethods);
@@ -180,10 +191,10 @@ static bool writeConnectionHeader(IStreamReadWrite &client, Session &session)
     return keepAlive;
 }
 
-static bool sendPreflight(IStreamReadWrite &client, const char *allowMethods, Session &session)
+static bool sendPreflight(IStreamReadWrite &client, const Request &req, const char *allowMethods, Session &session)
 {
     writeStatusLine(client, 204, "No Content");
-    writeCorsHeaders(client, allowMethods);
+    writeCorsHeaders(client, req, allowMethods);
     client.print("Content-Length: 0\r\n");
     const bool keepAlive = writeConnectionHeader(client, session);
     client.flush();
@@ -194,7 +205,6 @@ static void sendError(IStreamReadWrite &client, int status, const char *reason, 
 {
     writeStatusLine(client, status, reason);
     client.print("Content-Type: text/plain; charset=utf-8\r\n");
-    client.print("Access-Control-Allow-Origin: *\r\n");
     client.print("Content-Length: ");
     client.print((unsigned)strlen(body));
     client.print("\r\n");
@@ -208,7 +218,7 @@ static void sendError(IStreamReadWrite &client, int status, const char *reason, 
 static bool handleFromRadio(IStreamReadWrite &client, const Request &req, Session &session)
 {
     if (req.method == "OPTIONS")
-        return sendPreflight(client, "GET, OPTIONS", session);
+        return sendPreflight(client, req, "GET, OPTIONS", session);
     if (req.method != "GET") {
         sendError(client, 405, "Method Not Allowed", "method must be GET or OPTIONS");
         return false;
@@ -238,7 +248,7 @@ static bool handleFromRadio(IStreamReadWrite &client, const Request &req, Sessio
 
     writeStatusLine(client, 200, "OK");
     client.print("Content-Type: application/x-protobuf\r\n");
-    writeCorsHeaders(client, "GET, OPTIONS");
+    writeCorsHeaders(client, req, "GET, OPTIONS");
     client.print("Content-Length: ");
     client.print((unsigned)body.size());
     client.print("\r\n");
@@ -255,7 +265,7 @@ static bool handleFromRadio(IStreamReadWrite &client, const Request &req, Sessio
 static bool handleToRadio(IStreamReadWrite &client, const Request &req, Session &session)
 {
     if (req.method == "OPTIONS")
-        return sendPreflight(client, "PUT, OPTIONS", session);
+        return sendPreflight(client, req, "PUT, OPTIONS", session);
     if (req.method != "PUT") {
         sendError(client, 405, "Method Not Allowed", "method must be PUT or OPTIONS");
         return false;
@@ -304,7 +314,7 @@ static bool handleToRadio(IStreamReadWrite &client, const Request &req, Session 
     // Echo the bytes back, matching mesh/http ESP32 semantics.
     writeStatusLine(client, 200, "OK");
     client.print("Content-Type: application/x-protobuf\r\n");
-    writeCorsHeaders(client, "PUT, OPTIONS");
+    writeCorsHeaders(client, req, "PUT, OPTIONS");
     client.print("Content-Length: ");
     client.print((unsigned)got);
     client.print("\r\n");
@@ -338,7 +348,12 @@ void handleApiClient(IStreamReadWrite &client)
                  req.query.c_str(), client.remoteIP().toString().c_str());
 
         bool keepAlive;
-        if (req.path == "/api/v1/fromradio") {
+        // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
+        if (!webHostAllowed(req.host.c_str()) || !webOriginAllowed(req.origin.c_str(), req.host.c_str())) {
+            LOG_WARN("ETH API: refused host %.64s origin %.64s", req.host.c_str(), req.origin.c_str());
+            sendError(client, 403, "Forbidden", "origin not allowed");
+            keepAlive = false;
+        } else if (req.path == "/api/v1/fromradio") {
             keepAlive = handleFromRadio(client, req, session);
         } else if (req.path == "/api/v1/toradio") {
             keepAlive = handleToRadio(client, req, session);

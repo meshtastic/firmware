@@ -14,6 +14,8 @@
  *     RadioInterface::checkConfigRegion(), which hands its failure type to validateConfigRegion().
  *     Clients key off the type to localize or act on a notification instead of matching its
  *     text, so a path that drops it sends UNSET and the client falls back to text matching.
+ *  8. delete_file_request refusing a path with a ".." component: the refusal must reach a
+ *     want_response client as BAD_REQUEST, or the generic fallback acks it as deleted.
  */
 
 #include "Channels.h"
@@ -29,6 +31,7 @@
 #include "mesh/Router.h"       // router global: allocErrorResponse() allocates the reply through it
 #include "modules/AdminModule.h"
 #include "modules/NodeInfoModule.h"
+#include "modules/StoreForwardModule.h"
 #include <ErriezCRC32.h> // crc32Buffer(), for the my_node_num == crc32(public_key) invariant
 #include <pb_decode.h>
 #include <pb_encode.h>
@@ -38,6 +41,8 @@
 
 #include "meshtastic/config.pb.h"
 #include "support/AdminModuleTestShim.h"
+
+extern meshtastic_Channel dummyChannel; // Channels.cpp: what getByIndex() returns for an out-of-range index
 
 // Every client notification the AdminModule emits flows through sendClientNotification();
 // capture each formatted message so the warning/coalescing tests can assert on the exact
@@ -375,6 +380,112 @@ static void test_clampLoadedLoraConfig_legacyDefaultPrimaryGetsThePresetSlot()
     TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
     TEST_ASSERT_EQUAL_UINT32(presetSlot,
                              RadioInterface::resolveFrequencySlot(config.lora, channelFile.channels[0].settings.name));
+}
+
+// Channels::ensurePrimary() restores a PRIMARY when the saved table has none. The boot-time clamp must call it
+// first: the clamp and the radio take the primary's name for the slot, and without a PRIMARY that is whatever
+// name slot 0 holds.
+static void test_clampLoadedLoraConfig_noPrimaryRestoresTheDefaultBeforeHashing()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    channelFile.channels[0].role = meshtastic_Channel_Role_DISABLED;
+    strncpy(channelFile.channels[0].settings.name, "A", sizeof(channelFile.channels[0].settings.name));
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    meshtastic_Config_LoRaConfig unset = config.lora;
+    const uint32_t presetSlot = RadioInterface::resolveFrequencySlot(unset, "");
+    config.lora.channel_num = 200; // more than US LongFast's 104 slots
+
+    nodeDB->clampLoadedLoraConfig();
+
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_EQUAL_UINT32(presetSlot,
+                             RadioInterface::resolveFrequencySlot(config.lora, channelFile.channels[0].settings.name));
+}
+
+// A SECONDARY at the stale primary slot is promoted with its own key, not replaced by the default:
+// replacing it would silently move the node to the public default channel.
+static void test_onConfigChanged_noPrimaryPromotesTheSecondaryWithItsKey()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(ch.settings.name, "private", sizeof(ch.settings.name));
+    ch.settings.psk.size = 16;
+    memset(ch.settings.psk.bytes, 0x5A, ch.settings.psk.size);
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_EQUAL_STRING("private", ch.settings.name);
+    TEST_ASSERT_EQUAL(16, ch.settings.psk.size);
+    TEST_ASSERT_EQUAL_HEX8(0x5A, ch.settings.psk.bytes[0]);
+}
+
+// A SECONDARY with no settings must get the default, not be promoted: fixupChannel() disables a settings-less
+// slot, so promoting it would leave the table with no PRIMARY again.
+static void test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    ch.has_settings = false;
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_TRUE(ch.has_settings);
+    TEST_ASSERT_EQUAL(1, ch.settings.psk.size); // the default PSK index
+}
+
+// On a fresh install the boot-time clamp runs before initDefaults() fills the channel table. Restoring or fixing
+// up slot 0 of the empty table writes getByIndex()'s shared dummy channel instead; with the default key in it,
+// every out-of-range channel index resolves to a key, and setCrypto() reads hashes[] past its end
+// (test_packet_signing's test_C13 caught this under AddressSanitizer).
+static void test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone()
+{
+    dummyChannel = meshtastic_Channel_init_zero;
+    dummyChannel.index = -1;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+
+    nodeDB->clampLoadedLoraConfig();
+
+    TEST_ASSERT_EQUAL(0, channelFile.channels_count);
+    TEST_ASSERT_FALSE(dummyChannel.has_settings);
+    TEST_ASSERT_EQUAL(0, dummyChannel.settings.psk.size);
+    TEST_ASSERT_LESS_THAN(0, channels.getKey(MAX_NUM_CHANNELS).length);
+}
+
+// The default channel restored in place of a disabled slot is not an AEAD channel. A use_aead left on that slot
+// would put 0xAE into its hash, so default-channel peers would no longer match it.
+static void test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_DISABLED;
+    ch.settings.use_aead = true;
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_FALSE(ch.settings.use_aead);
+    TEST_ASSERT_FALSE(channels.isAEADEnabled(0));
 }
 
 static void test_clampConfigLora_customBwTooWideClampedToDefaultBw()
@@ -986,6 +1097,29 @@ static void test_handleSetHamMode_acceptedRequestAcksSuccess()
     testAdmin->drainReply();
 }
 
+// On meshtasticd FSCom is the host filesystem, so delete_file_request refuses a ".." component. With no
+// reply queued that refusal fell through to the generic ACK, and the client was told Routing_Error_NONE.
+static void test_deleteFileRequest_unsafePathRepliesBadRequest()
+{
+    hamMockRouter = new HamModeMockRouter(); // allocErrorResponse() goes through the router
+    router = hamMockRouter;
+
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_delete_file_request_tag;
+    strncpy(m.delete_file_request, "../outside", sizeof(m.delete_file_request) - 1);
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = 0;
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.want_response = true;
+    testAdmin->handleReceivedProtobuf(mp, &m);
+
+    meshtastic_Routing_Error err = meshtastic_Routing_Error_NONE;
+    TEST_ASSERT_TRUE_MESSAGE(decodeRoutingError(testAdmin->reply(), err), "a refused delete must queue an error reply");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_BAD_REQUEST, err);
+    testAdmin->drainReply();
+}
+
 // The LORA_24 gate in handleReceivedProtobuf must ask the interface the router actually holds. It used
 // to ask RadioLibInterface::instance, which is null for any interface that is not a local RadioLib chip
 // (meshtasticd's transparent radio drives another node's chip), so LORA_24 was refused there even when
@@ -1104,6 +1238,66 @@ static void test_pkcAdminBackupPreferencesReply_encodes()
     m.which_payload_variant = meshtastic_AdminMessage_backup_preferences_tag;
     m.backup_preferences = meshtastic_AdminMessage_BackupLocation_FLASH;
     expectPkcAdminRoutingReplyEncodes(m);
+}
+
+// The legacy admin channel authorizes whoever holds its PSK. A PKI DM decodes as channel index 0, so with the
+// primary channel named "admin" the name check used to accept a PKI DM from any key, ahead of the admin-key check,
+// and that node could read and change the configuration. The name now counts only for channel-encrypted packets.
+static meshtastic_Routing_Error remoteOwnerRequestOnAdminPrimary(bool pkiEncrypted, bool &adminReply)
+{
+    static constexpr NodeNum REMOTE = 0x0C0C0C0C;
+    myNodeInfo.my_node_num = 0x0A0A0A0A;
+    channels.initDefaults();
+    strncpy(channels.getByIndex(0).settings.name, Channels::adminChannel, sizeof(channels.getByIndex(0).settings.name) - 1);
+    channels.onConfigChanged();
+    config.security.admin_channel_enabled = true;
+    config.security.admin_key_count = 1;
+    config.security.admin_key[0].size = 32;
+    memset(config.security.admin_key[0].bytes, 0xAA, 32);
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = REMOTE;
+    mp.to = myNodeInfo.my_node_num;
+    mp.id = 0x5252;
+    mp.channel = 0;
+    mp.pki_encrypted = pkiEncrypted;
+    if (pkiEncrypted) {
+        mp.public_key.size = 32;
+        memset(mp.public_key.bytes, 0xCC, 32); // not the admin key
+    }
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.want_response = true;
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_get_owner_request_tag;
+    m.get_owner_request = true;
+    testAdmin->handleReceivedProtobuf(mp, &m);
+
+    meshtastic_MeshPacket *reply = testAdmin->reply();
+    TEST_ASSERT_NOT_NULL_MESSAGE(reply, "the request must be answered");
+    adminReply = reply->decoded.portnum == meshtastic_PortNum_ADMIN_APP;
+    meshtastic_Routing_Error err = meshtastic_Routing_Error_NONE;
+    if (!adminReply)
+        TEST_ASSERT_TRUE(decodeRoutingError(reply, err));
+    testAdmin->drainReply();
+    config.security.admin_channel_enabled = false;
+    channels.initDefaults(); // later tests expect the default primary name
+    channels.onConfigChanged();
+    return err;
+}
+
+static void test_adminChannelName_doesNotAuthorizeAPkiDm()
+{
+    bool adminReply = true;
+    const meshtastic_Routing_Error err = remoteOwnerRequestOnAdminPrimary(true, adminReply);
+    TEST_ASSERT_FALSE_MESSAGE(adminReply, "a PKI DM from a key that is not an admin key must not be served");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_ADMIN_PUBLIC_KEY_UNAUTHORIZED, err);
+}
+
+static void test_adminChannelName_stillAuthorizesChannelTraffic()
+{
+    bool adminReply = false;
+    remoteOwnerRequestOnAdminPrimary(false, adminReply);
+    TEST_ASSERT_TRUE_MESSAGE(adminReply, "legacy admin over the channel keeps working");
 }
 
 static void test_bootDefense_sanitizesStaleLicensedChannelsOnce()
@@ -2215,6 +2409,62 @@ static void usePresetLongFast()
     owner.is_licensed = false;
 }
 
+// handleSetChannel() and NodeDB::forgetChannelProofs(): a node's stored channel counts as proof that it holds
+// that slot's key only until the channel settings change. StoreForwardModule::replayChannelFor() replays a slot's
+// broadcasts to a PKI history request from a node proven on it, so without the reset a node that held the old key
+// keeps getting the history of a channel rekeyed to shut it out. The cleared proofs are saved with the channels:
+// the node database alone is written up to a minute later, so a hard reset in between would load the new key beside
+// the old proof. A clear an earlier save left off disk (XModem defers the node database write) is saved with the
+// next channel write even when that write finds nothing left to clear; with nothing pending, it adds no node
+// database write. A history replay in
+// progress stops as well: its requester proved the old channels, and it would go on to send broadcasts stored
+// under the new ones.
+class NodeDBTestShim // NodeDB names it a friend
+{
+  public:
+    static void setDirty(bool dirty) { nodeDB->nodeDatabaseDirty = dirty; }
+};
+
+class StoreForwardModuleTestShim : public StoreForwardModule // StoreForwardModule names it a friend
+{
+  public:
+    void replaying(NodeNum to, uint8_t channel)
+    {
+        busy = true;
+        busyTo = to;
+        busyChannel = channel;
+    }
+    bool isReplaying() const { return busy; }
+};
+
+static void test_set_channel_forgets_every_channel_proof()
+{
+    usePresetLongFast();
+    constexpr NodeNum PEER = 0x0B0B0B0B;
+    meshtastic_NodeInfoLite *n = nodeDB->getOrCreateMeshNode(PEER);
+    n->channel = 1;
+    // Favorite: this suite's NodeDB is full, and the next new node would evict a never-heard one.
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    static StoreForwardModuleTestShim sf; // static: a module stays registered, and a failed assert longjmps past it
+    StoreForwardModule *const savedSf = storeForwardModule;
+    storeForwardModule = &sf;
+    sf.replaying(PEER, 1);
+    sendSetChannel(makeChannel(1, meshtastic_Channel_Role_SECONDARY, "team", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    storeForwardModule = savedSf;
+    TEST_ASSERT_FALSE_MESSAGE(sf.isReplaying(), "a replay must not outlive the channels its request proved");
+    TEST_ASSERT_FALSE_MESSAGE(nodeInfoLiteChannelProven(nodeDB->getMeshNode(PEER)), "a channel change must clear proofs");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "the cleared proofs must be saved with the channels");
+    NodeDBTestShim::setDirty(true); // as if XModem had deferred that write
+    sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS | SEGMENT_NODEDATABASE, testAdmin->savedSegments(),
+                                  "a clear not yet on disk must be saved with the next channel write");
+    NodeDBTestShim::setDirty(false);
+    sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "nothing pending, no node database write");
+}
+
 static void test_warn_singleChannel_variantName_oneSpecificMessage()
 {
     usePresetLongFast();
@@ -2698,6 +2948,9 @@ void tearDown(void)
     }
 #endif
     restoreAdminRadioGlobals();
+    // AdminModule passes remote admin to the client queue; free what no client drained
+    while (meshtastic_MeshPacket *queued = mockMeshService->getForPhone())
+        packetPool.release(queued);
     service = nullptr;
     delete mockMeshService;
     mockMeshService = nullptr;
@@ -2724,10 +2977,13 @@ void setup()
     RUN_TEST(test_handleSetHamMode_blankCallSignIsRejected);
     RUN_TEST(test_handleSetHamMode_blankCallSignRepliesBadRequest);
     RUN_TEST(test_handleSetHamMode_acceptedRequestAcksSuccess);
+    RUN_TEST(test_deleteFileRequest_unsafePathRepliesBadRequest);
     RUN_TEST(test_setConfig_lora24_acceptedWhenTheRouterInterfaceDoes2_4GHz);
     RUN_TEST(test_setConfig_lora24_rejectedWhenTheRouterInterfaceCannot);
     RUN_TEST(test_pkcAdminBadRequest_replyEncodes);
     RUN_TEST(test_pkcAdminBackupPreferencesReply_encodes);
+    RUN_TEST(test_adminChannelName_doesNotAuthorizeAPkiDm);
+    RUN_TEST(test_adminChannelName_stillAuthorizesChannelTraffic);
     RUN_TEST(test_handleSetConfig_persistsLicensedFirstRegionIdentity);
     RUN_TEST(test_handleSetConfig_persistsUnlicensedFirstRegionIdentity);
 #if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
@@ -2764,6 +3020,11 @@ void setup()
 
     // clampConfigLora()
     RUN_TEST(test_clampLoadedLoraConfig_legacyDefaultPrimaryGetsThePresetSlot);
+    RUN_TEST(test_clampLoadedLoraConfig_noPrimaryRestoresTheDefaultBeforeHashing);
+    RUN_TEST(test_onConfigChanged_noPrimaryPromotesTheSecondaryWithItsKey);
+    RUN_TEST(test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault);
+    RUN_TEST(test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone);
+    RUN_TEST(test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead);
     RUN_TEST(test_clampConfigLora_customBwTooWideClampedToDefaultBw);
     RUN_TEST(test_clampConfigLora_customBwValidLeftUnchanged);
     RUN_TEST(test_clampConfigLora_bogusPresetOnUnsetClampedToLongFast);
@@ -2829,6 +3090,7 @@ void setup()
     RUN_TEST(test_handleSetConfig_unsettingRegionKeepsPreset);
 
     // Channel-configuration warning + coalescing
+    RUN_TEST(test_set_channel_forgets_every_channel_proof);
     RUN_TEST(test_warn_singleChannel_variantName_oneSpecificMessage);
     RUN_TEST(test_warn_singleChannel_nameAndPsk_collapsedToCatchAll);
     RUN_TEST(test_warn_cleanChannel_noMessage);

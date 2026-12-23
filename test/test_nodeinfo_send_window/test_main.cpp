@@ -29,6 +29,18 @@
 // The window probes step an injected clock (Time::setTestMillis) rather than sleeping;
 // TransmitHistory, which is where allocReply() reads "last sent" from, reads the same clock.
 //
+// Two more, for the first boot after an upgrade that moves the node number (2.7 -> 2.8, where the number
+// becomes the CRC32 of the public key). The mesh learns the new number only from a NodeInfo sent under it:
+//
+// 3. NodeDB::createNewIdentity() forgets the last NodeInfo send time, so the announcement under the new
+//    number goes out at once. Without it the send made under the OLD number, which TransmitHistory
+//    restores from disk, holds the announcement back for the whole 30 minute floor, and every reboot in
+//    that half hour restores it again: other nodes see a stranger with no key and refuse to DM it.
+//
+// 4. The 12 hour reply suppression starts when a request is ANSWERED (allocReply()), not when it is heard.
+//    Stamping on receipt meant a request the floor refused still started the window, so that requester
+//    was ignored for 12 hours over an answer it never got.
+//
 // Also covered here: coerceNodeInfoUserId(), which applies the user.id fix to local copies (relays forward
 // the payload as received), rewrites only a mismatched id.
 #include "MeshTypes.h" // BEFORE TestUtil.h
@@ -389,6 +401,65 @@ static void test_coerceUserId_rewritesOnlyAMismatchedId(void)
     TEST_ASSERT_EQUAL_STRING("remote", user.long_name);
 }
 
+// A NodeInfo request from `from` addressed to us, as "Request NodeInfo" in a client sends it.
+static meshtastic_MeshPacket makeNodeInfoRequest(NodeNum from, PacketId id)
+{
+    char userId[16];
+    snprintf(userId, sizeof(userId), "!%08x", from);
+    meshtastic_MeshPacket p = makeNodeInfoPacket(from, userId);
+    p.to = nodeDB->getNodeNum();
+    p.id = id;
+    p.decoded.want_response = true;
+    return p;
+}
+
+static void test_newNodeNumber_announcesAtOnce_despiteASendUnderTheOldNumber(void)
+{
+    const meshtastic_Config_SecurityConfig_public_key_t savedKey = config.security.public_key;
+    const NodeNum oldNum = nodeDB->getNodeNum();
+
+    // The 2.7 firmware announced under the old number a minute before the update.
+    transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+    Time::advanceTestMillis(60 * 1000);
+    mod->runOnce();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "control: the floor holds a routine send");
+
+    config.security.public_key.size = 32;
+    memset(config.security.public_key.bytes, 0x5A, 32);
+    TEST_ASSERT_TRUE_MESSAGE(nodeDB->createNewIdentity(), "the new key must move the node number");
+    TEST_ASSERT_NOT_EQUAL(oldNum, nodeDB->getNodeNum());
+
+    mod->runOnce();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, mockRouter->sentPackets.size(),
+                                     "the announcement under the new number must not wait out the old one's floor");
+    TEST_ASSERT_EQUAL_HEX32(NODENUM_BROADCAST, mockRouter->sentPackets[0].to);
+
+    config.security.public_key = savedKey;
+    nodeDB->createNewIdentity();
+    TEST_ASSERT_EQUAL_HEX32(oldNum, nodeDB->getNodeNum());
+}
+
+static void test_aRequestRefusedByTheFloor_isAnsweredOnceTheFloorPasses(void)
+{
+    const NodeNum requester = 0x2b3f99c6;
+
+    transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+    Time::advanceTestMillis(60 * 1000);
+    MeshModule::callModules(makeNodeInfoRequest(requester, 0x1001));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "control: the floor refuses this answer");
+
+    Time::advanceTestMillis(kThirtyMinMs + 1000);
+    MeshModule::callModules(makeNodeInfoRequest(requester, 0x1002));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, mockRouter->sentPackets.size(),
+                                     "a requester whose earlier request went unanswered must not be suppressed");
+    TEST_ASSERT_EQUAL_HEX32(requester, mockRouter->sentPackets[0].to);
+
+    // Once answered, the 12 hour window does apply, even past the floor.
+    Time::advanceTestMillis(kThirtyMinMs + 1000);
+    MeshModule::callModules(makeNodeInfoRequest(requester, 0x1003));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, mockRouter->sentPackets.size(), "an answered requester is suppressed for 12 hours");
+}
+
 NI_TEST_ENTRY void setup()
 {
     initializeTestEnvironment();
@@ -406,6 +477,8 @@ NI_TEST_ENTRY void setup()
     RUN_TEST(test_sendWindow_aLicensedStationKeepsItsCallSignInterval);
     RUN_TEST(test_presetChange_isConsumedOnlyByASendThatGoesOut);
     RUN_TEST(test_coerceUserId_rewritesOnlyAMismatchedId);
+    RUN_TEST(test_newNodeNumber_announcesAtOnce_despiteASendUnderTheOldNumber);
+    RUN_TEST(test_aRequestRefusedByTheFloor_isAnsweredOnceTheFloorPasses);
     exit(UNITY_END());
 }
 NI_TEST_ENTRY void loop() {}

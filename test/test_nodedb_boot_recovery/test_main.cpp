@@ -29,6 +29,7 @@ class NodeDBTestShim : public NodeDB
 {
   public:
     static bool decodeFailed(const NodeDB *db) { return db->configDecodeFailed; }
+    static void installModuleDefaults(NodeDB *db) { db->installDefaultModuleConfig(); }
 };
 
 namespace
@@ -377,6 +378,36 @@ static void test_oldModuleConfig_discardClearsTailSubmessages(void)
     rebootNodeDB();
 }
 
+// --- userPrefs telemetry vs the opt-in migration ---
+
+// Fresh defaults must skip the opt-in migration, or it clears the telemetry userPrefs switched on.
+static void test_freshModuleDefaults_keepUserPrefsTelemetry(void)
+{
+    NodeDBTestShim::installModuleDefaults(nodeDB);
+    moduleConfig.telemetry.air_quality_enabled = true; // as USERPREFS_CONFIG_AQ_MEASUREMENT_ENABLED does
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_MODULECONFIG));
+
+    rebootNodeDB();
+
+    TEST_ASSERT_TRUE(moduleConfig.telemetry.air_quality_enabled);
+
+    FSCom.remove(moduleConfigFileName);
+    rebootNodeDB();
+}
+
+// Defaults installed for a missing module.proto are saved at boot.
+static void test_freshModuleDefaults_savedOnFirstBoot(void)
+{
+    FSCom.remove(moduleConfigFileName);
+
+    rebootNodeDB();
+
+    TEST_ASSERT_TRUE(FSCom.exists(moduleConfigFileName));
+
+    FSCom.remove(moduleConfigFileName);
+    rebootNodeDB();
+}
+
 // --- Leaving a reserved node number (#12439) ---
 
 // Under test: NodeDB::NodeDB() in src/mesh/NodeDB.cpp, which drops our saved self row when
@@ -478,6 +509,10 @@ NBR_TEST_ENTRY void setup()
 
     printf("\n=== ModuleConfig discard completeness ===\n");
     RUN_TEST(test_oldModuleConfig_discardClearsTailSubmessages);
+
+    printf("\n=== userPrefs telemetry vs the opt-in migration ===\n");
+    RUN_TEST(test_freshModuleDefaults_keepUserPrefsTelemetry);
+    RUN_TEST(test_freshModuleDefaults_savedOnFirstBoot);
 
     printf("\n=== Leaving a reserved node number ===\n");
     RUN_TEST(test_reservedSavedNodeNum_selfRowDroppedAtBootBeforeRegionSet);
