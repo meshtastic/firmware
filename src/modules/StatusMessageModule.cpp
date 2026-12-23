@@ -8,29 +8,40 @@
 
 StatusMessageModule *statusMessageModule;
 
-int32_t StatusMessageModule::runOnce()
+long StatusMessageModule::tillRun(unsigned long time)
 {
-    // Taken in one step and before reading the config, so a save from the nRF52 BLE callback mid-run stays pending
-    const bool pending = broadcastPending.exchange(false);
-    const bool hasStatus = moduleConfig.has_statusmessage && moduleConfig.statusmessage.node_status[0] != '\0';
-    if ((hasStatus || pending) && !sendStatus(hasStatus) && pending) {
-        // A change (and a clear, which is sent only once) must not wait for the next 12 h broadcast.
-        // Already set again: a save made during the send, which keeps its own shorter delay.
-        return broadcastPending.exchange(true) ? MESHMODULE_MIN_BROADCAST_DELAY_MS : kSendRetryMs;
+    // The delay coalesces quick successive edits into one broadcast
+    if (statusChanged.exchange(false)) {
+        broadcastPending = true;
+        setIntervalFromNow(MESHMODULE_MIN_BROADCAST_DELAY_MS);
     }
-
-    // run() applies our return value, which would undo a mid-run reschedule()'s setIntervalFromNow()
-    return broadcastPending ? MESHMODULE_MIN_BROADCAST_DELAY_MS : kBroadcastIntervalMs;
+    return OSThread::tillRun(time);
 }
 
-bool StatusMessageModule::sendStatus(bool hasStatus)
+int32_t StatusMessageModule::runOnce()
+{
+    meshtastic_StatusMessage ourStatus = meshtastic_StatusMessage_init_zero; // stays empty when unset or cleared
+    if (moduleConfig.has_statusmessage)
+        strncpy(ourStatus.status, moduleConfig.statusmessage.node_status, sizeof(ourStatus.status));
+    ourStatus.status[sizeof(ourStatus.status) - 1] = '\0'; // ensure null termination
+
+    // A save may have landed mid-copy and left a mix of both texts; tillRun() schedules the new one
+    if (statusChanged)
+        return kBroadcastIntervalMs;
+
+    if (ourStatus.status[0] != '\0' || broadcastPending) {
+        if (sendStatus(ourStatus))
+            broadcastPending = false;
+        else if (broadcastPending)
+            return kSendRetryMs; // a change (and a clear, which is sent only once) must not wait 12 h
+    }
+    return kBroadcastIntervalMs;
+}
+
+bool StatusMessageModule::sendStatus(const meshtastic_StatusMessage &ourStatus)
 {
     if (!airTime->isTxAllowedAirUtil())
         return false;
-    meshtastic_StatusMessage ourStatus = meshtastic_StatusMessage_init_zero; // empty after a clear
-    if (hasStatus)
-        strncpy(ourStatus.status, moduleConfig.statusmessage.node_status, sizeof(ourStatus.status));
-    ourStatus.status[sizeof(ourStatus.status) - 1] = '\0'; // ensure null termination
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
         return false;
@@ -47,9 +58,8 @@ bool StatusMessageModule::sendStatus(bool hasStatus)
 
 void StatusMessageModule::reschedule()
 {
-    // The delay coalesces quick successive edits into one broadcast
-    broadcastPending = true;
-    setIntervalFromNow(MESHMODULE_MIN_BROADCAST_DELAY_MS);
+    statusChanged = true;
+    concurrency::mainDelay.interrupt(); // start the delay now, not when the main loop next wakes
 }
 
 ProcessMessage StatusMessageModule::handleReceived(const meshtastic_MeshPacket &mp)

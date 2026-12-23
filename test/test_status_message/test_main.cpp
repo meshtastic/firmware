@@ -14,6 +14,9 @@
  *  - a refused send (duty cycle, no interface) drops the change, so a clear is never sent
  *  - a save from the nRF52 BLE callback during a broadcast is lost for 12 h, or, when that broadcast is
  *    refused, waits out the 5 min retry instead of its own 30 s delay
+ *  - the same save lands after runOnce() returned but before run() applies its delay, which overwrites the
+ *    save's 30 s deadline
+ *  - the same save lands while the status is being copied, and a mix of both texts is broadcast
  */
 
 #include "TestUtil.h"
@@ -44,8 +47,33 @@
 class StatusMessageModuleTestShim : public StatusMessageModule
 {
   public:
-    using StatusMessageModule::runOnce;
-    unsigned long threadInterval() const { return static_cast<const StatusMessageModule &>(*this).interval; }
+    // The interval the scheduler works to, after the main loop's poll has picked up any save
+    unsigned long threadInterval()
+    {
+        StatusMessageModule::tillRun(millis());
+        return static_cast<const StatusMessageModule &>(*this).interval;
+    }
+    unsigned long msUntilRun() { return StatusMessageModule::tillRun(millis()); }
+
+    // One main loop pass with the timer due: poll, run, apply the returned delay
+    void runDue()
+    {
+        StatusMessageModule::tillRun(millis());
+        StatusMessageModule::run();
+    }
+    // The same pass, but with a save landing between the poll and runOnce()
+    void runWithoutPoll() { StatusMessageModule::run(); }
+
+    // Called as run() is about to apply runOnce()'s return value
+    std::function<void()> beforeSetInterval;
+
+  private:
+    void setInterval(unsigned long ms) override
+    {
+        if (beforeSetInterval)
+            beforeSetInterval();
+        StatusMessageModule::setInterval(ms);
+    }
 };
 
 namespace
@@ -204,7 +232,8 @@ static void test_StatusMessage_adminChange_broadcastsSoonToMeshAndPhone(void)
     adminSetStatus("Poll test");
     TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
 
-    TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.runOnce());
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.threadInterval());
     TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_HEX32(NODENUM_BROADCAST, mockRouter->sentPackets[0].to);
     TEST_ASSERT_EQUAL_STRING("Poll test", decodeStatus(mockRouter->sentPackets[0]).status);
@@ -228,11 +257,11 @@ static void test_StatusMessage_adminClear_broadcastsEmptyStatusOnce(void)
     statusMessageModule = &module;
 
     adminSetStatus("");
-    module.runOnce();
+    module.runDue();
     TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_STRING("", decodeStatus(mockRouter->sentPackets[0]).status);
 
-    module.runOnce();
+    module.runDue();
     TEST_ASSERT_EQUAL_MESSAGE(1, mockRouter->sentPackets.size(), "an unset status is only broadcast once, as a clear");
 }
 
@@ -269,23 +298,24 @@ static void test_StatusMessage_refusedClear_staysPendingAndRetries(void)
 
     adminSetStatus("");
     mockRouter->nextResult = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
-    TEST_ASSERT_EQUAL_INT32(StatusMessageModule::kSendRetryMs, module.runOnce());
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(StatusMessageModule::kSendRetryMs, module.threadInterval());
     TEST_ASSERT_EQUAL(0, mockRouter->sentPackets.size());
     TEST_ASSERT_NULL_MESSAGE(mockSvc->getForPhone(), "a refused send must not reach the phone");
 
     mockRouter->nextResult = ERRNO_OK;
-    TEST_ASSERT_EQUAL_INT32(StatusMessageModule::kBroadcastIntervalMs, module.runOnce());
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(StatusMessageModule::kBroadcastIntervalMs, module.threadInterval());
     TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_STRING("", decodeStatus(mockRouter->sentPackets[0]).status);
 }
 
 /**
  * On nRF52 a BLE write runs AdminModule in the BLE callback, so a status save can land while runOnce()
- * is mid-broadcast. That save's reschedule() must survive: run() applies runOnce()'s return value, so
- * returning the 12 h interval would overwrite the save's 30 s deadline, and the newer status would wait
- * up to 12 h.
- * Killed by: returning the 12 h interval unconditionally; clearing the pending flag after the send
- * instead of before reading the config.
+ * is mid-broadcast. That save's reschedule() must survive: run() applies runOnce()'s return value, which
+ * would overwrite a 30 s deadline set by the save itself, and the newer status would wait up to 12 h.
+ * Killed by: setting the deadline in reschedule() instead of tillRun(); clearing statusChanged in runOnce()
+ * after the send.
  */
 static void test_StatusMessage_saveDuringBroadcast_staysScheduled(void)
 {
@@ -301,10 +331,11 @@ static void test_StatusMessage_saveDuringBroadcast_staysScheduled(void)
         saved = true;
         adminSetStatus("Second");
     };
-    TEST_ASSERT_EQUAL_INT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.runOnce());
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
     TEST_ASSERT_EQUAL_STRING("First", decodeStatus(mockRouter->sentPackets[0]).status);
 
-    module.runOnce();
+    module.runDue();
     mockRouter->onSend = nullptr;
     TEST_ASSERT_EQUAL(2, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_STRING("Second", decodeStatus(mockRouter->sentPackets[1]).status);
@@ -313,7 +344,7 @@ static void test_StatusMessage_saveDuringBroadcast_staysScheduled(void)
 /**
  * The same mid-broadcast save, but the send it lands in is refused. The refusal's 5 min retry delay is
  * for the older change; returning it would push the new save's 30 s deadline back to 5 min.
- * Killed by: returning kSendRetryMs for every refused pending send.
+ * Killed by: setting the deadline in reschedule() instead of tillRun().
  */
 static void test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay(void)
 {
@@ -324,14 +355,73 @@ static void test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay(void)
     adminSetStatus("First");
     mockRouter->nextResult = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
     mockRouter->onSend = [] { adminSetStatus("Second"); };
-    TEST_ASSERT_EQUAL_INT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.runOnce());
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
     TEST_ASSERT_EQUAL(0, mockRouter->sentPackets.size());
 
     mockRouter->onSend = nullptr;
     mockRouter->nextResult = ERRNO_OK;
-    TEST_ASSERT_EQUAL_INT32(StatusMessageModule::kBroadcastIntervalMs, module.runOnce());
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(StatusMessageModule::kBroadcastIntervalMs, module.threadInterval());
     TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_STRING("Second", decodeStatus(mockRouter->sentPackets[0]).status);
+}
+
+/**
+ * The save lands after runOnce() has returned and before run() applies its delay, for both an accepted and
+ * a refused send. Nothing in runOnce() can see such a save, so its 30 s deadline must not depend on it.
+ * Killed by: setting the deadline in reschedule() instead of tillRun() (run() overwrites it with 12 h or
+ * 5 min).
+ */
+static void test_StatusMessage_saveAsRunAppliesDelay_keepsItsDelay(void)
+{
+    for (ErrorCode result : {(ErrorCode)ERRNO_OK, (ErrorCode)meshtastic_Routing_Error_DUTY_CYCLE_LIMIT}) {
+        resetConfig(nullptr);
+        mockRouter->sentPackets.clear();
+        StatusMessageModuleTestShim module;
+        statusMessageModule = &module;
+
+        adminSetStatus("First");
+        mockRouter->nextResult = result;
+        int saves = 0;
+        module.beforeSetInterval = [&saves] {
+            saves++;
+            adminSetStatus("Second");
+        };
+        module.runDue();
+        module.beforeSetInterval = nullptr;
+        TEST_ASSERT_EQUAL(1, saves);
+        TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
+        TEST_ASSERT_UINT32_WITHIN(1000, MESHMODULE_MIN_BROADCAST_DELAY_MS, module.msUntilRun());
+
+        mockRouter->nextResult = ERRNO_OK;
+        module.runDue();
+        TEST_ASSERT_EQUAL_STRING("Second", decodeStatus(mockRouter->sentPackets.back()).status);
+        TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.threadInterval());
+    }
+}
+
+/**
+ * A save that lands while runOnce() copies the status can leave a mix of the old and new text in the copy.
+ * The native build can't interrupt the copy, so this covers what runOnce() can see afterwards: a save the
+ * poll has not picked up yet. That run must send nothing, and the new status must follow after 30 s.
+ * Killed by: dropping the statusChanged check after the copy (a packet goes out at once).
+ */
+static void test_StatusMessage_saveDuringCopy_sendsOnlyTheNewStatus(void)
+{
+    resetConfig("Old status");
+    StatusMessageModuleTestShim module;
+    statusMessageModule = &module;
+
+    adminSetStatus("New status");
+    module.runWithoutPoll();
+    TEST_ASSERT_EQUAL(0, mockRouter->sentPackets.size());
+    TEST_ASSERT_NULL(mockSvc->getForPhone());
+    TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
+
+    module.runDue();
+    TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_STRING("New status", decodeStatus(mockRouter->sentPackets[0]).status);
 }
 
 STATUS_TEST_ENTRY void setup()
@@ -345,6 +435,8 @@ STATUS_TEST_ENTRY void setup()
     RUN_TEST(test_StatusMessage_refusedClear_staysPendingAndRetries);
     RUN_TEST(test_StatusMessage_saveDuringBroadcast_staysScheduled);
     RUN_TEST(test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay);
+    RUN_TEST(test_StatusMessage_saveAsRunAppliesDelay_keepsItsDelay);
+    RUN_TEST(test_StatusMessage_saveDuringCopy_sendsOnlyTheNewStatus);
     exit(UNITY_END());
 }
 

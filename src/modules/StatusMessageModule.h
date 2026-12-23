@@ -7,7 +7,7 @@
 class StatusMessageModule : public SinglePortModule, private concurrency::OSThread
 {
   public:
-    friend class StatusMessageModuleTestShim; // test/test_status_message reads the thread interval
+    friend class StatusMessageModuleTestShim; // test/test_status_message drives the thread
 
     /** Constructor
      * name is for debugging output
@@ -26,7 +26,7 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
     virtual int32_t runOnce() override;
 
     /** Broadcast the current status soon, cc'd to the phone, after it was changed (e.g. by remote admin).
-     * A cleared status is broadcast once too, so other nodes drop the old one. */
+     * A cleared status is broadcast once too, so other nodes drop the old one. Safe to call from any task. */
     void reschedule();
 
     static constexpr int32_t kBroadcastIntervalMs = 1000 * 12 * 60 * 60;
@@ -35,9 +35,13 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
 
   private:
     // Returns whether the broadcast was handed to the mesh
-    bool sendStatus(bool hasStatus);
+    bool sendStatus(const meshtastic_StatusMessage &ourStatus);
 
-    std::atomic<bool> broadcastPending{false}; // set from the BLE task on nRF52
+    // Polled by the main loop, which alone writes the timer: run() would overwrite a deadline set from the BLE task
+    virtual long tillRun(unsigned long time) override;
+
+    std::atomic<bool> statusChanged{false}; // set by reschedule(), from the BLE task on nRF52
+    bool broadcastPending = false;          // main loop only: a change still to be broadcast
 
   protected:
     /** Called to handle a particular incoming message. The cached most-recent
