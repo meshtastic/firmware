@@ -607,6 +607,42 @@ static void test_batch_noFirstSeqWithoutNumbering()
     TEST_ASSERT_FALSE(h.has_first_seq);
 }
 
+// A receiver passes on only the newest reading of a batch (readings are oldest first), with its own time
+static void test_batch_newestRecordBecomesTelemetry()
+{
+    RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
+    store.push(aq(1), 1700000000, 360);
+    store.push(aq(2), 1700000360, 360);
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    TEST_ASSERT_EQUAL_UINT16(2, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
+    meshtastic_TelemetryRecordHistory h;
+    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+
+    meshtastic_Telemetry t;
+    TEST_ASSERT_TRUE(telemetryFromNewestRecord(h, 1800000000, t));
+    TEST_ASSERT_EQUAL(meshtastic_Telemetry_air_quality_metrics_tag, t.which_variant);
+    TEST_ASSERT_EQUAL_UINT32(aq(2).pm25_standard, t.variant.air_quality_metrics.pm25_standard);
+    TEST_ASSERT_EQUAL_UINT32(1700000360, t.time);
+}
+
+// An untimed newest reading is dated at reception; an empty batch gives nothing
+static void test_batch_untimedNewestRecordTakesRxTime()
+{
+    meshtastic_TelemetryRecordHistory h = meshtastic_TelemetryRecordHistory_init_zero;
+    meshtastic_Telemetry t;
+    TEST_ASSERT_FALSE(telemetryFromNewestRecord(h, 1800000000, t));
+
+    h.readings_count = 1;
+    setTelemetryRecordMetrics(h.readings[0], aq(3));
+    h.readings[0].has_delta_secs = true;
+    h.readings[0].delta_secs = 360;
+    TEST_ASSERT_TRUE(telemetryFromNewestRecord(h, 1800000000, t));
+    TEST_ASSERT_EQUAL_UINT32(1800000000, t.time);
+}
+
 // A clockless node that gets a clock mid-batch: [A(delta), B(delta), C(time)] can only be dated back from C
 // if C also carries the gap from B. Later timed readings need no gap.
 static void test_batch_firstTimedAfterUntimedKeepsDelta()
@@ -901,6 +937,8 @@ void setup()
     RUN_TEST(test_batch_firstSeqWrapsAtModulus);
     RUN_TEST(test_batch_stopsAtSeqGap);
     RUN_TEST(test_batch_noFirstSeqWithoutNumbering);
+    RUN_TEST(test_batch_newestRecordBecomesTelemetry);
+    RUN_TEST(test_batch_untimedNewestRecordTakesRxTime);
     exit(UNITY_END());
 }
 

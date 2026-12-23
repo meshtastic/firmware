@@ -20,7 +20,15 @@ enum TelemetrySleepSlot : uint8_t {
 class BaseTelemetryModule
 {
   public:
-    virtual ~BaseTelemetryModule() { unregisterForSharedSleep(); }
+    BaseTelemetryModule() { addReadingReceiver(this); }
+    virtual ~BaseTelemetryModule()
+    {
+        unregisterForSharedSleep();
+        removeReadingReceiver(this);
+    }
+
+    /// A reading another node sent in a batch, given to every telemetry module as if it had come alone
+    static void deliverBatchedReading(const meshtastic_MeshPacket &mp, meshtastic_Telemetry &t);
 
   protected:
     bool isSensorOrRouterRole() const
@@ -69,6 +77,8 @@ class BaseTelemetryModule
     virtual void onTelemetryDeepSleep(uint32_t sleepMs) {}
     /// A stamp on this module's stored-read grid, 0 = no grid yet
     virtual uint32_t readGridStampMs() const { return 0; }
+    /// Has sensors to read on its schedule
+    virtual bool readsSensors() { return false; }
 
     void registerForSharedSleep();
     void unregisterForSharedSleep();
@@ -81,6 +91,8 @@ class BaseTelemetryModule
 
     /// Another module's grid stamp, for a module (re)starting its grid to read in the same wake-up; 0 = none
     static uint32_t sharedReadAnchorMs(const BaseTelemetryModule *self);
+    /// Another sleep participant has sensors to read, and so keeps the node on a sleep schedule
+    static bool otherReadsSensors(const BaseTelemetryModule *self);
 
     /// A module published to the mesh since boot (each deep sleep ends in a reboot): the NodeDB is saved before sleeping
     static void noteSentToMesh() { sentToMeshThisWake = true; }
@@ -117,7 +129,15 @@ class BaseTelemetryModule
         return store->push(metrics, time, deltaSecs);
     }
 
+    /// Handle another node's reading as a received Telemetry packet; each module keeps only its own kind
+    virtual void handleBatchedReading(const meshtastic_MeshPacket &mp, meshtastic_Telemetry &t) {}
+
   private:
+    static void addReadingReceiver(BaseTelemetryModule *m);
+    static void removeReadingReceiver(BaseTelemetryModule *m);
+    static constexpr uint8_t MAX_READING_RECEIVERS = 5; // Device, Environment, Air Quality, Power, Health
+    static BaseTelemetryModule *readingReceivers[MAX_READING_RECEIVERS];
+    static uint8_t numReadingReceivers;
     static constexpr uint8_t MAX_SLEEP_PARTICIPANTS = 4;
     static BaseTelemetryModule *sleepParticipants[MAX_SLEEP_PARTICIPANTS];
     static uint8_t numSleepParticipants;

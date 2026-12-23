@@ -5,6 +5,8 @@
 #include "SPILock.h"
 #include "TelemetryStore.h"
 #include "concurrency/LockGuard.h"
+#include <cstddef>
+#include <string.h>
 #include <type_traits>
 
 // Read-write without truncating: "w" truncates on the string-mode backends, while the
@@ -17,10 +19,9 @@
 #define TELEMETRY_STORE_O_CREATE "w+"
 #endif
 
-/// Fixed-size ring in a preallocated file, so readings outlive a reboot or deep sleep. One
-/// record-sized write per reading, so SD is the intended target and internal flash wears.
-template <typename T, typename FsT = typename std::remove_reference<decltype(FSCom)>::type>
-class FileTelemetryStore : public TelemetryStore<T>
+/// The byte-level ring behind FileTelemetryStore, shared by every metric type: a record's metrics are copied in and
+/// out by size and offset, so this is compiled once per filesystem type rather than once per metric type.
+template <typename FsT> class FileTelemetryStoreCore
 {
     static constexpr uint32_t MAGIC = 0x4D544853; // "MTHS"
     static constexpr uint16_t VERSION = 4;
@@ -33,18 +34,11 @@ class FileTelemetryStore : public TelemetryStore<T>
         uint16_t slots;
     };
 
-    // Not packed: unaligned floats fault. seq orders the ring (0 = empty slot); its copy at the tail
-    // catches a torn write, which lands a new head over a stale tail.
-    struct Record {
-        uint32_t seq;
-        uint32_t time;
-        uint32_t deltaSecs;
-        uint8_t publishedMask;
-        T metrics;
-        uint32_t seqEnd;
-    };
-
-    static bool recordValid(const Record &r) { return r.seq != 0 && r.seq == r.seqEnd; }
+    // Record layout (FileTelemetryStore::Record): seq, time, deltaSecs, publishedMask, metrics, seqEnd. seq orders the
+    // ring (0 = empty slot); its copy at the tail catches a torn write, which lands a new head over a stale tail.
+    static constexpr uint32_t SEQ_AT = 0, TIME_AT = 4, DELTA_AT = 8, MASK_AT = 12;
+    const uint16_t recordSize, metricsAt, metricsSize, seqEndAt;
+    uint8_t *buf = nullptr; // one record
 
     FsT &fs;
     const char *path;
@@ -58,7 +52,16 @@ class FileTelemetryStore : public TelemetryStore<T>
     uint16_t count = 0;
     uint32_t lastSeq = 0;
 
-    static uint32_t offsetOf(uint16_t slot) { return sizeof(Header) + (uint32_t)slot * sizeof(Record); }
+    uint32_t u32At(uint32_t at) const
+    {
+        uint32_t v;
+        memcpy(&v, buf + at, sizeof(v));
+        return v;
+    }
+    void setU32At(uint32_t at, uint32_t v) { memcpy(buf + at, &v, sizeof(v)); }
+    bool bufValid() const { return u32At(SEQ_AT) != 0 && u32At(SEQ_AT) == u32At(seqEndAt); }
+
+    uint32_t offsetOf(uint16_t slot) const { return sizeof(Header) + (uint32_t)slot * recordSize; }
 
     bool fileExists()
     {
@@ -87,38 +90,50 @@ class FileTelemetryStore : public TelemetryStore<T>
         return n;
     }
 
-    bool readSlot(uint16_t slot, Record &r)
+    /// Into buf
+    bool readSlot(uint16_t slot)
     {
         concurrency::LockGuard g(spiLock);
-        return readSlotLocked(slot, r);
+        return readSlotLocked(slot, buf);
     }
 
-    bool readSlotLocked(uint16_t slot, Record &r)
+    bool readSlotLocked(uint16_t slot, uint8_t *into)
     {
         auto f = fs.open(path, FILE_O_READ);
         if (!f)
             return false;
         f.seek(offsetOf(slot));
-        const bool ok = f.read((uint8_t *)&r, sizeof(r)) == sizeof(r);
+        const bool ok = f.read(into, recordSize) == recordSize;
         f.close();
         return ok;
     }
 
-    bool writeSlot(uint16_t slot, const Record &r)
+    /// From buf
+    bool writeSlot(uint16_t slot)
     {
         concurrency::LockGuard g(spiLock);
         auto f = fs.open(path, TELEMETRY_STORE_O_RW);
         if (!f)
             return false;
         f.seek(offsetOf(slot));
-        bool ok = f.write((const uint8_t *)&r, sizeof(r)) == sizeof(r);
+        bool ok = f.write(buf, recordSize) == recordSize;
         f.flush();
         f.close();
+        if (!ok)
+            return false;
         // Some backends (nRF52 LittleFS) report the bytes written and drop a failed commit in flush() and close():
         // a record is stored once it reads back
-        Record back = {};
-        ok = ok && readSlotLocked(slot, back) && back.seq == r.seq && back.seqEnd == r.seqEnd;
-        return ok;
+        const uint32_t seq = u32At(SEQ_AT), seqEnd = u32At(seqEndAt);
+        auto r = fs.open(path, FILE_O_READ);
+        if (!r)
+            return false;
+        uint32_t backSeq = 0, backEnd = 0;
+        r.seek(offsetOf(slot) + SEQ_AT);
+        ok = r.read((uint8_t *)&backSeq, sizeof(backSeq)) == sizeof(backSeq);
+        r.seek(offsetOf(slot) + seqEndAt);
+        ok = ok && r.read((uint8_t *)&backEnd, sizeof(backEnd)) == sizeof(backEnd);
+        r.close();
+        return ok && backSeq == seq && backEnd == seqEnd;
     }
 
     /// Header plus zeroed slots up front, so the file never grows later.
@@ -135,12 +150,12 @@ class FileTelemetryStore : public TelemetryStore<T>
             return false;
         }
 
-        hdr = {MAGIC, VERSION, (uint16_t)sizeof(Record), slots};
+        hdr = {MAGIC, VERSION, recordSize, slots};
         bool ok = f.write((const uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr);
 
-        const Record blank = {};
+        memset(buf, 0, recordSize);
         for (uint16_t i = 0; ok && i < slots; i++)
-            ok = f.write((const uint8_t *)&blank, sizeof(blank)) == sizeof(blank);
+            ok = f.write(buf, recordSize) == recordSize;
 
         f.flush();
         f.close();
@@ -175,17 +190,17 @@ class FileTelemetryStore : public TelemetryStore<T>
         lastSeq = 0;
 
         for (uint16_t i = 0; i < hdr.slots; i++) {
-            Record r = {};
-            if (!readSlot(i, r) || !recordValid(r))
+            if (!readSlot(i) || !bufValid())
                 continue; // empty, or torn mid-write
 
             any = true;
-            if (r.seq > lastSeq) {
-                lastSeq = r.seq;
+            const uint32_t seq = u32At(SEQ_AT);
+            if (seq > lastSeq) {
+                lastSeq = seq;
                 newest = i;
             }
-            if (r.seq < oldestSeq) {
-                oldestSeq = r.seq;
+            if (seq < oldestSeq) {
+                oldestSeq = seq;
                 head = i;
             }
         }
@@ -194,10 +209,14 @@ class FileTelemetryStore : public TelemetryStore<T>
     }
 
   public:
-    /// @param fs filesystem to keep it on; SD, PSRamFS, anything with the same open/exists subset.
-    FileTelemetryStore(const char *path, uint16_t slots, FsT &fs = FSCom) : fs(fs), path(path)
+    FileTelemetryStoreCore(const char *path, uint16_t slots, FsT &fs, uint16_t recordSize, uint16_t metricsAt,
+                           uint16_t metricsSize, uint16_t seqEndAt)
+        : recordSize(recordSize), metricsAt(metricsAt), metricsSize(metricsSize), seqEndAt(seqEndAt), fs(fs), path(path)
     {
         if (slots == 0)
+            return;
+        buf = new (std::nothrow) uint8_t[recordSize];
+        if (!buf)
             return;
 
         // There but unreadable is an I/O error, not a layout change: keep the file and let the caller use RAM
@@ -207,7 +226,7 @@ class FileTelemetryStore : public TelemetryStore<T>
         }
 
         // A different payload layout or ring size cannot be read back - start over.
-        if (!fileExists() || !readHeader() || hdr.magic != MAGIC || hdr.version != VERSION || hdr.recordSize != sizeof(Record) ||
+        if (!fileExists() || !readHeader() || hdr.magic != MAGIC || hdr.version != VERSION || hdr.recordSize != recordSize ||
             hdr.slots != slots) {
             if (fileExists())
                 LOG_INFO("Telemetry store: %s has a different layout, recreating", path);
@@ -228,26 +247,28 @@ class FileTelemetryStore : public TelemetryStore<T>
         LOG_INFO("Telemetry store: %s reopened, %u/%u readings", path, (unsigned)count, (unsigned)hdr.slots);
     }
 
-    FileTelemetryStore(const FileTelemetryStore &) = delete;
-    FileTelemetryStore &operator=(const FileTelemetryStore &) = delete;
+    ~FileTelemetryStoreCore() { delete[] buf; }
 
-    bool push(const T &metrics, uint32_t time, uint32_t deltaSecs = 0) override
+    FileTelemetryStoreCore(const FileTelemetryStoreCore &) = delete;
+    FileTelemetryStoreCore &operator=(const FileTelemetryStoreCore &) = delete;
+
+    bool push(const void *metrics, uint32_t time, uint32_t deltaSecs)
     {
         if (!writable || hdr.slots == 0)
             return false;
 
-        Record r = {};
-        r.seq = r.seqEnd = lastSeq + 1;
-        r.time = time;
-        r.deltaSecs = deltaSecs;
-        r.publishedMask = 0;
-        r.metrics = metrics;
+        memset(buf, 0, recordSize);
+        setU32At(SEQ_AT, lastSeq + 1);
+        setU32At(seqEndAt, lastSeq + 1);
+        setU32At(TIME_AT, time);
+        setU32At(DELTA_AT, deltaSecs);
+        memcpy(buf + metricsAt, metrics, metricsSize);
 
         // A full ring overwrites its oldest slot, so a failed write here has already damaged it
         const uint16_t slot = (head + count) % hdr.slots;
-        if (!writeSlot(slot, r)) {
-            const Record blank = {};
-            if (writeSlot(slot, blank))
+        if (!writeSlot(slot)) {
+            memset(buf, 0, recordSize);
+            if (writeSlot(slot))
                 scanSlots(); // that slot is gone, the rest of the ring is still good
             else
                 writable = false; // what it holds can still be read
@@ -257,7 +278,7 @@ class FileTelemetryStore : public TelemetryStore<T>
 
         // The record carries its own order, so this is bookkeeping, not a second commit that could
         // fail and leave the file describing a ring it no longer holds
-        lastSeq = r.seq;
+        lastSeq++;
         if (count < hdr.slots)
             count++;
         else
@@ -266,49 +287,27 @@ class FileTelemetryStore : public TelemetryStore<T>
         return true;
     }
 
-    uint16_t size() const override { return usable ? count : 0; }
-    uint16_t capacity() const override { return writable ? hdr.slots : 0; }
-    bool persistent() const override { return writable; }
+    uint16_t size() const { return usable ? count : 0; }
+    uint16_t capacity() const { return writable ? hdr.slots : 0; }
+    bool isUsable() const { return writable; }
 
-    bool at(uint16_t i, TelemetryReading<T> &out) override
+    bool at(uint16_t i, void *metrics, uint32_t &time, uint32_t &deltaSecs, uint8_t &publishedMask, uint32_t &seq)
     {
         if (!usable || i >= count)
             return false;
-
-        Record r = {};
-        if (!readSlot((head + i) % hdr.slots, r) || !recordValid(r))
+        if (!readSlot((head + i) % hdr.slots) || !bufValid())
             return false;
-
-        out.metrics = r.metrics;
-        out.time = r.time;
-        out.deltaSecs = r.deltaSecs;
-        out.publishedMask = r.publishedMask;
-        out.seq = r.seq;
+        memcpy(metrics, buf + metricsAt, metricsSize);
+        time = u32At(TIME_AT);
+        deltaSecs = u32At(DELTA_AT);
+        publishedMask = buf[MASK_AT];
+        seq = u32At(SEQ_AT);
         return true;
     }
 
-    void markPublished(uint16_t i, TelemetryPublishChannel ch) override
-    {
-        TelemetryReading<T> r;
-        if (!writable || !at(i, r) || (r.publishedMask & ch))
-            return; // already marked: skip the write rather than rewrite the same byte
+    void markPublished(uint16_t i, TelemetryPublishChannel ch) { markPublished(&i, 1, ch); }
 
-        const uint8_t mask = r.publishedMask | ch;
-
-        concurrency::LockGuard g(spiLock);
-        auto f = fs.open(path, TELEMETRY_STORE_O_RW);
-        if (!f)
-            return;
-        // Just the mask byte; the metrics beside it are unchanged
-        f.seek(offsetOf((head + i) % hdr.slots) + offsetof(Record, publishedMask));
-        const bool ok = f.write(&mask, 1) == 1;
-        f.flush();
-        f.close();
-        if (!ok)
-            LOG_WARN("Telemetry store: %s mask write failed, reading %u may resend", path, (unsigned)i);
-    }
-
-    void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch) override
+    void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch)
     {
         if (!writable)
             return;
@@ -321,7 +320,7 @@ class FileTelemetryStore : public TelemetryStore<T>
             if (indices[k] >= size())
                 continue;
             // Just the mask byte; the metrics beside it are unchanged
-            const uint32_t at = offsetOf((head + indices[k]) % hdr.slots) + offsetof(Record, publishedMask);
+            const uint32_t at = offsetOf((head + indices[k]) % hdr.slots) + MASK_AT;
             uint8_t mask = 0;
             f.seek(at);
             if (f.read(&mask, 1) != 1 || (mask & ch))
@@ -336,11 +335,56 @@ class FileTelemetryStore : public TelemetryStore<T>
             LOG_WARN("Telemetry store: %s mask write failed, some readings may resend", path);
     }
 
+    static constexpr uint32_t headerBytes() { return sizeof(Header); }
+};
+
+/// Fixed-size ring in a preallocated file, so readings outlive a reboot or deep sleep. One
+/// record-sized write per reading, so SD is the intended target and internal flash wears.
+template <typename T, typename FsT = typename std::remove_reference<decltype(FSCom)>::type>
+class FileTelemetryStore : public TelemetryStore<T>
+{
+    // Not packed: unaligned floats fault. The core reads and writes it by these offsets
+    struct Record {
+        uint32_t seq;
+        uint32_t time;
+        uint32_t deltaSecs;
+        uint8_t publishedMask;
+        T metrics;
+        uint32_t seqEnd;
+    };
+    static_assert(offsetof(Record, time) == 4 && offsetof(Record, deltaSecs) == 8 && offsetof(Record, publishedMask) == 12,
+                  "FileTelemetryStoreCore assumes this layout");
+
+    FileTelemetryStoreCore<FsT> core;
+
+  public:
+    /// @param fs filesystem to keep it on; SD, PSRamFS, anything with the same open/exists subset.
+    FileTelemetryStore(const char *path, uint16_t slots, FsT &fs = FSCom)
+        : core(path, slots, fs, sizeof(Record), offsetof(Record, metrics), sizeof(T), offsetof(Record, seqEnd))
+    {
+    }
+
+    bool push(const T &metrics, uint32_t time, uint32_t deltaSecs = 0) override { return core.push(&metrics, time, deltaSecs); }
+    uint16_t size() const override { return core.size(); }
+    uint16_t capacity() const override { return core.capacity(); }
+    bool persistent() const override { return core.isUsable(); }
+
+    bool at(uint16_t i, TelemetryReading<T> &out) override
+    {
+        return core.at(i, &out.metrics, out.time, out.deltaSecs, out.publishedMask, out.seq);
+    }
+
+    void markPublished(uint16_t i, TelemetryPublishChannel ch) override { core.markPublished(i, ch); }
+    void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch) override
+    {
+        core.markPublished(indices, n, ch);
+    }
+
     /// False if the file could not be created or reopened for writing; caller should fall back to RAM
-    bool isUsable() const { return writable; }
+    bool isUsable() const { return core.isUsable(); }
 
     /// Bytes of file ahead of slot 0, so a test can reach the records without restating the layout
-    static constexpr uint32_t headerBytes() { return sizeof(Header); }
+    static constexpr uint32_t headerBytes() { return FileTelemetryStoreCore<FsT>::headerBytes(); }
 };
 
 /// Deduces FsT so callers naming a non-default filesystem need not spell out the type.

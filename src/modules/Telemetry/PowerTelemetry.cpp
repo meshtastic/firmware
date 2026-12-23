@@ -113,9 +113,8 @@ int32_t PowerTelemetryModule::runOnce()
 
         restoreSchedule();
 
-        if (result == UINT32_MAX)
+        if (!startMeasuring(result))
             return disableTelemetry();
-        measuring = true;
         // A power-saving SENSOR woke up for this read, so it does not wait out the broadcast spacing
         return isPowerSavingSensor() ? max(result, (uint32_t)DEFAULT_SENSOR_MINIMUM_WAIT_TIME_BETWEEN_READS) : setStartDelay();
     }

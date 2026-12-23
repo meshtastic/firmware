@@ -75,6 +75,34 @@ template <typename T> meshtastic_Telemetry toTelemetry(const TelemetryReading<T>
     return t;
 }
 
+/// A received batch's newest reading as a single Telemetry, for nodes and clients that do not read batches. Without its
+/// own time it is dated at reception, as the history format says for the last reading. False if it carries no metrics
+inline bool telemetryFromNewestRecord(const meshtastic_TelemetryRecordHistory &h, uint32_t rxTime, meshtastic_Telemetry &t)
+{
+    if (h.readings_count == 0)
+        return false;
+    const meshtastic_TelemetryRecord &r = h.readings[h.readings_count - 1];
+    t = meshtastic_Telemetry_init_zero;
+    switch (r.which_telemetry_variant) {
+    case meshtastic_TelemetryRecord_environment_metrics_tag:
+        setTelemetryMetrics(t, r.telemetry_variant.environment_metrics);
+        break;
+    case meshtastic_TelemetryRecord_air_quality_metrics_tag:
+        setTelemetryMetrics(t, r.telemetry_variant.air_quality_metrics);
+        break;
+    case meshtastic_TelemetryRecord_power_metrics_tag:
+        setTelemetryMetrics(t, r.telemetry_variant.power_metrics);
+        break;
+    case meshtastic_TelemetryRecord_health_metrics_tag:
+        setTelemetryMetrics(t, r.telemetry_variant.health_metrics);
+        break;
+    default:
+        return false;
+    }
+    t.time = r.has_time ? r.time : rxTime;
+    return true;
+}
+
 /// A record carries its time when the clock was valid, else the gap since the previous one. The first timed record
 /// after an untimed one carries the gap too, so the untimed ones can be dated back from it.
 template <typename T>
