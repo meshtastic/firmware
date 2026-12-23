@@ -606,7 +606,8 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     }
 
     if (labelsOnly) {
-        drawNodeLabels(display, listFont, markerBoxes, plottedNodes, {x, y + headerH, x + sw, y + sh - listFooterH}, {northBox});
+        drawNodeLabels(display, FONT_SMALL_LOCAL, markerBoxes, plottedNodes, {x, y + headerH, x + sw, y + sh - listFooterH},
+                       {northBox});
         graphics::drawCommonFooter(display, x, y, false);
         return;
     }
