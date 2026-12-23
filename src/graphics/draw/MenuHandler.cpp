@@ -1689,17 +1689,19 @@ void menuHandler::positionBaseMenu()
 
 void menuHandler::radarBearingsMenu()
 {
-    enum optionsNumbers { Back, TrackingView, ToggleHeading, ToggleFavorites, ZoomIn, ZoomOut };
+    enum optionsNumbers { Back, TrackingView, ToggleHeading, ToggleFavorites, ToggleLabels, ZoomIn, ZoomOut };
     static const char *optionsArray[] = {
         "Back",    "Tracking View",
         nullptr, // ToggleHeading - filled dynamically below
         nullptr, // ToggleFavorites - filled dynamically below
+        nullptr, // ToggleLabels - filled dynamically below
         "Zoom In", "Zoom Out",
     };
-    static int optionsEnumArray[] = {Back, TrackingView, ToggleHeading, ToggleFavorites, ZoomIn, ZoomOut};
+    static int optionsEnumArray[] = {Back, TrackingView, ToggleHeading, ToggleFavorites, ToggleLabels, ZoomIn, ZoomOut};
 
     optionsArray[ToggleHeading] = graphics::RadarRenderer::isNorthUp() ? "Switch to HDG-UP" : "Switch to N-UP";
     optionsArray[ToggleFavorites] = config.display.radar_favorites_only ? "Show: All Nodes" : "Show: Favorites Only";
+    optionsArray[ToggleLabels] = graphics::RadarRenderer::isLabelsOnly() ? "Show: Node List" : "Show: Labels Only";
 
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Radar Options";
@@ -1723,6 +1725,10 @@ void menuHandler::radarBearingsMenu()
         } else if (selected == ToggleFavorites) {
             config.display.radar_favorites_only = !config.display.radar_favorites_only;
             service->reloadConfig(SEGMENT_CONFIG);
+            screen->setFrames(Screen::FOCUS_PRESERVE);
+            screen->runNow();
+        } else if (selected == ToggleLabels) {
+            graphics::RadarRenderer::toggleLabelsOnly();
             screen->setFrames(Screen::FOCUS_PRESERVE);
             screen->runNow();
         } else if (selected == ZoomIn) {
