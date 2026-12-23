@@ -262,6 +262,12 @@ void test_0x1e_in_a_value_is_not_taken_for_a_line_break()
     TEST_ASSERT_EQUAL_STRING("plain a\036b", sentAsRecord("plain %s\n", "a\036b").c_str());
 }
 
+void test_a_carriage_return_in_a_value_is_sent_as_a_hash()
+{
+    TEST_ASSERT_EQUAL_STRING((ON_DEVICE("~abcde0 \"a#b#\036c\"", "~abcde0 \"a\rb\r\nc\"") + versionSuffix()).c_str(),
+                             sentAsRecord(withCode(" \"%s\"\n").c_str(), "a\rb\r\nc").c_str());
+}
+
 void test_a_forged_log_line_in_a_value_cannot_start_a_line()
 {
     const char *forged = "hi\nINFO  | ??:??:?? 1 ~fake";
@@ -321,6 +327,11 @@ void test_adding_the_version_marks_a_message_that_lost_text()
     logcode::addVersion(format, message, sizeof(message), 40, "1.2.3");
     TEST_ASSERT_EQUAL_STRING("~abcde0 1234 ~V1.2.3", message);
 
+    // A version that cannot fit is left off, never written outside the buffer.
+    strcpy(message, "~abcde0 12\n");
+    logcode::addVersion(format, message, sizeof(message), 11, "1.2.3.abcdef0@an-owner-name/a-long-repository-name");
+    TEST_ASSERT_EQUAL_STRING("~abcde0 12\n", message);
+
     strcpy(message, "text\n");
     logcode::addVersion("text\n", message, sizeof(message), 5, "1.2.3");
     TEST_ASSERT_EQUAL_STRING("text\n", message);
@@ -370,6 +381,7 @@ void setup()
     RUN_TEST(test_one_message_is_stored_once);
     RUN_TEST(test_line_breaks_in_a_coded_message_become_0x1e);
     RUN_TEST(test_0x1e_in_a_value_is_not_taken_for_a_line_break);
+    RUN_TEST(test_a_carriage_return_in_a_value_is_sent_as_a_hash);
     RUN_TEST(test_a_forged_log_line_in_a_value_cannot_start_a_line);
     RUN_TEST(test_a_coded_line_ends_with_the_version);
     RUN_TEST(test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version);

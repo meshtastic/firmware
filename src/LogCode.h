@@ -68,13 +68,13 @@ __attribute__((noinline)) inline bool isCoded(const char *format)
 }
 
 /// A coded message holds no text of its own, so a line break before its end came from a value: 0x1E stands for it.
-/// A 0x1E already in a value becomes "#", as the console prints it, so it is not read back as a line break.
+/// A 0x1E or a carriage return already in a value becomes "#", as the console prints them.
 inline void keepOnOneLine(const char *format, char *message)
 {
     if (!isCoded(format))
         return;
     for (; *message; message++)
-        if (*message == 0x1E)
+        if (*message == 0x1E || *message == '\r')
             *message = '#';
         else if (*message == '\n' && message[1])
             *message = 0x1E;
@@ -91,6 +91,8 @@ __attribute__((noinline)) inline void addVersion(const char *format, char *messa
     len -= newline;
     bool cut = static_cast<int>(len) + 1 < length;     // the length counts the line end
     const size_t tail = strlen(version) + 3 + newline; // " ~v", the version and the line end
+    if (tail >= size)
+        return; // a version too long for the buffer is left off rather than written outside it
     if (len + tail >= size) {
         len = size - tail - 1;
         cut = true;

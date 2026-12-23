@@ -356,16 +356,21 @@ try:
     r_owner = (
         subprocess.check_output(["git", "config", "--get", "remote.origin.url"])
         .decode("utf-8")
-        .strip().split("/")
+        .strip().rstrip("/").split("/")
     )
-    repo_owner = r_owner[-2] + "/" + r_owner[-1].replace(".git", "")
+    repo_owner = r_owner[-2] + "/" + re.sub(r"\.git$", "", r_owner[-1])
 except subprocess.CalledProcessError:
     repo_owner = "unknown"
 
 # What a coded log line ends with: the version, and the repository if it is not meshtastic/firmware.
 log_code_version = verObj["long"]
 log_code_repo = re.sub(r"^.*[:@]", "", repo_owner)  # an ssh remote's "git@github.com:" goes
-if re.fullmatch(r"[\w.-]+/[\w.-]+", log_code_repo) and log_code_repo.lower() != "meshtastic/firmware":
+# Kept short: it goes on every coded line, and a log record holds 384 bytes.
+if (
+    re.fullmatch(r"[\w.-]+/[\w.-]+", log_code_repo)
+    and len(log_code_repo) <= 64
+    and log_code_repo.lower() != "meshtastic/firmware"
+):
     log_code_version += "@" + log_code_repo
 
 jsonLoc = env["PROJECT_DIR"] + "/userPrefs.jsonc"

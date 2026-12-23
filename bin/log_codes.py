@@ -51,7 +51,7 @@ SPEC_PARTS = re.compile(
 # The colour codes, and what RedirectablePrint::log_to_serial() and vprintf() print before a message.
 ANSI = re.compile("\x1b\\[[0-9;]*m")
 # What Syslog::_sendLog() sends before a message. A header added by a syslog server is not read.
-SYSLOG = r"<\d{1,3}>1 - [^\n]*? - - - (?:\ufeff| )\[\d+\]: "
+SYSLOG = r"<(?P<pri>\d{1,3})>1 - [^\n]*? - - - (?:\ufeff| )\[\d+\]: "
 # What format_peer_log_record() in bin/dmshell_client.py writes before the level. The thread name follows that.
 PEER_LOG = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} node_time=\d+ "
 PREFIX = re.compile(
@@ -72,6 +72,10 @@ REPO = r"[\w.-]+/[\w.-]+"
 LINE_VERSION = re.compile(rf" ~([vV])({VERSION})(?:@({REPO}))?$")
 FILE_VERSION = re.compile(rf"(?<![\d.]){VERSION}")
 LEVEL_LETTERS = {"DEBUG": "D", "INFO ": "I", "WARN ": "W", "ERROR": "E"}
+# The syslog severity each level is sent with (SYSLOG_* in src/DebugConfiguration.h).
+SEVERITY_LETTERS = {7: "D", 6: "I", 4: "W", 3: "E"}
+# Longer than any specifier printf takes in practice; a list with one is refused rather than parsed slowly.
+LONGEST_SPECIFIER = 32
 SPECIAL = r"[-+]?(?:inf|INF|nan|NAN)"
 DECIMAL = r"\d+(?:\.\d*)?"
 NUMBERS = {
@@ -127,7 +131,11 @@ def read_list(path):
         reader = csv.DictReader(handle)
         if reader.fieldnames and not {"code", "level", "format"} <= set(reader.fieldnames):
             raise LogCodeError(f"{path}: not a list of log codes")
+        if reader.fieldnames and len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise LogCodeError(f"{path}: two columns share a name, and one would be lost")
         for row in reader:
+            if any(len(spec) > LONGEST_SPECIFIER for spec in SPECIFIER.findall(row["format"])):
+                raise LogCodeError(f"{path}: ~{row['code']} has a specifier no printf takes")
             if row["code"] != code_of(row["level"], row["format"]):
                 raise LogCodeError(
                     f"{path}: ~{row['code']} does not match its message {row['format']!r}"
@@ -454,8 +462,10 @@ def message_of(body, rows):
     prefix = PREFIX.match(body)
     code = CODE.match(body, prefix.end())
     row = rows.get(code.group(1)) if code else None
-    level = prefix.group("level")
+    level, pri = prefix.group("level"), prefix.group("pri")
     if row is None or (level and LEVEL_LETTERS.get(level) != row["level"]):
+        return None, None
+    if pri and SEVERITY_LETTERS.get(int(pri) & 7) != row["level"]:
         return None, None
     return code, row
 
@@ -498,7 +508,7 @@ def decode_line(line, rows, versions=None, noted=None, releases=None):
             if same is not None:
                 rows = same
             if noted is None or name not in noted:
-                used = f"the lists for {release}" if same else "the lists given"
+                used = f"the lists for {release}" if same is not None else "the lists given"
                 note = f" [log_codes: no list for version {where}, using {used}]"
                 if noted is not None:
                     noted.add(name)
@@ -591,10 +601,10 @@ def post_link(elf, out, lib_compile_flag="", defines=()):
     try:
         data = Path(elf).read_bytes()
         rows = list_rows([data])
-        write_list(rows, out)
         report_rows(rows)
-        if not check_image(elf, data, rows):
+        if not check_image(elf, data, rows):  # before writing: a failed build keeps the last good list
             raise LogCodeError("codes missing from the list, or none found")
+        write_list(rows, out)
     except (LogCodeError, OSError) as error:
         print(f"log_codes: {error}", file=sys.stderr)
         return 1

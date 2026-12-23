@@ -394,6 +394,14 @@ class DecodeTest(unittest.TestCase):
         for line in (f"{stamp}DEBUG Router {info}\n", f"{stamp}INFO  Router got {info}\n", f"INFO  Router {info}\n"):
             self.assertEqual(log_codes.decode_line(line, rows), line)
 
+    def test_a_syslog_severity_must_match_the_level(self):
+        rows = rows_for(("I", "heard %d"))
+        message = coded("I", "heard %d", " 5")
+        self.assertEqual(log_codes.decode_line(f"<134>1 - n a - - -  [12]: {message}", rows), "<134>1 - n a - - -  [12]: heard 5")
+        for pri in (131, 135, 132):  # ERROR, DEBUG and WARN severities
+            line = f"<{pri}>1 - n a - - -  [12]: {message}"
+            self.assertEqual(log_codes.decode_line(line, rows), line)
+
     def test_tag_length_is_measured_in_bytes(self):
         self.assertEqual(log_codes.tag_of("[" + "a" * 22 + "] x"), "[" + "a" * 22 + "] ")
         self.assertEqual(log_codes.tag_of("[" + "a" * 23 + "] x"), "")
@@ -557,6 +565,21 @@ class ListTest(unittest.TestCase):
         self.assertIn("share the code", err)
         self.assertEqual(old.read_bytes(), before)
 
+    def test_a_list_with_two_columns_of_one_name_is_refused(self):
+        path = self.dir / "dup.csv"
+        row = rows_for(("I", "one"))
+        code = next(iter(row))
+        path.write_text(f"code,level,format,source,source\n{code},I,one,a.cpp,b.cpp\n")
+        with self.assertRaisesRegex(log_codes.LogCodeError, "share a name"):
+            log_codes.read_list(path)
+
+    def test_a_list_with_an_absurd_specifier_is_refused(self):
+        fmt = "%" + "0" * 4000 + "*1d"
+        path = self.dir / "long.csv"
+        path.write_text(f"code,level,format,source\n{log_codes.code_of('I', fmt)},I,{fmt},\n")
+        with self.assertRaisesRegex(log_codes.LogCodeError, "no printf takes"):
+            log_codes.read_list(path)
+
     def test_merge_refuses_columns_it_would_lose(self):
         old = self.write("old.csv", rows_for(("I", "one")))
         new = self.write("new.csv", rows_for(("I", "two")))
@@ -607,6 +630,13 @@ class ListTest(unittest.TestCase):
         status, err = self.post_link(image_of(("I", "clash 116839"), ("I", "clash 1114786")))
         self.assertEqual(status, 1)
         self.assertIn("share the code", err)
+
+    def test_a_failed_check_keeps_the_last_good_list(self):
+        self.assertEqual(self.post_link(image_of(("I", "one")))[0], 0)
+        good = (self.dir / "out.csv").read_bytes()
+        status, _ = self.post_link(image_of(("I", "one"), codes=[("I", "not listed")]))
+        self.assertEqual(status, 1)
+        self.assertEqual((self.dir / "out.csv").read_bytes(), good)
 
     def test_the_placeholder_link_is_left_alone(self):
         self.assertEqual(self.post_link(b"", flag="Build"), (0, ""))
@@ -764,6 +794,11 @@ class VersionTest(unittest.TestCase):
         line = f"{HEADER}{coded('I', self.SECOND)} ~v{self.NEW}"
         note = f" [log_codes: not in the lists for version {self.NEW}]"
         self.assertEqual(self.decode(f"{line}\n" * 2, *lists), f"{line}{note}\n" * 2)
+
+    def test_an_empty_list_of_the_same_release_is_still_named(self):
+        (self.dir / f"firmware-a-{self.OLD}.log-codes.csv").write_text("code,level,format,source\n")
+        out = self.decode(f"{HEADER}{coded('I', 'idle')} ~v2.8.4.deadbee\n", self.dir / f"firmware-a-{self.OLD}.log-codes.csv")
+        self.assertIn("using the lists for 2.8.4", out)
 
     def test_a_releases_lists_are_merged_once_per_log(self):
         rows, versions = log_codes.read_lists([self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "n %d"))])
