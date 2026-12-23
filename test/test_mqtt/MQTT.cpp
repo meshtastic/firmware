@@ -3,8 +3,9 @@
 // Why: the broker is a second, non-RF ingress into the mesh and the firmware's outbound
 // mirror; a policy regression can leak private positions or accept forged downlink.
 // Regression guarded: a proxied packet read from the wrong variant, a private position
-// published on a public server, a decoded admin reply published to the broker, and a
-// signature policy bypass on downlink.
+// published on a public server, a decoded admin reply published to the broker, a
+// signature policy bypass on downlink, and a backlog that is left queued after a reconnect
+// or overtaken by newer packets.
 
 #include "DebugConfiguration.h"
 #include "TestUtil.h"
@@ -678,6 +679,90 @@ void test_sendQueued(void)
     TEST_ASSERT_EQUAL_STRING("msh/2/e/test/!12345678", topic.c_str());
     TEST_ASSERT_TRUE(env.validDecode);
     TEST_ASSERT_EQUAL(decoded.id, env.packet->id);
+}
+
+// Send a decoded packet that can be told apart by its id.
+static void sendWithId(PacketId id)
+{
+    meshtastic_MeshPacket packet = decoded;
+    packet.id = id;
+    mqtt->onSend(encrypted, packet, 0);
+}
+
+// Ids of the packets the server received, in order of arrival.
+static std::string publishedIds()
+{
+    std::string ids;
+    for (const auto &[topic, payload] : pubsub->published_) {
+        const DecodedServiceEnvelope &env = std::get<DecodedServiceEnvelope>(payload);
+        TEST_ASSERT_TRUE(env.validDecode);
+        ids += (ids.empty() ? "" : " ") + std::to_string(env.packet->id);
+    }
+    return ids;
+}
+
+// Queue one packet per id while the MQTT server is disconnected, then let the next reconnect succeed.
+static void queueWhileDisconnected(std::initializer_list<PacketId> ids)
+{
+    moduleConfig.mqtt.map_reporting_enabled = false; // Only the packets under test should be published.
+    pubsub->connected_ = false;
+    pubsub->refuseConnection_ = true;
+    for (PacketId id : ids)
+        sendWithId(id);
+    TEST_ASSERT_EQUAL(ids.size(), unitTest->queueSize());
+    TEST_ASSERT_TRUE(pubsub->published_.empty());
+    pubsub->refuseConnection_ = false;
+}
+
+// One reconnect must publish the whole backlog, oldest first. Publishing a single entry per reconnect strands the
+// rest until the next outage, when they go out long after newer packets from the same node.
+void test_sendQueued_drainsWholeBacklogInOrder(void)
+{
+    queueWhileDisconnected({101, 102, 103, 104, 105});
+
+    loopUntil([] { return pubsub->published_.size() >= 5; });
+
+    TEST_ASSERT_EQUAL_STRING("101 102 103 104 105", publishedIds().c_str());
+    TEST_ASSERT_EQUAL(0, unitTest->queueSize());
+}
+
+// A packet sent after the reconnect must not overtake the backlog: receivers keep the last value they see, so an older
+// packet published after a newer one wins.
+void test_sendQueued_newPacketWaitsForBacklog(void)
+{
+    queueWhileDisconnected({101, 102, 103});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+    TEST_ASSERT_TRUE(unitTest->getPubSub().connected());
+    TEST_ASSERT_EQUAL_STRING("101", publishedIds().c_str());
+
+    sendWithId(104);
+    loopUntil([] { return pubsub->published_.size() >= 4; });
+    TEST_ASSERT_EQUAL_STRING("101 102 103 104", publishedIds().c_str());
+
+    // With the backlog gone, packets are published directly again.
+    sendWithId(105);
+    TEST_ASSERT_EQUAL_STRING("101 102 103 104 105", publishedIds().c_str());
+    TEST_ASSERT_EQUAL(0, unitTest->queueSize());
+}
+
+// The proxy only has a backlog when it is switched on while packets are queued for the direct connection. The same
+// order applies there.
+void test_sendQueued_newPacketWaitsForBacklogWithProxy(void)
+{
+    queueWhileDisconnected({101, 102});
+    moduleConfig.mqtt.proxy_to_client_enabled = true;
+
+    sendWithId(103);
+    loopUntil([] { return mockMeshService->messages_.size() >= 3; });
+
+    std::string ids;
+    for (const auto &m : mockMeshService->messages_) {
+        const DecodedServiceEnvelope env(m.payload_variant.data.bytes, m.payload_variant.data.size);
+        TEST_ASSERT_TRUE(env.validDecode);
+        ids += (ids.empty() ? "" : " ") + std::to_string(env.packet->id);
+    }
+    TEST_ASSERT_EQUAL_STRING("101 102 103", ids.c_str());
+    TEST_ASSERT_TRUE(pubsub->published_.empty());
 }
 
 // Verify reconnecting with the proxy enabled does not reconnect to a MQTT server.
@@ -1725,6 +1810,9 @@ void setup()
     RUN_TEST(test_noRangeTestAppOnDefaultServer);
     RUN_TEST(test_noDetectionSensorAppOnDefaultServer);
     RUN_TEST(test_sendQueued);
+    RUN_TEST(test_sendQueued_drainsWholeBacklogInOrder);
+    RUN_TEST(test_sendQueued_newPacketWaitsForBacklog);
+    RUN_TEST(test_sendQueued_newPacketWaitsForBacklogWithProxy);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);
     RUN_TEST(test_receiveEmptyMeshPacket);
     RUN_TEST(test_receiveDecodedProto);
