@@ -532,10 +532,13 @@ template <typename T> int16_t LR20x0Interface<T>::trySetStandby()
     // here, before its delay is up, and the standby below would cut it off with its payload still in the radio
     checkNotificationExcept(TRANSMIT_DELAY_COMPLETED);
 
+    const bool wasReceiving = isReceiving || rxArmedContinuous;
     int16_t err = lora.standby();
 
     if (err != RADIOLIB_ERR_NONE) {
         LOG_DEBUG_RADIO("LR20x0 standby failed, err %d", err);
+    } else if (wasReceiving) {
+        discardUnreadRxFrame(); // standby cut off a frame part-way: its bytes would prefix the next one
     }
 
     isReceiving = false; // If we were receiving, not any more
