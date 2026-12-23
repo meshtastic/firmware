@@ -765,6 +765,15 @@ class VersionTest(unittest.TestCase):
         note = f" [log_codes: not in the lists for version {self.NEW}]"
         self.assertEqual(self.decode(f"{line}\n" * 2, *lists), f"{line}{note}\n" * 2)
 
+    def test_a_releases_lists_are_merged_once_per_log(self):
+        rows, versions = log_codes.read_lists([self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", "n %d"))])
+        line = f"{HEADER}{coded('I', 'n %d', ' 5')} ~v2.8.4.deadbee\n"
+        releases = {}
+        with mock.patch.object(log_codes, "merge_rows", wraps=log_codes.merge_rows) as merge:
+            for _ in range(3):
+                self.assertTrue(log_codes.decode_line(line, rows, versions, set(), releases).startswith(f"{HEADER}n 5"))
+        self.assertEqual(merge.call_count, 1)
+
     def test_fallback_lists_that_disagree_on_a_code_are_not_guessed(self):
         lists = [
             self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", self.FIRST)),

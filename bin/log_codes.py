@@ -460,10 +460,22 @@ def message_of(body, rows):
     return code, row
 
 
-def decode_line(line, rows, versions=None, noted=None):
+def release_rows(versions, release, releases=None):
+    """The merged rows of the lists of one release, or None; kept in releases, if given, for the next line."""
+    if releases is not None and release in releases:
+        return releases[release]
+    same = [rows_of for named, rows_of in versions.items() if FILE_VERSION.match(named).group(1) == release]
+    merged = merge_rows(same) if same else None
+    if releases is not None:
+        releases[release] = merged
+    return merged
+
+
+def decode_line(line, rows, versions=None, noted=None, releases=None):
     """Decode one line, its ending included. Unknown codes stay; what cannot be told is noted, not guessed.
 
     versions maps a version to its rows. A line's version that is not in it is noted, once if noted is a set.
+    releases, a dict, keeps each release's merged lists from line to line.
     """
     body, colour, ending = split_line(line)
     version = LINE_VERSION.search(body)
@@ -475,16 +487,16 @@ def decode_line(line, rows, versions=None, noted=None):
     if version and versions is not None:
         name, release = version.group(2), version.group(3)
         where = f"{name} of {version.group(4)}" if version.group(4) else name
-        same = [rows_of for named, rows_of in versions.items() if FILE_VERSION.match(named).group(1) == release]
         if name in versions:
             # Another version may use the code for another message, so its lists are no help.
             rows = versions[name]
             if start.group(1) not in rows:
                 return f"{body}{colour} [log_codes: not in the lists for version {where}]{ending}"
         else:
-            if same:
-                # A build of the same release, such as a fork's with a pin moved, most likely shares its messages.
-                rows = merge_rows(same)
+            # A build of the same release, such as a fork's with a pin moved, most likely shares its messages.
+            same = release_rows(versions, release, releases)
+            if same is not None:
+                rows = same
             if noted is None or name not in noted:
                 used = f"the lists for {release}" if same else "the lists given"
                 note = f" [log_codes: no list for version {where}, using {used}]"
@@ -629,11 +641,11 @@ def cmd_decode(args):
     if len(logs) > 1:
         raise LogCodeError(f"one log at a time: {', '.join(logs)}")
     rows, versions = read_lists(lists)
-    noted = set()
+    noted, releases = set(), {}
     handle = open(logs[0], "rb") if logs else sys.stdin.buffer
     for raw in iter(handle.readline, b""):
         line = raw.decode("utf-8", "replace")
-        sys.stdout.write(decode_line(line, rows, versions, noted))
+        sys.stdout.write(decode_line(line, rows, versions, noted, releases))
         sys.stdout.flush()
 
 
