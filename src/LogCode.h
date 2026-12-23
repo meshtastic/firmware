@@ -68,12 +68,15 @@ __attribute__((noinline)) inline bool isCoded(const char *format)
 }
 
 /// A coded message holds no text of its own, so a line break before its end came from a value: 0x1E stands for it.
+/// A 0x1E already in a value becomes "#", as the console prints it, so it is not read back as a line break.
 inline void keepOnOneLine(const char *format, char *message)
 {
     if (!isCoded(format))
         return;
     for (; *message; message++)
-        if (*message == '\n' && message[1])
+        if (*message == 0x1E)
+            *message = '#';
+        else if (*message == '\n' && message[1])
             *message = 0x1E;
 }
 

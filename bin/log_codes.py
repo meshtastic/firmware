@@ -7,15 +7,16 @@
   log_codes.py decode LIST... [capture.log]             print a log (or stdin) with the messages in full
 
 A code is decoded only where the device puts one, at the start of a message: after the log line's
-prefix and tag, if it has them. The device's own syslog header counts as a prefix. Values are not escaped on the device, so a line that can be split into
-values in more than one way is left as it is, with a note. A coded message is always one line: the
-device sends 0x1E for a line break inside a value, and decode turns it back. A message whose text value
-is not closed on its line was cut: it is called incomplete.
+prefix and tag, if it has them. The device's own syslog header and what "dmshell_client.py --peer-log"
+writes count as prefixes, the latter if the thread name is one word. Values are not escaped on the
+device, so a line that can be split into values in more than one way is left as it is, with a note. A
+coded message is always one line: the device sends 0x1E for a line break inside a value, and decode
+turns it back. A message whose text value is not closed on its line was cut: it is called incomplete.
 
 The device ends each coded line with " ~v<version>", or " ~V<version>" if the message lost text to a
 buffer: that one is left as it is, as incomplete. decode takes the version off and reads the line with the
-list whose file name holds it. A LIST is a .csv file or a folder of them. A version that none of them
-names is noted once, and the lists given are used.
+list whose file name holds it, and no other: a code missing there is noted and left. A LIST is a .csv file
+or a folder of them. A version that none of them names is noted once, and the lists given are used.
 """
 
 import argparse
@@ -25,7 +26,6 @@ import re
 import shutil
 import struct
 import sys
-from collections import ChainMap
 from pathlib import Path
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
@@ -50,10 +50,12 @@ SPEC_PARTS = re.compile(
 ANSI = re.compile("\x1b\\[[0-9;]*m")
 # What Syslog::_sendLog() sends before a message. A header added by a syslog server is not read.
 SYSLOG = r"<\d{1,3}>1 - [^\n]*? - - - (?:\ufeff| )\[\d+\]: "
+# What format_peer_log_record() in bin/dmshell_client.py writes before the level. The thread name follows that.
+PEER_LOG = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} node_time=\d+ "
 PREFIX = re.compile(
-    rf"(?:{SYSLOG})?(?:{ANSI.pattern})*"
+    rf"(?:{SYSLOG}|(?P<peer>{PEER_LOG}))?(?:{ANSI.pattern})*"
     rf"(?:(?P<level>DEBUG|INFO |WARN |ERROR|CRIT |TRACE|HEAP ) (?:{ANSI.pattern})*"
-    r"\| (?:\?\?:\?\?:\?\?|\d\d:\d\d:\d\d) \d+(?:\.\d+)? )?"
+    r"(?(peer)\S+ |\| (?:\?\?:\?\?:\?\?|\d\d:\d\d:\d\d) \d+(?:\.\d+)? ))?"
     r"(?:\[heap \d+\] )?(?:\[[^\]\x1b]*\] )?"
     rf"(?:{ANSI.pattern})*"
 )
@@ -448,13 +450,17 @@ def decode_line(line, rows, versions=None, noted=None):
     body, colour, ending = split_line(line)
     version = LINE_VERSION.search(body)
     text = body[: version.start()] if version else body
-    if not CODE.match(text, PREFIX.match(text).end()):
+    start = CODE.match(text, PREFIX.match(text).end())
+    if not start:
         return line
     note = ""
     if version and versions is not None:
         name = version.group(2)
         if name in versions:
-            rows = ChainMap(versions[name], rows)
+            # Another version may use the code for another message, so its lists are no help.
+            rows = versions[name]
+            if start.group(1) not in rows:
+                return f"{body}{colour} [log_codes: not in the lists for version {name}]{ending}"
         elif noted is None or name not in noted:
             note = f" [log_codes: no list for version {name}, using the lists given]"
             if noted is not None:

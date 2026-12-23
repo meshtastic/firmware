@@ -227,6 +227,13 @@ static std::string cutSuffix()
     return suffix;
 }
 
+// A coded format with the made-up code "~abcde0". It is put together here because a whole one in the image would
+// fail the build's own check that every code in it is listed.
+static std::string withCode(const char *rest, const char *tag = "")
+{
+    return std::string(tag) + "~abcde" + "0" + rest;
+}
+
 // What the console prints for a coded line: the message, the version, then the line end.
 static std::string consoleLine(const char *message)
 {
@@ -236,16 +243,23 @@ static std::string consoleLine(const char *message)
 void test_line_breaks_in_a_coded_message_become_0x1e()
 {
     TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \"a\036b\"", "~abcde0 \"a\nb\"")).c_str(),
-                             printedByConsole("~abcde0 \"%s\"\n", "a\nb").c_str());
+                             printedByConsole(withCode(" \"%s\"\n").c_str(), "a\nb").c_str());
     TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \"a\036b\036\036c\" 1", "~abcde0 \"a\nb\n\nc\" 1")).c_str(),
-                             printedByConsole("~abcde0 \"%s\" %d\n", "a\nb\n\nc", 1).c_str());
+                             printedByConsole(withCode(" \"%s\" %d\n").c_str(), "a\nb\n\nc", 1).c_str());
     // A value ending in a break, also with nothing but the line's end after it.
     TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \"a\036\"", "~abcde0 \"a\n\"")).c_str(),
-                             printedByConsole("~abcde0 \"%s\"\n", "a\n").c_str());
+                             printedByConsole(withCode(" \"%s\"\n").c_str(), "a\n").c_str());
     TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("~abcde0 \036", "~abcde0 \n")).c_str(),
-                             printedByConsole("~abcde0 %c\n", '\n').c_str());
+                             printedByConsole(withCode(" %c\n").c_str(), '\n').c_str());
     TEST_ASSERT_EQUAL_STRING(consoleLine(ON_DEVICE("[TM] ~abcde0 \"a\036b\"", "[TM] ~abcde0 \"a\nb\"")).c_str(),
-                             printedByConsole("[TM] ~abcde0 \"%s\"\n", "a\nb").c_str());
+                             printedByConsole(withCode(" \"%s\"\n", "[TM] ").c_str(), "a\nb").c_str());
+}
+
+void test_0x1e_in_a_value_is_not_taken_for_a_line_break()
+{
+    TEST_ASSERT_EQUAL_STRING((ON_DEVICE("~abcde0 \"a#b\036c\"", "~abcde0 \"a\036b\nc\"") + versionSuffix()).c_str(),
+                             sentAsRecord(withCode(" \"%s\"\n").c_str(), "a\036b\nc").c_str());
+    TEST_ASSERT_EQUAL_STRING("plain a\036b", sentAsRecord("plain %s\n", "a\036b").c_str());
 }
 
 void test_a_forged_log_line_in_a_value_cannot_start_a_line()
@@ -253,14 +267,15 @@ void test_a_forged_log_line_in_a_value_cannot_start_a_line()
     const char *forged = "hi\nINFO  | ??:??:?? 1 ~fake";
     TEST_ASSERT_EQUAL_STRING(
         consoleLine(ON_DEVICE("~abcde0 \"hi\036INFO  | ??:??:?? 1 ~fake\"", "~abcde0 \"hi\nINFO  | ??:??:?? 1 ~fake\"")).c_str(),
-        printedByConsole("~abcde0 \"%s\"\n", forged).c_str());
+        printedByConsole(withCode(" \"%s\"\n").c_str(), forged).c_str());
 }
 
 void test_a_coded_line_ends_with_the_version()
 {
-    TEST_ASSERT_EQUAL_STRING(consoleLine("~abcde0 1").c_str(), printedByConsole("~abcde0 %d\n", 1).c_str());
-    TEST_ASSERT_EQUAL_STRING(consoleLine("[TM] ~abcde0").c_str(), printedByConsole("[TM] ~abcde0\n").c_str());
-    TEST_ASSERT_EQUAL_STRING(("~abcde0 1" + versionSuffix()).c_str(), sentAsRecord("~abcde0 %d\n", 1).c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine("~abcde0 1").c_str(), printedByConsole(withCode(" %d\n").c_str(), 1).c_str());
+    TEST_ASSERT_EQUAL_STRING(consoleLine(withCode("", "[TM] ").c_str()).c_str(),
+                             printedByConsole(withCode("\n", "[TM] ").c_str()).c_str());
+    TEST_ASSERT_EQUAL_STRING(("~abcde0 1" + versionSuffix()).c_str(), sentAsRecord(withCode(" %d\n").c_str(), 1).c_str());
     TEST_ASSERT_EQUAL_STRING("text 1\n", printedByConsole("text %d\n", 1).c_str());
     TEST_ASSERT_EQUAL_STRING("[TM] text\n", printedByConsole("[TM] text\n").c_str());
     TEST_ASSERT_EQUAL_STRING("text 1", sentAsRecord("text %d\n", 1).c_str());
@@ -271,7 +286,7 @@ void test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version()
     std::string value;
     for (int i = 0; i < 100; i++)
         value += "abcdefg\n"; // longer than the 512 bytes of the portduino buffer
-    const std::string out = printedByConsole("~abcde0 \"%s\"\n", value.c_str());
+    const std::string out = printedByConsole(withCode(" \"%s\"\n").c_str(), value.c_str());
     const std::string tail = cutSuffix() + "\n";
 
     TEST_ASSERT_EQUAL_size_t(511 + versionSuffix().size(), out.size());
@@ -282,7 +297,7 @@ void test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version()
 void test_the_serial_api_record_is_cut_to_keep_the_version()
 {
     const std::string value(372, 'a'); // fits the record's 384 bytes, but not with the version
-    const std::string out = sentAsRecord("~abcde0 \"%s\"\n", value.c_str());
+    const std::string out = sentAsRecord(withCode(" \"%s\"\n").c_str(), value.c_str());
 
     TEST_ASSERT_EQUAL_size_t(ON_DEVICE(383, 382), out.size());
     TEST_ASSERT_EQUAL_STRING(cutSuffix().c_str(), out.substr(out.size() - cutSuffix().size()).c_str());
@@ -290,7 +305,8 @@ void test_the_serial_api_record_is_cut_to_keep_the_version()
 
 void test_adding_the_version_marks_a_message_that_lost_text()
 {
-    const char *format = "~abcde0 %d\n";
+    const std::string coded = withCode(" %d\n");
+    const char *format = coded.c_str();
     char message[24] = "~abcde0 12\n";
     logcode::addVersion(format, message, sizeof(message), 11, "1.2.3");
     TEST_ASSERT_EQUAL_STRING("~abcde0 12 ~v1.2.3\n", message);
@@ -327,7 +343,7 @@ void test_an_uncoded_message_keeps_its_line_breaks()
 void test_serial_api_record_of_a_coded_message_is_one_line()
 {
     TEST_ASSERT_EQUAL_STRING((ON_DEVICE("~abcde0 \"a\036b\036\"", "~abcde0 \"a\nb\n\"") + versionSuffix()).c_str(),
-                             sentAsRecord("~abcde0 \"%s\"\n", "a\nb\n").c_str());
+                             sentAsRecord(withCode(" \"%s\"\n").c_str(), "a\nb\n").c_str());
 }
 
 void setup()
@@ -353,6 +369,7 @@ void setup()
     RUN_TEST(test_log_text_keeps_one_message);
     RUN_TEST(test_one_message_is_stored_once);
     RUN_TEST(test_line_breaks_in_a_coded_message_become_0x1e);
+    RUN_TEST(test_0x1e_in_a_value_is_not_taken_for_a_line_break);
     RUN_TEST(test_a_forged_log_line_in_a_value_cannot_start_a_line);
     RUN_TEST(test_a_coded_line_ends_with_the_version);
     RUN_TEST(test_a_message_cut_to_the_buffer_keeps_its_line_end_and_version);

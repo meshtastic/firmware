@@ -375,6 +375,20 @@ class DecodeTest(unittest.TestCase):
         for prefix in ("Dec 22 12:00:00 host <134>1 - n a - - - \ufeff[12]: ", "<134>1 - n a - - - "):
             self.assertEqual(log_codes.decode_line(prefix + message, rows), prefix + message)
 
+    def test_a_peer_log_of_dmshell_is_read(self):
+        rows = rows_for(("I", "heard %d"), ("W", "[TM] %u dropped"))
+        stamp = "2026-12-22 20:39:11.042 node_time=1797950351 "
+        info, warn = coded("I", "heard %d", " 5"), coded("W", "[TM] %u dropped", " 3")
+        for line, text in (
+            (f"INFO  Router {info}", "INFO  Router heard 5"),
+            (f"INFO  - {info}", "INFO  - heard 5"),
+            (f"WARN  Router [TM] {warn}", "WARN  Router [TM] 3 dropped"),
+        ):
+            self.assertEqual(log_codes.decode_line(f"{stamp}{line} ~v2.8.4\n", rows), f"{stamp}{text}\n")
+        # The wrong level, a code further on in the text, and a source with no such stamp before it.
+        for line in (f"{stamp}DEBUG Router {info}\n", f"{stamp}INFO  Router got {info}\n", f"INFO  Router {info}\n"):
+            self.assertEqual(log_codes.decode_line(line, rows), line)
+
     def test_tag_length_is_measured_in_bytes(self):
         self.assertEqual(log_codes.tag_of("[" + "a" * 22 + "] x"), "[" + "a" * 22 + "] ")
         self.assertEqual(log_codes.tag_of("[" + "a" * 23 + "] x"), "")
@@ -718,6 +732,15 @@ class VersionTest(unittest.TestCase):
         line = HEADER + coded("I", self.FIRST)
         log = f"{line} ~v{self.NEW}\n{line} ~v{self.OLD}\n"
         self.assertEqual(self.decode(log, *lists), f"{HEADER}{self.SECOND}\n{HEADER}{self.FIRST}\n")
+
+    def test_a_code_missing_from_its_versions_list_is_not_read_with_another(self):
+        lists = [
+            self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", self.FIRST)),
+            self.list_of(f"firmware-a-{self.NEW}.log-codes.csv", ("I", "idle")),
+        ]
+        line = f"{HEADER}{coded('I', self.SECOND)} ~v{self.NEW}"
+        note = f" [log_codes: not in the lists for version {self.NEW}]"
+        self.assertEqual(self.decode(f"{line}\n" * 2, *lists), f"{line}{note}\n" * 2)
 
     def test_a_folder_of_lists_and_two_boards_of_one_version(self):
         folder = self.dir / "lists"
