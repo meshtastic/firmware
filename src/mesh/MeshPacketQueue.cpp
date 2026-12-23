@@ -198,6 +198,16 @@ meshtastic_MeshPacket *MeshPacketQueue::reserveFrontReady(uint32_t now, uint32_t
     return p;
 }
 
+void MeshPacketQueue::requeueReserved(meshtastic_MeshPacket *p)
+{
+    const uint8_t rank = packetPathRank(p);
+    concurrency::LockGuard guard(&lock);
+    auto it = queue.begin();
+    while (it != queue.end() && CompareMeshPacketFunc(it->packet, it->pathRank, p, rank))
+        ++it;
+    queue.insert(it, QueueEntry{p, rank});
+}
+
 static bool queuePacketMatchesPath(const meshtastic_MeshPacket *p, const PathRef *path)
 {
     if (!path)

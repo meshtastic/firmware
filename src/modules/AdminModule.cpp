@@ -114,11 +114,6 @@ static void writeSecret(char *buf, size_t bufsz, const char *currentVal)
  */
 bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r)
 {
-    return handleReceivedProtobuf(mp, r, RxContext{});
-}
-
-bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r, const RxContext &rx)
-{
     // if handled == false, then let others look at this message also if they want
     bool handled = false;
     assert(r);
@@ -165,8 +160,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
-    const RxContext *arrival = rxContextIsValid(rx) ? &rx : nullptr;
-    const char *channelName = arrival ? channels.getNameForPath(mp.channel, rx.path) : ch->settings.name;
+    const RxContext *arrival = arrivalOf(mp);
+    const char *channelName = arrival ? channels.getNameForPath(mp.channel, arrival->path) : ch->settings.name;
     const bool isResponse = messageIsResponse(r);
     // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
     const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);

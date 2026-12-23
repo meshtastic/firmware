@@ -14,6 +14,9 @@ std::vector<MeshModule *> *MeshModule::modules;
 
 const meshtastic_MeshPacket *MeshModule::currentRequest;
 RxSource MeshModule::currentRequestSource = RX_SRC_RADIO;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+RxContext MeshModule::currentRequestRx;
+#endif
 uint8_t MeshModule::numPeriodicModules = 0;
 
 /**
@@ -142,10 +145,16 @@ meshtastic_MeshPacket *MeshModule::allocErrorResponse(meshtastic_Routing_Error e
     return r;
 }
 
-void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, const RxContext &rx)
+void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, const RxContext *rx)
 {
     // LOG_DEBUG("In call modules");
-    const bool captured = rxContextIsValid(rx);
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    constexpr const RxContext *arrival = nullptr;
+    (void)rx;
+#else
+    currentRequestRx = rx ? *rx : RxContext{};
+    const RxContext *const arrival = rxContextIsValid(currentRequestRx) ? &currentRequestRx : nullptr;
+#endif
     bool moduleFound = false;
 
     // We now allow **encrypted** packets to pass through the modules
@@ -188,9 +197,10 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, cons
             /// Also: if a packet comes in on the local PC interface, we don't check for bound channels, because it is TRUSTED and
             /// it needs to to be able to fetch the initial admin packets without yet knowing any channels.
 
-            const char *boundName = ch ? (captured ? channels.getNameForPath(mp.channel, rx.path) : ch->settings.name) : nullptr;
+            const char *boundName =
+                ch ? (arrival ? channels.getNameForPath(mp.channel, arrival->path) : ch->settings.name) : nullptr;
             bool rxChannelOk = !pi.boundChannel || (mp.from == 0) || (ch && strcasecmp(boundName, pi.boundChannel) == 0);
-            if (rxChannelOk && captured && ch && !mp.pki_encrypted && !channels.channelOnPath(mp.channel, rx.path))
+            if (rxChannelOk && arrival && ch && !mp.pki_encrypted && !channels.channelOnPath(mp.channel, arrival->path))
                 rxChannelOk = false;
 
             if (!rxChannelOk) {
@@ -203,7 +213,7 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, cons
                 } else
                     printPacket("packet on wrong channel, but can't respond", &mp);
             } else {
-                ProcessMessage handled = pi.handleReceived(mp, src, rx);
+                ProcessMessage handled = pi.handleReceived(mp);
 
                 // Possibly send replies (but only if the message was directed to us specifically, i.e. not for promiscious
                 // sniffing) also: we only let the one module send a reply, once that happens, remaining modules are not
@@ -265,7 +275,6 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, cons
             // SECURITY NOTE! I considered sending back a different error code if we didn't find the psk (i.e. !isDecoded)
             // but opted NOT TO.  Because it is not a good idea to let remote nodes 'probe' to find out which PSKs were "good" vs
             // bad.
-            const RxContext *arrival = rxContextIsValid(rx) ? &rx : nullptr;
             routingModule->sendAckNak(meshtastic_Routing_Error_NO_RESPONSE, getFrom(&mp), mp.id, mp.channel,
                                       routingModule->getHopLimitForResponse(mp), false, nullptr, arrival);
         }

@@ -2289,7 +2289,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src, const RxCo
         {
             // RoutingModule queues the relay from here; it forwards p_encrypted's payload rather than re-encoding p
             ReceivedFrameScope frame(*this, p_encrypted);
-            MeshModule::callModules(*p, src, rx ? *rx : RxContext{});
+            MeshModule::callModules(*p, src, rx);
         }
 
 #if !MESHTASTIC_EXCLUDE_MQTT

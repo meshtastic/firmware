@@ -1021,6 +1021,26 @@ void test_receiveNoVariantFromProxyIsIgnored(void)
     TEST_ASSERT_TRUE(mockRouter->packets_.empty());
 }
 
+// The table a node starts with: a blank primary, then unused slots that are blank too. Every one of them answers to the
+// preset's name, and only the primary is a channel.
+void test_receiveOnDefaultChannelTable(void)
+{
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    channelFile.channels[0].settings.name[0] = '\0';
+    channelFile.channels_count = MAX_NUM_CHANNELS;
+    for (uint8_t i = 1; i < MAX_NUM_CHANNELS; i++) {
+        channelFile.channels[i] = meshtastic_Channel_init_zero;
+        channelFile.channels[i].index = i;
+        channelFile.channels[i].role = meshtastic_Channel_Role_DISABLED;
+    }
+    channels.onConfigChanged();
+
+    unitTest->publish(&decoded, "!87654321", "LongFast");
+
+    TEST_ASSERT_EQUAL_MESSAGE(1, mockRouter->packets_.size(), "a downlink on the default channel must be accepted");
+}
+
 // Packets should be ignored if downlink is not enabled.
 void test_receiveWithoutChannelDownlink(void)
 {
@@ -2063,6 +2083,7 @@ void setup()
     RUN_TEST(test_receiveEmptyDataFromProxy);
     RUN_TEST(test_receiveTextVariantFromProxyIsNotReadAsBytes);
     RUN_TEST(test_receiveNoVariantFromProxyIsIgnored);
+    RUN_TEST(test_receiveOnDefaultChannelTable);
     RUN_TEST(test_receiveWithoutChannelDownlink);
     RUN_TEST(test_receiveEncryptedPKITopicToUs);
     RUN_TEST(test_receiveIgnoresOwnPublishedMessages);

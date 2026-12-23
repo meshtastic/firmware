@@ -32,8 +32,12 @@ struct RxStatus {
 class RadioPathHooks
 {
   public:
-    static bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p);
+    /// False drops the packet. *retuned is set when the radio moved to a channel nobody has listened on yet, so the driver
+    /// owes a fresh transmit delay before the scan.
+    static bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, bool *retuned = nullptr);
     static void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome);
+    /// Release a packet that leaves the queue without a TX attempt.
+    static void dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p);
     static float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p);
     static bool selectTx(meshtastic_MeshPacket &p, const TxIntent &intent);
     static uint8_t channelForPacket(const meshtastic_MeshPacket &p);
@@ -134,8 +138,12 @@ class RadioPathHook
 class RadioPathHooks
 {
   public:
-    static bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p);
+    /// False drops the packet. *retuned is set when the radio moved to a channel nobody has listened on yet, so the driver
+    /// owes a fresh transmit delay before the scan.
+    static bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, bool *retuned = nullptr);
     static void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome);
+    /// Release a packet that leaves the queue without a TX attempt.
+    static void dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p);
     static float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p);
     static bool selectTx(meshtastic_MeshPacket &p, const TxIntent &intent);
     static uint8_t channelForPacket(const meshtastic_MeshPacket &p);

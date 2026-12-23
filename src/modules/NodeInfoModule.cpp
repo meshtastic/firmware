@@ -23,11 +23,6 @@ static constexpr uint32_t NodeInfoReplySuppressSeconds = USERPREFS_NODEINFO_REPL
 
 bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_User *pptr)
 {
-    return handleReceivedProtobuf(mp, pptr, RxContext{});
-}
-
-bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_User *pptr, const RxContext &rx)
-{
     suppressReplyForCurrentRequest = false;
 
     if (mp.from == nodeDB->getNodeNum()) {

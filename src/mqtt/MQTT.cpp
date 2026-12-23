@@ -99,12 +99,20 @@ inline bool shouldDropMqttDownlink(const meshtastic_MeshPacket &packet)
 static int8_t resolveMqttChannel(const char *channelId, bool &ambiguous)
 {
     ambiguous = false;
+    if (radioPathService.singlePath()) {
+        const ChannelIndex first = channels.getByName(channelId).index; // the primary when nothing matches
+        return strcmp(channelId, channels.getGlobalId(first)) == 0 ? (int8_t)first : -1;
+    }
     int8_t found = -1;
     const uint8_t numChannels = channels.getNumChannels();
-    const uint8_t pathCount = radioPathService.singlePath() ? 0 : radioPathService.publishedPathCount();
+    const uint8_t pathCount = radioPathService.publishedPathCount();
     for (uint8_t i = 0; i < numChannels; i++) {
+        // An unused slot is blank, so it answers to the preset's name just as a blank primary does
+        const meshtastic_Channel &c = channels.getByIndex(i);
+        if (!c.has_settings || c.role == meshtastic_Channel_Role_DISABLED)
+            continue;
         bool match = strcmp(channelId, channels.getGlobalId(i)) == 0;
-        if (!match && pathCount) {
+        if (!match) {
             for (uint8_t id = 0; id < pathCount; id++) {
                 const PathRef ref = radioPathService.refFor(id);
                 if (ref.valid() && channels.channelOnPath(i, ref) && strcmp(channelId, channels.getNameForPath(i, ref)) == 0) {

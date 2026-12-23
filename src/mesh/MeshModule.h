@@ -78,7 +78,7 @@ class MeshModule
      * The packet is const: modules must not rewrite a packet, so a relay can forward it as received.
      * TraceRouteModule::updateRoute() is the one exception, called by the Router before dispatch.
      */
-    static void callModules(const meshtastic_MeshPacket &mp, RxSource src = RX_SRC_RADIO, const RxContext &rx = RxContext{});
+    static void callModules(const meshtastic_MeshPacket &mp, RxSource src = RX_SRC_RADIO, const RxContext *rx = nullptr);
 
     static std::vector<MeshModule *> GetMeshModulesWithUIFrames(int startIndex);
     static bool isLoaded(const char *moduleName);
@@ -144,6 +144,17 @@ class MeshModule
     /// Where currentRequest came from. Only meaningful while currentRequest points at the packet being handled.
     static RxSource currentRequestSource;
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    static const RxContext *arrivalOf(const meshtastic_MeshPacket &) { return nullptr; }
+#else
+    /// The radio path mp arrived on, or nullptr if there is none or mp is not the packet being dispatched.
+    static const RxContext *arrivalOf(const meshtastic_MeshPacket &mp)
+    {
+        return currentRequest == &mp && rxContextIsValid(currentRequestRx) ? &currentRequestRx : nullptr;
+    }
+    static RxContext currentRequestRx;
+#endif
+
     // We keep track of the number of modules that send a periodic broadcast to schedule them spaced out over time
     static uint8_t numPeriodicModules;
 
@@ -172,14 +183,6 @@ class MeshModule
     it
     */
     virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) { return ProcessMessage::CONTINUE; }
-
-    /// Context-aware dispatch entry; modules that need arrival identity override this explicit form.
-    virtual ProcessMessage handleReceived(const meshtastic_MeshPacket &mp, RxSource src, const RxContext &rx)
-    {
-        (void)src;
-        (void)rx;
-        return handleReceived(mp);
-    }
 
     /** Messages can be received that have the want_response bit set.  If set, this callback will be invoked
      * so that subclasses can (optionally) send a response back to the original sender.

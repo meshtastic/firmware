@@ -408,7 +408,7 @@ class RadioInterface
     uint8_t appliedDetector = 0;
     uint8_t syncWord = RADIO_PATH_SYNC_WORD;
 
-    float savedFreq;
+    float savedFreq = 0;
     uint32_t savedChannelNum;
 
     void applyPathSnapshot(const RadioPath &path, const PathRef &pathRef);

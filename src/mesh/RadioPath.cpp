@@ -124,8 +124,10 @@ bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char 
         rec.region = effectiveCode;
         rec.preset = lora.modem_preset;
         addIssue(out, rec);
-        out.valid = false;
-        return false;
+        if (!options.ownSettings) {
+            out.valid = false;
+            return false;
+        }
     }
     if (region->profile->licensedOnly && !options.licensed) {
         RadioPathIssueRecord rec;
@@ -133,8 +135,10 @@ bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char 
         rec.region = region->code;
         rec.preset = lora.modem_preset;
         addIssue(out, rec);
-        out.valid = false;
-        return false;
+        if (!options.ownSettings) {
+            out.valid = false;
+            return false;
+        }
     }
 
     float checkBw = 0;
@@ -265,29 +269,6 @@ bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char 
         frequency = region->freqStart + (bwKHz / 2000) + region->profile->padding + (slot * width);
     }
     frequency += lora.frequency_offset;
-
-    const float halfBwMHz = bwKHz / 2000.0f;
-    const bool overrideFrequency = lora.override_frequency != 0;
-    const float baseFrequency = frequency - lora.frequency_offset;
-    // Slot-derived centres keep their documented overhang, but a frequency offset may not move the
-    // occupied bandwidth further outside the band than the documented slot already did.
-    const float allowedLow = overrideFrequency ? region->freqStart : std::min(region->freqStart, baseFrequency - halfBwMHz);
-    const float allowedHigh = overrideFrequency ? region->freqEnd : std::max(region->freqEnd, baseFrequency + halfBwMHz);
-    const bool bandOk = overrideFrequency
-                            ? ((frequency - halfBwMHz >= region->freqStart) && (frequency + halfBwMHz <= region->freqEnd))
-                            : ((baseFrequency >= region->freqStart) && (baseFrequency <= region->freqEnd) &&
-                               (frequency - halfBwMHz >= allowedLow) && (frequency + halfBwMHz <= allowedHigh));
-    if (!std::isfinite(frequency) || !std::isfinite(bwKHz) || !(bwKHz > 0.0f) || !bandOk ||
-        (overrideFrequency && region->code == meshtastic_Config_LoRaConfig_RegionCode_UNSET)) {
-        RadioPathIssueRecord rec;
-        rec.code = RadioPathIssue::OverrideFrequencyOutOfBand;
-        rec.region = region->code;
-        rec.preset = lora.modem_preset;
-        rec.bandwidthKHz = bwKHz;
-        addIssue(out, rec);
-        out.valid = false;
-        return false;
-    }
 
     RadioPath &path = out.path;
     path.frequencyMHz = frequency;
@@ -489,16 +470,9 @@ RadioPathIssue validateRadioPathForHardware(const RadioPath &path, bool licensed
         path.spreadFactor < LORA_SF_MIN || path.spreadFactor > LORA_SF_MAX || path.codingRate < LORA_CR_MIN ||
         path.codingRate > LORA_CR_MAX || !(path.bandwidthKHz > 0.0f))
         return RadioPathIssue::InvalidModulation;
-    const float halfBwMHz = path.bandwidthKHz / 2000.0f;
-    const float baseFrequency = path.frequencyMHz - path.frequencyOffsetMHz;
-    const float width = region->profile->spacing + 2 * region->profile->padding + path.bandwidthKHz / 1000.0f;
-    const float documentedCenter = region->freqStart + path.bandwidthKHz / 2000.0f + region->profile->padding + path.slot * width;
-    const bool documentedSlot =
-        path.slot != RADIO_PATH_SLOT_OVERRIDE && width > 0.0f && std::fabs(baseFrequency - documentedCenter) < 1e-3f;
-    const float allowedLow = documentedSlot ? std::min(region->freqStart, baseFrequency - halfBwMHz) : region->freqStart;
-    const float allowedHigh = documentedSlot ? std::max(region->freqEnd, baseFrequency + halfBwMHz) : region->freqEnd;
-    if (!(baseFrequency >= region->freqStart) || !(baseFrequency <= region->freqEnd) ||
-        !(path.frequencyMHz - halfBwMHz >= allowedLow) || !(path.frequencyMHz + halfBwMHz <= allowedHigh))
+    // The offset corrects this board's crystal and an override is the user's own choice, so neither has a band limit.
+    const float slotFrequency = path.frequencyMHz - path.frequencyOffsetMHz;
+    if (path.slot != RADIO_PATH_SLOT_OVERRIDE && (slotFrequency < region->freqStart || slotFrequency > region->freqEnd))
         return RadioPathIssue::OverrideFrequencyOutOfBand;
     if ((path.power > region->powerLimit) && !licensed)
         return RadioPathIssue::InvalidModulation;

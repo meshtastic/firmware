@@ -61,6 +61,8 @@ class RadioPathService
     uint32_t generation() const { return 0; }
     uint32_t channelRevision() const { return 0; }
     bool beaconPathsChanged() const { return false; }
+    bool settingsMatchTable() const { return true; }
+    void refreshChannels() {}
     bool bindPacket(meshtastic_MeshPacket *, PathRef, uint8_t = RADIO_PATH_CHANNEL_INVALID, int16_t = -1, uint8_t = 0xff,
                     uint32_t = 0, PathRef = PathRef{})
     {
@@ -147,6 +149,10 @@ class RadioPathService : public RadioPathHook
     uint32_t channelRevision() const;
     /// True when beacon target settings differ from the last successful path rebuild.
     bool beaconPathsChanged() const;
+    /// True when the current settings would build the table already published, so applying them disturbs no traffic.
+    bool settingsMatchTable() const;
+    /// Recompute the channels' names and hashes on the published table, after a channel edit that leaves it as it is.
+    void refreshChannels();
 
     bool bindPacket(meshtastic_MeshPacket *p, PathRef path, uint8_t channelIndex = RADIO_PATH_CHANNEL_INVALID,
                     int16_t wireHashOverride = -1, uint8_t hopOverride = 0xff, uint32_t expiryMs = 0,

@@ -11,6 +11,8 @@
 #include "NodeDB.h"
 #include "Power.h"
 #include "PowerFSM.h"
+#include "RadioPathService.h"
+#include "Throttle.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
 #include "gps/GPSLog.h"
@@ -137,6 +139,9 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp, const RxContex
 /// Do idle processing (mostly processing messages which have been queued from the radio)
 void MeshService::loop()
 {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    flushDeferredConfigCommit();
+#endif
     if (lastQueueStatus.free == 0) { // check if there is now free space in TX queue
         meshtastic_QueueStatus qs = router->getQueueStatus();
         if (qs.free != lastQueueStatus.free)
@@ -163,6 +168,8 @@ void MeshService::reloadConfig(int saveWhat)
     // pin the old path generation, so publishing a rebuilt table would fail and disable the radio. Queue
     // the commit and run it once the dispatch and its packets have released (never wait on their pins).
     if (router && router->isDispatching()) {
+        if (!deferredConfigSegments)
+            deferredConfigSinceMs = Time::getMillis();
         deferredConfigSegments |= saveWhat;
         LOG_INFO("Deferring settings commit until dispatch ends");
         return;
@@ -172,10 +179,18 @@ void MeshService::reloadConfig(int saveWhat)
 }
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// Must stay well under DEFAULT_REBOOT_SECONDS: an admin change that reboots is saved by this commit.
+static constexpr uint32_t CONFIG_COMMIT_TX_WAIT_MS = 3000;
+
 void MeshService::flushDeferredConfigCommit()
 {
     if (!deferredConfigSegments || (router && router->isDispatching()))
         return;
+    // New radio paths empty the TX queue, so let what is in it out first: the reply to the admin who sent the change
+    RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+    if (rIf && Throttle::isWithinTimespanMs(deferredConfigSinceMs, CONFIG_COMMIT_TX_WAIT_MS) && !rIf->canSleep(true) &&
+        !radioPathService.settingsMatchTable())
+        return; // loop() asks again
     const int segments = deferredConfigSegments;
     deferredConfigSegments = 0;
     commitConfig(segments);

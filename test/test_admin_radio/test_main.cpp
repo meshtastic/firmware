@@ -26,6 +26,7 @@
 #include "RadioInterface.h"
 #include "RadioPathService.h"
 #include "TestUtil.h"
+#include "UptimeClock.h"
 #include "graphics/draw/MenuHandler.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h" // crypto global: the tests swap in a stub engine to drive key derivation
@@ -3154,7 +3155,12 @@ class CountingRadio : public RadioInterface
         reconfigures++;
         return true;
     }
+    void dropPathWork() override { drops++; }
+    bool canSleep(bool) override { return !txBusy; }
     bool isDisabled() const { return disabled; }
+
+    int drops = 0;       // times the queued traffic was thrown away
+    bool txBusy = false; // a packet is still queued or on the air
 };
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
@@ -3369,6 +3375,86 @@ static void test_adminDispatch_deferred_beaconEditWithPendingReply()
     TEST_ASSERT_TRUE(radioPathService.resolve(beacon, resolved));
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, resolved.preset);
     assertDeferredCommitFinished(radio, dispatchRouter, 1);
+}
+
+static meshtastic_AdminMessage loraPresetAdminMessage(meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    meshtastic_AdminMessage message = signedAdminMessage();
+    message.which_payload_variant = meshtastic_AdminMessage_set_config_tag;
+    message.set_config.which_payload_variant = meshtastic_Config_lora_tag;
+    message.set_config.payload_variant.lora = config.lora;
+    message.set_config.payload_variant.lora.modem_preset = preset;
+    return message;
+}
+
+// New paths empty the TX queue, so the commit waits for the reply in it to go out.
+static void test_adminDispatch_pathChangeWaitsForQueuedReply()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+    radio->txBusy = true;
+
+    enqueueRemoteAdminWithReply(loraPresetAdminMessage(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW), false, 0x90020005);
+    service->loop();
+    TEST_ASSERT_EQUAL_MESSAGE(1, dispatchRouter->sent.size(), "the reply must have been queued");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(oldGeneration, radioPathService.generation(), "the old paths must stay until it is sent");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio->drops, "the queued reply must not be thrown away");
+
+    radio->txBusy = false;
+    service->loop();
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+    assertDeferredCommitFinished(radio, dispatchRouter, 1);
+}
+
+// A queue that never empties, or a radio that is stuck, must not hold the change back for good.
+static void test_adminDispatch_pathChangeWaitIsBounded()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+    radio->txBusy = true;
+
+    Time::setTestMillis(100000);
+    enqueueRemoteAdminWithReply(loraPresetAdminMessage(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW), false, 0x90020006);
+    Time::setTestMillis(102000);
+    service->loop();
+    const uint32_t whileWaiting = radioPathService.generation();
+    Time::setTestMillis(104000);
+    service->loop();
+    Time::useRealClock();
+
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, whileWaiting);
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+}
+
+// Saving a setting that is not about the radio must leave queued packets and the paths they are bound to alone.
+static void test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig()); // settle whatever the fixture left to canonicalise
+    radio->drops = 0;
+    const uint32_t oldGeneration = radioPathService.generation();
+    meshtastic_MeshPacket *queued = packetPool.allocZeroed();
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(queued, radioPathService.refFor(0), 0));
+
+    config.position.fixed_position = !config.position.fixed_position;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    const int dropsAfterUnrelated = radio->drops;
+    const uint32_t generationAfterUnrelated = radioPathService.generation();
+    const bool stillValid = radioPathService.validatePacketContext(queued);
+    packetPool.release(queued);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, dropsAfterUnrelated, "an unrelated save must not drop queued packets");
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, generationAfterUnrelated);
+    TEST_ASSERT_TRUE_MESSAGE(stillValid, "a queued packet must keep its path");
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, radio->drops, "a preset change does replace the paths");
 }
 #endif
 
@@ -3653,6 +3739,9 @@ void setup()
     RUN_TEST(test_adminDispatch_deferred_mqttConfigEditWithPendingReply);
     RUN_TEST(test_adminDispatch_deferred_mqttBoundEditWithPendingReply);
     RUN_TEST(test_adminDispatch_deferred_beaconEditWithPendingReply);
+    RUN_TEST(test_adminDispatch_pathChangeWaitsForQueuedReply);
+    RUN_TEST(test_adminDispatch_pathChangeWaitIsBounded);
+    RUN_TEST(test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic);
 #endif
     RUN_TEST(test_setIgnoredNode_skipsRadioReload_butPersists);
     RUN_TEST(test_toggleMutedNode_skipsRadioReload_butPersists);

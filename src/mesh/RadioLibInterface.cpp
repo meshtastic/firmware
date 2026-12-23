@@ -505,7 +505,7 @@ bool RadioLibInterface::cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum
 bool RadioLibInterface::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
 {
     if (p) {
-        packetPool.release(p); // free the packet we just removed
+        RadioPathHooks::dropQueued(*this, *p); // free the packet we just removed
     }
 
     bool result = (p != NULL);
@@ -819,9 +819,13 @@ void RadioLibInterface::onNotify(uint32_t notification)
                     else
                         setTransmitDelay();
                 } else {
-                    if (!RadioPathHooks::prepareTx(*this, *txp)) {
+                    bool retuned = false;
+                    if (!RadioPathHooks::prepareTx(*this, *txp, &retuned)) {
                         RadioPathHooks::finishTx(*this, *txp, TxOutcome::Dropped);
                         setTransmitDelay();
+                    } else if (retuned) {
+                        txQueue.requeueReserved(txp);
+                        setTransmitDelay(); // the radio config moved, so re-run the delay and scan on it
                     } else {
                         // Listen-before-talk: a CAD preamble scan immediately before we key up.
                         LOG_DEBUG_RADIO("CAD arm");
@@ -831,11 +835,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
                         if (channelActive) { // currently traffic on the channel?
                             LOG_DEBUG_RADIO("CAD busy");
                             RadioPathHooks::finishTx(*this, *txp, TxOutcome::Deferred);
-                            bool dropped = false;
-                            if (!txQueue.enqueue(txp, &dropped))
-                                packetPool.release(txp);
-                            else if (dropped)
-                                txDrop++;
+                            txQueue.requeueReserved(txp);
                             rearmReceive();
                             setTransmitDelay();
                         } else {
@@ -980,12 +980,12 @@ void RadioLibInterface::clampToLateRebroadcastWindowOnPath(NodeNum from, PacketI
         txDrop++;
 }
 
-static bool releasePendingTXPacket(meshtastic_MeshPacket *p)
+static bool releasePendingTXPacket(RadioInterface &iface, meshtastic_MeshPacket *p)
 {
     if (!p)
         return false;
     LOG_DEBUG_RADIO("Drop pending-TX packet 0x%08x, hop limit %d", p->id, p->hop_limit);
-    packetPool.release(p);
+    RadioPathHooks::dropQueued(iface, *p);
     return true;
 }
 
@@ -995,13 +995,13 @@ static bool releasePendingTXPacket(meshtastic_MeshPacket *p)
  */
 bool RadioLibInterface::removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt)
 {
-    return releasePendingTXPacket(txQueue.remove(from, id, true, true, hop_limit_lt));
+    return releasePendingTXPacket(*this, txQueue.remove(from, id, true, true, hop_limit_lt));
 }
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
 bool RadioLibInterface::removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path)
 {
-    return releasePendingTXPacket(txQueue.remove(from, id, true, true, hop_limit_lt, 0, &path));
+    return releasePendingTXPacket(*this, txQueue.remove(from, id, true, true, hop_limit_lt, 0, &path));
 }
 #endif
 

@@ -63,6 +63,9 @@ class MeshPacketQueue
      *  Returns null when empty or not yet due; waitMs is the remaining delay for a not-yet-due front. */
     meshtastic_MeshPacket *reserveFrontReady(uint32_t now, uint32_t &waitMs);
 
+    /// Return a reserved packet ahead of its equals, where it was. Never evicts: the slot was its own.
+    void requeueReserved(meshtastic_MeshPacket *p);
+
     /** Get a packet from this queue. Returns a pointer to the packet, or NULL if not found. */
     meshtastic_MeshPacket *getPacketFromQueue(NodeNum from, PacketId id, const PathRef *path = nullptr);
 

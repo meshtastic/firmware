@@ -16,15 +16,8 @@
 #include <algorithm>
 #include <string.h>
 
-// The interval runOnce() schedules on: configured, else the default, never below the minimum.
-static uint32_t beaconIntervalMs()
-{
-    const uint32_t secs = Default::getConfiguredOrDefault(moduleConfig.mesh_beacon.broadcast_interval_secs,
-                                                          default_mesh_beacon_min_broadcast_interval_secs);
-    return Default::getConfiguredOrMinimumValue(secs, default_mesh_beacon_min_broadcast_interval_secs) * 1000;
-}
-
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
+// Static members
 meshtastic_Config_LoRaConfig_ModemPreset MeshBeaconModule::originalModemPreset;
 uint16_t MeshBeaconModule::originalLoraChannel;
 meshtastic_Config_LoRaConfig_RegionCode MeshBeaconModule::originalRegion;
@@ -33,6 +26,7 @@ int8_t MeshBeaconModule::originalTxPower;
 uint32_t MeshBeaconModule::originalBandwidth;
 bool MeshBeaconModule::originalUsePreset;
 
+// What the active switch installed, so the restore can tell a LoRa edit made mid-switch from its own.
 static struct {
     meshtastic_Config_LoRaConfig_ModemPreset preset;
     uint32_t slot;
@@ -44,11 +38,29 @@ static struct {
 } switchedTo;
 
 static MeshBeaconModule_TargetRadioSettings targetRadioSettings[8];
+
+// Evicted ids whose packet may still be queued, else it keys up on the home config with the target's key.
+// Sized to the TX queue, not the table: an id is forgotten only after more later evictions than the queue holds.
 static PacketId evictedIds[MAX_TX_QUEUE];
 static uint8_t evictedNext;
+
+// Explicit switch state, not inferred: "live config differs from the snapshot" missed name/PSK-only
+// swaps and fired on legitimate channel edits.
 static bool radioSwitched = false;
 static uint32_t switchedForId = 0;
 
+#endif // MESHTASTIC_EXCLUDE_RADIO_PATHS
+
+// The interval runOnce() schedules on: configured, else the default, never below the minimum.
+static uint32_t beaconIntervalMs()
+{
+    const uint32_t secs = Default::getConfiguredOrDefault(moduleConfig.mesh_beacon.broadcast_interval_secs,
+                                                          default_mesh_beacon_min_broadcast_interval_secs);
+    return Default::getConfiguredOrMinimumValue(secs, default_mesh_beacon_min_broadcast_interval_secs) * 1000;
+}
+
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+// Queued a whole broadcast interval: the next beacon is due, and this one describes a mesh that may have moved on.
 static bool targetRadioSettingsStale(const MeshBeaconModule_TargetRadioSettings &entry)
 {
     return entry.inUse && Throttle::hasElapsed(entry.armedAtMs, beaconIntervalMs());
@@ -85,6 +97,8 @@ const MeshBeaconModule_TargetRadioSettings *MeshBeaconModule::getTargetRadioSett
     return nullptr;
 }
 
+// Is a target entry still live for this packet id? Unlike sendingPacket or the radio's standby
+// state, this is our own bookkeeping - it answers "has that beacon finished" without asking the radio.
 static bool targetRadioSettingsLive(uint32_t id)
 {
     for (const auto &entry : targetRadioSettings)
@@ -93,6 +107,22 @@ static bool targetRadioSettingsLive(uint32_t id)
     return false;
 }
 
+#endif // MESHTASTIC_EXCLUDE_RADIO_PATHS
+
+// ---------------------------------------------------------------------------
+// MeshBeaconModule base
+// ---------------------------------------------------------------------------
+
+MeshBeaconModule::MeshBeaconModule()
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    originalModemPreset = config.lora.modem_preset;
+    originalLoraChannel = config.lora.channel_num;
+    originalRegion = config.lora.region;
+#endif
+}
+
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
 bool MeshBeaconModule::setTargetRadioSettings(const meshtastic_MeshPacket *p, meshtastic_Config_LoRaConfig_ModemPreset preset,
                                               uint16_t slot, bool legacyHopOverride,
                                               meshtastic_Config_LoRaConfig_RegionCode region, int16_t channelHash, bool usePreset)
@@ -109,6 +139,8 @@ bool MeshBeaconModule::setTargetRadioSettings(const meshtastic_MeshPacket *p, me
             target = &entry;
     }
     if (!target) {
+        // Table full. A stale entry goes first. Never evict the entry the outstanding switch is gated on:
+        // dropping it would unblock the restore and put the home config back under a beacon that has not keyed up.
         for (auto &entry : targetRadioSettings) {
             if (targetRadioSettingsStale(entry) && (!radioSwitched || entry.id != switchedForId)) {
                 target = &entry;
@@ -135,7 +167,7 @@ bool MeshBeaconModule::setTargetRadioSettings(const meshtastic_MeshPacket *p, me
     target->region = region;
     target->channelHash = channelHash;
     target->usePreset = usePreset;
-    target->armedAtMs = Time::getMillis();
+    target->armedAtMs = Time::getMillis(); // the clock Throttle::hasElapsed() reads it against
     return true;
 }
 
@@ -161,112 +193,7 @@ void MeshBeaconModule::clearTargetRadioSettings(const meshtastic_MeshPacket *p)
         clearTargetRadioSettingsById(p->id);
 }
 
-bool MeshBeaconModule::beaconTxConfigInvalid(const meshtastic_MeshPacket *p)
-{
-    const MeshBeaconModule_TargetRadioSettings *s = getTargetRadioSettings(p);
-    if (!s) {
-        if (p && wasEvicted(p->id)) {
-            LOG_WARN("Beacon: packet 0x%08x lost its target entry while queued, drop", p->id);
-            return true;
-        }
-        return false;
-    }
-    if (targetRadioSettingsStale(*s)) {
-        LOG_WARN("Beacon: packet 0x%08x queued past its broadcast interval, drop", p->id);
-        return true;
-    }
-    const meshtastic_Config_LoRaConfig_RegionCode region =
-        (s->region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) ? s->region : config.lora.region;
-    const RegionInfo *r = getRegion(region);
-    if (r && r->profile->licensedOnly && !owner.is_licensed)
-        return true;
-    const RegionInfo *runs = beaconRegionFor(region, s->preset, s->usePreset);
-    if (!runs)
-        return true;
-    meshtastic_Config_LoRaConfig probe = config.lora;
-    probe.use_preset = s->usePreset;
-    probe.modem_preset = s->preset;
-    probe.region = runs->code;
-    return s->slot > RadioInterface::frequencySlotCount(probe);
-}
-
-bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_MeshPacket *p)
-{
-    static bool applying = false;
-    if (applying)
-        return false;
-    struct ApplyingScope {
-        bool &flag;
-        explicit ApplyingScope(bool &f) : flag(f) { flag = true; }
-        ~ApplyingScope() { flag = false; }
-    } applyingScope(applying);
-
-    const MeshBeaconModule_TargetRadioSettings *s = getTargetRadioSettings(p);
-    if (s) {
-        const meshtastic_Config_LoRaConfig_ModemPreset targetPreset = s->preset;
-        const uint16_t targetSlot = s->slot;
-        if (s->legacyHopOverride)
-            p->hop_start = 1;
-        meshtastic_Config_LoRaConfig_RegionCode targetRegion =
-            (s->region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) ? s->region : config.lora.region;
-        if (const RegionInfo *runs = beaconRegionFor(targetRegion, targetPreset, s->usePreset))
-            targetRegion = runs->code;
-        const uint16_t liveSlot =
-            (uint16_t)RadioInterface::resolveFrequencySlot(config.lora, channels.getName(channels.getPrimaryIndex()));
-        if (targetPreset == config.lora.modem_preset && s->usePreset == config.lora.use_preset &&
-            (targetSlot == 0 || targetSlot == liveSlot) && targetRegion == config.lora.region)
-            return false;
-        if (beaconTxConfigInvalid(p))
-            return false;
-        if (!radioSwitched) {
-            originalModemPreset = config.lora.modem_preset;
-            originalLoraChannel = config.lora.channel_num;
-            originalRegion = config.lora.region;
-            originalOverrideFrequency = config.lora.override_frequency;
-            originalTxPower = config.lora.tx_power;
-            originalBandwidth = config.lora.bandwidth;
-            originalUsePreset = config.lora.use_preset;
-        }
-        if (nodeDB)
-            nodeDB->setLoraSlotTransient(true);
-        config.lora.modem_preset = targetPreset;
-        config.lora.use_preset = s->usePreset;
-        config.lora.channel_num = targetSlot;
-        if (targetRegion != config.lora.region)
-            config.lora.region = targetRegion;
-        config.lora.override_frequency = 0;
-        radioSwitched = true;
-        switchedForId = p->id;
-        iface->reconfigure();
-        switchedTo = {config.lora.modem_preset, config.lora.channel_num, config.lora.region,    config.lora.override_frequency,
-                      config.lora.tx_power,     config.lora.bandwidth,   config.lora.use_preset};
-        return true;
-    } else if (radioSwitched) {
-        if (!p && targetRadioSettingsLive(switchedForId))
-            return false;
-        const auto restore = [](auto &live, auto installed, auto home) {
-            if (live == installed)
-                live = home;
-        };
-        restore(config.lora.modem_preset, switchedTo.preset, originalModemPreset);
-        restore(config.lora.channel_num, switchedTo.slot, (uint32_t)originalLoraChannel);
-        restore(config.lora.region, switchedTo.region, originalRegion);
-        restore(config.lora.override_frequency, switchedTo.overrideFrequency, originalOverrideFrequency);
-        restore(config.lora.tx_power, switchedTo.txPower, originalTxPower);
-        restore(config.lora.bandwidth, switchedTo.bandwidth, originalBandwidth);
-        restore(config.lora.use_preset, switchedTo.usePreset, originalUsePreset);
-        if (nodeDB) {
-            nodeDB->setLoraSlotTransient(false);
-            nodeDB->refreshCommittedLoraSlot();
-        }
-        radioSwitched = false;
-        switchedForId = 0;
-        iface->reconfigure();
-        return true;
-    }
-    return false;
-}
-#endif
+#endif // MESHTASTIC_EXCLUDE_RADIO_PATHS
 
 const RegionInfo *MeshBeaconModule::beaconRegionFor(meshtastic_Config_LoRaConfig_RegionCode region,
                                                     meshtastic_Config_LoRaConfig_ModemPreset preset, bool usePreset)
@@ -275,14 +202,48 @@ const RegionInfo *MeshBeaconModule::beaconRegionFor(meshtastic_Config_LoRaConfig
     return (!usePreset || r->supportsPreset(preset)) ? r : RadioInterface::regionSwapForPreset(region, preset);
 }
 
-MeshBeaconModule::MeshBeaconModule()
-{
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
-    originalModemPreset = config.lora.modem_preset;
-    originalLoraChannel = config.lora.channel_num;
-    originalRegion = config.lora.region;
-#endif
+bool MeshBeaconModule::beaconTxConfigInvalid(const meshtastic_MeshPacket *p)
+{
+    const MeshBeaconModule_TargetRadioSettings *s = getTargetRadioSettings(p);
+    if (!s) {
+        if (p && wasEvicted(p->id)) {
+            LOG_WARN("Beacon: packet 0x%08x lost its target entry while queued, drop", p->id);
+            return true;
+        }
+        return false; // not a beacon-switch packet - nothing to validate, normal traffic unaffected
+    }
+
+    if (targetRadioSettingsStale(*s)) {
+        LOG_WARN("Beacon: packet 0x%08x queued past its broadcast interval, drop", p->id);
+        return true;
+    }
+
+    const meshtastic_Config_LoRaConfig_RegionCode region =
+        (s->region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) ? s->region : config.lora.region;
+
+    // An unlicensed node must never key up on a ham-only (licensed-only) region. The reverse is
+    // allowed: a licensed (ham) node may operate in a non-ham region - and the switch only touches
+    // preset/region/slot, never owner.is_licensed, so it cannot deactivate licensed mode.
+    const RegionInfo *r = getRegion(region);
+    if (r && r->profile->licensedOnly && !owner.is_licensed)
+        return true;
+
+    // Preset must run in the target region or its EU sibling. Checked directly: validateConfigLora() would test
+    // the home channel_num against the target's slot count, and record a critical error on every failure.
+    const RegionInfo *runs = beaconRegionFor(region, s->preset, s->usePreset);
+    if (!runs)
+        return true;
+    // And the slot must exist at the bandwidth the switch will actually run, which on custom modem params is the node's own.
+    // 0 is "derive", which always lands in range.
+    meshtastic_Config_LoRaConfig probe = config.lora;
+    probe.use_preset = s->usePreset;
+    probe.modem_preset = s->preset;
+    probe.region = runs->code;
+    return s->slot > RadioInterface::frequencySlotCount(probe);
 }
+
+#endif // MESHTASTIC_EXCLUDE_RADIO_PATHS
 
 void MeshBeaconModule::beaconChannelName(const meshtastic_ChannelSettings &ch, meshtastic_Config_LoRaConfig_ModemPreset preset,
                                          char (&out)[sizeof(meshtastic_ChannelSettings::name)], bool usePreset)
@@ -437,6 +398,140 @@ void MeshBeaconModule::sanitizeConfig(meshtastic_ModuleConfig_MeshBeaconConfig &
     }
 }
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_MeshPacket *p)
+{
+    // Consecutive switches with no restore between them, so a multi-target run can be read off the log
+    // and the held home snapshot is attributable to a specific switch.
+    static uint8_t switchDepth = 0;
+
+    // Both branches end in iface->reconfigure(), whose setStandby() runs completeSending() and calls
+    // straight back in here. Ignore that re-entry: the outer call owns the config it is applying.
+    static bool applying = false;
+    if (applying) {
+        // Expected once per switch and once per restore. A burst of these means something new re-enters.
+        LOG_DEBUG("Beacon: ignore re-entrant reconfigure while a radio config is being applied");
+        return false;
+    }
+    struct ApplyingScope {
+        bool &flag;
+        explicit ApplyingScope(bool &f) : flag(f) { flag = true; }
+        ~ApplyingScope() { flag = false; }
+    } applyingScope(applying);
+
+    const MeshBeaconModule_TargetRadioSettings *s = getTargetRadioSettings(p);
+    if (s) {
+        const meshtastic_Config_LoRaConfig_ModemPreset targetPreset = s->preset;
+        const uint16_t targetSlot = s->slot;
+
+        // Legacy compatibility: older firmware (pre-v2.7.20) drops hop_start==0 packets via the
+        // pre-hop check before decryption, so they can't see has_bitfield to validate them.
+        // Setting hop_start=1 (with hop_limit remaining 0) makes the packet pass the old check
+        // while still being zero-hop (hop_limit=0 prevents any rebroadcast).
+        if (s->legacyHopOverride)
+            p->hop_start = 1;
+
+        meshtastic_Config_LoRaConfig_RegionCode targetRegion =
+            (s->region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) ? s->region : config.lora.region;
+        // The region the TX gate passed: installing a sibling's preset in place would fall back to the region default
+        if (const RegionInfo *runs = beaconRegionFor(targetRegion, targetPreset, s->usePreset))
+            targetRegion = runs->code;
+
+        // Only RF settings switch; the channel travels on the packet. Compare against the slot the radio is
+        // actually on, since channel_num may still be 0 ("derive"), which never equals a concrete slot.
+        const uint16_t liveSlot =
+            (uint16_t)RadioInterface::resolveFrequencySlot(config.lora, channels.getName(channels.getPrimaryIndex()));
+        if (targetPreset == config.lora.modem_preset && s->usePreset == config.lora.use_preset &&
+            (targetSlot == 0 || targetSlot == liveSlot) && targetRegion == config.lora.region)
+            return false;
+
+        // Guard: never key up on an invalid target config - bad preset for the region, or an
+        // unlicensed node keying up on a ham-only region. Refuse the switch here so we never
+        // transmit on it; the radio driver drops the packet outright (see RadioLibInterface,
+        // beaconTxConfigInvalid) rather than letting it fall through onto the current config.
+        if (beaconTxConfigInvalid(p)) {
+            LOG_DEBUG("Beacon: target preset %d/region %d invalid (or ham mismatch), skip", targetPreset, targetRegion);
+            return false;
+        }
+
+        // Snapshot the live (non-beacon) config as "home". Skipped while a switch is already active,
+        // so a second switch before the restore cannot capture the beacon config instead.
+        if (!radioSwitched) {
+            originalModemPreset = config.lora.modem_preset;
+            originalLoraChannel = config.lora.channel_num;
+            originalRegion = config.lora.region;
+            originalOverrideFrequency = config.lora.override_frequency;
+            originalTxPower = config.lora.tx_power;
+            originalBandwidth = config.lora.bandwidth;
+            originalUsePreset = config.lora.use_preset;
+            switchDepth = 0;
+        }
+        switchDepth++;
+
+        LOG_INFO("Beacon: switch #%u radio for packet 0x%08x to preset=%d slot=%u region=%d", switchDepth, p->id, targetPreset,
+                 targetSlot, targetRegion);
+        if (switchDepth > 1)
+            LOG_WARN("Beacon: switching again with no restore between; home preset=%d slot=%u region=%d still held",
+                     originalModemPreset, originalLoraChannel, originalRegion);
+        // Before config.lora stops describing the config we are committed to, so the committed slot
+        // stays pinned to ours while we key up on someone else's preset.
+        if (nodeDB)
+            nodeDB->setLoraSlotTransient(true);
+        config.lora.modem_preset = targetPreset;
+        config.lora.use_preset = s->usePreset; // a named preset is run even on a node with custom modem params
+        config.lora.channel_num = targetSlot;
+        if (targetRegion != config.lora.region)
+            config.lora.region = targetRegion;
+        // The switch tunes by slot: a home override_frequency would put the beacon on the home frequency.
+        config.lora.override_frequency = 0;
+
+        radioSwitched = true; // set before reconfigure(), so the flag never lags the radio it describes
+        switchedForId = p->id;
+        iface->reconfigure();
+        // After reconfigure(): applyModemConfig() clamps tx_power and an over-wide custom bandwidth in place.
+        switchedTo = {config.lora.modem_preset, config.lora.channel_num, config.lora.region,    config.lora.override_frequency,
+                      config.lora.tx_power,     config.lora.bandwidth,   config.lora.use_preset};
+        return true;
+
+    } else if (radioSwitched) { // s is null here: either no packet, or one carrying no target
+
+        // Null p is "release if nothing holds it": hold off until the arming beacon has finished. A
+        // non-null untagged p is the driver about to transmit it, so that always restores.
+        if (!p && targetRadioSettingsLive(switchedForId)) {
+            LOG_DEBUG("Beacon: skip restore, packet 0x%08x has not finished sending", switchedForId);
+            return false;
+        }
+
+        LOG_INFO("Beacon: restore radio config after TX, undoing %u switch(es) -> preset=%d slot=%u region=%d", switchDepth,
+                 originalModemPreset, originalLoraChannel, originalRegion);
+        // Only fields still as the switch left them: anything else is an edit made while the beacon held the radio.
+        const auto restore = [](auto &live, auto installed, auto home) {
+            if (live == installed)
+                live = home;
+        };
+        restore(config.lora.modem_preset, switchedTo.preset, originalModemPreset);
+        restore(config.lora.channel_num, switchedTo.slot, (uint32_t)originalLoraChannel);
+        restore(config.lora.region, switchedTo.region, originalRegion);
+        restore(config.lora.override_frequency, switchedTo.overrideFrequency, originalOverrideFrequency);
+        restore(config.lora.tx_power, switchedTo.txPower, originalTxPower);
+        restore(config.lora.bandwidth, switchedTo.bandwidth, originalBandwidth);
+        restore(config.lora.use_preset, switchedTo.usePreset, originalUsePreset);
+
+        if (nodeDB) { // config.lora describes the committed config again
+            nodeDB->setLoraSlotTransient(false);
+            nodeDB->refreshCommittedLoraSlot();
+        }
+        radioSwitched = false; // cleared before reconfigure(), so the flag never lags the radio it describes
+        switchDepth = 0;
+        switchedForId = 0;
+        iface->reconfigure();
+        return true;
+    }
+    return false;
+}
+
+#endif // MESHTASTIC_EXCLUDE_RADIO_PATHS
+
 // ---------------------------------------------------------------------------
 // MeshBeaconBroadcastModule
 // ---------------------------------------------------------------------------
@@ -467,13 +562,18 @@ void MeshBeaconBroadcastModule::rebuildCache()
 void MeshBeaconBroadcastModule::sendBeaconPacket(meshtastic_MeshPacket *p)
 {
     // Beacons uplink to MQTT on their channel's uplink_enabled, like any other packet on that channel.
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     const PacketId id = p->id; // every send() failure path but ERRNO_SHOULD_RELEASE has freed p by the time it returns
+#endif
     const ErrorCode sent = router->send(p);
     if (sent == ERRNO_OK)
         return;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // Not queued, so the interface never owns the entry and no TX hook will ever release it
+    clearTargetRadioSettingsById(id);
+#endif
     if (sent == ERRNO_SHOULD_RELEASE)
         packetPool.release(p);
-    (void)id;
 }
 
 void MeshBeaconBroadcastModule::sendBeacon()

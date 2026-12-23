@@ -323,7 +323,7 @@ struct NodeRfEvidence {
     uint8_t failedMask = 0;
     uint8_t lastPath = RADIO_PATH_INVALID_ID;
     uint8_t lastChannel = 0xff;
-    uint32_t suppressUntilMsec[MAX_RADIO_PATHS] = {};
+    uint32_t suppressUntilMsec[RADIO_PATH_HEARD_IDS] = {};
 };
 
 /// An EnvironmentMetrics held protobuf-encoded. A real sensor sets a handful of its 38 optional fields, so this is
@@ -407,6 +407,10 @@ class NodeDB
     /// Returns false and takes the radio offline when programming fails. When sideband default
     /// channels changed, sets *sidebandChannelsChanged so the caller saves channels and nodes too.
     bool applyCommittedRadioConfig(bool *sidebandChannelsChanged = nullptr);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    /// True when a settings change still has default sideband channels to create or save.
+    bool sidebandWorkPending() const;
+#endif
 
     /// Owner transaction for beacon target changes: rebuild paths, refresh applied RX identity, clear evidence.
     bool applyCommittedBeaconConfig();

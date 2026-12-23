@@ -248,6 +248,31 @@ static void test_reserveFrontReady_checksDeadlineAndReservesAtomically(void)
     packetPool.release(p);
 }
 
+// A packet that gives up its attempt goes back ahead of its equals, behind a packet that outranks it, and never evicts.
+static void test_requeueReserved_keepsItsPlaceAndNeverEvicts(void)
+{
+    Time::setTestMillis(1000);
+    MeshPacketQueue q(3);
+    TEST_ASSERT_TRUE(q.enqueue(makePacket(0xA001, 0)));
+    TEST_ASSERT_TRUE(q.enqueue(makePacket(0xA002, 0)));
+
+    uint32_t waitMs = 0;
+    meshtastic_MeshPacket *reserved = q.reserveFrontReady(1000, waitMs);
+    TEST_ASSERT_NOT_NULL(reserved);
+    TEST_ASSERT_EQUAL_HEX32(0xA001, reserved->id);
+
+    // The queue fills up while the packet is out on its attempt.
+    TEST_ASSERT_TRUE(q.enqueue(makePacket(0xA003, 0)));
+    TEST_ASSERT_TRUE(q.enqueue(makePacket(0xA004, 0, meshtastic_MeshPacket_Priority_ACK)));
+    q.requeueReserved(reserved);
+
+    TEST_ASSERT_EQUAL_HEX32(0xA004, popId(q));
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xA001, popId(q), "the reserved packet must stay ahead of its equals");
+    TEST_ASSERT_EQUAL_HEX32(0xA002, popId(q));
+    TEST_ASSERT_EQUAL_HEX32(0xA003, popId(q));
+    TEST_ASSERT_TRUE(q.empty());
+}
+
 void setup()
 {
     delay(10);
@@ -262,6 +287,7 @@ void setup()
     RUN_TEST(test_high_priority_packet_evicts_future_default_late_packet);
     RUN_TEST(test_overdue_late_packet_evicted_before_lower_priority_normal_packet);
     RUN_TEST(test_reserveFrontReady_checksDeadlineAndReservesAtomically);
+    RUN_TEST(test_requeueReserved_keepsItsPlaceAndNeverEvicts);
     exit(UNITY_END());
 }
 

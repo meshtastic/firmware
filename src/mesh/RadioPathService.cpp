@@ -238,7 +238,9 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
 
     const char *rawLead = channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
     RadioPathResolution res;
-    if (!resolveRadioPath(config.lora, rawLead, options, true, res)) {
+    RadioPathResolveOptions ownOptions = options;
+    ownOptions.ownSettings = true;
+    if (!resolveRadioPath(config.lora, rawLead, ownOptions, true, res)) {
         LOG_WARN("Radio paths: no home path");
         return false;
     }
@@ -255,7 +257,7 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
 
     if (mode != RadioPathRebuildMode::IntendedOnly && moduleConfig.has_mesh_beacon) {
         const auto &bcfg = moduleConfig.mesh_beacon;
-        const uint8_t targetCount = bcfg.broadcast_targets_count > 4 ? 4 : bcfg.broadcast_targets_count;
+        const uint8_t targetCount = std::min<pb_size_t>(bcfg.broadcast_targets_count, RADIO_PATH_VISITS);
         if (targetCount == 0)
             out.targetIds[0] = 0; // empty target list beacons on the running home path
         for (uint8_t ti = 0; ti < targetCount; ti++) {
@@ -289,8 +291,10 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
                 out.channelMasks[tgt.channelIndex] |= (uint8_t)(1u << existing);
                 continue;
             }
-            if (out.count >= MAX_RADIO_PATHS)
-                break;
+            if (out.count >= MAX_RADIO_PATHS) {
+                LOG_WARN("Radio paths: no row for beacon target %u", (unsigned)ti);
+                continue; // a later target may still share a row
+            }
             out.targetIds[ti] = out.count;
             out.pathChannels[out.count] = tgt.channelIndex;
             out.channelMasks[tgt.channelIndex] |= (uint8_t)(1u << out.count);
@@ -374,6 +378,46 @@ static void logOffDefaultSidebandChannels(const BuiltRadioPaths &built)
     }
 }
 #endif
+
+bool RadioPathService::settingsMatchTable() const
+{
+    BuiltRadioPaths built;
+    if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
+        return false;
+    // With one path every channel is on it, so only its settings count
+    if (built.count > 1)
+        for (uint8_t ch = 0; ch < channels.getNumChannels() && ch < MAX_NUM_CHANNELS; ch++)
+            if (built.channelMasks[ch] && built.channelMasks[ch] != channels.pathMaskFor(ch))
+                return false;
+    concurrency::LockGuard guard(&lock);
+    if (built.count != pathCount)
+        return false;
+    for (uint8_t i = 0; i < built.count; i++) {
+        const RadioPath &live = entries[i].path, &next = built.paths[i];
+        const RadioPathRole role =
+            i == 0 ? RadioPathRole::Intended : (built.parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
+        if (!entries[i].valid || entries[i].role != role || !sameBeaconPhy(live, next) || live.rxGain != next.rxGain ||
+            live.fem != next.fem || live.nominalPower != next.nominalPower ||
+            live.frequencyOffsetMHz != next.frequencyOffsetMHz || (i && leadChannels[i] != built.pathChannels[i]))
+            return false;
+    }
+    for (uint8_t i = 0; i < RADIO_PATH_VISITS; i++) {
+        const uint8_t liveId = beaconTargets[i].valid() ? beaconTargets[i].id : RADIO_PATH_INVALID_ID;
+        if (liveId != built.targetIds[i])
+            return false;
+    }
+    return true;
+}
+
+void RadioPathService::refreshChannels()
+{
+    BuiltRadioPaths built;
+    if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
+        return;
+    channels.applyPathTable(built.paths, built.count, built.channelMasks, channelRevision());
+    concurrency::LockGuard guard(&lock);
+    leadChannels[0] = built.pathChannels[0]; // the primary may have moved to another slot
+}
 
 bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
 {

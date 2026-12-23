@@ -20,7 +20,7 @@ RadioPathHook::~RadioPathHook()
     }
 }
 
-bool RadioPathHooks::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p)
+bool RadioPathHooks::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, bool *)
 {
     for (RadioPathHook *h = RadioPathHook::hookList; h; h = h->nextHook)
         if (!h->prepareTx(iface, p))
@@ -35,6 +35,11 @@ void RadioPathHooks::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, T
     // Release once after every hook has seen the packet, never from inside hook iteration.
     if (outcome != TxOutcome::Deferred)
         packetPool.release(&p);
+}
+
+void RadioPathHooks::dropQueued(RadioInterface &, meshtastic_MeshPacket &p)
+{
+    packetPool.release(&p);
 }
 
 float RadioPathHooks::txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p)
@@ -115,16 +120,20 @@ RxContext RadioPathHooks::captureRx(const RadioInterface &iface, const RxStatus 
 #include "RadioPathHook.h"
 #include "modules/MeshBeaconModule.h"
 
-bool RadioPathHooks::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p)
+bool RadioPathHooks::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, bool *retuned)
 {
+    // Never let a beacon with an unusable target fall through onto the home config
     if (MeshBeaconModule::beaconTxConfigInvalid(&p)) {
         LOG_DEBUG("Beacon: invalid TX radio config, drop packet 0x%08x", p.id);
         return false;
     }
+    // perhapsEncode() hashed a blank-named channel under the running preset's name; the target preset's hash goes here.
     const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&p);
     if (s && s->channelHash >= 0)
         p.channel = (uint8_t)s->channelHash;
-    (void)MeshBeaconModule::reconfigureForBeaconTX(&iface, &p);
+    const bool moved = MeshBeaconModule::reconfigureForBeaconTX(&iface, &p);
+    if (retuned)
+        *retuned = moved;
     return true;
 }
 
@@ -132,6 +141,12 @@ void RadioPathHooks::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, T
 {
     if (outcome == TxOutcome::Deferred)
         return; // packet requeued; keep the switched beacon target until it transmits or drops
+    dropQueued(iface, p);
+}
+
+void RadioPathHooks::dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p)
+{
+    // Clear first: the restore is refused while the switching packet still holds its entry
     MeshBeaconModule::clearTargetRadioSettings(&p);
     MeshBeaconModule::reconfigureForBeaconTX(&iface, nullptr);
     packetPool.release(&p);

@@ -1,5 +1,27 @@
 #pragma once
 
+/**
+ * Radio paths: one node using several sets of radio settings.
+ *
+ * A path is one complete set: region, frequency, bandwidth, spreading factor (SF), coding rate and power. The node keeps
+ * them in a small numbered table, and each packet records the path it arrived on or will leave on. Sending on another
+ * path never changes config.lora.
+ *
+ * A row is there for one of two reasons, or both:
+ *   Listen  A detector receives on it. The LR2021 has four, a main and three side detectors, so it hears up to four SFs
+ *           at once on one frequency and bandwidth. Every other radio has one.
+ *   Visit   A beacon target. The radio retunes, sends, and goes back to listening. The settings hold up to four.
+ * Row 0 is the intended path: the settings the user configured, and always a listen row. A target that matches an
+ * existing row shares it.
+ *
+ *   Board                Listen  Visit  Rows
+ *   LR2021, Portduino         4      4     8
+ *   Other radios              1      4     5
+ *   STM32WL                   -      -     none: too little flash, so MESHTASTIC_EXCLUDE_RADIO_PATHS=1
+ *
+ * With one listen row, routing behaves as it does without the feature.
+ */
+
 #include "MeshRadio.h"
 #include "mesh/generated/meshtastic/channel.pb.h"
 #include "mesh/generated/meshtastic/config.pb.h"
@@ -9,12 +31,16 @@
 #define RADIO_PATHS_AUTO_SIDEBANDS 0
 #endif
 
-// Path capacity per board class; constrained boards reduce it explicitly.
+// Rows in the path table, as explained at the top of this file. The radio is chosen at run time on Portduino.
+constexpr uint8_t RADIO_PATH_VISITS = 4; // beacon targets in the settings
 #if defined(USE_LR2021) || defined(ARCH_PORTDUINO)
-constexpr uint8_t MAX_RADIO_PATHS = 8;
+constexpr uint8_t RADIO_PATH_LISTENS = 4; // main detector and three side detectors
 #else
-constexpr uint8_t MAX_RADIO_PATHS = 2;
+constexpr uint8_t RADIO_PATH_LISTENS = 1;
 #endif
+constexpr uint8_t MAX_RADIO_PATHS = RADIO_PATH_LISTENS + RADIO_PATH_VISITS;
+// Path ids a peer can be heard on. With one detector only row 0 listens, so the per-peer records stay small.
+constexpr uint8_t RADIO_PATH_HEARD_IDS = RADIO_PATH_LISTENS > 1 ? MAX_RADIO_PATHS : 1;
 
 constexpr uint8_t RADIO_PATH_INVALID_ID = 0xff;
 constexpr uint32_t RADIO_PATH_SLOT_OVERRIDE = UINT32_MAX;
@@ -73,10 +99,17 @@ struct RxContext {
     uint8_t reserved = 0;
 };
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+constexpr bool rxContextIsValid(const RxContext &) // nothing records an arrival path, so its users compile away
+{
+    return false;
+}
+#else
 inline bool rxContextIsValid(const RxContext &rx)
 {
     return (rx.flags & RX_CONTEXT_VALID) != 0 && rx.path.valid();
 }
+#endif
 
 // Small pool-attached sidecar: RF reference plus per-packet wire/header metadata.
 struct PacketContext {
@@ -147,6 +180,8 @@ struct RadioPathIssueRecord {
 struct RadioPathResolveOptions {
     bool licensed = false;
     meshtastic_Config_LoRaConfig_RegionCode regulatoryPin = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+    /// The node's own saved settings: report a region it may not use, but still resolve, or the radio would not start.
+    bool ownSettings = false;
 };
 
 struct RadioPathResolution {

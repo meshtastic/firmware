@@ -13,11 +13,6 @@ RoutingModule *routingModule;
 
 bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Routing *r)
 {
-    return handleReceivedProtobuf(mp, r, RxContext{});
-}
-
-bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Routing *r, const RxContext &rx)
-{
     bool maybePKI = mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag && mp.channel == 0 && !isBroadcast(mp.to);
     // Beginning of logic whether to drop the packet based on Rebroadcast mode
     if (mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag &&
@@ -49,7 +44,7 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
     // Note: we are careful not to send back packets that started with the phone back to the phone
     if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0) && !adminDelivers) {
         printPacket("Delivering rx packet", &mp);
-        service->handleFromRadio(&mp, rxContextIsValid(rx) ? &rx : nullptr);
+        service->handleFromRadio(&mp, arrivalOf(mp));
     }
 
     return false; // Let others look at this message also if they want

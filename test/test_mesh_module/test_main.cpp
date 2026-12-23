@@ -11,6 +11,7 @@
 
 #include "MeshModule.h"
 #include "MeshTypes.h"
+#include "ProtobufModule.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include <unity.h>
@@ -323,6 +324,42 @@ class BurstSendModule : public MeshModule
     uint32_t count;
 };
 
+// Shaped like StoreForwardModule: a protobuf module that also wants text, so it takes the raw packet itself.
+class TextAndProtobufModule : public ProtobufModule<meshtastic_StoreAndForward>
+{
+  public:
+    TextAndProtobufModule()
+        : ProtobufModule("text-and-protobuf", meshtastic_PortNum_STORE_FORWARD_APP, &meshtastic_StoreAndForward_msg)
+    {
+    }
+
+    MeshModule *asModule() { return this; } // the base is protected
+
+    uint32_t rawCalls = 0;
+    uint32_t protobufCalls = 0;
+
+  protected:
+    bool wantPacket(const meshtastic_MeshPacket *p) override
+    {
+        return p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP || p->decoded.portnum == ourPortNum;
+    }
+
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override
+    {
+        (void)mp;
+        rawCalls++;
+        return ProcessMessage::CONTINUE;
+    }
+
+    bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_StoreAndForward *p) override
+    {
+        (void)mp;
+        (void)p;
+        protobufCalls++;
+        return false;
+    }
+};
+
 static TestModule *testModule;
 static meshtastic_MeshPacket testPacket;
 static MockNodeDB *mockNodeDB;
@@ -617,6 +654,20 @@ static void test_dispatch_foreignPortObserverCanSuppressNak()
     TEST_ASSERT_EQUAL_UINT32(0, observer->allocReplyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, mockRouter->sentPackets.size());
     TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
+}
+
+// Reaching the protobuf handler with text would hand it a null message, which StoreForwardModule dereferences.
+static void test_dispatch_protobufModuleOverrideTakesText()
+{
+    auto *module = new TextAndProtobufModule();
+    registerDispatchModule(module->asModule());
+
+    meshtastic_MeshPacket request = makeRequest(meshtastic_PortNum_TEXT_MESSAGE_APP);
+    request.decoded.want_response = false;
+    MeshModule::callModules(request);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, module->protobufCalls, "text must not reach the protobuf handler");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, module->rawCalls, "the module's own handler must be the one dispatched");
 }
 
 // Modules run in registration order, so the recorder comes after the first module and wants the same packet.
@@ -1316,6 +1367,7 @@ void setup()
     RUN_TEST(test_dispatch_ownerPortStillReplies);
     RUN_TEST(test_dispatch_crossPortReplyUsesRequestOwner);
     RUN_TEST(test_dispatch_foreignPortObserverCanSuppressNak);
+    RUN_TEST(test_dispatch_protobufModuleOverrideTakesText);
     RUN_TEST(test_dispatch_stopSkipsLaterModules);
     RUN_TEST(test_dispatch_continueReachesLaterModules);
     RUN_TEST(test_dispatch_stopClearsCurrentRequest);

@@ -1656,7 +1656,9 @@ bool RadioInterface::applyModemConfig()
 {
     meshtastic_Config_LoRaConfig &loraConfig = config.lora;
     RadioPathResolution res;
-    if (!resolveRadioPath(loraConfig, rawLeadChannelName(), radioPathResolveOptions(), true, res)) {
+    RadioPathResolveOptions options = radioPathResolveOptions();
+    options.ownSettings = true;
+    if (!resolveRadioPath(loraConfig, rawLeadChannelName(), options, true, res)) {
         LOG_ERROR("Invalid LoRa config: no RF path");
         return false;
     }

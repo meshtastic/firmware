@@ -260,6 +260,7 @@ class MeshService
   private:
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     int deferredConfigSegments = 0;
+    uint32_t deferredConfigSinceMs = 0;
 #endif
     void commitConfig(int saveWhat);
 

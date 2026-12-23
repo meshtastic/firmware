@@ -88,12 +88,6 @@ AdminMessageHandleResult KeyVerificationModule::handleAdminMessageForModule(cons
 
 bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_KeyVerification *r)
 {
-    return handleReceivedProtobuf(mp, r, RxContext{});
-}
-
-bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_KeyVerification *r,
-                                                   const RxContext &rx)
-{
     // No refresh here: this runs before the sender is checked, so any node could hold the session open.
     updateState(false);
     // Note: pki_encrypted is not required here. The first response (M2) may arrive channel-encrypted in
@@ -131,8 +125,8 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
             service->sendClientNotification(cn);
         }
         LOG_INFO("Received hash2");
-        if (rxContextIsValid(rx))
-            currentRemoteRx = rx;
+        if (const RxContext *arrival = arrivalOf(mp))
+            currentRemoteRx = *arrival;
         currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
         currentState = KEY_VERIFICATION_SENDER_AWAITING_NUMBER;
         return true;
@@ -140,8 +134,8 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
     } else if (currentState == KEY_VERIFICATION_RECEIVER_AWAITING_HASH1 && mp.pki_encrypted && r->hash1.size == 32 &&
                r->nonce == currentNonce) {
         if (memcmp(hash1, r->hash1.bytes, 32) == 0) {
-            if (rxContextIsValid(rx))
-                currentRemoteRx = rx; // the reveal goes back on the path this packet came in on
+            if (const RxContext *arrival = arrivalOf(mp))
+                currentRemoteRx = *arrival; // the reveal goes back on the path this packet came in on
             // Before the prompt: the initiator can't finish without it, so this side must not either.
             if (hasCommitment && !sendReveal()) {
                 LOG_WARN("Could not send the confirmation, ending key verification");
@@ -168,8 +162,8 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
             resetToIdle();
             return true;
         }
-        if (rxContextIsValid(rx))
-            currentRemoteRx = rx;
+        if (const RxContext *arrival = arrivalOf(mp))
+            currentRemoteRx = *arrival;
         currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
         currentState = KEY_VERIFICATION_SENDER_AWAITING_USER;
         promptFinal(true);

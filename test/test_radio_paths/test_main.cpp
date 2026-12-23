@@ -314,8 +314,33 @@ void test_resolveRadioPath_overrideFrequencyAndOffset()
     lora.override_frequency = 0;
     lora.channel_num = 1;
     lora.frequency_offset = -0.2f;
-    TEST_ASSERT_FALSE_MESSAGE(resolveRadioPath(lora, "", RadioPathResolveOptions{}, false, res),
-                              "offset moving occupied bandwidth below the band must be rejected");
+    TEST_ASSERT_TRUE_MESSAGE(resolveRadioPath(lora, "", RadioPathResolveOptions{}, false, res),
+                             "an offset at the band edge is still a crystal correction");
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 902.125f - 0.2f, res.path.frequencyMHz);
+
+    // LongFast fills EU_868 from edge to edge, so there every offset crosses one.
+    auto eu = presetLora(meshtastic_Config_LoRaConfig_RegionCode_EU_868, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+    eu.frequency_offset = 0.004f;
+    TEST_ASSERT_TRUE(resolveRadioPath(eu, "", RadioPathResolveOptions{}, false, res));
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 869.529f, res.path.frequencyMHz);
+    TEST_ASSERT_EQUAL_INT((int)RadioPathIssue::None, (int)validateRadioPathForHardware(res.path, false, false, true));
+}
+
+// A radio with no path does not start, so saved settings always resolve, even in a region the node may not use.
+void test_resolveRadioPath_ownSettingsAlwaysResolve()
+{
+    RadioPathResolveOptions own;
+    own.ownSettings = true;
+    RadioPathResolution res;
+    auto unknown = presetLora((meshtastic_Config_LoRaConfig_RegionCode)250, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+    TEST_ASSERT_TRUE(resolveRadioPath(unknown, "", own, true, res));
+    TEST_ASSERT_EQUAL_INT((int)RadioPathIssue::RegionUnrecognized, (int)res.issues[0].code);
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_UNSET, res.path.region);
+    TEST_ASSERT_TRUE(res.path.frequencyMHz > 0);
+
+    auto ham = presetLora(meshtastic_Config_LoRaConfig_RegionCode_ITU1_2M, meshtastic_Config_LoRaConfig_ModemPreset_TINY_FAST);
+    TEST_ASSERT_TRUE(resolveRadioPath(ham, "", own, true, res));
+    TEST_ASSERT_EQUAL_INT((int)RadioPathIssue::RegionRequiresLicense, (int)res.issues[0].code);
 }
 
 void test_resolveRadioPath_powerClampAndLicensedOverride()
@@ -495,7 +520,7 @@ static RadioPath makePath(float freq)
     return path;
 }
 
-void test_radioPathValidation_rejectsUnknownHamAndOutOfBandPaths()
+void test_radioPathValidation_rejectsUnknownAndHamPaths()
 {
     auto badRegion = presetLora((meshtastic_Config_LoRaConfig_RegionCode)250, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
     RadioPathResolution res;
@@ -512,10 +537,8 @@ void test_radioPathValidation_rejectsUnknownHamAndOutOfBandPaths()
     auto overrideLora =
         presetLora(meshtastic_Config_LoRaConfig_RegionCode_US, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
     overrideLora.override_frequency = 950.0f;
-    TEST_ASSERT_FALSE(resolveRadioPath(overrideLora, "", RadioPathResolveOptions{}, false, res));
-    TEST_ASSERT_EQUAL_INT((int)RadioPathIssue::OverrideFrequencyOutOfBand, (int)res.issues[0].code);
-    overrideLora.override_frequency = 915.5f;
-    TEST_ASSERT_TRUE(resolveRadioPath(overrideLora, "", RadioPathResolveOptions{}, false, res));
+    TEST_ASSERT_TRUE_MESSAGE(resolveRadioPath(overrideLora, "", RadioPathResolveOptions{}, false, res),
+                             "an override frequency has no band limit");
 
     RadioPath subGhz = makePath(915.0f);
     TEST_ASSERT_EQUAL_INT((int)RadioPathIssue::None, (int)validateRadioPathForHardware(subGhz, false, false, true));
@@ -3301,7 +3324,8 @@ void setup()
     RUN_TEST(test_packetContext_expiryRejectsStaleBoundBeacon);
     RUN_TEST(test_queueEviction_releasesSidecarRef);
 #endif
-    RUN_TEST(test_radioPathValidation_rejectsUnknownHamAndOutOfBandPaths);
+    RUN_TEST(test_resolveRadioPath_ownSettingsAlwaysResolve);
+    RUN_TEST(test_radioPathValidation_rejectsUnknownAndHamPaths);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr2021ListenSet_validatorRuleBoundaries);
     RUN_TEST(test_lr2021ListenSet_validatorBudgetAndPinPermissiveCases);

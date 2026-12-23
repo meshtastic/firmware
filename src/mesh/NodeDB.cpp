@@ -1065,16 +1065,47 @@ bool NodeDB::syncSidebandChannelsForSettings(bool consumeFresh)
 }
 #endif
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool NodeDB::sidebandWorkPending() const
+{
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    return sidebandChannelsSavePending || (radioType == LR2021_RADIO && loraSidebandSettingsChanged(config.lora));
+#else
+    return false;
+#endif
+}
+#endif
+
 bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged)
 {
     if (sidebandChannelsChanged)
         *sidebandChannelsChanged = false;
-    if (router)
-        router->drainRadioPathWork();
     RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
-#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    resetRadioConfig();
+    if (rIf)
+        rIf->reconfigure();
+    refreshCommittedLoraSlot();
+    return true;
+#else
     if (config.has_lora)
         RadioInterface::clampConfigLora(config.lora);
+    // Most saves leave the radio paths alone: apply those without dropping the traffic in progress
+    if (channelFile.channels_count == MAX_NUM_CHANNELS && !sidebandWorkPending() && radioPathService.settingsMatchTable()) {
+        channels.onConfigChanged();
+        initRegion();
+        radioPathService.refreshChannels();
+        if (rIf && !rIf->reconfigure()) {
+            LOG_ERROR("Radio reconfigure failed; radio disabled, settings unsaved");
+            rIf->disable();
+            return false;
+        }
+        refreshCommittedLoraSlot();
+        return true;
+    }
+    if (router)
+        router->drainRadioPathWork();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     if (radioType == LR2021_RADIO && loraSidebandSettingsChanged(config.lora)) {
         initRegion();
         if (syncSidebandChannelsForSettings(false))
@@ -1112,6 +1143,7 @@ bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged)
     else if (rIf)
         rIf->resumePathWork();
     return ok;
+#endif
 }
 
 bool NodeDB::applyCommittedBeaconConfig()
@@ -1224,7 +1256,7 @@ NodeRfEvidence *NodeDB::findOrCreateRfEvidence(NodeNum num)
 
 void NodeDB::noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, bool direct)
 {
-    if (!num || num == getNodeNum() || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path))
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
         return;
     NodeRfEvidence *e = findOrCreateRfEvidence(num);
     if (!e)
@@ -1284,7 +1316,7 @@ uint8_t NodeDB::getFailedPathMask(NodeNum num) const
 
 void NodeDB::notePathAck(NodeNum num, const PathRef &path)
 {
-    if (!num || num == getNodeNum() || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path))
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
         return;
     NodeRfEvidence *e = findOrCreateRfEvidence(num);
     if (!e)
@@ -1297,7 +1329,7 @@ void NodeDB::notePathAck(NodeNum num, const PathRef &path)
 
 void NodeDB::notePathFailure(NodeNum num, const PathRef &path, uint32_t suppressUntilMsec)
 {
-    if (!num || num == getNodeNum() || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path))
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
         return;
     NodeRfEvidence *e = findOrCreateRfEvidence(num);
     if (!e)
@@ -1311,14 +1343,14 @@ void NodeDB::notePathFailure(NodeNum num, const PathRef &path, uint32_t suppress
 bool NodeDB::isPathProven(NodeNum num, const PathRef &path) const
 {
     const NodeRfEvidence *e = getRfEvidence(num);
-    return e && path.valid() && path.id < MAX_RADIO_PATHS && radioPathService.isLive(path) &&
+    return e && path.valid() && path.id < RADIO_PATH_HEARD_IDS && radioPathService.isLive(path) &&
            (e->provenMask & (uint8_t)(1u << path.id)) != 0;
 }
 
 bool NodeDB::isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec) const
 {
     const NodeRfEvidence *e = getRfEvidence(num);
-    if (!e || !path.valid() || path.id >= MAX_RADIO_PATHS || !radioPathService.isLive(path) ||
+    if (!e || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path) ||
         !(e->failedMask & (uint8_t)(1u << path.id)))
         return false;
     const uint32_t deadline = e->suppressUntilMsec[path.id];

@@ -79,7 +79,6 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     @return true if you've guaranteed you've handled this message and no other handlers should be considered for it
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_KeyVerification *p);
-    virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_KeyVerification *p, const RxContext &rx);
 
     // rather than add to the craziness that is the admin module, just handle those requests here.
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
