@@ -959,6 +959,17 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
 
+    // The chip checks a payload CRC only when the header says there is one, and every Meshtastic sender sets it
+    bool headerOmitsCrc;
+    if (captured) {
+        headerOmitsCrc = captured->headerInfoValid && !captured->hasCRC;
+    } else {
+        uint8_t headerCR;
+        bool headerHasCRC = true;
+        RadioSequence seq(this);
+        headerOmitsCrc = readRxHeaderInfo(headerCR, headerHasCRC) && !headerHasCRC;
+    }
+
 #ifndef DISABLE_WELCOME_UNSET
     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
         LOG_WARN("lora rx disabled: Region unset");
@@ -970,6 +981,8 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 #endif
 
     int state = captured ? captured->state : iface->readData((uint8_t *)&radioBuffer, length);
+    if (state == RADIOLIB_ERR_NONE && headerOmitsCrc)
+        state = RADIOLIB_ERR_LORA_HEADER_DAMAGED; // RadioLib's own verdict for this on SX127x
 #if ARCH_PORTDUINO
     if (portduino_config.logoutputlevel == level_trace) {
         printBytes("Raw incoming packet: ", (uint8_t *)&radioBuffer, length);
