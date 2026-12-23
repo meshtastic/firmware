@@ -177,6 +177,7 @@ Display:
 
 ### Virtual panel: no hardware, seen only through the screen mirror (capture_display, the app's mirror).
 ### BaseUI draws as it would on a device of this size; the native-baseui-* envs pick the device class.
+### How to use it: variants/native/portduino/VIRTUAL_DISPLAY.md
 #  Panel: Virtual
 #  Width: 128
 #  Height: 64
