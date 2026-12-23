@@ -79,7 +79,7 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     unsigned long resultShowTime = 0;
     unsigned long cooldownMs = 30000;
     unsigned long resultDisplayMs = 10000;
-    unsigned long trackingTimeoutMs = 30000;
+    unsigned long trackingTimeoutMs = 25000;
     //Short enough to not be annoying when it freezes your screen, long enough to actually have a decent chance to succeed on Long Fast.
     String bannerText;
     String resultText;
