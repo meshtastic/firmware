@@ -1,6 +1,4 @@
-// graphics::placeLabel (src/graphics/draw/RadarLabelLayout.h): where the radar's labels-only mode puts a node name.
-// A label must stay on screen and never cover another label, a marker or the N, or the radar becomes unreadable.
-// Guards against labels drawn off-panel or on top of each other when nodes cluster.
+// graphics::placeLabel (RadarLabelLayout.h): radar-only labels stay on screen and never overlap when nodes cluster.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include "graphics/draw/RadarLabelLayout.h"
