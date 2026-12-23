@@ -747,7 +747,14 @@ void MQTT::publishQueuedMessages()
     LOG_DEBUG("Publish enqueued MQTT message");
     const std::unique_ptr<QueueEntry> entry(mqttQueue.dequeuePtr(0));
     LOG_INFO("publish %s, %u bytes from queue", entry->topic.c_str(), entry->envBytes.size());
-    publish(entry->topic.c_str(), entry->envBytes.data(), entry->envBytes.size(), false);
+    if (!publish(entry->topic.c_str(), entry->envBytes.data(), entry->envBytes.size(), false) &&
+        !moduleConfig.mqtt.proxy_to_client_enabled) {
+        // A stalled connection would fail every remaining entry too, so keep them for the next reconnect
+        LOG_WARN("MQTT publish from queue failed, drop link");
+#if HAS_NETWORKING
+        pubSub.disconnect();
+#endif
+    }
 }
 
 void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_MeshPacket &mp_decoded, ChannelIndex chIndex)
@@ -831,12 +838,18 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
         reinitTopics(); // root changed before runOnce() noticed
     std::string topic = cryptTopic + channelId + "/" + nodeId;
 
+    const bool canPublish = moduleConfig.mqtt.proxy_to_client_enabled || this->isConnectedDirectly();
     // While a backlog drains, new packets join its end so they are not published ahead of older ones
-    if (mqttQueue.isEmpty() && (moduleConfig.mqtt.proxy_to_client_enabled || this->isConnectedDirectly())) {
+    if (canPublish && mqttQueue.isEmpty()) {
         LOG_DEBUG("MQTT Publish %s, %u bytes", topic.c_str(), numBytes);
         publish(topic.c_str(), bytes, numBytes, false);
     } else {
         LOG_INFO("MQTT not connected or backlog pending, queue packet");
+        if (canPublish) {
+            if (mqttQueue.numFree() == 0)
+                publishQueuedMessages(); // Make room by sending the oldest entry, not by discarding it
+            setIntervalFromNow(0);       // runOnce() may still be in its 30 s reconnect wait
+        }
         QueueEntry *entry;
         if (mqttQueue.numFree() == 0) {
             LOG_WARN("MQTT queue is full, discard oldest");

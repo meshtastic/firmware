@@ -167,6 +167,8 @@ class MockPubSubServer : public WiFiClient
     size_t write(uint8_t data) override { return write(&data, 1); }
     size_t write(const uint8_t *buf, size_t size) override
     {
+        if (failWrites_)
+            return 0;
         command_ += std::string(reinterpret_cast<const char *>(buf), size);
         if (command_.size() < 2)
             return size;
@@ -235,6 +237,7 @@ class MockPubSubServer : public WiFiClient
 
     bool connected_ = false;
     bool refuseConnection_ = false;       // Simulate a failed connection.
+    bool failWrites_ = false;             // Simulate a stalled connection: writes fail but the socket stays open.
     uint32_t ipAddress_ = 0x01010101;     // IP address of the MQTT server.
     std::string host_;                    // Requested host.
     uint16_t port_;                       // Requested port.
@@ -701,6 +704,18 @@ static std::string publishedIds()
     return ids;
 }
 
+// Ids of the packets handed to the client proxy, in order.
+static std::string proxiedIds()
+{
+    std::string ids;
+    for (const auto &m : mockMeshService->messages_) {
+        const DecodedServiceEnvelope env(m.payload_variant.data.bytes, m.payload_variant.data.size);
+        TEST_ASSERT_TRUE(env.validDecode);
+        ids += (ids.empty() ? "" : " ") + std::to_string(env.packet->id);
+    }
+    return ids;
+}
+
 // Queue one packet per id while the MQTT server is disconnected, then let the next reconnect succeed.
 static void queueWhileDisconnected(std::initializer_list<PacketId> ids)
 {
@@ -755,14 +770,54 @@ void test_sendQueued_newPacketWaitsForBacklogWithProxy(void)
     sendWithId(103);
     loopUntil([] { return mockMeshService->messages_.size() >= 3; });
 
-    std::string ids;
-    for (const auto &m : mockMeshService->messages_) {
-        const DecodedServiceEnvelope env(m.payload_variant.data.bytes, m.payload_variant.data.size);
-        TEST_ASSERT_TRUE(env.validDecode);
-        ids += (ids.empty() ? "" : " ") + std::to_string(env.packet->id);
-    }
-    TEST_ASSERT_EQUAL_STRING("101 102 103", ids.c_str());
+    TEST_ASSERT_EQUAL_STRING("101 102 103", proxiedIds().c_str());
     TEST_ASSERT_TRUE(pubsub->published_.empty());
+}
+
+// After a refused connection the MQTT thread sleeps for 30 s. A packet sent once the proxy is on must wake it: it used
+// to reach the phone at once, and waits behind the backlog now.
+void test_sendQueued_proxyDoesNotWaitForReconnectDelay(void)
+{
+    queueWhileDisconnected({101, 102});
+    pubsub->refuseConnection_ = true;
+    pubsub->host_.clear();
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->host_.empty(); })); // The attempt that starts the 30 s wait
+    moduleConfig.mqtt.proxy_to_client_enabled = true;
+
+    sendWithId(103);
+    loopUntil([] { return mockMeshService->messages_.size() >= 3; });
+
+    TEST_ASSERT_EQUAL_STRING("101 102 103", proxiedIds().c_str());
+}
+
+// Packets sent during the drain of a full queue must not evict entries that the connected server can take.
+void test_sendQueued_fullQueueLosesNothingWhileConnected(void)
+{
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_EQUAL(MAX_MQTT_QUEUE, unitTest->queueSize());
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    sendWithId(117);
+    sendWithId(118);
+    loopUntil([] { return pubsub->published_.size() >= 18; });
+
+    TEST_ASSERT_EQUAL_STRING("101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118", publishedIds().c_str());
+}
+
+// A stalled connection may cost the packet being sent, never the rest of the backlog: the link is dropped and the
+// remaining packets go out after the next reconnect.
+void test_sendQueued_failedPublishKeepsRestOfBacklog(void)
+{
+    queueWhileDisconnected({101, 102, 103, 104});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->failWrites_ = true;
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->connected_; }));
+    TEST_ASSERT_EQUAL(2, unitTest->queueSize());
+
+    pubsub->failWrites_ = false;
+    loopUntil([] { return pubsub->published_.size() >= 3; });
+    TEST_ASSERT_EQUAL_STRING("101 103 104", publishedIds().c_str());
 }
 
 // Verify reconnecting with the proxy enabled does not reconnect to a MQTT server.
@@ -1813,6 +1868,9 @@ void setup()
     RUN_TEST(test_sendQueued_drainsWholeBacklogInOrder);
     RUN_TEST(test_sendQueued_newPacketWaitsForBacklog);
     RUN_TEST(test_sendQueued_newPacketWaitsForBacklogWithProxy);
+    RUN_TEST(test_sendQueued_proxyDoesNotWaitForReconnectDelay);
+    RUN_TEST(test_sendQueued_fullQueueLosesNothingWhileConnected);
+    RUN_TEST(test_sendQueued_failedPublishKeepsRestOfBacklog);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);
     RUN_TEST(test_receiveEmptyMeshPacket);
     RUN_TEST(test_receiveDecodedProto);
