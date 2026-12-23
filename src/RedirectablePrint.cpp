@@ -76,6 +76,7 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
         len = sizeof(printBuf) - 1;
         printBuf[sizeof(printBuf) - 2] = '\n';
     }
+    keepLogOnOneLine(format, printBuf);
     for (size_t f = 0; f < len; f++) {
         if (!std::isprint(static_cast<unsigned char>(printBuf[f])) && printBuf[f] != '\n')
             printBuf[f] = '#';
@@ -255,6 +256,7 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
             meshtastic_LogRecord logRecord = meshtastic_LogRecord_init_zero;
             logRecord.level = getLogLevel(logLevel);
             vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
+            keepLogOnOneLine(format, logRecord.message);
             sanitizeUtf8(logRecord.message, sizeof(logRecord.message)); // nanopb refuses to encode invalid UTF-8
             if (thread)
                 strlcpy(logRecord.source, thread->ThreadName.c_str(), sizeof(logRecord.source));
@@ -319,6 +321,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
             va_start(arg, format);
             vsnprintf(traceBuf, sizeof(traceBuf), format, arg);
             va_end(arg);
+            keepLogOnOneLine(format, traceBuf);
             try {
                 traceFile << traceBuf << std::endl;
             } catch (const std::ios_base::failure &e) {

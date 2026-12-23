@@ -81,6 +81,10 @@ float parseDecimalFloat(const char *s);
 // Ensures the result is null-terminated within bufSize. Returns true if any bytes were replaced.
 bool sanitizeUtf8(char *buf, size_t bufSize);
 
+// Replace a line break that came from a value with '#', so a received text cannot pass for a log line of its own.
+// message is format's printf output; a format with a line break before its end keeps all of them.
+void keepLogOnOneLine(const char *format, char *message);
+
 // Longest User.long_name content (bytes, excluding NUL) we store or transmit.
 // The wire decode buffer stays at 40 so names from senders built against the
 // older 39-byte limit still parse; everything we keep or send is clamped to
