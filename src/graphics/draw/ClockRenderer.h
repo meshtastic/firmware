@@ -17,7 +17,7 @@ void drawAnalogClockFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
 void drawDigitalClockFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
 
 // Segmented display functions
-void drawSegmentedDisplayCharacter(OLEDDisplay *display, int x, int y, uint8_t number, float scale = 1);
+void drawSegmentedDisplayCharacter(OLEDDisplay *display, int x, int y, char character, float scale = 1);
 void drawSegmentedDisplayColon(OLEDDisplay *display, int x, int y, float scale = 1);
 void drawHorizontalSegment(OLEDDisplay *display, int x, int y, int width, int height);
 void drawVerticalSegment(OLEDDisplay *display, int x, int y, int width, int height);
