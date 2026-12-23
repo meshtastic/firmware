@@ -163,6 +163,11 @@ class TelemetryScheduler
 
     void onMqttPublished(uint32_t nowMs) { lastMqttMs = nowMs ? nowMs : 1; }
 
+    uint32_t msUntilMqtt(uint32_t nowMs, const TelemetryCadence &c) const
+    {
+        return c.mqttMs ? remaining(nowMs, lastMqttMs, c.mqttMs) : 0;
+    }
+
     /// ms until the module next has work: the read minus the sensor warm-up lead, the mesh or the mqtt publish
     /// (publishOnReads: only the read, the publishes ride on it)
     uint32_t msUntilNextAction(uint32_t nowMs, const TelemetryCadence &c, bool phoneConnected, uint32_t lastMeshMs,

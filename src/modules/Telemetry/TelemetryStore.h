@@ -59,6 +59,16 @@ template <typename T> class TelemetryStore
         return newest(r) && !(r.publishedMask & ch);
     }
 
+    /// Readings ch has not taken (on a file-backed store each one costs a read)
+    uint16_t countUnpublished(TelemetryPublishChannel ch)
+    {
+        uint16_t n = 0;
+        TelemetryReading<T> r;
+        for (uint16_t i = 0; i < size(); i++)
+            n += at(i, r) && !(r.publishedMask & ch);
+        return n;
+    }
+
     void markNewestPublished(TelemetryPublishChannel ch)
     {
         if (size() > 0)

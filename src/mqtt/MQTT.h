@@ -49,7 +49,7 @@ class MQTT : private concurrency::OSThread
     /// when MQTT encryption is on. False if not connected or that channel does not uplink.
     bool publishOwnPacket(meshtastic_MeshPacket &mp);
 
-    /// True when a packet this node sends on chIndex reaches the broker through onSend()
+    /// True when a packet this node sends on chIndex can be published straight to the broker (not by proxy)
     bool uplinksOwnPacketsOn(ChannelIndex chIndex);
 #endif
 

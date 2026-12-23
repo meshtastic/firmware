@@ -21,16 +21,19 @@ inline bool telemetryMqttUplinkAvailable()
 }
 
 /// The readings also leave by the node's own MQTT uplink, whether or not the broker is reachable right now.
-/// The direct uplink publishes only with uplink on the primary channel (MQTT::publishOwnPacket).
+/// The direct uplink publishes only with uplink on the primary channel and not by proxy (MQTT::publishOwnPacket).
 inline bool telemetryMqttUplinkConfigured()
 {
 #if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
     return moduleConfig.mqtt.enabled && moduleConfig.mqtt.telemetry_uplink_enabled &&
-           channels.getByIndex(channels.getPrimaryIndex()).settings.uplink_enabled;
+           !moduleConfig.mqtt.proxy_to_client_enabled && channels.getByIndex(channels.getPrimaryIndex()).settings.uplink_enabled;
 #else
     return false;
 #endif
 }
+
+/// Batches one direct publish may send: a full store, one reading per batch at worst
+#define TELEMETRY_MAX_MQTT_BATCHES_PER_PUBLISH 64
 
 /// Bytes a batch may take so the frame fits on air: header, Data fields, and the AEAD tag of its channel, or the
 /// signature Router::perhapsEncode() adds to a broadcast when the policy signs (it skips one that won't fit). The
@@ -53,21 +56,20 @@ inline size_t telemetryBatchBudget(uint8_t channel = 0, bool signatureRoom = tru
 /// Send the readings target has not had as one TelemetryRecordHistory (owns p), marked once taken.
 /// @return readings sent, 0 if none
 template <typename T>
-uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, TelemetryPublishChannel target)
+uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, TelemetryPublishChannel target, bool overMesh)
 {
     if (!p)
         return 0;
 
-    const uint16_t maxReadings =
-        target == TELEMETRY_PUBLISHED_MESH ? TELEMETRY_MAX_READINGS_PER_MESH_PACKET : TELEMETRY_MAX_READINGS_PER_BATCH;
+    const uint16_t maxReadings = overMesh ? TELEMETRY_MAX_READINGS_PER_MESH_PACKET : TELEMETRY_MAX_READINGS_PER_BATCH;
     uint16_t indices[TELEMETRY_MAX_READINGS_PER_BATCH];
     size_t size = 0;
-    uint16_t taken = encodeTelemetryBatch(store, target, maxReadings, p->decoded.payload.bytes,
-                                          telemetryBatchBudget(p->channel), size, indices);
+    uint16_t taken = encodeTelemetryBatch(store, target, maxReadings, p->decoded.payload.bytes, telemetryBatchBudget(p->channel),
+                                          size, indices);
     // A reading too big to fit next to a signature goes alone and unsigned, or it would hold back every later one
     if (taken == 0)
-        taken = encodeTelemetryBatch(store, target, 1, p->decoded.payload.bytes, telemetryBatchBudget(p->channel, false),
-                                     size, indices);
+        taken = encodeTelemetryBatch(store, target, 1, p->decoded.payload.bytes, telemetryBatchBudget(p->channel, false), size,
+                                     indices);
     if (taken == 0) {
         packetPool.release(p);
         return 0;
@@ -79,8 +81,7 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
     p->to = NODENUM_BROADCAST;
     p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
 
-    if (target == TELEMETRY_PUBLISHED_MESH) {
-        // MQTT::onSend() leaves our batches to the direct uplink when it is on, so no MQTT mark here
+    if (overMesh) {
         const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, false);
         if (res != ERRNO_OK) {
             LOG_WARN("Telemetry: mesh refused %u buffered readings (%d), keep them for later", (unsigned)taken, res);
@@ -100,19 +101,49 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
     }
 
     store.markPublished(indices, taken, target);
+    if (overMesh && target != TELEMETRY_PUBLISHED_MESH)
+        store.markPublished(indices, taken, TELEMETRY_PUBLISHED_MESH);
     return taken;
 }
 
-/// Read interval for a SENSOR batching for the mesh alone, so one mesh interval's readings fit one packet (and the
-/// store), judged on the largest of the newest readings; 0 = the configured cadence already fits or nothing to judge by
+/// Read interval for a batching SENSOR, so one mesh interval's readings fit one packet (and the store; only the store
+/// with the direct uplink), judged on the largest of the newest readings; 0 = the configured cadence already fits
 template <typename T> uint32_t autofitTelemetryReadMs(TelemetryStore<T> &store, const TelemetryCadence &configured)
 {
-    if (!configured.batchReadings || telemetryMqttUplinkConfigured())
+    if (!configured.batchReadings)
         return 0;
+    // With the direct uplink the broker takes any batch, but the store still has to hold the readings in between
+    const uint16_t slots = store.capacity();
     const size_t bytes = largestRecentTelemetryRecordBytes(store, TELEMETRY_MAX_READINGS_PER_MESH_PACKET);
-    const uint16_t fit = telemetryReadingsThatFit(bytes, telemetryBatchBudget(), store.capacity());
+    const uint16_t fit = telemetryMqttUplinkConfigured() ? (slots > 1 ? slots - 1 : 0)
+                                                         : telemetryReadingsThatFit(bytes, telemetryBatchBudget(), slots);
     const uint32_t readMs = telemetryAutofitReadMs(configured.readMs, configured.meshMs, fit);
     return readMs > configured.readMs ? readMs : 0;
+}
+
+/// Send the oldest reading ch has not taken to the mesh alone, as Telemetry, and mark it for ch and the mesh.
+/// @return true if sent
+template <typename T, typename Alloc>
+bool sendOldestTelemetryToMesh(TelemetryStore<T> &store, TelemetryPublishChannel ch, Alloc alloc)
+{
+    TelemetryReading<T> reading;
+    for (uint16_t i = 0; i < store.size(); i++) {
+        if (!store.at(i, reading) || (reading.publishedMask & ch))
+            continue;
+        meshtastic_MeshPacket *p = alloc(toTelemetry(reading));
+        if (!p)
+            return false;
+        p->to = NODENUM_BROADCAST;
+        p->decoded.want_response = false;
+        p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
+        if (service->sendToMesh(p, RX_SRC_LOCAL, false) != ERRNO_OK)
+            return false;
+        const uint16_t one[] = {i};
+        store.markPublished(one, 1, ch);
+        store.markPublished(one, 1, TELEMETRY_PUBLISHED_MESH);
+        return true;
+    }
+    return false;
 }
 
 /// Publish the readings the broker has not had one by one as Telemetry, oldest first, until one is refused.

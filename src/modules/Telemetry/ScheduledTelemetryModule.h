@@ -98,10 +98,10 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         if (fitted == fitReadMs)
             return;
         if (fitted)
-            LOG_WARN("%s: a %us mesh packet can't carry readings every %us, read every %us", Derived::TAG,
-                     (unsigned)(c.meshMs / 1000), (unsigned)(c.readMs / 1000), (unsigned)(fitted / 1000));
+            LOG_WARN("%s: readings every %us don't fit one %us publish, read every %us", Derived::TAG,
+                     (unsigned)(c.readMs / 1000), (unsigned)(c.meshMs / 1000), (unsigned)(fitted / 1000));
         else
-            LOG_INFO("%s: readings fit the mesh packet again, read every %us", Derived::TAG, (unsigned)(c.readMs / 1000));
+            LOG_INFO("%s: readings fit one publish again, read every %us", Derived::TAG, (unsigned)(c.readMs / 1000));
         fitReadMs = fitted;
 #endif
     }
@@ -291,7 +291,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 #if MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
         return false;
 #else
-        if (sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MESH) == 0)
+        if (sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MESH, true) == 0)
             return false;
         // The batch is not copied to the client. Its newest reading goes to the phone queue as plain Telemetry, for the
         // app (now or when it connects) and never on air, unless the phone already has it
@@ -309,6 +309,21 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 #else
         return false;
 #endif
+    }
+
+    /// Direct uplink: the readings the broker has not taken, plus those due before it can next take them, would no
+    /// longer fit the store. With the broker out of reach that is one publish interval's readings.
+    bool meshFallbackDue(uint32_t nowMs, const TelemetryCadence &c)
+    {
+        const uint16_t room = history->capacity() > 1 ? history->capacity() - 1 : 0;
+        const uint32_t untilPublishMs = telemetryMqttUplinkAvailable() ? schedule.msUntilMqtt(nowMs, c) : c.mqttMs;
+        const uint32_t incoming = c.readMs ? (untilPublishMs + c.readMs - 1) / c.readMs : 0;
+        const uint16_t pending = history->countUnpublished(TELEMETRY_PUBLISHED_MQTT);
+        if (pending + incoming <= room)
+            return false;
+        LOG_INFO("%s: %u readings wait for the broker, %u more before it can take them: mesh the oldest", Derived::TAG,
+                 (unsigned)pending, (unsigned)incoming);
+        return true;
     }
 
     void notifySleepAfterSend()
@@ -352,12 +367,16 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 
         const uint32_t lastMesh = lastMeshMs();
         const bool meshAllowed = meshAirtimeAllowed();
+        // With the direct uplink the broker takes the stored readings: the mesh only gets them as a fallback, below
+        const bool directUplink = c.mqttMs && telemetryMqttUplinkConfigured();
         const bool meshDue =
             immediateSendRequested || (schedule.meshDue(nowMs, lastMesh, c) && !schedule.storedReadSoon(nowMs, c));
 
         if (meshDue) {
             bool sent = false;
-            if (shouldSendToMesh(history->hasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue, meshAllowed))
+            const bool meshTakesReadings = !directUplink || immediateSendRequested;
+            if (shouldSendToMesh(meshTakesReadings && history->hasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue,
+                                 meshAllowed))
                 sent = c.batchReadings ? sendBufferedTelemetry() : sendTelemetry(NODENUM_BROADCAST, false);
             if (sent) {
                 immediateSendRequested = false;
@@ -378,7 +397,12 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             if (telemetryMqttUplinkAvailable()) {
 #if !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
                 if (c.batchReadings)
-                    sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT);
+                    // A batch is one packet: go on until the broker has every reading, or refuses one
+                    for (uint8_t i = 0;
+                         i < TELEMETRY_MAX_MQTT_BATCHES_PER_PUBLISH &&
+                         sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT, false) > 0;
+                         i++) {
+                    }
                 else
 #endif
                     publishTelemetryReadings(*history,
@@ -386,6 +410,26 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
                 schedule.onMqttPublished(nowMs);
             } else if (!c.publishOnReads) {
                 schedule.onMqttPublished(nowMs);
+            }
+        }
+
+        // Readings the broker would not get before the store overwrites them go to the mesh, one packet a step
+        if (directUplink && meshAllowed && meshFallbackDue(nowMs, c)) {
+#if !MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+            const bool sent =
+                c.batchReadings
+                    ? sendTelemetryBatch(*history, self().allocDataPacket(), TELEMETRY_PUBLISHED_MQTT, true) > 0
+                    : sendOldestTelemetryToMesh(*history, TELEMETRY_PUBLISHED_MQTT,
+                                                [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
+#else
+            const bool sent =
+                sendOldestTelemetryToMesh(*history, TELEMETRY_PUBLISHED_MQTT,
+                                          [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
+#endif
+            if (sent) {
+                noteSentToMesh();
+                if (transmitHistory)
+                    transmitHistory->setLastSentToMesh(Derived::TX_HISTORY_KEY);
             }
         }
 
