@@ -35,12 +35,16 @@ class SimRadio : public RadioInterface, protected concurrency::NotifiedWorkerThr
 
     /** Like cancelSending(), but only if the queued packet is addressed to `to` */
     virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path) override;
     bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path) override;
+#endif
 
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+#endif
 
     /**
      * Start waiting to receive a message

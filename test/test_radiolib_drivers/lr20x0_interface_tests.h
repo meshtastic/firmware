@@ -115,6 +115,22 @@ class TestLr2021Interface : public LR2021Interface
     bool receiving() const { return isReceiving; }
     bool rxOfflineNow() const { return rxOffline; }
     bool disabledNow() const { return disabled; }
+    void setDisabledForTest(bool d) { disabled = d; }
+    using RadioLibInterface::rearmReceive;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    // What the radio thread does when a scan on a packet's own path hands off to RX, and when that RX is over.
+    void handOffOnTxPath()
+    {
+        noteCadHandoffToRx();
+        pathRestorePending = radioPathService.txAttemptSwitched(*this);
+        rearmReceive();
+    }
+    void endHandoff()
+    {
+        cadHandoffRxStart = 0;
+        rearmReceive();
+    }
+#endif
     bool maybeRecoverChipStateLossForTest() { return maybeRecoverChipStateLoss(); }
     void resetChipRecoveryForTest()
     {
@@ -829,6 +845,15 @@ static void test_lr2021_recoveryProgramFailureUpdatesMap()
     const auto *side = hal.last(op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG));
     TEST_ASSERT_NOT_NULL(side);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, side->size(), "failed program clears the side detectors");
+
+    // The next recovery starts from here, on the beacon's SF9 alone. It must not take that for the node's own SF11 path.
+    hal.acceptAll();
+    iface.resetChipRecoveryForTest();
+    TEST_ASSERT_TRUE(iface.maybeRecoverChipStateLossForTest());
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, iface.armedPaths(armed, LR2021_MAX_DETECTORS), "both paths must be heard again");
+    TEST_ASSERT_EQUAL_UINT8(9, armed[0].spreadFactor);
+    TEST_ASSERT_EQUAL_UINT8(11, armed[1].spreadFactor);
+    TEST_ASSERT_TRUE(iface.appliedPathForDetector(1) == radioPathService.refFor(0));
     radioType = savedType;
 }
 
@@ -936,6 +961,47 @@ static meshtastic_MeshPacket *makeBoundPacket(PathRef ref, PacketId id)
     p->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
     TEST_ASSERT_TRUE(radioPathService.bindPacket(p, ref, RADIO_PATH_CHANNEL_INVALID));
     return p;
+}
+
+// The scan found a packet on the path we were about to send on, and the chip is receiving it. Going back to the listen
+// paths at once would put the chip in standby and lose it.
+static void test_lr2021_handoffOnTxPathFinishesBeforeListenSetReturns()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    const LoRaRadioType savedType = radioType;
+    configureManualSidebandPaths(hal, iface, 2);
+    meshtastic_MeshPacket *p = makeBoundPacket(radioPathService.refFor(0), 0x71002003);
+    TEST_ASSERT_TRUE(RadioPathHooks::prepareTx(iface, *p));
+    TEST_ASSERT_TRUE(radioPathService.txAttemptSwitched(iface));
+
+    hal.transactions.clear();
+    iface.handOffOnTxPath();
+    TEST_ASSERT_TRUE(iface.receiving());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_SET_STANDBY)), "standby would drop the packet");
+    TEST_ASSERT_EQUAL_UINT8(11, iface.getResolvedPath().spreadFactor);
+    TEST_ASSERT_EQUAL_UINT8(1, iface.appliedDetectorCountForTest());
+    TEST_ASSERT_TRUE_MESSAGE(iface.appliedPathForDetector(0) == radioPathService.refFor(0), "it is heard on the TX path");
+
+    iface.endHandoff();
+    TEST_ASSERT_TRUE(iface.receiving());
+    TEST_ASSERT_FALSE(radioPathService.txAttemptActive(iface));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, iface.appliedDetectorCountForTest(), "both detectors must be back");
+    packetPool.release(p);
+    radioType = savedType;
+}
+
+// A listen path that could not be restored puts the radio to sleep. Nothing after that may wake it again.
+static void test_lr2021_rearmLeavesDisabledRadioAlone()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    iface.setDisabledForTest(true);
+    hal.transactions.clear();
+    iface.rearmReceive();
+    const size_t sent = hal.transactions.size();
+    iface.setDisabledForTest(false);
+    TEST_ASSERT_EQUAL_size_t(0, sent);
 }
 
 static void test_lr2021_recoveryDuringTxScanKeepsTargetSf()
@@ -1131,6 +1197,8 @@ static void runLr20x0InterfaceTests()
 #endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr2021_singlePathRecoverySendsNoExtraCommands);
+    RUN_TEST(test_lr2021_handoffOnTxPathFinishesBeforeListenSetReturns);
+    RUN_TEST(test_lr2021_rearmLeavesDisabledRadioAlone);
     RUN_TEST(test_lr2021_recoveryDuringTxScanKeepsTargetSf);
     RUN_TEST(test_lr2021_recoveryDuringTxWithoutSwitchRestoresSidesAfterTx);
     RUN_TEST(test_lr2021_targetOverrideLeavesReceiveMaskUnchanged);

@@ -60,7 +60,11 @@ enum RadioPathFlags : uint16_t {
 struct PathRef {
     uint32_t generation = 0;
     uint8_t id = RADIO_PATH_INVALID_ID;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    constexpr bool valid() const { return false; } // one path, never named, so checks for one compile away
+#else
     bool valid() const { return generation != 0 && id < MAX_RADIO_PATHS; }
+#endif
     bool operator==(const PathRef &other) const { return generation == other.generation && id == other.id; }
     bool operator!=(const PathRef &other) const { return !(*this == other); }
 };

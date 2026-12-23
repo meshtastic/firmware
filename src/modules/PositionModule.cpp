@@ -384,14 +384,8 @@ bool PositionModule::sendOurPosition()
 {
     bool requestReplies = currentGeneration != radioGeneration;
 
-#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     uint8_t positionChannel;
     if (findPositionChannel(positionChannel)) {
-#else
-    // Own broadcasts leave on the configured intended lead only; a prohibited lead is skipped.
-    const uint8_t positionChannel = radioPathService.intendedLeadChannel();
-    if (getPositionPrecisionForChannel(positionChannel) > 0) {
-#endif
         sharingOffAnnounced = false; // callers that bypass the runOnce() gate (AdminModule) must re-arm the off notice too
         LOG_INFO("Send pos@%x:6 to mesh (wantReplies=%d)", localPosition.timestamp, requestReplies);
         if (!sendOurPosition(NODENUM_BROADCAST, requestReplies, positionChannel))
@@ -399,11 +393,7 @@ bool PositionModule::sendOurPosition()
         currentGeneration = radioGeneration; // only a send that went out consumes the channel change
         return true;
     }
-#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     LOG_INFO("Skip pos@%x:6 broadcast; position sharing disabled on all channels", localPosition.timestamp);
-#else
-    LOG_INFO("Skip pos@%x:6 broadcast; position sharing disabled on the intended lead", localPosition.timestamp);
-#endif
     return false;
 }
 

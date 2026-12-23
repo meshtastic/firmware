@@ -1076,8 +1076,21 @@ bool NodeDB::sidebandWorkPending() const
 }
 #endif
 
-bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged)
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+static void resumeAfterDrain(RadioInterface *rIf)
 {
+    if (router)
+        router->resumeRadioPathWork();
+    else if (rIf)
+        rIf->resumePathWork();
+}
+#endif
+
+bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged, bool *busy)
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    (void)busy;
+#endif
     if (sidebandChannelsChanged)
         *sidebandChannelsChanged = false;
     RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
@@ -1105,6 +1118,11 @@ bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged)
     }
     if (router)
         router->drainRadioPathWork();
+    if (busy && radioPathService.isPinned()) {
+        *busy = true;
+        resumeAfterDrain(rIf);
+        return false;
+    }
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     if (radioType == LR2021_RADIO && loraSidebandSettingsChanged(config.lora)) {
         initRegion();
@@ -1146,13 +1164,22 @@ bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged)
 #endif
 }
 
-bool NodeDB::applyCommittedBeaconConfig()
+bool NodeDB::applyCommittedBeaconConfig(bool *busy)
 {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    (void)busy;
+    return true; // beacons read their targets as they send
+#else
     if (!radioPathService.beaconPathsChanged())
         return true;
     if (router)
         router->drainRadioPathWork();
     RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+    if (busy && radioPathService.isPinned()) {
+        *busy = true;
+        resumeAfterDrain(rIf);
+        return false;
+    }
     if (!radioPathService.rebuildFromSettings()) {
         LOG_ERROR("Beacon path rebuild failed; radio disabled");
         if (rIf)
@@ -1175,6 +1202,7 @@ bool NodeDB::applyCommittedBeaconConfig()
     else if (rIf)
         rIf->resumePathWork();
     return true;
+#endif
 }
 
 LoraSlotSnapshot loraSlotSnapshotFrom(const meshtastic_Config_LoRaConfig &lora, const char *primaryChannelName)
@@ -1258,6 +1286,7 @@ void NodeDB::noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, b
 {
     if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
         return;
+    concurrency::LockGuard guard(&rfEvidenceLock);
     NodeRfEvidence *e = findOrCreateRfEvidence(num);
     if (!e)
         return;
@@ -1270,54 +1299,58 @@ void NodeDB::noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, b
         (channel < channels.getNumChannels() && channels.channelOnPath(channel, path)) ? channel : RADIO_PATH_CHANNEL_INVALID;
 }
 
-const NodeRfEvidence *NodeDB::getRfEvidence(NodeNum num) const
+bool NodeDB::getRfEvidence(NodeNum num, NodeRfEvidence &out) const
 {
+    concurrency::LockGuard guard(&rfEvidenceLock);
     for (const auto &e : rfEvidence)
-        if (e.num == num)
-            return &e;
-    return nullptr;
+        if (e.num == num) {
+            out = e;
+            return true;
+        }
+    return false;
 }
 
 uint8_t NodeDB::getLastHeardPath(NodeNum num) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e ? e->lastPath : RADIO_PATH_INVALID_ID;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.lastPath : RADIO_PATH_INVALID_ID;
 }
 
 uint8_t NodeDB::getLastHeardChannel(NodeNum num) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e ? e->lastChannel : RADIO_PATH_CHANNEL_INVALID;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.lastChannel : RADIO_PATH_CHANNEL_INVALID;
 }
 
 uint8_t NodeDB::getHeardPathMask(NodeNum num) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e ? e->heardMask : 0;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.heardMask : 0;
 }
 
 uint8_t NodeDB::getDirectPathMask(NodeNum num) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e ? e->directMask : 0;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.directMask : 0;
 }
 
 uint8_t NodeDB::getProvenPathMask(NodeNum num) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e ? e->provenMask : 0;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.provenMask : 0;
 }
 
 uint8_t NodeDB::getFailedPathMask(NodeNum num) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e ? e->failedMask : 0;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.failedMask : 0;
 }
 
 void NodeDB::notePathAck(NodeNum num, const PathRef &path)
 {
     if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
         return;
+    concurrency::LockGuard guard(&rfEvidenceLock);
     NodeRfEvidence *e = findOrCreateRfEvidence(num);
     if (!e)
         return;
@@ -1331,6 +1364,7 @@ void NodeDB::notePathFailure(NodeNum num, const PathRef &path, uint32_t suppress
 {
     if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
         return;
+    concurrency::LockGuard guard(&rfEvidenceLock);
     NodeRfEvidence *e = findOrCreateRfEvidence(num);
     if (!e)
         return;
@@ -1342,18 +1376,18 @@ void NodeDB::notePathFailure(NodeNum num, const PathRef &path, uint32_t suppress
 
 bool NodeDB::isPathProven(NodeNum num, const PathRef &path) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    return e && path.valid() && path.id < RADIO_PATH_HEARD_IDS && radioPathService.isLive(path) &&
-           (e->provenMask & (uint8_t)(1u << path.id)) != 0;
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) && path.valid() && path.id < RADIO_PATH_HEARD_IDS && radioPathService.isLive(path) &&
+           (e.provenMask & (uint8_t)(1u << path.id)) != 0;
 }
 
 bool NodeDB::isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    if (!e || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path) ||
-        !(e->failedMask & (uint8_t)(1u << path.id)))
+    NodeRfEvidence e;
+    if (!getRfEvidence(num, e) || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path) ||
+        !(e.failedMask & (uint8_t)(1u << path.id)))
         return false;
-    const uint32_t deadline = e->suppressUntilMsec[path.id];
+    const uint32_t deadline = e.suppressUntilMsec[path.id];
     if (deadline == 0)
         return false;
     return !Throttle::deadlinePassedAt(nowMsec, deadline);
@@ -1361,21 +1395,24 @@ bool NodeDB::isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec
 
 bool NodeDB::getLastHeardPair(NodeNum num, uint8_t &pathId, uint8_t &channel) const
 {
-    const NodeRfEvidence *e = getRfEvidence(num);
-    if (!e || e->lastPath == RADIO_PATH_INVALID_ID)
+    NodeRfEvidence e;
+    if (!getRfEvidence(num, e) || e.lastPath == RADIO_PATH_INVALID_ID)
         return false;
-    pathId = e->lastPath;
-    channel = e->lastChannel;
+    pathId = e.lastPath;
+    channel = e.lastChannel;
     return true;
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 void NodeDB::clearRfEvidence()
 {
+    concurrency::LockGuard guard(&rfEvidenceLock);
     rfEvidence.clear();
 }
 
 void NodeDB::eraseRfEvidence(NodeNum num)
 {
+    concurrency::LockGuard guard(&rfEvidenceLock);
     for (auto it = rfEvidence.begin(); it != rfEvidence.end(); ++it) {
         if (it->num == num) {
             rfEvidence.erase(it);
@@ -1383,6 +1420,7 @@ void NodeDB::eraseRfEvidence(NodeNum num)
         }
     }
 }
+#endif
 
 void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp, const RxContext *rxIn)
 {
@@ -3694,7 +3732,15 @@ bool NodeDB::reloadFromDisk()
 
     // Push the now-real config through the same owner transaction as an admin/UI commit.
     bool sidebandChannelsChanged = false;
-    if (!applyCommittedRadioConfig(&sidebandChannelsChanged))
+    bool applied = false;
+    for (int tries = 0; tries < 50; tries++) { // another task may still hold a packet for a moment
+        bool busy = false;
+        applied = applyCommittedRadioConfig(&sidebandChannelsChanged, tries < 49 ? &busy : nullptr);
+        if (!busy)
+            break;
+        delay(10);
+    }
+    if (!applied)
         LOG_ERROR("Reconfigure failed after unlock; radio disabled until reboot");
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     else {

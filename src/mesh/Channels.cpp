@@ -151,8 +151,7 @@ bool Channels::decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, con
 
 void Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision)
 {
-    pathHashRevision = revision;
-    pathHashReady = true;
+    pathHashReady = false; // until it is filled
     for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
         for (uint8_t j = 0; j < MAX_RADIO_PATHS; j++)
             pathHashCache[i][j] = -1;
@@ -174,6 +173,8 @@ void Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const u
             if ((mask & (uint8_t)(1u << j)) != 0)
                 pathHashCache[i][j] = computePathHash(i, paths[j]);
     }
+    pathHashRevision = revision;
+    pathHashReady = true;
 }
 
 void Channels::clearPathTable()
@@ -609,13 +610,17 @@ static bool isPresetDisplayNameAny(const char *name)
     return false;
 }
 
+// Marks a channel the firmware made, in the otherwise unused ChannelSettings.id. Its fields alone can't tell: a user can
+// make the same channel, and that one must never be renamed or removed.
+static constexpr uint32_t FIRMWARE_MADE_CHANNEL_ID = 0x53424E44; // "SBND"
+
 static bool isFirmwareMadeSidebandChannel(const meshtastic_Channel &ch)
 {
     if (!ch.has_settings || ch.role != meshtastic_Channel_Role_SECONDARY)
         return false;
     if (ch.settings.psk.size != 0 || !isPresetDisplayNameAny(ch.settings.name))
         return false;
-    if (ch.settings.channel_num != 0 || ch.settings.id != 0)
+    if (ch.settings.channel_num != 0 || ch.settings.id != FIRMWARE_MADE_CHANNEL_ID)
         return false;
     if (ch.settings.uplink_enabled || ch.settings.downlink_enabled || ch.settings.use_aead)
         return false;
@@ -631,6 +636,7 @@ static void fillFirmwareMadeSidebandChannel(meshtastic_Channel &ch, uint8_t inde
     ch.has_settings = true;
     ch.role = meshtastic_Channel_Role_SECONDARY;
     strncpy(ch.settings.name, name, sizeof(ch.settings.name) - 1);
+    ch.settings.id = FIRMWARE_MADE_CHANNEL_ID;
     ch.settings.psk.size = 0;
     ch.settings.has_module_settings = true;
     ch.settings.module_settings.position_precision = 0;
@@ -687,6 +693,21 @@ bool Channels::sidebandPathForChannel(ChannelIndex chIndex, RadioPath &path)
     return false;
 }
 
+meshtastic_Channel Channels::claimedByUser(const meshtastic_Channel &c)
+{
+    meshtastic_Channel out = c;
+    if (c.settings.id != FIRMWARE_MADE_CHANNEL_ID || c.index >= getNumChannels())
+        return out;
+    // A client that sends the whole channel set back unchanged has claimed nothing
+    const meshtastic_Channel &old = getByIndex(c.index);
+    uint8_t oldBytes[meshtastic_Channel_size], newBytes[meshtastic_Channel_size];
+    const size_t oldLen = pb_encode_to_bytes(oldBytes, sizeof(oldBytes), &meshtastic_Channel_msg, &old);
+    const size_t newLen = pb_encode_to_bytes(newBytes, sizeof(newBytes), &meshtastic_Channel_msg, &c);
+    if (oldLen != newLen || memcmp(oldBytes, newBytes, oldLen) != 0)
+        out.settings.id = 0;
+    return out;
+}
+
 bool Channels::takeFreshDefaultsPending()
 {
     const bool pending = freshDefaultsPending;
@@ -702,7 +723,9 @@ bool Channels::syncDefaultSidebandChannels(const AutoSidebandPreset *presets, ui
     char targetNames[MAX_NUM_CHANNELS][12] = {};
     uint8_t targetCount = 0;
     const bool licensed = owner.is_licensed;
-    const bool allowed = !licensed && isDefaultChannel(primaryIndex);
+    // A primary the user named after the preset is the user's channel, not the default one
+    const bool allowed =
+        !licensed && isDefaultChannel(primaryIndex) && channelFile.channels[primaryIndex].settings.name[0] == '\0';
     if (!licensed && presets) {
         for (uint8_t i = 0; i < count && targetCount < MAX_NUM_CHANNELS; i++) {
             if (!presets[i].name[0])

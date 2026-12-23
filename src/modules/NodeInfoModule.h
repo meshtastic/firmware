@@ -7,8 +7,8 @@
  */
 class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurrency::OSThread
 {
-    /// The id of the last packet we sent, to allow us to cancel it if we make something fresher
-    PacketId prevPacketId = 0;
+    /// The id of the last packet we sent on each path, to allow us to cancel it if we make something fresher
+    PacketId prevPacketIds[MAX_RADIO_PATHS] = {};
 
     uint32_t currentGeneration = 0;
 
@@ -63,15 +63,19 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
     bool suppressReplyForCurrentRequest = false;
     /// Sender -> uptime seconds (Time::getUptimeSecs()) at our last reply. Seconds, not millis:
     /// the suppression window is hours wide. See handleReceivedProtobuf().
-    std::map<NodeNum, uint32_t> lastNodeInfoSeen;
+    /// Keyed by path as well: a reply on one is not heard on another.
+    std::map<std::pair<NodeNum, uint8_t>, uint32_t> lastNodeInfoSeen;
     /// Per-path send timestamps for the multi-path rate limit; single path uses TransmitHistory.
     uint32_t lastSentPathMsec[MAX_RADIO_PATHS] = {};
     /// Paths whose no-channel-member NodeInfo drop has already been logged.
     uint8_t noMemberWarnedMask = 0;
+    /// The path table the per-path state above belongs to.
+    uint32_t pathGeneration = 0;
     /// Arrival context for sendOurNodeInfo()'s own allocReply() rate check.
     const RxContext *replyArrivalPending = nullptr;
 
     uint8_t ratePathForCurrentReply() const;
+    void forgetReplacedPaths();
     void stampNodeInfoSent(uint8_t pathId);
     void pruneLastNodeInfoCache();
 };

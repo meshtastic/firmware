@@ -1459,7 +1459,11 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
 
 void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
 {
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    channels.setChannel(channels.claimedByUser(cc));
+#else
     channels.setChannel(cc);
+#endif
     if (channels.ensureLicensedOperation()) {
         warnLicensedMode();
     }

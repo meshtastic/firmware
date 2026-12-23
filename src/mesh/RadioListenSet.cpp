@@ -178,7 +178,7 @@ ListenSetPlan buildListenSet(const ListenCandidate *candidates, uint8_t candidat
     if (!candidates)
         return plan;
 
-    ListenCandidate ordered[32];
+    ListenCandidate ordered[2 * MAX_RADIO_PATHS]; // the table, and an automatic sideband per remaining SF
     uint8_t orderedCount = 0;
     const uint8_t maxOrdered = sizeof(ordered) / sizeof(ordered[0]);
 

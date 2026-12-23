@@ -406,14 +406,15 @@ class NodeDB
     /// reprogram the radio through its interface, and refresh the committed slot on success.
     /// Returns false and takes the radio offline when programming fails. When sideband default
     /// channels changed, sets *sidebandChannelsChanged so the caller saves channels and nodes too.
-    bool applyCommittedRadioConfig(bool *sidebandChannelsChanged = nullptr);
+    /// With busy, a packet that another task still holds on the old paths sets it and changes nothing: try again.
+    bool applyCommittedRadioConfig(bool *sidebandChannelsChanged = nullptr, bool *busy = nullptr);
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     /// True when a settings change still has default sideband channels to create or save.
     bool sidebandWorkPending() const;
 #endif
 
     /// Owner transaction for beacon target changes: rebuild paths, refresh applied RX identity, clear evidence.
-    bool applyCommittedBeaconConfig();
+    bool applyCommittedBeaconConfig(bool *busy = nullptr);
 
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     /// Record the current LoRa settings as the last committed baseline for default sideband channel sync.
@@ -430,7 +431,7 @@ class NodeDB
 
     // Authenticated RF path evidence: path mask and atomic last path/channel pair, RAM-only.
     void noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, bool direct);
-    const NodeRfEvidence *getRfEvidence(NodeNum num) const;
+    bool getRfEvidence(NodeNum num, NodeRfEvidence &out) const; // a copy, as other tasks can change the stored one
     uint8_t getLastHeardPath(NodeNum num) const;
     uint8_t getLastHeardChannel(NodeNum num) const;
     uint8_t getHeardPathMask(NodeNum num) const;
@@ -442,8 +443,13 @@ class NodeDB
     void notePathFailure(NodeNum num, const PathRef &path, uint32_t suppressUntilMsec);
     bool isPathProven(NodeNum num, const PathRef &path) const;
     bool isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec) const;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    void clearRfEvidence() {}
+    void eraseRfEvidence(NodeNum) {}
+#else
     void clearRfEvidence();
     void eraseRfEvidence(NodeNum num);
+#endif
 
     /// Re-read which slot this radio is committed to. Cheap, touches no node and writes nothing, so
     /// it is safe on every config write - a client hopping presets just moves it and moves it back.
@@ -828,6 +834,7 @@ class NodeDB
     void stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp, const RxContext *rx);
     NodeRfEvidence *findOrCreateRfEvidence(NodeNum num);
     std::vector<NodeRfEvidence> rfEvidence;
+    mutable concurrency::Lock rfEvidenceLock;
     int onReboot(void *unused);
     CallbackObserver<NodeDB, void *> rebootObserver = CallbackObserver<NodeDB, void *>(this, &NodeDB::onReboot);
 

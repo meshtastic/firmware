@@ -182,7 +182,9 @@ bool willUsePki(const meshtastic_MeshPacket *p)
         if (!haveDestKey && p->pki_encrypted)
             haveDestKey = crypto->getPendingPublicKey(p->to, destKey);
     }
-    return wouldEncryptWithPKC(p, getEffectiveChannelIndex(p), haveDestKey);
+    // The phone API asks about its own copy, before there is a pool packet, so there is no context to look up
+    const PacketContext none;
+    return wouldEncryptWithPKC(p, getEffectiveChannelIndex(p), haveDestKey, packetPool.owns(p) ? nullptr : &none);
 #else
     (void)p;
     return false;
@@ -603,6 +605,7 @@ meshtastic_QueueStatus Router::getQueueStatus()
         return iface->getQueueStatus();
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 void Router::drainRadioPathWork()
 {
     beginPathTransaction();
@@ -631,6 +634,7 @@ void Router::resumeRadioPathWork()
     if (iface)
         iface->resumePathWork();
 }
+#endif
 
 ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
@@ -728,6 +732,40 @@ static uint32_t selectedPathAdmissionAirtimeMsec(meshtastic_MeshPacket *p, Radio
     return iface ? iface->getPacketTime(wireBytes, false) : 0;
 }
 
+// True, and the client told, when sending p would break the hourly limit.
+static bool dutyCycleExceeded(const meshtastic_MeshPacket *p, float limit, uint32_t airtimeMsec = 0)
+{
+    if (config.lora.override_duty_cycle || limit >= 100)
+        return false;
+    const float hourlyTxPercent = airTime->utilizationTXPercent();
+    if (Router::airUtilAllowsTx(hourlyTxPercent, limit, airtimeMsec))
+        return false;
+    uint8_t silentMinutes = airTime->getSilentMinutes(hourlyTxPercent, limit);
+
+    LOG_WARN("Duty cycle limit exceeded, abort send, retry in %d mins", silentMinutes);
+
+    meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
+    if (cn) {
+        cn->has_reply_id = true;
+        cn->reply_id = p->id;
+        cn->level = meshtastic_LogRecord_Level_WARNING;
+        cn->type = meshtastic_ClientNotification_NotificationType_DUTY_CYCLE_LIMIT_EXCEEDED;
+        cn->time = getValidTime(RTCQualityFromNet);
+        snprintf(cn->message, sizeof(cn->message), "Duty cycle limit exceeded. You can send again in %d mins", silentMinutes);
+        service->sendClientNotification(cn);
+    }
+    return true;
+}
+
+ErrorCode Router::dropForDutyCycle(meshtastic_MeshPacket *p)
+{
+    if (isFromUs(p)) // only send NAK to API, not to the mesh
+        abortSendAndNak(meshtastic_Routing_Error_DUTY_CYCLE_LIMIT, p);
+    else
+        packetPool.release(p);
+    return meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
+}
+
 ErrorCode Router::send(meshtastic_MeshPacket *p)
 {
     if (pathTransactionActive.load(std::memory_order_relaxed)) {
@@ -770,6 +808,11 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         packetPool.release(p);
         return ERRNO_UNKNOWN;
     }
+
+    // Before encoding, so a packet over the limit gets this answer and not, say, a missing key's
+    const bool targetDuty = radioPathService.usesTargetPathDutyLimit(*p);
+    if (!targetDuty && dutyCycleExceeded(p, getEffectiveDutyCycle()))
+        return dropForDutyCycle(p);
 
     // PacketId nakId = p->decoded.which_ackVariant == SubPacket_fail_id_tag ? p->decoded.ackVariant.fail_id : 0;
     // assert(!nakId); // I don't think we ever send 0hop naks over the wire (other than to the phone), test that assumption with
@@ -867,42 +910,14 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         }
     }
 
-    // Abort sending if we are violating the strictest duty cycle that applies to the target path.
-    // Admission uses the selected path and final wire length (after encryption).
-    float effectiveDutyCycle = iface ? RadioPathHooks::txDutyCycleLimit(*iface, *p) : 100.0f;
-    if (!config.lora.override_duty_cycle && effectiveDutyCycle < 100) {
-        float hourlyTxPercent = airTime->utilizationTXPercent();
-        const uint32_t prospectiveMsec =
-            radioPathService.usesTargetPathDutyLimit(*p) ? selectedPathAdmissionAirtimeMsec(p, iface.get()) : 0;
-        if (!airUtilAllowsTx(hourlyTxPercent, effectiveDutyCycle, prospectiveMsec)) {
-            uint8_t silentMinutes = airTime->getSilentMinutes(hourlyTxPercent, effectiveDutyCycle);
-
-            LOG_WARN("Duty cycle exceeded, retry in %d mins", silentMinutes);
-
-            meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
-            if (cn) {
-                cn->has_reply_id = true;
-                cn->reply_id = p->id;
-                cn->level = meshtastic_LogRecord_Level_WARNING;
-                cn->type = meshtastic_ClientNotification_NotificationType_DUTY_CYCLE_LIMIT_EXCEEDED;
-                cn->time = getValidTime(RTCQualityFromNet);
-                snprintf(cn->message, sizeof(cn->message), "Duty cycle limit exceeded. You can send again in %d mins",
-                         silentMinutes);
-                service->sendClientNotification(cn);
-            }
-
-            meshtastic_Routing_Error err = meshtastic_Routing_Error_DUTY_CYCLE_LIMIT;
-            if (p_decoded)
-                packetPool.release(p_decoded);
-            if (packetWasDecoded)
-                p->channel = preEncodeChannel; // NAK expects the channel index, not the wire hash
-            if (isFromUs(p)) {                 // only send NAK to API, not to the mesh
-                abortSendAndNak(err, p);
-            } else {
-                packetPool.release(p);
-            }
-            return err;
-        }
+    // A packet bound to a target path is judged by that path's region and its final length, so only once it is encoded.
+    if (targetDuty && iface &&
+        dutyCycleExceeded(p, RadioPathHooks::txDutyCycleLimit(*iface, *p), selectedPathAdmissionAirtimeMsec(p, iface.get()))) {
+        if (p_decoded)
+            packetPool.release(p_decoded);
+        if (packetWasDecoded)
+            p->channel = preEncodeChannel; // NAK expects the channel index, not the wire hash
+        return dropForDutyCycle(p);
     }
 
 #if !MESHTASTIC_EXCLUDE_MQTT
@@ -1157,6 +1172,11 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p, const RxConte
     const PacketContextLookup lookup = packetPool.lookupPacketContext(p, boundCtx);
     if (lookup == PacketContextLookup::NotPool) {
         LOG_WARN("Drop 0x%08x: non-pool packet", p->id);
+        return RoutingAuthVerdict::REJECT;
+    }
+    if (radioPathService.hasUnknownRxCapture(p)) {
+        // Without the detector we can't tell which channels may be on it, and would try them all
+        LOG_WARN("Drop 0x%08x: heard on an unknown path", p->id);
         return RoutingAuthVerdict::REJECT;
     }
     const bool hasBoundPair = lookup == PacketContextLookup::Present && (boundCtx.flags & PACKET_CONTEXT_BOUND);
@@ -1541,7 +1561,9 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p, const RxContext *rxIn, const
 #endif
 
     // assert(p->which_payloadVariant == MeshPacket_encrypted_tag);
-    if (!decrypted) {
+    // Bound to a path without a channel is how the MQTT PKI topic arrives, and it is no way in for channel traffic
+    const bool pkiOnly = boundPath && !authorizedPair && !(rx && rxContextIsValid(*rx));
+    if (!decrypted && !pkiOnly) {
         // Try to find a channel that works with this hash
         for (chIndex = 0; chIndex < channels.getNumChannels(); chIndex++) {
             if (authorizedPair && chIndex != authorizedChannel)

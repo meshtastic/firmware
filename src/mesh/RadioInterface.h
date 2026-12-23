@@ -235,26 +235,8 @@ class RadioInterface
     /** Like cancelSending(), but only if the queued packet is addressed to `to`. Returns true if one was cancelled */
     virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) { return false; }
 
-    /** Internal path-scoped variants: act only on a queued packet bound to `path`. */
-    virtual bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
-    {
-        (void)path;
-        return false;
-    }
-    virtual bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path)
-    {
-        (void)to;
-        (void)path;
-        return false;
-    }
-
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) { return false; }
-    virtual bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
-    {
-        (void)path;
-        return false;
-    }
 
     // methods from radiohead
 
@@ -300,12 +282,6 @@ class RadioInterface
 
     /** If the packet is not already in the late rebroadcast window, move it there */
     virtual void clampToLateRebroadcastWindow(NodeNum from, PacketId id) { return; }
-    virtual void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path)
-    {
-        (void)from;
-        (void)id;
-        (void)path;
-    }
 
     /**
      * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
@@ -313,7 +289,39 @@ class RadioInterface
      */
     virtual bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) { return false; }
 
-#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // One path, so these are the ordinary versions
+    bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &) { return cancelSending(from, id); }
+    bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &) { return cancelSendingTo(from, id, to); }
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &) { return findInTxQueue(from, id); }
+    void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &)
+    {
+        clampToLateRebroadcastWindow(from, id);
+    }
+#else
+    /** Internal path-scoped variants: act only on a queued packet bound to `path`. */
+    virtual bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        (void)path;
+        return false;
+    }
+    virtual bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path)
+    {
+        (void)to;
+        (void)path;
+        return false;
+    }
+    virtual bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        (void)path;
+        return false;
+    }
+    virtual void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path)
+    {
+        (void)from;
+        (void)id;
+        (void)path;
+    }
     /**
      * As removePendingTXPacket, but atomically only for a queued packet bound to `path`.
      * @return Whether a matching path-bound packet was removed

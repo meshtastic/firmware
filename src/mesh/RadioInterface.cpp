@@ -429,9 +429,7 @@ bool applyFreshSidebandChannelsAfterDetection()
     if (!channels.syncDefaultSidebandChannels(presets, count))
         return false;
     channels.onConfigChanged();
-    if (nodeDB)
-        nodeDB->saveToDisk(SEGMENT_CHANNELS);
-    return true;
+    return true; // saved by the caller, once the radio runs with them
 }
 #endif
 
@@ -798,8 +796,9 @@ std::unique_ptr<RadioInterface> initLoRa()
 #endif
 
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool freshSidebands = false;
     if (rIf && radioType == LR2021_RADIO)
-        applyFreshSidebandChannelsAfterDetection();
+        freshSidebands = applyFreshSidebandChannelsAfterDetection();
     else
         (void)channels.takeFreshDefaultsPending();
 #endif
@@ -815,9 +814,14 @@ std::unique_ptr<RadioInterface> initLoRa()
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     if (rIf && radioType == LR2021_RADIO &&
         shouldPrepareRadioPathsAfterDetection(correctionOk, pathsRebuilt, rebootAtMsec != 0)) {
-        if (!prepareRadioPathsAfterDetection(rIf.get(), pathsRebuilt))
-            LOG_ERROR("Radio path setup failed after detection");
+        if (!prepareRadioPathsAfterDetection(rIf.get(), pathsRebuilt)) {
+            LOG_ERROR("Radio path setup failed after detection; radio disabled");
+            rIf->disable();
+            freshSidebands = false;
+        }
     }
+    if (freshSidebands && correctionOk && nodeDB)
+        nodeDB->saveToDisk(SEGMENT_CHANNELS);
 #endif
     return rIf;
 }

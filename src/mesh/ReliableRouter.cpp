@@ -235,8 +235,12 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                     // so clear its failure count and refresh freshness (keeps a good route pinned).
                     if (!isBroadcast(getFrom(p)))
                         noteRouteSuccess(getFrom(p), Time::stampMillis());
-                    if (peer && p->from == peer && arrival.valid() && attempt.valid() && arrival == attempt)
-                        nodeDB->notePathAck(peer, arrival);
+                    // Only a copy our radio heard proves the path: an MQTT one is bound to a path for sending
+                    const RxContext heard = radioPathService.rxContextFor(p);
+                    if (peer && p->from == peer && !p->via_mqtt && isLoRaTransport(p->transport_mechanism) &&
+                        rxContextIsValid(heard) && (heard.flags & RX_CONTEXT_AUTHENTICATED) && attempt.valid() &&
+                        heard.path == attempt)
+                        nodeDB->notePathAck(peer, heard.path);
                 } else {
                     stopRetransmission(p->to, nakId);
                 }

@@ -359,7 +359,8 @@ bool LR2021Interface::recoverChipStateLoss()
         return true;
     }
     const PathRef mainRef = appliedPath;
-    if (radioPathService.publishedPathCount() <= 1 || radioPathService.singlePath()) {
+    // Not singlePath(): a recovery that lost the side detectors also reads as one path, with the main one on another SF
+    if (radioPathService.publishedPathCount() <= 1) {
         const PathRef ref = radioPathService.refFor(0);
         if (ref.valid() && radioPathService.isLive(ref))
             setAppliedSingle(ref, true);
@@ -427,8 +428,12 @@ PathRef LR2021Interface::appliedPathForDetector(uint8_t detector) const
 bool LR2021Interface::readRxDetector(uint8_t &detector) const
 {
     detector = 0xff;
-    if (!appliedValid || appliedCount <= 1)
+    if (!appliedValid || appliedCount == 0)
         return false;
+    if (appliedCount == 1) {
+        detector = 0; // the side detectors are off, so there is nothing to ask the chip
+        return true;
+    }
     uint8_t cr = 0;
     bool crc = false;
     int16_t state = const_cast<LR2021 &>(lora).getLoRaPacketStatus(&cr, &crc, nullptr, nullptr, nullptr, nullptr, &detector);

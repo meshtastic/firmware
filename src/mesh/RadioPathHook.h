@@ -35,7 +35,8 @@ class RadioPathHooks
     /// False drops the packet. *retuned is set when the radio moved to a channel nobody has listened on yet, so the driver
     /// owes a fresh transmit delay before the scan.
     static bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, bool *retuned = nullptr);
-    static void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome);
+    /// The attempt is over: restore the listen path, and free p unless it was deferred or the caller still needs it.
+    static void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome, bool release = true);
     /// Release a packet that leaves the queue without a TX attempt.
     static void dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p);
     static float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p);
@@ -141,7 +142,8 @@ class RadioPathHooks
     /// False drops the packet. *retuned is set when the radio moved to a channel nobody has listened on yet, so the driver
     /// owes a fresh transmit delay before the scan.
     static bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, bool *retuned = nullptr);
-    static void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome);
+    /// The attempt is over: restore the listen path, and free p unless it was deferred or the caller still needs it.
+    static void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome, bool release = true);
     /// Release a packet that leaves the queue without a TX attempt.
     static void dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p);
     static float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p);

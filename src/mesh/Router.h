@@ -145,9 +145,14 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     [[nodiscard]] meshtastic_QueueStatus getQueueStatus();
 
     /** Drop queued/captured path work and pending retries before a settings commit rebuilds paths. */
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    void drainRadioPathWork() {}
+    void resumeRadioPathWork() {}
+#else
     virtual void drainRadioPathWork();
     /** End the owner path transaction: allow ingress and TX again and resume the radio. */
     virtual void resumeRadioPathWork();
+#endif
 
     /**
      * The ack proof verdict sniffReceived() reached for this packet, or ACK_PROOF_ABSENT when it
@@ -385,6 +390,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 
     /** Frees the provided packet, and generates a NAK indicating the specifed error while sending */
     void abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p);
+
+    /** Drop p, with a NAK if it is ours, and return the duty cycle error */
+    ErrorCode dropForDutyCycle(meshtastic_MeshPacket *p);
 
 #ifdef PIO_UNIT_TESTING
   public:

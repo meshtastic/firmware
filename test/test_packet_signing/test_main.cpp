@@ -1960,6 +1960,31 @@ void test_C12b_auth_cache_identityIncludesArrivalPathGeneration(void)
 #endif
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// The radio could not say which detector heard this frame. Its key and hash are good, so without the path it would decode.
+void test_C12e_unknownDetectorRejectedBeforeDecode(void)
+{
+    setPolicy(meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_STRICT);
+    preparePipelineSigner(REMOTE_NODE);
+    const meshtastic_MeshPacket frame = makeSignedWirePacket(REMOTE_NODE, NODENUM_BROADCAST, 0xCC00012F);
+    meshtastic_MeshPacket *known = packetPool.allocCopy(frame);
+    meshtastic_MeshPacket *unknown = packetPool.allocCopy(frame);
+    RxContext rx;
+    rx.radio = 0;
+    rx.flags = RX_CONTEXT_PHYSICAL;
+    TEST_ASSERT_TRUE(radioPathService.bindUnknownRxCapture(unknown, rx));
+
+    resetRoutingAuthEvaluationCount();
+    const RoutingAuthVerdict verdict = passesRoutingAuthGate(unknown);
+    const uint32_t evaluations = routingAuthEvaluationCount();
+    const RoutingAuthVerdict control = passesRoutingAuthGate(known);
+    packetPool.release(unknown);
+    packetPool.release(known);
+    TEST_ASSERT_EQUAL(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(verdict));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, evaluations, "it must not reach the decoder");
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::ACCEPT), static_cast<int>(control),
+                              "the same frame from a known detector must still pass");
+}
+
 // A stale bound pair must fail before the auth cache and before decode, not fall through to an
 // unscoped identity. A non-pool pointer is rejected as invalid ownership rather than becoming unbound.
 void test_C12d_staleBoundPairRejectedBeforeCacheAndDecode(void)
@@ -2113,6 +2138,24 @@ void test_C14_duty_cycle_limited_reliable_send_remains_pending(void)
 
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
     initRegion();
+}
+
+// The limit is checked before encoding, so a DM that also has no key to encrypt with reports the limit, which clears.
+void test_C14c_duty_cycle_limit_reported_before_missing_key(void)
+{
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.override_duty_cycle = false;
+    initRegion();
+    useDutyCycleSaturatedAirTime();
+
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, 0x0D0D0D0D, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.id = 0xC14C14C3;
+    dm.pki_encrypted = true;
+    const ErrorCode result = pipelineRouter->send(packetPool.allocCopy(dm));
+
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    initRegion();
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_DUTY_CYCLE_LIMIT, result);
 }
 
 // On one receive path the duty admission checks hourly TX alone, without
@@ -3424,10 +3467,12 @@ void setup()
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_C12b_auth_cache_identityIncludesArrivalPathGeneration);
     RUN_TEST(test_C12d_staleBoundPairRejectedBeforeCacheAndDecode);
+    RUN_TEST(test_C12e_unknownDetectorRejectedBeforeDecode);
     RUN_TEST(test_C12c_encodedReplyUsesBoundPathHash);
 #endif
     RUN_TEST(test_C13_failed_initial_reliable_send_does_not_retry);
     RUN_TEST(test_C14_duty_cycle_limited_reliable_send_remains_pending);
+    RUN_TEST(test_C14c_duty_cycle_limit_reported_before_missing_key);
     RUN_TEST(test_C14b_onePath_admissionIgnoresProspectiveAirtime);
     RUN_TEST(test_C15_reliable_unicast_tracks_five_total_attempts);
     RUN_TEST(test_C16_reliable_broadcast_keeps_three_total_attempts);

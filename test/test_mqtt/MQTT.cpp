@@ -634,6 +634,61 @@ void test_encryptedDownlinkSidebandHashOnHomeTopicRejected(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, mockRouter->packets_.size(), "sideband hash on home topic must not bind path 0");
 }
 
+// One blank channel on both paths is LongFast on one and MediumFast on the other. An envelope that says LongFast must not
+// bring in a frame that carries the MediumFast hash.
+void test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    channelFile.channels[0].settings.name[0] = '\0';
+    channelFile.channels[1].role = meshtastic_Channel_Role_DISABLED;
+    channels.onConfigChanged();
+    RadioPath paths[2];
+    PathRef refs[2];
+    TEST_ASSERT_EQUAL_UINT8(2, radioPathService.copyPublishedPaths(paths, refs, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 3;
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    MQTTUnitTest::restart();
+    const int16_t sideHash = channels.hashForPath(0, target);
+    TEST_ASSERT_NOT_EQUAL(sideHash, channels.hashForPath(0, refs[0]));
+
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    data.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    data.payload.size = 2;
+    memcpy(data.payload.bytes, "ok", 2);
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t plainLen = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &data);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, channels.setActiveByIndex(0));
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = 0xBBBB0002;
+    enc.to = NODENUM_BROADCAST;
+    enc.id = 0x77100004;
+    enc.channel = (uint8_t)sideHash;
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    crypto->encryptPacket(enc.from, enc.id, plainLen, plain);
+    enc.encrypted.size = plainLen;
+    memcpy(enc.encrypted.bytes, plain, plainLen);
+
+    unitTest->publish(&enc, "!87654321", "LongFast");
+    TEST_ASSERT_EQUAL_MESSAGE(0, mockRouter->packets_.size(), "the LongFast name must not carry a MediumFast frame");
+    unitTest->publish(&enc, "!87654321", "MediumFast");
+    TEST_ASSERT_EQUAL_MESSAGE(1, mockRouter->packets_.size(), "under its own name the same frame is accepted");
+    TEST_ASSERT_TRUE(mockRouter->paths_.front() == target);
+
+    // The PKI topic binds a path but no channel, so a channel frame that arrives that way must not decode.
+    meshtastic_MeshPacket *viaPki = packetPool.allocCopy(enc);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(viaPki, target));
+    const DecodeState withoutChannel = perhapsDecode(viaPki);
+    packetPool.release(viaPki);
+    meshtastic_MeshPacket *viaChannel = packetPool.allocCopy(enc);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(viaChannel, target, 0));
+    const DecodeState withChannel = perhapsDecode(viaChannel);
+    packetPool.release(viaChannel);
+    TEST_ASSERT_NOT_EQUAL(static_cast<int>(DecodeState::DECODE_SUCCESS), static_cast<int>(withoutChannel));
+    TEST_ASSERT_EQUAL(static_cast<int>(DecodeState::DECODE_SUCCESS), static_cast<int>(withChannel));
+}
+
 // Uplink uses the channel's own name and the packet's path: MediumFast publishes its topic on SF9,
 // while a path-0 channel publishes the intended channel's topic.
 void test_uplinkUsesChannelOwnNameAndPath(void)
@@ -2075,6 +2130,7 @@ void setup()
     RUN_TEST(test_encryptedDownlinkRejectsMismatchedPathHash);
     RUN_TEST(test_decodedDownlinkBindsSidebandChannelPath);
     RUN_TEST(test_encryptedDownlinkSidebandHashOnHomeTopicRejected);
+    RUN_TEST(test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath);
     RUN_TEST(test_uplinkUsesChannelOwnNameAndPath);
 #endif
     RUN_TEST(test_receiveEmptyMeshPacket);

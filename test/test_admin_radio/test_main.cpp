@@ -3430,6 +3430,29 @@ static void test_adminDispatch_pathChangeWaitIsBounded()
     TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
 }
 
+// Another task holding a packet on the old paths for a moment must delay the change, not take the radio offline.
+static void test_reloadConfig_pathsHeldElsewhere_retriesInsteadOfDisabling()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+    meshtastic_MeshPacket *held = packetPool.allocZeroed();
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(held, radioPathService.refFor(0), 0));
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    service->reloadConfig(SEGMENT_CONFIG);
+    const uint32_t whileHeld = radioPathService.generation();
+    const bool disabledWhileHeld = radio->isDisabled();
+    packetPool.release(held);
+    service->loop();
+
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, whileHeld);
+    TEST_ASSERT_FALSE_MESSAGE(disabledWhileHeld, "a packet held for a moment must not take the radio offline");
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(oldGeneration, radioPathService.generation(), "loop() must finish the change");
+    TEST_ASSERT_FALSE(radio->isDisabled());
+}
+
 // Saving a setting that is not about the radio must leave queued packets and the paths they are bound to alone.
 static void test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic()
 {
@@ -3742,6 +3765,7 @@ void setup()
     RUN_TEST(test_adminDispatch_pathChangeWaitsForQueuedReply);
     RUN_TEST(test_adminDispatch_pathChangeWaitIsBounded);
     RUN_TEST(test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic);
+    RUN_TEST(test_reloadConfig_pathsHeldElsewhere_retriesInsteadOfDisabling);
 #endif
     RUN_TEST(test_setIgnoredNode_skipsRadioReload_butPersists);
     RUN_TEST(test_toggleMutedNode_skipsRadioReload_butPersists);

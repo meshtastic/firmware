@@ -150,6 +150,7 @@ bool SimRadio::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
     return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 bool SimRadio::cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
 {
     return releaseCancelled(txQueue.remove(from, id, true, true, 0, 0, &path), id);
@@ -159,6 +160,7 @@ bool SimRadio::cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, cons
 {
     return releaseCancelled(txQueue.remove(from, id, true, true, 0, to, &path), id);
 }
+#endif
 
 bool SimRadio::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
 {
@@ -176,10 +178,12 @@ bool SimRadio::findInTxQueue(NodeNum from, PacketId id)
     return txQueue.find(from, id);
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 bool SimRadio::findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
 {
     return txQueue.find(from, id, &path);
 }
+#endif
 
 void SimRadio::dropPathWork()
 {
@@ -286,7 +290,9 @@ bool SimRadio::startSend(meshtastic_MeshPacket *txp)
     if (!carryEncrypted) {
         // Decode a copy: a packet that decrypts but fails its signature check goes on as the original ciphertext.
         meshtastic_MeshPacket decoded = *p;
-        if (perhapsDecode(&decoded) == DecodeState::DECODE_SUCCESS)
+        PacketContext ctx; // the stack copy has none of its own
+        packetPool.lookupPacketContext(txp, ctx);
+        if (perhapsDecode(&decoded, nullptr, &ctx) == DecodeState::DECODE_SUCCESS)
             *p = decoded;
         // Channel packets we couldn't decrypt (e.g. relaying an unknown channel) are carried too.
         carryEncrypted = (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag);

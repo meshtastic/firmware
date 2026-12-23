@@ -344,6 +344,12 @@ static RxContext authenticatedRx(const PathRef &path)
     return rx;
 }
 
+static bool hasRfEvidence(NodeNum num)
+{
+    NodeRfEvidence e;
+    return db->getRfEvidence(num, e);
+}
+
 static void test_hear_capturedFrameDeliveredAfterCommitDoesNotStampLiveSlot(void)
 {
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
@@ -389,7 +395,7 @@ static void test_hear_unknownPhysicalCaptureSuppressesAttribution(void)
     db->updateFrom(mp, &rx);
     TEST_ASSERT_NOT_NULL(db->getMeshNode(0x8888));
     TEST_ASSERT_FALSE_MESSAGE(heard(0x8888), "an unknown physical capture must not stamp the committed slot");
-    TEST_ASSERT_NULL(db->getRfEvidence(0x8888));
+    TEST_ASSERT_FALSE(hasRfEvidence(0x8888));
     uint8_t pathId = 0xff, channel = 0xff;
     TEST_ASSERT_FALSE(db->getLastHeardPair(0x8888, pathId, channel));
 }
@@ -414,7 +420,6 @@ static void test_hear_authenticatedNonNodeInfoUpdatesLastChannel(void)
     TEST_ASSERT_EQUAL_UINT8(0, db->getLastHeardChannel(0x5555));
     TEST_ASSERT_EQUAL_UINT8(0, db->getMeshNode(0x5555)->channel);
 }
-#endif
 
 static void test_hear_unauthenticatedAndMqttFramesKeepNoRfEvidence(void)
 {
@@ -425,21 +430,20 @@ static void test_hear_unauthenticatedAndMqttFramesKeepNoRfEvidence(void)
     meshtastic_MeshPacket mp = rxPacket(0x6666);
     mp.channel = 0;
     db->updateFrom(mp, &rx);
-    TEST_ASSERT_NULL(db->getRfEvidence(0x6666));
+    TEST_ASSERT_FALSE(hasRfEvidence(0x6666));
     TEST_ASSERT_FALSE(heard(0x6666));
 
     rx.flags |= RX_CONTEXT_AUTHENTICATED;
     mp.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
     db->updateFrom(mp, &rx);
-    TEST_ASSERT_NULL(db->getRfEvidence(0x6666));
+    TEST_ASSERT_FALSE(hasRfEvidence(0x6666));
 
     mp.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
     mp.via_mqtt = true;
     db->updateFrom(mp, &rx);
-    TEST_ASSERT_NULL(db->getRfEvidence(0x6666));
+    TEST_ASSERT_FALSE(hasRfEvidence(0x6666));
 }
 
-#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
 static void test_hear_duplicateArrivalsAccumulateMaskAndLastPair(void)
 {
     configureEvidenceFixture();
@@ -542,7 +546,7 @@ static void test_singlePath_slotStampIsLegacyWithoutRxContext(void)
     meshtastic_MeshPacket mp = rxPacket(0x6677);
     db->updateFrom(mp, nullptr);
     TEST_ASSERT_TRUE(heard(0x6677));
-    TEST_ASSERT_NULL_MESSAGE(db->getRfEvidence(0x6677), "single path must keep legacy slot stamping without path evidence");
+    TEST_ASSERT_FALSE_MESSAGE(hasRfEvidence(0x6677), "single path must keep legacy slot stamping without path evidence");
     TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_INVALID_ID, db->getLastHeardPath(0x6677));
 }
 
@@ -577,9 +581,7 @@ NDB_TEST_ENTRY void setup()
     RUN_TEST(test_hear_unknownPhysicalCaptureSuppressesAttribution);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_hear_authenticatedNonNodeInfoUpdatesLastChannel);
-#endif
     RUN_TEST(test_hear_unauthenticatedAndMqttFramesKeepNoRfEvidence);
-#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_hear_duplicateArrivalsAccumulateMaskAndLastPair);
     RUN_TEST(test_pathEvidence_failurePrecedenceStaleRefsAndPerPathExpiry);
 #endif

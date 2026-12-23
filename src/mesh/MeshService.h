@@ -263,6 +263,8 @@ class MeshService
     uint32_t deferredConfigSinceMs = 0;
 #endif
     void commitConfig(int saveWhat);
+    void retryCommit(int saveWhat);
+    uint32_t pathsBusySinceMs = 0; // 0 while the paths can be replaced
 
 #if HAS_GPS
     /// Called when our gps position has changed - updates nodedb and sends Location message out into the mesh

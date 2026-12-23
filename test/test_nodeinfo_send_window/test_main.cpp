@@ -692,6 +692,12 @@ void test_nodeInfo_rateLimitIsPerPath(void)
     TEST_ASSERT_TRUE(mockRouter->sentPaths[0] == side);
     TEST_ASSERT_FALSE_MESSAGE(mod->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false),
                               "the 30 minute floor still holds on path 0");
+
+    // New radio settings under the same path number start afresh: nothing has been sent on them.
+    configureNodeInfoPaths(home, side, true);
+    clearNodeInfoRouter();
+    rx = nodeInfoRxFor(side);
+    TEST_ASSERT_TRUE_MESSAGE(mod->sendOurNodeInfo(peer, false, 0, true, &rx), "an old path's limit must not carry over");
 }
 #endif
 

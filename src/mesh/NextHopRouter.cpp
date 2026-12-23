@@ -118,6 +118,7 @@ ErrorCode NextHopRouter::send(meshtastic_MeshPacket *p)
     return sendWithNextHop(p, true);
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 void NextHopRouter::drainRadioPathWork()
 {
     beginPathTransaction();
@@ -125,6 +126,7 @@ void NextHopRouter::drainRadioPathWork()
         stopRetransmission(pending.begin()->first);
     Router::drainRadioPathWork();
 }
+#endif
 
 ErrorCode NextHopRouter::sendWithNextHop(meshtastic_MeshPacket *p, bool trackRetransmission)
 {

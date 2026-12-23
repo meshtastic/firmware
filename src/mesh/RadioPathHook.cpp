@@ -28,12 +28,12 @@ bool RadioPathHooks::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, 
     return true;
 }
 
-void RadioPathHooks::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
+void RadioPathHooks::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome, bool release)
 {
     for (RadioPathHook *h = RadioPathHook::hookList; h; h = h->nextHook)
         h->finishTx(iface, p, outcome);
     // Release once after every hook has seen the packet, never from inside hook iteration.
-    if (outcome != TxOutcome::Deferred)
+    if (release && outcome != TxOutcome::Deferred)
         packetPool.release(&p);
 }
 
@@ -137,19 +137,20 @@ bool RadioPathHooks::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p, 
     return true;
 }
 
-void RadioPathHooks::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
+void RadioPathHooks::dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p)
+{
+    finishTx(iface, p, TxOutcome::Dropped);
+}
+
+void RadioPathHooks::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome, bool release)
 {
     if (outcome == TxOutcome::Deferred)
         return; // packet requeued; keep the switched beacon target until it transmits or drops
-    dropQueued(iface, p);
-}
-
-void RadioPathHooks::dropQueued(RadioInterface &iface, meshtastic_MeshPacket &p)
-{
     // Clear first: the restore is refused while the switching packet still holds its entry
     MeshBeaconModule::clearTargetRadioSettings(&p);
     MeshBeaconModule::reconfigureForBeaconTX(&iface, nullptr);
-    packetPool.release(&p);
+    if (release)
+        packetPool.release(&p);
 }
 
 float RadioPathHooks::txDutyCycleLimit(const RadioInterface &, const meshtastic_MeshPacket &)

@@ -105,6 +105,11 @@ bool RadioPathService::publish(const RadioPath *paths, uint8_t count)
     if (!paths || count > MAX_RADIO_PATHS)
         return false;
     concurrency::LockGuard guard(&lock);
+    return publishLocked(paths, count);
+}
+
+bool RadioPathService::publishLocked(const RadioPath *paths, uint8_t count)
+{
     if (isPinnedLocked() || commitSerial == UINT32_MAX)
         return false;
     commitSerial++;
@@ -425,14 +430,13 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
     if (!buildRadioPaths(mode, built, true))
         return false;
 
-    if (!publish(built.paths, built.count)) {
-        LOG_WARN("Path rebuild deferred: busy");
-        return false;
-    }
-    const uint32_t revision = channelRevision();
-    channels.applyPathTable(built.paths, built.count, built.channelMasks, revision);
     {
+        // Entries, roles and lead channels in one step, so no reader sees new paths with the old meaning
         concurrency::LockGuard guard(&lock);
+        if (built.count > MAX_RADIO_PATHS || !publishLocked(built.paths, built.count)) {
+            LOG_WARN("Path rebuild refused: busy");
+            return false;
+        }
         for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++)
             leadChannels[i] = i < built.count ? built.pathChannels[i] : RADIO_PATH_CHANNEL_INVALID;
         for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++) {
@@ -452,6 +456,7 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
         updateSinglePathCacheLocked();
         captureBeaconSnapshot();
     }
+    channels.applyPathTable(built.paths, built.count, built.channelMasks, channelRevision());
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     logOffDefaultSidebandChannels(built);
 #endif
@@ -594,6 +599,9 @@ float RadioPathService::activeDutyCycleLimit() const
     const uint8_t count = copyPublishedPaths(paths, refs, MAX_RADIO_PATHS);
     float limit = 100.0f;
     for (uint8_t i = 0; i < count; i++) {
+        // A beacon that only visits its target is held to that region when it is sent, and nothing else is
+        if (pathRole(refs[i]) == RadioPathRole::BeaconTarget && !pathReceives(refs[i]))
+            continue;
         const RegionInfo *region = getRegion(paths[i].region);
         if (region && region->code == paths[i].region)
             limit = std::min(limit, getEffectiveDutyCycle(region));
@@ -667,7 +675,12 @@ void RadioPathService::noteTxListenSetLost(const RadioInterface &iface)
         txListenSetLost = true;
 }
 
-void RadioPathService::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
+bool RadioPathService::txAttemptSwitched(const RadioInterface &iface) const
+{
+    return txActiveIface == &iface && txSwitched;
+}
+
+void RadioPathService::restoreListen(RadioInterface &iface)
 {
     if (txActiveIface == &iface) {
         txActiveIface = nullptr;
@@ -681,8 +694,13 @@ void RadioPathService::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p,
             }
         }
     }
+}
+
+void RadioPathService::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
+{
     (void)p;
     (void)outcome;
+    restoreListen(iface);
 }
 
 uint8_t RadioPathService::packetPathRank(const meshtastic_MeshPacket &p) const
@@ -848,7 +866,9 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
                 return false;
         }
     } else {
-        const NodeRfEvidence *ev = (nodeDB && p.to != 0 && p.to != nodeDB->getNodeNum()) ? nodeDB->getRfEvidence(p.to) : nullptr;
+        NodeRfEvidence evidence; // a copy: reception can move or drop the stored one while we choose
+        const NodeRfEvidence *ev =
+            (nodeDB && p.to != 0 && p.to != nodeDB->getNodeNum() && nodeDB->getRfEvidence(p.to, evidence)) ? &evidence : nullptr;
         const uint8_t pathCount = publishedPathCount();
         uint8_t chosenId = RADIO_PATH_INVALID_ID;
         const bool explicitSideOnly = intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, intended);
@@ -945,6 +965,11 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
 uint8_t RadioPathService::channelForPacket(const meshtastic_MeshPacket &p) const
 {
     uint8_t ch = p.channel;
+    // Once a packet is bound, its channel is settled: channel 0 then means the primary, not "none given"
+    PacketContext ctx;
+    if (packetPool.owns(&p) && packetPool.lookupPacketContext(&p, ctx) == PacketContextLookup::Present &&
+        (ctx.flags & PACKET_CONTEXT_BOUND))
+        return ch;
     if (nodeDB && isFromUs(&p) && !ch && !p.pki_encrypted && !isBroadcast(p.to)) {
         if (!singlePath()) {
             uint8_t pathId = RADIO_PATH_INVALID_ID, pairChannel = RADIO_PATH_CHANNEL_INVALID;

@@ -1198,6 +1198,33 @@ void test_send_extends_other_pending_deadlines_by_selected_path_airtime(void)
     TEST_ASSERT_TRUE_MESSAGE(ctx.path == side, "send must bind the selected side path");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(aBefore + expectedAirtime, reliableShim->pendingNextTx(kLocalNode, a.id),
                                      "pending timers extend by the outgoing packet's selected-path airtime");
+
+    // The peer's ACK proves the path only when our radio heard it there, not when a gateway delivered it.
+    auto ack = makeDecodedPacket(meshtastic_PortNum_ROUTING_APP, kRemoteNode, kLocalNode, 0, /*wantAck=*/false);
+    ack.decoded.request_id = b.id;
+    ack.via_mqtt = true;
+    ack.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+    auto *viaMqtt = packetPool.allocCopy(ack);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(viaMqtt, side, 0));
+    reliableShim->sniffForTest(viaMqtt, nullptr);
+    packetPool.release(viaMqtt);
+    TEST_ASSERT_FALSE_MESSAGE(nodeDB->isPathProven(kRemoteNode, side), "an ACK over MQTT says nothing about the path");
+
+    auto c = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 0, /*wantAck=*/true);
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, reliableShim->send(packetPool.allocCopy(c)));
+    ack.decoded.request_id = c.id;
+    ack.via_mqtt = false;
+    ack.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    auto *heard = packetPool.allocCopy(ack);
+    RxContext rx;
+    rx.path = side;
+    rx.radio = 0;
+    rx.detector = 1;
+    rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL | RX_CONTEXT_AUTHENTICATED;
+    TEST_ASSERT_TRUE(radioPathService.bindRxContext(heard, rx));
+    reliableShim->sniffForTest(heard, nullptr);
+    packetPool.release(heard);
+    TEST_ASSERT_TRUE_MESSAGE(nodeDB->isPathProven(kRemoteNode, side), "an ACK heard on the path must prove it");
     radioPathService.reset();
 }
 #endif

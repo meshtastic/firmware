@@ -162,7 +162,11 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /// are _trying_ to receive a packet currently (note - we might just be waiting for one)
     bool isReceiving = false;
     /// Ingress paused during a path-table owner transaction until resumePathWork()/startReceive().
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    static constexpr bool rxPaused = false;
+#else
     volatile bool rxPaused = false;
+#endif
 
     /// has the radio IRQ ever been armed? latches true and is never cleared, so ISR context only reads it
     volatile bool isrEverArmed = false;
@@ -253,6 +257,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     // True between the handoff and the rearmReceive() that consumes it: the chip is already in RX, so
     // that one re-arm must not standby. Both fields are cleared by setStandby().
     bool cadHandedToRx = false;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // A scan on a packet's own path handed off to RX: the radio stays there for that frame, then goes back to listening.
+    bool pathRestorePending = false;
+#endif
 
     /** Record that CAD left the chip in RX: arms both the flag and the no-show window below. */
     void noteCadHandoffToRx();
@@ -355,6 +363,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     void rearmReceive();
 
+    /** Go back to the listen paths if a CAD handoff put that off. True if it did, with RX running or the radio disabled. */
+    bool restorePendingPath();
+
     /** Resume an RX the chip is still running instead of restarting it; false if it is not known to be running. */
     virtual bool resumeRunningReceive() { return false; }
 
@@ -387,20 +398,24 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     virtual bool isSending();
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     void dropPathWork() override;
     void resumePathWork() override;
+#endif
 
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) override;
 
     /** Like cancelSending(), but only if the queued packet is addressed to `to` */
     virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path) override;
     bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path) override;
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override;
+#endif
 
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
-    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override;
 
     uint8_t packetsInTxQueue() { return txQueue.getMaxLen() - txQueue.getFree(); }
 
@@ -718,7 +733,6 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * If the packet is not already in the late rebroadcast window, move it there
      */
     void clampToLateRebroadcastWindow(NodeNum from, PacketId id) override;
-    void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path) override;
 
     /**
      * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
@@ -727,6 +741,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     bool removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt) override;
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path) override;
     bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path) override;
 #endif
 

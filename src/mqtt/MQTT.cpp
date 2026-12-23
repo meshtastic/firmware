@@ -115,7 +115,8 @@ static int8_t resolveMqttChannel(const char *channelId, bool &ambiguous)
         if (!match) {
             for (uint8_t id = 0; id < pathCount; id++) {
                 const PathRef ref = radioPathService.refFor(id);
-                if (ref.valid() && channels.channelOnPath(i, ref) && strcmp(channelId, channels.getNameForPath(i, ref)) == 0) {
+                if (ref.valid() && radioPathService.pathReceives(ref) && channels.channelOnPath(i, ref) &&
+                    strcmp(channelId, channels.getNameForPath(i, ref)) == 0) {
                     match = true;
                     break;
                 }
@@ -137,15 +138,13 @@ static bool resolveMqttChannelPath(uint8_t chIndex, const char *channelId, int w
 {
     if (radioPathService.singlePath())
         return false;
-    const bool globalId = strcmp(channelId, channels.getGlobalId(chIndex)) == 0;
     const uint8_t pathCount = radioPathService.publishedPathCount();
     PathRef named;
     for (uint8_t id = 0; id < pathCount; id++) {
         const PathRef ref = radioPathService.refFor(id);
-        if (!ref.valid() || !channels.channelOnPath(chIndex, ref))
-            continue;
-        const bool nameMatch = globalId || strcmp(channelId, channels.getNameForPath(chIndex, ref)) == 0;
-        if (!nameMatch)
+        // By the name the channel has on this path: a blank one is LongFast on one and MediumFast on another
+        if (!ref.valid() || !radioPathService.pathReceives(ref) || !channels.channelOnPath(chIndex, ref) ||
+            strcmp(channelId, channels.getNameForPath(chIndex, ref)) != 0)
             continue;
         if (wireHash >= 0) {
             const int16_t hash = channels.hashForPath(chIndex, ref);

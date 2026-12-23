@@ -29,21 +29,20 @@ class RadioPathService
     bool isLive(PathRef ref) const { return ref.valid(); }
     bool singlePath() const { return true; }
     void noteReceivePlacedPaths(const PathRef *, uint8_t) {}
-    uint8_t leadChannelForPath(PathRef ref) const
-    {
-        return ref.valid() && ref.id == 0 ? channels.getPrimaryIndex() : RADIO_PATH_CHANNEL_INVALID;
-    }
+    uint8_t leadChannelForPath(PathRef) const { return channels.getPrimaryIndex(); }
     uint8_t intendedLeadChannel() const { return channels.getPrimaryIndex(); }
     PathRef intendedPath() const { return PathRef{1, 0}; }
     float activeDutyCycleLimit() const { return 100.0f; }
     RadioPathRole pathRole(PathRef) const { return RadioPathRole::Intended; }
-    bool pathReceives(PathRef ref) const { return ref.valid() && ref.id == 0; }
+    bool pathReceives(PathRef) const { return true; }
     uint32_t txPacketTimeMsec(RadioInterface &, const meshtastic_MeshPacket &) const { return 0; }
     uint8_t copyPublishedPaths(RadioPath *, PathRef *, uint8_t) const { return 0; }
     uint8_t channelForPath(PathRef, uint8_t requested) { return requested; }
     bool prepareTx(RadioInterface &, meshtastic_MeshPacket &) { return true; }
     void finishTx(RadioInterface &, meshtastic_MeshPacket &, TxOutcome) {}
     bool txAttemptActive(const RadioInterface &) const { return false; }
+    bool txAttemptSwitched(const RadioInterface &) const { return false; }
+    void restoreListen(RadioInterface &) {}
     void noteTxListenSetLost(const RadioInterface &) {}
     float txDutyCycleLimit(const RadioInterface &, const meshtastic_MeshPacket &) const { return 100.0f; }
     bool usesTargetPathDutyLimit(const meshtastic_MeshPacket &) const { return false; }
@@ -110,7 +109,7 @@ class RadioPathService : public RadioPathHook
     uint8_t intendedLeadChannel() const;
     /// Projection of the one configured intended mesh path.
     PathRef intendedPath() const;
-    /// Strictest duty-cycle limit across every currently active path.
+    /// Strictest duty-cycle limit across the paths routine traffic can use: all but the beacon-only ones.
     float activeDutyCycleLimit() const;
     RadioPathRole pathRole(PathRef ref) const;
     /// True when the path is receive-placed (intended path always receives; side paths need receivePlacedMask).
@@ -123,6 +122,10 @@ class RadioPathService : public RadioPathHook
     void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome) override;
     /// True between a successful prepareTx() and its finishTx() for this interface.
     bool txAttemptActive(const RadioInterface &iface) const;
+    /// True when that attempt moved the radio off its listen paths.
+    bool txAttemptSwitched(const RadioInterface &iface) const;
+    /// End the attempt: put the listen paths back if it moved the radio. A failure disables the radio.
+    void restoreListen(RadioInterface &iface);
     /// Record that recovery during the active attempt lost the multi-detector listen set.
     void noteTxListenSetLost(const RadioInterface &iface);
     float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p) const override;
@@ -213,6 +216,7 @@ class RadioPathService : public RadioPathHook
     bool retainLocked(PathRef ref);
     bool releaseLocked(PathRef ref);
     bool isPinnedLocked() const;
+    bool publishLocked(const RadioPath *paths, uint8_t count);
     void updateSinglePathCacheLocked();
     void captureBeaconSnapshot();
 };

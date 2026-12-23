@@ -1510,6 +1510,14 @@ static void test_sidebandDefaultChannels_customPrimaryLicensedAndWideGetNone(voi
     for (uint8_t slot = 1; slot < MAX_NUM_CHANNELS; slot++)
         TEST_ASSERT_EQUAL(meshtastic_Channel_Role_DISABLED, channels.getByIndex(slot).role);
 
+    // Named after the preset by hand, so it is the user's own channel and not the default one.
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    primary = channels.getByIndex(0);
+    strncpy(primary.settings.name, "LongFast", sizeof(primary.settings.name) - 1);
+    channels.setChannel(primary);
+    channels.onConfigChanged();
+    TEST_ASSERT_FALSE(runFreshSidebandSyncWithoutDisk());
+
     setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
     primary = channels.getByIndex(0);
     primary.settings.psk.size = 16;
@@ -1577,6 +1585,34 @@ static void test_sidebandDefaultChannels_presetChangeRenamesAndRemoves(void)
                                      "firmware channel renamed to the only matching EU LongSlow sideband preset");
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(2).role, "surplus firmware channel removed");
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(3).role, "surplus firmware channel removed");
+    radioType = savedType;
+}
+
+// The same fields as a channel the firmware makes, but made by the user, or made by the firmware and then edited.
+static void test_sidebandDefaultChannels_lookalikeAndEditedChannelsAreTheUsers(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupDefaultSidebandFixture(meshtastic_Config_LoRaConfig_RegionCode_US);
+    TEST_ASSERT_TRUE(runFreshSidebandSyncWithoutDisk());
+    meshtastic_Channel own = channels.getByIndex(1);
+    own.index = 5;
+    own.settings.id = 0;
+    strncpy(own.settings.name, "LongSlow", sizeof(own.settings.name) - 1);
+    channels.setChannel(own);
+
+    const meshtastic_Channel untouched = channels.getByIndex(1);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, channels.claimedByUser(untouched).settings.id, "sending it back unchanged claims nothing");
+    meshtastic_Channel renamed = channels.getByIndex(2);
+    strncpy(renamed.settings.name, "LongMod", sizeof(renamed.settings.name) - 1);
+    channels.setChannel(channels.claimedByUser(renamed));
+    channels.onConfigChanged();
+
+    (void)applyPresetChangeAndSync(meshtastic_Config_LoRaConfig_RegionCode_US,
+                                   meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("LongSlow", channels.getByIndex(5).settings.name, "the user's channel must stay");
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(5).role);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("LongMod", channels.getByIndex(2).settings.name, "an edited channel is the user's");
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(2).role);
     radioType = savedType;
 }
 
@@ -2261,6 +2297,29 @@ void test_beaconTargetResolverReportsDistinctSkipReasons()
 }
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// EU_866 allows a client 2.5%, EU_868 10%. A beacon that only visits EU_866 must not hold the node's own traffic to 2.5%.
+void test_activeDutyCycle_ignoresBeaconOnlyRegion()
+{
+    configureBeaconDedupFixture(1);
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    auto &bt = moduleConfig.mesh_beacon.broadcast_targets[0];
+    bt.has_preset = true;
+    bt.preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    bt.region = meshtastic_Config_LoRaConfig_RegionCode_EU_866;
+    initRegion();
+    channels.onConfigChanged();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+
+    RadioPath target;
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.beaconPathForTarget(0), target));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_866, target.region);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 10.0f, getEffectiveDutyCycle());
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, 2.5f, getEffectiveDutyCycle(&target), "the beacon itself keeps its region's limit");
+}
+
 void test_rebuild_dedupsBeaconPhyAcrossChannelsAndHome()
 {
     configureBeaconDedupFixture(3);
@@ -2418,6 +2477,36 @@ void test_rxContext_captureValidationDetectorMappingAndRelease()
 #endif
 
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// A privacy check on a bound packet has to look at the channel it will go out on, not at where the peer was last heard.
+void test_effectiveChannel_boundPacketKeepsItsChannel()
+{
+    configureChannelPathFixture();
+    myNodeInfo.my_node_num = 0x0A0A0A0A;
+    const NodeNum peer = 0x0B0B0B0B;
+    const PathRef home = radioPathService.refFor(0), side = radioPathService.refFor(1);
+    const PathRef placed[2] = {home, side};
+    radioPathService.noteReceivePlacedPaths(placed, 2);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+    uint8_t sideChannel = 1;
+    while (sideChannel < channels.getNumChannels() && !channels.channelOnPath(sideChannel, side))
+        sideChannel++;
+    TEST_ASSERT_LESS_THAN_UINT8(channels.getNumChannels(), sideChannel);
+    nodeDB->noteRfEvidence(peer, side, sideChannel, true);
+
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    p->from = myNodeInfo.my_node_num;
+    p->to = peer;
+    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p->decoded.portnum = meshtastic_PortNum_WAYPOINT_APP;
+    const ChannelIndex unbound = getEffectiveChannelIndex(p);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(p, home, 0));
+    const ChannelIndex bound = getEffectiveChannelIndex(p);
+    packetPool.release(p);
+    nodeDB->eraseRfEvidence(peer);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(sideChannel, unbound, "with no channel given, it is where the peer was last heard");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, bound, "once bound, channel 0 is channel 0");
+}
+
 void test_sendLocal_packetFromThirdNodeKeepsChannelAndIntendedPath()
 {
     radioPathService.reset();
@@ -3345,6 +3434,7 @@ void setup()
     RUN_TEST(test_sidebandDefaultChannels_customPrimaryLicensedAndWideGetNone);
     RUN_TEST(test_sidebandDefaultChannels_deletedStaysUntilSettingsChange);
     RUN_TEST(test_sidebandDefaultChannels_presetChangeRenamesAndRemoves);
+    RUN_TEST(test_sidebandDefaultChannels_lookalikeAndEditedChannelsAreTheUsers);
     RUN_TEST(test_sidebandDefaultChannels_userModifiedAndExistingNamesUntouched);
     RUN_TEST(test_sidebandDefaultChannels_isDefaultUnderKeyInheritance);
     RUN_TEST(test_sidebandDefaultChannels_privatePrimaryFollowsSlotAndPreset);
@@ -3367,6 +3457,7 @@ void setup()
 #endif
     RUN_TEST(test_beaconTargetResolverReportsDistinctSkipReasons);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_activeDutyCycle_ignoresBeaconOnlyRegion);
     RUN_TEST(test_rebuild_dedupsBeaconPhyAcrossChannelsAndHome);
     RUN_TEST(test_beaconPathsChangedTracksOnlyTargetFields);
     RUN_TEST(test_unknownPhysicalCaptureSidecarAndClone);
@@ -3377,6 +3468,7 @@ void setup()
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_activePathsShareStrictestDutyCycleLimit);
     RUN_TEST(test_single_path_hooks_are_inert);
+    RUN_TEST(test_effectiveChannel_boundPacketKeepsItsChannel);
     RUN_TEST(test_sendLocal_packetFromThirdNodeKeepsChannelAndIntendedPath);
     RUN_TEST(test_ownerWireHashOverrideReachesEncodedHeader);
     RUN_TEST(test_single_path_beacon_target_keeps_beacon_hook_owner);

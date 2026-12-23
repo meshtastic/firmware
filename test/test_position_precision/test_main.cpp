@@ -338,12 +338,8 @@ static void test_eventCoordinatePolicy_coversPortsAndExcludesPki()
     waypoint.to = 0x12345678;
     config.security.private_key.size = 32;
     owner.is_licensed = false;
-    // These APIs now require checked pool ownership; run this synthetic packet on a live pool copy.
-    meshtastic_MeshPacket *pooled = packetPool.allocCopy(waypoint);
-    TEST_ASSERT_NOT_NULL(pooled);
-    TEST_ASSERT_TRUE(willUsePki(pooled));
-    TEST_ASSERT_FALSE(isBlockedEventCoordinatePacket(pooled));
-    packetPool.release(pooled);
+    TEST_ASSERT_TRUE(willUsePki(&waypoint));
+    TEST_ASSERT_FALSE(isBlockedEventCoordinatePacket(&waypoint));
 #else
     auto position = makeDecodedPacket(meshtastic_PortNum_POSITION_APP, 0);
     TEST_ASSERT_FALSE(isBlockedEventCoordinatePacket(&position));

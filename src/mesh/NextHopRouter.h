@@ -93,7 +93,9 @@ class NextHopRouter : public FloodingRouter
      * @return an error code
      */
     virtual ErrorCode send(meshtastic_MeshPacket *p) override;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     void drainRadioPathWork() override;
+#endif
 
     /** Do our retransmission handling */
     virtual int32_t runOnce() override

@@ -58,6 +58,7 @@ class RecordingHal : public RadioLibHal
     // byte of the next transaction, where an LRxxxx reports it: paranoid SPI's status read, or else the
     // next command's own status byte (see SENT_AFTER_REFUSAL).
     using Accepts = std::function<bool(const std::vector<uint8_t> &)>;
+    void acceptAll() { checks.clear(); }
     void rejectUnless(std::vector<uint8_t> prefix, Accepts accepts, uint8_t status)
     {
         checks.push_back({std::move(prefix), std::move(accepts), status});

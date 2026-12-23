@@ -197,6 +197,22 @@ void MeshService::flushDeferredConfigCommit()
 }
 #endif
 
+// Added to CONFIG_COMMIT_TX_WAIT_MS, still under DEFAULT_REBOOT_SECONDS
+static constexpr uint32_t PATHS_BUSY_RETRY_MS = 2000;
+
+void MeshService::retryCommit(int saveWhat)
+{
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (!pathsBusySinceMs)
+        pathsBusySinceMs = Time::stampMillis();
+    if (!deferredConfigSegments)
+        deferredConfigSinceMs = Time::getMillis();
+    deferredConfigSegments |= saveWhat; // loop() tries again
+#else
+    (void)saveWhat;
+#endif
+}
+
 void MeshService::commitConfig(int saveWhat)
 {
     // Only LoRa config and channels (freq/PSK/slot) affect the radio. Saves that only touch
@@ -204,14 +220,22 @@ void MeshService::commitConfig(int saveWhat)
     // to re-init the LoRa chip - skip it there to avoid an unnecessary and risky SPI reconfigure.
     bool commitOk = true;
     bool sidebandChannelsChanged = false;
+    // Another task can hold a packet on the old paths for a moment. Give up, and take the radio offline, only if it stays.
+    bool busy = false;
+    bool *retry = !pathsBusySinceMs || Throttle::isWithinTimespanMs(pathsBusySinceMs, PATHS_BUSY_RETRY_MS) ? &busy : nullptr;
     if (saveWhat & (SEGMENT_CONFIG | SEGMENT_CHANNELS)) {
         // The owner transaction canonicalises settings, publishes channels/region and reprograms the radio.
-        commitOk = nodeDB->applyCommittedRadioConfig(&sidebandChannelsChanged);
+        commitOk = nodeDB->applyCommittedRadioConfig(&sidebandChannelsChanged, retry);
+        if (busy)
+            return retryCommit(saveWhat);
         configChanged.notifyObservers(NULL);
     }
     if (commitOk && (saveWhat & SEGMENT_MODULECONFIG) && nodeDB) {
-        commitOk = nodeDB->applyCommittedBeaconConfig();
+        commitOk = nodeDB->applyCommittedBeaconConfig(retry);
+        if (busy)
+            return retryCommit(saveWhat);
     }
+    pathsBusySinceMs = 0;
     if (commitOk) {
         if (sidebandChannelsChanged)
             saveWhat |= SEGMENT_CHANNELS | SEGMENT_NODEDATABASE;

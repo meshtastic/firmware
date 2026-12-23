@@ -134,6 +134,8 @@ class Channels
     bool syncDefaultSidebandChannels(const AutoSidebandPreset *presets, uint8_t count);
     /// Consume the flag set by initDefaults() for once-per-fresh-start default channels.
     bool takeFreshDefaultsPending();
+    /// A channel as a client wrote it. If it changes one the firmware made, it is the user's from now on.
+    meshtastic_Channel claimedByUser(const meshtastic_Channel &c);
 #endif
 
     // Returns true if this channel's effective key is publicly decryptable (open or well-known/default PSK).

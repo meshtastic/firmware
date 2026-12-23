@@ -8,6 +8,7 @@
 #include <assert.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 /// @return the priority of the specified packet
@@ -167,11 +168,10 @@ bool MeshPacketQueue::frontIs(const meshtastic_MeshPacket *p) const
 
 static bool samePacketIdentity(const meshtastic_MeshPacket &a, const meshtastic_MeshPacket &b)
 {
-    meshtastic_MeshPacket ac = a;
-    meshtastic_MeshPacket bc = b;
-    ac.tx_after = 0;
-    bc.tx_after = 0;
-    return memcmp(&ac, &bc, sizeof(ac)) == 0;
+    // Everything but tx_after, without copying two packets onto the stack
+    constexpr size_t skipFrom = offsetof(meshtastic_MeshPacket, tx_after), skipTo = skipFrom + sizeof(a.tx_after);
+    return memcmp(&a, &b, skipFrom) == 0 &&
+           memcmp((const uint8_t *)&a + skipTo, (const uint8_t *)&b + skipTo, sizeof(a) - skipTo) == 0;
 }
 
 bool MeshPacketQueue::updateFrontTxAfter(const meshtastic_MeshPacket &expected, uint32_t txAfter)
