@@ -8,12 +8,16 @@
  * macros produced before: the same level string and text, each value evaluated once when the line is compiled in (also
  * when the runtime level then drops it) and not at all under DEBUG_MUTE, and a replaced DEBUG_PORT still receiving it.
  *
- * The console is swapped for a subclass that records what reaches log_to_serial().
+ * The console is swapped for a subclass that records what reaches log_to_serial(). Two tests let the line through to the
+ * real output code instead, and record the bytes or the serial API frame it sends.
  */
+#include "NodeDB.h"
 #include "SerialConsole.h"
 #include "TestUtil.h"
 #include "calls.h"
+#include "concurrency/OSThread.h"
 #include "configuration.h"
+#include "mesh-pb-constants.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include <cstdio>
 #include <cstdlib>
@@ -32,14 +36,79 @@ std::vector<Line> lines;
 
 class CaptureConsole : public SerialConsole
 {
+  public:
+    bool realOutput = false;
+    std::string sent; // the console text after the header, which goes to stdout
+    std::vector<meshtastic_LogRecord> records;
+
+    size_t write(uint8_t c) override
+    {
+        sent += (char)c;
+        return 1;
+    }
+
   protected:
+    bool writeFrame(uint8_t *buf, size_t len, bool bestEffort) override
+    {
+        (void)bestEffort;
+        constexpr size_t FRAME_HEADER_LEN = 4;
+        meshtastic_FromRadio decoded = meshtastic_FromRadio_init_zero;
+        if (pb_decode_from_bytes(buf + FRAME_HEADER_LEN, len, &meshtastic_FromRadio_msg, &decoded) &&
+            decoded.which_payload_variant == meshtastic_FromRadio_log_record_tag)
+            records.push_back(decoded.log_record);
+        return true;
+    }
+
     void log_to_serial(const char *logLevel, const char *format, va_list arg) override
     {
+        if (realOutput) {
+            SerialConsole::log_to_serial(logLevel, format, arg);
+            return;
+        }
         char text[160];
         vsnprintf(text, sizeof(text), format, arg);
         lines.push_back({logLevel, text});
     }
 };
+
+CaptureConsole *capture;
+
+class NamedThread : public concurrency::OSThread
+{
+  public:
+    NamedThread() : OSThread("Namer") {}
+
+  protected:
+    int32_t runOnce() override { return INT32_MAX; }
+};
+
+// Log through the real output code from a named thread, and return what it printed to stdout: the line's header.
+template <typename F> std::string headerOf(F logLine)
+{
+    static NamedThread thread;
+    char path[] = "/tmp/meshtastic_log_header_XXXXXX";
+    const int fd = mkstemp(path);
+    fflush(stdout);
+    const int savedStdout = dup(STDOUT_FILENO);
+    dup2(fd, STDOUT_FILENO);
+    const concurrency::OSThread *savedThread = concurrency::OSThread::currentThread;
+    concurrency::OSThread::currentThread = &thread;
+    capture->sent.clear();
+    capture->realOutput = true;
+
+    logLine();
+
+    capture->realOutput = false;
+    concurrency::OSThread::currentThread = savedThread;
+    fflush(stdout);
+    dup2(savedStdout, STDOUT_FILENO);
+    close(savedStdout);
+    close(fd);
+    std::ifstream in(path);
+    std::string header((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    unlink(path);
+    return header;
+}
 
 void expectLines(const std::vector<Line> &expected)
 {
@@ -132,12 +201,56 @@ void test_log_macros_traceFileAndConsoleBothGetTheValues()
     expectLines({{"TRACE", "trace 42 text\n"}});
 }
 
+void test_log_macros_traceAndHeapOffEvaluateAndPrintNothing()
+{
+    TEST_ASSERT_EQUAL_INT(0, logTraceAndHeapOff());
+    TEST_ASSERT_EQUAL_size_t(0, lines.size());
+}
+
+// Level, thread name, a message's own tag and the values, as the console prints them, with colour and without.
+void test_log_macros_realConsoleOutput()
+{
+    const bool savedAscii = portduino_config.ascii_logs;
+    portduino_config.ascii_logs = false;
+    const std::string colourHeader = headerOf([] { LOG_WARN("%s is %d of %.1f", "x", 7, 2.5); });
+    const std::string colour = capture->sent;
+    portduino_config.ascii_logs = true;
+    const std::string plainHeader = headerOf([] { LOG_INFO("%s is %d of %.1f", "x", 7, 2.5); });
+    const std::string plain = capture->sent;
+    headerOf([] { LOG_ERROR("[Tag] own %u", 9u); });
+    const std::string tagged = capture->sent;
+    portduino_config.ascii_logs = savedAscii;
+
+    TEST_ASSERT_EQUAL_STRING("\x1b[33m[Namer] \x1b[33mx is 7 of 2.5\n\x1b[0m", colour.c_str());
+    TEST_ASSERT_EQUAL_STRING_LEN("WARN  \x1b[0m| ", colourHeader.c_str(), 12);
+    TEST_ASSERT_EQUAL_STRING("[Namer] x is 7 of 2.5\n", plain.c_str());
+    TEST_ASSERT_EQUAL_STRING_LEN("INFO  | ", plainHeader.c_str(), 8);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("[Tag] own 9\n", tagged.c_str(), "a message's own tag replaces the thread name");
+}
+
+// Runs last: a client that has spoken the serial API keeps the console in that mode.
+void test_log_macros_serialApiRecord()
+{
+    config.has_lora = true;
+    config.security.serial_enabled = true;
+    config.security.debug_log_api_enabled = true;
+    capture->handleToRadio(nullptr, 0);
+    capture->records.clear();
+    headerOf([] { LOG_ERROR("%s %llu %d %.2f %c", "x", 1234567890123ULL, -4, 2.5, 'z'); });
+
+    TEST_ASSERT_EQUAL_size_t(1, capture->records.size());
+    TEST_ASSERT_EQUAL_INT(meshtastic_LogRecord_Level_ERROR, capture->records[0].level);
+    TEST_ASSERT_EQUAL_STRING("Namer", capture->records[0].source);
+    TEST_ASSERT_EQUAL_STRING("x 1234567890123 -4 2.50 z", capture->records[0].message);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("", capture->sent.c_str(), "plain text would corrupt the client's stream");
+}
+
 void setup()
 {
-    initializeTestEnvironment();
-    console = nullptr; // the SerialConsole constructor asserts there is none yet
-    console = new CaptureConsole();
+    concurrency::hasBeenSetup = true;
+    console = capture = new CaptureConsole(); // before the environment, which would make a console of its own
     console->rpInit();
+    initializeTestEnvironment();
 
     UNITY_BEGIN();
     RUN_TEST(test_log_macros_eachLevelReachesConsoleWithItsLevelAndText);
@@ -147,6 +260,9 @@ void setup()
     RUN_TEST(test_log_macros_replacedPortReceivesEveryLevel);
     RUN_TEST(test_log_call_directLogKeepsItsLevelAndValues);
     RUN_TEST(test_log_macros_traceFileAndConsoleBothGetTheValues);
+    RUN_TEST(test_log_macros_traceAndHeapOffEvaluateAndPrintNothing);
+    RUN_TEST(test_log_macros_realConsoleOutput);
+    RUN_TEST(test_log_macros_serialApiRecord);
     exit(UNITY_END());
 }
 
