@@ -264,17 +264,40 @@ bool TetrisGame::step()
 #include <cstddef>
 #include <cstring>
 
-// Square cell size in pixels: as large as shows MAX_BOARD_ROWS and leaves PANEL_W either side for the
-// score and next-piece panels, never below MIN_CELL_PX. 128x64 gives 4 px x 16 rows, 128x128 6 px x 20.
+// Text-driven panel widths, each with a 2 px margin to the well: a 7-digit score on the right, the
+// "NXT" label on the left.
+static int16_t scorePanelW(OLEDDisplay *display)
+{
+    display->setFont(FONT_SMALL);
+    return display->getStringWidth("0000000") + 2;
+}
+
+static int16_t nextPanelW(OLEDDisplay *display)
+{
+    display->setFont(FONT_SMALL);
+    return display->getStringWidth("NXT") + 2;
+}
+
+// Square cell size in pixels: as large as shows MAX_BOARD_ROWS and leaves room for both panels, never
+// below MIN_CELL_PX. 128x64 gives 4 px x 16 rows, 128x128 6 px x 20.
 static constexpr int16_t MIN_CELL_PX = 4;
-static constexpr int16_t PANEL_W = 34;
 
 static int16_t cellPx(OLEDDisplay *display)
 {
     const int16_t byHeight = display->getHeight() / TetrisGame::MAX_BOARD_ROWS;
-    const int16_t byWidth = (display->getWidth() - 2 * PANEL_W) / TetrisGame::BOARD_COLS;
+    const int16_t byWidth = (display->getWidth() - scorePanelW(display) - nextPanelW(display)) / TetrisGame::BOARD_COLS;
     const int16_t px = byHeight < byWidth ? byHeight : byWidth;
     return px < MIN_CELL_PX ? MIN_CELL_PX : px;
+}
+
+// Left edge of the well: centred, or moved left as far as the score needs and the next panel allows.
+static int16_t wellX(OLEDDisplay *display, int16_t boardW)
+{
+    const int16_t centred = (display->getWidth() - boardW) / 2;
+    const int16_t forScore = display->getWidth() - boardW - scorePanelW(display);
+    const int16_t forNext = nextPanelW(display);
+    const int16_t wanted = forScore > forNext ? forScore : forNext;
+    return wanted < centred ? wanted : centred;
 }
 
 Tetris::Tetris()
@@ -377,14 +400,14 @@ void Tetris::drawAttract(OLEDDisplay *display, int16_t x, int16_t y)
 
 void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
 {
-    // Centered vertical layout:
+    // Vertical layout, centred unless the score needs the room:
     //   board: 10 cols × cell wide, game.rows() × cell tall, standing on the bottom of the display
     //   left panel  (NXT preview) : x = 0 .. ox-2
     //   right panel (SCR / LVL)   : x = ox+boardW+1 .. display.width-1
     const int16_t cell = cellPx(display);
     const int16_t boardW = TetrisGame::BOARD_COLS * cell;
     const int16_t boardH = game.rows() * cell;
-    const int16_t ox = x + (display->getWidth() - boardW) / 2; // horizontal centre
+    const int16_t ox = x + wellX(display, boardW);
     const int16_t oy = y + (display->getHeight() > boardH ? display->getHeight() - boardH : 0);
 
     display->setColor(WHITE);
