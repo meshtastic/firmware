@@ -471,7 +471,7 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
         return;
     }
     if (!hasComparedKey) {
-        LOG_WARN("Key verification has no compared key, not committing");
+        LOG_WARN("Key verification: no compared key");
         resetToIdle();
         return;
     }
@@ -486,7 +486,7 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
     if (!node && bootstrap)
         node = nodeDB->getOrCreateMeshNode(currentRemoteNode); // a warm-tier row returns with its key, checked below
     if (!node || (node->public_key.size != 32 && !bootstrap)) {
-        LOG_WARN("Node 0x%08x has no key this verification can vouch for, not committing", currentRemoteNode);
+        LOG_WARN("Key verification: no key for 0x%08x", currentRemoteNode);
         resetToIdle();
         return;
     }
@@ -496,7 +496,7 @@ void KeyVerificationModule::commitVerifiedRemoteNode()
         node->public_key.size = 32;
         memcpy(node->public_key.bytes, comparedKey, 32);
     } else if (memcmp(node->public_key.bytes, comparedKey, 32) != 0) {
-        LOG_WARN("Node 0x%08x key changed during key verification, not marking it verified", currentRemoteNode);
+        LOG_WARN("Key verification: key of 0x%08x changed", currentRemoteNode);
         resetToIdle();
         return;
     }

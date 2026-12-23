@@ -258,7 +258,7 @@ static int callbackOriginGate(const struct _u_request *req, struct _u_response *
     // IGNORE, not CONTINUE, leaves callback_position at 0, which callback_static_file needs to serve a file.
     if (webHostAllowed(host) && webOriginAllowed(origin, host, strcmp(static_cast<const char *>(user_data), "https") == 0))
         return U_CALLBACK_IGNORE;
-    LOG_WARN("Web request for host %.64s from origin %.64s refused", host ? host : "", origin ? origin : "");
+    LOG_WARN("Web: refused host %.64s origin %.64s", host ? host : "", origin ? origin : "");
     ulfius_set_string_body_response(res, 403, "origin not allowed");
     return U_CALLBACK_COMPLETE;
 }
