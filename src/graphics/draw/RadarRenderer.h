@@ -38,7 +38,7 @@ bool isNorthUp();
 /** Toggle forced north-up / heading-up mode. */
 void toggleNorthUp();
 
-/** Labels-only mode: full-width radar with names beside the markers, no node list. */
+/** Radar-only mode: full-width radar with names beside the markers, no node list. */
 bool isLabelsOnly();
 void toggleLabelsOnly();
 

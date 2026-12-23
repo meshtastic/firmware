@@ -1701,7 +1701,7 @@ void menuHandler::radarBearingsMenu()
 
     optionsArray[ToggleHeading] = graphics::RadarRenderer::isNorthUp() ? "Switch to HDG-UP" : "Switch to N-UP";
     optionsArray[ToggleFavorites] = config.display.radar_favorites_only ? "Show: All Nodes" : "Show: Favorites Only";
-    optionsArray[ToggleLabels] = graphics::RadarRenderer::isLabelsOnly() ? "Show: Node List" : "Show: Labels Only";
+    optionsArray[ToggleLabels] = graphics::RadarRenderer::isLabelsOnly() ? "Show: Node List" : "Show: Radar Only";
 
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Radar Options";
