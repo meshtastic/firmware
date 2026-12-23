@@ -630,11 +630,16 @@ void portduinoSetup()
         }
     }
 
-    releaseVirtualPanelHardware();
-
 #ifndef ARCH_PORTDUINO_WASM
     if (!wisblockResolve() && !configCheck)
         exit(EXIT_FAILURE);
+#endif
+
+    // A product file loads last and can still change the panel, so with one to come the release waits for it.
+    if (portduino_config.lora_module != use_autoconf || portduino_config.force_simradio || configCheck || yamlOnly)
+        releaseVirtualPanelHardware();
+
+#ifndef ARCH_PORTDUINO_WASM
     if (!configCheck && !portduino_config.force_simradio && portduino_config.lora_module != use_autoconf)
         refusePeripheralConflicts();
 #endif
@@ -890,7 +895,7 @@ void portduinoSetup()
 
             if (loadConfig((portduino_config.available_directory + product_config).c_str())) {
                 std::cout << "autoconf: Using " << product_config << " as config file for " << autoconf_product << std::endl;
-                releaseVirtualPanelHardware(); // the product file can set display pins too
+                releaseVirtualPanelHardware();
             } else {
                 std::cerr << "autoconf: Unable to use " << product_config << " as config file for " << autoconf_product
                           << std::endl;
