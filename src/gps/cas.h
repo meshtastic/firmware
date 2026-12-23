@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GpsProfile.h"
+
 // CASIC binary message definitions
 // Reference: https://www.icofchina.com/d/file/xiazai/2020-09-22/20f1b42b3a11ac52089caf3603b43fb5.pdf
 // ATGM33H-5N: https://www.icofchina.com/pro/mokuai/2016-08-01/4.html
@@ -39,9 +41,10 @@ static const uint8_t _message_CAS_CFG_RATE_1HZ[] = {
 // Initial ATGM33H-5N configuration, Updates for Dynamic Mode, Fix Mode, and SV system
 // Quirk: The ATGM33H-5N-31 should only support GPS+BDS, however it will happily enable
 //  and use GPS+BDS+GLONASS iff the correct CFG_NAVX command is used.
+static constexpr uint8_t casDynamicMode = GpsProfile::selected.casic;
 static const uint8_t _message_CAS_CFG_NAVX_CONF[] = {
     0x03, 0x01, 0x00, 0x00, // Update Mask: Dynamic Mode, Fix Mode, Nav Settings
-    0x03,                   // Dynamic Mode: Automotive
+    casDynamicMode,         // Dynamic mode
     0x03,                   // Fix Mode: Auto 2D/3D
     0x00,                   // Min SV
     0x00,                   // Max SVs
