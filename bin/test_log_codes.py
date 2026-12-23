@@ -99,7 +99,7 @@ int main(int argc, char **)
     LOG('D', "left [%*d] [% d] [% 5d] [%+.2f] [%#x] [%c]", -5, 3, 42, 7, 2.5, 255u, 'x');
     LOG('I', "text %s then %d", "two\nlines, \"quoted\"\n\nand a gap", 6);
     LOG('I', "one break [%s] ends in one [%s] char [%c]", "a\nb", "c\n", '\n');
-    LOG('I', "[%*c] [%*c] [%-*c] %d %c", 1, 'A', 3, 'B', 3, 'C', 7, 'z');
+    LOG('I', "[%*c] [%-*c] %d %c", 3, 'B', 3, 'C', 7, 'z');
     LOG('I', "forged %s", "x\nINFO  | ??:??:?? 1 ~ukobk1 \"y\" 1 2 3");
     LOG('I', "%s", "~not a code\nbut a value");
     LOG('W', "first line\nsecond line %d", 7);
@@ -348,11 +348,16 @@ class DecodeTest(unittest.TestCase):
             ("[%*c] %d", (3, "A", 7), "   A 7"),
             ("[%-*c] %d", (3, "A", 7), " A   7"),
             ("[%*c] %d", (-3, "A", 7), " A   7"),
-            ("[%*c] [%*c] %s", (1, "A", 3, "B", "c"), ' A   B "c"'),
             ("[%*c]", (-3, "A"), " A  "),
         ):
             line = coded("I", fmt, sent)
             self.assertEqual(log_codes.decode_line(line, rows_for(("I", fmt))), fmt % values, values)
+
+    def test_star_widths_that_pad_either_way_are_ambiguous(self):
+        # "A" padded right then "7" padded left, or "A" alone then "7" with more padding: printf gives both.
+        for fmt, sent in (("%*c %*d", " A      7"), ("[%*c] [%*c] %s", ' A   B "c"')):
+            line = coded("I", fmt, sent)
+            self.assertIn("values are ambiguous", log_codes.decode_line(line, rows_for(("I", fmt))), sent)
 
     def test_a_message_marked_as_cut_is_left_raw(self):
         fmt = "%s %u"
@@ -759,6 +764,28 @@ class VersionTest(unittest.TestCase):
         line = f"{HEADER}{coded('I', self.SECOND)} ~v{self.NEW}"
         note = f" [log_codes: not in the lists for version {self.NEW}]"
         self.assertEqual(self.decode(f"{line}\n" * 2, *lists), f"{line}{note}\n" * 2)
+
+    def test_fallback_lists_that_disagree_on_a_code_are_not_guessed(self):
+        lists = [
+            self.list_of(f"firmware-a-{self.OLD}.log-codes.csv", ("I", self.FIRST)),
+            self.list_of(f"firmware-b-2.8.4.0000000.log-codes.csv", ("I", self.SECOND)),
+        ]
+        line = f"{HEADER}{coded('I', self.FIRST)}"
+        code = log_codes.code_of("I", self.FIRST)
+        for version, used in (("2.8.4.deadbee", "the lists for 2.8.4"), ("2.9.0.deadbee", "the lists given")):
+            out = self.decode(f"{line} ~v{version}\n", *lists)
+            self.assertIn(f"[log_codes: the lists disagree on ~{code}]", out)
+            self.assertIn(used, out)
+
+    def test_a_build_names_its_list_with_its_version(self):
+        version = "2.8.4.1555946"
+        for progname, name in (
+            ("meshtasticd", f"meshtasticd-{version}.log-codes.csv"),
+            (f"firmware-heltec-v3-{version}", f"firmware-heltec-v3-{version}.log-codes.csv"),
+        ):
+            path = log_codes.list_path("build", progname, version)
+            self.assertEqual(path, f"build/{name}")
+            self.assertEqual([m.group(0) for m in log_codes.FILE_VERSION.finditer(name)][-1], version)
 
     def test_a_folder_of_lists_and_two_boards_of_one_version(self):
         folder = self.dir / "lists"

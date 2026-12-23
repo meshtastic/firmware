@@ -28,7 +28,6 @@ import re
 import shutil
 import struct
 import sys
-from collections import ChainMap
 from pathlib import Path
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
@@ -137,23 +136,37 @@ def read_list(path):
     return rows
 
 
+# Stands for a code that the lists merged for a fallback give more than one message.
+CLASH = {"clash": True}
+
+
+def merge_rows(lists):
+    """One set of rows from several lists; a code they disagree on maps to CLASH."""
+    merged = {}
+    for rows in lists:
+        for code, row in rows.items():
+            old = merged.setdefault(code, row)
+            if old is not CLASH and (old["level"], old["format"]) != (row["level"], row["format"]):
+                merged[code] = CLASH
+    return merged
+
+
 def read_lists(paths):
     """All rows of the lists, and those of each version a file name holds. A folder gives its .csv files."""
-    rows, versions = {}, {}
+    lists, versions = [], {}
     for path in map(Path, paths):
         files = sorted(path.glob("*.csv")) if path.is_dir() else [path]
         if not files:
             raise LogCodeError(f"{path}: no lists in this folder")
         for file in files:
             found = read_list(file)
-            for code, row in found.items():
-                rows.setdefault(code, row)
+            lists.append(found)
             named = [match.group(0) for match in FILE_VERSION.finditer(file.name)]
             if named:
                 merged = versions.setdefault(named[-1], {})
                 for row in found.values():
                     add_row(merged, row)
-    return rows, versions
+    return merge_rows(lists), versions
 
 
 def write_rows(rows, handle):
@@ -471,13 +484,15 @@ def decode_line(line, rows, versions=None, noted=None):
         else:
             if same:
                 # A build of the same release, such as a fork's with a pin moved, most likely shares its messages.
-                rows = ChainMap(*same)
+                rows = merge_rows(same)
             if noted is None or name not in noted:
                 used = f"the lists for {release}" if same else "the lists given"
                 note = f" [log_codes: no list for version {where}, using {used}]"
                 if noted is not None:
                     noted.add(name)
     unchanged = f"{body}{colour}{note}{ending}"
+    if rows.get(start.group(1)) is CLASH:
+        return f"{body}{colour} [log_codes: the lists disagree on ~{start.group(1)}]{note}{ending}"
     code, row = message_of(text, rows)
     if not code:
         return unchanged
@@ -486,13 +501,17 @@ def decode_line(line, rows, versions=None, noted=None):
         # What is left can look whole: "12" of a cut 1234567890.
         return f"{body}{colour} [log_codes: message is incomplete: {fmt!r}]{note}{ending}"
     values = Values(fmt, text, code.end())
-    pad_right = False
     ways = values.count()
-    if not ways and any(spec[1] == "*" for spec in values.specs):
-        pad_right = True
-        ways = values.count(pad_right)
+    found = values.split(False) if ways == 1 else None
+    if any(spec[1] == "*" for spec in values.specs):
+        # A star width may also pad on the right; where both readings fit and differ, the line is ambiguous.
+        right = values.count(True)
+        if right == 1 and (not ways or values.split(True) == found):
+            ways, found = 1, values.split(True)
+        elif right:
+            ways = 2
     if ways == 1:
-        found, stop = values.split(pad_right)
+        found, stop = found
         newline = "\r\n" if ending.endswith("\r\n") else "\n"
         return text[: code.start()] + fill(fmt, found, newline) + text[stop:] + colour + note + ending
     if ways:
@@ -540,6 +559,12 @@ def check_image(name, data, rows, require_codes=False):
         print(f"  ~{code}")
     # A list with messages but an image without codes usually means a .hex or .uf2 was passed.
     return not missing and bool(found or not (rows or require_codes))
+
+
+def list_path(build_dir, progname, version):
+    """Where a build writes its list: beside the image, with the version in the name for decode to find."""
+    name = progname if version in progname else f"{progname}-{version}"
+    return f"{build_dir}/{name}.log-codes.csv"
 
 
 def post_link(elf, out, lib_compile_flag="", defines=()):

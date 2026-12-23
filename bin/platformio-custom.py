@@ -10,7 +10,7 @@ import re
 from datetime import datetime
 from typing import Dict
 
-from log_codes import post_link
+from log_codes import list_path, post_link
 from readprops import readProps
 
 Import("env")
@@ -487,7 +487,7 @@ def load_boot_logo(source, target, env):
 def list_log_codes(source, target, env):
     return post_link(
         str(target[0]),
-        env.subst("$BUILD_DIR/${PROGNAME}.log-codes.csv"),
+        list_path(env.subst("$BUILD_DIR"), env.subst("$PROGNAME"), verObj["long"]),
         env.subst("$ARDUINO_LIB_COMPILE_FLAG"),
         env.get("CPPDEFINES", []),
     )
