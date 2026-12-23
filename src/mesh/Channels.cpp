@@ -247,6 +247,12 @@ void Channels::initDefaultChannel(ChannelIndex chIndex)
     }
 
 #undef USERPREFS_APPLY_CHANNEL
+
+    // Licensed operation may not encrypt: a restored primary would hand its key to every keyless secondary
+    if (owner.is_licensed) {
+        channelSettings.psk.bytes[0] = 0;
+        channelSettings.psk.size = 0;
+    }
 }
 
 CryptoKey Channels::getKey(ChannelIndex chIndex)

@@ -54,6 +54,11 @@
     </Feature>
 
     <ComponentGroup Id="ProductComponents">
+      <!-- Presets that "Module: auto" picks from by USB product name. Only the CH341 radios: this
+           build drives no others. -->
+      <Files Directory="DATAFOLDER" Subdirectory="available.d" Include="$(var.PresetDir)\lora-usb-*.yaml" />
+      <Files Directory="DATAFOLDER" Subdirectory="available.d" Include="$(var.PresetDir)\lora-meshstick-1262.yaml" />
+
       <Component Directory="INSTALLFOLDER" Guid="3a7e9c02-6f14-4b58-8d93-2c5f0a1e64b7">
         <File Id="meshtasticdExe" Source="$(var.BinaryPath)" Name="meshtasticd.exe" KeyPath="yes" />
 

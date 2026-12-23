@@ -18,4 +18,7 @@ void registerWebSocketAPI(httpsserver::HTTPServer *insecureServer, httpsserver::
 /// Push queued FromRadio messages to the attached client. Returns true while a client is attached.
 bool serviceWebSocketAPI();
 
+/// The origin middleware refused this upgrade: the handler the server still builds for it stays inert.
+void refuseWebSocketUpgrade();
+
 #endif
