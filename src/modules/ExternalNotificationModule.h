@@ -116,7 +116,7 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     void triggerBuzzerOutput();
     void triggerVibraOutput();
     void armNagCycle();
-    /// Silence the ringtone or buzzer on every backend, leaving the other outputs alone.
+    /// Silence the ringtone on every backend, leaving alone any output an active alert is driving.
     void stopRingtone();
 
     bool isNagging = false;

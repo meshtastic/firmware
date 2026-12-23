@@ -189,10 +189,13 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
         // Play RTTTL over the I2S speaker (no piezo on this board).
-        if (canBuzz() && (buzzerShouldAlert || ringtoneRequested)) {
+        // A client's request goes to the PWM buzzer instead when one is configured.
+        const bool speakerRequested =
+            ringtoneRequested && !(moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio);
+        if (canBuzz() && (buzzerShouldAlert || speakerRequested)) {
             if (nrf52RtttlPlayer.isPlaying()) {
                 nrf52RtttlPlayer.play();
-            } else if (ringtoneRequested || (isNagging && !Throttle::deadlinePassed(nagCycleCutoff))) {
+            } else if (speakerRequested || (isNagging && !Throttle::deadlinePassed(nagCycleCutoff))) {
                 nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
             }
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
@@ -345,7 +348,9 @@ void ExternalNotificationModule::stopRingtone()
 #if defined(HAS_I2S_SPEAKER_NRF52)
     nrf52RtttlPlayer.stop();
 #endif
-    setExternalState(2, false);
+    // An active alert's nag cycle drives this output, and writing it would also darken the RGB LED
+    if (!isNagging)
+        setExternalState(2, false);
 }
 
 void ExternalNotificationModule::stopNow()
@@ -687,18 +692,18 @@ void ExternalNotificationModule::handleSetRingtone(const char *from_msg)
 
 void ExternalNotificationModule::handlePlayRingtone(uint32_t seconds)
 {
-    if (!moduleConfig.external_notification.enabled)
-        return;
-
-    if (seconds && !canBuzz()) {
-        LOG_INFO("Ringtone skipped: buzzer mode forbids it");
+    // Zero is off, even if the module was disabled after playback started
+    if (seconds == 0) {
+        stopNow();
         return;
     }
 
-    // Zero is off. A non-zero request stops first too, to restart from the beginning.
-    stopNow();
-    if (seconds == 0)
+    if (!moduleConfig.external_notification.enabled || !canBuzz()) {
+        LOG_INFO("Ringtone skipped: external notification disabled or buzzer mode forbids it");
         return;
+    }
+
+    stopNow(); // restart from the beginning
 
     ringtoneStartedAt = millis();
     ringtoneDurationMs = min(seconds, (uint32_t)(UINT32_MAX / 1000)) * 1000;
