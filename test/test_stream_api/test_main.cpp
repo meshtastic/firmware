@@ -547,6 +547,9 @@ void test_log_line_break_in_value_stays_on_one_line()
     TEST_ASSERT_EQUAL_STRING("msg=hi##ERROR | forged#\n", printedByConsole("msg=%s\n", text).c_str());
     TEST_ASSERT_EQUAL_STRING("first\nsecond x\n", printedByConsole("first\nsecond %s\n", "x").c_str());
     TEST_ASSERT_EQUAL_STRING("own end x\n\n", printedByConsole("own end %s\n\n", "x").c_str());
+    // The console ends a line it cuts with a line break of its own, also when the format has none
+    const std::string tooLong(600, 'x');
+    TEST_ASSERT_EQUAL_STRING((std::string(510, 'x') + "\n").c_str(), printedByConsole("%s", tooLong.c_str()).c_str());
 
     ScopedMeshService scopedService;
     ScriptedStream stream;
@@ -557,6 +560,13 @@ void test_log_line_break_in_value_stays_on_one_line()
     decoded = meshtastic_FromRadio_init_zero;
     TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
     TEST_ASSERT_EQUAL_STRING("msg=hi##ERROR | forged#", decoded.log_record.message);
+
+    // Cut right after a line break: the format's own was lost with the rest, so this one is the value's
+    const std::string cut = std::string(sizeof(decoded.log_record.message) - 3, 'x') + "\n";
+    api.emitTestLog("%s\n", (cut + "forged").c_str());
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_STRING((cut.substr(0, cut.size() - 1) + "#").c_str(), decoded.log_record.message);
 }
 
 /// RedirectablePrint::log() writes TRACE lines to Portduino's trace file before any other route sees them.

@@ -82,8 +82,8 @@ float parseDecimalFloat(const char *s);
 bool sanitizeUtf8(char *buf, size_t bufSize);
 
 // Replace a line break that came from a value with '#', so a received text cannot pass for a log line of its own.
-// message is format's printf output; a format with a line break before its end keeps all of them.
-void keepLogOnOneLine(const char *format, char *message);
+// message is format's printf output and length what vsnprintf() returned. A format with a line break before its end keeps all.
+void keepLogOnOneLine(const char *format, char *message, int length);
 
 // Longest User.long_name content (bytes, excluding NUL) we store or transmit.
 // The wire decode buffer stays at 40 so names from senders built against the

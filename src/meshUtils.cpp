@@ -140,19 +140,14 @@ size_t pb_string_length(const char *str, size_t max_len)
     return len;
 }
 
-void keepLogOnOneLine(const char *format, char *message)
+void keepLogOnOneLine(const char *format, char *message, int length)
 {
     const char *formatEnd = format + strlen(format);
-    size_t lineEnds = 0; // the format's own, which stay
     for (; formatEnd > format && formatEnd[-1] == '\n'; formatEnd--)
-        lineEnds++;
+        length--; // the format's own line ends stay
     if (memchr(format, '\n', formatEnd - format))
         return;
-
-    char *end = message + strlen(message);
-    for (; lineEnds > 0 && end > message && end[-1] == '\n'; lineEnds--)
-        end--;
-    for (; message < end; message++)
+    for (; length > 0 && *message; length--, message++)
         if (*message == '\n' || *message == '\r')
             *message = '#';
 }

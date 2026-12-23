@@ -271,7 +271,7 @@ void StreamAPI::emitLogRecord(meshtastic_LogRecord_Level level, const char *src,
 
     auto num_printed =
         vsnprintf(fromRadioScratchLog.log_record.message, sizeof(fromRadioScratchLog.log_record.message) - 1, format, arg);
-    keepLogOnOneLine(format, fromRadioScratchLog.log_record.message);
+    keepLogOnOneLine(format, fromRadioScratchLog.log_record.message, num_printed);
     // Strip any ending newline, because we have records for framing instead; a cut message has none.
     if (num_printed > 0 && static_cast<size_t>(num_printed) < sizeof(fromRadioScratchLog.log_record.message) - 1 &&
         fromRadioScratchLog.log_record.message[num_printed - 1] == '\n')
