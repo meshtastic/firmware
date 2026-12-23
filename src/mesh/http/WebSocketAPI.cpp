@@ -170,8 +170,27 @@ void MeshWebsocketHandler::drain()
         webServerThread->markActivity();
 }
 
+// The server builds a handler after its middleware even when the middleware refused the upgrade, so
+// that one must not take the client slot. A browser sees the 403 and closes; anything it sends is dropped.
+class RefusedWebsocketHandler : public WebsocketHandler
+{
+  public:
+    void onMessage(WebsocketInputStreambuf *) override { abort(); }
+};
+
+static bool upgradeRefused;
+
+void refuseWebSocketUpgrade()
+{
+    upgradeRefused = true;
+}
+
 static WebsocketHandler *createWebSocketAPIHandler()
 {
+    if (upgradeRefused) {
+        upgradeRefused = false;
+        return new RefusedWebsocketHandler();
+    }
     return new MeshWebsocketHandler();
 }
 
