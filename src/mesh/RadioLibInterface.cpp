@@ -370,7 +370,16 @@ bool RadioLibInterface::isSending()
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
 bool RadioLibInterface::cancelSending(NodeNum from, PacketId id)
 {
-    auto p = txQueue.remove(from, id);
+    return releaseCancelled(txQueue.remove(from, id), id);
+}
+
+bool RadioLibInterface::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
+}
+
+bool RadioLibInterface::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
+{
     if (p) {
         RadioTxHooks::packetReleased(this, p);
         packetPool.release(p); // free the packet we just removed
@@ -950,6 +959,24 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
 
+    // The chip checks a payload CRC only when the header says there is one, and every Meshtastic sender sets it
+    bool headerOmitsCrc;
+    if (captured) {
+        headerOmitsCrc = captured->headerInfoValid && !captured->hasCRC;
+    } else {
+        uint8_t headerCR;
+        bool headerHasCRC = true;
+        RadioSequence seq(this);
+        headerOmitsCrc = readRxHeaderInfo(headerCR, headerHasCRC) && !headerHasCRC;
+    }
+
+    // Asked before readData(), which empties the FIFO; the readout task asked it for a captured frame
+    bool fifoShort = false;
+    if (!captured) {
+        RadioSequence seq(this);
+        fifoShort = !rxFifoHoldsFrame(length);
+    }
+
 #ifndef DISABLE_WELCOME_UNSET
     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
         LOG_WARN("lora rx disabled: Region unset");
@@ -960,7 +987,13 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     }
 #endif
 
-    int state = captured ? captured->state : iface->readData((uint8_t *)&radioBuffer, length);
+    // readState is readData()'s own verdict, which alone says whether it left the IRQ flags latched
+    const int readState = captured ? captured->state : iface->readData((uint8_t *)&radioBuffer, length);
+    int state = readState;
+    if (state == RADIOLIB_ERR_NONE && headerOmitsCrc)
+        state = RADIOLIB_ERR_LORA_HEADER_DAMAGED; // RadioLib's own verdict for this on SX127x
+    if (state == RADIOLIB_ERR_NONE && fifoShort)
+        state = RADIOLIB_ERR_PACKET_TOO_SHORT; // the FIFO's filler, not a frame
 #if ARCH_PORTDUINO
     if (portduino_config.logoutputlevel == level_trace) {
         printBytes("Raw incoming packet: ", (uint8_t *)&radioBuffer, length);
@@ -987,7 +1020,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         // channel and comes back with the flags already cleared, so clearing again would drop the RX_DONE of a
         // frame that completed while this error was being logged. The task clears its own failed reads, so a
         // captured frame is never ours to clear.
-        if (!captured && readDataLeftIrqFlags(state))
+        if (!captured && readDataLeftIrqFlags(readState))
             clearReadIrqs();
 
     } else {
@@ -1447,6 +1480,7 @@ void RadioLibInterface::readOutFromTask()
         return;
     }
     CapturedFrame &f = rxRing[head];
+    const bool fifoShort = !rxFifoHoldsFrame(len); // before readData(), which empties the FIFO
     f.info.state = iface->readData(f.data, len);
     if (readDataLeftIrqFlags(f.info.state)) {
         // This read came back before RadioLib's own clear, so RX_DONE is still latched for a frame nobody will ever
@@ -1455,6 +1489,8 @@ void RadioLibInterface::readOutFromTask()
         // to judge - which is why this belongs to the reader.
         clearReadIrqs();
     }
+    if (f.info.state == RADIOLIB_ERR_NONE && fifoShort)
+        f.info.state = RADIOLIB_ERR_PACKET_TOO_SHORT; // after the flag check: readData() cleared them as for a good frame
     f.info.snr = iface->getSNR();
     f.info.rssi = rssiAtAntenna(lround(iface->getRSSI()));
     f.info.len = (uint16_t)len;

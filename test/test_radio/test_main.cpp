@@ -1,9 +1,13 @@
-// RadioInterface/RadioLibInterface configuration and receive-state helpers.
+// RadioInterface/RadioLibInterface configuration, receive-state, and early-relay helpers.
 //
-// Why: modem parameters, slot selection and stale-IRQ handling decide whether the radio
-// hears and transmits on the right channel.
-// Regression guarded: a preset clamp, a slot formula, or a stale RX flag re-arming a frame
-// too early.
+// Why: modem parameters, slot selection, and stale-IRQ handling decide whether the radio hears
+// and transmits on the right channel; RadioInterface::shouldRebroadcastEarlyLikeRouter() in
+// src/mesh/RadioInterface.cpp decides whether CLIENT_BASE jumps into the early ROUTER contention
+// window for a directly heard favorited sender while excluding infrastructure roles (ROUTER,
+// ROUTER_LATE, CLIENT_BASE) favorited for Zero-Cost Hops.
+// Regressions guarded: a preset clamp, a slot formula, a stale RX flag re-arming a frame too
+// early, or roof CLIENT_BASE nodes dogpiling the early ROUTER window on packets originated by a
+// favorited hilltop infrastructure node.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -16,6 +20,7 @@
 #include "Router.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
+#include "airtime.h"
 #include "memory/MemAudit.h"
 #include <string.h>
 #include <unity.h>
@@ -737,6 +742,17 @@ class FakeIrqRadio : public PhysicalLayer
         return timeOnAirUsec;
     }
     Module *getMod() override { return nullptr; }
+
+    // The frame in the chip's buffer, which readData() hands out with a good CRC verdict and its flags cleared
+    uint8_t rxFrame[64] = {};
+    size_t rxFrameLen = 0;
+    size_t getPacketLength(bool) override { return rxFrameLen; }
+    int16_t readData(uint8_t *data, size_t len) override
+    {
+        memcpy(data, rxFrame, len);
+        irqFlags = 0;
+        return RADIOLIB_ERR_NONE;
+    }
 };
 
 // Test shim: no chip, just the modem parameters computePacketTime() reads.
@@ -779,6 +795,45 @@ class TestableRadioLibInterface : public RadioLibInterface
     uint32_t discardedRxFrames = 0;
     void discardUnreadRxFrame() override { discardedRxFrames++; }
     void clearReadIrqsPublic() { clearReadIrqs(); }
+
+    // The received LoRa header's CRC flag as the chip reports it; headerInfoValid false is a chip that reports none
+    bool headerInfoValid = false;
+    bool headerHasCrc = true;
+    bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
+    {
+        cr = 1;
+        hasCRC = headerHasCrc;
+        return headerInfoValid;
+    }
+
+    // What the chip's RX FIFO answers for the length readData() is about to read; true is a chip that cannot tell
+    bool fifoHoldsFrame = true;
+    uint32_t fifoChecks = 0;
+    bool rxFifoHoldsFrame(size_t) override
+    {
+        fifoChecks++;
+        return fifoHoldsFrame;
+    }
+
+    // The radio thread reading the frame behind RX_DONE off the chip
+    void receiveOnThread()
+    {
+        isReceiving = true;
+        handleReceiveInterrupt();
+    }
+
+    // A frame the readout task already took, with the header info it read alongside
+    void receiveCaptured(const uint8_t *frame, size_t len, bool headerValid, bool hasCRC)
+    {
+        memcpy(&radioBuffer, frame, len);
+        CapturedRxInfo info = {};
+        info.state = RADIOLIB_ERR_NONE;
+        info.len = (uint16_t)len;
+        info.rxCR = 1;
+        info.hasCRC = hasCRC;
+        info.headerInfoValid = headerValid;
+        handleReceiveInterrupt(&info);
+    }
 
     // Chip-specific hooks this test never reaches
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
@@ -961,7 +1016,138 @@ static void test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble()
     delete radioIf;
 }
 
-// shouldRebroadcastEarlyLikeRouter(): CLIENT_BASE relays a favorite's packet early only when it heard the favorite directly
+// Counts the frames handleReceiveInterrupt() hands on, and gives each back to the pool
+class CountingRxRouter : public Router
+{
+  public:
+    uint32_t received = 0;
+    void enqueueReceivedMessage(meshtastic_MeshPacket *p) override
+    {
+        received++;
+        packetPool.release(p);
+    }
+};
+
+// What the readout needs around it: a router to deliver to and the airtime log every exit writes
+struct RxDeliveryRig {
+    CountingRxRouter counter;
+    Router *savedRouter = router;
+    AirTime *savedAirTime = airTime;
+    uint8_t frame[sizeof(PacketHeader) + 4] = {};
+
+    RxDeliveryRig()
+    {
+        router = &counter;
+        airTime = new AirTime();
+        PacketHeader h = {};
+        h.to = NODENUM_BROADCAST;
+        h.from = 0x0e807cf0;
+        h.id = 0x1234;
+        h.flags = 0x63; // hop_start 3, hop_limit 3
+        h.channel = 8;
+        memcpy(frame, &h, sizeof(h));
+        memset(frame + sizeof(h), 0x5A, sizeof(frame) - sizeof(h));
+    }
+    ~RxDeliveryRig()
+    {
+        delete airTime;
+        airTime = savedAirTime;
+        router = savedRouter;
+    }
+};
+
+// The SX126x, LR11x0 and SX128x check a payload CRC only when the received LoRa header says the sender added one. Noise
+// that happens to decode as a valid header with that flag clear comes out of readData() as RADIOLIB_ERR_NONE, with
+// whatever the chip demodulated as its payload, and reaches the router as a packet from a node that does not exist.
+// Every Meshtastic sender sets the flag, so a frame without it is dropped as a damaged header, as RadioLib does on SX127x.
+//
+// Pinned, on the readout task's captured path: a header that omits the CRC is dropped and counted bad; one that carries
+// it, or a chip that cannot report the header (the LR2021), is delivered. Regression guarded: a receive path that takes
+// readData()'s verdict alone and passes CRC-less noise to the router.
+static void test_handleReceiveInterrupt_capturedFrameWithoutHeaderCrcIsDropped()
+{
+    RxDeliveryRig rig;
+    TestableRadioLibInterface radioIf;
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, false);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.counter.received, "a frame whose header omits the CRC must not be delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf.rxGood);
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame whose header carries the CRC is delivered");
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), false, false);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, rig.counter.received, "a chip that reports no header info must still deliver");
+    TEST_ASSERT_EQUAL_UINT32(2, radioIf.rxGood);
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+}
+
+// The same verdict where the radio thread reads the frame off the chip itself (every target without the readout task):
+// the header's CRC flag is read while the chip still holds this frame's status. Regression guarded: the thread path
+// skipping the check, or reading the flag but delivering anyway.
+static void test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped()
+{
+    RxDeliveryRig rig;
+    FakeIrqRadio phy;
+    TestableRadioLibInterface radioIf(&phy);
+    memcpy(phy.rxFrame, rig.frame, sizeof(rig.frame));
+    phy.rxFrameLen = sizeof(rig.frame);
+    radioIf.headerInfoValid = true;
+
+    radioIf.headerHasCrc = false;
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.counter.received, "a frame whose header omits the CRC must not be delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+
+    radioIf.headerHasCrc = true;
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame whose header carries the CRC is delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+}
+
+// The LR2021 has been caught latching RX_DONE, with a valid header, no CRC error and a 104-byte length in its packet
+// status, over an RX FIFO holding 0 bytes. readData() reads the length it is given whatever the FIFO holds, so the
+// filler came back as RADIOLIB_ERR_NONE: 104 bytes of 0xFF, which decodes as a packet from 0xFFFFFFFF. A filler byte
+// other than 0xFF gives a plausible sender instead, and a NodeDB entry for a node that does not exist.
+//
+// Pinned, on the radio thread's read: the FIFO is asked before readData() empties it; a short FIFO turns readData()'s
+// clean verdict into a bad frame that is not delivered, and is not cleared a second time - readData() already dropped
+// the flags, and clearing again could take the RX_DONE of a frame that arrived since. A FIFO that holds the frame is
+// delivered as before. Regression guarded: trusting the packet status length over what the chip actually received.
+static void test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped()
+{
+    RxDeliveryRig rig;
+    FakeIrqRadio phy;
+    TestableRadioLibInterface radioIf(&phy);
+    memcpy(phy.rxFrame, rig.frame, sizeof(rig.frame));
+    phy.rxFrameLen = sizeof(rig.frame);
+
+    radioIf.fifoHoldsFrame = false;
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.fifoChecks);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.counter.received, "a frame the FIFO does not hold must not be delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf.discardedRxFrames, "readData() already cleared this frame");
+
+    radioIf.fifoHoldsFrame = true;
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame the FIFO holds is delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+}
+
+// RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp:
+// CLIENT_BASE relays a directly heard non-infrastructure favorite early so a favorite that only
+// hears the base gets its implicit ACK in time. Infrastructure roles (ROUTER, ROUTER_LATE,
+// CLIENT_BASE) are excluded because operators favorite them for Zero-Cost Hops, and pulling them
+// into the early window causes roof CLIENT_BASE nodes to dogpile their originated packets.
+// EarlyRelayNodeDB deliberately leaves NODEINFO_BITFIELD_HAS_USER_MASK unset so these cases also
+// pin reading sender->role directly rather than getNodeRole() (which falls back to CLIENT).
 static constexpr NodeNum EARLY_FAVORITE = 0xb1ac0074;
 static constexpr NodeNum EARLY_STRANGER = 0x12345678;
 
@@ -1012,9 +1198,11 @@ static constexpr PacketId EARLY_PACKET_ID = 0x1234;
 // heard: the hop_limit of each copy that reached us, in order. queuedHopLimit/queuedHopStart: our relay copy's
 // hops, the same hop_start unless given.
 static bool earlyRelayFor(meshtastic_Config_DeviceConfig_Role role, NodeNum from, uint8_t hopStart,
-                          std::initializer_list<uint8_t> heard, uint8_t queuedHopLimit, int queuedHopStart = -1)
+                          std::initializer_list<uint8_t> heard, uint8_t queuedHopLimit, int queuedHopStart = -1,
+                          meshtastic_Config_DeviceConfig_Role favoriteRole = meshtastic_Config_DeviceConfig_Role_CLIENT)
 {
     EarlyRelayNodeDB db;
+    db.favorite.role = favoriteRole;
     NodeDB *savedNodeDB = nodeDB;
     Router *savedRouter = router;
     const meshtastic_Config_DeviceConfig_Role savedRole = config.device.role;
@@ -1090,6 +1278,24 @@ static void test_earlyRelay_otherRolesUnchanged()
     TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT, EARLY_FAVORITE, 7, {7}, 6));
     TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER_LATE, EARLY_FAVORITE, 7, {7}, 6));
     TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER, EARLY_STRANGER, 7, {5}, 4));
+}
+
+static void test_earlyRelay_clientBaseDirectFavoriteRouterIsLate()
+{
+    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
+                                    meshtastic_Config_DeviceConfig_Role_ROUTER));
+}
+
+static void test_earlyRelay_clientBaseDirectFavoriteRouterLateIsLate()
+{
+    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
+                                    meshtastic_Config_DeviceConfig_Role_ROUTER_LATE));
+}
+
+static void test_earlyRelay_clientBaseDirectFavoriteClientBaseIsLate()
+{
+    TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
+                                    meshtastic_Config_DeviceConfig_Role_CLIENT_BASE));
 }
 
 void setUp(void)
@@ -1540,6 +1746,9 @@ void setup()
     RUN_TEST(test_earlyRelay_clientBaseDirectStrangerIsLate);
     RUN_TEST(test_earlyRelay_clientBaseLegacyNoHopStartIsLate);
     RUN_TEST(test_earlyRelay_otherRolesUnchanged);
+    RUN_TEST(test_earlyRelay_clientBaseDirectFavoriteRouterIsLate);
+    RUN_TEST(test_earlyRelay_clientBaseDirectFavoriteRouterLateIsLate);
+    RUN_TEST(test_earlyRelay_clientBaseDirectFavoriteClientBaseIsLate);
     RUN_TEST(test_lr20x0CustomLfPaBandCoversOnly500To1000MHz);
     RUN_TEST(test_lr20x0BandHopDetection);
     RUN_TEST(test_lr20x0ReconfigurePathSelection);
@@ -1577,6 +1786,9 @@ void setup()
     RUN_TEST(test_isRadioLibTimeError_separatesCodesFromDurations);
     RUN_TEST(test_clearReadIrqs_alsoDiscardsTheUnreadFrame);
     RUN_TEST(test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble);
+    RUN_TEST(test_handleReceiveInterrupt_capturedFrameWithoutHeaderCrcIsDropped);
+    RUN_TEST(test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped);
+    RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
     RUN_TEST(test_staleRxFlagAction_keepsFlagsInsideTheWindow);
     RUN_TEST(test_staleRxFlagAction_windowEndsAtExactlyOneMaxPacket);
     RUN_TEST(test_staleRxFlagAction_barePreambleIsOnlyCleared);

@@ -49,6 +49,7 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *p) override;
     virtual int32_t runOnce() override;
+    uint32_t msUntilNextSend() override;
     /** Called to get current Air Quality data
     @return true if it contains valid data
     */
@@ -64,11 +65,13 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
                                                                  meshtastic_AdminMessage *response) override;
     void i2cScanFinished(ScanI2C *i2cScanner);
 
+  protected:
+    meshtastic_MeshPacket *lastMeasurementPacket;
+
   private:
     bool firstTime = true;
     int32_t awakeAheadOfTimeMs = 0;
     int32_t startAirQualityTelemetryCycle = 0;
-    meshtastic_MeshPacket *lastMeasurementPacket;
     uint32_t sendToPhoneIntervalMs = SECONDS_IN_MINUTE * 1000; // Send to phone every minute
     // uint32_t sendToPhoneIntervalMs = 1000; // Send to phone every minute
     uint32_t lastSentToPhone = 0;

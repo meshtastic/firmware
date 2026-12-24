@@ -8,6 +8,18 @@
 // Also: a route getNextHop() decays is dropped from TrafficManagementModule's next-hop cache as well, so
 // the fallback to that cache cannot hand the same hop straight back.
 //
+// Also NextHopRouter::cancelRelayAnsweredBy() (src/mesh/NextHopRouter.cpp): an overheard ACK/reply to
+// someone else's request drops our queued relay of that request and our pending retries of it. A relay
+// cannot authenticate the reply (no pairwise key, so no Routing.ack_proof check - see AckProof.h), so the
+// contract is that a forged reply can do no more than the original's real recipient could:
+//   - it must claim to come from the node the original was addressed to. Without this, any node holding
+//     the channel key silences relays of any DM it has overheard just by naming its (from, id);
+//   - it never touches a broadcast. A broadcast with want_response draws unicast replies whose request_id
+//     names the broadcast; cancelling on one of them kills the flood one ring out;
+//   - this holds on every role. A genuine reply cancels a ROUTER's relay too - that is the long-standing
+//     airtime saving and is kept - but a third party's must not, or routers are the easiest relay to mute;
+//   - only request_id counts: reply_id is chat threading and names nothing in the TX queue.
+//
 // Time handling: the route-health helpers take `now` as a parameter so the 30-minute TTL logic is
 // pure and testable without a clock mock. getNextHop()/sinceLastSeen() use the real native clock;
 // we back-date timestamps relative to it, and the unsigned-subtraction age math is rollover-safe.
@@ -22,6 +34,7 @@
 #include "gps/RTC.h"
 #include "memory/MemAudit.h"
 #include "mesh/Default.h"
+#include "mesh/MeshPacketQueue.h"
 #include "mesh/NextHopRouter.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
@@ -70,7 +83,7 @@ class MockNodeDB : public NodeDB
     // native, so getTime()-ageSecs does not underflow for the ranges used here.
     void addNode(NodeNum num, uint8_t hopsAway, bool hasHops, uint32_t ageSecs,
                  meshtastic_Config_DeviceConfig_Role role = meshtastic_Config_DeviceConfig_Role_CLIENT, bool favorite = false,
-                 bool ignored = false, uint8_t nextHop = NO_NEXT_HOP_PREFERENCE)
+                 bool ignored = false, uint8_t nextHop = NO_NEXT_HOP_PREFERENCE, bool viaMqtt = false)
     {
         meshtastic_NodeInfoLite node = meshtastic_NodeInfoLite_init_zero;
         node.num = num;
@@ -82,6 +95,7 @@ class MockNodeDB : public NodeDB
         nodeInfoLiteSetBit(&node, NODEINFO_BITFIELD_IS_FAVORITE_MASK, favorite);
         nodeInfoLiteSetBit(&node, NODEINFO_BITFIELD_IS_IGNORED_MASK, ignored);
         nodeInfoLiteSetBit(&node, NODEINFO_BITFIELD_HAS_USER_MASK, true);
+        nodeInfoLiteSetBit(&node, NODEINFO_BITFIELD_VIA_MQTT_MASK, viaMqtt);
         testNodes.push_back(node);
         meshNodes = &testNodes;
         numMeshNodes = testNodes.size();
@@ -148,6 +162,7 @@ class NextHopRouterTestShim : public NextHopRouter
     }
 
     bool filterViaFlooding(const meshtastic_MeshPacket *p) { return FloodingRouter::shouldFilterReceived(p); }
+    void sniffViaNextHop(const meshtastic_MeshPacket *p) { NextHopRouter::sniffReceived(p, nullptr); }
     bool filterViaNextHop(const meshtastic_MeshPacket *p) { return NextHopRouter::shouldFilterReceived(p); }
 
     void clearPendingForTest()
@@ -291,6 +306,63 @@ class DupeQueueRadioInterface : public RadioInterface
     uint32_t clampCount = 0;
 };
 
+// Cancels against a real MeshPacketQueue, the way RadioLibInterface does, so the addressed-to filter
+// under test is the production one.
+class QueueRadioInterface : public RadioInterface
+{
+  public:
+    ~QueueRadioInterface() override
+    {
+        while (meshtastic_MeshPacket *p = txQueue.dequeue())
+            packetPool.release(p);
+    }
+
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+
+    bool cancelSending(NodeNum from, PacketId id) override
+    {
+        cancelCalls++;
+        return release(txQueue.remove(from, id));
+    }
+
+    bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override
+    {
+        cancelCalls++;
+        return release(txQueue.remove(from, id, true, true, 0, to));
+    }
+
+    bool findInTxQueue(NodeNum from, PacketId id) override { return txQueue.find(from, id); }
+
+    uint32_t getPacketTime(uint32_t totalPacketLen, bool received = false) override
+    {
+        (void)totalPacketLen;
+        (void)received;
+        return 0;
+    }
+
+    void queueForTest(const meshtastic_MeshPacket &p)
+    {
+        auto *copy = packetPool.allocCopy(p);
+        TEST_ASSERT_NOT_NULL(copy);
+        TEST_ASSERT_TRUE(txQueue.enqueue(copy));
+    }
+
+    MeshPacketQueue txQueue{4};
+    uint32_t cancelCalls = 0;
+
+  private:
+    static bool release(meshtastic_MeshPacket *p)
+    {
+        if (p)
+            packetPool.release(p);
+        return p != nullptr;
+    }
+};
+
 class ReliableRouterTestShim : public ReliableRouter
 {
   public:
@@ -390,6 +462,14 @@ static DupeQueueRadioInterface *installDupeQueueIface()
     nextHopRadio = nullptr;
     shim->addInterface(std::unique_ptr<RadioInterface>(mock));
     return mock;
+}
+
+static QueueRadioInterface *installQueueIface()
+{
+    QueueRadioInterface *radio = new QueueRadioInterface();
+    nextHopRadio = nullptr; // addInterface destroys the suite's capture interface, as in installMockIface()
+    shim->addInterface(std::unique_ptr<RadioInterface>(radio));
+    return radio;
 }
 
 static constexpr uint32_t TTL = NextHopRouter::ROUTE_TTL_MSEC;
@@ -902,13 +982,23 @@ void test_hoplimit_preserve_favorite_router_of_unknown_distance(void)
 // ===========================================================================
 // Group 4b - CLIENT_BASE duplicate handling for favorited direct neighbors (M4)
 //
-// A CLIENT_BASE exists to serve weaker nodes that often hear only the base. When the base hears
-// an outdoor node relay a broadcast first, it used to cancel its own relay, and a favorited
-// neighbor that cannot hear that outdoor node never got the packet. perhapsCancelDupe() must now
-// move the relay to the late window instead, and cancel only when the duplicate was relayed by
-// the favorite itself, resolved unambiguously from its last byte. Regressions guarded: favorites
-// silently starved of channel traffic again (fill-in lost), or every broadcast relayed even when
-// the favorite already has it (cancel lost), or the behavior leaking into other roles or DMs.
+// FloodingRouter::perhapsCancelDupe() and FloodingRouter::favoriteMayHaveMissedBroadcast() in
+// src/mesh/FloodingRouter.cpp: a CLIENT_BASE serves weaker non-infrastructure favorites that may
+// only hear the base. When the base hears another node relay a broadcast first, it moves its
+// queued relay to the late window until every direct RF client favorite has unambiguously relayed
+// on either the current duplicate or an earlier duplicate recorded in PacketHistory.
+//
+// Excluded from fill-in: ROUTER, ROUTER_LATE, and CLIENT_BASE favorites (commonly favorited at
+// hops_away == 0 for Zero-Cost Hops), via_mqtt favorites (MQTT preserves hop_limit == hop_start
+// and would otherwise masquerade as direct RF neighbors), and hops_away != 0 favorites. Our own
+// relay byte recorded by PacketHistory must never satisfy a favorite that shares the same last
+// byte, because resolveLastByte() skips self.
+//
+// Regressions guarded: favorites starved of channel traffic (fill-in lost), Zero-Cost-Hops
+// infrastructure favorites turning CLIENT_BASE into a full-time ROUTER_LATE on every broadcast,
+// MQTT-only nodes triggering RF fill-in, multi-favorite broadcasts never canceling after all
+// favorites relay across consecutive duplicates, a self/favorite last-byte collision falsely
+// canceling via our own PacketHistory entry, or fill-in leaking into other roles or DMs.
 // ===========================================================================
 
 static constexpr NodeNum kFavoriteNeighbor = 0x000033CC; // last byte 0xCC
@@ -994,9 +1084,9 @@ void test_clientBase_ambiguous_favorite_byte_fills_in(void)
 
 void test_clientBase_distant_favorite_keeps_cancel(void)
 {
-    // Favorited routers far away (e.g. for hop preservation) are not served by our fill-in.
+    // A client favorite two hops away is not a direct neighbor served by our fill-in.
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kFavoriteNeighbor, 2, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(kFavoriteNeighbor, 2, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
     DupeQueueRadioInterface *radio = installDupeQueueIface();
 
     meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
@@ -1004,6 +1094,137 @@ void test_clientBase_distant_favorite_keeps_cancel(void)
 
     TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
     TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_direct_favorite_router_keeps_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_direct_favorite_router_late_keeps_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_direct_favorite_client_base_keeps_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_two_direct_favorite_routers_keep_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(kSecondFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+void test_clientBase_mqtt_direct_favorite_keeps_cancel(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true,
+                        /*ignored=*/false, NO_NEXT_HOP_PREFERENCE, /*viaMqtt=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
+static void expectCancelOnSecondFavoriteSequentialDupe(NodeNum firstAdded, NodeNum secondAdded)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(firstAdded, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    mockNodeDB->addNode(secondAdded, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    // Fresh PacketId because shim's PacketHistory persists across tests in this suite.
+    meshtastic_MeshPacket orig = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    orig.id = nextBehaviorPacketId++;
+    orig.relay_node = 0x22;
+    orig.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+
+    TEST_ASSERT_FALSE(shim->filterViaFlooding(&orig));
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&orig));
+
+    meshtastic_MeshPacket dupe1 = orig;
+    dupe1.relay_node = 0xCC;
+    dupe1.hop_limit = orig.hop_limit - 1;
+    TEST_ASSERT_TRUE(shim->filterViaFlooding(&dupe1));
+    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
+
+    meshtastic_MeshPacket dupe2 = orig;
+    dupe2.relay_node = 0xDD;
+    dupe2.hop_limit = orig.hop_limit - 1;
+    TEST_ASSERT_TRUE(shim->filterViaFlooding(&dupe2));
+    TEST_ASSERT_EQUAL_UINT32(1, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
+}
+
+void test_clientBase_two_favorites_sequential_dupes_cancel_on_second(void)
+{
+    expectCancelOnSecondFavoriteSequentialDupe(kFavoriteNeighbor, kSecondFavoriteNeighbor);
+}
+
+void test_clientBase_two_favorites_sequential_dupes_cancel_on_second_reversed(void)
+{
+    expectCancelOnSecondFavoriteSequentialDupe(kSecondFavoriteNeighbor, kFavoriteNeighbor);
+}
+
+void test_clientBase_self_byte_collision_does_not_cancel_from_own_history(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    // Shares last byte 0x11 with kLocalNode (0x11111111).
+    mockNodeDB->addNode(0x00003311, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket orig = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    orig.id = nextBehaviorPacketId++;
+    orig.relay_node = 0x22;
+    orig.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+
+    TEST_ASSERT_FALSE(shim->filterViaFlooding(&orig));
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&orig));
+
+    meshtastic_MeshPacket dupe = orig;
+    dupe.relay_node = kOutdoorRelay;
+    dupe.hop_limit = orig.hop_limit - 1;
+    TEST_ASSERT_TRUE(shim->filterViaFlooding(&dupe));
+    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->clampCount);
 }
 
 void test_clientBase_self_favorite_keeps_cancel(void)
@@ -1442,6 +1663,141 @@ void test_send_rejects_payload_larger_than_radio_buffer(void)
     TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "the fitting packet must reach the radio");
 }
 
+// ===========================================================================
+// Overheard ACK/reply cancels our relay - only as far as a genuine reply could
+// ===========================================================================
+
+static constexpr NodeNum kResponder = 0x33333333;
+static constexpr NodeNum kBystander = 0x44444444;
+
+// A request from kRemoteNode that we are relaying.
+static meshtastic_MeshPacket makeRelayedRequest(NodeNum to)
+{
+    auto request = makeBehaviorPacket(meshtastic_PortNum_NODEINFO_APP, kRemoteNode, to, 0);
+    request.decoded.want_response = true;
+    return request;
+}
+
+// An answer to kRemoteNode's request, as we overhear it. hop_limit 0 keeps it out of our own relay path.
+static meshtastic_MeshPacket makeOverheardReply(const meshtastic_MeshPacket &request, NodeNum from)
+{
+    auto reply = makeBehaviorPacket(meshtastic_PortNum_NODEINFO_APP, from, kRemoteNode, 0);
+    reply.hop_limit = 0;
+    reply.decoded.request_id = request.id;
+    return reply;
+}
+
+void test_overheardReply_fromRecipient_cancelsQueuedRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_FALSE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id), "an answered DM must not still be relayed");
+}
+
+// The reported case: a reply naming the DM's (from, id) but sent by a node the DM was not addressed to.
+void test_overheardReply_fromThirdParty_keepsQueuedRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "a reply from a node the DM was not addressed to must not cancel its relay");
+}
+
+void test_overheardReply_keepsQueuedBroadcastRelay(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(NODENUM_BROADCAST);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "one node's reply must not stop a broadcast request flooding on");
+}
+
+void test_overheardReply_onRouter_fromRecipient_cancelsQueuedRelay(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_FALSE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                              "a ROUTER must still drop the relay of a DM its recipient has answered");
+}
+
+void test_overheardReply_onRouter_fromThirdParty_keepsQueuedRelay(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_TRUE_MESSAGE(radio->findInTxQueue(kRemoteNode, request.id),
+                             "a reply from a node the DM was not addressed to must not cancel a ROUTER's relay");
+}
+
+void test_overheardReply_fromRecipient_stopsPendingRetries(void)
+{
+    installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    shim->trackForTest(request, NextHopRouter::NUM_INTERMEDIATE_RETX);
+    auto reply = makeOverheardReply(request, kResponder);
+
+    shim->sniffViaNextHop(&reply);
+
+    TEST_ASSERT_NULL(shim->pendingPacketForTest(kRemoteNode, request.id));
+}
+
+void test_overheardReply_fromThirdParty_keepsPendingRetries(void)
+{
+    installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    shim->trackForTest(request, NextHopRouter::NUM_INTERMEDIATE_RETX);
+    auto forged = makeOverheardReply(request, kBystander);
+
+    shim->sniffViaNextHop(&forged);
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(shim->pendingPacketForTest(kRemoteNode, request.id),
+                                 "a reply from a node the DM was not addressed to must not stop its retries");
+    shim->clearPendingForTest();
+}
+
+// A chat reply/tapback carries reply_id with request_id 0. The old code turned that into a cancel of
+// (to, 0), which names nothing; the radio must not be asked at all.
+void test_overheardChatReply_cancelsNothing(void)
+{
+    QueueRadioInterface *radio = installQueueIface();
+    auto request = makeRelayedRequest(kResponder);
+    radio->queueForTest(request);
+    auto chatReply = makeOverheardReply(request, kResponder);
+    chatReply.decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    chatReply.decoded.request_id = 0;
+    chatReply.decoded.reply_id = request.id;
+
+    shim->sniffViaNextHop(&chatReply);
+
+    TEST_ASSERT_EQUAL_UINT32(0, radio->cancelCalls);
+    TEST_ASSERT_TRUE(radio->findInTxQueue(kRemoteNode, request.id));
+}
+
 #if USERPREFS_EVENT_MODE
 void test_event_mode_hop_behavior(void)
 {
@@ -1654,6 +2010,16 @@ void setup()
     RUN_TEST(test_rebroadcast_declined_send_does_not_cache_portnum);
     RUN_TEST(test_rebroadcast_accepted_send_caches_portnum);
     RUN_TEST(test_send_rejects_payload_larger_than_radio_buffer);
+
+    printf("\n=== overheard ACK/reply cancels relay ===\n");
+    RUN_TEST(test_overheardReply_fromRecipient_cancelsQueuedRelay);
+    RUN_TEST(test_overheardReply_fromThirdParty_keepsQueuedRelay);
+    RUN_TEST(test_overheardReply_keepsQueuedBroadcastRelay);
+    RUN_TEST(test_overheardReply_onRouter_fromRecipient_cancelsQueuedRelay);
+    RUN_TEST(test_overheardReply_onRouter_fromThirdParty_keepsQueuedRelay);
+    RUN_TEST(test_overheardReply_fromRecipient_stopsPendingRetries);
+    RUN_TEST(test_overheardReply_fromThirdParty_keepsPendingRetries);
+    RUN_TEST(test_overheardChatReply_cancelsNothing);
 #if USERPREFS_EVENT_MODE
     RUN_TEST(test_event_mode_hop_behavior);
 #endif
@@ -1672,6 +2038,14 @@ void setup()
     RUN_TEST(test_clientBase_one_of_two_favorites_relayed_fills_in_reversed);
     RUN_TEST(test_clientBase_ambiguous_favorite_byte_fills_in);
     RUN_TEST(test_clientBase_distant_favorite_keeps_cancel);
+    RUN_TEST(test_clientBase_direct_favorite_router_keeps_cancel);
+    RUN_TEST(test_clientBase_direct_favorite_router_late_keeps_cancel);
+    RUN_TEST(test_clientBase_direct_favorite_client_base_keeps_cancel);
+    RUN_TEST(test_clientBase_two_direct_favorite_routers_keep_cancel);
+    RUN_TEST(test_clientBase_mqtt_direct_favorite_keeps_cancel);
+    RUN_TEST(test_clientBase_two_favorites_sequential_dupes_cancel_on_second);
+    RUN_TEST(test_clientBase_two_favorites_sequential_dupes_cancel_on_second_reversed);
+    RUN_TEST(test_clientBase_self_byte_collision_does_not_cancel_from_own_history);
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
