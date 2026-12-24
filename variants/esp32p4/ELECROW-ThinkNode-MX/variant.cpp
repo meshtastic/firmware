@@ -1,9 +1,7 @@
 #include "variant.h"
 #include "Arduino.h"
-#include "Wire.h"
-#include <esp32-hal-periman.h>
 
-void initVariant(void)
+void earlyInitVariant(void)
 {
     // initialize display
     pinMode(PIN_LCD_GPIO_BLIGHT, OUTPUT);

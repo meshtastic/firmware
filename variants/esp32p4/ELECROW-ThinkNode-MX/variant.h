@@ -19,9 +19,13 @@
 // NS4168 amp
 #define AUDIO_POWER_ENABLE LOW
 #define AUDIO_POWER_DISABLE HIGH
-#define AUDIO_AMP_CTRL 42
 #define AUDIO_AMP_ENABLE(on) digitalWrite(AUDIO_AMP_CTRL, (on) ? AUDIO_POWER_ENABLE : AUDIO_POWER_DISABLE)
 #define AUDIO_AMP_SETTLE_MS 0
+#if defined(ELECROW_MX_V04)
+#define AUDIO_AMP_CTRL 42
+#else
+#define AUDIO_AMP_CTRL 20
+#endif
 
 #define PIN_TOUCH_POWER (4)               // Power enable for touch panel
 #define TOUCH_POWER_ON_LEVEL LOW          // Touch panel power active level, 0: enable, 1: disable
@@ -36,11 +40,20 @@
 // PCF8563 RTC Module
 // #define PCF8563_RTC 0x51
 
-// #define GPS_DEFAULT_NOT_PRESENT 1
-#define PIN_GPS_EN 3
+#define GPS_BAUDRATE 115200
+#define PIN_GPS_EN 52
 #define GPS_EN_ACTIVE HIGH
+#define PIN_GPS_RESET 49
+#define GPS_RESET_MODE HIGH // Q5 inverts: GPIO high pulls RESET_N low
+#if defined(ELECROW_MX_V04)
 #define GPS_RX_PIN 53
 #define GPS_TX_PIN 54
+// TODO
+#else
+#define GPS_RX_PIN 54
+#define GPS_TX_PIN 53
+#define PIN_GPS_PPS 42
+#endif
 
 #define LORA_SCK 33
 #define LORA_MOSI 48
@@ -61,7 +74,7 @@
 #define LR1110_SPI_MISO_PIN LORA_MISO
 #define LR11X0_DIO3_TCXO_VOLTAGE 3.3F
 
-#define BATTERY_PIN 20
+#define BATTERY_PIN 51 // must match ADC_CHANNEL below, which selects the input actually read
 #define BATTERY_IMMUTABLE
 #define ADC_MULTIPLIER 1.4F
 #define BAT_MEASURE_ADC_UNIT ADC_UNIT_2
