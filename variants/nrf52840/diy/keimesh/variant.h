@@ -100,7 +100,7 @@ P1.06 reaches the keypad's CH32V003 SWIO through JP1 and is left untouched.
 #define LORA_MISO PIN_SPI_MISO
 #define LORA_MOSI PIN_SPI_MOSI
 #define LORA_SCK PIN_SPI_SCK
-#define LORA_CS (32 + 13)  // P1.13
+#define LORA_CS (32 + 13) // P1.13
 #define LORA_DIO0 RADIOLIB_NC
 #define LORA_DIO1 (0 + 10) // P0.10
 #define LORA_RESET (0 + 9) // P0.09
