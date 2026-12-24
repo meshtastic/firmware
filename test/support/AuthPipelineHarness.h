@@ -132,6 +132,10 @@ class AuthPipelineRadio : public RadioInterface
     {
         sendCalls++;
         sent.push_back(*p);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+        PacketContext context;
+        lastSentPath = packetPool.readPacketContext(p, context) ? context.path : PathRef{};
+#endif
         packetPool.release(p);
         return failSend ? ERRNO_DISABLED : ERRNO_OK;
     }
@@ -223,9 +227,15 @@ class AuthPipelineRadio : public RadioInterface
         failSend = false;
         sent.clear();
         txQueue.clear();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+        lastSentPath = PathRef{};
+#endif
     }
 
     bool failSend = false;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    PathRef lastSentPath; ///< Path the last frame was bound to
+#endif
     uint32_t sendCalls = 0;
     uint32_t cancelCalls = 0;
     uint32_t findCalls = 0;

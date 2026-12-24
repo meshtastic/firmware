@@ -93,12 +93,15 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p,
         uint8_t dropThreshold = p->hop_limit; // remove queued packets that have fewer hops remaining
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
         const PathRef path = radioPathOfPacket(p);
-        const bool removed = path.valid() ? iface->removePendingTXPacketOnPath(getFrom(p), p->id, dropThreshold, path)
-                                          : iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold);
+        bool relayIt = path.valid() ? iface->removePendingTXPacketOnPath(getFrom(p), p->id, dropThreshold, path)
+                                    : iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold);
+        // Each path relays for itself: one still queued on another path stays, and this copy is relayed on its own.
+        if (!relayIt && path.valid())
+            relayIt = findInTxQueue(getFrom(p), p->id) && !findInTxQueueOnPath(getFrom(p), p->id, path);
 #else
-        const bool removed = iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold);
+        const bool relayIt = iface->removePendingTXPacket(getFrom(p), p->id, dropThreshold);
 #endif
-        if (removed) {
+        if (relayIt) {
             LOG_DEBUG("Processing upgraded packet 0x%08x for rebroadcast with hop limit %d (dropping queued < %d)", p->id,
                       p->hop_limit, dropThreshold);
 
@@ -113,7 +116,7 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p,
         }
     }
 
-    // A declined upgrade (other path, unknown capture, no matching queued copy) is still a remembered
+    // A declined upgrade (unknown capture, no matching queued copy) is still a remembered
     // duplicate. Returning false lets shouldFilterReceived's seenRecently branch consume it as a dupe.
     return false;
 }

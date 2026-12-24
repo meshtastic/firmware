@@ -569,8 +569,8 @@ void test_upgraded_copy_same_path_replaces_queued_relay(void)
     TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the upgraded copy is relayed");
 }
 
-// A higher-hop duplicate heard on another path must leave the relay queued on path A alone.
-void test_upgraded_copy_other_path_keeps_queued_relay(void)
+// A higher-hop duplicate heard on another path is relayed there, and leaves the relay queued on path A alone.
+void test_upgraded_copy_other_path_relays_there_and_keeps_queued_relay(void)
 {
     config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
     PathRef pathA, pathB;
@@ -585,9 +585,27 @@ void test_upgraded_copy_other_path_keeps_queued_relay(void)
     TEST_ASSERT_TRUE_MESSAGE(pipelineRadio->txQueueHoldsOnPath(REMOTE_NODE, upgraded.id, pathA),
                              "an upgraded copy on another path must not remove the queued relay");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->removeCalls, "other path still uses path-scoped removal");
-    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "the other-path copy must not replace the queued relay");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the declined upgrade must not be delivered as new traffic");
-    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the declined upgrade must not reach the phone as a second delivery");
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sendCalls, "the other-path copy is relayed as well");
+    TEST_ASSERT_TRUE_MESSAGE(pipelineRadio->lastSentPath == pathB, "on the path it was heard on");
+    TEST_ASSERT_EQUAL_MESSAGE(upgraded.hop_limit - 1, pipelineRadio->lastSent()->hop_limit, "with its own hops, less one");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the second copy must not be delivered as new traffic");
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "the second copy must not reach the phone as a second delivery");
+}
+
+// With no relay waiting on any path, a higher-hop copy on another path is an ordinary duplicate, as on one path.
+void test_upgraded_copy_other_path_without_queued_relay_is_dupe(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    PathRef pathA, pathB;
+    configureUpgradePathFixture(pathA, pathB);
+    const meshtastic_MeshPacket upgraded = makeUpgradePacket(REMOTE_NODE, 0xADAF0008, 3);
+    meshtastic_MeshPacket lower = upgraded;
+    lower.hop_limit = 2;
+    pipelineRouter->remember(&lower);
+
+    runPipelineIngressWithRx(upgraded, knownRx(pathB));
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRadio->sendCalls, "nothing queued, so the copy is not relayed");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineModule->calls, "the duplicate must not reach modules");
 }
 
 // An unknown physical capture cannot prove which path was heard, so it must not remove a path-bound relay.
@@ -866,7 +884,8 @@ void setup()
     RUN_TEST(test_sidebandPrivateChannel_broadcastReachesModulesAndIsRepeated);
     RUN_TEST(test_sidebandNoChannel_nonPkiReplyDropsCleanly);
     RUN_TEST(test_upgraded_copy_same_path_replaces_queued_relay);
-    RUN_TEST(test_upgraded_copy_other_path_keeps_queued_relay);
+    RUN_TEST(test_upgraded_copy_other_path_relays_there_and_keeps_queued_relay);
+    RUN_TEST(test_upgraded_copy_other_path_without_queued_relay_is_dupe);
     RUN_TEST(test_upgraded_copy_unknown_path_keeps_queued_relay);
 #endif
     const int result = UNITY_END();
