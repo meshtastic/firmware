@@ -227,6 +227,10 @@ class CaptureRadioInterface : public RadioInterface
   public:
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
+        if (failAll) { // mirror RadioLibInterface queue-full: release and report the failure
+            packetPool.release(p);
+            return ERRNO_UNKNOWN;
+        }
         sentPackets.push_back(*p);
         packetPool.release(p);
         return ERRNO_OK;
@@ -258,7 +262,7 @@ class CaptureRadioInterface : public RadioInterface
     {
         (void)totalPacketLen;
         (void)received;
-        return 0;
+        return packetTimeMsec;
     }
 
     void reset()
@@ -266,11 +270,15 @@ class CaptureRadioInterface : public RadioInterface
         sentPackets.clear();
         cancelCount = 0;
         clampCount = 0;
+        failAll = false;
+        packetTimeMsec = 0;
     }
 
     std::vector<meshtastic_MeshPacket> sentPackets;
     uint32_t cancelCount = 0;
     uint32_t clampCount = 0;
+    bool failAll = false;
+    uint32_t packetTimeMsec = 0;
 };
 
 // Records what perhapsCancelDupe() asks of the radio queue: drop the queued relay, or move it late.
@@ -381,6 +389,20 @@ class ReliableRouterTestShim : public ReliableRouter
         PendingPacket *record = findPendingPacket(from, id);
         TEST_ASSERT_NOT_NULL(record);
         record->nextTxMsec = 0;
+    }
+
+    void setNextTxForTest(NodeNum from, PacketId id, uint32_t nextTxMsec)
+    {
+        PendingPacket *record = findPendingPacket(from, id);
+        TEST_ASSERT_NOT_NULL(record);
+        record->nextTxMsec = nextTxMsec;
+    }
+
+    uint32_t nextTxForTest(NodeNum from, PacketId id)
+    {
+        PendingPacket *record = findPendingPacket(from, id);
+        TEST_ASSERT_NOT_NULL(record);
+        return record->nextTxMsec;
     }
 
     int32_t runDueRetries() { return doRetransmissions(); }
@@ -1267,6 +1289,93 @@ void test_implicit_ack_ignores_foreign_pkt(void)
     reliableShim->clearPendingForTest();
 }
 
+// CodeRabbit on PR #12780: a NO_CHANNEL/PKI refusal is originated here with want_ack clear, so
+// sendWithNextHop() tracks a directed-retry copy before the radio admits the first send. When
+// admission fails (queue full, duty cycle), sendAckNak() reports failure and the undecodable
+// dedup slot stays unrecorded - but the retry copy used to stay pending, so the refusal still
+// went out later and every retransmitted frame minted another copy. A failed first send of a
+// packet we originated must leave no pending retry behind.
+static void addDirectedRouteToRemote()
+{
+    mockNodeDB->addNode(kRemoteNode, 2, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, false, false, 0xAB);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60); // the unique direct neighbor behind byte 0xAB
+}
+
+void test_failed_originated_answer_leaves_no_pending_retry(void)
+{
+    addDirectedRouteToRemote();
+    nextHopRadio->failAll = true;
+
+    auto answer = makeBehaviorPacket(meshtastic_PortNum_ROUTING_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/false);
+    auto *allocated = packetPool.allocCopy(answer);
+    TEST_ASSERT_NOT_NULL(allocated);
+    ErrorCode result = shim->send(allocated);
+
+    TEST_ASSERT_NOT_EQUAL_INT(ERRNO_OK, result);
+    TEST_ASSERT_NULL_MESSAGE(shim->pendingPacketForTest(kLocalNode, answer.id),
+                             "a refused first send must not leave a deferred retry copy");
+}
+
+void test_accepted_originated_answer_keeps_directed_retry(void)
+{
+    addDirectedRouteToRemote();
+
+    auto answer = makeBehaviorPacket(meshtastic_PortNum_ROUTING_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/false);
+    auto *allocated = packetPool.allocCopy(answer);
+    TEST_ASSERT_NOT_NULL(allocated);
+    ErrorCode result = shim->send(allocated);
+
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, result);
+    TEST_ASSERT_NOT_NULL_MESSAGE(shim->pendingPacketForTest(kLocalNode, answer.id),
+                                 "an admitted directed answer keeps its retry copy");
+    shim->clearPendingForTest();
+}
+
+// The relay case keeps the old resilience on purpose: nobody here gets a failure report for a
+// relayed packet, so its pending retry is the only second chance it has.
+void test_failed_relay_keeps_pending_retry(void)
+{
+    addDirectedRouteToRemote();
+    nextHopRadio->failAll = true;
+
+    auto relay = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, 0x33333333, kRemoteNode, 1, /*wantAck=*/false);
+    auto *allocated = packetPool.allocCopy(relay);
+    TEST_ASSERT_NOT_NULL(allocated);
+    ErrorCode result = shim->send(allocated);
+
+    TEST_ASSERT_NOT_EQUAL_INT(ERRNO_OK, result);
+    TEST_ASSERT_NOT_NULL_MESSAGE(shim->pendingPacketForTest(0x33333333, relay.id),
+                                 "a relayed packet keeps its pending retry after a failed first send");
+    shim->clearPendingForTest();
+}
+
+// CodeRabbit on PR #12780: ReliableRouter::send() pushed every other pending retry deadline out
+// by this packet's airtime before knowing whether the radio would take it, and never undid the
+// push on rejection - so refused answers (and any other failed send) postponed unrelated
+// retransmissions without using any airtime. Only an admitted send may move the deadlines.
+void test_failed_send_does_not_postpone_pending_retries(void)
+{
+    auto original = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    reliableShim->setNextTxForTest(kLocalNode, original.id, 100000);
+
+    reliableRadio->packetTimeMsec = 5000;
+    reliableRadio->failAll = true;
+    ErrorCode refused =
+        reliableShim->send(allocBehaviorPacket(meshtastic_PortNum_ROUTING_APP, kRemoteNode, 1, /*wantAck=*/false));
+    TEST_ASSERT_NOT_EQUAL_INT(ERRNO_OK, refused);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(100000, reliableShim->nextTxForTest(kLocalNode, original.id),
+                                     "a send the radio refused must not postpone pending retries");
+
+    reliableRadio->failAll = false;
+    ErrorCode admitted =
+        reliableShim->send(allocBehaviorPacket(meshtastic_PortNum_ROUTING_APP, kRemoteNode, 1, /*wantAck=*/false));
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, admitted);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(105000, reliableShim->nextTxForTest(kLocalNode, original.id),
+                                     "an admitted send still accounts for its airtime");
+    reliableShim->clearPendingForTest();
+}
+
 void test_pending_does_not_cancel_radio_queue_before_first_retry(void)
 {
     MockRadioInterface *mockIface = installMockIface();
@@ -1853,6 +1962,10 @@ void setup()
     printf("\n=== pending retransmission bookkeeping ===\n");
     RUN_TEST(test_implicit_ack_for_opaque_own_packet);
     RUN_TEST(test_implicit_ack_ignores_foreign_pkt);
+    RUN_TEST(test_failed_originated_answer_leaves_no_pending_retry);
+    RUN_TEST(test_accepted_originated_answer_keeps_directed_retry);
+    RUN_TEST(test_failed_relay_keeps_pending_retry);
+    RUN_TEST(test_failed_send_does_not_postpone_pending_retries);
     RUN_TEST(test_pending_does_not_cancel_radio_queue_before_first_retry);
     RUN_TEST(test_pending_cancels_radio_queue_after_first_retry_for_any_budget);
     RUN_TEST(test_directed_hop_tracks_three_total_attempts);
