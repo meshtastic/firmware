@@ -70,6 +70,7 @@ void test_respects_a_one_pixel_box(void)
     LabelBox out;
     TEST_ASSERT_TRUE(placeLabel(95, 100, kR, kW, kH, kScreen, taken, out));
     TEST_ASSERT_FALSE(graphics::boxesOverlap(out, taken[0]));
+    TEST_ASSERT_TRUE(out.x1 <= 100 || out.x0 >= 101 || out.y1 <= 100 || out.y0 >= 101);
 }
 
 void setup()
