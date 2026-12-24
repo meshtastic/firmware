@@ -3517,7 +3517,10 @@ static void test_reloadConfig_commitsCanonicalSettingsAndReconfiguresOnce()
 
     TEST_ASSERT_EQUAL_UINT16_MESSAGE(250, config.lora.bandwidth, "commit must persist the canonical bandwidth");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, config.lora.channel_num, "commit must drop the out-of-range pin");
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // With the feature off the real driver writes it back as it applies the settings, which CountingRadio doesn't do
     TEST_ASSERT_EQUAL_INT8_MESSAGE(27, config.lora.tx_power, "commit must persist the canonical power clamp");
+#endif
     TEST_ASSERT_EQUAL_INT(1, radio->reconfigures);
     TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_EU_868, config.lora.region);
 }

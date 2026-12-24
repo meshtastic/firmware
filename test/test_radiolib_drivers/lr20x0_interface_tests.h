@@ -434,6 +434,54 @@ static void test_lr20x0_interface_single_path_boot_and_commit_skip_side_detector
     portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
 }
 
+// A chip that is there but refuses RX at boot is still our radio: maintenance arms it later. Failing init() would leave
+// the node without a radio until the next reboot.
+static void test_lr20x0_interface_keeps_the_radio_when_rx_cannot_be_armed_at_boot()
+{
+    auto &iface = lr20x0Interface(freshHal());
+    configureSinglePathEu868();
+    const bool savedTcxoOptional = portduino_config.tcxo_optional;
+    const int savedDio3Voltage = portduino_config.dio3_tcxo_voltage;
+    portduino_config.tcxo_optional = false;
+    portduino_config.dio3_tcxo_voltage = 0;
+    const auto scriptBoot = [](RecordingHal &hal) {
+        hal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x00, 0x01, 0x18}, 1);
+        hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, 0x00, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+        lr2021ScriptNoPendingIrq(hal);
+    };
+
+    // A good boot, then one more RX arm, tells how many of the boot's packet parameter writes come before its RX arm
+    RecordingHal &goodHal = freshHal();
+    scriptBoot(goodHal);
+    TEST_ASSERT_TRUE(iface.init());
+    const size_t bootWrites = goodHal.count(op16(RADIOLIB_LR2021_CMD_SET_LORA_PACKET_PARAMS));
+    iface.startReceive();
+    const size_t armWrites = goodHal.count(op16(RADIOLIB_LR2021_CMD_SET_LORA_PACKET_PARAMS)) - bootWrites;
+    TEST_ASSERT_GREATER_THAN_size_t(0, armWrites);
+    TEST_ASSERT_GREATER_THAN_size_t(armWrites, bootWrites);
+
+    static size_t writesLeft;
+    writesLeft = bootWrites - armWrites;
+    RecordingHal &badHal = freshHal();
+    scriptBoot(badHal);
+    badHal.rejectUnless(
+        op16(RADIOLIB_LR2021_CMD_SET_LORA_PACKET_PARAMS),
+        [](const std::vector<uint8_t> &) { return writesLeft > 0 && writesLeft--; }, RADIOLIB_LRXXXX_STAT_1_CMD_FAIL);
+    const bool kept = iface.init();
+    const bool offline = iface.rxOfflineNow();
+
+    RecordingHal &laterHal = freshHal(); // the chip accepts commands again
+    scriptBoot(laterHal);
+    iface.startReceive();
+    const bool receivingLater = iface.receiving() && !iface.rxOfflineNow();
+    portduino_config.tcxo_optional = savedTcxoOptional;
+    portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
+
+    TEST_ASSERT_TRUE_MESSAGE(offline, "RX was refused");
+    TEST_ASSERT_TRUE_MESSAGE(kept, "the radio must still be used");
+    TEST_ASSERT_TRUE_MESSAGE(receivingLater, "RX must come back when the chip accepts it");
+}
+
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
 // A rejected RX-arm command must not be reported as a successful listen-set reconfigure.
 static void test_lr20x0_interface_reports_rejected_rx_arm()
@@ -1188,6 +1236,7 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_interface_boots_with_saved_beacon_target);
 #endif
     RUN_TEST(test_lr20x0_interface_single_path_boot_and_commit_skip_side_detector_commands);
+    RUN_TEST(test_lr20x0_interface_keeps_the_radio_when_rx_cannot_be_armed_at_boot);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr20x0_interface_reports_rejected_rx_arm);
 #endif
