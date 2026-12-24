@@ -1803,8 +1803,8 @@ void menuHandler::environmentTelemetrySourceMenu()
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
         }
 
-        if (EnvironmentTelemetryModule::getDisplaySource() != previousSource) {
-            saveUIConfig();
+        if (EnvironmentTelemetryModule::getDisplaySource() != previousSource && !saveUIConfig()) {
+            EnvironmentTelemetryModule::setDisplaySource(previousSource);
         }
         screen->runNow();
     };
@@ -3806,9 +3806,9 @@ void menuHandler::toggleNodeMuted(uint32_t nodeNum)
     nodeDB->saveToDisk();
 }
 
-void menuHandler::saveUIConfig()
+bool menuHandler::saveUIConfig()
 {
-    nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
+    return nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
 }
 
 } // namespace graphics
