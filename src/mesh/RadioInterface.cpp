@@ -861,10 +861,11 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     uint32_t packetAirtime = getPacketTime(numbytes + sizeof(PacketHeader));
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
     // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
-    float channelUtil = airTime->channelUtilizationPercent();
-    uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range (in this case, the end of the third bracket out of the five brackets).  4*CWmax to get same 16 range.
-    return 2 * packetAirtime + ((CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec + PROCESSING_TIME_MSEC;
+    //float channelUtil = airTime->channelUtilizationPercent();
+    //uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
+    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range.
+    //Delay for retransmission of own messages longer for future changes.
+    return 2 * packetAirtime + (CWmax * 0.5 + ROUTER_BRACKET + REBROADCAST_BRACKET + 10 + CWmax) * slotTimeMsec + PROCESSING_TIME_MSEC;
 }
 
 /** The delay to use when we want to send something */
@@ -898,7 +899,7 @@ uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
     uint8_t CWsize = getCWsize(snr);
     // offset the maximum delay for routers: (4 * CWmax * slotTimeMsec)
-    return (4 * CWmax + (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0)) * slotTimeMsec;
+    return (ROUTER_BRACKET + CWsize + REBROADCAST_BRACKET) * slotTimeMsec;
     // Worst weight changed with change to rebroadcast delay slot
 }
 
@@ -943,9 +944,8 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
         LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = ((ROUTER_BRACKET) + random(CWsize * RebroadcastBracket, (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0))) * slotTimeMsec;
-        //Reduces collision by having ranges with at least 32 rebroadcast slots.  Keeps crowded early slots less crowded by moving closer nodes to later slots.
-        //Gives better priority to further nodes by keeping them in a seperate brackets.
+        delay = (ROUTER_BRACKET + random(CWsize , CWsize + REBROADCAST_BRACKET)) * slotTimeMsec;
+        //40 time slots bracket that can shift 90 ways based on dB
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 
