@@ -40,3 +40,11 @@ void earlyInitVariant(void)
     pinMode(AUDIO_AMP_CTRL, OUTPUT);
     digitalWrite(AUDIO_AMP_CTRL, AUDIO_POWER_DISABLE);
 }
+
+void variant_shutdown()
+{
+#ifdef PIN_GPS_EN
+    pinMode(PIN_GPS_EN, OUTPUT);
+    digitalWrite(PIN_GPS_EN, !GPS_EN_ACTIVE);
+#endif
+}
