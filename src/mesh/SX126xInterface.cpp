@@ -312,9 +312,10 @@ int16_t SX126xInterface::programModemParams()
     err = lora.setOutputPower(power);
 #endif
     if (err != RADIOLIB_ERR_NONE) {
-        LOG_ERROR("SX126X setOutputPower %d dBm rejected (%s%d)", power, radioLibErr, err);
+        // Don't abort: this power is operator config (tx_power/SX126X_MAX_POWER), and a value above the driver's max would
+        // take the radio down. Flag it and keep prior power.
+        LOG_ERROR("SX126X setOutputPower %d dBm rejected (%s%d); keep previous Tx power", power, radioLibErr, err);
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-        return err;
     }
 
     // Apply RX gain mode - valid in STDBY (datasheet §9.6), matches resetAGC() pattern

@@ -250,14 +250,13 @@ template <typename T> bool LR20x0Interface<T>::init()
         }
     }
 
-    bool rxArmed = true;
     if (res == RADIOLIB_ERR_NONE) {
         boundBusyWait();
-        rxArmed = armReceive(); // start receiving
+        startReceive(); // start receiving; if that fails, periodicRadioMaintenance() tries again
     }
 
     lr20x0LastFreqMHz = getFreq();
-    return res == RADIOLIB_ERR_NONE && rxArmed;
+    return res == RADIOLIB_ERR_NONE;
 }
 
 template <typename T> bool LR20x0Interface<T>::reconfigure()

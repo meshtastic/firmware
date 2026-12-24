@@ -220,9 +220,13 @@ void MeshService::commitConfig(int saveWhat)
     // to re-init the LoRa chip - skip it there to avoid an unnecessary and risky SPI reconfigure.
     bool commitOk = true;
     bool sidebandChannelsChanged = false;
-    // Another task can hold a packet on the old paths for a moment. Give up, and take the radio offline, only if it stays.
     bool busy = false;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    bool *const retry = nullptr; // one path, so nothing to wait for
+#else
+    // Another task can hold a packet on the old paths for a moment. Give up, and take the radio offline, only if it stays.
     bool *retry = !pathsBusySinceMs || Throttle::isWithinTimespanMs(pathsBusySinceMs, PATHS_BUSY_RETRY_MS) ? &busy : nullptr;
+#endif
     if (saveWhat & (SEGMENT_CONFIG | SEGMENT_CHANNELS)) {
         // The owner transaction canonicalises settings, publishes channels/region and reprograms the radio.
         commitOk = nodeDB->applyCommittedRadioConfig(&sidebandChannelsChanged, retry);

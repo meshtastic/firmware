@@ -812,9 +812,13 @@ void RadioLibInterface::onNotify(uint32_t notification)
             // Brought forward by scheduleTransmitDelayCompleted(): stage, then wait until the backoff really ends
             const uint32_t dueMs = txStageDueMs;
             txStageDueMs = 0;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+            stageTxEarly(txQueue.getFront());
+#else
             meshtastic_MeshPacket frontSnapshot;
             if (txQueue.frontSnapshot(frontSnapshot))
                 stageTxEarly(&frontSnapshot);
+#endif
             const uint32_t now = Time::getMillis();
             if (!Throttle::deadlinePassedAt(now, dueMs)) {
                 notifyLater(dueMs - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
@@ -894,6 +898,13 @@ void RadioLibInterface::onNotify(uint32_t notification)
 
 void RadioLibInterface::setTransmitDelay(bool allowShorten)
 {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    meshtastic_MeshPacket *front = txQueue.getFront();
+    if (!front)
+        return; // noop if there's nothing in the queue
+    meshtastic_MeshPacket &p = *front;
+    const uint32_t slotMsec = slotTimeMsec;
+#else
     meshtastic_MeshPacket p;
     PathRef frontPath;
     if (!txQueue.frontSnapshot(p, &frontPath)) {
@@ -901,6 +912,7 @@ void RadioLibInterface::setTransmitDelay(bool allowShorten)
     }
     // The copy has no PacketContext; use the original front packet's bound path for its slot.
     const uint32_t slotMsec = slotTimeForPathRef(frontPath);
+#endif
 
     // We want all sending/receiving to be done by our daemon thread.
     // We use a delay here because this packet might have been sent in response to a packet we just received.
@@ -912,8 +924,10 @@ void RadioLibInterface::setTransmitDelay(bool allowShorten)
             // The initial late rebroadcast window has elapsed; use SNR-weighted rebroadcast backoff
             // while keeping tx_after non-zero so normal packets retain queue and eviction priority.
             p.tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeighted(&p, slotMsec));
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
             if (!txQueue.updateFrontTxAfter(p, p.tx_after))
                 return; // cancelled/replaced while planning the timer; the new front schedules itself
+#endif
         }
         scheduleTransmitDelayCompleted(p.tx_after - now, allowShorten);
     } else if (p.rx_snr == 0 && p.rx_rssi == 0) {

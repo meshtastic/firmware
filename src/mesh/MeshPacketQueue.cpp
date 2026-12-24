@@ -121,10 +121,12 @@ void MeshPacketQueue::insertLocked(const QueueEntry &entry, bool ahead)
     const auto before = [](const QueueEntry &lhs, const QueueEntry &rhs) {
         return CompareMeshPacketFunc(lhs.packet, lhs.pathRank, rhs.packet, rhs.pathRank);
     };
-    auto it = queue.begin();
-    while (it != queue.end() && (ahead ? before(*it, entry) : !before(entry, *it)))
-        ++it;
-    queue.insert(it, entry);
+    // From the back, moving up what comes after it: std::vector's own insert() is a lot of code for this
+    queue.push_back(entry);
+    size_t i = queue.size() - 1;
+    for (; i > 0 && (ahead ? !before(queue[i - 1], entry) : before(entry, queue[i - 1])); i--)
+        queue[i] = queue[i - 1];
+    queue[i] = entry;
 }
 
 meshtastic_MeshPacket *MeshPacketQueue::dequeue()

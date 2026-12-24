@@ -338,6 +338,7 @@ static void test_applyModemConfig_outOfRangePinDerives()
     TEST_ASSERT_TRUE_MESSAGE(RadioInterface::uses_default_frequency_slot, "the radio tunes the derived slot");
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 /** Programming resolves an effective path but never edits config.lora, so readback and save stay committed. */
 static void test_applyModemConfig_programmingLeavesCommittedConfigAlone()
 {
@@ -370,6 +371,50 @@ static void test_applyModemConfig_programmingLeavesCommittedConfigAlone()
     TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&committed, &config.lora, sizeof(committed), "another candidate must not edit config.lora");
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 869.525f, testRadio->getResolvedPath().frequencyMHz);
     TEST_ASSERT_EQUAL_INT8(27, testRadio->getResolvedPath().power);
+}
+#endif
+
+/** The path the drivers read holds every committed setting, whichever way this build fills it in: compare it with the
+ *  resolver's. A field left at its default (RX boosted gain, say) would switch a user's setting off without a word. */
+static void test_applyModemConfig_resolvedPathHoldsEverySetting()
+{
+    PrimaryNamed named("Home");
+    for (const bool usePreset : {true, false}) {
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+        config.lora.use_preset = usePreset;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+        config.lora.bandwidth = 125;
+        config.lora.spread_factor = 12; // long symbols, so the low data rate flag is set too
+        config.lora.coding_rate = 8;
+        config.lora.tx_power = 14;
+        config.lora.frequency_offset = 0.01f;
+        config.lora.sx126x_rx_boosted_gain = true;
+        config.lora.fem_lna_mode = meshtastic_Config_LoRaConfig_FEM_LNA_Mode_ENABLED;
+        RadioPathResolveOptions options;
+        options.ownSettings = true;
+        RadioPathResolution want;
+        TEST_ASSERT_TRUE(resolveRadioPath(config.lora, "Home", options, true, want));
+
+        testRadio->reconfigure();
+        const RadioPath &got = testRadio->getResolvedPath();
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, got.rxGain, "RX boosted gain");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(want.path.rxGain, got.rxGain, "RX boosted gain");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(want.path.fem, got.fem, "front end LNA mode");
+        TEST_ASSERT_EQUAL_INT8(want.path.power, got.power);
+        TEST_ASSERT_EQUAL_INT(want.path.region, got.region);
+        TEST_ASSERT_EQUAL_INT(want.path.usePreset, got.usePreset);
+        TEST_ASSERT_EQUAL_INT(want.path.preset, got.preset);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, want.path.frequencyMHz, got.frequencyMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, want.path.frequencyOffsetMHz, got.frequencyOffsetMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, want.path.bandwidthKHz, got.bandwidthKHz);
+        TEST_ASSERT_EQUAL_UINT8(want.path.spreadFactor, got.spreadFactor);
+        TEST_ASSERT_EQUAL_UINT8(want.path.codingRate, got.codingRate);
+        TEST_ASSERT_EQUAL_UINT16(want.path.preambleLength, got.preambleLength);
+        TEST_ASSERT_EQUAL_HEX16(want.path.syncWord, got.syncWord);
+        TEST_ASSERT_EQUAL_HEX16(want.path.flags, got.flags);
+        TEST_ASSERT_EQUAL_UINT32(want.path.slot, got.slot);
+    }
 }
 
 /** Driver PA compensation starts from the resolved path power every call, so repeated calls do not subtract twice. */
@@ -2634,7 +2679,10 @@ void setup()
     RUN_TEST(test_applyModemConfig_tunesTheDocumentedSlotForEveryRegionAndPreset);
     RUN_TEST(test_applyModemConfig_overrideSlotPastCountStaysInBand);
     RUN_TEST(test_applyModemConfig_outOfRangePinDerives);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     RUN_TEST(test_applyModemConfig_programmingLeavesCommittedConfigAlone);
+#endif
+    RUN_TEST(test_applyModemConfig_resolvedPathHoldsEverySetting);
     RUN_TEST(test_limitPower_appliesCompensationOnce);
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     RUN_TEST(test_reconfigureWithPath_programsTargetWithoutConfig);

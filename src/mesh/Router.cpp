@@ -1800,11 +1800,16 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
                          const PacketContext *knownContext)
 {
     PacketContext pathCtx;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    (void)knownContext;
+    const PacketContextLookup lookup = PacketContextLookup::NoContext;
+#else
     PacketContextLookup lookup = PacketContextLookup::Present;
     if (knownContext)
         pathCtx = *knownContext;
     else
         lookup = packetPool.lookupPacketContext(p, pathCtx);
+#endif
     if (lookup == PacketContextLookup::NotPool) {
         LOG_ERROR("PKC check: non-pool packet");
         return false;

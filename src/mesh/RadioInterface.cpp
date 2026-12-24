@@ -433,8 +433,8 @@ bool applyFreshSidebandChannelsAfterDetection()
 }
 #endif
 
-static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora, bool supportsSubGhz,
-                                            bool rebootAfter, bool *pathsRebuilt = nullptr)
+[[maybe_unused]] static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora,
+                                                             bool supportsSubGhz, bool rebootAfter, bool *pathsRebuilt = nullptr)
 {
     if (pathsRebuilt)
         *pathsRebuilt = false;
@@ -802,6 +802,22 @@ std::unique_ptr<RadioInterface> initLoRa()
     else
         (void)channels.takeFreshDefaultsPending();
 #endif
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // check if the radio chip matches the selected region
+    if ((config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) && rIf && (!rIf->wideLora())) {
+        LOG_WARN("LoRa chip does not support 2.4GHz. Revert to unset");
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+
+        if (rIf && !rIf->reconfigure()) {
+            LOG_WARN("Reconfigure failed, rebooting");
+            if (screen) {
+                screen->showSimpleBanner("Rebooting...");
+            }
+            rebootAtMsec = Time::timerEndsAtMillis(5000);
+        }
+    }
+#else
     // check if the radio chip matches the selected region after successful identification
     bool pathsRebuilt = false;
     const bool correctionOk = applyDiscoveredRegionCorrection(rIf.get(), rIf != nullptr, rIf && rIf->wideLora(),
@@ -811,6 +827,7 @@ std::unique_ptr<RadioInterface> initLoRa()
         if (rIf)
             rIf->disable();
     }
+#endif
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     if (rIf && radioType == LR2021_RADIO &&
         shouldPrepareRadioPathsAfterDetection(correctionOk, pathsRebuilt, rebootAtMsec != 0)) {
@@ -1893,6 +1910,8 @@ bool RadioInterface::applyModemConfig()
     resolvedPath.spreadFactor = sf;
     resolvedPath.codingRate = cr;
     resolvedPath.power = power;
+    resolvedPath.rxGain = loraConfig.sx126x_rx_boosted_gain;
+    resolvedPath.fem = (uint8_t)loraConfig.fem_lna_mode;
     resolvedPath.preambleLength = preambleLength;
     resolvedPath.slot = loraConfig.override_frequency ? RADIO_PATH_SLOT_OVERRIDE : channel_num;
     resolvedPath.flags = RADIO_PATH_FLAG_EXPLICIT_HEADER | RADIO_PATH_FLAG_CRC;
