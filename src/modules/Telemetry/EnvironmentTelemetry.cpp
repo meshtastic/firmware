@@ -170,23 +170,37 @@ EnvironmentTelemetryModule *environmentTelemetryModule = nullptr;
 static TelemetrySensor *commandSensor = nullptr;
 #endif
 
-namespace
-{
-EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Mesh;
-} // namespace
-
 static constexpr uint16_t TX_HISTORY_KEY_ENVIRONMENT_TELEMETRY = 0x8002;
 static constexpr uint32_t IMMEDIATE_SEND_MAX_STALENESS_MS = 5UL * 60UL * 1000; // 5 minutes
 static constexpr uint32_t LOCAL_DISPLAY_REFRESH_INTERVAL_MS = 1000;
 
 EnvironmentTelemetryModule::DisplaySource EnvironmentTelemetryModule::getDisplaySource()
 {
-    return gDisplaySource;
+    switch (uiconfig.environment_display_source) {
+    case meshtastic_DeviceUIConfig_EnvironmentDisplaySource_LOCAL_SENSOR:
+        return DisplaySource::LocalSensor;
+    case meshtastic_DeviceUIConfig_EnvironmentDisplaySource_FAVORITE_NODES_ONLY:
+        return DisplaySource::FavoriteNodesOnly;
+    default:
+        return DisplaySource::Mesh;
+    }
 }
 
 void EnvironmentTelemetryModule::setDisplaySource(DisplaySource source)
 {
-    gDisplaySource = source;
+    switch (source) {
+    case DisplaySource::LocalSensor:
+        uiconfig.environment_display_source = meshtastic_DeviceUIConfig_EnvironmentDisplaySource_LOCAL_SENSOR;
+        break;
+    case DisplaySource::Mesh:
+        uiconfig.environment_display_source = meshtastic_DeviceUIConfig_EnvironmentDisplaySource_MESH;
+        break;
+    case DisplaySource::FavoriteNodesOnly:
+        uiconfig.environment_display_source = meshtastic_DeviceUIConfig_EnvironmentDisplaySource_FAVORITE_NODES_ONLY;
+        break;
+    default:
+        return;
+    }
     if (environmentTelemetryModule != nullptr) {
         environmentTelemetryModule->lastLocalDisplayRefreshMs = 0;
         environmentTelemetryModule->refreshDisplayedMeasurement();
