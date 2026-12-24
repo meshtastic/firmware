@@ -2824,7 +2824,7 @@ static void test_toggleMutedNode_skipsRadioReload_butPersists()
 }
 
 // -----------------------------------------------------------------------
-// Radio-changing admin saves retune only after the reply has left (target 8 in the header)
+// Radio-changing admin saves retune only after the reply has left (target 9 in the header)
 // -----------------------------------------------------------------------
 
 // Stands in for RadioInterface::preflightSleepCb, which vetoes a deep-sleep preflight while a packet
