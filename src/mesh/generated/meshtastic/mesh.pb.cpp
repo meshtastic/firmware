@@ -96,6 +96,33 @@ PB_BIND(meshtastic_FileInfo, meshtastic_FileInfo, AUTO)
 PB_BIND(meshtastic_ToRadio, meshtastic_ToRadio, 2)
 
 
+PB_BIND(meshtastic_TransparentPath, meshtastic_TransparentPath, AUTO)
+
+
+PB_BIND(meshtastic_TransparentRequest, meshtastic_TransparentRequest, 2)
+
+
+PB_BIND(meshtastic_TransparentRequest_SetPaths, meshtastic_TransparentRequest_SetPaths, 2)
+
+
+PB_BIND(meshtastic_TransparentRequest_Transmit, meshtastic_TransparentRequest_Transmit, 2)
+
+
+PB_BIND(meshtastic_TransparentPlacement, meshtastic_TransparentPlacement, AUTO)
+
+
+PB_BIND(meshtastic_TransparentPlacement_PathStatus, meshtastic_TransparentPlacement_PathStatus, AUTO)
+
+
+PB_BIND(meshtastic_TransparentTransmitResult, meshtastic_TransparentTransmitResult, AUTO)
+
+
+PB_BIND(meshtastic_TransparentReceive, meshtastic_TransparentReceive, 2)
+
+
+PB_BIND(meshtastic_TransparentResponse, meshtastic_TransparentResponse, 2)
+
+
 PB_BIND(meshtastic_Compressed, meshtastic_Compressed, AUTO)
 
 
@@ -133,6 +160,10 @@ PB_BIND(meshtastic_resend_chunks, meshtastic_resend_chunks, AUTO)
 
 
 PB_BIND(meshtastic_ChunkedPayloadResponse, meshtastic_ChunkedPayloadResponse, AUTO)
+
+
+
+
 
 
 

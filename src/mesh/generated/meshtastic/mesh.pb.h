@@ -897,6 +897,34 @@ typedef enum _meshtastic_ClientNotification_NotificationType {
     meshtastic_ClientNotification_NotificationType_UNSIGNED_IDENTITY_UPDATE_IGNORED = 49
 } meshtastic_ClientNotification_NotificationType;
 
+typedef enum _meshtastic_TransparentPlacement_Status {
+    /* Can send on it, and listens on it. */
+    meshtastic_TransparentPlacement_Status_LISTENING = 0,
+    /* Can send on it, but does not listen on it, as asked. */
+    meshtastic_TransparentPlacement_Status_TRANSMIT_ONLY = 1,
+    /* Can send on it. Asked to listen, but every detector is in use. */
+    meshtastic_TransparentPlacement_Status_NO_FREE_DETECTOR = 2,
+    /* Can send on it. Asked to listen, but the radio cannot listen on it together
+ with path 0, for example because the frequency or bandwidth differs. */
+    meshtastic_TransparentPlacement_Status_CANNOT_LISTEN_TOGETHER = 3,
+    /* Not usable: the settings are invalid, or this radio or region does not allow them. */
+    meshtastic_TransparentPlacement_Status_INVALID = 4
+} meshtastic_TransparentPlacement_Status;
+
+typedef enum _meshtastic_TransparentTransmitResult_Status {
+    /* The radio reported the end of the transmission. */
+    meshtastic_TransparentTransmitResult_Status_SENT = 0,
+    /* Never on the air: the radio or a limit of the device stopped it. */
+    meshtastic_TransparentTransmitResult_Status_NOT_SENT = 1,
+    /* Never on the air: cancelled in time. */
+    meshtastic_TransparentTransmitResult_Status_CANCELLED = 2,
+    /* Never on the air: refused, because the generation or path is not in use, the
+ frame is not valid, or the queue is full. */
+    meshtastic_TransparentTransmitResult_Status_REFUSED = 3,
+    /* Started, but the radio never reported the end. Count its airtime. */
+    meshtastic_TransparentTransmitResult_Status_UNCERTAIN = 4
+} meshtastic_TransparentTransmitResult_Status;
+
 /* Physical panel technology, as a hint for client rendering and refresh
  expectations. */
 typedef enum _meshtastic_DisplayInfo_PanelClass {
@@ -1757,6 +1785,121 @@ typedef struct _meshtastic_FileInfo {
     uint32_t size_bytes;
 } meshtastic_FileInfo;
 
+/* One complete set of radio settings for a device in LoRaConfig.transparent_mode. */
+typedef struct _meshtastic_TransparentPath {
+    /* The client's own number for this path. 0 is the path LoRaConfig describes. */
+    uint8_t id;
+    /* Region whose band and power limits apply. */
+    meshtastic_Config_LoRaConfig_RegionCode region;
+    /* Carrier frequency in Hz, without the device's own LoRaConfig.frequency_offset. */
+    uint32_t frequency;
+    /* Bandwidth in Hz. */
+    uint32_t bandwidth;
+    uint8_t spread_factor;
+    /* The denominator of the coding rate: 5 to 8 for 4/5 to 4/8. */
+    uint8_t coding_rate;
+    uint16_t sync_word;
+    /* Preamble length in symbols. */
+    uint16_t preamble_length;
+    /* Transmit power in dBm. The device may lower it to its own limit. */
+    int8_t tx_power;
+    /* Listen on this path if a detector is free. If false, it is only sent on. */
+    bool receive;
+} meshtastic_TransparentPath;
+
+/* Replaces every path. In order of preference for listening, starting with path 0. */
+typedef struct _meshtastic_TransparentRequest_SetPaths {
+    /* Chosen by the client and different each time the paths change. Every message
+ about these paths carries it, so that late ones can be told apart. Not 0. */
+    uint32_t generation;
+    pb_size_t paths_count;
+    meshtastic_TransparentPath paths[8];
+} meshtastic_TransparentRequest_SetPaths;
+
+/* Send one frame on a path. */
+typedef struct _meshtastic_TransparentRequest_Transmit {
+    uint32_t generation;
+    /* TransparentPath.id */
+    uint8_t path_id;
+    /* Chosen by the client for this attempt, as a retry can reuse packet.id. Not 0. */
+    uint32_t token;
+    /* Must be encrypted. */
+    bool has_packet;
+    meshtastic_MeshPacket packet;
+} meshtastic_TransparentRequest_Transmit;
+
+/* From a client that uses a device in LoRaConfig.transparent_mode as its radio,
+ to use more than the one path in LoRaConfig.
+
+ The client sends set_paths. A device that supports this answers with
+ TransparentPlacement, and from then on:
+  - the client sends frames with transmit, not ToRadio.packet;
+  - the device reports each one with TransparentTransmitResult;
+  - received frames arrive as TransparentReceive, not FromRadio.packet.
+ This lasts until the device restarts, leaves transparent mode, or the client
+ disconnects. A client that gets no answer keeps to ToRadio.packet on one path. */
+typedef struct _meshtastic_TransparentRequest {
+    pb_size_t which_payload_variant;
+    union {
+        meshtastic_TransparentRequest_SetPaths set_paths;
+        meshtastic_TransparentRequest_Transmit transmit;
+        /* Token of a transmit to drop if it is not yet on the air. It still gets its
+     one TransparentTransmitResult, whether or not this came in time. */
+        uint32_t cancel;
+    };
+} meshtastic_TransparentRequest;
+
+typedef struct _meshtastic_TransparentPlacement_PathStatus {
+    uint8_t id;
+    meshtastic_TransparentPlacement_Status status;
+} meshtastic_TransparentPlacement_PathStatus;
+
+/* Answer to TransparentRequest.set_paths. Also sent again, with the same
+ generation, if the device can no longer listen as it reported. */
+typedef struct _meshtastic_TransparentPlacement {
+    uint32_t generation;
+    /* False if none of the paths were taken. The device then stays as it was, and
+ paths says which were at fault. */
+    bool accepted;
+    pb_size_t paths_count;
+    meshtastic_TransparentPlacement_PathStatus paths[8];
+    /* The most paths this device can hold. */
+    uint8_t max_paths;
+    /* The most paths this device can listen on at once. */
+    uint8_t max_listening;
+} meshtastic_TransparentPlacement;
+
+/* What became of one TransparentRequest.transmit. Sent once for each. */
+typedef struct _meshtastic_TransparentTransmitResult {
+    uint32_t generation;
+    uint32_t token;
+    meshtastic_TransparentTransmitResult_Status status;
+    /* Time on air in milliseconds, or 0 if it was never on the air. */
+    uint32_t airtime_ms;
+} meshtastic_TransparentTransmitResult;
+
+/* A frame heard in transparent mode, exactly as received. */
+typedef struct _meshtastic_TransparentReceive {
+    uint32_t generation;
+    /* TransparentPath.id of the path it was heard on. Absent if the radio could not tell. */
+    bool has_path_id;
+    uint8_t path_id;
+    /* Time on air in milliseconds. */
+    uint32_t airtime_ms;
+    bool has_packet;
+    meshtastic_MeshPacket packet;
+} meshtastic_TransparentReceive;
+
+/* To a client that has sent a TransparentRequest. */
+typedef struct _meshtastic_TransparentResponse {
+    pb_size_t which_payload_variant;
+    union {
+        meshtastic_TransparentPlacement placement;
+        meshtastic_TransparentTransmitResult transmit_result;
+        meshtastic_TransparentReceive receive;
+    };
+} meshtastic_TransparentResponse;
+
 typedef PB_BYTES_ARRAY_T(233) meshtastic_Compressed_data_t;
 /* Compressed message payload */
 typedef struct _meshtastic_Compressed {
@@ -1976,6 +2119,9 @@ typedef struct _meshtastic_FromRadio {
         /* One chunk of the color palette referenced by display_frame's
      palette_signature (see DisplayPalette). */
         meshtastic_DisplayPalette display_palette;
+        /* Transparent mode on several radio paths: what the device placed, sent
+     and heard. Only sent to a client that has sent a TransparentRequest. */
+        meshtastic_TransparentResponse transparent_response;
     };
 } meshtastic_FromRadio;
 
@@ -2011,6 +2157,9 @@ typedef struct _meshtastic_ToRadio {
         meshtastic_MqttClientProxyMessage mqttClientProxyMessage;
         /* Heartbeat message (used to keep the device connection awake on serial) */
         meshtastic_Heartbeat heartbeat;
+        /* Transparent mode on several radio paths. Firmware without it ignores
+     this and never answers. */
+        meshtastic_TransparentRequest transparent_request;
     };
 } meshtastic_ToRadio;
 
@@ -2137,6 +2286,14 @@ extern "C" {
 #define _meshtastic_ClientNotification_NotificationType_MAX meshtastic_ClientNotification_NotificationType_UNSIGNED_IDENTITY_UPDATE_IGNORED
 #define _meshtastic_ClientNotification_NotificationType_ARRAYSIZE ((meshtastic_ClientNotification_NotificationType)(meshtastic_ClientNotification_NotificationType_UNSIGNED_IDENTITY_UPDATE_IGNORED+1))
 
+#define _meshtastic_TransparentPlacement_Status_MIN meshtastic_TransparentPlacement_Status_LISTENING
+#define _meshtastic_TransparentPlacement_Status_MAX meshtastic_TransparentPlacement_Status_INVALID
+#define _meshtastic_TransparentPlacement_Status_ARRAYSIZE ((meshtastic_TransparentPlacement_Status)(meshtastic_TransparentPlacement_Status_INVALID+1))
+
+#define _meshtastic_TransparentTransmitResult_Status_MIN meshtastic_TransparentTransmitResult_Status_SENT
+#define _meshtastic_TransparentTransmitResult_Status_MAX meshtastic_TransparentTransmitResult_Status_UNCERTAIN
+#define _meshtastic_TransparentTransmitResult_Status_ARRAYSIZE ((meshtastic_TransparentTransmitResult_Status)(meshtastic_TransparentTransmitResult_Status_UNCERTAIN+1))
+
 #define _meshtastic_DisplayInfo_PanelClass_MIN meshtastic_DisplayInfo_PanelClass_PANEL_CLASS_UNSPECIFIED
 #define _meshtastic_DisplayInfo_PanelClass_MAX meshtastic_DisplayInfo_PanelClass_HUB75
 #define _meshtastic_DisplayInfo_PanelClass_ARRAYSIZE ((meshtastic_DisplayInfo_PanelClass)(meshtastic_DisplayInfo_PanelClass_HUB75+1))
@@ -2187,6 +2344,18 @@ extern "C" {
 
 
 
+
+
+
+#define meshtastic_TransparentPath_region_ENUMTYPE meshtastic_Config_LoRaConfig_RegionCode
+
+
+
+
+
+#define meshtastic_TransparentPlacement_PathStatus_status_ENUMTYPE meshtastic_TransparentPlacement_Status
+
+#define meshtastic_TransparentTransmitResult_status_ENUMTYPE meshtastic_TransparentTransmitResult_Status
 
 
 
@@ -2243,6 +2412,15 @@ extern "C" {
 #define meshtastic_LowEntropyKey_init_default    {0}
 #define meshtastic_FileInfo_init_default         {"", 0}
 #define meshtastic_ToRadio_init_default          {0, {meshtastic_MeshPacket_init_default}}
+#define meshtastic_TransparentPath_init_default  {0, _meshtastic_Config_LoRaConfig_RegionCode_MIN, 0, 0, 0, 0, 0, 0, 0, 0}
+#define meshtastic_TransparentRequest_init_default {0, {meshtastic_TransparentRequest_SetPaths_init_default}}
+#define meshtastic_TransparentRequest_SetPaths_init_default {0, 0, {meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default, meshtastic_TransparentPath_init_default}}
+#define meshtastic_TransparentRequest_Transmit_init_default {0, 0, 0, false, meshtastic_MeshPacket_init_default}
+#define meshtastic_TransparentPlacement_init_default {0, 0, 0, {meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default, meshtastic_TransparentPlacement_PathStatus_init_default}, 0, 0}
+#define meshtastic_TransparentPlacement_PathStatus_init_default {0, _meshtastic_TransparentPlacement_Status_MIN}
+#define meshtastic_TransparentTransmitResult_init_default {0, 0, _meshtastic_TransparentTransmitResult_Status_MIN, 0}
+#define meshtastic_TransparentReceive_init_default {0, false, 0, 0, false, meshtastic_MeshPacket_init_default}
+#define meshtastic_TransparentResponse_init_default {0, {meshtastic_TransparentPlacement_init_default}}
 #define meshtastic_Compressed_init_default       {_meshtastic_PortNum_MIN, {0, {0}}}
 #define meshtastic_NeighborInfo_init_default     {0, 0, 0, 0, {meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default, meshtastic_Neighbor_init_default}}
 #define meshtastic_Neighbor_init_default         {0, 0, 0, 0}
@@ -2286,6 +2464,15 @@ extern "C" {
 #define meshtastic_LowEntropyKey_init_zero       {0}
 #define meshtastic_FileInfo_init_zero            {"", 0}
 #define meshtastic_ToRadio_init_zero             {0, {meshtastic_MeshPacket_init_zero}}
+#define meshtastic_TransparentPath_init_zero     {0, _meshtastic_Config_LoRaConfig_RegionCode_MIN, 0, 0, 0, 0, 0, 0, 0, 0}
+#define meshtastic_TransparentRequest_init_zero  {0, {meshtastic_TransparentRequest_SetPaths_init_zero}}
+#define meshtastic_TransparentRequest_SetPaths_init_zero {0, 0, {meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero, meshtastic_TransparentPath_init_zero}}
+#define meshtastic_TransparentRequest_Transmit_init_zero {0, 0, 0, false, meshtastic_MeshPacket_init_zero}
+#define meshtastic_TransparentPlacement_init_zero {0, 0, 0, {meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero, meshtastic_TransparentPlacement_PathStatus_init_zero}, 0, 0}
+#define meshtastic_TransparentPlacement_PathStatus_init_zero {0, _meshtastic_TransparentPlacement_Status_MIN}
+#define meshtastic_TransparentTransmitResult_init_zero {0, 0, _meshtastic_TransparentTransmitResult_Status_MIN, 0}
+#define meshtastic_TransparentReceive_init_zero  {0, false, 0, 0, false, meshtastic_MeshPacket_init_zero}
+#define meshtastic_TransparentResponse_init_zero {0, {meshtastic_TransparentPlacement_init_zero}}
 #define meshtastic_Compressed_init_zero          {_meshtastic_PortNum_MIN, {0, {0}}}
 #define meshtastic_NeighborInfo_init_zero        {0, 0, 0, 0, {meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero, meshtastic_Neighbor_init_zero}}
 #define meshtastic_Neighbor_init_zero            {0, 0, 0, 0}
@@ -2502,6 +2689,43 @@ extern "C" {
 #define meshtastic_ClientNotification_low_entropy_key_tag 15
 #define meshtastic_FileInfo_file_name_tag        1
 #define meshtastic_FileInfo_size_bytes_tag       2
+#define meshtastic_TransparentPath_id_tag        1
+#define meshtastic_TransparentPath_region_tag    2
+#define meshtastic_TransparentPath_frequency_tag 3
+#define meshtastic_TransparentPath_bandwidth_tag 4
+#define meshtastic_TransparentPath_spread_factor_tag 5
+#define meshtastic_TransparentPath_coding_rate_tag 6
+#define meshtastic_TransparentPath_sync_word_tag 7
+#define meshtastic_TransparentPath_preamble_length_tag 8
+#define meshtastic_TransparentPath_tx_power_tag  9
+#define meshtastic_TransparentPath_receive_tag   10
+#define meshtastic_TransparentRequest_SetPaths_generation_tag 1
+#define meshtastic_TransparentRequest_SetPaths_paths_tag 2
+#define meshtastic_TransparentRequest_Transmit_generation_tag 1
+#define meshtastic_TransparentRequest_Transmit_path_id_tag 2
+#define meshtastic_TransparentRequest_Transmit_token_tag 3
+#define meshtastic_TransparentRequest_Transmit_packet_tag 4
+#define meshtastic_TransparentRequest_set_paths_tag 1
+#define meshtastic_TransparentRequest_transmit_tag 2
+#define meshtastic_TransparentRequest_cancel_tag 3
+#define meshtastic_TransparentPlacement_PathStatus_id_tag 1
+#define meshtastic_TransparentPlacement_PathStatus_status_tag 2
+#define meshtastic_TransparentPlacement_generation_tag 1
+#define meshtastic_TransparentPlacement_accepted_tag 2
+#define meshtastic_TransparentPlacement_paths_tag 3
+#define meshtastic_TransparentPlacement_max_paths_tag 4
+#define meshtastic_TransparentPlacement_max_listening_tag 5
+#define meshtastic_TransparentTransmitResult_generation_tag 1
+#define meshtastic_TransparentTransmitResult_token_tag 2
+#define meshtastic_TransparentTransmitResult_status_tag 3
+#define meshtastic_TransparentTransmitResult_airtime_ms_tag 4
+#define meshtastic_TransparentReceive_generation_tag 1
+#define meshtastic_TransparentReceive_path_id_tag 2
+#define meshtastic_TransparentReceive_airtime_ms_tag 3
+#define meshtastic_TransparentReceive_packet_tag 4
+#define meshtastic_TransparentResponse_placement_tag 1
+#define meshtastic_TransparentResponse_transmit_result_tag 2
+#define meshtastic_TransparentResponse_receive_tag 3
 #define meshtastic_Compressed_portnum_tag        1
 #define meshtastic_Compressed_data_tag           2
 #define meshtastic_Neighbor_node_id_tag          1
@@ -2561,6 +2785,7 @@ extern "C" {
 #define meshtastic_FromRadio_region_presets_tag  19
 #define meshtastic_FromRadio_display_frame_tag   21
 #define meshtastic_FromRadio_display_palette_tag 22
+#define meshtastic_FromRadio_transparent_response_tag 23
 #define meshtastic_Heartbeat_nonce_tag           1
 #define meshtastic_ToRadio_packet_tag            1
 #define meshtastic_ToRadio_want_config_id_tag    3
@@ -2568,6 +2793,7 @@ extern "C" {
 #define meshtastic_ToRadio_xmodemPacket_tag      5
 #define meshtastic_ToRadio_mqttClientProxyMessage_tag 6
 #define meshtastic_ToRadio_heartbeat_tag         7
+#define meshtastic_ToRadio_transparent_request_tag 8
 #define meshtastic_NodeRemoteHardwarePin_node_num_tag 1
 #define meshtastic_NodeRemoteHardwarePin_pin_tag 2
 #define meshtastic_ChunkedPayload_payload_id_tag 1
@@ -2828,7 +3054,8 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,deviceuiConfig,deviceuiConfi
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,lockdown_status,lockdown_status),  18) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,region_presets,region_presets),  19) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_frame,display_frame),  21) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_palette,display_palette),  22)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_palette,display_palette),  22) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,transparent_response,transparent_response),  23)
 #define meshtastic_FromRadio_CALLBACK NULL
 #define meshtastic_FromRadio_DEFAULT NULL
 #define meshtastic_FromRadio_payload_variant_packet_MSGTYPE meshtastic_MeshPacket
@@ -2849,6 +3076,7 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,display_palette,display_pale
 #define meshtastic_FromRadio_payload_variant_region_presets_MSGTYPE meshtastic_LoRaRegionPresetMap
 #define meshtastic_FromRadio_payload_variant_display_frame_MSGTYPE meshtastic_DisplayFrame
 #define meshtastic_FromRadio_payload_variant_display_palette_MSGTYPE meshtastic_DisplayPalette
+#define meshtastic_FromRadio_payload_variant_transparent_response_MSGTYPE meshtastic_TransparentResponse
 
 #define meshtastic_DisplayFrame_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   width,             1) \
@@ -2958,13 +3186,97 @@ X(a, STATIC,   ONEOF,    UINT32,   (payload_variant,want_config_id,want_config_i
 X(a, STATIC,   ONEOF,    BOOL,     (payload_variant,disconnect,disconnect),   4) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,xmodemPacket,xmodemPacket),   5) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,mqttClientProxyMessage,mqttClientProxyMessage),   6) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,transparent_request,transparent_request),   8)
 #define meshtastic_ToRadio_CALLBACK NULL
 #define meshtastic_ToRadio_DEFAULT NULL
 #define meshtastic_ToRadio_payload_variant_packet_MSGTYPE meshtastic_MeshPacket
 #define meshtastic_ToRadio_payload_variant_xmodemPacket_MSGTYPE meshtastic_XModem
 #define meshtastic_ToRadio_payload_variant_mqttClientProxyMessage_MSGTYPE meshtastic_MqttClientProxyMessage
 #define meshtastic_ToRadio_payload_variant_heartbeat_MSGTYPE meshtastic_Heartbeat
+#define meshtastic_ToRadio_payload_variant_transparent_request_MSGTYPE meshtastic_TransparentRequest
+
+#define meshtastic_TransparentPath_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   id,                1) \
+X(a, STATIC,   SINGULAR, UENUM,    region,            2) \
+X(a, STATIC,   SINGULAR, UINT32,   frequency,         3) \
+X(a, STATIC,   SINGULAR, UINT32,   bandwidth,         4) \
+X(a, STATIC,   SINGULAR, UINT32,   spread_factor,     5) \
+X(a, STATIC,   SINGULAR, UINT32,   coding_rate,       6) \
+X(a, STATIC,   SINGULAR, UINT32,   sync_word,         7) \
+X(a, STATIC,   SINGULAR, UINT32,   preamble_length,   8) \
+X(a, STATIC,   SINGULAR, INT32,    tx_power,          9) \
+X(a, STATIC,   SINGULAR, BOOL,     receive,          10)
+#define meshtastic_TransparentPath_CALLBACK NULL
+#define meshtastic_TransparentPath_DEFAULT NULL
+
+#define meshtastic_TransparentRequest_FIELDLIST(X, a) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,set_paths,set_paths),   1) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,transmit,transmit),   2) \
+X(a, STATIC,   ONEOF,    UINT32,   (payload_variant,cancel,cancel),   3)
+#define meshtastic_TransparentRequest_CALLBACK NULL
+#define meshtastic_TransparentRequest_DEFAULT NULL
+#define meshtastic_TransparentRequest_payload_variant_set_paths_MSGTYPE meshtastic_TransparentRequest_SetPaths
+#define meshtastic_TransparentRequest_payload_variant_transmit_MSGTYPE meshtastic_TransparentRequest_Transmit
+
+#define meshtastic_TransparentRequest_SetPaths_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   generation,        1) \
+X(a, STATIC,   REPEATED, MESSAGE,  paths,             2)
+#define meshtastic_TransparentRequest_SetPaths_CALLBACK NULL
+#define meshtastic_TransparentRequest_SetPaths_DEFAULT NULL
+#define meshtastic_TransparentRequest_SetPaths_paths_MSGTYPE meshtastic_TransparentPath
+
+#define meshtastic_TransparentRequest_Transmit_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   generation,        1) \
+X(a, STATIC,   SINGULAR, UINT32,   path_id,           2) \
+X(a, STATIC,   SINGULAR, UINT32,   token,             3) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  packet,            4)
+#define meshtastic_TransparentRequest_Transmit_CALLBACK NULL
+#define meshtastic_TransparentRequest_Transmit_DEFAULT NULL
+#define meshtastic_TransparentRequest_Transmit_packet_MSGTYPE meshtastic_MeshPacket
+
+#define meshtastic_TransparentPlacement_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   generation,        1) \
+X(a, STATIC,   SINGULAR, BOOL,     accepted,          2) \
+X(a, STATIC,   REPEATED, MESSAGE,  paths,             3) \
+X(a, STATIC,   SINGULAR, UINT32,   max_paths,         4) \
+X(a, STATIC,   SINGULAR, UINT32,   max_listening,     5)
+#define meshtastic_TransparentPlacement_CALLBACK NULL
+#define meshtastic_TransparentPlacement_DEFAULT NULL
+#define meshtastic_TransparentPlacement_paths_MSGTYPE meshtastic_TransparentPlacement_PathStatus
+
+#define meshtastic_TransparentPlacement_PathStatus_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   id,                1) \
+X(a, STATIC,   SINGULAR, UENUM,    status,            2)
+#define meshtastic_TransparentPlacement_PathStatus_CALLBACK NULL
+#define meshtastic_TransparentPlacement_PathStatus_DEFAULT NULL
+
+#define meshtastic_TransparentTransmitResult_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   generation,        1) \
+X(a, STATIC,   SINGULAR, UINT32,   token,             2) \
+X(a, STATIC,   SINGULAR, UENUM,    status,            3) \
+X(a, STATIC,   SINGULAR, UINT32,   airtime_ms,        4)
+#define meshtastic_TransparentTransmitResult_CALLBACK NULL
+#define meshtastic_TransparentTransmitResult_DEFAULT NULL
+
+#define meshtastic_TransparentReceive_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   generation,        1) \
+X(a, STATIC,   OPTIONAL, UINT32,   path_id,           2) \
+X(a, STATIC,   SINGULAR, UINT32,   airtime_ms,        3) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  packet,            4)
+#define meshtastic_TransparentReceive_CALLBACK NULL
+#define meshtastic_TransparentReceive_DEFAULT NULL
+#define meshtastic_TransparentReceive_packet_MSGTYPE meshtastic_MeshPacket
+
+#define meshtastic_TransparentResponse_FIELDLIST(X, a) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,placement,placement),   1) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,transmit_result,transmit_result),   2) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,receive,receive),   3)
+#define meshtastic_TransparentResponse_CALLBACK NULL
+#define meshtastic_TransparentResponse_DEFAULT NULL
+#define meshtastic_TransparentResponse_payload_variant_placement_MSGTYPE meshtastic_TransparentPlacement
+#define meshtastic_TransparentResponse_payload_variant_transmit_result_MSGTYPE meshtastic_TransparentTransmitResult
+#define meshtastic_TransparentResponse_payload_variant_receive_MSGTYPE meshtastic_TransparentReceive
 
 #define meshtastic_Compressed_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UENUM,    portnum,           1) \
@@ -3104,6 +3416,15 @@ extern const pb_msgdesc_t meshtastic_DuplicatedPublicKey_msg;
 extern const pb_msgdesc_t meshtastic_LowEntropyKey_msg;
 extern const pb_msgdesc_t meshtastic_FileInfo_msg;
 extern const pb_msgdesc_t meshtastic_ToRadio_msg;
+extern const pb_msgdesc_t meshtastic_TransparentPath_msg;
+extern const pb_msgdesc_t meshtastic_TransparentRequest_msg;
+extern const pb_msgdesc_t meshtastic_TransparentRequest_SetPaths_msg;
+extern const pb_msgdesc_t meshtastic_TransparentRequest_Transmit_msg;
+extern const pb_msgdesc_t meshtastic_TransparentPlacement_msg;
+extern const pb_msgdesc_t meshtastic_TransparentPlacement_PathStatus_msg;
+extern const pb_msgdesc_t meshtastic_TransparentTransmitResult_msg;
+extern const pb_msgdesc_t meshtastic_TransparentReceive_msg;
+extern const pb_msgdesc_t meshtastic_TransparentResponse_msg;
 extern const pb_msgdesc_t meshtastic_Compressed_msg;
 extern const pb_msgdesc_t meshtastic_NeighborInfo_msg;
 extern const pb_msgdesc_t meshtastic_Neighbor_msg;
@@ -3149,6 +3470,15 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_LowEntropyKey_fields &meshtastic_LowEntropyKey_msg
 #define meshtastic_FileInfo_fields &meshtastic_FileInfo_msg
 #define meshtastic_ToRadio_fields &meshtastic_ToRadio_msg
+#define meshtastic_TransparentPath_fields &meshtastic_TransparentPath_msg
+#define meshtastic_TransparentRequest_fields &meshtastic_TransparentRequest_msg
+#define meshtastic_TransparentRequest_SetPaths_fields &meshtastic_TransparentRequest_SetPaths_msg
+#define meshtastic_TransparentRequest_Transmit_fields &meshtastic_TransparentRequest_Transmit_msg
+#define meshtastic_TransparentPlacement_fields &meshtastic_TransparentPlacement_msg
+#define meshtastic_TransparentPlacement_PathStatus_fields &meshtastic_TransparentPlacement_PathStatus_msg
+#define meshtastic_TransparentTransmitResult_fields &meshtastic_TransparentTransmitResult_msg
+#define meshtastic_TransparentReceive_fields &meshtastic_TransparentReceive_msg
+#define meshtastic_TransparentResponse_fields &meshtastic_TransparentResponse_msg
 #define meshtastic_Compressed_fields &meshtastic_Compressed_msg
 #define meshtastic_NeighborInfo_fields &meshtastic_NeighborInfo_msg
 #define meshtastic_Neighbor_fields &meshtastic_Neighbor_msg
@@ -3206,6 +3536,15 @@ extern const pb_msgdesc_t meshtastic_ChunkedPayloadResponse_msg;
 #define meshtastic_StatusMessage_size            81
 #define meshtastic_StoreForwardPlusPlus_size     377
 #define meshtastic_ToRadio_size                  504
+#define meshtastic_TransparentPath_size          44
+#define meshtastic_TransparentPlacement_PathStatus_size 5
+#define meshtastic_TransparentPlacement_size     70
+#define meshtastic_TransparentReceive_size       474
+#define meshtastic_TransparentRequest_SetPaths_size 374
+#define meshtastic_TransparentRequest_Transmit_size 474
+#define meshtastic_TransparentRequest_size       477
+#define meshtastic_TransparentResponse_size      477
+#define meshtastic_TransparentTransmitResult_size 20
 #define meshtastic_User_size                     115
 #define meshtastic_Waypoint_size                 207
 
