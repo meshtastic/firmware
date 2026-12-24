@@ -11,6 +11,7 @@
 #include "PowerFSM.h"
 #include "PowerTelemetry.h"
 #include "Router.h"
+#include "TelemetryLog.h"
 #include "TransmitHistory.h"
 #include "gps/RTC.h"
 #include "graphics/SharedUIDisplay.h"
@@ -210,13 +211,7 @@ bool PowerTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPacket &m
         if (memcmp(&t->variant.power_metrics, &empty, sizeof(empty)) == 0)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
-        const char *sender = getSenderShortName(mp);
-
-        LOG_INFO("(Received from %s): ch1_voltage=%.1f, ch1_current=%.1f, ch2_voltage=%.1f, ch2_current=%.1f, "
-                 "ch3_voltage=%.1f, ch3_current=%.1f",
-                 sender, t->variant.power_metrics.ch1_voltage, t->variant.power_metrics.ch1_current,
-                 t->variant.power_metrics.ch2_voltage, t->variant.power_metrics.ch2_current, t->variant.power_metrics.ch3_voltage,
-                 t->variant.power_metrics.ch3_current);
+        logTelemetry("Received", getSenderShortName(mp), *t);
 #endif
         // release previous packet before occupying a new spot
         if (lastMeasurementPacket != nullptr)
@@ -291,15 +286,7 @@ bool PowerTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
     m.time = getTime();
     bool validTelemetry = getPowerTelemetry(&m);
     if (validTelemetry) {
-        LOG_INFO("Send: ch1_voltage=%f, ch2_voltage=%f, ch3_voltage=%f", m.variant.power_metrics.ch1_voltage,
-                 m.variant.power_metrics.ch2_voltage, m.variant.power_metrics.ch3_voltage);
-
-        bool hasAnyCurrent = m.variant.power_metrics.has_ch1_current || m.variant.power_metrics.has_ch2_current ||
-                             m.variant.power_metrics.has_ch3_current;
-        if (hasAnyCurrent) {
-            LOG_INFO("Send: ch1_current=%f, ch2_current=%f, ch3_current=%f", m.variant.power_metrics.ch1_current,
-                     m.variant.power_metrics.ch2_current, m.variant.power_metrics.ch3_current);
-        }
+        logTelemetry("Send", nullptr, m);
 
         sensor_read_error_count = 0;
 

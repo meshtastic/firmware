@@ -11,6 +11,7 @@
 #include "Power.h"
 #include "PowerFSM.h"
 #include "Router.h"
+#include "TelemetryLog.h"
 #include "TransmitHistory.h"
 #include "UnitConversions.h"
 #include "gps/RTC.h"
@@ -189,11 +190,7 @@ bool HealthTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
         if (memcmp(&t->variant.health_metrics, &empty, sizeof(empty)) == 0)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
-        const char *sender = getSenderShortName(mp);
-
-        LOG_INFO("(Received from %s): temperature=%f, heart_bpm=%d, spO2=%d,", sender, t->variant.health_metrics.temperature,
-                 t->variant.health_metrics.heart_bpm, t->variant.health_metrics.spO2);
-
+        logTelemetry("Received", getSenderShortName(mp), *t);
 #endif
         // release previous packet before occupying a new spot
         if (lastMeasurementPacket != nullptr)
@@ -267,8 +264,7 @@ bool HealthTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
     m.time = getTime();
     bool validTelemetry = getHealthTelemetry(&m);
     if (validTelemetry) {
-        LOG_INFO("Send: temperature=%f, heart_bpm=%d, spO2=%d", m.variant.health_metrics.temperature,
-                 m.variant.health_metrics.heart_bpm, m.variant.health_metrics.spO2);
+        logTelemetry("Send", nullptr, m);
 
         sensor_read_error_count = 0;
 

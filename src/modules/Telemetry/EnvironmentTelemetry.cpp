@@ -11,6 +11,7 @@
 #include "Power.h"
 #include "PowerFSM.h"
 #include "Router.h"
+#include "TelemetryLog.h"
 #include "TransmitHistory.h"
 #include "UnitConversions.h"
 #include "buzz.h"
@@ -720,24 +721,7 @@ bool EnvironmentTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPac
         if (memcmp(&t->variant.environment_metrics, &empty, sizeof(empty)) == 0)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
-        const char *sender = getSenderShortName(mp);
-
-        LOG_INFO("(Received from %s): barometric_pressure=%f, current=%f, gas_resistance=%f, relative_humidity=%f, "
-                 "temperature=%f",
-                 sender, t->variant.environment_metrics.barometric_pressure, t->variant.environment_metrics.current,
-                 t->variant.environment_metrics.gas_resistance, t->variant.environment_metrics.relative_humidity,
-                 t->variant.environment_metrics.temperature);
-        LOG_INFO("(Received from %s): voltage=%f, IAQ=%d, distance=%f, lux=%f, white_lux=%f", sender,
-                 t->variant.environment_metrics.voltage, t->variant.environment_metrics.iaq,
-                 t->variant.environment_metrics.distance, t->variant.environment_metrics.lux,
-                 t->variant.environment_metrics.white_lux);
-
-        LOG_INFO("(Received from %s): wind speed=%fm/s, direction=%d degrees, weight=%fkg", sender,
-                 t->variant.environment_metrics.wind_speed, t->variant.environment_metrics.wind_direction,
-                 t->variant.environment_metrics.weight);
-
-        LOG_INFO("(Received from %s): radiation=%fµR/h", sender, t->variant.environment_metrics.radiation);
-
+        logTelemetry("Received", getSenderShortName(mp), *t);
 #endif
         // Cache the latest env metrics per node on NodeDB so the phone can
         // pull last-known values across reboots and replays.
@@ -864,50 +848,7 @@ bool EnvironmentTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
     bool validTelemetry = getEnvironmentTelemetry(&m);
 
     if (validTelemetry) {
-        if (m.variant.environment_metrics.has_temperature || m.variant.environment_metrics.has_relative_humidity ||
-            m.variant.environment_metrics.has_barometric_pressure)
-            LOG_INFO("Send: barometric_pressure=%fkPa, relative_humidity=%f%RH, temperature=%fdegC",
-                     m.variant.environment_metrics.barometric_pressure, m.variant.environment_metrics.relative_humidity,
-                     m.variant.environment_metrics.temperature);
-
-        if (m.variant.environment_metrics.has_voltage || m.variant.environment_metrics.has_current ||
-            m.variant.environment_metrics.has_iaq || m.variant.environment_metrics.has_gas_resistance)
-            LOG_INFO("Send: voltage=%f, current=%f, IAQ=%d, gas_resistance=%f", m.variant.environment_metrics.voltage,
-                     m.variant.environment_metrics.current, m.variant.environment_metrics.iaq,
-                     m.variant.environment_metrics.gas_resistance);
-
-        if (m.variant.environment_metrics.has_distance || m.variant.environment_metrics.has_lux)
-            LOG_INFO("Send: distance=%f, lux=%f", m.variant.environment_metrics.distance, m.variant.environment_metrics.lux);
-
-        if (m.variant.environment_metrics.has_wind_speed || m.variant.environment_metrics.has_wind_direction)
-            LOG_INFO("Send: wind speed=%fm/s, direction=%d degrees", m.variant.environment_metrics.wind_speed,
-                     m.variant.environment_metrics.wind_direction);
-
-        if (m.variant.environment_metrics.has_weight)
-            LOG_INFO("Send: weight=%fkg", m.variant.environment_metrics.weight);
-
-        if (m.variant.environment_metrics.has_radiation)
-            LOG_INFO("Send: radiation=%fµR/h", m.variant.environment_metrics.radiation);
-
-        if (m.variant.environment_metrics.has_soil_temperature || m.variant.environment_metrics.has_soil_moisture)
-            LOG_INFO("Send: soil_temperature=%f, soil_moisture=%u", m.variant.environment_metrics.soil_temperature,
-                     m.variant.environment_metrics.soil_moisture);
-
-        if (m.variant.environment_metrics.has_adc_voltage_ch0 || m.variant.environment_metrics.has_adc_voltage_ch1 ||
-            m.variant.environment_metrics.has_adc_voltage_ch2 || m.variant.environment_metrics.has_adc_voltage_ch3)
-            LOG_INFO("Send: adc_ch0=%f, adc_ch1=%f, adc_ch2=%f, adc_ch3=%f", m.variant.environment_metrics.adc_voltage_ch0,
-                     m.variant.environment_metrics.adc_voltage_ch1, m.variant.environment_metrics.adc_voltage_ch2,
-                     m.variant.environment_metrics.adc_voltage_ch3);
-
-        if (m.variant.environment_metrics.has_adc_voltage_ch4 || m.variant.environment_metrics.has_adc_voltage_ch5 ||
-            m.variant.environment_metrics.has_adc_voltage_ch6 || m.variant.environment_metrics.has_adc_voltage_ch7)
-            LOG_INFO("Send: adc_ch4=%f, adc_ch5=%f, adc_ch6=%f, adc_ch7=%f", m.variant.environment_metrics.adc_voltage_ch4,
-                     m.variant.environment_metrics.adc_voltage_ch5, m.variant.environment_metrics.adc_voltage_ch6,
-                     m.variant.environment_metrics.adc_voltage_ch7);
-
-        if (m.variant.environment_metrics.has_lightning_strike_count_1h)
-            LOG_INFO("Send: lightning=%u, distance=%fkm", m.variant.environment_metrics.lightning_strike_count_1h,
-                     m.variant.environment_metrics.lightning_distance_km);
+        logTelemetry("Send", nullptr, m);
 
         meshtastic_MeshPacket *p = allocDataProtobuf(m);
         if (!p) {

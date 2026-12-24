@@ -11,6 +11,7 @@
 #include "NodeDB.h"
 #include "PowerFSM.h"
 #include "Router.h"
+#include "TelemetryLog.h"
 #include "TransmitHistory.h"
 #include "UnitConversions.h"
 #include "detect/ScanI2CTwoWire.h"
@@ -473,24 +474,7 @@ bool AirQualityTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPack
         if (memcmp(&t->variant.air_quality_metrics, &empty, sizeof(empty)) == 0)
             return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
-        const char *sender = getSenderShortName(mp);
-
-        if (t->variant.air_quality_metrics.has_pm10_standard)
-            LOG_INFO("(Received from %s): pm10_standard=%i, pm25_standard=%i, "
-                     "pm100_standard=%i",
-                     sender, t->variant.air_quality_metrics.pm10_standard, t->variant.air_quality_metrics.pm25_standard,
-                     t->variant.air_quality_metrics.pm100_standard);
-
-        if (t->variant.air_quality_metrics.has_co2)
-            LOG_INFO("CO2=%i, CO2_T=%.2f, CO2_H=%.2f", t->variant.air_quality_metrics.co2,
-                     t->variant.air_quality_metrics.co2_temperature, t->variant.air_quality_metrics.co2_humidity);
-
-        if (t->variant.air_quality_metrics.has_form_formaldehyde)
-            LOG_INFO("HCHO=%.2f, HCHO_T=%.2f, HCHO_H=%.2f", t->variant.air_quality_metrics.form_formaldehyde,
-                     t->variant.air_quality_metrics.form_temperature, t->variant.air_quality_metrics.form_humidity);
-
-        if (t->variant.air_quality_metrics.has_pm_voc_idx || t->variant.air_quality_metrics.has_pm_nox_idx)
-            LOG_INFO("VOC=%.0f, NOx=%.0f", t->variant.air_quality_metrics.pm_voc_idx, t->variant.air_quality_metrics.pm_nox_idx);
+        logTelemetry("Received", getSenderShortName(mp), *t);
 #endif
         // release previous packet before occupying a new spot
         if (lastMeasurementPacket != nullptr)
@@ -564,43 +548,7 @@ bool AirQualityTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
 
     bool validTelemetry = getAirQualityTelemetry(&m);
     if (validTelemetry) {
-
-        bool hasAnyPM =
-            m.variant.air_quality_metrics.has_pm10_standard || m.variant.air_quality_metrics.has_pm25_standard ||
-            m.variant.air_quality_metrics.has_pm100_standard || m.variant.air_quality_metrics.has_pm10_environmental ||
-            m.variant.air_quality_metrics.has_pm25_environmental || m.variant.air_quality_metrics.has_pm100_environmental;
-
-        if (hasAnyPM) {
-            LOG_INFO("Send: pm10_standard=%u, pm25_standard=%u, pm100_standard=%u", m.variant.air_quality_metrics.pm10_standard,
-                     m.variant.air_quality_metrics.pm25_standard, m.variant.air_quality_metrics.pm100_standard);
-            if (m.variant.air_quality_metrics.has_pm10_environmental)
-                LOG_INFO("pm10_environmental=%u, pm25_environmental=%u, pm100_environmental=%u",
-                         m.variant.air_quality_metrics.pm10_environmental, m.variant.air_quality_metrics.pm25_environmental,
-                         m.variant.air_quality_metrics.pm100_environmental);
-        }
-
-        bool hasAnyCO2 = m.variant.air_quality_metrics.has_co2 || m.variant.air_quality_metrics.has_co2_temperature ||
-                         m.variant.air_quality_metrics.has_co2_humidity;
-
-        if (hasAnyCO2) {
-            LOG_INFO("Send: co2=%i, co2_t=%.2f, co2_rh=%.2f", m.variant.air_quality_metrics.co2,
-                     m.variant.air_quality_metrics.co2_temperature, m.variant.air_quality_metrics.co2_humidity);
-        }
-
-        bool hasAnyHCHO = m.variant.air_quality_metrics.has_form_formaldehyde ||
-                          m.variant.air_quality_metrics.has_form_temperature || m.variant.air_quality_metrics.has_form_humidity;
-
-        if (hasAnyHCHO) {
-            LOG_INFO("Send: hcho=%.2f, hcho_t=%.2f, hcho_rh=%.2f", m.variant.air_quality_metrics.form_formaldehyde,
-                     m.variant.air_quality_metrics.form_temperature, m.variant.air_quality_metrics.form_humidity);
-        }
-
-        bool hasAnyGasIdx = m.variant.air_quality_metrics.has_pm_voc_idx || m.variant.air_quality_metrics.has_pm_nox_idx;
-
-        if (hasAnyGasIdx) {
-            LOG_INFO("Send: voc_idx=%.0f, nox_idx=%.0f", m.variant.air_quality_metrics.pm_voc_idx,
-                     m.variant.air_quality_metrics.pm_nox_idx);
-        }
+        logTelemetry("Send", nullptr, m);
 
         meshtastic_MeshPacket *p = allocDataProtobuf(m);
         if (!p) {

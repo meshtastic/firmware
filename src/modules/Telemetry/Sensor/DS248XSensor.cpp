@@ -267,7 +267,6 @@ bool DS248XSensor::getMetrics(meshtastic_Telemetry *measurement)
         if (temperature != DS248X_INVALID_TEMPERATURE) {
             measurement->variant.environment_metrics.temperature = temperature;
             measurement->variant.environment_metrics.has_temperature = true;
-            LOG_DEBUG("Got %s readings: temperature=%.2f", sensorName, measurement->variant.environment_metrics.temperature);
             return true;
         }
     } else if (_variant == ds248x_variant_t::DS248X_DS2482_800) {
@@ -329,9 +328,6 @@ bool DS248XSensor::getMetrics(meshtastic_Telemetry *measurement)
                         ds2482800Data.ds248xData[channel].temperature;
                     break;
                 }
-
-                LOG_DEBUG("Got %s readings: temperature_ch%u=%.2f", sensorName, channel,
-                          ds2482800Data.ds248xData[channel].temperature);
             }
         }
         return channelCount > 0;

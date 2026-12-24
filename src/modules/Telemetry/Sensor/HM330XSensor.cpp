@@ -106,10 +106,6 @@ bool HM330XSensor::getMetrics(meshtastic_Telemetry *measurement)
     // measurement->variant.air_quality_metrics.pm25_environmental = read16(buffer, 12);
     // measurement->variant.air_quality_metrics.pm100_environmental = read16(buffer, 14);
 
-    LOG_DEBUG("%s: Got readings: pM1p0_standard=%u, pM2p5_standard=%u, pM10p0_standard=%u", sensorName,
-              measurement->variant.air_quality_metrics.pm10_standard, measurement->variant.air_quality_metrics.pm25_standard,
-              measurement->variant.air_quality_metrics.pm100_standard);
-
     return true;
 }
 #endif

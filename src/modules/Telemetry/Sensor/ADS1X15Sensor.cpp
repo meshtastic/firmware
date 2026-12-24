@@ -118,11 +118,6 @@ bool ADS1X15Sensor::getMetrics(meshtastic_Telemetry *measurement)
         measurement->variant.environment_metrics.adc_voltage_ch2 = m.measurements[2].voltage;
         measurement->variant.environment_metrics.adc_voltage_ch3 = m.measurements[3].voltage;
 
-        LOG_DEBUG(
-            "Got %s readings: adc_voltage_ch0=%f, adc_voltage_ch1=%f, adc_voltage_ch2=%f, adc_voltage_ch3=%f", sensorName,
-            measurement->variant.environment_metrics.adc_voltage_ch0, measurement->variant.environment_metrics.adc_voltage_ch1,
-            measurement->variant.environment_metrics.adc_voltage_ch2, measurement->variant.environment_metrics.adc_voltage_ch3);
-
         break;
     }
     case ScanI2C::DeviceType::ADS1X15_ALT: {
@@ -136,11 +131,6 @@ bool ADS1X15Sensor::getMetrics(meshtastic_Telemetry *measurement)
         measurement->variant.environment_metrics.adc_voltage_ch6 = m.measurements[2].voltage;
         measurement->variant.environment_metrics.adc_voltage_ch7 = m.measurements[3].voltage;
 
-        LOG_DEBUG(
-            "Got %s readings: adc_voltage_ch4=%f, adc_voltage_ch5=%f, adc_voltage_ch6=%f, adc_voltage_ch7=%f", sensorName,
-            measurement->variant.environment_metrics.adc_voltage_ch4, measurement->variant.environment_metrics.adc_voltage_ch5,
-            measurement->variant.environment_metrics.adc_voltage_ch6, measurement->variant.environment_metrics.adc_voltage_ch7);
-
         break;
     }
     default: {
@@ -153,11 +143,6 @@ bool ADS1X15Sensor::getMetrics(meshtastic_Telemetry *measurement)
         measurement->variant.environment_metrics.adc_voltage_ch1 = m.measurements[1].voltage;
         measurement->variant.environment_metrics.adc_voltage_ch2 = m.measurements[2].voltage;
         measurement->variant.environment_metrics.adc_voltage_ch3 = m.measurements[3].voltage;
-
-        LOG_DEBUG(
-            "Got %s readings: adc_voltage_ch0=%f, adc_voltage_ch1=%f, adc_voltage_ch2=%f, adc_voltage_ch3=%f", sensorName,
-            measurement->variant.environment_metrics.adc_voltage_ch0, measurement->variant.environment_metrics.adc_voltage_ch1,
-            measurement->variant.environment_metrics.adc_voltage_ch2, measurement->variant.environment_metrics.adc_voltage_ch3);
 
         break;
     }

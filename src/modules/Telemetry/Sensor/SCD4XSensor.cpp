@@ -101,7 +101,6 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     error = scd4x.readMeasurement(co2, temperature, humidity);
 
-    LOG_DEBUG("Got %s readings: co2=%u, co2_temp=%.2f, co2_hum%.2f", sensorName, co2, temperature, humidity);
     if (error != SCD4X_NO_ERROR) {
         LOG_DEBUG("%s: Error getting measurements: %u", sensorName, error);
         if (co2 == 0) {
