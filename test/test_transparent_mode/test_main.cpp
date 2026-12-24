@@ -452,6 +452,8 @@ static void radioFinishes(PacketId id, uint8_t row, TxOutcome outcome)
     TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(row)));
     pipelineRadio->releaseFromTxQueue(REMOTE_NODE, id, nullptr);
     RadioPathHooks::finishTx(*pipelineRadio, *p, outcome);
+    if (outcome == TxOutcome::Deferred)
+        packetPool.release(p); // the driver would put it back in its queue
 }
 
 // The whole exchange a client sees, through its encoded API: the request reaches the main loop, and the answer comes out

@@ -1056,6 +1056,29 @@ static meshtastic_MeshPacket *makeBoundPacket(PathRef ref, PacketId id)
     return p;
 }
 
+// A path a transparent client only sends on must not take a detector from one it wants to hear.
+static void test_lr2021_transmitOnlyPathTakesNoDetector()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    configureManualSidebandPaths(hal, iface, 2);
+    RadioPath rows[MAX_RADIO_PATHS];
+    PathRef refs[MAX_RADIO_PATHS];
+    TEST_ASSERT_EQUAL_UINT8(3, radioPathService.copyPublishedPaths(rows, refs, MAX_RADIO_PATHS));
+    for (const bool transmitOnly : {false, true}) {
+        radioPathService.setClientPaths(rows, 3, transmitOnly ? 1u << 1 : 0);
+        TEST_ASSERT_FALSE_MESSAGE(radioPathService.settingsMatchTable(), "asking for something else is a change");
+        TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+        TEST_ASSERT_TRUE(radioPathService.settingsMatchTable());
+        TEST_ASSERT_TRUE(iface.reconfigure());
+        TEST_ASSERT_EQUAL(!transmitOnly, radioPathService.pathReceives(radioPathService.refFor(1)));
+        TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(2)));
+        RadioPath armed[LR2021_MAX_DETECTORS];
+        TEST_ASSERT_EQUAL_UINT8(transmitOnly ? 2 : 3, iface.armedPaths(armed, LR2021_MAX_DETECTORS));
+    }
+    radioPathService.reset();
+}
+
 // The scan found a packet on the path we were about to send on, and the chip is receiving it. Going back to the listen
 // paths at once would put the chip in standby and lose it.
 static void test_lr2021_handoffOnTxPathFinishesBeforeListenSetReturns()
@@ -1294,6 +1317,7 @@ static void runLr20x0InterfaceTests()
 #endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr2021_singlePathRecoverySendsNoExtraCommands);
+    RUN_TEST(test_lr2021_transmitOnlyPathTakesNoDetector);
     RUN_TEST(test_lr2021_handoffOnTxPathFinishesBeforeListenSetReturns);
     RUN_TEST(test_lr2021_rearmLeavesDisabledRadioAlone);
     RUN_TEST(test_lr2021_recoveryDuringTxScanKeepsTargetSf);
