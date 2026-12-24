@@ -821,6 +821,12 @@ static bool sameWirePath(PathRef a, PathRef b, uint8_t channel)
     return ha >= 0 && ha == hb;
 }
 
+static bool onlyReceivesOnPath(uint8_t channel, PathRef path)
+{
+    return channel < channels.getNumChannels() && !channels.channelOnPath(channel, path) &&
+           channels.channelReceivesOnPath(channel, path);
+}
+
 static uint8_t channelForWireHash(PathRef path, uint8_t wireHash)
 {
     for (uint8_t i = 0; i < channels.getNumChannels() && i < MAX_NUM_CHANNELS; i++)
@@ -847,8 +853,8 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
         if ((ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid()) {
             if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
                 return validatePacketContext(&p);
-            const bool ackBinding = ctx.channelIndex == p.channel && channels.channelReceivesOnPath(p.channel, ctx.path);
-            if (!p.pki_encrypted && !ackBinding &&
+            const bool answerBinding = ctx.channelIndex == p.channel && channels.channelReceivesOnPath(p.channel, ctx.path);
+            if (!p.pki_encrypted && !answerBinding &&
                 (p.channel >= channels.getNumChannels() || !channels.channelOnPath(p.channel, ctx.path))) {
                 const ChannelIndex ch = channelForPath(ctx.path, p.channel);
                 if (ch != RADIO_PATH_CHANNEL_INVALID)
@@ -874,7 +880,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
                 return bindPacket(&p, arrival, ch);
             }
             // A relay re-encoded here (traceroute) must not move from a receive-only channel to the path's own one
-            if (!p.pki_encrypted && replyPathFor(arrival, p.channel) != arrival)
+            if (!p.pki_encrypted && onlyReceivesOnPath(p.channel, arrival))
                 return bindPacket(&p, arrival);
             uint8_t ch = channelForPath(arrival, p.channel);
             if (!p.pki_encrypted && ch != RADIO_PATH_CHANNEL_INVALID)
@@ -1186,17 +1192,14 @@ uint8_t RadioPathService::channelForPath(PathRef ref, uint8_t requested)
     return RADIO_PATH_CHANNEL_INVALID;
 }
 
-PathRef RadioPathService::replyPathFor(PathRef arrival, uint8_t channel) const
+uint8_t RadioPathService::replyChannelFor(PathRef arrival, uint8_t channel)
 {
-    if (channel < channels.getNumChannels() && !channels.channelOnPath(channel, arrival) &&
-        channels.channelReceivesOnPath(channel, arrival))
-        return intendedPath();
-    return arrival;
+    return onlyReceivesOnPath(channel, arrival) ? channel : channelForPath(arrival, channel);
 }
 
 uint8_t RadioPathService::ackChannelFor(PathRef arrival, uint8_t channel, NodeNum to)
 {
-    if (replyPathFor(arrival, channel) == arrival)
+    if (!onlyReceivesOnPath(channel, arrival))
         return channelForPath(arrival, channel);
     // A PKI DM also reads as the primary: a peer known on the path's own channel gets its ACK there
     const meshtastic_NodeInfoLite *node = nodeDB ? nodeDB->getMeshNode(to) : nullptr;

@@ -324,8 +324,10 @@ void PositionModule::replyOnPositionChannel(const meshtastic_MeshPacket &req)
         return;
     }
     const PathRef replyPath = radioPathService.pathOfPacket(*reply);
-    if (!replyPath.valid() || channels.channelOnPath(positionChannel, replyPath))
-        reply->channel = positionChannel; // only if the path the reply goes out on has that channel
+    // The position channel, if it can be used on the path the request came in on
+    if (!replyPath.valid() || (channels.channelReceivesOnPath(positionChannel, replyPath) &&
+                               radioPathService.bindPacket(reply, replyPath, positionChannel)))
+        reply->channel = positionChannel;
     LOG_INFO("Reply to position request from 0x%08x on position channel %u", getFrom(&req), positionChannel);
     service->sendToMesh(reply);
 }

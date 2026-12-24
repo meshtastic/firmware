@@ -93,12 +93,6 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
     shorterTimeout = _shorterTimeout;
     deferHistoryStamp = true;
     const RxContext *replyArrival = (!radioPathService.singlePath() && arrival && rxContextIsValid(*arrival)) ? arrival : nullptr;
-    RxContext replyRx;
-    if (replyArrival) {
-        replyRx = *replyArrival;
-        replyRx.path = radioPathService.replyPathFor(replyRx.path, channel);
-        replyArrival = &replyRx;
-    }
     replyArrivalPending = replyArrival;
     DEBUG_HEAP_BEFORE;
     meshtastic_MeshPacket *p = allocReply();
@@ -129,7 +123,7 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
                 shorterTimeout = false;
                 return false;
             }
-            const ChannelIndex replyChannel = radioPathService.channelForPath(replyArrival->path, p->channel);
+            const ChannelIndex replyChannel = radioPathService.replyChannelFor(replyArrival->path, p->channel);
             if (replyChannel == RADIO_PATH_CHANNEL_INVALID) {
                 const uint8_t pathBit = replyArrival->path.id < MAX_RADIO_PATHS ? (uint8_t)(1u << replyArrival->path.id) : 0;
                 if (!(noMemberWarnedMask & pathBit)) {

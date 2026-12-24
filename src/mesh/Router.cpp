@@ -2060,10 +2060,10 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             if (activeHash < 0)
                 return meshtastic_Routing_Error_NO_CHANNEL;
             if (pathBound) {
-                // Members only, except an ACK (bound to its channel) and a relay re-encoded here (traceroute)
+                // Members only, except an answer (bound to its channel) and a relay re-encoded here (traceroute)
                 const bool member = channels.channelOnPath(chIndex, pathCtx.path);
-                const bool ackOrRelay = !isFromUs(p) || pathCtx.channelIndex == chIndex;
-                if (!member && !(ackOrRelay && channels.channelReceivesOnPath(chIndex, pathCtx.path)))
+                const bool answerOrRelay = !isFromUs(p) || pathCtx.channelIndex == chIndex;
+                if (!member && !(answerOrRelay && channels.channelReceivesOnPath(chIndex, pathCtx.path)))
                     return meshtastic_Routing_Error_NO_CHANNEL;
                 if (pathCtx.wireHashOverride >= 0)
                     hash = pathCtx.wireHashOverride;

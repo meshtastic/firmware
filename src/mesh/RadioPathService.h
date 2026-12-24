@@ -39,7 +39,7 @@ class RadioPathService
     uint32_t txPacketTimeMsec(RadioInterface &, const meshtastic_MeshPacket &) const { return 0; }
     uint8_t copyPublishedPaths(RadioPath *, PathRef *, uint8_t) const { return 0; }
     uint8_t channelForPath(PathRef, uint8_t requested) { return requested; }
-    PathRef replyPathFor(PathRef arrival, uint8_t) const { return arrival; }
+    uint8_t replyChannelFor(PathRef, uint8_t channel) { return channel; }
     uint8_t ackChannelFor(PathRef, uint8_t channel, NodeNum) { return channel; }
     bool prepareTx(RadioInterface &, meshtastic_MeshPacket &) { return true; }
     void finishTx(RadioInterface &, meshtastic_MeshPacket &, TxOutcome) {}
@@ -133,9 +133,10 @@ class RadioPathService : public RadioPathHook
     /// Snapshot published path entries and refs in id order; returns count copied.
     uint8_t copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const;
     uint8_t channelForPath(PathRef ref, uint8_t requested);
-    /// Where a channel reply goes: the arrival path, or the intended one if the channel only receives there.
-    PathRef replyPathFor(PathRef arrival, uint8_t channel) const;
-    /// Channel for an ACK or NAK on the arrival path. May be one that otherwise only receives there.
+    /// Channel for an answer to what came in on this channel and path. An answer always goes back on the arrival path, as a
+    /// node on one SF hears nothing else, so a private channel that otherwise only receives there may send it.
+    uint8_t replyChannelFor(PathRef arrival, uint8_t channel);
+    /// The same for an ACK or NAK, which may answer a PKI DM and so not know its channel.
     uint8_t ackChannelFor(PathRef arrival, uint8_t channel, NodeNum to);
 
     bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p) override;

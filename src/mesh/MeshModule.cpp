@@ -334,9 +334,9 @@ bool setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
     if (rxContextIsValid(rx)) {
         if (!radioPathService.validateRxContext(rx))
             return false; // stale arrival path: never fall back to the committed channel
-        const PathRef replyPath = to.pki_encrypted ? rx.path : radioPathService.replyPathFor(rx.path, to.channel);
-        const ChannelIndex replyChannel = radioPathService.channelForPath(replyPath, to.channel);
-        if (!radioPathService.bindPacket(p, replyPath, replyChannel))
+        const ChannelIndex replyChannel = to.pki_encrypted ? radioPathService.channelForPath(rx.path, to.channel)
+                                                           : radioPathService.replyChannelFor(rx.path, to.channel);
+        if (!radioPathService.bindPacket(p, rx.path, replyChannel))
             return false;
         p->channel = replyChannel;
     } else {

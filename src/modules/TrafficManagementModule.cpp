@@ -1499,16 +1499,15 @@ bool TrafficManagementModule::shouldRespondToNodeInfo(const meshtastic_MeshPacke
     if (!sendResponse)
         return true;
 
-    RxContext arrivalRx = radioPathService.rxContextFor(p);
-    if (rxContextIsValid(arrivalRx) && !p->pki_encrypted)
-        arrivalRx.path = radioPathService.replyPathFor(arrivalRx.path, p->channel);
+    const RxContext arrivalRx = radioPathService.rxContextFor(p);
     ChannelIndex replyChannel = p->channel;
     if (rxContextIsValid(arrivalRx)) {
         if (!radioPathService.validateRxContext(arrivalRx)) {
             TM_LOG_DEBUG("NodeInfo direct response: stale arrival path, forwarding request");
             return false;
         }
-        replyChannel = radioPathService.channelForPath(arrivalRx.path, p->channel);
+        replyChannel = p->pki_encrypted ? radioPathService.channelForPath(arrivalRx.path, p->channel)
+                                        : radioPathService.replyChannelFor(arrivalRx.path, p->channel);
         if (replyChannel == RADIO_PATH_CHANNEL_INVALID) {
             const uint8_t pathBit = arrivalRx.path.id < MAX_RADIO_PATHS ? (uint8_t)(1u << arrivalRx.path.id) : 0;
             if (!(nodeInfoNoMemberWarnedMask & pathBit)) {

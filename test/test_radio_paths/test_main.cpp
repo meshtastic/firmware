@@ -2141,7 +2141,8 @@ void test_sidebandDecodedRelayAndReplyStayOnArrivalPath(void)
     packetPool.release(reply);
 }
 
-/* A private channel is heard on every SF we listen on, but our own packets on it leave on the intended SF only.
+/* A private channel is heard on every SF we listen on, but what we start ourselves leaves on the intended SF.
+ * Answers go back where the request came from.
  * The secondary here is the sideband's own public channel: nothing private may be answered or relayed on it. */
 void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended(void)
 {
@@ -2171,11 +2172,11 @@ void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended(void)
             TEST_ASSERT_EQUAL_UINT8(0, frame.channel);
             TEST_ASSERT_EQUAL_INT_MESSAGE(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&frame, &rx),
                                           "an already decoded packet passes again");
-            TEST_ASSERT_TRUE_MESSAGE(radioPathService.replyPathFor(f.refs[id], 0) == f.refs[0], "replies use the intended SF");
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, radioPathService.replyChannelFor(f.refs[id], 0),
+                                            "answers keep the private channel");
         }
         TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(0, f.refs[sf9]), "receiving gives no right to send there");
-        TEST_ASSERT_TRUE_MESSAGE(radioPathService.replyPathFor(f.refs[sf9], 1) == f.refs[sf9],
-                                 "SF9's own channel answers on SF9");
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.replyChannelFor(f.refs[sf9], 1), "SF9's own channel answers itself");
 
         // SF9 has a channel of its own, but an ACK uses the private one unless the peer is known on SF9's.
         const NodeNum peer = 0x11223377;
