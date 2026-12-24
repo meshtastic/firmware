@@ -90,6 +90,9 @@
   </screenshots>
 
   <releases>
+    <release version="2.8.5" date="2026-12-24">
+      <url type="details">https://github.com/meshtastic/firmware/releases?q=tag%3Av2.8.5</url>
+    </release>
     <release version="2.8.4" date="2026-11-30">
       <url type="details">https://github.com/meshtastic/firmware/releases?q=tag%3Av2.8.4</url>
     </release>
