@@ -1463,8 +1463,8 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p, const RxContext *rxIn, const
     const bool boundPath = authorizedRef.valid();
     const bool authorizedPair = authorizedChannel != 0xff;
     if (authorizedPair && (!boundPath || authorizedChannel >= channels.getNumChannels() ||
-                           !channels.channelOnPath(authorizedChannel, authorizedRef) ||
-                           channels.hashForPath(authorizedChannel, authorizedRef) != (int16_t)p->channel)) {
+                           !channels.channelReceivesOnPath(authorizedChannel, authorizedRef) ||
+                           channels.receiveHashForPath(authorizedChannel, authorizedRef) != (int16_t)p->channel)) {
         LOG_WARN("Reject decode 0x%08x: unauthorised pair", p->id);
         LOG_INFO("Dec 0x%08x: bound path rejects hash 0x%02x", p->id, (unsigned)p->channel);
         return DecodeState::DECODE_FAILURE;
@@ -2042,9 +2042,10 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             if (activeHash < 0)
                 return meshtastic_Routing_Error_NO_CHANNEL;
             if (pathBound) {
-                // Our own packets need a member; a relay re-encoded here (traceroute) only a channel that receives
+                // Members only, except an ACK (bound to its channel) and a relay re-encoded here (traceroute)
                 const bool member = channels.channelOnPath(chIndex, pathCtx.path);
-                if (!member && (isFromUs(p) || !channels.channelReceivesOnPath(chIndex, pathCtx.path)))
+                const bool ackOrRelay = !isFromUs(p) || pathCtx.channelIndex == chIndex;
+                if (!member && !(ackOrRelay && channels.channelReceivesOnPath(chIndex, pathCtx.path)))
                     return meshtastic_Routing_Error_NO_CHANNEL;
                 if (pathCtx.wireHashOverride >= 0)
                     hash = pathCtx.wireHashOverride;

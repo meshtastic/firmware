@@ -2177,6 +2177,28 @@ void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended(void)
         TEST_ASSERT_TRUE_MESSAGE(radioPathService.replyPathFor(f.refs[sf9], 1) == f.refs[sf9],
                                  "SF9's own channel answers on SF9");
 
+        // SF9 has a channel of its own, but an ACK uses the private one unless the peer is known on SF9's.
+        const NodeNum peer = 0x11223377;
+        meshtastic_NodeInfoLite *node = nodeDB->getOrCreateMeshNode(peer);
+        TEST_ASSERT_NOT_NULL(node);
+        node->channel = 0;
+        TEST_ASSERT_EQUAL_UINT8(0, radioPathService.ackChannelFor(f.refs[sf9], 0, peer));
+        meshtastic_MeshPacket *ack = packetPool.allocZeroed();
+        TEST_ASSERT_NOT_NULL(ack);
+        ack->from = nodeDB->getNodeNum();
+        ack->to = peer;
+        ack->id = 0x71590020;
+        ack->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        ack->decoded.portnum = meshtastic_PortNum_ROUTING_APP;
+        TEST_ASSERT_TRUE(radioPathService.bindPacket(ack, f.refs[sf9], 0));
+        TxIntent ackIntent;
+        ackIntent.localOrigin = true;
+        TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*ack, ackIntent));
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, ack->channel, "the ACK keeps the private channel");
+        packetPool.release(ack);
+        node->channel = 1;
+        TEST_ASSERT_EQUAL_UINT8(1, radioPathService.ackChannelFor(f.refs[sf9], 0, peer));
+
         // A relayed traceroute is encoded again: same SF, same key and the hash its neighbours use.
         RxContext rxSf9;
         rxSf9.path = f.refs[sf9];

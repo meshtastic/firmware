@@ -783,7 +783,9 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
         if ((ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid()) {
             if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
                 return validatePacketContext(&p);
-            if (!p.pki_encrypted && (p.channel >= channels.getNumChannels() || !channels.channelOnPath(p.channel, ctx.path))) {
+            const bool ackBinding = ctx.channelIndex == p.channel && channels.channelReceivesOnPath(p.channel, ctx.path);
+            if (!p.pki_encrypted && !ackBinding &&
+                (p.channel >= channels.getNumChannels() || !channels.channelOnPath(p.channel, ctx.path))) {
                 const ChannelIndex ch = channelForPath(ctx.path, p.channel);
                 if (ch != RADIO_PATH_CHANNEL_INVALID)
                     p.channel = ch;
@@ -1126,6 +1128,17 @@ PathRef RadioPathService::replyPathFor(PathRef arrival, uint8_t channel) const
         channels.channelReceivesOnPath(channel, arrival))
         return intendedPath();
     return arrival;
+}
+
+uint8_t RadioPathService::ackChannelFor(PathRef arrival, uint8_t channel, NodeNum to)
+{
+    if (replyPathFor(arrival, channel) == arrival)
+        return channelForPath(arrival, channel);
+    // A PKI DM also reads as the primary: a peer known on the path's own channel gets its ACK there
+    const meshtastic_NodeInfoLite *node = nodeDB ? nodeDB->getMeshNode(to) : nullptr;
+    if (node && node->channel < channels.getNumChannels() && channels.channelOnPath(node->channel, arrival))
+        return node->channel;
+    return channel;
 }
 
 bool RadioPathService::retain(PathRef ref)

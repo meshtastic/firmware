@@ -39,6 +39,7 @@ class RadioPathService
     uint8_t copyPublishedPaths(RadioPath *, PathRef *, uint8_t) const { return 0; }
     uint8_t channelForPath(PathRef, uint8_t requested) { return requested; }
     PathRef replyPathFor(PathRef arrival, uint8_t) const { return arrival; }
+    uint8_t ackChannelFor(PathRef, uint8_t channel, NodeNum) { return channel; }
     bool prepareTx(RadioInterface &, meshtastic_MeshPacket &) { return true; }
     void finishTx(RadioInterface &, meshtastic_MeshPacket &, TxOutcome) {}
     bool txAttemptActive(const RadioInterface &) const { return false; }
@@ -120,6 +121,8 @@ class RadioPathService : public RadioPathHook
     uint8_t channelForPath(PathRef ref, uint8_t requested);
     /// Where a channel reply goes: the arrival path, or the intended one if the channel only receives there.
     PathRef replyPathFor(PathRef arrival, uint8_t channel) const;
+    /// Channel for an ACK or NAK on the arrival path. May be one that otherwise only receives there.
+    uint8_t ackChannelFor(PathRef arrival, uint8_t channel, NodeNum to);
 
     bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p) override;
     void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome) override;

@@ -717,8 +717,8 @@ void test_sidebandNoChannel_nakDropsCleanlyAndPkiReplyEncodesAsPki(void)
     packetPool.release(req);
 }
 
-/* With a private channel, answers to what a sideband heard go out on the intended path instead of being dropped.
- * A PKI answer needs no channel, so it stays where the peer is. */
+/* With a private channel, an ACK goes back on the SF the packet came in on: a node on one SF hears nothing else.
+ * Other channel answers go out on the intended path. A PKI answer needs no channel, so it stays where the peer is. */
 void test_sidebandPrivateChannel_answersOnIntendedPath(void)
 {
     PathRef sf9;
@@ -734,9 +734,15 @@ void test_sidebandPrivateChannel_answersOnIntendedPath(void)
         pipelineRouting->allocAckNak(meshtastic_Routing_Error_NONE, REMOTE_NODE, 0x12340011, 0, 2, nullptr, &rx);
     TEST_ASSERT_NOT_NULL(ack);
     TEST_ASSERT_TRUE(packetPool.readPacketContext(ack, ctx));
-    TEST_ASSERT_TRUE_MESSAGE(ctx.path == home, "ACK leaves on the intended path");
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == sf9, "ACK leaves on the SF the packet came in on");
     TEST_ASSERT_EQUAL_UINT8(0, ack->channel);
+    TxIntent intent;
+    intent.localOrigin = true;
+    TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*ack, intent));
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(ack, ctx));
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == sf9, "choosing the path to send on leaves the ACK there");
     TEST_ASSERT_EQUAL_INT(meshtastic_Routing_Error_NONE, perhapsEncode(ack));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)channels.receiveHashForPath(0, sf9), ack->channel, "with the hash used on that SF");
     packetPool.release(ack);
 
     for (const bool pki : {false, true}) {

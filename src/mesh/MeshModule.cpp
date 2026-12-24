@@ -94,13 +94,9 @@ meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, Nod
             packetPool.release(p);
             return nullptr;
         }
-        PathRef replyPath = rx.path;
-        ChannelIndex replyChannel = radioPathService.channelForPath(replyPath, chIndex);
-        if (replyChannel == RADIO_PATH_CHANNEL_INVALID && !isToUs(p)) {
-            replyPath = radioPathService.replyPathFor(rx.path, chIndex);
-            replyChannel = radioPathService.channelForPath(replyPath, chIndex);
-        }
-        if (!radioPathService.bindPacket(p, replyPath, replyChannel)) {
+        // Always where the sender was heard: a node on one SF hears nothing else
+        const ChannelIndex replyChannel = radioPathService.ackChannelFor(rx.path, chIndex, to);
+        if (!radioPathService.bindPacket(p, rx.path, replyChannel)) {
             LOG_WARN("Drop reply 0x%08x: no arrival path", p->id);
             packetPool.release(p);
             return nullptr;
