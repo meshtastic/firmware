@@ -43,7 +43,7 @@ uint8_t LR2021Interface::armedReceivePaths(RadioPath *out, uint8_t maxCount) con
 
 bool LR2021Interface::init()
 {
-    const bool ok = LR20x0Interface<LR2021>::init();
+    const bool ok = LR20x0Interface<LR2021Patched>::init();
     if (!ok)
         return false;
     // A single detector is already programmed and receiving from the base init. Do not run the
@@ -242,7 +242,7 @@ bool LR2021Interface::reconfigure()
             }
         }
         deferReconfigureStartReceive = true;
-        const bool ok = LR20x0Interface<LR2021>::reconfigure();
+        const bool ok = LR20x0Interface<LR2021Patched>::reconfigure();
         if (!ok) {
             LOG_ERROR("LR2021 target path reconfig failed");
             clearAppliedMap(false);
@@ -272,7 +272,7 @@ bool LR2021Interface::reconfigure()
             return false;
         }
         deferReconfigureStartReceive = true;
-        const bool ok = LR20x0Interface<LR2021>::reconfigure();
+        const bool ok = LR20x0Interface<LR2021Patched>::reconfigure();
         if (!ok)
             LOG_ERROR("LR2021 empty listen-set reconfig failed");
         clearAppliedMap();
@@ -303,7 +303,7 @@ bool LR2021Interface::reconfigure()
     }
     setPendingPathOverride(main.path, refs[main.pathId]);
     deferReconfigureStartReceive = true;
-    const bool ok = LR20x0Interface<LR2021>::reconfigure();
+    const bool ok = LR20x0Interface<LR2021Patched>::reconfigure();
     if (!ok) {
         LOG_ERROR("LR2021 listen-set reconfig failed");
         clearAppliedMap();
@@ -342,7 +342,7 @@ bool LR2021Interface::recoverChipStateLoss()
 {
     recoveryArmed = false;
     const bool txAttempt = radioPathService.txAttemptActive(*this);
-    if (!LR20x0Interface<LR2021>::fullBegin(getFreq())) {
+    if (!LR20x0Interface<LR2021Patched>::fullBegin(getFreq())) {
         if (txAttempt) {
             clearAppliedMap(false);
             if (!radioPathService.singlePath())
@@ -383,7 +383,7 @@ bool LR2021Interface::recoverChipStateLoss()
     if (appliedPath != mainPlannedRef) {
         setPendingPathOverride(main.path, mainPlannedRef);
         deferReconfigureStartReceive = true;
-        if (!LR20x0Interface<LR2021>::reconfigure()) {
+        if (!LR20x0Interface<LR2021Patched>::reconfigure()) {
             LOG_ERROR("LR2021 recovery main path program failed");
             clearAppliedMap();
             return false;
@@ -436,7 +436,8 @@ bool LR2021Interface::readRxDetector(uint8_t &detector) const
     }
     uint8_t cr = 0;
     bool crc = false;
-    int16_t state = const_cast<LR2021 &>(lora).getLoRaPacketStatus(&cr, &crc, nullptr, nullptr, nullptr, nullptr, &detector);
+    int16_t state =
+        const_cast<LR2021Patched &>(lora).getLoRaPacketStatus(&cr, &crc, nullptr, nullptr, nullptr, nullptr, &detector);
     return state == RADIOLIB_ERR_NONE && detector != 0xff;
 }
 

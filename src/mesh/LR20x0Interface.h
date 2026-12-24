@@ -112,6 +112,12 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     /** A FIFO's fill level in bytes, from GET_TX_FIFO_LEVEL or GET_RX_FIFO_LEVEL; false on SPI failure */
     bool readFifoLevel(uint16_t cmd, uint16_t &level);
 
+    /** lora.begin() with the PRAM load armed for right after its chip reset */
+    int16_t beginChip(float freq, float tcxoVoltage);
+
+    /** Set by sleep(): the chip slept without retention and lost its PRAM, so the next reconfigure() runs begin() */
+    bool patchLostInSleep = false;
+
     /** Board LF PA table after begin(); HF keeps RadioLib default. Warn-only on setOutputPower miss. */
     void applyCustomLfPaTable(float freq);
 

@@ -84,10 +84,10 @@ class TestLr2021Interface : public LR2021Interface
     {
     }
 
-    using LR20x0Interface<LR2021>::applyRegulator;
-    using LR20x0Interface<LR2021>::isChannelActive;
-    using LR20x0Interface<LR2021>::launchTransmit;
-    using LR20x0Interface<LR2021>::startReceive;
+    using LR20x0Interface<LR2021Patched>::applyRegulator;
+    using LR20x0Interface<LR2021Patched>::isChannelActive;
+    using LR20x0Interface<LR2021Patched>::launchTransmit;
+    using LR20x0Interface<LR2021Patched>::startReceive;
 
     const RadioPath &currentPath() const { return getResolvedPath(); }
     uint32_t packetTime(uint32_t pl) { return getPacketTime(pl, false); }
@@ -515,6 +515,45 @@ static void test_lr20x0_interface_reports_rejected_rx_arm()
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     TEST_ASSERT_FALSE(iface.appliedPathForDetector(0).valid());
 #endif
+
+    portduino_config.tcxo_optional = savedTcxoOptional;
+    portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
+}
+#endif
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// A chip that already runs the wanted PRAM patch must not be written over again: repeated
+// begin/reconfigure must skip the load (writes/activate) instead of stalling PRAM with -705.
+static void test_lr20x0_interface_skips_reload_of_running_pram_patch()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    configureSinglePathEu868();
+
+    const bool savedTcxoOptional = portduino_config.tcxo_optional;
+    const int savedDio3Voltage = portduino_config.dio3_tcxo_voltage;
+    portduino_config.tcxo_optional = false;
+    portduino_config.dio3_tcxo_voltage = 0;
+
+    RecordingHal &bootHal = freshHal();
+    bootHal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x00, 0x01, 0x18}, 1);
+    bootHal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, 0x00, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+    lr2021ScriptNoPendingIrq(bootHal);
+    const std::vector<uint8_t> pramStateRead = {static_cast<uint8_t>(RADIOLIB_LR2021_CMD_READ_REG_MEM_32 >> 8),
+                                                static_cast<uint8_t>(RADIOLIB_LR2021_CMD_READ_REG_MEM_32 & 0xFF),
+                                                0x80,
+                                                0x0F,
+                                                0xF8,
+                                                0x02};
+    bootHal.reply(pramStateRead, 0x04, {0x04, 0x00, 0x60, 0x0D, 0xB0, 0x02, 0x00, 0x03, 0x13, 0x04}, 1);
+
+    TEST_ASSERT_TRUE_MESSAGE(iface.init(), "init with the wanted PRAM patch already running must succeed");
+    TEST_ASSERT_GREATER_THAN_UINT32(0, bootHal.count(pramStateRead));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bootHal.count(op16(RADIOLIB_LR2021_CMD_ACTIVATE_PRAM)),
+                                     "a running wanted PRAM patch must not be reloaded or activated again");
+    TEST_ASSERT_TRUE(iface.reconfigure());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bootHal.count(op16(RADIOLIB_LR2021_CMD_ACTIVATE_PRAM)),
+                                     "a later single-path commit must not reload PRAM");
 
     portduino_config.tcxo_optional = savedTcxoOptional;
     portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
@@ -1241,6 +1280,7 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_interface_reports_rejected_rx_arm);
 #endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_lr20x0_interface_skips_reload_of_running_pram_patch);
 #endif
     RUN_TEST(test_lr20x0_interface_reconfigure_ldroCommandCount);
     RUN_TEST(test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo);
