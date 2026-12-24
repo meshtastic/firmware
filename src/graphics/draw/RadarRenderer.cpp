@@ -316,7 +316,6 @@ static void drawNodeLabels(OLEDDisplay *display, const uint8_t *font, const std:
     display->setTextAlignment(TEXT_ALIGN_LEFT);
     const int h = _fontHeight(font) - 1;
     const int r = markerRadius();
-    taken.insert(taken.end(), markers.begin(), markers.end());
     for (size_t i = 0; i < nodes.size(); i++) {
         char name[10] = "";
         nodeLabel(name, sizeof(name), nodes[i]);
@@ -327,8 +326,13 @@ static void drawNodeLabels(OLEDDisplay *display, const uint8_t *font, const std:
         const int w = display->getStringWidth(name);
         const int px = (markers[i].x0 + markers[i].x1) / 2;
         const int py = (markers[i].y0 + markers[i].y1) / 2 - 1 + (penMarker((uint8_t)i) ? 1 : 0);
+        std::vector<LabelBox> blocked = taken;
+        for (size_t j = 0; j < markers.size(); j++) {
+            if (j != i)
+                blocked.push_back(markers[j]);
+        }
         LabelBox box;
-        if (!placeLabel(px, py, r, w, h, bounds, taken, box))
+        if (!placeLabel(px, py, r, w, h, bounds, blocked, box))
             continue;
         display->setColor(BLACK);
         display->fillRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
