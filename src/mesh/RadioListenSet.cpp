@@ -3,6 +3,7 @@
 #include "RadioListenSet.h"
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 uint8_t lr2021DetectionFactor(uint8_t sf)
 {
@@ -254,47 +255,44 @@ ListenSetPlan buildListenSet(const ListenCandidate *candidates, uint8_t candidat
             addSideband(sf);
     }
 
-    // Select compatible subset in priority order; RX main is the smallest SF in the accepted set.
+    // Take the best-placed SF that fits, then start again from the top: SF10 is refused beside SF11 and SF12, where the
+    // main detector allows one side, but fits once SF9 is there to be the main detector.
     ListenSetEntry selected[LR2021_MAX_DETECTORS];
     uint8_t selectedCount = 0;
-    for (uint8_t i = 0; i < orderedCount; i++) {
-        const ListenCandidate &c = ordered[i];
-        if (selectedCount >= LR2021_MAX_DETECTORS) {
-            addOmission(plan, c.pathId, c.path.spreadFactor, ListenOmissionReason::Capacity);
+    bool taken[2 * MAX_RADIO_PATHS] = {};
+    ListenOmissionReason refused[2 * MAX_RADIO_PATHS];
+    std::fill(std::begin(refused), std::end(refused), ListenOmissionReason::Capacity);
+    for (uint8_t i = 0; i < orderedCount && selectedCount < LR2021_MAX_DETECTORS;) {
+        if (taken[i]) {
+            i++;
             continue;
         }
+        const ListenCandidate &c = ordered[i];
+        // Selection validation always uses RX order (smallest SF on the main detector).
         RadioPath tentative[LR2021_MAX_DETECTORS];
+        uint8_t at = selectedCount;
         for (uint8_t j = 0; j < selectedCount; j++)
             tentative[j] = selected[j].path;
-        tentative[selectedCount] = c.path;
-        const uint8_t tentativeCount = selectedCount + 1;
-        // Selection validation always uses RX order (smallest SF main).
-        for (uint8_t a = 1; a < tentativeCount; a++) {
-            RadioPath key = tentative[a];
-            uint8_t b = a;
-            while (b > 0 && tentative[b - 1].spreadFactor > key.spreadFactor) {
-                tentative[b] = tentative[b - 1];
-                b--;
-            }
-            tentative[b] = key;
-        }
-        const ListenSetIssue issue = validateListenSet(tentative, tentativeCount, ListenSetOrder::Rx);
+        for (; at > 0 && tentative[at - 1].spreadFactor > c.path.spreadFactor; at--)
+            tentative[at] = tentative[at - 1];
+        tentative[at] = c.path;
+        const ListenSetIssue issue = validateListenSet(tentative, selectedCount + 1, ListenSetOrder::Rx);
         if (issue != ListenSetIssue::None) {
-            addOmission(plan, c.pathId, c.path.spreadFactor, omissionForIssue(issue));
+            refused[i++] = omissionForIssue(issue);
             continue;
         }
-        selected[selectedCount++] = ListenSetEntry{c.pathId, 0xff, c.path};
+        // Keep the entries sorted by SF, as the detectors are
+        for (uint8_t j = selectedCount; j > at; j--)
+            selected[j] = selected[j - 1];
+        selected[at] = ListenSetEntry{c.pathId, 0xff, c.path};
+        selectedCount++;
+        taken[i] = true;
+        i = 0;
     }
+    for (uint8_t i = 0; i < orderedCount; i++)
+        if (!taken[i])
+            addOmission(plan, ordered[i].pathId, ordered[i].path.spreadFactor, refused[i]);
 
-    for (uint8_t a = 1; a < selectedCount; a++) {
-        ListenSetEntry key = selected[a];
-        uint8_t b = a;
-        while (b > 0 && selected[b - 1].path.spreadFactor > key.path.spreadFactor) {
-            selected[b] = selected[b - 1];
-            b--;
-        }
-        selected[b] = key;
-    }
     plan.count = selectedCount;
     for (uint8_t i = 0; i < selectedCount; i++) {
         plan.entries[i] = selected[i];

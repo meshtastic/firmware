@@ -973,6 +973,42 @@ void test_lr2021ListenSet_builderSidebandPreference()
         TEST_ASSERT_EQUAL_UINT8(explicitLowSf[i], plan.entries[i].path.spreadFactor);
 }
 
+// The side SFs generated for every lead from SF12 to SF6, at each ordinary bandwidth: nearest faster ones first, down to SF7,
+// then slower ones. SF12 needs SF10 tried again: it is refused beside SF11 and SF12 alone, and allowed once SF9 is in the set.
+void test_lr2021ListenSet_sideSfsForEveryLead()
+{
+    static const struct {
+        uint8_t lead;
+        uint8_t sides[3]; // in path id order, 1 to 3
+    } cases[] = {{12, {11, 10, 9}}, {11, {10, 9, 8}}, {10, {9, 8, 7}}, {9, {8, 7, 10}},
+                 {8, {7, 9, 10}},   {7, {8, 9, 10}},  {6, {7, 8, 9}}};
+    ListenSetBuildOptions options;
+    options.autoSidebands = true;
+    for (float bw : {125.0f, 250.0f, 500.0f}) {
+        for (const auto &expected : cases) {
+            ListenCandidate c;
+            c.kind = ListenCandidateKind::Intended;
+            c.pathId = 0;
+            c.path = listenPath(expected.lead, bw);
+            const ListenSetPlan plan = buildListenSet(&c, 1, options);
+            char msg[48];
+            snprintf(msg, sizeof(msg), "lead SF%u at %u kHz", (unsigned)expected.lead, (unsigned)bw);
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(4, plan.count, msg);
+            uint8_t sfOfPath[4] = {};
+            for (uint8_t i = 0; i < 4; i++) {
+                const ListenSetEntry &entry = plan.entries[i];
+                TEST_ASSERT_LESS_THAN_UINT8_MESSAGE(4, entry.pathId, msg);
+                sfOfPath[entry.pathId] = entry.path.spreadFactor;
+                TEST_ASSERT_EQUAL_UINT8_MESSAGE(i, entry.detector, msg);
+                if (i)
+                    TEST_ASSERT_GREATER_THAN_UINT8_MESSAGE(plan.entries[i - 1].path.spreadFactor, entry.path.spreadFactor, msg);
+            }
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(expected.lead, sfOfPath[0], msg);
+            TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(expected.sides, &sfOfPath[1], 3, msg);
+        }
+    }
+}
+
 void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
 {
     ListenSetBuildOptions options;
@@ -1272,7 +1308,7 @@ void test_sidebandNoMatchingPreset_keepsParentIdentity(void)
     SidebandFixture f;
     configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_EU_868,
                              meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, "MediumSlow");
-    // LONG_SLOW's accepted sidebands are SF8/SF9/SF11/SF12; SF9 at 125 kHz has no offered EU preset.
+    // LONG_SLOW listens on SF9/SF10/SF11/SF12; SF9 at 125 kHz has no offered EU preset.
     uint8_t sfNoPreset = sidebandIdForSf(f, 9);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 125.0f, f.paths[sfNoPreset].bandwidthKHz);
     TEST_ASSERT_EQUAL_INT_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, (int)f.paths[sfNoPreset].preset,
@@ -3521,6 +3557,7 @@ void setup()
     RUN_TEST(test_lr2021ListenSet_validatorRuleBoundaries);
     RUN_TEST(test_lr2021ListenSet_validatorBudgetAndPinPermissiveCases);
     RUN_TEST(test_lr2021ListenSet_builderSidebandPreference);
+    RUN_TEST(test_lr2021ListenSet_sideSfsForEveryLead);
     RUN_TEST(test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds);
     RUN_TEST(test_sidebandDerivation_namesMatchPresetAndKeepParentRf);
     RUN_TEST(test_sidebandNoMatchingPreset_keepsParentIdentity);
