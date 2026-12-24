@@ -112,7 +112,8 @@ class Channels
     bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &pathRef);
 
     // Replace RAM-only membership masks and the per-path hash cache after a path table commit.
-    void applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision);
+    /// Returns true if any channel's membership or hash on a path is not what it was.
+    bool applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision);
     void clearPathTable();
 #endif
 

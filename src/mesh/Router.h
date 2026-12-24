@@ -72,6 +72,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 
   protected:
     std::unique_ptr<RadioInterface> iface = nullptr;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    static constexpr bool pathTransactionOpen() { return false; }
+#else
     /// Set while an owner settings transaction drains radio ingress/TX and publishes paths.
     std::atomic<bool> pathTransactionActive{false};
     mutable concurrency::Lock pathWorkLock;
@@ -80,6 +83,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
         concurrency::LockGuard guard(&pathWorkLock);
         pathTransactionActive.store(true, std::memory_order_relaxed);
     }
+    bool pathTransactionOpen() const { return pathTransactionActive.load(std::memory_order_relaxed); }
+#endif
 
   public:
     using PacketHistory::wasHeardFromSender;

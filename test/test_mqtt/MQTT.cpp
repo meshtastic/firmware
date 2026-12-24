@@ -640,6 +640,7 @@ void test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath(void)
 {
     PathRef target;
     configureMqttPathFixture(target);
+    MQTTUnitTest::restart(); // waits for the "test" topic, so it comes before the name is blanked
     channelFile.channels[0].settings.name[0] = '\0';
     channelFile.channels[1].role = meshtastic_Channel_Role_DISABLED;
     channels.onConfigChanged();
@@ -649,7 +650,6 @@ void test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath(void)
     uint8_t masks[MAX_NUM_CHANNELS] = {};
     masks[0] = 3;
     channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
-    MQTTUnitTest::restart();
     const int16_t sideHash = channels.hashForPath(0, target);
     TEST_ASSERT_NOT_EQUAL(sideHash, channels.hashForPath(0, refs[0]));
 

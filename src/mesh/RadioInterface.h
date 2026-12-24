@@ -250,8 +250,10 @@ class RadioInterface
     /// \return true if initialisation succeeded.
     virtual bool reconfigure();
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     /** Reprogram the radio from an explicit RF path snapshot without consulting config.lora. */
     bool reconfigureWithPath(const RadioPath &path, const PathRef &pathRef = PathRef{});
+#endif
 
     /** Refresh the applied path reference after a path-table rebuild left the home PHY unchanged. */
     bool refreshAppliedPath();
@@ -359,6 +361,9 @@ class RadioInterface
     /** The immutable RF path last resolved from the committed config. */
     [[nodiscard]] const RadioPath &getResolvedPath() const { return resolvedPath; }
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    bool readRxDetector(uint8_t &) const { return false; }
+#else
     /** Path identity programmed for a detector; drivers expose their applied map only. */
     virtual PathRef appliedPathForDetector(uint8_t detector) const { return detector == 0 ? appliedPath : PathRef{}; }
 
@@ -368,6 +373,7 @@ class RadioInterface
         detector = appliedDetector;
         return true;
     }
+#endif
 
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }

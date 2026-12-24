@@ -199,6 +199,17 @@ struct RoutingAuthIdentity {
     uint8_t channel = RADIO_PATH_CHANNEL_INVALID;
 };
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+static RoutingAuthIdentity routingAuthIdentityFor(const meshtastic_MeshPacket *, const RxContext *)
+{
+    return RoutingAuthIdentity{};
+}
+
+static bool sameRoutingAuthIdentity(const RoutingAuthIdentity &, const RoutingAuthIdentity &)
+{
+    return true; // every packet arrives the same way
+}
+#else
 static RoutingAuthIdentity routingAuthIdentityFor(const meshtastic_MeshPacket *packet, const RxContext *rx)
 {
     RoutingAuthIdentity id;
@@ -229,6 +240,7 @@ static bool sameRoutingAuthIdentity(const RoutingAuthIdentity &a, const RoutingA
         return a.path == b.path;
     return a.kind != RoutingAuthArrival::MqttPath || (a.path == b.path && a.channel == b.channel);
 }
+#endif
 
 struct RoutingAuthCache {
     bool valid = false;
@@ -447,8 +459,10 @@ void Router::enqueueReceivedMessage(meshtastic_MeshPacket *p)
 {
     bool admitted = false;
     {
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
         concurrency::LockGuard guard(&pathWorkLock);
-        if (!pathTransactionActive.load(std::memory_order_relaxed)) {
+#endif
+        if (!pathTransactionOpen()) {
             // Admission and queue insertion are atomic against the owner transaction drain.
             while (!fromRadioQueue.enqueue(p, 0)) {
                 meshtastic_MeshPacket *old_p;
@@ -638,7 +652,7 @@ void Router::resumeRadioPathWork()
 
 ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
-    if (pathTransactionActive.load(std::memory_order_relaxed)) {
+    if (pathTransactionOpen()) {
         packetPool.release(p);
         return ERRNO_DISABLED;
     }
@@ -768,7 +782,7 @@ ErrorCode Router::dropForDutyCycle(meshtastic_MeshPacket *p)
 
 ErrorCode Router::send(meshtastic_MeshPacket *p)
 {
-    if (pathTransactionActive.load(std::memory_order_relaxed)) {
+    if (pathTransactionOpen()) {
         packetPool.release(p);
         return ERRNO_DISABLED;
     }
@@ -995,9 +1009,11 @@ bool Router::findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
 
 bool Router::cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
 {
+    if (!path.valid())
+        return cancelSending(from, id);
     if (!iface)
         return false;
-    const bool cancelled = path.valid() ? iface->cancelSendingOnPath(from, id, path) : iface->cancelSending(from, id);
+    const bool cancelled = iface->cancelSendingOnPath(from, id, path);
     if (cancelled)
         removeRelayer(nodeDB->getLastByteOfNodeNum(nodeDB->getNodeNum()), id, from);
     return cancelled;

@@ -3475,6 +3475,18 @@ static void test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic()
     TEST_ASSERT_EQUAL_UINT32(oldGeneration, generationAfterUnrelated);
     TEST_ASSERT_TRUE_MESSAGE(stillValid, "a queued packet must keep its path");
 
+    // What we know of a peer survives that too, until a channel number stands for another channel.
+    const NodeNum peer = 0x0C0C0C0C;
+    NodeRfEvidence evidence;
+    nodeDB->noteRfEvidence(peer, radioPathService.refFor(0), 0, true);
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_TRUE_MESSAGE(nodeDB->getRfEvidence(peer, evidence), "an unrelated save must keep what we know of a peer");
+    channels.getByIndex(0).settings.psk.size = 1;
+    channels.getByIndex(0).settings.psk.bytes[0] = 7;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_EQUAL_INT(0, radio->drops);
+    TEST_ASSERT_FALSE_MESSAGE(nodeDB->getRfEvidence(peer, evidence), "a changed channel must not be assumed for it");
+
     config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
     TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
     TEST_ASSERT_EQUAL_INT_MESSAGE(1, radio->drops, "a preset change does replace the paths");

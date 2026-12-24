@@ -517,6 +517,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     // Whether a look has found HEADER_VALID since this hold began, which makes it a frame rather than a bare preamble.
     bool preambleHoldHeaderSeen = false;
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     /**
      * Paths the radio is currently armed to receive, in detector order. The base single-PHY driver answers
      * its resolved path once; a multi-detector driver overrides this with the set it actually programmed.
@@ -531,6 +532,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** Airtime in milliseconds for totalPacketLen on one receive path at codingRate, with or without CRC. */
     uint32_t receivePathPacketMsec(const RadioPath &path, uint32_t totalPacketLen, uint8_t codingRate, bool crcEnabled) const;
+#endif
 
     /** Longest packet time at totalPacketLen across the armed receive paths; one path uses getPacketTime. */
     uint32_t receiveMaxPacketTimeMsec(uint32_t totalPacketLen);

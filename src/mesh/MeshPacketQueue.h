@@ -14,7 +14,12 @@ class MeshPacketQueue
 {
     struct QueueEntry {
         meshtastic_MeshPacket *packet;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+        static constexpr uint8_t pathRank = 0;
+        QueueEntry(meshtastic_MeshPacket *p, uint8_t) : packet(p) {}
+#else
         uint8_t pathRank;
+#endif
     };
 
     size_t maxLen;
@@ -24,6 +29,8 @@ class MeshPacketQueue
     /** Replace a lower priority package in the queue with 'mp' (provided there are lower pri packages). Return true if replaced.
      */
     bool replaceLowerPriorityPacketLocked(meshtastic_MeshPacket *mp, uint8_t pathRank);
+    /// Put an entry in its sorted place, before (ahead) or after the entries that rank equal to it.
+    void insertLocked(const QueueEntry &entry, bool ahead);
     bool enqueueLocked(meshtastic_MeshPacket *p, uint8_t pathRank, bool *dropped = nullptr);
 
   public:

@@ -1107,7 +1107,8 @@ bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged, bool *busy
     if (channelFile.channels_count == MAX_NUM_CHANNELS && !sidebandWorkPending() && radioPathService.settingsMatchTable()) {
         channels.onConfigChanged();
         initRegion();
-        radioPathService.refreshChannels();
+        if (radioPathService.refreshChannels())
+            clearRfEvidence(); // it records channel numbers, and they may now be other channels
         if (rIf && !rIf->reconfigure()) {
             LOG_ERROR("Radio reconfigure failed; radio disabled, settings unsaved");
             rIf->disable();

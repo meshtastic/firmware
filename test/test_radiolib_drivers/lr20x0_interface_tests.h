@@ -91,7 +91,9 @@ class TestLr2021Interface : public LR2021Interface
 
     const RadioPath &currentPath() const { return getResolvedPath(); }
     uint32_t packetTime(uint32_t pl) { return getPacketTime(pl, false); }
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     uint8_t armedPaths(RadioPath *out, uint8_t maxCount) const { return armedReceivePaths(out, maxCount); }
+#endif
 
     // The plain chip command: setStandbyXOSC() would also latch XOSC standby into the suite's shared driver.
     int16_t chipStandby(uint8_t mode) { return lora.standby(mode); }
@@ -400,7 +402,9 @@ static void test_lr20x0_interface_single_path_boot_and_commit_skip_side_detector
     TEST_ASSERT_TRUE_MESSAGE(iface.receiving(), "single-path init must arm RX");
     TEST_ASSERT_FALSE(iface.rxOfflineNow());
     TEST_ASSERT_FALSE(iface.disabledNow());
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     TEST_ASSERT_TRUE(iface.appliedPathForDetector(0).valid());
+#endif
 
     meshtastic_MeshPacket *p = packetPool.allocZeroed();
     TEST_ASSERT_NOT_NULL(p);
@@ -460,7 +464,9 @@ static void test_lr20x0_interface_reports_rejected_rx_arm()
     TEST_ASSERT_FALSE_MESSAGE(iface.reconfigure(), "failed RX arm must fail the reconfigure");
     TEST_ASSERT_TRUE_MESSAGE(iface.rxOfflineNow(), "failed RX arm must leave rxOffline set");
     TEST_ASSERT_FALSE(iface.receiving());
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     TEST_ASSERT_FALSE(iface.appliedPathForDetector(0).valid());
+#endif
 
     portduino_config.tcxo_optional = savedTcxoOptional;
     portduino_config.dio3_tcxo_voltage = savedDio3Voltage;
@@ -971,6 +977,8 @@ static void test_lr2021_handoffOnTxPathFinishesBeforeListenSetReturns()
     auto &iface = lr20x0Interface(hal);
     const LoRaRadioType savedType = radioType;
     configureManualSidebandPaths(hal, iface, 2);
+    const uint8_t listening = iface.appliedDetectorCountForTest(); // automatic sidebands add a third
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT8(2, listening);
     meshtastic_MeshPacket *p = makeBoundPacket(radioPathService.refFor(0), 0x71002003);
     TEST_ASSERT_TRUE(RadioPathHooks::prepareTx(iface, *p));
     TEST_ASSERT_TRUE(radioPathService.txAttemptSwitched(iface));
@@ -986,7 +994,7 @@ static void test_lr2021_handoffOnTxPathFinishesBeforeListenSetReturns()
     iface.endHandoff();
     TEST_ASSERT_TRUE(iface.receiving());
     TEST_ASSERT_FALSE(radioPathService.txAttemptActive(iface));
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, iface.appliedDetectorCountForTest(), "both detectors must be back");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(listening, iface.appliedDetectorCountForTest(), "every detector must be back");
     packetPool.release(p);
     radioType = savedType;
 }

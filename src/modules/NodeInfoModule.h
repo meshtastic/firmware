@@ -64,7 +64,16 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
     /// Sender -> uptime seconds (Time::getUptimeSecs()) at our last reply. Seconds, not millis:
     /// the suppression window is hours wide. See handleReceivedProtobuf().
     /// Keyed by path as well: a reply on one is not heard on another.
-    std::map<std::pair<NodeNum, uint8_t>, uint32_t> lastNodeInfoSeen;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    using SeenKey = NodeNum;
+    static SeenKey seenKey(NodeNum node, uint8_t) { return node; }
+    static NodeNum seenNode(SeenKey key) { return key; }
+#else
+    using SeenKey = std::pair<NodeNum, uint8_t>;
+    static SeenKey seenKey(NodeNum node, uint8_t pathId) { return {node, pathId}; }
+    static NodeNum seenNode(const SeenKey &key) { return key.first; }
+#endif
+    std::map<SeenKey, uint32_t> lastNodeInfoSeen;
     /// Per-path send timestamps for the multi-path rate limit; single path uses TransmitHistory.
     uint32_t lastSentPathMsec[MAX_RADIO_PATHS] = {};
     /// Paths whose no-channel-member NodeInfo drop has already been logged.

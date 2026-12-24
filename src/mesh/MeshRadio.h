@@ -155,7 +155,8 @@ static inline float clampBandwidthKHz(float bwKHz)
     return bwKHz;
 }
 
-static inline float bwCodeToKHz(uint16_t bwCode)
+// Not static: one copy for the whole image, not one per file
+inline float bwCodeToKHz(uint16_t bwCode)
 {
     if (bwCode == 8)
         return 7.8f;
@@ -182,7 +183,7 @@ static inline float bwCodeToKHz(uint16_t bwCode)
     return (float)bwCode;
 }
 
-static inline uint16_t bwKHzToCode(float bwKHz)
+inline uint16_t bwKHzToCode(float bwKHz)
 {
     if (bwKHz > 7.7f && bwKHz < 7.9f)
         return 8;
@@ -219,8 +220,8 @@ static inline uint16_t clampBandwidthCode(uint16_t bwCode)
     return bwCode;
 }
 
-static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, float &bwKHz, uint8_t &sf,
-                                       uint8_t &cr)
+inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, float &bwKHz, uint8_t &sf,
+                                uint8_t &cr)
 {
     switch (preset) {
     case PRESET(SHORT_TURBO):
@@ -306,7 +307,7 @@ static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset 
     }
 }
 
-static inline float modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora)
+inline float modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora)
 {
     float bwKHz = 0;
     uint8_t sf = 0;

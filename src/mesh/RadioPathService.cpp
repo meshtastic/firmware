@@ -414,14 +414,15 @@ bool RadioPathService::settingsMatchTable() const
     return true;
 }
 
-void RadioPathService::refreshChannels()
+bool RadioPathService::refreshChannels()
 {
     BuiltRadioPaths built;
     if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
-        return;
-    channels.applyPathTable(built.paths, built.count, built.channelMasks, channelRevision());
+        return true;
+    const bool changed = channels.applyPathTable(built.paths, built.count, built.channelMasks, channelRevision());
     concurrency::LockGuard guard(&lock);
     leadChannels[0] = built.pathChannels[0]; // the primary may have moved to another slot
+    return changed;
 }
 
 bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)

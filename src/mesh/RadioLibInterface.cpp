@@ -197,6 +197,7 @@ bool RadioLibInterface::canSendImmediately()
         return true;
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 uint32_t RadioLibInterface::receivePathPacketMsec(const RadioPath &path, uint32_t totalPacketLen, uint8_t codingRate,
                                                   bool crcEnabled) const
 {
@@ -220,6 +221,7 @@ uint32_t RadioLibInterface::receivePathPacketMsec(const RadioPath &path, uint32_
         fallback.flags &= (uint16_t)~RADIO_PATH_FLAG_CRC;
     return radioPathTimeOnAirMsec(fallback, totalPacketLen);
 }
+#endif
 
 uint32_t RadioLibInterface::receiveMaxPacketTimeMsec(uint32_t totalPacketLen)
 {
@@ -295,9 +297,10 @@ bool RadioLibInterface::preambleHoldPeekable()
 {
     // A frame we could decode has shown its header by now, so what is left is noise or LoRa we cannot read. Neither is
     // worth the rest of a max-frame hold: let the pre-TX CAD listen and decide (#11933).
+    uint32_t graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     RadioPath paths[MAX_RADIO_PATHS];
     const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
-    uint32_t graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
     if (count > 1) {
         graceMsec = 0;
         for (uint8_t i = 0; i < count; i++) {
@@ -308,6 +311,7 @@ bool RadioLibInterface::preambleHoldPeekable()
         if (!graceMsec)
             graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
     }
+#endif
     return preambleHoldActive() && !preambleHoldHeaderSeen && Throttle::hasElapsed(preambleHoldStart, graceMsec);
 }
 

@@ -112,13 +112,19 @@ bool MeshPacketQueue::enqueueLocked(meshtastic_MeshPacket *p, uint8_t rank, bool
         *dropped = false;
     }
 
-    // Find the correct position using upper_bound to maintain a stable order
-    const QueueEntry incoming{p, rank};
-    auto it = std::upper_bound(queue.begin(), queue.end(), incoming, [](const QueueEntry &lhs, const QueueEntry &rhs) {
-        return CompareMeshPacketFunc(lhs.packet, lhs.pathRank, rhs.packet, rhs.pathRank);
-    });
-    queue.insert(it, incoming); // Insert packet at the found position
+    insertLocked(QueueEntry{p, rank}, false); // behind its equals, to keep a stable order
     return true;
+}
+
+void MeshPacketQueue::insertLocked(const QueueEntry &entry, bool ahead)
+{
+    const auto before = [](const QueueEntry &lhs, const QueueEntry &rhs) {
+        return CompareMeshPacketFunc(lhs.packet, lhs.pathRank, rhs.packet, rhs.pathRank);
+    };
+    auto it = queue.begin();
+    while (it != queue.end() && (ahead ? before(*it, entry) : !before(entry, *it)))
+        ++it;
+    queue.insert(it, entry);
 }
 
 meshtastic_MeshPacket *MeshPacketQueue::dequeue()
@@ -202,10 +208,7 @@ void MeshPacketQueue::requeueReserved(meshtastic_MeshPacket *p)
 {
     const uint8_t rank = packetPathRank(p);
     concurrency::LockGuard guard(&lock);
-    auto it = queue.begin();
-    while (it != queue.end() && CompareMeshPacketFunc(it->packet, it->pathRank, p, rank))
-        ++it;
-    queue.insert(it, QueueEntry{p, rank});
+    insertLocked(QueueEntry{p, rank}, true);
 }
 
 static bool queuePacketMatchesPath(const meshtastic_MeshPacket *p, const PathRef *path)

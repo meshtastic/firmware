@@ -149,8 +149,11 @@ bool Channels::decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, con
     return true;
 }
 
-void Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision)
+bool Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision)
 {
+    int16_t oldHashes[MAX_NUM_CHANNELS][MAX_RADIO_PATHS];
+    static_assert(sizeof(oldHashes) == sizeof(pathHashCache));
+    memcpy(oldHashes, pathHashCache, sizeof(oldHashes));
     pathHashReady = false; // until it is filled
     for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
         for (uint8_t j = 0; j < MAX_RADIO_PATHS; j++)
@@ -158,7 +161,7 @@ void Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const u
         pathMask[i] = 0;
     }
     if (!paths || pathCount > MAX_RADIO_PATHS)
-        return;
+        return true;
     for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
         if (i >= getNumChannels() || i >= MAX_NUM_CHANNELS)
             break;
@@ -175,6 +178,7 @@ void Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const u
     }
     pathHashRevision = revision;
     pathHashReady = true;
+    return memcmp(oldHashes, pathHashCache, sizeof(oldHashes)) != 0;
 }
 
 void Channels::clearPathTable()

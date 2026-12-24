@@ -79,11 +79,7 @@ template <class T> class Allocator
 
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
     /// Whole feature off: no pool-attached packet sidecar; every pointer is a valid unbound packet.
-    PacketContextLookup lookupPacketContext(const T *, PacketContext &out) const
-    {
-        resetPacketContext(out);
-        return PacketContextLookup::NoContext;
-    }
+    PacketContextLookup lookupPacketContext(const T *, PacketContext &) const { return PacketContextLookup::NoContext; }
     bool readPacketContext(const T *, PacketContext &) const { return false; }
     template <typename F> bool updatePacketContext(T *, F &&) { return false; }
     bool owns(const T *) const { return false; }

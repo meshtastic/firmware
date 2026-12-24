@@ -37,7 +37,7 @@ bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
         // A local dedup window, not a wall-clock reading - uptime avoids RTC jumps and replayed
         // packets' stale rx_time perturbing it. Seconds, not millis - this is a wide window.
         forgetReplacedPaths();
-        auto it = lastNodeInfoSeen.find({getFrom(&mp), ratePathForCurrentReply()});
+        auto it = lastNodeInfoSeen.find(seenKey(getFrom(&mp), ratePathForCurrentReply()));
         if (it != lastNodeInfoSeen.end() && (uint32_t)(Time::getUptimeSecs() - it->second) < NodeInfoReplySuppressSeconds) {
             suppressReplyForCurrentRequest = true;
         }
@@ -172,6 +172,7 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
 
 void NodeInfoModule::forgetReplacedPaths()
 {
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     const uint32_t generation = radioPathService.generation();
     if (generation == pathGeneration)
         return;
@@ -183,6 +184,7 @@ void NodeInfoModule::forgetReplacedPaths()
     }
     noMemberWarnedMask = 0;
     std::erase_if(lastNodeInfoSeen, [](const auto &entry) { return entry.first.second != 0; });
+#endif
 }
 
 uint8_t NodeInfoModule::ratePathForCurrentReply() const
@@ -281,7 +283,7 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
             stampNodeInfoSent(ratePath);
         // Only an answered request starts the 12-hour window: one the floor refused must be answered later.
         if (isReplyingToExternalRequest) {
-            lastNodeInfoSeen[{getFrom(currentRequest), ratePath}] = Time::getUptimeSecs();
+            lastNodeInfoSeen[seenKey(getFrom(currentRequest), ratePath)] = Time::getUptimeSecs();
             pruneLastNodeInfoCache();
         }
         return reply;
@@ -299,7 +301,7 @@ void NodeInfoModule::pruneLastNodeInfoCache()
     // Drop entries for nodes we no longer know, and any stamp already past the suppression window:
     // it can only decide "don't suppress", so keeping it buys nothing.
     std::erase_if(lastNodeInfoSeen, [nowSecs](const auto &entry) {
-        return !nodeDB->getMeshNode(entry.first.first) || (uint32_t)(nowSecs - entry.second) >= NodeInfoReplySuppressSeconds;
+        return !nodeDB->getMeshNode(seenNode(entry.first)) || (uint32_t)(nowSecs - entry.second) >= NodeInfoReplySuppressSeconds;
     });
 
     // Evict by largest elapsed time rather than smallest stamp, so the victim is still the oldest

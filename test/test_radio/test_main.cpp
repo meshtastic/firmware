@@ -104,7 +104,9 @@ class TestableRadioInterface : public RadioInterface
     int8_t getPower() const { return power; }
     void limitPowerPublic(int8_t maxPower, int8_t minPower = INT8_MIN) { limitPower(maxPower, minPower); }
     void setRequestedPowerPublic(int8_t dbm) { resolvedPath.power = dbm; } // limitPower() starts from the resolved path
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     bool reconfigureWithPathPublic(const RadioPath &path) { return reconfigureWithPath(path); }
+#endif
 
     size_t beginSendingPublic(meshtastic_MeshPacket *p) { return beginSending(p); }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
@@ -405,6 +407,7 @@ static void test_limitPower_appliesCompensationOnce()
 #endif
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 /** An explicit target path programs the interface without consulting or editing config.lora. */
 static void test_reconfigureWithPath_programsTargetWithoutConfig()
 {
@@ -460,6 +463,7 @@ static void test_reconfigureWithPath_editMidSwitchSurvivesHomeRestore()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, testRadio->getResolvedPath().preset);
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, testRadio->getResolvedPath().region);
 }
+#endif
 
 /** limitPower enforces the chip minimum output; SX126x/STM32WL call it with -9 dBm. */
 static void test_limitPower_enforcesMinimumOutput()
@@ -961,6 +965,7 @@ class TestableRadioLibInterface : public RadioLibInterface
         for (uint8_t i = 0; i < armedCount; i++)
             armedPaths[i] = paths[i];
     }
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     uint8_t armedReceivePaths(RadioPath *out, uint8_t maxCount) const override
     {
         if (!out || maxCount == 0)
@@ -975,6 +980,7 @@ class TestableRadioLibInterface : public RadioLibInterface
         }
         return n;
     }
+#endif
 
     // Chip IRQ masks, as each driver passes its own to receiveDetected()
     static constexpr uint16_t kFakeHeaderValid = 1 << 1;
@@ -2630,8 +2636,10 @@ void setup()
     RUN_TEST(test_applyModemConfig_outOfRangePinDerives);
     RUN_TEST(test_applyModemConfig_programmingLeavesCommittedConfigAlone);
     RUN_TEST(test_limitPower_appliesCompensationOnce);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     RUN_TEST(test_reconfigureWithPath_programsTargetWithoutConfig);
     RUN_TEST(test_reconfigureWithPath_editMidSwitchSurvivesHomeRestore);
+#endif
     RUN_TEST(test_limitPower_enforcesMinimumOutput);
     RUN_TEST(test_clampConfigLora_outOfRangePin_regionSlotOutranksACustomName);
     RUN_TEST(test_clampConfigLora_outOfRangePin_channelHashRegionHashesTheName);
