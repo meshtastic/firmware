@@ -26,6 +26,8 @@
 #include "host/ble_hs.h"
 #include "host/ble_store.h"
 #ifdef ARCH_ESP32
+#include "NimbleStartup.h"
+#include "freertosinc.h"
 #include <nvs.h>
 #include <nvs_flash.h>
 #endif
@@ -845,9 +847,28 @@ void NimbleBluetooth::shutdown()
 #endif
 }
 
+#ifdef ARCH_ESP32
+static NimbleStartup startup;
+static String startupName;
+static constexpr uint32_t BLE_INIT_TIMEOUT_MS = 5000;
+
+static void initBleHost(void *)
+{
+    startup.complete(BLEDevice::init(std::move(startupName)));
+    vTaskDelete(nullptr);
+}
+
+bool NimbleBluetooth::hasUnresolvedInit()
+{
+    return !startup.canRelease();
+}
+#endif
+
 void NimbleBluetooth::deinit()
 {
 #ifdef ARCH_ESP32
+    if (hasUnresolvedInit())
+        return;
     LOG_INFO("Disable bluetooth until reboot");
 
     // BLEDevice::deinit() deletes the BLEServer before nimble_port_stop(); doing that with a live
@@ -922,8 +943,10 @@ int NimbleBluetooth::getRssi()
 
 void NimbleBluetooth::setup()
 {
-    // Uncomment for testing
-    // NimbleBluetooth::clearBonds();
+#ifdef ARCH_ESP32
+    if (!startup.begin())
+        return;
+#endif
 
     LOG_INFO("Init NimBLE bluetooth");
 
@@ -937,9 +960,24 @@ void NimbleBluetooth::setup()
     // Runs before BLEDevice::init() reads the bond store, but logs after the "Init" line above so
     // any bond-cleanup output doesn't appear to precede the module init.
     purgeIncompatibleBleBonds(); // wipe bonds left in an incompatible on-disk format (post-upgrade)
-#endif
 
+    // Arduino's NimBLE init can wait indefinitely for host sync. Keep the watchdog on loopTask.
+    startupName = getDeviceName();
+    if (xTaskCreate(initBleHost, "ble-init", 6144, nullptr, tskIDLE_PRIORITY + 1, nullptr) != pdPASS)
+        startup.complete(false);
+
+    const uint32_t started = millis();
+    while (startup.waiting() && Throttle::isWithinTimespanMs(started, BLE_INIT_TIMEOUT_MS))
+        delay(10);
+
+    // Stopping the host during a controller reset can race NimBLE's timer teardown.
+    if (!startup.finish()) {
+        LOG_ERROR("BLE init %s; continuing without Bluetooth until reboot", startup.canRelease() ? "failed" : "timed out");
+        return;
+    }
+#else
     BLEDevice::init(getDeviceName());
+#endif
     BLEDevice::setPower(ESP_PWR_LVL_P9);
 
     int mtuResult = BLEDevice::setMTU(kPreferredBleMtu);
@@ -980,6 +1018,10 @@ void NimbleBluetooth::setup()
     static NimbleBluetoothSecurityCallback securityCallbacks;
     BLEDevice::setSecurityCallbacks(&securityCallbacks);
     bleServer = BLEDevice::createServer();
+    if (!bleServer) {
+        LOG_ERROR("BLE server creation failed");
+        return;
+    }
 
     // BLEDevice::createServer calls ble_svc_gap_init, which resets the device
     // name to default, so set it again.
