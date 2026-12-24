@@ -1,6 +1,7 @@
 // A missing controller can leave Arduino BLEDevice::init waiting indefinitely.
 // The main task must be able to give up without racing a second init or freeing
 // the stack under the worker. A late success must not start advertising.
+#include "Arduino.h"
 #include "TestUtil.h"
 #include "nimble/NimbleStartup.h"
 #include <cstdlib>
