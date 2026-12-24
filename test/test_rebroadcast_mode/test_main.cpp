@@ -765,6 +765,44 @@ void test_sidebandPrivateChannel_answersOnIntendedPath(void)
     }
 }
 
+/* The whole receive route for a private broadcast heard on a sideband: decoded, given to the modules and repeated.
+ * Decoding alone is not enough: the module dispatcher checks the channel against the path again. */
+void test_sidebandPrivateChannel_broadcastReachesModulesAndIsRepeated(void)
+{
+    PathRef sf9;
+    RxContext rx;
+    configureNoChannelSideband(*pipelineRouter, sf9, rx);
+    channelFile.channels[0].settings.psk.size = 16;
+    memset(channelFile.channels[0].settings.psk.bytes, 0x42, 16);
+    radioPathService.noteReceivePlacedPaths(&sf9, 1);
+
+    meshtastic_MeshPacket p = makeDecoded(REMOTE_NODE, NODENUM_BROADCAST, meshtastic_PortNum_POSITION_APP, SMALL_PAYLOAD);
+    p.id = 0x12340021;
+    p.hop_start = 2;
+    p.hop_limit = 2;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    uint8_t bytes[MAX_LORA_PAYLOAD_LEN];
+    const size_t size = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p.decoded);
+    const int16_t hash = channels.receiveHashForPath(0, sf9);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, hash);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, channels.setActiveByIndex(0));
+    crypto->encryptPacket(p.from, p.id, size, bytes);
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    p.encrypted.size = size;
+    memcpy(p.encrypted.bytes, bytes, size);
+    p.channel = (uint8_t)hash;
+
+    meshtastic_MeshPacket *copy = packetPool.allocCopy(p);
+    TEST_ASSERT_NOT_NULL(copy);
+    TEST_ASSERT_TRUE(radioPathService.bindRxContext(copy, rx));
+    pipelineRouter->enqueueReceivedMessage(copy);
+    pipelineRouter->runOnce();
+
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineModule->calls, "the modules get the message");
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRadio->sentCountFor(REMOTE_NODE, p.id), "and it is repeated once");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)hash, pipelineRadio->lastSent()->channel, "with the hash it was heard with");
+}
+
 void test_sidebandNoChannel_nonPkiReplyDropsCleanly(void)
 {
     PathRef sf9;
@@ -819,6 +857,7 @@ void setup()
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_sidebandNoChannel_nakDropsCleanlyAndPkiReplyEncodesAsPki);
     RUN_TEST(test_sidebandPrivateChannel_answersOnIntendedPath);
+    RUN_TEST(test_sidebandPrivateChannel_broadcastReachesModulesAndIsRepeated);
     RUN_TEST(test_sidebandNoChannel_nonPkiReplyDropsCleanly);
     RUN_TEST(test_upgraded_copy_same_path_replaces_queued_relay);
     RUN_TEST(test_upgraded_copy_other_path_keeps_queued_relay);

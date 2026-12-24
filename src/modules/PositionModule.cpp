@@ -323,9 +323,9 @@ void PositionModule::replyOnPositionChannel(const meshtastic_MeshPacket &req)
         packetPool.release(reply);
         return;
     }
-    const RxContext arrival = radioPathService.rxContextFor(&req);
-    if (!rxContextIsValid(arrival) || channels.channelOnPath(positionChannel, arrival.path))
-        reply->channel = positionChannel; // explicit reply override stays scoped to the arrival path
+    const PathRef replyPath = radioPathService.pathOfPacket(*reply);
+    if (!replyPath.valid() || channels.channelOnPath(positionChannel, replyPath))
+        reply->channel = positionChannel; // only if the path the reply goes out on has that channel
     LOG_INFO("Reply to position request from 0x%08x on position channel %u", getFrom(&req), positionChannel);
     service->sendToMesh(reply);
 }

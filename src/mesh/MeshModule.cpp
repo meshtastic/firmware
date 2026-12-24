@@ -201,7 +201,7 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src, cons
             const char *boundName =
                 ch ? (arrival ? channels.getNameForPath(mp.channel, arrival->path) : ch->settings.name) : nullptr;
             bool rxChannelOk = !pi.boundChannel || (mp.from == 0) || (ch && strcasecmp(boundName, pi.boundChannel) == 0);
-            if (rxChannelOk && arrival && ch && !mp.pki_encrypted && !channels.channelOnPath(mp.channel, arrival->path))
+            if (rxChannelOk && arrival && ch && !mp.pki_encrypted && !channels.channelReceivesOnPath(mp.channel, arrival->path))
                 rxChannelOk = false;
 
             if (!rxChannelOk) {
