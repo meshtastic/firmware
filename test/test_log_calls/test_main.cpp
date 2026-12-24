@@ -248,7 +248,8 @@ void test_log_macros_serialApiRecord()
 void setup()
 {
     concurrency::hasBeenSetup = true;
-    console = capture = new CaptureConsole(); // before the environment, which would make a console of its own
+    console = nullptr; // Portduino has made one already, and the constructor asserts there is none
+    console = capture = new CaptureConsole();
     console->rpInit();
     initializeTestEnvironment();
 
