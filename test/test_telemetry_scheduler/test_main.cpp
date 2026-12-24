@@ -1,6 +1,7 @@
 #include "TestUtil.h"
 #include "modules/Telemetry/BaseTelemetryModule.h"
 #include "modules/Telemetry/TelemetryBatch.h"
+#include "modules/Telemetry/TelemetryHistoryModule.h"
 #include "modules/Telemetry/TelemetryScheduler.h"
 #include "modules/Telemetry/TelemetrySensorPower.h"
 #include "modules/Telemetry/TelemetryStore.h"
@@ -883,6 +884,30 @@ static void test_sleep_unregisteredOnDestruction()
     TEST_ASSERT_EQUAL_UINT32(600000U - TELEMETRY_BOOT_MARGIN_MS, FakeModule::budget());
 }
 
+// Infrastructure roles never decode a received batch, a SENSOR only with a telemetry screen, clients always
+static void test_history_unpacksOnlyWhereReadingsAreUsed()
+{
+    const auto savedRole = config.device.role;
+    const auto savedTelemetry = moduleConfig.telemetry;
+    moduleConfig.telemetry = meshtastic_ModuleConfig_TelemetryConfig_init_zero;
+
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    TEST_ASSERT_TRUE(TelemetryHistoryModule::unpacksBatches());
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    TEST_ASSERT_FALSE(TelemetryHistoryModule::unpacksBatches());
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+    TEST_ASSERT_FALSE(TelemetryHistoryModule::unpacksBatches());
+    config.device.role = meshtastic_Config_DeviceConfig_Role_SENSOR;
+    TEST_ASSERT_FALSE(TelemetryHistoryModule::unpacksBatches());
+    moduleConfig.telemetry.air_quality_screen_enabled = true;
+    TEST_ASSERT_TRUE(TelemetryHistoryModule::unpacksBatches());
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    TEST_ASSERT_FALSE(TelemetryHistoryModule::unpacksBatches());
+
+    config.device.role = savedRole;
+    moduleConfig.telemetry = savedTelemetry;
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -920,6 +945,7 @@ void setup()
     RUN_TEST(test_sensors_withoutSleepSupportUntouched);
     RUN_TEST(test_sensors_sleptOnlyWhenNextReadOutlastsWarmUp);
     RUN_TEST(test_sensors_leadIsSlowestSleepingSensor);
+    RUN_TEST(test_history_unpacksOnlyWhereReadingsAreUsed);
     RUN_TEST(test_batch_takesUnpublishedOldestFirstWithTimeOrDelta);
     RUN_TEST(test_batch_firstTimedAfterUntimedKeepsDelta);
     RUN_TEST(test_batch_stopsAtUnreadableSlot);

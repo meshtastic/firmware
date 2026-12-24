@@ -17,7 +17,11 @@ class TelemetryHistoryModule : public ProtobufModule<meshtastic_TelemetryRecordH
     {
     }
 
+    // Whether this node uses other nodes' readings, so a received batch is worth decoding
+    static bool unpacksBatches();
+
   protected:
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override;
     bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_TelemetryRecordHistory *h) override;
 };
 
