@@ -3,7 +3,7 @@
 // Why: pure game logic with no hardware dependency, and the only coverage of the runner
 // state machine.
 // Regression guarded: a second jump re-launching mid-air, and obstacle collision not ending
-// the run.
+// the run; and, for setHeight(), the ground left partway up a display taller than 64 px.
 
 #include "TestUtil.h"
 #include "modules/games/ChirpyRunner.h"
@@ -21,7 +21,24 @@ void test_reset_initialState()
     TEST_ASSERT_TRUE(game.isPlaying());
     TEST_ASSERT_EQUAL_UINT32(0, game.score());
     TEST_ASSERT_TRUE(game.onGround());
-    TEST_ASSERT_EQUAL_INT16(ChirpyRunnerGame::GROUND_Y - ChirpyRunnerGame::CHIRPY_H, game.chirpyY());
+    TEST_ASSERT_EQUAL_INT16(game.groundY() - ChirpyRunnerGame::CHIRPY_H, game.chirpyY());
+}
+
+// On a 128 px tall display Chirpy runs along the bottom, and buildings still meet him there.
+void test_setHeight_groundSitsAtTheBottom()
+{
+    ChirpyRunnerGame game;
+    game.setHeight(128);
+    game.reset(kSeed);
+    TEST_ASSERT_EQUAL_INT16(126, game.groundY());
+    TEST_ASSERT_EQUAL_INT16(126 - ChirpyRunnerGame::CHIRPY_H, game.chirpyY());
+
+    for (int steps = 0; steps < 2000 && game.isPlaying(); steps++)
+        game.step();
+    TEST_ASSERT_FALSE(game.isPlaying());
+
+    game.setHeight(32); // shorter than the game needs: clamps to the 64 px layout
+    TEST_ASSERT_EQUAL_INT16(ChirpyRunnerGame::BOARD_H - 2, game.groundY());
 }
 
 void test_jump_liftsChirpy()
@@ -105,6 +122,7 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_reset_initialState);
+    RUN_TEST(test_setHeight_groundSitsAtTheBottom);
     RUN_TEST(test_jump_liftsChirpy);
     RUN_TEST(test_jump_ignoredWhileAirborne);
     RUN_TEST(test_obstacleSpawnsAndCollisionEndsGame);
