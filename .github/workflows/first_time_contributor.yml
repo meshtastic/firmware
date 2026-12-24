@@ -15,7 +15,7 @@ jobs:
       issues: write # Required to post comments and labels on issues
       pull-requests: write # Required to post comments and labels on PRs
     steps:
-      - uses: plbstl/first-contribution@v4
+      - uses: plbstl/first-contribution@83d01791d731da2511177cd1d0e8834ee87678ab # v4.3.4
         with:
           labels: first-contribution
           issue-opened-msg: |
