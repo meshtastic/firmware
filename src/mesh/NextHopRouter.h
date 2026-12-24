@@ -180,6 +180,9 @@ class NextHopRouter : public FloodingRouter
     // Return true if we're allowed to cancel a packet in the txQueue (so we may never transmit it even once)
     bool roleAllowsCancelingFromTxQueue(const meshtastic_MeshPacket *p);
 
+    /** Overheard someone else's ACK/reply: stop relaying and retrying the request it answers */
+    void cancelRelayAnsweredBy(const meshtastic_MeshPacket *reply);
+
     /**
      * Stop any retransmissions we are doing of the specified node/packet ID pair
      *

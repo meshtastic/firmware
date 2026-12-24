@@ -100,7 +100,7 @@ const std::map<std::string, std::set<std::string>> &fixedSchema()
         {"SerialModule", {"Path"}},
         {"I2C", {"I2CDevice"}},
         {"Logging", {"LogLevel", "TraceFile", "JSONFile", "JSONFileRotate", "JSONFilter", "AsciiLogs"}},
-        {"Webserver", {"Port", "HTTPPort", "HTTPBindAll", "RootPath", "SSLCert", "SSLKey"}},
+        {"Webserver", {"Port", "HTTPPort", "HTTPBindAll", "Hostname", "RootPath", "SSLCert", "SSLKey"}},
         {"Bluetooth", {"Enabled", "AdapterId"}},
         {"HostMetrics", {"ReportInterval", "Channel", "UserStringCommand"}},
         // A list, not a mapping: these are the keys of each entry. See checkCommandSensors().
@@ -677,6 +677,7 @@ const std::map<std::string, ValueSpec> &fixedValueSpecs()
         {"Webserver.Port", {kInt, false}},
         {"Webserver.HTTPPort", {kInt, false}},
         {"Webserver.HTTPBindAll", {kBool, false}},
+        {"Webserver.Hostname", {kString, false}},
         {"Webserver.RootPath", {kString, false}},
         {"Webserver.SSLCert", {kString, false}},
         {"Webserver.SSLKey", {kString, false}},
@@ -1632,7 +1633,7 @@ void printSummary()
     if (!portduino_config.lora_spi_dev.empty())
         std::cout << "  spidev            : " << portduino_config.lora_spi_dev << "\n";
     std::cout << "  SPI speed         : " << portduino_config.spiSpeed << "\n";
-    if (portduino_config.displayPanel != no_screen)
+    if (displayOnSpi())
         std::cout << "  Display spidev    : " << describeSpiHost(portduino_config.display_spi_dev_int) << "\n";
     if (portduino_config.touchscreenModule != no_touchscreen && portduino_config.touchscreenI2CAddr == -1)
         std::cout << "  Touchscreen spidev: " << describeSpiHost(portduino_config.touchscreen_spi_dev_int) << "\n";

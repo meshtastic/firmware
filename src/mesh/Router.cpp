@@ -82,7 +82,7 @@ Allocator<meshtastic_MeshPacket> &packetPool = staticPool;
 
 static uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1] __attribute__((__aligned__));
 
-static ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
+ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
 {
     ChannelIndex chIndex = p->channel;
     if (nodeDB && isFromUs(p) && !chIndex && !p->pki_encrypted && !isBroadcast(p->to)) {
@@ -809,8 +809,18 @@ static bool signedNodeInfoConsistent(const meshtastic_MeshPacket *p, const uint8
     return memcmp(user.public_key.bytes, signerKey, 32) == 0 && crc32Buffer(user.public_key.bytes, 32) == p->from;
 }
 
-bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
+// A drop that turns on the key we hold, or the one a NodeInfo claims: a relay may still pass the packet on.
+static bool rejectSignatureMismatch(bool *keyMismatch)
 {
+    if (keyMismatch)
+        *keyMismatch = true;
+    return false;
+}
+
+bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p, bool *keyMismatch)
+{
+    if (keyMismatch)
+        *keyMismatch = false;
     // An AES-CCM channel overrides the policy: its tag authenticates every packet, so Strict does not
     // apply there. A bad signature still drops the packet in every mode.
     const bool strict = config.security.packet_signature_policy ==
@@ -834,7 +844,7 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
             if (p->xeddsa_signed && !signedNodeInfoConsistent(p, senderKey.bytes)) {
                 LOG_WARN("Signed NodeInfo from 0x%08x claims a key that did not sign it, drop", p->from);
                 p->xeddsa_signed = false;
-                return false;
+                return rejectSignatureMismatch(keyMismatch);
             }
             if (p->xeddsa_signed) {
                 // Learn this node as a signer, so Balanced and Strict refuse its unsigned identity updates.
@@ -848,13 +858,13 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p)
                 LOG_TRACE("Verified XEdDSA signature from 0x%08x", p->from);
             } else {
                 LOG_WARN("XEdDSA signature verify failed from 0x%08x, drop", p->from);
-                return false;
+                return rejectSignatureMismatch(keyMismatch);
             }
         } else {
             const auto bootstrap = verifyFirstContactNodeInfo(p);
             if (bootstrap == NodeInfoBootstrapResult::INVALID) {
                 LOG_WARN("Invalid first-contact XEdDSA NodeInfo from 0x%08x, drop", p->from);
-                return false;
+                return rejectSignatureMismatch(keyMismatch);
             }
             if (bootstrap == NodeInfoBootstrapResult::VERIFIED)
                 return true;
@@ -918,6 +928,14 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
     }
     const DecodeState state = perhapsDecode(&authCandidate);
     if (state == DecodeState::DECODE_POLICY_REJECT) {
+        LOG_WARN("Packet rejected by signature policy");
+        return RoutingAuthVerdict::REJECT;
+    }
+    if (state == DecodeState::DECODE_SIGNATURE_MISMATCH) {
+        // Our key may be a planted one, so relay as opaque for nodes holding the right key; deliver nothing.
+        // To or from us it stays rejected, keeping forged senders off the ACK path, as does a blocked event coordinate.
+        if (!isToUs(p) && !isFromUs(p) && !isBlockedEventCoordinatePacket(&authCandidate))
+            return RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY;
         LOG_WARN("Packet rejected by signature policy");
         return RoutingAuthVerdict::REJECT;
     }
@@ -1180,8 +1198,9 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Run before merging local-only bitfield state into the decoded Data.
-        if (!checkXeddsaReceivePolicy(p))
-            return DecodeState::DECODE_POLICY_REJECT;
+        bool keyMismatch = false;
+        if (!checkXeddsaReceivePolicy(p, &keyMismatch))
+            return keyMismatch ? DecodeState::DECODE_SIGNATURE_MISMATCH : DecodeState::DECODE_POLICY_REJECT;
 #endif
 
         if (p->decoded.has_bitfield)
@@ -1309,6 +1328,14 @@ bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
 }
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
+// Serial and remote hardware accept only packets on their named channel, which a PKC packet (channel 0 on receipt) is not
+static bool isChannelBoundModulePacket(const meshtastic_MeshPacket *p, ChannelIndex chIndex)
+{
+    const char *name = channels.getName(chIndex);
+    return (p->decoded.portnum == meshtastic_PortNum_SERIAL_APP && strcasecmp(name, Channels::serialChannel) == 0) ||
+           (p->decoded.portnum == meshtastic_PortNum_REMOTE_HARDWARE_APP && strcasecmp(name, Channels::gpioChannel) == 0);
+}
+
 bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey)
 {
     // First, only PKC encrypt packets we are originating
@@ -1319,9 +1346,8 @@ bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, b
 #endif
            // Don't use PKC with Ham mode
            !owner.is_licensed &&
-           // Don't use PKC on 'serial' or 'gpio' channels unless explicitly requested
-           !(p->pki_encrypted != true && (strcasecmp(channels.getName(chIndex), Channels::serialChannel) == 0 ||
-                                          strcasecmp(channels.getName(chIndex), Channels::gpioChannel) == 0)) &&
+           // Serial on 'serial' and remote hardware on 'gpio' skip PKC unless explicitly requested
+           !(p->pki_encrypted != true && isChannelBoundModulePacket(p, chIndex)) &&
            // Check for valid keys and single node destination
            config.security.private_key.size == 32 && !isBroadcast(p->to) &&
            // Some portnums either make no sense to send with PKC
@@ -1687,9 +1713,9 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
     // Take those raw bytes and convert them back into a well structured protobuf we can understand
     auto decodedState = perhapsDecode(p);
     if (decodedState == DecodeState::DECODE_FATAL || decodedState == DecodeState::DECODE_POLICY_REJECT ||
-        decodedState == DecodeState::DECODE_FAILURE) {
+        decodedState == DecodeState::DECODE_SIGNATURE_MISMATCH || decodedState == DecodeState::DECODE_FAILURE) {
         // Fatal decoding error, we can't do anything with this packet
-        LOG_WARN(decodedState == DecodeState::DECODE_POLICY_REJECT
+        LOG_WARN(decodedState == DecodeState::DECODE_POLICY_REJECT || decodedState == DecodeState::DECODE_SIGNATURE_MISMATCH
                      ? "Packet rejected by signature policy"
                      : (decodedState == DecodeState::DECODE_FATAL ? "Fatal decode error, drop packet"
                                                                   : "Decryptable packet failed decoding, drop"));
@@ -1952,7 +1978,8 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         packetPool.release(p);
         return;
     }
-    if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY) {
+    if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY ||
+        authVerdict == RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY) {
         // A packet we originated but cannot decrypt (a PKI DM we sent, overheard being rebroadcast)
         // is opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit
         // ACK that marks a DM "Delivered to mesh" never fires. The ACK is header-only (from/id), so
@@ -1960,7 +1987,8 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         if (isFromUs(p))
             perhapsGenerateImplicitAckForOwnOverheard(p);
         relayOpaquePacket(p);
-        perhapsUplinkOpaquePki(p);
+        if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY)
+            perhapsUplinkOpaquePki(p);
         packetPool.release(p);
         return;
     }

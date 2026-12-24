@@ -2,7 +2,8 @@
 //
 // Why: the game runs on the device UI with no other test; a collision or step regression is
 // only visible on hardware.
-// Regression guarded: a missed wall/brick collision or a ball that leaves the board.
+// Regression guarded: a missed wall/brick collision or a ball that leaves the board; and, for
+// setHeight(), a board shorter than the display, which loses the ball in mid-screen.
 
 #include "TestUtil.h"
 #include "modules/games/Breakout.h"
@@ -113,6 +114,37 @@ void test_ball_staysInBounds()
     }
 }
 
+// On a 128 px tall display the paddle sits at the bottom, a serve still reaches the bricks, and a
+// missed ball is only lost at the bottom edge.
+void test_setHeight_tallBoardIsFullyPlayable()
+{
+    BreakoutGame game;
+    game.setHeight(128);
+    game.reset(kSeed);
+    TEST_ASSERT_EQUAL_INT16(128, game.boardH());
+    TEST_ASSERT_EQUAL_INT16(125, game.paddleY());
+    TEST_ASSERT_EQUAL_INT16(123, game.ballY());
+
+    game.launchBall();
+    for (int i = 0; i < 100; i++)
+        game.step();
+    TEST_ASSERT_TRUE(game.score() > 0);
+
+    // Steer away from the ball until a life is lost, noting how low it got.
+    int16_t lowest = 0;
+    for (int i = 0; i < 20000 && game.lives() == BreakoutGame::START_LIVES; i++) {
+        if (game.ballX() < game.paddleX())
+            game.moveRight();
+        else
+            game.moveLeft();
+        if (!game.isBallDocked() && game.ballY() > lowest)
+            lowest = game.ballY();
+        stepLaunched(game);
+    }
+    TEST_ASSERT_EQUAL_UINT8(BreakoutGame::START_LIVES - 1, game.lives());
+    TEST_ASSERT_TRUE(lowest >= 125);
+}
+
 void test_deadGame_stepIsNoOp()
 {
     BreakoutGame game;
@@ -149,6 +181,7 @@ void setup()
     RUN_TEST(test_paddle_clampsToEdges);
     RUN_TEST(test_serve_clearsABrickAndScores);
     RUN_TEST(test_ball_staysInBounds);
+    RUN_TEST(test_setHeight_tallBoardIsFullyPlayable);
     RUN_TEST(test_deadGame_stepIsNoOp);
     exit(UNITY_END());
 }

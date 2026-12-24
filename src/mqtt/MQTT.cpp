@@ -174,6 +174,13 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
             LOG_INFO("Ignore decoded admin packet");
             return;
         }
+        // The PKI topic names no channel, so a decoded envelope on it would be stamped onto the primary
+        // channel below without that channel's downlink_enabled ever being checked. It only carries
+        // plaintext direct messages, so accept nothing that is not addressed to us.
+        if (strcmp(e.channel_id, "PKI") == 0 && !isToUs(p.get())) {
+            LOG_INFO("Ignore decoded PKI-topic msg not to us");
+            return;
+        }
         p->channel = ch.index;
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Already-decoded downlink skips perhapsDecode's crypto path entirely, so enforce the
@@ -789,6 +796,14 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
     if (moduleConfig.mqtt.encryption_enabled) {
         p = &mp_encrypted;
         LOG_DEBUG("encrypted message");
+    } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+               mp_decoded.decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
+        // Admin payloads carry channel keys and session passkeys: publish them only as sent over the air.
+        if (mp_encrypted.which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+            LOG_DEBUG("MQTT onSend - drop decoded admin message");
+            return;
+        }
+        p = &mp_encrypted;
     } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         p = &mp_decoded;
         // A signed payload is published as sent: a coerced copy would no longer verify at downlink gateways.
