@@ -3254,6 +3254,11 @@ void NodeDB::loadFromDisk()
     if (portduino_config.has_configDisplayMode) {
         config.display.displaymode = (_meshtastic_Config_DisplayConfig_DisplayMode)portduino_config.configDisplayMode;
     }
+    // Only BaseUI draws on the Virtual panel; MUI has no driver for it.
+    if (portduino_config.displayPanel == virtual_screen &&
+        config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
+        config.display.displaymode = meshtastic_Config_DisplayConfig_DisplayMode_DEFAULT;
+    }
     if (portduino_config.has_statusMessage) {
         moduleConfig.has_statusmessage = true;
         strncpy(moduleConfig.statusmessage.node_status, portduino_config.statusMessage.c_str(),

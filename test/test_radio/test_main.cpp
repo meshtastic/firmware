@@ -806,6 +806,15 @@ class TestableRadioLibInterface : public RadioLibInterface
         return headerInfoValid;
     }
 
+    // What the chip's RX FIFO answers for the length readData() is about to read; true is a chip that cannot tell
+    bool fifoHoldsFrame = true;
+    uint32_t fifoChecks = 0;
+    bool rxFifoHoldsFrame(size_t) override
+    {
+        fifoChecks++;
+        return fifoHoldsFrame;
+    }
+
     // The radio thread reading the frame behind RX_DONE off the chip
     void receiveOnThread()
     {
@@ -1097,6 +1106,39 @@ static void test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped()
     radioIf.receiveOnThread();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame whose header carries the CRC is delivered");
     TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+}
+
+// The LR2021 has been caught latching RX_DONE, with a valid header, no CRC error and a 104-byte length in its packet
+// status, over an RX FIFO holding 0 bytes. readData() reads the length it is given whatever the FIFO holds, so the
+// filler came back as RADIOLIB_ERR_NONE: 104 bytes of 0xFF, which decodes as a packet from 0xFFFFFFFF. A filler byte
+// other than 0xFF gives a plausible sender instead, and a NodeDB entry for a node that does not exist.
+//
+// Pinned, on the radio thread's read: the FIFO is asked before readData() empties it; a short FIFO turns readData()'s
+// clean verdict into a bad frame that is not delivered, and is not cleared a second time - readData() already dropped
+// the flags, and clearing again could take the RX_DONE of a frame that arrived since. A FIFO that holds the frame is
+// delivered as before. Regression guarded: trusting the packet status length over what the chip actually received.
+static void test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped()
+{
+    RxDeliveryRig rig;
+    FakeIrqRadio phy;
+    TestableRadioLibInterface radioIf(&phy);
+    memcpy(phy.rxFrame, rig.frame, sizeof(rig.frame));
+    phy.rxFrameLen = sizeof(rig.frame);
+
+    radioIf.fifoHoldsFrame = false;
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.fifoChecks);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.counter.received, "a frame the FIFO does not hold must not be delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf.discardedRxFrames, "readData() already cleared this frame");
+
+    radioIf.fifoHoldsFrame = true;
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame the FIFO holds is delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
 }
 
 // RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp:
@@ -1746,6 +1788,7 @@ void setup()
     RUN_TEST(test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble);
     RUN_TEST(test_handleReceiveInterrupt_capturedFrameWithoutHeaderCrcIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped);
+    RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
     RUN_TEST(test_staleRxFlagAction_keepsFlagsInsideTheWindow);
     RUN_TEST(test_staleRxFlagAction_windowEndsAtExactlyOneMaxPacket);
     RUN_TEST(test_staleRxFlagAction_barePreambleIsOnlyCleared);
