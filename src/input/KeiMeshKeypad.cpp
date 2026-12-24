@@ -1,6 +1,8 @@
 #include "KeiMeshKeypad.h"
 #include "DebugConfiguration.h"
 
+#ifdef HAS_KEIMESH_KEYPAD
+
 void KeiMeshKeypad::begin(uint8_t addr, TwoWire *wire)
 {
     this->addr = addr;
@@ -50,3 +52,5 @@ bool KeiMeshKeypad::writeRegister(uint8_t reg, uint8_t value)
     wire->write(value);
     return wire->endTransmission() == 0;
 }
+
+#endif // HAS_KEIMESH_KEYPAD

@@ -65,6 +65,7 @@ P1.06 reaches the keypad's CH32V003 SWIO through JP1 and is left untouched.
 #define WIRE_INTERFACES_COUNT 1
 #define PIN_WIRE_SDA (32 + 4) // P1.04
 #define PIN_WIRE_SCL (0 + 11) // P0.11
+#define HAS_KEIMESH_KEYPAD    // CH32V003 multi-tap keypad at KEIMESH_KB_ADDR
 // SH1106 OLED. Not probed: this panel's status byte sometimes reads like an SSD1306's,
 // and the SSD1306 driver then leaves most of the screen unwritten.
 #define USE_SH1106

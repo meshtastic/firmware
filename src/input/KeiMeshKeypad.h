@@ -3,6 +3,8 @@
 #include "configuration.h"
 #include <Wire.h>
 
+#ifdef HAS_KEIMESH_KEYPAD
+
 // KeiMesh 4x3 phone keypad: a CH32V003 does the matrix scan and multi-tap, and queues
 // CardKB-style key codes (ASCII, 0x08, 0x0d, 0x1b, 0xb4-0xb7) in a FIFO read over I2C.
 class KeiMeshKeypad
@@ -29,3 +31,5 @@ class KeiMeshKeypad
     uint8_t addr = KEIMESH_KB_ADDR;
     bool resetPending = false;
 };
+
+#endif // HAS_KEIMESH_KEYPAD

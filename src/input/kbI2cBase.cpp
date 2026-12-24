@@ -110,9 +110,11 @@ int32_t KbI2cBase::runOnce()
             if (cardkb_found.address == TCA8418_KB_ADDR) {
                 TCAKeyboard->begin(TCA8418_KB_ADDR, i2cBus);
             }
+#ifdef HAS_KEIMESH_KEYPAD
             if (kb_model == 0x13) {
                 keiMeshKeypad.begin(cardkb_found.address, i2cBus);
             }
+#endif
             break;
 #endif
         case ScanI2C::WIRE:
@@ -133,9 +135,11 @@ int32_t KbI2cBase::runOnce()
             if (cardkb_found.address == TCA8418_KB_ADDR) {
                 TCAKeyboard->begin(TCA8418_KB_ADDR, &Wire);
             }
+#ifdef HAS_KEIMESH_KEYPAD
             if (kb_model == 0x13) {
                 keiMeshKeypad.begin(cardkb_found.address, &Wire);
             }
+#endif
             break;
         case ScanI2C::NO_I2C:
         default:
@@ -649,6 +653,7 @@ int32_t KbI2cBase::runOnce()
         }
         break;
     }
+#ifdef HAS_KEIMESH_KEYPAD
     case 0x13: { // KeiMesh multi-tap keypad
         // One key per poll: a banner keeps only the latest event until it redraws (30 fps), so a burst would drop keys
         uint8_t key;
@@ -690,6 +695,7 @@ int32_t KbI2cBase::runOnce()
         // Multi-tap replaces the previous character, so slow polling makes cycling lag
         return 50;
     }
+#endif
 #if defined(ELECROW_ThinkNode_M9)
     case 0x12: { // STC8H companion-MCU keypad (ThinkNode-M9)
         Stc8HKeyBoard.key_event = false;
