@@ -307,6 +307,7 @@ class MQTTUnitTest : public MQTT
         delete pubsub;
     }
     using MQTT::isValidConfig;
+    using MQTT::pingReplyTimeoutMs;
     using MQTT::reconnect;
     int queueSize() { return mqttQueue.numUsed() + (unconfirmed ? 1 : 0); }
     void reportToMap(std::optional<uint32_t> precision = std::nullopt)
@@ -821,6 +822,78 @@ void test_sendQueued_fullQueueLosesNothingWhileConnected(void)
     loopUntil([] { return pubsub->published_.size() >= 18; });
 
     TEST_ASSERT_EQUAL_STRING("101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118", publishedIds().c_str());
+}
+
+// A full queue must not let a newer packet past the unconfirmed one. If the replies are then lost with the link, the
+// unconfirmed packet is sent again, and an older value would reach the server after a newer one.
+void test_sendQueued_fullQueueKeepsOrderWhenReplyIsLost(void)
+{
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->buffer_.clear(); // The reply for 101 never made it
+    sendWithId(117);
+    sendWithId(118);
+    pubsub->connected_ = false;
+
+    loopUntil([] { return pubsub->published_.size() >= 19; });
+    TEST_ASSERT_EQUAL_STRING("101 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118",
+                             publishedIds().c_str());
+}
+
+// Packets that arrive at a full queue on a stalled connection must not cost the oldest entry.
+void test_sendQueued_fullQueueLosesNothingWhenPublishFails(void)
+{
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->failWrites_ = true;
+    sendWithId(117);
+    sendWithId(118);
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->connected_; }));
+    pubsub->failWrites_ = false;
+
+    loopUntil([] { return pubsub->published_.size() >= 18; });
+    TEST_ASSERT_EQUAL_STRING("101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118", publishedIds().c_str());
+}
+
+// The extra room while connected is bounded: a server that stops answering must not make the queue grow without end.
+// Past the bound the oldest queued packets go, as while disconnected.
+void test_sendQueued_queueIsBoundedWhileConnected(void)
+{
+    constexpr int maxQueued = MAX_MQTT_QUEUE + MQTT_QUEUE_HEADROOM;
+    constexpr PacketId last = 102 + 2 * maxQueued;
+    queueWhileDisconnected({101, 102});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    for (PacketId id = 103; id <= last; id++)
+        sendWithId(id);
+
+    TEST_ASSERT_TRUE(pubsub->connected_);
+    TEST_ASSERT_EQUAL(1 + maxQueued, unitTest->queueSize()); // 1 is the unconfirmed packet
+
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; }));
+    std::string expected = "101";
+    for (PacketId id = last - maxQueued + 1; id <= last; id++)
+        expected += " " + std::to_string(id);
+    TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
+}
+
+// PubSubClient sends keepalive pings of its own after 15 s, and their replies look the same as the one that confirms a
+// packet. The link is dropped before that, so a late keepalive reply can never confirm a packet the server hasn't read.
+void test_sendQueued_missingPingReplyDropsLink(void)
+{
+    TEST_ASSERT_LESS_THAN(MQTT_KEEPALIVE * 1000, unitTest->pingReplyTimeoutMs);
+    unitTest->pingReplyTimeoutMs = 200;
+    queueWhileDisconnected({101, 102});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->leaveUnread_ = true;
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->connected_; }));
+    pubsub->leaveUnread_ = false;
+
+    loopUntil([] { return pubsub->published_.size() >= 2; });
+    TEST_ASSERT_EQUAL_STRING("101 102", publishedIds().c_str());
 }
 
 // A stalled connection, where writes fail but the socket stays open, must cost nothing: the link is dropped, and the
@@ -1952,6 +2025,10 @@ void setup()
     RUN_TEST(test_sendQueued_newPacketWaitsForBacklogWithProxy);
     RUN_TEST(test_sendQueued_proxyDoesNotWaitForReconnectDelay);
     RUN_TEST(test_sendQueued_fullQueueLosesNothingWhileConnected);
+    RUN_TEST(test_sendQueued_fullQueueKeepsOrderWhenReplyIsLost);
+    RUN_TEST(test_sendQueued_fullQueueLosesNothingWhenPublishFails);
+    RUN_TEST(test_sendQueued_queueIsBoundedWhileConnected);
+    RUN_TEST(test_sendQueued_missingPingReplyDropsLink);
     RUN_TEST(test_sendQueued_failedPublishLosesNothing);
     RUN_TEST(test_sendQueued_linkDyingUnreadLosesNothing);
     RUN_TEST(test_sendQueued_newPacketWaitsForUnconfirmedPacket);

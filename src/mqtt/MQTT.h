@@ -23,6 +23,7 @@
 #endif
 
 #define MAX_MQTT_QUEUE 16
+#define MQTT_QUEUE_HEADROOM 8 // Extra entries allowed while connected, when the queue is draining
 
 /**
  * Our wrapper/singleton for sending/receiving MQTT "udp" packets.  This object isolates the MQTT protocol implementation from
@@ -76,6 +77,8 @@ class MQTT : private concurrency::OSThread
     /// Taken from the queue but not yet known to have reached the broker. Only runOnce() may change it.
     std::unique_ptr<QueueEntry> unconfirmed;
     bool awaitingPingReply = false; // The broker's reply confirms the entry above
+    uint32_t pingSentMs = 0;
+    uint32_t pingReplyTimeoutMs = 10 * 1000;
 
     int reconnectCount = 0;
     bool isConfiguredForDefaultServer = true;
@@ -141,12 +144,9 @@ class MQTT : private concurrency::OSThread
     /// Publish the oldest queued packet, unless the one before it is still unconfirmed.
     void publishQueuedMessages();
 
-    /// Returns false if the publish failed, which also drops the link.
-    bool publishQueueEntry(const QueueEntry &entry);
-
 #if HAS_NETWORKING
-    /// The connection pubSub is using
-    Client &brokerClient();
+    /// The connection pubSub is using. The TLS setting may have changed since it was opened.
+    Client *brokerClient = nullptr;
 
     /// Release the unconfirmed packet if the broker has replied to the ping sent after it.
     void checkPingReply();

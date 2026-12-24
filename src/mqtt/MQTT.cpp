@@ -428,9 +428,10 @@ void MQTT::reinitTopics()
 #if HAS_NETWORKING
 MQTT::MQTT() : MQTT(std::unique_ptr<MQTTClient>(new MQTTClient())) {}
 MQTT::MQTT(std::unique_ptr<MQTTClient> _mqttClient)
-    : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE), mqttClient(std::move(_mqttClient)), pubSub(*mqttClient)
+    : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE + MQTT_QUEUE_HEADROOM), mqttClient(std::move(_mqttClient)),
+      pubSub(*mqttClient)
 #else
-MQTT::MQTT() : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE)
+MQTT::MQTT() : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE + MQTT_QUEUE_HEADROOM)
 #endif
 {
     if (moduleConfig.mqtt.enabled) {
@@ -562,6 +563,7 @@ void MQTT::reconnect()
             reconnectCount = 0;
             isMqttServerAddressPrivate = isPrivateIpAddress(clientConnection->remoteIP());
             isConnected = true;
+            brokerClient = clientConnection;
             awaitingPingReply = false; // A reply still due on the old connection is lost
             publishNodeInfo();
             sendSubscriptions();
@@ -739,26 +741,21 @@ void MQTT::publishNodeInfo()
 {
     // TODO: NodeInfo broadcast over MQTT only (NODENUM_BROADCAST_NO_LORA)
 }
-bool MQTT::publishQueueEntry(const QueueEntry &entry)
-{
-    LOG_INFO("publish %s, %u bytes from queue", entry.topic.c_str(), entry.envBytes.size());
-    if (publish(entry.topic.c_str(), entry.envBytes.data(), entry.envBytes.size(), false) ||
-        moduleConfig.mqtt.proxy_to_client_enabled)
-        return true;
-
-    // A stalled connection would fail every remaining entry too, so keep them for the next reconnect
-    LOG_WARN("MQTT publish from queue failed, drop link");
-#if HAS_NETWORKING
-    pubSub.disconnect();
-#endif
-    return false;
-}
-
 void MQTT::publishQueuedMessages()
 {
     const bool proxy = moduleConfig.mqtt.proxy_to_client_enabled;
-    if (!proxy && (!isConnected || awaitingPingReply))
+    if (!proxy && !isConnected)
         return;
+#if HAS_NETWORKING
+    if (!proxy && awaitingPingReply) {
+        // Give up before PubSubClient's keepalive sends a ping of its own, whose reply would look the same
+        if (Throttle::hasElapsed(pingSentMs, pingReplyTimeoutMs)) {
+            LOG_WARN("MQTT ping not answered, drop link");
+            pubSub.disconnect();
+        }
+        return;
+    }
+#endif
 
     if (!unconfirmed) {
         if (mqttQueue.isEmpty())
@@ -773,7 +770,8 @@ void MQTT::publishQueuedMessages()
         return;
     }
 
-    const bool published = publishQueueEntry(*unconfirmed);
+    LOG_INFO("publish %s, %u bytes from queue", unconfirmed->topic.c_str(), unconfirmed->envBytes.size());
+    const bool published = publish(unconfirmed->topic.c_str(), unconfirmed->envBytes.data(), unconfirmed->envBytes.size(), false);
     if (proxy) {
         awaitingPingReply = false;
         unconfirmed.reset();
@@ -781,32 +779,25 @@ void MQTT::publishQueuedMessages()
     }
 #if HAS_NETWORKING
     // QoS 0 publishes are never acknowledged, but the broker answers a ping only after reading what came before it
-    if (published) {
-        const uint8_t ping[] = {MQTTPINGREQ, 0};
-        awaitingPingReply = brokerClient().write(ping, sizeof(ping)) == sizeof(ping);
-        if (!awaitingPingReply)
-            pubSub.disconnect();
+    const uint8_t ping[] = {MQTTPINGREQ, 0};
+    if (published && brokerClient->write(ping, sizeof(ping)) == sizeof(ping)) {
+        awaitingPingReply = true;
+        pingSentMs = millis();
+        return;
     }
+    // A stalled connection would fail every remaining entry too, so keep them for the next reconnect
+    LOG_WARN("MQTT publish from queue failed, drop link");
+    pubSub.disconnect();
 #endif
 }
 
 #if HAS_NETWORKING
-Client &MQTT::brokerClient()
-{
-#if MQTT_SUPPORTS_TLS
-    if (moduleConfig.mqtt.tls_enabled)
-        return mqttClientTLS;
-#endif
-    return *mqttClient;
-}
-
 void MQTT::checkPingReply()
 {
     if (!awaitingPingReply)
         return;
     // Called once before each pubSub.loop(), which reads one whole packet, so the next byte always starts a packet
-    Client &client = brokerClient();
-    if (client.available() > 0 && client.peek() == MQTTPINGRESP) {
+    if (brokerClient->available() > 0 && brokerClient->peek() == MQTTPINGRESP) {
         awaitingPingReply = false;
         unconfirmed.reset();
     }
@@ -901,16 +892,12 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
         publish(topic.c_str(), bytes, numBytes, false);
     } else {
         LOG_INFO("MQTT not connected or backlog pending, queue packet");
-        if (canPublish) {
-            if (mqttQueue.numFree() == 0) {
-                // Make room by sending the oldest entry unconfirmed, not by discarding it
-                const std::unique_ptr<QueueEntry> oldest(mqttQueue.dequeuePtr(0));
-                publishQueueEntry(*oldest);
-            }
+        if (canPublish)
             setIntervalFromNow(0); // runOnce() may still be in its 30 s reconnect wait
-        }
+        // Only runOnce() publishes from the queue, so nothing overtakes the unconfirmed packet
+        const int maxQueued = canPublish ? MAX_MQTT_QUEUE + MQTT_QUEUE_HEADROOM : MAX_MQTT_QUEUE;
         QueueEntry *entry;
-        if (mqttQueue.numFree() == 0) {
+        if (mqttQueue.numUsed() >= maxQueued) {
             LOG_WARN("MQTT queue is full, discard oldest");
             entry = mqttQueue.dequeuePtr(0);
         } else {
