@@ -1803,8 +1803,12 @@ void menuHandler::environmentTelemetrySourceMenu()
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
         }
 
-        if (EnvironmentTelemetryModule::getDisplaySource() != previousSource && !saveUIConfig()) {
-            EnvironmentTelemetryModule::setDisplaySource(previousSource);
+        if (EnvironmentTelemetryModule::getDisplaySource() != previousSource) {
+            if (saveUIConfig()) {
+                EnvironmentTelemetryModule::refreshDisplaySource();
+            } else {
+                EnvironmentTelemetryModule::setDisplaySource(previousSource);
+            }
         }
         screen->runNow();
     };

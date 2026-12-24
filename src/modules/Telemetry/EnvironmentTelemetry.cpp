@@ -201,6 +201,10 @@ void EnvironmentTelemetryModule::setDisplaySource(DisplaySource source)
     default:
         return;
     }
+}
+
+void EnvironmentTelemetryModule::refreshDisplaySource()
+{
     if (environmentTelemetryModule != nullptr) {
         environmentTelemetryModule->lastLocalDisplayRefreshMs = 0;
         environmentTelemetryModule->refreshDisplayedMeasurement();
