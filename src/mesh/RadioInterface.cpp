@@ -864,7 +864,7 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range (in this case, the end of the third bracket out of the five brackets).  4*CWmax to get same 16 range.
-    return 2 * packetAirtime + ((CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec + PROCESSING_TIME_MSEC;  
+    return 2 * packetAirtime + ((CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0) + 4 * CWmax + RebroadcastBracket * int((CWmax + CWmin) / 2 + 1)) * slotTimeMsec + PROCESSING_TIME_MSEC;
 }
 
 /** The delay to use when we want to send something */
@@ -874,10 +874,10 @@ uint32_t RadioInterface::getTxDelayMsec()
     The pool to take a random multiple from is the contention window (CW), which size depends on the
     current channel utilization. */
     float channelUtil = airTime->channelUtilizationPercent();
-    uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
+    //uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(CWsize * RebroadcastBracket, (CWsize+1)* RebroadcastBracket + (CWsize == 4 ? 96 : 0)) * slotTimeMsec;
-    //Changes rebroadcast delay to the new rebroadcast window brackets.
+    return random(0, CWmax * 0.5) * slotTimeMsec;
+    //No longer based on channel utilization.  Increased slots to reduce chances of collision but not so many that causes other collision problems.
 }
 
 /** The CW size to use when calculating SNR_based delays */
