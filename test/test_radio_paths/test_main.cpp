@@ -395,6 +395,8 @@ void test_resolveRadioPath_unsetRegionAndRegulatoryPin()
     TEST_ASSERT_EQUAL_INT(0, res.issueCount);
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+// With the feature off, validation notifies the client itself, as it always has.
 void test_validateConfigLora_isPure()
 {
     RadioInterface::uses_default_frequency_slot = false;
@@ -422,6 +424,7 @@ void test_validateConfigLora_isPure()
     TEST_ASSERT_TRUE(RadioInterface::uses_custom_channel_name);
     TEST_ASSERT_EQUAL_UINT32(0, mockService->notificationCount);
 }
+#endif
 
 static uint32_t expectedLdroAirtime(uint8_t sf, float bwKHz, uint8_t cr, uint16_t preamble, bool ldro, uint32_t len)
 {
@@ -3399,7 +3402,9 @@ void setup()
     RUN_TEST(test_resolveRadioPath_overrideFrequencyAndOffset);
     RUN_TEST(test_resolveRadioPath_powerClampAndLicensedOverride);
     RUN_TEST(test_resolveRadioPath_unsetRegionAndRegulatoryPin);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     RUN_TEST(test_validateConfigLora_isPure);
+#endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_ldroRuleMasksAndAirtime);
 #endif

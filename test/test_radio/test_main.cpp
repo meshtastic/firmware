@@ -319,8 +319,8 @@ static void test_applyModemConfig_overrideSlotPastCountStaysInBand()
     TEST_ASSERT_TRUE_MESSAGE(testRadio->getFreq() + testRadio->getBw() / 2000 <= 450.0f, "the slot must end inside the band");
 }
 
-/** An unclamped out-of-range pin (already persisted) makes the radio derive its slot, but programming leaves
- *  the operator config untouched, and a valid non-default preset (MediumFast on US) is kept rather than reset. */
+/** An unclamped out-of-range pin (already persisted) makes the radio derive its slot. Programming leaves the operator config
+ *  untouched, or, with radio paths off, drops the pin from it. A valid non-default preset (MediumFast on US) is kept. */
 static void test_applyModemConfig_outOfRangePinDerives()
 {
     PrimaryNamed named("");
@@ -334,7 +334,11 @@ static void test_applyModemConfig_outOfRangePinDerives()
     TEST_ASSERT_EQUAL_UINT32(derived, testRadio->getChannelNum());
     TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, config.lora.modem_preset,
                               "a failed pin must not cost the preset");
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, config.lora.channel_num, "the failed pin is dropped");
+#else
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(999, config.lora.channel_num, "programming must not edit the committed config");
+#endif
     TEST_ASSERT_TRUE_MESSAGE(RadioInterface::uses_default_frequency_slot, "the radio tunes the derived slot");
 }
 
