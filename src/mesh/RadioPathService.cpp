@@ -807,6 +807,9 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
                     ch = channelForPath(arrival, RADIO_PATH_CHANNEL_INVALID);
                 return bindPacket(&p, arrival, ch);
             }
+            // A relay re-encoded here (traceroute) must not move from a receive-only channel to the path's own one
+            if (!p.pki_encrypted && replyPathFor(arrival, p.channel) != arrival)
+                return bindPacket(&p, arrival);
             uint8_t ch = channelForPath(arrival, p.channel);
             if (!p.pki_encrypted && ch != RADIO_PATH_CHANNEL_INVALID)
                 p.channel = ch;
@@ -1115,6 +1118,14 @@ uint8_t RadioPathService::channelForPath(PathRef ref, uint8_t requested)
     if (lead < channels.getNumChannels() && channels.channelOnPath(lead, ref))
         return lead;
     return RADIO_PATH_CHANNEL_INVALID;
+}
+
+PathRef RadioPathService::replyPathFor(PathRef arrival, uint8_t channel) const
+{
+    if (channel < channels.getNumChannels() && !channels.channelOnPath(channel, arrival) &&
+        channels.channelReceivesOnPath(channel, arrival))
+        return intendedPath();
+    return arrival;
 }
 
 bool RadioPathService::retain(PathRef ref)

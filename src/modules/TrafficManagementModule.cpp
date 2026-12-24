@@ -1499,7 +1499,9 @@ bool TrafficManagementModule::shouldRespondToNodeInfo(const meshtastic_MeshPacke
     if (!sendResponse)
         return true;
 
-    const RxContext arrivalRx = radioPathService.rxContextFor(p);
+    RxContext arrivalRx = radioPathService.rxContextFor(p);
+    if (rxContextIsValid(arrivalRx) && !p->pki_encrypted)
+        arrivalRx.path = radioPathService.replyPathFor(arrivalRx.path, p->channel);
     ChannelIndex replyChannel = p->channel;
     if (rxContextIsValid(arrivalRx)) {
         if (!radioPathService.validateRxContext(arrivalRx)) {

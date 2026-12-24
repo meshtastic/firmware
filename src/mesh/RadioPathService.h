@@ -38,6 +38,7 @@ class RadioPathService
     uint32_t txPacketTimeMsec(RadioInterface &, const meshtastic_MeshPacket &) const { return 0; }
     uint8_t copyPublishedPaths(RadioPath *, PathRef *, uint8_t) const { return 0; }
     uint8_t channelForPath(PathRef, uint8_t requested) { return requested; }
+    PathRef replyPathFor(PathRef arrival, uint8_t) const { return arrival; }
     bool prepareTx(RadioInterface &, meshtastic_MeshPacket &) { return true; }
     void finishTx(RadioInterface &, meshtastic_MeshPacket &, TxOutcome) {}
     bool txAttemptActive(const RadioInterface &) const { return false; }
@@ -117,6 +118,8 @@ class RadioPathService : public RadioPathHook
     /// Snapshot published path entries and refs in id order; returns count copied.
     uint8_t copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const;
     uint8_t channelForPath(PathRef ref, uint8_t requested);
+    /// Where a channel reply goes: the arrival path, or the intended one if the channel only receives there.
+    PathRef replyPathFor(PathRef arrival, uint8_t channel) const;
 
     bool prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p) override;
     void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome) override;

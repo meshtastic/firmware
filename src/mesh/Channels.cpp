@@ -111,6 +111,25 @@ bool Channels::channelOnPath(ChannelIndex chIndex, const PathRef &pathRef)
     return mask && (mask & (uint8_t)(1u << pathRef.id)) != 0;
 }
 
+bool Channels::channelReceivesOnPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    if (channelOnPath(chIndex, pathRef))
+        return true;
+    // Public channels keep to their own paths: there the sideband's own channel stands for them
+    return (pathMaskFor(chIndex) & 1u) && radioPathService.isLive(pathRef) && radioPathService.pathReceives(pathRef) &&
+           !usesPublicKey(chIndex);
+}
+
+int16_t Channels::receiveHashForPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    if (channelOnPath(chIndex, pathRef))
+        return hashForPath(chIndex, pathRef);
+    RadioPath path;
+    if (!channelReceivesOnPath(chIndex, pathRef) || !radioPathService.resolve(pathRef, path))
+        return -1;
+    return computePathHash(chIndex, path);
+}
+
 int16_t Channels::hashForPath(ChannelIndex chIndex, const PathRef &pathRef)
 {
     RadioPath path;
@@ -131,14 +150,14 @@ const char *Channels::getNameForPath(ChannelIndex chIndex, const PathRef &pathRe
 
 bool Channels::decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &pathRef)
 {
-    if (!channelOnPath(chIndex, pathRef)) {
+    if (!channelReceivesOnPath(chIndex, pathRef)) {
         RadioPath path;
         if (radioPathService.resolve(pathRef, path) && computePathHash(chIndex, path) == (int16_t)channelHash)
             LOG_INFO("Decode reject: ch %u hash 0x%02x not on path %u", (unsigned)chIndex, (unsigned)channelHash,
                      (unsigned)pathRef.id);
         return false;
     }
-    const int16_t h = hashForPath(chIndex, pathRef);
+    const int16_t h = receiveHashForPath(chIndex, pathRef);
     if (h < 0 || h != channelHash)
         return false;
 #if RADIO_DEBUG

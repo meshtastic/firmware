@@ -95,6 +95,8 @@ class Channels
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
     uint8_t pathMaskFor(ChannelIndex) { return 1; }
     bool channelOnPath(ChannelIndex, const PathRef &) { return true; }
+    bool channelReceivesOnPath(ChannelIndex, const PathRef &) { return true; }
+    int16_t receiveHashForPath(ChannelIndex, const PathRef &) { return -1; }
     int16_t hashForPath(ChannelIndex, const PathRef &) { return -1; }
     const char *getNameForPath(ChannelIndex chIndex, const PathRef &) { return getName(chIndex); }
     bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &)
@@ -107,6 +109,10 @@ class Channels
     // Path-aware membership and hash lookup: nonmembers and stale references return -1/false.
     uint8_t pathMaskFor(ChannelIndex chIndex);
     bool channelOnPath(ChannelIndex chIndex, const PathRef &pathRef);
+    /// Members, plus private path 0 channels on any path we listen on. Only members may send there.
+    bool channelReceivesOnPath(ChannelIndex chIndex, const PathRef &pathRef);
+    /// Wire hash of a channel that receives on the path, else -1.
+    int16_t receiveHashForPath(ChannelIndex chIndex, const PathRef &pathRef);
     int16_t hashForPath(ChannelIndex chIndex, const PathRef &pathRef);
     const char *getNameForPath(ChannelIndex chIndex, const PathRef &pathRef);
     bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &pathRef);

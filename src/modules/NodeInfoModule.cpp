@@ -93,6 +93,12 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
     shorterTimeout = _shorterTimeout;
     deferHistoryStamp = true;
     const RxContext *replyArrival = (!radioPathService.singlePath() && arrival && rxContextIsValid(*arrival)) ? arrival : nullptr;
+    RxContext replyRx;
+    if (replyArrival) {
+        replyRx = *replyArrival;
+        replyRx.path = radioPathService.replyPathFor(replyRx.path, channel);
+        replyArrival = &replyRx;
+    }
     replyArrivalPending = replyArrival;
     DEBUG_HEAP_BEFORE;
     meshtastic_MeshPacket *p = allocReply();

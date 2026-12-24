@@ -1245,7 +1245,8 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p, const RxConte
         authCandidate.pki_encrypted = false;
         authCandidate.public_key.size = 0;
         if (rf && rx && rxContextIsValid(*rx) && !authCandidate.pki_encrypted &&
-            (authCandidate.channel >= channels.getNumChannels() || !channels.channelOnPath(authCandidate.channel, rx->path))) {
+            (authCandidate.channel >= channels.getNumChannels() ||
+             !channels.channelReceivesOnPath(authCandidate.channel, rx->path))) {
             LOG_WARN("Drop RF 0x%08x: ch outside path", p->id);
             return RoutingAuthVerdict::REJECT;
         }
@@ -1432,7 +1433,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p, const RxContext *rxIn, const
 
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         if (rx && rxContextIsValid(*rx) && !p->pki_encrypted &&
-            (p->channel >= channels.getNumChannels() || !channels.channelOnPath(p->channel, rx->path))) {
+            (p->channel >= channels.getNumChannels() || !channels.channelReceivesOnPath(p->channel, rx->path))) {
             LOG_WARN("Drop RF 0x%08x: ch outside path", p->id);
             LOG_INFO("Dec 0x%08x: ch %u outside path %u", p->id, (unsigned)p->channel, (unsigned)rx->path.id);
             return DecodeState::DECODE_FAILURE;
@@ -2041,12 +2042,14 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             if (activeHash < 0)
                 return meshtastic_Routing_Error_NO_CHANNEL;
             if (pathBound) {
-                if (!channels.channelOnPath(chIndex, pathCtx.path))
+                // Our own packets need a member; a relay re-encoded here (traceroute) only a channel that receives
+                const bool member = channels.channelOnPath(chIndex, pathCtx.path);
+                if (!member && (isFromUs(p) || !channels.channelReceivesOnPath(chIndex, pathCtx.path)))
                     return meshtastic_Routing_Error_NO_CHANNEL;
                 if (pathCtx.wireHashOverride >= 0)
                     hash = pathCtx.wireHashOverride;
                 else
-                    hash = channels.hashForPath(chIndex, pathCtx.path);
+                    hash = channels.receiveHashForPath(chIndex, pathCtx.path);
                 if (hash < 0)
                     return meshtastic_Routing_Error_NO_CHANNEL;
             } else {

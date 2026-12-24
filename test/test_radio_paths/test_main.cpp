@@ -2141,6 +2141,80 @@ void test_sidebandDecodedRelayAndReplyStayOnArrivalPath(void)
     packetPool.release(reply);
 }
 
+/* A private channel is heard on every SF we listen on, but our own packets on it leave on the intended SF only.
+ * The secondary here is the sideband's own public channel: nothing private may be answered or relayed on it. */
+void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended(void)
+{
+    SidebandFixture f;
+    configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_EU_868,
+                             meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, "MediumFast");
+    const uint8_t sf9 = sidebandIdForSf(f, 9);
+    meshtastic_Channel &primary = channelFile.channels[0];
+
+    for (const char *name : {"private", ""}) { // a blank name follows the path's preset, so its hash differs per SF
+        memset(primary.settings.name, 0, sizeof(primary.settings.name));
+        strncpy(primary.settings.name, name, sizeof(primary.settings.name) - 1);
+        primary.settings.psk.size = 16;
+        memset(primary.settings.psk.bytes, 0x42, 16);
+        uint8_t masks[MAX_NUM_CHANNELS] = {1, (uint8_t)(1u << sf9)};
+        channels.onConfigChanged();
+        channels.applyPathTable(f.paths, f.count, masks, radioPathService.channelRevision());
+
+        for (uint8_t id = 0; id < f.count; id++) {
+            const int16_t hash = channels.receiveHashForPath(0, f.refs[id]);
+            TEST_ASSERT_GREATER_OR_EQUAL_INT16_MESSAGE(0, hash, "private channel has a hash on every listened path");
+            meshtastic_MeshPacket frame = makeSidebandChannelFrame(0, (uint8_t)hash, 0x71590001 + id);
+            RxContext rx;
+            rx.path = f.refs[id];
+            rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+            TEST_ASSERT_EQUAL_INT_MESSAGE(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&frame, &rx), "decodes on each SF");
+            TEST_ASSERT_EQUAL_UINT8(0, frame.channel);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&frame, &rx),
+                                          "an already decoded packet passes again");
+            TEST_ASSERT_TRUE_MESSAGE(radioPathService.replyPathFor(f.refs[id], 0) == f.refs[0], "replies use the intended SF");
+        }
+        TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(0, f.refs[sf9]), "receiving gives no right to send there");
+        TEST_ASSERT_TRUE_MESSAGE(radioPathService.replyPathFor(f.refs[sf9], 1) == f.refs[sf9],
+                                 "SF9's own channel answers on SF9");
+
+        // A relayed traceroute is encoded again: same SF, same key and the hash its neighbours use.
+        RxContext rxSf9;
+        rxSf9.path = f.refs[sf9];
+        rxSf9.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+        for (const bool ours : {false, true}) {
+            meshtastic_MeshPacket *p = packetPool.allocZeroed();
+            TEST_ASSERT_NOT_NULL(p);
+            p->from = ours ? nodeDB->getNodeNum() : 0x11223344;
+            p->to = 0x11223355;
+            p->id = 0x71590010;
+            p->hop_limit = 1;
+            p->hop_start = 2;
+            p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+            p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+            p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
+            p->decoded.payload.size = 2;
+            TEST_ASSERT_TRUE(radioPathService.bindRxContext(p, rxSf9));
+            TxIntent intent;
+            intent.localOrigin = false;
+            TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*p, intent));
+            PacketContext ctx;
+            TEST_ASSERT_TRUE(packetPool.readPacketContext(p, ctx));
+            TEST_ASSERT_TRUE_MESSAGE(ctx.path == f.refs[sf9], "a relay stays on the SF it was heard on");
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, p->channel, "and never moves to SF9's public channel");
+            TEST_ASSERT_EQUAL_INT_MESSAGE(ours ? meshtastic_Routing_Error_NO_CHANNEL : meshtastic_Routing_Error_NONE,
+                                          perhapsEncode(p), "only a relay may be encoded on a receive-only path");
+            if (!ours)
+                TEST_ASSERT_EQUAL_UINT8((uint8_t)channels.receiveHashForPath(0, f.refs[sf9]), p->channel);
+            packetPool.release(p);
+        }
+    }
+
+    primary.settings.psk.size = 1; // back to a public key: path 0 only, as before
+    primary.settings.psk.bytes[0] = 1;
+    TEST_ASSERT_FALSE_MESSAGE(channels.channelReceivesOnPath(0, f.refs[sf9]), "a public channel stays off the sidebands");
+    TEST_ASSERT_EQUAL_INT16(-1, channels.receiveHashForPath(0, f.refs[sf9]));
+}
+
 void test_sidebandNoChannelPkiDmWithoutIntendedEvidenceDoesNotRetryIntended(void)
 {
     SidebandFixture f;
@@ -3455,6 +3529,7 @@ void setup()
     RUN_TEST(test_sidebandWithNoChannel_doesNotDecodeAndRelaysOpaque);
     RUN_TEST(test_sidebandEU868_sendsOnChannelSfAndChannel0StaysIntended);
     RUN_TEST(test_sidebandDecodedRelayAndReplyStayOnArrivalPath);
+    RUN_TEST(test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended);
     RUN_TEST(test_sidebandNoChannelPkiDmWithoutIntendedEvidenceDoesNotRetryIntended);
 #endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)

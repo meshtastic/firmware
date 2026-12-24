@@ -94,8 +94,13 @@ meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, Nod
             packetPool.release(p);
             return nullptr;
         }
-        const ChannelIndex replyChannel = radioPathService.channelForPath(rx.path, chIndex);
-        if (!radioPathService.bindPacket(p, rx.path, replyChannel)) {
+        PathRef replyPath = rx.path;
+        ChannelIndex replyChannel = radioPathService.channelForPath(replyPath, chIndex);
+        if (replyChannel == RADIO_PATH_CHANNEL_INVALID && !isToUs(p)) {
+            replyPath = radioPathService.replyPathFor(rx.path, chIndex);
+            replyChannel = radioPathService.channelForPath(replyPath, chIndex);
+        }
+        if (!radioPathService.bindPacket(p, replyPath, replyChannel)) {
             LOG_WARN("Drop reply 0x%08x: no arrival path", p->id);
             packetPool.release(p);
             return nullptr;
@@ -333,8 +338,9 @@ bool setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
     if (rxContextIsValid(rx)) {
         if (!radioPathService.validateRxContext(rx))
             return false; // stale arrival path: never fall back to the committed channel
-        const ChannelIndex replyChannel = radioPathService.channelForPath(rx.path, to.channel);
-        if (!radioPathService.bindPacket(p, rx.path, replyChannel))
+        const PathRef replyPath = to.pki_encrypted ? rx.path : radioPathService.replyPathFor(rx.path, to.channel);
+        const ChannelIndex replyChannel = radioPathService.channelForPath(replyPath, to.channel);
+        if (!radioPathService.bindPacket(p, replyPath, replyChannel))
             return false;
         p->channel = replyChannel;
     } else {

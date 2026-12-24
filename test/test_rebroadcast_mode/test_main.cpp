@@ -717,6 +717,48 @@ void test_sidebandNoChannel_nakDropsCleanlyAndPkiReplyEncodesAsPki(void)
     packetPool.release(req);
 }
 
+/* With a private channel, answers to what a sideband heard go out on the intended path instead of being dropped.
+ * A PKI answer needs no channel, so it stays where the peer is. */
+void test_sidebandPrivateChannel_answersOnIntendedPath(void)
+{
+    PathRef sf9;
+    RxContext rx;
+    configureNoChannelSideband(*pipelineRouter, sf9, rx);
+    channelFile.channels[0].settings.psk.size = 16;
+    memset(channelFile.channels[0].settings.psk.bytes, 0x42, 16);
+    radioPathService.noteReceivePlacedPaths(&sf9, 1);
+    const PathRef home = radioPathService.intendedPath();
+
+    PacketContext ctx;
+    meshtastic_MeshPacket *ack =
+        pipelineRouting->allocAckNak(meshtastic_Routing_Error_NONE, REMOTE_NODE, 0x12340011, 0, 2, nullptr, &rx);
+    TEST_ASSERT_NOT_NULL(ack);
+    TEST_ASSERT_TRUE(packetPool.readPacketContext(ack, ctx));
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == home, "ACK leaves on the intended path");
+    TEST_ASSERT_EQUAL_UINT8(0, ack->channel);
+    TEST_ASSERT_EQUAL_INT(meshtastic_Routing_Error_NONE, perhapsEncode(ack));
+    packetPool.release(ack);
+
+    for (const bool pki : {false, true}) {
+        meshtastic_MeshPacket *req = packetPool.allocZeroed();
+        TEST_ASSERT_NOT_NULL(req);
+        req->from = REMOTE_NODE;
+        req->to = LOCAL_NODE;
+        req->id = 0x12340012;
+        req->pki_encrypted = pki;
+        req->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        req->decoded.portnum = meshtastic_PortNum_POSITION_APP;
+        TEST_ASSERT_TRUE(radioPathService.bindRxContext(req, rx));
+        meshtastic_MeshPacket *reply = pipelineRouter->allocForSending();
+        TEST_ASSERT_NOT_NULL(reply);
+        TEST_ASSERT_TRUE(setReplyTo(reply, *req));
+        TEST_ASSERT_TRUE(packetPool.readPacketContext(reply, ctx));
+        TEST_ASSERT_TRUE_MESSAGE(ctx.path == (pki ? sf9 : home), pki ? "PKI answer stays on SF9" : "channel answer goes home");
+        packetPool.release(reply);
+        packetPool.release(req);
+    }
+}
+
 void test_sidebandNoChannel_nonPkiReplyDropsCleanly(void)
 {
     PathRef sf9;
@@ -770,6 +812,7 @@ void setup()
     RUN_TEST(test_upgraded_copy_without_queued_relay_is_consumed_as_dupe);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_sidebandNoChannel_nakDropsCleanlyAndPkiReplyEncodesAsPki);
+    RUN_TEST(test_sidebandPrivateChannel_answersOnIntendedPath);
     RUN_TEST(test_sidebandNoChannel_nonPkiReplyDropsCleanly);
     RUN_TEST(test_upgraded_copy_same_path_replaces_queued_relay);
     RUN_TEST(test_upgraded_copy_other_path_keeps_queued_relay);
