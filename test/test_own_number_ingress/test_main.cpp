@@ -42,6 +42,8 @@ static constexpr PacketId UPGRADED_ID = 0x5E1F0005;
 static constexpr PacketId UPGRADED_SPENT_ID = 0x5E1F0006;
 static constexpr PacketId OUR_ID = 0x0A0A0001;
 static constexpr PacketId OUR_PKI_DM_ID = 0x0A0A0002;
+static constexpr PacketId OUR_FORGED_PKI_ID = 0x0A0A0003;
+static constexpr PacketId OUR_UNRECORDED_PKI_DM_ID = 0x0A0A0004;
 
 void setUp(void)
 {
@@ -195,7 +197,7 @@ void test_echo_of_our_own_packet_still_acks_implicitly(void)
     ours.hop_limit = 2;
     ours.want_ack = true;
     pipelineRouter->remember(&ours); // what NextHopRouter/FloodingRouter::send records
-    pipelineRouter->addPending(ours, UINT32_MAX);
+    pipelineRouter->addPending(ours, pendingDeadlineInFuture());
     TEST_ASSERT_EQUAL(1, pipelineRouter->pendingCount());
 
     runPipelineIngress(makeRelayedCopy(ours));
@@ -209,19 +211,40 @@ void test_echo_of_our_own_packet_still_acks_implicitly(void)
 // The opaque case: a want_ack PKI DM we sent, overheard being rebroadcast, cannot be decrypted by us.
 // It takes the OPAQUE_RELAY_ONLY branch, which returns before shouldFilterReceived() and the drop, and
 // generates the implicit ACK there (the failure mode fixed in #11502). That ACK must reach the phone.
-void test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone(void)
+// The pending record carries the exact ciphertext recorded when we transmitted (noteWireForm); a
+// neighbour rebroadcasts that same frame, spending one hop.
+static meshtastic_MeshPacket makeRecordedPkiWire(PacketId id, uint8_t fill)
+{
+    meshtastic_MeshPacket wire = meshtastic_MeshPacket_init_zero;
+    wire.from = LOCAL_NODE;
+    wire.to = REMOTE_NODE;
+    wire.id = id;
+    wire.channel = 0; // PKI DM wire channel
+    wire.hop_start = 3;
+    wire.hop_limit = 3;
+    wire.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    wire.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    wire.pki_encrypted = true;
+    wire.encrypted.size = 32;
+    memset(wire.encrypted.bytes, fill, wire.encrypted.size);
+    return wire;
+}
+
+// Header-only case: no transmitted frame was recorded for this pending DM, so the implicit ACK is
+// generated from the header alone (from/id) when an opaque echo of it is overheard.
+void test_opaque_echo_of_our_pki_dm_without_recorded_wire_delivers_implicit_ack_to_phone(void)
 {
     pipelineRouting->deliverAcks = true;
     meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
-    ours.id = OUR_PKI_DM_ID;
+    ours.id = OUR_UNRECORDED_PKI_DM_ID;
     ours.want_ack = true;
-    pipelineRouter->addPending(ours, UINT32_MAX);
+    pipelineRouter->addPending(ours, pendingDeadlineInFuture());
 
     // As overheard: still ciphertext, on a channel hash we hold no key for, one hop spent.
     meshtastic_MeshPacket overheard = meshtastic_MeshPacket_init_zero;
     overheard.from = LOCAL_NODE;
     overheard.to = REMOTE_NODE;
-    overheard.id = OUR_PKI_DM_ID;
+    overheard.id = OUR_UNRECORDED_PKI_DM_ID;
     overheard.channel = 0x5A;
     overheard.hop_start = 3;
     overheard.hop_limit = 2;
@@ -236,7 +259,54 @@ void test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone(void)
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
     TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRouter->pendingCount(), "our opaque echo must cancel the retransmission");
     TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    expectOnlyImplicitAckOnPhone(OUR_UNRECORDED_PKI_DM_ID);
+}
+
+void test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone(void)
+{
+    pipelineRouting->deliverAcks = true;
+    meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    ours.id = OUR_PKI_DM_ID;
+    ours.want_ack = true;
+    pipelineRouter->addPending(ours, pendingDeadlineInFuture());
+    const meshtastic_MeshPacket wire = makeRecordedPkiWire(OUR_PKI_DM_ID, 0xA7);
+    pipelineRouter->recordWire(&wire);
+
+    // As overheard: the recorded ciphertext, one hop spent.
+    meshtastic_MeshPacket overheard = wire;
+    overheard.hop_limit = 2;
+    overheard.relay_node = 0x42;
+
+    runPipelineIngress(overheard);
+
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouting->ackCalls);
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRouter->pendingCount(), "our opaque echo must cancel the retransmission");
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
     expectOnlyImplicitAckOnPhone(OUR_PKI_DM_ID);
+}
+
+// A forged frame with our header and id but different ciphertext must not ACK the pending DM or stop retries.
+void test_forged_opaque_echo_of_our_pki_dm_does_not_ack(void)
+{
+    pipelineRouting->deliverAcks = true;
+    meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    ours.id = OUR_FORGED_PKI_ID;
+    ours.want_ack = true;
+    pipelineRouter->addPending(ours, pendingDeadlineInFuture());
+    const meshtastic_MeshPacket wire = makeRecordedPkiWire(OUR_FORGED_PKI_ID, 0xA7);
+    pipelineRouter->recordWire(&wire);
+
+    meshtastic_MeshPacket forged = wire;
+    forged.hop_limit = 2;
+    forged.relay_node = 0x42;
+    memset(forged.encrypted.bytes, 0xC3, forged.encrypted.size);
+
+    runPipelineIngress(forged);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRouting->ackCalls, "a forged ciphertext must not ACK our PKI DM");
+    TEST_ASSERT_EQUAL_MESSAGE(1, pipelineRouter->pendingCount(), "a forged echo must not cancel our retransmission");
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "a forged frame must not reach the phone");
 }
 
 void setup()
@@ -250,7 +320,9 @@ void setup()
     RUN_TEST(test_upgraded_own_number_copy_keeps_our_queued_packet);
     RUN_TEST(test_upgraded_own_number_copy_with_hops_spent_keeps_our_queued_packet);
     RUN_TEST(test_echo_of_our_own_packet_still_acks_implicitly);
+    RUN_TEST(test_opaque_echo_of_our_pki_dm_without_recorded_wire_delivers_implicit_ack_to_phone);
     RUN_TEST(test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone);
+    RUN_TEST(test_forged_opaque_echo_of_our_pki_dm_does_not_ack);
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);

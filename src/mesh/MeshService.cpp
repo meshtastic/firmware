@@ -409,7 +409,7 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
                   p.to != NODENUM_BROADCAST && p.to != 0) // DM only
               {
                   PacketContext unboundCtx;
-                  perhapsDecode(&p, nullptr, &unboundCtx);
+                  perhapsDecode(&p, nullptr, true, &unboundCtx);
                   if (const StoredMessage *sm = messageStore.tryAddFromPacket(p))
                       graphics::MessageRenderer::handleNewMessage(nullptr, *sm, p); // notify UI
               })

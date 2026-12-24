@@ -1,12 +1,13 @@
 // ReliableRouter ACK/NAK decision matrix: which ACK or NAK sniffReceived() emits per inbound
 // shape, retransmission bookkeeping, the #11502 implicit ACK for our own overheard opaque DM
-// (Group 5b drives the real OPAQUE_RELAY_ONLY ingress path), the pending-timer extensions, and the
-// ack proof verdict reported to the phone (Group 4b).
-// Harness copied from test_nexthop_routing (ReliableRouterTestShim + MockRoutingModule).
+// (Group 5b drives the real OPAQUE_RELAY_ONLY ingress path, 5c binds it to our PKI ciphertext),
+// the pending-timer extensions, the ack proof verdict reported to the phone (Group 4b), and the
+// three-tier implicit ACK frame check through real ingress (Group 5d). Harness copied from
+// test_nexthop_routing (ReliableRouterTestShim + MockRoutingModule).
 //
-// Groups 5 and 5b run the implicit ACK for our own overheard packet end to end: it goes through
+// Groups 5, 5b and 5c run the implicit ACK for our own overheard packet end to end: it goes through
 // Router::sendLocal(), back up through RoutingModule into sniffReceived(), and out to the phone
-// queue, which is where it is asserted. perhapsGenerateImplicitAckForOwnOverheard() in
+// queue, which is where it is asserted. perhapsAckOurRelayedPacket() in
 // src/mesh/ReliableRouter.cpp stamps the ack with the transport the copy was heard on, and
 // sniffReceived() lets only a LoRa (or INTERNAL) from-us ack stop retransmission. The contract,
 // per #6777, #7872 and #8939: any overheard copy raises Delivered to the phone, but only a LoRa
@@ -23,6 +24,7 @@
 #include "configuration.h"
 #include "gps/RTC.h"
 #include "mesh/Channels.h"
+#include "mesh/CryptoEngine.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
@@ -106,6 +108,15 @@ class ReliableRouterTestShim : public ReliableRouter
         startRetransmission(copy, attempts);
     }
 
+    void makeRetryDue(NodeNum from, PacketId id)
+    {
+        PendingPacket *record = findPendingPacket(from, id);
+        TEST_ASSERT_NOT_NULL(record);
+        record->nextTxMsec = 0;
+    }
+
+    int32_t runDueRetries() { return doRetransmissions(); }
+
     void sniffForTest(const meshtastic_MeshPacket *p, const meshtastic_Routing *routing)
     {
         ReliableRouter::sniffReceived(p, routing);
@@ -120,6 +131,13 @@ class ReliableRouterTestShim : public ReliableRouter
         PendingPacket *entry = findPendingPacket(from, id);
         TEST_ASSERT_NOT_NULL(entry);
         return entry->nextTxMsec;
+    }
+
+    size_t pendingWireSize(NodeNum from, PacketId id)
+    {
+        PendingPacket *entry = findPendingPacket(from, id);
+        TEST_ASSERT_NOT_NULL(entry);
+        return entry->wireSize;
     }
 
     const meshtastic_MeshPacket *pendingPacket(NodeNum from, PacketId id)
@@ -265,8 +283,135 @@ static ReliableRouterTestShim *reliableShim = nullptr;
 static TimedCaptureRadio *radio = nullptr;
 static LoopbackRoutingModule *mockRoutingModule = nullptr;
 static MeshService *phoneService = nullptr;
+
 static std::unique_ptr<ScopedAirTimeFixture> airTimeFixture;
 static PacketId nextTestPacketId = 0x7A000000;
+
+/// Send `p` through the router for real - send() encodes it, records what a relay copy must carry, and
+/// starts the retransmission - and return the frame as it left the radio. The wire form, not a stand-in.
+static meshtastic_MeshPacket seedViaSend(const meshtastic_MeshPacket &p)
+{
+    auto *copy = packetPool.allocCopy(p);
+    TEST_ASSERT_NOT_NULL(copy);
+    const size_t before = radio->sentPackets.size();
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, reliableShim->send(copy));
+    TEST_ASSERT_EQUAL_MESSAGE(before + 1, radio->sentPackets.size(), "send() must hand exactly one frame to the radio");
+    TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, radio->sentPackets.back().which_payload_variant);
+    return radio->sentPackets.back();
+}
+
+/// The frame a neighbour repeats: our bytes, one hop spent, its own relay_node and link quality.
+static meshtastic_MeshPacket relayedCopyOf(const meshtastic_MeshPacket &wire, uint8_t relayNode,
+                                           meshtastic_MeshPacket_TransportMechanism transport)
+{
+    meshtastic_MeshPacket p = wire;
+    p.hop_limit = wire.hop_limit > 0 ? wire.hop_limit - 1 : 0;
+    p.relay_node = relayNode;
+    p.transport_mechanism = transport;
+    p.has_rx_rssi = true;
+    p.rx_rssi = -87;
+    p.rx_snr = 6.25f;
+    return p;
+}
+
+/// Forget the channel a frame was sent on, so our own frame is as unreadable to us as a PKI DM we
+/// originated: the wire hash matches nothing we hold and ingress classifies it opaque.
+static void forgetChannelOf(const meshtastic_MeshPacket &wire, ChannelIndex sentOn = 1)
+{
+    meshtastic_Channel &ch = channels.getByIndex(sentOn);
+    ch.settings.psk.bytes[0] ^= 0xFF;
+    channels.onConfigChanged();
+    bool stillHeld = false;
+    for (ChannelIndex i = 0; i < channels.getNumChannels(); i++)
+        if (channels.getHash(i) == wire.channel)
+            stillHeld = true;
+    TEST_ASSERT_FALSE_MESSAGE(stillHeld, "fixture: the wire hash must no longer match a held channel");
+}
+
+/// Give us a keypair and the remote a known public key, so a DM to it goes out PKI-encrypted for real.
+static void installPkiPeer(NodeNum peer)
+{
+    uint8_t ourPub[32], ourPriv[32], peerPub[32], peerPriv[32];
+    crypto->generateKeyPair(ourPub, ourPriv);
+    crypto->generateKeyPair(peerPub, peerPriv);
+    crypto->setDHPrivateKey(ourPriv);
+    config.security.private_key.size = 32;
+    memcpy(config.security.private_key.bytes, ourPriv, 32);
+    owner.public_key.size = 32;
+    memcpy(owner.public_key.bytes, ourPub, 32);
+    mockNodeDB->addNode(peer, 32);
+    memcpy(mockNodeDB->testNodes.back().public_key.bytes, peerPub, 32);
+}
+
+/// send() a DM that must leave as PKI: channel byte 0 and flagged, the shape our own relayed copy comes
+/// back in - opaque to us, since only the recipient holds the key.
+static meshtastic_MeshPacket seedPkiDmViaSend(const meshtastic_MeshPacket &p)
+{
+    const auto wire = seedViaSend(p);
+    TEST_ASSERT_TRUE_MESSAGE(wire.pki_encrypted, "fixture: the DM must have gone out PKI-encrypted");
+    TEST_ASSERT_EQUAL_UINT8(0, wire.channel);
+    return wire;
+}
+
+/// What a relay that holds the channel key puts back on the air after touching the payload, as a
+/// traceroute hop does: `decoded` re-encoded and re-encrypted under the same channel, our header kept.
+static meshtastic_MeshPacket reencodedRelayOf(const meshtastic_MeshPacket &decoded, const meshtastic_MeshPacket &wire,
+                                              uint8_t relayNode)
+{
+    meshtastic_MeshPacket p = relayedCopyOf(wire, relayNode, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1];
+    size_t numbytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &decoded.decoded);
+    TEST_ASSERT_NOT_EQUAL(0, numbytes);
+    TEST_ASSERT_EQUAL_INT(wire.channel, channels.setActiveByIndex(decoded.channel));
+    crypto->encryptPacket(decoded.from, decoded.id, numbytes, bytes);
+    memcpy(p.encrypted.bytes, bytes, numbytes);
+    p.encrypted.size = numbytes;
+    return p;
+}
+
+/// Decrypt a channel frame under chIndex and return the Data it encodes (for fixtures that re-encode copies).
+static meshtastic_Data decodedDataOf(const meshtastic_MeshPacket &wire, ChannelIndex chIndex)
+{
+    uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1];
+    TEST_ASSERT_EQUAL_INT(wire.channel, channels.setActiveByIndex(chIndex));
+    memcpy(bytes, wire.encrypted.bytes, wire.encrypted.size);
+    crypto->decrypt(wire.from, wire.id, wire.encrypted.size, bytes);
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(bytes, wire.encrypted.size, &meshtastic_Data_msg, &data));
+    return data;
+}
+
+/// Offset in a channel frame's ciphertext where plaintext needle begins; CTR keeps the offset.
+static size_t plaintextOffsetOf(const meshtastic_MeshPacket &wire, ChannelIndex chIndex, const char *needle)
+{
+    uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1];
+    TEST_ASSERT_EQUAL_INT(wire.channel, channels.setActiveByIndex(chIndex));
+    memcpy(bytes, wire.encrypted.bytes, wire.encrypted.size);
+    crypto->decrypt(wire.from, wire.id, wire.encrypted.size, bytes);
+    const size_t needleLen = strlen(needle);
+    for (size_t i = 0; i + needleLen <= wire.encrypted.size; i++)
+        if (memcmp(bytes + i, needle, needleLen) == 0)
+            return i;
+    TEST_FAIL_MESSAGE("fixture: plaintext needle not found in channel frame");
+    return 0;
+}
+
+/// A channel frame a phone handed us already encrypted, with from=0 as phone packets use and the nonce
+/// built from our node number (what Router::send() puts in the radio header).
+static meshtastic_MeshPacket encryptedFromPhone(const meshtastic_MeshPacket &plain, ChannelIndex chIndex)
+{
+    meshtastic_MeshPacket p = plain;
+    p.from = 0;
+    p.channel = channels.setActiveByIndex(chIndex);
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    uint8_t bytes[MAX_LORA_PAYLOAD_LEN + 1];
+    size_t numbytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &plain.decoded);
+    TEST_ASSERT_NOT_EQUAL(0, numbytes);
+    crypto->encryptPacket(nodeDB->getNodeNum(), plain.id, numbytes, bytes);
+    memcpy(p.encrypted.bytes, bytes, numbytes);
+    p.encrypted.size = numbytes;
+    return p;
+}
 
 // ---------------------------------------------------------------------------
 // Packet builders
@@ -288,6 +433,30 @@ static meshtastic_MeshPacket makeDecodedPacket(meshtastic_PortNum portnum, NodeN
     p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
     p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     p.decoded.portnum = portnum;
+    return p;
+}
+
+/// Give us a signing keypair (the last generated pair owns CryptoEngine's XEdDSA keys).
+static void installSigningIdentity()
+{
+    uint8_t ourPub[32], ourPriv[32];
+    crypto->generateKeyPair(ourPub, ourPriv);
+    crypto->setDHPrivateKey(ourPriv);
+    config.security.private_key.size = 32;
+    memcpy(config.security.private_key.bytes, ourPriv, 32);
+    owner.public_key.size = 32;
+    memcpy(owner.public_key.bytes, ourPub, 32);
+}
+
+/// A signed channel broadcast from us: installs our signing keypair and selects Balanced signing.
+static meshtastic_MeshPacket makeSignedChannelBroadcast(const char *text)
+{
+    installSigningIdentity();
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED;
+    auto p = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, NODENUM_BROADCAST, 1, /*wantAck=*/true);
+    p.decoded.payload.size = static_cast<pb_size_t>(strlen(text));
+    memcpy(p.decoded.payload.bytes, text, p.decoded.payload.size);
     return p;
 }
 
@@ -409,9 +578,10 @@ void setUp(void)
     config.lora.override_duty_cycle = true;
     config.lora.hop_limit = 3; // keep getHopLimitForResponse() deterministic across tests
     config.security.private_key.size = 0;
+    config.security.packet_signature_policy =
+        meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
     owner.is_licensed = false;
-    // Keep our own key unset: the PKI_UNKNOWN_PUBKEY NAK handler dereferences nodeInfoModule (a null
-    // global here) only when owner.public_key.size == 32.
+    // No keypair of our own unless a test installs one (installPkiPeer), so DMs go out on the channel by default.
     owner.public_key.size = 0;
     mockNodeDB->clearTestNodes();
     reliableShim->clearPendingForTest();
@@ -761,8 +931,6 @@ void test_pki_unknown_pubkey_nak_on_side_path_sends_nodeinfo_there(void)
 void test_pki_unknown_pubkey_nak_stops_retransmissions(void)
 {
     // The remote lost our key: its PKI_UNKNOWN_PUBKEY NAK must still clear the pending record.
-    // owner.public_key.size == 0 (setUp) keeps the NodeInfo re-send branch (a nodeInfoModule
-    // dereference, null in this harness) out of the path.
     auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
     reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
 
@@ -944,34 +1112,16 @@ void test_ack_proof_verdict_is_reported_only_for_its_own_ack(void)
 // opaque short-circuit is exercised separately in Group 5b.
 // ===========================================================================
 
-// A still-encrypted copy of our own DM as heard back on `transport`.
-static meshtastic_MeshPacket makeOwnOverheard(PacketId id, meshtastic_MeshPacket_TransportMechanism transport)
-{
-    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
-    p.from = kLocalNode;
-    p.to = kRemoteNode;
-    p.id = id;
-    p.hop_start = 3;
-    p.hop_limit = 2;
-    p.transport_mechanism = transport;
-    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-    p.encrypted.size = 32;
-    p.relay_node = 0x99;
-    p.has_rx_rssi = true;
-    p.rx_rssi = -87;
-    p.rx_snr = 6.25f;
-    return p;
-}
-
 void test_overheard_own_dm_rebroadcast_mints_implicit_ack(void)
 {
-    // The implicit ACK is minted from the header alone (from/id), so this route must work on a
-    // still-encrypted packet, and the LoRa copy stops the retransmissions.
+    // A neighbour repeats the frame exactly as we sent it, still encrypted; the LoRa copy mints the
+    // ACK and stops the retransmissions.
     auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
-    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
     mockRoutingModule->loopback = true;
 
-    auto overheard = makeOwnOverheard(original.id, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    auto overheard = relayedCopyOf(wire, 0x99, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
     reliableShim->filterForTest(&overheard);
 
     auto ack = expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
@@ -983,10 +1133,11 @@ void test_overheard_own_dm_via_mqtt_acks_but_keeps_retransmissions(void)
 {
     // The MQTT copy still surfaces "Delivered to mesh" but must not cancel the LoRa retries.
     auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
-    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
     mockRoutingModule->loopback = true;
 
-    auto overheard = makeOwnOverheard(original.id, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT);
+    auto overheard = relayedCopyOf(wire, 0x99, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT);
     reliableShim->filterForTest(&overheard);
 
     TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
@@ -998,10 +1149,11 @@ void test_overheard_own_dm_via_udp_acks_but_keeps_retransmissions(void)
 {
     // Same contract on multicast UDP: not a LoRa copy, so Delivered but the LoRa retries continue.
     auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
-    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
     mockRoutingModule->loopback = true;
 
-    auto overheard = makeOwnOverheard(original.id, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP);
+    auto overheard = relayedCopyOf(wire, 0x99, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP);
     reliableShim->filterForTest(&overheard);
 
     TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
@@ -1074,26 +1226,30 @@ static void ingressOverheard(const meshtastic_MeshPacket &p)
 void test_ingress_opaque_own_dm_lora_mints_implicit_ack_and_stops_retries(void)
 {
     auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
-    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    forgetChannelOf(wire);
 
     mockRoutingModule->loopback = true;
 
-    ingressOverheard(makeOpaqueOwnOverheard(original.id, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
+    ingressOverheard(relayedCopyOf(wire, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
 
     auto ack = expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
     // Relay attribution survives the opaque short-circuit too: the header fields are all it needs.
-    expectPhoneAckRelay(ack, 0x4D, -112, -3.5f);
+    expectPhoneAckRelay(ack, 0x4D, -87, 6.25f);
     TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
 }
 
 void test_ingress_opaque_own_dm_mqtt_acks_but_keeps_retries(void)
 {
     auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
-    reliableShim->seedRetry(original, NextHopRouter::NUM_RELIABLE_UNICAST_ATTEMPTS);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    forgetChannelOf(wire);
 
     mockRoutingModule->loopback = true;
 
-    ingressOverheard(makeOpaqueOwnOverheard(original.id, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT));
+    ingressOverheard(relayedCopyOf(wire, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT));
 
     TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
     expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT);
@@ -1115,6 +1271,516 @@ void test_ingress_opaque_foreign_packet_mints_no_implicit_ack(void)
     TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
     TEST_ASSERT_EQUAL_UINT32(0, drainPhoneAcksFor(original.id));
     TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+}
+
+// ===========================================================================
+// Group 5c - the implicit ACK for a PKI DM is bound to our ciphertext. Its header is cleartext anyone
+// can copy, but no relay can alter a PKI payload, so a genuine relayed copy carries our exact bytes
+// and a copy with our (from,id) but other bytes is a forgery. Real PKI DMs through send(), driven
+// through the public ingress queue, where our own PKI DM is opaque to us.
+// ===========================================================================
+
+static meshtastic_MeshPacket makePkiDm()
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 0, /*wantAck=*/true);
+    // A real-length text so the ciphertext is a wire-sized frame, not the fixture's two-byte Data.
+    static const char text[] = "meet at the north gate at six, bring the spare radio";
+    original.decoded.payload.size = sizeof(text) - 1;
+    memcpy(original.decoded.payload.bytes, text, original.decoded.payload.size);
+    return original;
+}
+
+void test_ingress_relayed_copy_of_own_pki_dm_mints_implicit_ack(void)
+{
+    installPkiPeer(kRemoteNode);
+    auto original = makePkiDm();
+    const auto wire = seedPkiDmViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayedCopyOf(wire, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
+
+    auto ack = expectSinglePhoneAck(original.id, 0, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    expectPhoneAckRelay(ack, 0x4D, -87, 6.25f);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+void test_ingress_forged_copy_of_own_pki_dm_mints_no_implicit_ack(void)
+{
+    installPkiPeer(kRemoteNode);
+    auto original = makePkiDm();
+    const auto wire = seedPkiDmViaSend(original);
+    TEST_ASSERT_TRUE(wire.encrypted.size > original.decoded.payload.size);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    auto forged = relayedCopyOf(wire, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    forged.encrypted.bytes[wire.encrypted.size / 2] ^= 0x01; // same length, one bit off, mid-frame
+    ingressOverheard(forged);
+    TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
+    TEST_ASSERT_EQUAL_UINT32(0, drainPhoneAcksFor(original.id));
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    auto shorter = relayedCopyOf(wire, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    shorter.encrypted.size = wire.encrypted.size - 1;
+    ingressOverheard(shorter);
+    TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
+    TEST_ASSERT_EQUAL_UINT32(0, drainPhoneAcksFor(original.id));
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    // The retransmission the forgery tried to stop is still scheduled and still goes out.
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+}
+
+// PKI encryption draws a fresh nonce per encode, so a re-encoded retry would be a different frame and a
+// late relay of an earlier attempt would stop matching. Retries therefore resend the first frame
+// unchanged, and a relay of the retry mints the implicit ACK like a relay of the first attempt.
+void test_ingress_relayed_copy_of_own_pki_retry_mints_implicit_ack(void)
+{
+    installPkiPeer(kRemoteNode);
+    auto original = makePkiDm();
+    const auto first = seedPkiDmViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto retry = radio->sentPackets.back();
+    TEST_ASSERT_TRUE(retry.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT8(first.channel, retry.channel);
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size,
+                                     "a retry must resend the first frame, not a fresh encryption");
+
+    ingressOverheard(relayedCopyOf(retry, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
+    expectSinglePhoneAck(original.id, 0, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// A neighbour may repeat the first attempt after our retry has already gone out. Both attempts carry the
+// same bytes, so that late relay still proves the DM left us and cancels the remaining retries.
+void test_ingress_late_relay_of_first_pki_attempt_mints_implicit_ack(void)
+{
+    installPkiPeer(kRemoteNode);
+    auto original = makePkiDm();
+    const auto first = seedPkiDmViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    ingressOverheard(relayedCopyOf(first, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
+    expectSinglePhoneAck(original.id, 0, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// Only the copy each retry sends carries the recorded frame. The pending packet stays decoded on its local
+// channel index, because the NAK sent when retries run out is addressed by that index, not by the wire's
+// channel byte (always 0 for PKI). Every attempt, including the final flood, must be the first frame.
+void test_pki_retries_resend_first_frame_and_nak_on_local_channel(void)
+{
+    installPkiPeer(kRemoteNode);
+    auto original = makePkiDm();
+    original.channel = 1;
+    const auto first = seedPkiDmViaSend(original);
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, reliableShim->pendingWireSize(kLocalNode, original.id));
+    mockRoutingModule->ackNaks.clear();
+
+    size_t rounds = 0;
+    while (reliableShim->hasPending(kLocalNode, original.id) && rounds++ < 10) {
+        const meshtastic_MeshPacket *pending = reliableShim->pendingPacket(kLocalNode, original.id);
+        TEST_ASSERT_EQUAL(meshtastic_MeshPacket_decoded_tag, pending->which_payload_variant);
+        TEST_ASSERT_EQUAL_UINT8(1, pending->channel);
+        reliableShim->makeRetryDue(kLocalNode, original.id);
+        reliableShim->runDueRetries();
+    }
+    TEST_ASSERT_FALSE_MESSAGE(reliableShim->hasPending(kLocalNode, original.id), "retries must run out");
+    TEST_ASSERT_TRUE_MESSAGE(radio->sentPackets.size() > 2, "fixture: at least two retries must have gone out");
+
+    for (const auto &sent : radio->sentPackets) {
+        TEST_ASSERT_TRUE(sent.pki_encrypted);
+        TEST_ASSERT_EQUAL_UINT8(first.channel, sent.channel);
+        TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, sent.encrypted.size);
+        TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, sent.encrypted.bytes, first.encrypted.size);
+    }
+
+    bool nakOnLocalChannel = false;
+    for (const auto &ackNak : mockRoutingModule->ackNaks)
+        if (std::get<0>(ackNak) == meshtastic_Routing_Error_MAX_RETRANSMIT && std::get<2>(ackNak) == original.id)
+            nakOnLocalChannel = std::get<3>(ackNak) == 1;
+    TEST_ASSERT_TRUE_MESSAGE(nakOnLocalChannel, "the give-up NAK must go out on the DM's local channel index");
+}
+
+// Every reliable packet we originate records its first frame, so retries resend the same bytes and an
+// overheard copy can be matched against it; channel DM and want-ACK broadcast both qualify.
+void test_channel_dm_and_want_ack_broadcast_record_wire_form(void)
+{
+    auto dm = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    const auto dmWire = seedViaSend(dm);
+    TEST_ASSERT_FALSE(dmWire.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT32(dmWire.encrypted.size, reliableShim->pendingWireSize(kLocalNode, dm.id));
+
+    auto broadcast = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, NODENUM_BROADCAST, 1, true);
+    const auto broadcastWire = seedViaSend(broadcast);
+    TEST_ASSERT_FALSE(broadcastWire.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT32(broadcastWire.encrypted.size, reliableShim->pendingWireSize(kLocalNode, broadcast.id));
+    TEST_ASSERT_EQUAL_UINT32(2, reliableShim->pendingCount());
+}
+
+void test_channel_dm_retry_resends_recorded_first_frame(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    const auto first = seedViaSend(original);
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, reliableShim->pendingWireSize(kLocalNode, original.id));
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto &retry = radio->sentPackets.back();
+    TEST_ASSERT_FALSE(retry.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT8(first.channel, retry.channel);
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size);
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+}
+
+// A signed broadcast used to be re-signed on every retry, giving each attempt different bytes; resending
+// the recorded frame makes every attempt byte-identical and lets a late relay of attempt 1 ACK.
+void test_signed_channel_broadcast_retry_resends_first_frame(void)
+{
+    auto original = makeSignedChannelBroadcast("signed broadcast retry");
+    const auto first = seedViaSend(original);
+    TEST_ASSERT_FALSE(first.pki_encrypted);
+    auto sentData = decodedDataOf(first, 1);
+    TEST_ASSERT_EQUAL_UINT32(XEDDSA_SIGNATURE_SIZE, sentData.xeddsa_signature.size);
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, reliableShim->pendingWireSize(kLocalNode, original.id));
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto &retry = radio->sentPackets.back();
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size);
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+}
+
+void test_ingress_exact_relay_of_own_channel_dm_mints_implicit_ack(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayedCopyOf(wire, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
+
+    auto ack = expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    expectPhoneAckRelay(ack, 0x4D, -87, 6.25f);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+void test_ingress_late_relay_of_first_channel_attempt_mints_implicit_ack(void)
+{
+    auto original = makeSignedChannelBroadcast("late relay of first attempt");
+    const auto first = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto &retry = radio->sentPackets.back();
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size);
+
+    ingressOverheard(relayedCopyOf(first, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA));
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// Tier 2: a relay old enough to drop a field it does not know (a signature, or bitfield plus signature)
+// re-encodes a channel copy; it ACKs when the decoded message still matches our recorded frame.
+void test_ingress_reencoded_copy_without_signature_mints_implicit_ack(void)
+{
+    auto original = makeSignedChannelBroadcast("drop only the signature");
+    const auto first = seedViaSend(original);
+    auto data = decodedDataOf(first, 1);
+    TEST_ASSERT_EQUAL_UINT32(XEDDSA_SIGNATURE_SIZE, data.xeddsa_signature.size);
+    data.xeddsa_signature.size = 0;
+
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = data;
+    auto relayed = reencodedRelayOf(altered, first, 0x4D);
+    TEST_ASSERT_NOT_EQUAL(first.encrypted.size, relayed.encrypted.size);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayed);
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+void test_ingress_reencoded_pre_2_5_copy_without_bitfield_or_signature_mints_implicit_ack(void)
+{
+    auto original = makeSignedChannelBroadcast("pre 2.5 relay drops bitfield");
+    const auto first = seedViaSend(original);
+    auto data = decodedDataOf(first, 1);
+    TEST_ASSERT_TRUE(data.has_bitfield);
+    data.has_bitfield = false;
+    data.bitfield = 0;
+    data.xeddsa_signature.size = 0;
+
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = data;
+    auto relayed = reencodedRelayOf(altered, first, 0x4D);
+    TEST_ASSERT_NOT_EQUAL(first.encrypted.size, relayed.encrypted.size);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayed);
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// Tier 3: bytes that differ and decode to a different message are not ours, so retries continue.
+void test_ingress_reencoded_copy_with_changed_payload_mints_no_implicit_ack(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    static const char text[] = "channel payload copy";
+    original.decoded.payload.size = sizeof(text) - 1;
+    memcpy(original.decoded.payload.bytes, text, original.decoded.payload.size);
+    const auto first = seedViaSend(original);
+    auto data = decodedDataOf(first, 1);
+    data.payload.bytes[0] ^= 0x01;
+
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = data;
+    auto relayed = reencodedRelayOf(altered, first, 0x4D);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayed);
+    TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
+    TEST_ASSERT_EQUAL_UINT32(0, drainPhoneAcksFor(original.id));
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+}
+
+void test_ingress_bit_flipped_channel_copy_mints_no_implicit_ack(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    static const char text[] = "bit flipped payload stays decodable";
+    original.decoded.payload.size = sizeof(text) - 1;
+    memcpy(original.decoded.payload.bytes, text, original.decoded.payload.size);
+    const auto first = seedViaSend(original);
+    const size_t offset = plaintextOffsetOf(first, 1, text);
+    TEST_ASSERT_TRUE(offset + 2 < first.encrypted.size);
+
+    auto flipped = relayedCopyOf(first, 0x4D, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    flipped.encrypted.bytes[offset + 2] ^= 0x01;
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(flipped);
+    TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
+    TEST_ASSERT_EQUAL_UINT32(0, drainPhoneAcksFor(original.id));
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+}
+
+// A forged copy with our header that fails the frame check must not cancel retries through the dupe
+// branch; only perhapsAckOurRelayedPacket() may stop our own pending entry.
+void test_ingress_forged_header_copy_of_channel_dm_keeps_retries(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    static const char text[] = "forged header copy keeps retrying";
+    original.decoded.payload.size = sizeof(text) - 1;
+    memcpy(original.decoded.payload.bytes, text, original.decoded.payload.size);
+    const auto first = seedViaSend(original);
+    auto data = decodedDataOf(first, 1);
+    data.payload.bytes[0] ^= 0x01;
+
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = data;
+    auto forged = reencodedRelayOf(altered, first, 0x4D);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(forged);
+    TEST_ASSERT_EQUAL_UINT32(0, mockRoutingModule->ackNaks.size());
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto &retry = radio->sentPackets.back();
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size);
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+}
+
+// A phone-supplied encrypted channel frame is sent as handed and its retries resend those bytes; a
+// re-encoded copy matching its decoded content ACKs on the channel index its recorded frame decodes on.
+void test_phone_supplied_encrypted_channel_frame_records_frame_and_tier2_acks(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    static const char text[] = "phone encrypted frame";
+    original.decoded.payload.size = sizeof(text) - 1;
+    memcpy(original.decoded.payload.bytes, text, original.decoded.payload.size);
+    auto phoneFrame = encryptedFromPhone(original, 1);
+
+    auto *copy = packetPool.allocCopy(phoneFrame);
+    TEST_ASSERT_NOT_NULL(copy);
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, reliableShim->send(copy));
+    const auto wire = radio->sentPackets.back();
+    TEST_ASSERT_FALSE(wire.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT32(wire.encrypted.size, reliableShim->pendingWireSize(kLocalNode, original.id));
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto &retry = radio->sentPackets.back();
+    TEST_ASSERT_EQUAL_UINT32(wire.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY(wire.encrypted.bytes, retry.encrypted.bytes, wire.encrypted.size);
+
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = decodedDataOf(wire, 1);
+    altered.decoded.has_bitfield = true; // a relay's re-encode differs in ignored field 9
+    altered.decoded.bitfield = 0;
+    auto relayed = reencodedRelayOf(altered, wire, 0x4D);
+    TEST_ASSERT_NOT_EQUAL(wire.encrypted.size, relayed.encrypted.size);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayed);
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// A frame at the radio payload ceiling stays inside meshtastic_MeshPacket_encrypted_t, so useEncodedPayload()
+// swaps it and the retry is byte-identical (the old guard path cannot trigger for recorded frames).
+void test_max_size_channel_retry_resends_recorded_first_frame(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    original.decoded.payload.size = meshtastic_Constants_DATA_PAYLOAD_LEN - 1;
+    memset(original.decoded.payload.bytes, 'M', original.decoded.payload.size);
+    const auto first = seedViaSend(original);
+    TEST_ASSERT_FALSE(first.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT32(MAX_RADIO_PAYLOAD_LEN, first.encrypted.size);
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, reliableShim->pendingWireSize(kLocalNode, original.id));
+
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    reliableShim->runDueRetries();
+    TEST_ASSERT_EQUAL_UINT32(2, radio->sentPackets.size());
+    const auto &retry = radio->sentPackets.back();
+    TEST_ASSERT_EQUAL_UINT32(first.encrypted.size, retry.encrypted.size);
+    TEST_ASSERT_EQUAL_MEMORY(first.encrypted.bytes, retry.encrypted.bytes, first.encrypted.size);
+}
+
+// A phone-supplied encrypted traceroute is recorded, but tier 2 decodes our recorded frame first and takes
+// the traceroute exception: it ACKs on the header without comparing the re-encoded content.
+void test_phone_supplied_encrypted_traceroute_acks_on_header(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TRACEROUTE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    auto phoneFrame = encryptedFromPhone(original, 1);
+    auto *copy = packetPool.allocCopy(phoneFrame);
+    TEST_ASSERT_NOT_NULL(copy);
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, reliableShim->send(copy));
+    const auto wire = radio->sentPackets.back();
+    TEST_ASSERT_EQUAL_UINT32(wire.encrypted.size, reliableShim->pendingWireSize(kLocalNode, original.id));
+
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = decodedDataOf(wire, 1);
+    altered.decoded.payload.bytes[altered.decoded.payload.size++] = 0x4D;
+    auto relayed = reencodedRelayOf(altered, wire, 0x4D);
+    TEST_ASSERT_NOT_EQUAL(wire.encrypted.size, relayed.encrypted.size);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayed);
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// Tier 2 decodes our own recorded frame without receive signature policy, so it must not verify our
+// signature or set the signer bit on our NodeDB self row.
+void test_tier2_own_frame_decode_leaves_node_state_unchanged(void)
+{
+    auto original = makeSignedChannelBroadcast("own frame state unchanged");
+    mockNodeDB->addNodeWithKey(kLocalNode, owner.public_key.bytes);
+    TEST_ASSERT_FALSE(nodeInfoLiteHasXeddsaSigned(&mockNodeDB->testNodes.back()));
+    const size_t nodeCountBefore = mockNodeDB->testNodes.size();
+
+    const auto first = seedViaSend(original);
+    auto data = decodedDataOf(first, 1);
+    data.xeddsa_signature.size = 0;
+    auto altered = original;
+    altered.channel = 1;
+    altered.decoded = data;
+    auto relayed = reencodedRelayOf(altered, first, 0x4D);
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    ingressOverheard(relayed);
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(nodeCountBefore, mockNodeDB->testNodes.size());
+    TEST_ASSERT_FALSE(nodeInfoLiteHasXeddsaSigned(&mockNodeDB->testNodes.back()));
+    TEST_ASSERT_EQUAL_UINT32(32, mockNodeDB->testNodes.back().public_key.size);
+    TEST_ASSERT_EQUAL_MEMORY(owner.public_key.bytes, mockNodeDB->testNodes.back().public_key.bytes, 32);
+}
+
+// A traceroute relay re-encodes the packet after appending its hop, so traceroute keeps the header match.
+void test_ingress_reencoded_traceroute_relay_mints_implicit_ack_on_header(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TRACEROUTE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    const auto wire = seedViaSend(original);
+    TEST_ASSERT_FALSE(wire.pki_encrypted);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingWireSize(kLocalNode, original.id));
+    mockRoutingModule->ackNaks.clear();
+    mockRoutingModule->loopback = true;
+
+    auto altered = original;
+    altered.decoded.payload.bytes[altered.decoded.payload.size++] = 0x4D; // the relay wrote itself in
+    auto relayed = reencodedRelayOf(altered, wire, 0x4D);
+    TEST_ASSERT_NOT_EQUAL(wire.encrypted.size, relayed.encrypted.size);
+    ingressOverheard(relayed);
+
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
+}
+
+// Portduino's SimRadio and the local send path hand the router copies that are already decoded, so
+// there is no ciphertext to check: a decoded overheard copy of our own DM is matched on the header
+// alone, as before. Without this the simulator never sees "Delivered to mesh".
+void test_ingress_decoded_copy_of_own_dm_mints_implicit_ack_on_header(void)
+{
+    auto original = makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    const auto wire = seedViaSend(original);
+    mockRoutingModule->ackNaks.clear();
+
+    mockRoutingModule->loopback = true;
+
+    meshtastic_MeshPacket decodedCopy = original; // as SimRadio delivers it: plaintext, our header
+    decodedCopy.hop_limit = wire.hop_limit - 1;
+    decodedCopy.relay_node = 0x4D;
+    decodedCopy.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    ingressOverheard(decodedCopy);
+
+    expectSinglePhoneAck(original.id, 1, meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    TEST_ASSERT_EQUAL_UINT32(0, reliableShim->pendingCount());
 }
 
 // ===========================================================================
@@ -1342,6 +2008,27 @@ void setup()
     RUN_TEST(test_ingress_opaque_own_dm_lora_mints_implicit_ack_and_stops_retries);
     RUN_TEST(test_ingress_opaque_own_dm_mqtt_acks_but_keeps_retries);
     RUN_TEST(test_ingress_opaque_foreign_packet_mints_no_implicit_ack);
+    RUN_TEST(test_ingress_relayed_copy_of_own_pki_dm_mints_implicit_ack);
+    RUN_TEST(test_ingress_forged_copy_of_own_pki_dm_mints_no_implicit_ack);
+    RUN_TEST(test_ingress_relayed_copy_of_own_pki_retry_mints_implicit_ack);
+    RUN_TEST(test_ingress_late_relay_of_first_pki_attempt_mints_implicit_ack);
+    RUN_TEST(test_pki_retries_resend_first_frame_and_nak_on_local_channel);
+    RUN_TEST(test_channel_dm_and_want_ack_broadcast_record_wire_form);
+    RUN_TEST(test_channel_dm_retry_resends_recorded_first_frame);
+    RUN_TEST(test_signed_channel_broadcast_retry_resends_first_frame);
+    RUN_TEST(test_ingress_exact_relay_of_own_channel_dm_mints_implicit_ack);
+    RUN_TEST(test_ingress_late_relay_of_first_channel_attempt_mints_implicit_ack);
+    RUN_TEST(test_ingress_reencoded_copy_without_signature_mints_implicit_ack);
+    RUN_TEST(test_ingress_reencoded_pre_2_5_copy_without_bitfield_or_signature_mints_implicit_ack);
+    RUN_TEST(test_ingress_reencoded_copy_with_changed_payload_mints_no_implicit_ack);
+    RUN_TEST(test_ingress_bit_flipped_channel_copy_mints_no_implicit_ack);
+    RUN_TEST(test_ingress_forged_header_copy_of_channel_dm_keeps_retries);
+    RUN_TEST(test_phone_supplied_encrypted_channel_frame_records_frame_and_tier2_acks);
+    RUN_TEST(test_max_size_channel_retry_resends_recorded_first_frame);
+    RUN_TEST(test_phone_supplied_encrypted_traceroute_acks_on_header);
+    RUN_TEST(test_tier2_own_frame_decode_leaves_node_state_unchanged);
+    RUN_TEST(test_ingress_reencoded_traceroute_relay_mints_implicit_ack_on_header);
+    RUN_TEST(test_ingress_decoded_copy_of_own_dm_mints_implicit_ack_on_header);
 
     printf("\n=== pending-timer airtime extension ===\n");
     RUN_TEST(test_send_extends_other_pending_deadlines_not_own);

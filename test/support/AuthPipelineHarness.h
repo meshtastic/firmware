@@ -247,6 +247,7 @@ class AuthPipelineRouter : public ReliableRouter
     void remember(const meshtastic_MeshPacket *p) { wasSeenRecently(p, true); }
     void forgetRelayer(uint8_t relay, PacketId id, NodeNum from) { removeRelayer(relay, id, from); }
     bool handleUpgrade(meshtastic_MeshPacket *p) { return perhapsHandleUpgradedPacket(p); }
+    void recordWire(const meshtastic_MeshPacket *p) { noteWireForm(p); }
     void addPending(const meshtastic_MeshPacket &p, uint32_t nextTx)
     {
         auto *copy = packetPool.allocCopy(p);

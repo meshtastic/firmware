@@ -667,6 +667,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT 1
 #endif
 
+// 1 = accept any overheard copy with our header as an implicit ACK, without comparing it with the frame we sent. Anyone
+// can then stop our retries with a forged copy: only for a board without the flash for the check.
+#ifndef MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+#define MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK 0
+#endif
+
 // Store & Forward is implemented only for ESP32 and Portduino
 #if !defined(ARCH_ESP32) && !defined(ARCH_PORTDUINO) && !defined(MESHTASTIC_EXCLUDE_STOREFORWARD)
 #define MESHTASTIC_EXCLUDE_STOREFORWARD 1

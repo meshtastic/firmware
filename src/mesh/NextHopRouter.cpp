@@ -4,6 +4,7 @@
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "meshUtils.h"
+#include <new>
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
 #include "modules/TraceRouteModule.h"
 #endif
@@ -166,8 +167,9 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p, const R
 
         if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA) {
             rxDupe++;
+            // Our own copy stops retries only via the implicit ACK path; a forged dupe header must not.
             // A duplicate heard on another RF path (or an unknown physical capture) must not cancel the attempt.
-            if (!radioPathService.hasUnknownRxCapture(p)) {
+            if (!isFromUs(p) && !radioPathService.hasUnknownRxCapture(p)) {
                 const PathRef heard = radioPathOfPacket(p);
                 PendingPacket *pending = findPendingPacket(p->from, p->id);
                 const PathRef attempt = pending ? radioPathOfPacket(pending->packet) : PathRef{};
@@ -423,6 +425,43 @@ PendingPacket *NextHopRouter::findPendingPacket(GlobalPacketId key)
         return NULL;
 }
 
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+void NextHopRouter::noteWireForm(const meshtastic_MeshPacket *p)
+{
+    if (p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        return;
+    // p->from for origin safety: Router::send() has replaced a phone-originated 0 with our own node number.
+    PendingPacket *rec = findPendingPacket(p->from, p->id);
+    if (!rec || rec->wire)
+        return; // Retries resend the first frame (allocRetryCopy), so a relay of any attempt carries these bytes
+#if !MESHTASTIC_EXCLUDE_TRACEROUTE
+    // An encoded traceroute we originated keeps the header match; a phone-supplied encrypted one is
+    // recognised after decoding its recorded frame in tier 2 instead.
+    if (rec->packet && rec->packet->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+        rec->packet->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
+        return;
+#endif
+    rec->wire.reset(new (std::nothrow) uint8_t[p->encrypted.size]);
+    if (!rec->wire)
+        return;
+    memcpy(rec->wire.get(), p->encrypted.bytes, p->encrypted.size);
+    rec->wireSize = p->encrypted.size;
+    rec->wireChannel = p->channel;
+    rec->wirePki = p->pki_encrypted;
+}
+#endif
+
+meshtastic_MeshPacket *NextHopRouter::allocRetryCopy(const PendingPacket &p)
+{
+    // The pending packet stays decoded: the final NAK needs its local channel index, not the wire's channel byte
+    meshtastic_MeshPacket *copy = packetPool.allocRadioCopy(*p.packet);
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+    if (copy && p.wire)
+        useEncodedPayload(copy, p.wire.get(), p.wireSize, p.wireChannel, p.wirePki);
+#endif
+    return copy;
+}
+
 /**
  * Stop any retransmissions we are doing of the specified node/packet ID pair
  */
@@ -503,7 +542,7 @@ PendingPacket *NextHopRouter::startRetransmission(meshtastic_MeshPacket *p, uint
     stopRetransmission(getFrom(p), p->id);
 
     setNextTx(&rec);
-    pending[id] = rec;
+    pending[id] = std::move(rec);
 
     return &pending[id];
 }
@@ -569,6 +608,7 @@ int32_t NextHopRouter::doRetransmissions()
                     }
                 }
 
+                bool directed = false; // to the next hop, or flooded
                 if (!isBroadcast(p.packet->to)) {
                     if (p.numRetransmissions == 1) {
                         // Last retransmission: this directed delivery went un-ACKed. Record the failure
@@ -587,10 +627,6 @@ int32_t NextHopRouter::doRetransmissions()
                             trafficManagementModule->clearNextHop(p.packet->to);
                         }
 #endif
-                        if (auto *copy = packetPool.allocRadioCopy(*p.packet)) {
-                            if (FloodingRouter::send(copy) == ERRNO_SHOULD_RELEASE)
-                                packetPool.release(copy);
-                        }
                     } else {
 #if NEXTHOP_EARLY_FLOOD_ON_UNVERIFIED
                         // M4 (gated): if the route isn't proven healthy, don't spend a second directed
@@ -604,30 +640,18 @@ int32_t NextHopRouter::doRetransmissions()
                             meshtastic_NodeInfoLite *sentTo = nodeDB->getMeshNode(p.packet->to);
                             if (sentTo)
                                 sentTo->next_hop = NO_NEXT_HOP_PREFERENCE;
-                            if (auto *copy = packetPool.allocRadioCopy(*p.packet)) {
-                                if (FloodingRouter::send(copy) == ERRNO_SHOULD_RELEASE)
-                                    packetPool.release(copy);
-                            }
-                        } else {
-                            if (auto *copy = packetPool.allocRadioCopy(*p.packet)) {
-                                if (sendWithNextHop(copy, false) == ERRNO_SHOULD_RELEASE)
-                                    packetPool.release(copy);
-                            }
                         }
+                        directed = verified;
 #else
-                        if (auto *copy = packetPool.allocRadioCopy(*p.packet)) {
-                            if (sendWithNextHop(copy, false) == ERRNO_SHOULD_RELEASE)
-                                packetPool.release(copy);
-                        }
+                        directed = true;
 #endif
                     }
-                } else {
-                    // Note: we call the superclass version because we don't want to have our version of send() add a new
-                    // retransmission record
-                    if (auto *copy = packetPool.allocRadioCopy(*p.packet)) {
-                        if (FloodingRouter::send(copy) == ERRNO_SHOULD_RELEASE)
-                            packetPool.release(copy);
-                    }
+                }
+                // Not our own send(): that would add another retransmission record
+                if (auto *copy = allocRetryCopy(p)) {
+                    const ErrorCode res = directed ? sendWithNextHop(copy, false) : FloodingRouter::send(copy);
+                    if (res == ERRNO_SHOULD_RELEASE)
+                        packetPool.release(copy);
                 }
 
                 // Queue again, via a fresh lookup rather than `p`, which the sends above may have freed.

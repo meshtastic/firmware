@@ -292,7 +292,7 @@ bool SimRadio::startSend(meshtastic_MeshPacket *txp)
         meshtastic_MeshPacket decoded = *p;
         PacketContext ctx; // the stack copy has none of its own
         packetPool.lookupPacketContext(txp, ctx);
-        if (perhapsDecode(&decoded, nullptr, &ctx) == DecodeState::DECODE_SUCCESS)
+        if (perhapsDecode(&decoded, nullptr, true, &ctx) == DecodeState::DECODE_SUCCESS)
             *p = decoded;
         // Channel packets we couldn't decrypt (e.g. relaying an unknown channel) are carried too.
         carryEncrypted = (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag);
