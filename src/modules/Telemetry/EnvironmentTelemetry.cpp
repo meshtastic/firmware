@@ -472,14 +472,6 @@ namespace
 {
 using EnvMetric = EnvironmentTelemetryModule::DisplayMetric;
 
-bool decodeEnvironment(const meshtastic_MeshPacket *packet, meshtastic_Telemetry &telemetry)
-{
-    return packet &&
-           pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size, &meshtastic_Telemetry_msg,
-                                &telemetry) &&
-           telemetry.which_variant == meshtastic_Telemetry_environment_metrics_tag;
-}
-
 telemetryscreen::Row envRow(EnvMetric metric, const char *label, const String &value, const char *unit)
 {
     return {(uint8_t)metric, label, value, unit};
@@ -533,7 +525,8 @@ std::vector<EnvironmentTelemetryModule::DisplayMetric> EnvironmentTelemetryModul
     std::vector<DisplayMetric> metrics;
     uint32_t atMs;
     meshtastic_Telemetry telemetry;
-    if (decodeEnvironment(readings.shown(getDisplaySource(), atMs), telemetry))
+    if (telemetryscreen::decode(readings.shown(getDisplaySource(), atMs), meshtastic_Telemetry_environment_metrics_tag,
+                                telemetry))
         for (const telemetryscreen::Row &r : environmentRows(telemetry.variant.environment_metrics))
             metrics.push_back((DisplayMetric)r.metric);
     return metrics;
@@ -546,7 +539,7 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
     bool isLocal;
     const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs, &isLocal);
     meshtastic_Telemetry telemetry;
-    const bool decoded = decodeEnvironment(packet, telemetry);
+    const bool decoded = telemetryscreen::decode(packet, meshtastic_Telemetry_environment_metrics_tag, telemetry);
     const std::vector<telemetryscreen::Row> rows =
         decoded ? environmentRows(telemetry.variant.environment_metrics) : std::vector<telemetryscreen::Row>();
 

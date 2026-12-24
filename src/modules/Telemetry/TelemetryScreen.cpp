@@ -10,6 +10,7 @@
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
 #include "graphics/draw/ClockRenderer.h"
+#include "graphics/images.h"
 #include <OLEDDisplay.h>
 #endif
 
@@ -61,6 +62,14 @@ const meshtastic_MeshPacket *Readings::shown(Source source, uint32_t &atMs, bool
     if (slot == &favorite && slot->packet != nullptr && !nodeDB->isFavorite(getFrom(slot->packet)))
         return nullptr;
     return slot->packet;
+}
+
+bool decode(const meshtastic_MeshPacket *packet, pb_size_t variantTag, meshtastic_Telemetry &telemetry)
+{
+    return packet &&
+           pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size, &meshtastic_Telemetry_msg,
+                                &telemetry) &&
+           telemetry.which_variant == variantTag;
 }
 
 int selectRow(const std::vector<Row> &rows, uint8_t wantedMetric, std::initializer_list<uint8_t> autoOrder)
@@ -167,13 +176,21 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
 
     // === Left: every reading, one per row, paging every few seconds when they don't all fit ===
     const int top = lines[firstLine];
-    int maxRows = 0;
-    while (firstLine + maxRows < 7 && lines[firstLine + maxRows] + FONT_HEIGHT_SMALL - 3 <= SCREEN_HEIGHT)
-        maxRows++;
-    const size_t pages = (rows.size() + maxRows - 1) / maxRows;
-    const size_t first = (millis() / 4000 % pages) * maxRows;
     // Wide screens have room for the units in the list and draw the selected value in large segmented digits
     const bool wide = graphics::currentResolution == graphics::ScreenResolution::High;
+    auto rowsAbove = [&](int bottom) {
+        int n = 0;
+        while (firstLine + n < 7 && lines[firstLine + n] + FONT_HEIGHT_SMALL - 3 <= bottom)
+            n++;
+        return max(n, 1);
+    };
+    // The right panel takes the full height; the list stops above the connection icon the footer draws bottom-left
+    // while a client is connected, sized as drawCommonFooter() sizes it
+    const int bodyRows = rowsAbove(SCREEN_HEIGHT);
+    const bool footer = !compact && graphics::isAPIConnected(service ? service->api_state : 0);
+    const int maxRows = footer ? rowsAbove(SCREEN_HEIGHT - (connection_icon_height + 1) * (wide ? 2 : 1)) : bodyRows;
+    const size_t pages = (rows.size() + maxRows - 1) / maxRows;
+    const size_t first = (millis() / 4000 % pages) * maxRows;
     const int colW = SCREEN_WIDTH * (wide ? 56 : 45) / 100;
     int unitW = 0;
     if (wide) // over every page, so the values stay put when the list pages
@@ -206,7 +223,7 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     display->setTextAlignment(TEXT_ALIGN_RIGHT);
     display->drawString(x + SCREEN_WIDTH, top, big.unit);
 
-    const int ageY = lines[firstLine + maxRows - 1];
+    const int ageY = lines[firstLine + bodyRows - 1];
     // As large as fits between the label row and the caption and age rows; a value too long to stay readable
     // in segments falls back to the font
     const int panelW = SCREEN_WIDTH - colW - 8;

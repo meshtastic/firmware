@@ -359,14 +359,6 @@ namespace
 {
 using Metric = AirQualityTelemetryModule::DisplayMetric;
 
-bool decodeAirQuality(const meshtastic_MeshPacket *packet, meshtastic_Telemetry &telemetry)
-{
-    return packet &&
-           pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size, &meshtastic_Telemetry_msg,
-                                &telemetry) &&
-           telemetry.which_variant == meshtastic_Telemetry_air_quality_metrics_tag;
-}
-
 telemetryscreen::Row row(Metric metric, const char *label, const String &value, const char *unit)
 {
     return {(uint8_t)metric, label, value, unit};
@@ -425,7 +417,8 @@ std::vector<AirQualityTelemetryModule::DisplayMetric> AirQualityTelemetryModule:
     std::vector<DisplayMetric> metrics;
     uint32_t atMs;
     meshtastic_Telemetry telemetry;
-    if (decodeAirQuality(readings.shown(getDisplaySource(), atMs), telemetry))
+    if (telemetryscreen::decode(readings.shown(getDisplaySource(), atMs), meshtastic_Telemetry_air_quality_metrics_tag,
+                                telemetry))
         for (const telemetryscreen::Row &r : airQualityRows(telemetry.variant.air_quality_metrics))
             metrics.push_back((DisplayMetric)r.metric);
     return metrics;
@@ -437,7 +430,7 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     uint32_t atMs;
     const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs);
     meshtastic_Telemetry telemetry;
-    const bool decoded = decodeAirQuality(packet, telemetry);
+    const bool decoded = telemetryscreen::decode(packet, meshtastic_Telemetry_air_quality_metrics_tag, telemetry);
     const std::vector<telemetryscreen::Row> rows =
         decoded ? airQualityRows(telemetry.variant.air_quality_metrics) : std::vector<telemetryscreen::Row>();
 

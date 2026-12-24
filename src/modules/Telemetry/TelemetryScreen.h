@@ -57,6 +57,9 @@ class Readings
     bool meshIsNewest = false; // order by arrival, not by uptime difference, which wraps
 };
 
+// Decodes a stored reading; false when there is none or it holds another metrics variant
+bool decode(const meshtastic_MeshPacket *packet, pb_size_t variantTag, meshtastic_Telemetry &telemetry);
+
 // Index of the row to draw large: the wanted metric, else the first of autoOrder present, else row 0
 int selectRow(const std::vector<Row> &rows, uint8_t wantedMetric, std::initializer_list<uint8_t> autoOrder);
 
