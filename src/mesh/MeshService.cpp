@@ -13,6 +13,7 @@
 #include "PowerFSM.h"
 #include "RadioPathService.h"
 #include "Throttle.h"
+#include "TransparentPaths.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
 #include "gps/GPSLog.h"
@@ -141,6 +142,9 @@ void MeshService::loop()
 {
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     flushDeferredConfigCommit();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    transparentPaths.loop();
+#endif
 #endif
     if (lastQueueStatus.free == 0) { // check if there is now free space in TX queue
         meshtastic_QueueStatus qs = router->getQueueStatus();
@@ -450,6 +454,11 @@ void MeshService::handleTransparentToRadio(const meshtastic_MeshPacket &p)
         a->rx_snr = 0;
         a->rx_rssi = 0;
         a->has_rx_rssi = false;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+        // Unbound, it would go out on whichever SF the main detector is on
+        if (!radioPathService.singlePath())
+            radioPathService.bindPacket(a, radioPathService.intendedPath());
+#endif
         res = router->sendTransparent(a);
     } else {
         res = ERRNO_UNKNOWN;
@@ -461,6 +470,10 @@ void MeshService::handleTransparentFromRadio(meshtastic_MeshPacket *p)
 {
     powerFSM.trigger(EVENT_PACKET_FOR_PHONE); // wake the client link, as handleFromRadio() does
     stampRxTime(p);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    if (transparentPaths.deliver(p))
+        return;
+#endif
     sendToPhone(p);
 }
 

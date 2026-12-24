@@ -4,6 +4,7 @@
 #include "RadioPathHook.h"
 #include "concurrency/Lock.h"
 #include <atomic>
+#include <memory>
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
 #include "Channels.h"
 #endif
@@ -95,6 +96,19 @@ class RadioPathService : public RadioPathHook
     bool rebuildFromSettings(RadioPathRebuildMode mode = RadioPathRebuildMode::Full);
     PathRef beaconPathForTarget(uint8_t targetIndex) const;
     uint8_t publishedPathCount() const;
+
+    /// Transparent mode: use a client's paths from the next rebuild on. The first is path 0, and they apply only while
+    /// the LoRa config still says the same of it. Bits in transmitOnly keep a path off the detectors. Count 0 clears.
+    void setClientPaths(const RadioPath *paths, uint8_t count, uint8_t transmitOnly);
+    /// True while the published table is the client's.
+    bool clientPathsApply() const;
+    bool pathTransmitOnly(PathRef ref) const;
+    /// Copy the client's side paths behind the home path. False if there are none for it.
+    bool appendClientPaths(const RadioPath &home, RadioPath *paths, uint8_t &count) const;
+
+    /// True if this radio, or the transparent device used as one, listens on several SFs at once.
+    bool hearsSeveralSfs() const;
+    void noteRemoteDetectors(uint8_t count) { remoteDetectors = count; }
 
     PathRef refFor(uint8_t id) const;
     bool resolve(PathRef ref, RadioPath &out) const;
@@ -217,6 +231,16 @@ class RadioPathService : public RadioPathHook
     const RadioInterface *txActiveIface = nullptr;
     bool txSwitched = false;
     bool txListenSetLost = false;
+
+    struct ClientPaths {
+        RadioPath paths[MAX_RADIO_PATHS];
+        uint8_t count = 0;
+        uint8_t transmitOnly = 0;
+    };
+    std::unique_ptr<ClientPaths> clientPaths; // only while a client uses this radio on several paths
+    bool clientPathsPublished = false;
+    uint8_t appliedTransmitOnly = 0;
+    uint8_t remoteDetectors = 0;
 
     Entry *findLocked(PathRef ref);
     const Entry *findLocked(PathRef ref) const;

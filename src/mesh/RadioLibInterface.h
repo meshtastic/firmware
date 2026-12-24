@@ -2,6 +2,7 @@
 
 #include "MeshPacketQueue.h"
 #include "RadioInterface.h"
+#include "RadioPathHook.h"
 #include "concurrency/NotifiedWorkerThread.h"
 
 #include <RadioLib.h>
@@ -582,7 +583,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     void completeSending();
 
     /** Clear sendingPacket and release its per-packet radio state; returns the packet, or null. */
-    meshtastic_MeshPacket *detachSentPacket();
+    meshtastic_MeshPacket *detachSentPacket(TxOutcome outcome);
 
     /** Airtime, counters, log and pool release for a packet detachSentPacket() returned. */
     void finishSentPacket(meshtastic_MeshPacket *p);

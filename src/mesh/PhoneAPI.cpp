@@ -21,6 +21,7 @@
 #include "RadioInterface.h"
 #include "Router.h"
 #include "SPILock.h"
+#include "TransparentPaths.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
 #include "concurrency/LockGuard.h"
@@ -432,6 +433,9 @@ void PhoneAPI::handleStartConfig()
 void PhoneAPI::close()
 {
     LOG_DEBUG("PhoneAPI::close()");
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    transparentPaths.clientGone(this);
+#endif
     if (service->api_state == service->STATE_BLE && api_type == TYPE_BLE)
         service->api_state = service->STATE_DISCONNECTED;
     else if (service->api_state == service->STATE_WIFI && api_type == TYPE_WIFI)
@@ -544,6 +548,17 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             }
 #endif
             return handleToRadioPacket(toRadioScratch.packet);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+        case meshtastic_ToRadio_transparent_request_tag:
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            if (!getAdminAuthorized()) {
+                LOG_INFO("Lockdown: Drop transparent request from unauthorized client");
+                break;
+            }
+#endif
+            transparentPaths.handleRequest(this, toRadioScratch.transparent_request);
+            break;
+#endif
         case meshtastic_ToRadio_want_config_id_tag:
             config_nonce = toRadioScratch.want_config_id;
             LOG_INFO("Client wants config, nonce=%u", config_nonce);
@@ -1166,6 +1181,10 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             fromRadioScratch.which_payload_variant = meshtastic_FromRadio_clientNotification_tag;
             fromRadioScratch.clientNotification = *clientNotification;
             releaseClientNotification();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+        } else if (transparentPaths.takeResponse(this, fromRadioScratch.transparent_response)) {
+            fromRadioScratch.which_payload_variant = meshtastic_FromRadio_transparent_response_tag;
+#endif
         } else if (packetForPhone) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
@@ -1819,6 +1838,9 @@ bool PhoneAPI::available()
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
         if (hasPendingLockdownStatus())
             hasPacket = true;
+#endif
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+        hasPacket = hasPacket || transparentPaths.hasResponse(this);
 #endif
         if (hasPacket)
             return true;

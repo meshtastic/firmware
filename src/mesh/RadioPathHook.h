@@ -7,7 +7,8 @@ class RadioInterface;
 
 // What the driver should do with a packet after the path hook ran.
 enum class TxOutcome : uint8_t {
-    Sent,     // transmission finished (or failed after launch)
+    Sent,     // the radio reported the end of the transmission
+    Aborted,  // launched, but cut short or failed: it may or may not have been on the air
     Dropped,  // packet will not be transmitted
     Deferred, // packet returned to the queue for another attempt
 };

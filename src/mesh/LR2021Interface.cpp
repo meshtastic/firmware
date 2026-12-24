@@ -144,6 +144,8 @@ void LR2021Interface::buildPublishedListenSet(ListenSetPlan &plan, PathRef *refs
     ListenCandidate candidates[MAX_RADIO_PATHS];
     uint8_t candidateCount = 0;
     for (uint8_t i = 0; i < publishedCount; i++) {
+        if (i != 0 && radioPathService.pathTransmitOnly(refs[i]))
+            continue;
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
         if (i != 0 && radioPathService.pathRole(refs[i]) == RadioPathRole::BeaconTarget)
             continue;

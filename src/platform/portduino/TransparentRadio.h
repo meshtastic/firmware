@@ -7,6 +7,7 @@
 #include "MeshPacketQueue.h"
 #include "PhoneAPI.h"
 #include "RadioInterface.h"
+#include "RadioPathService.h"
 #include "concurrency/OSThread.h"
 #include "meshtastic/admin.pb.h"
 #include "meshtastic/telemetry.pb.h"
@@ -52,6 +53,17 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path) override;
     void dropPathWork() override;
     void resumePathWork() override;
+    /// The device names the path a frame came in on, so our "detector" is the path number.
+    PathRef appliedPathForDetector(uint8_t detector) const override { return radioPathService.refFor(detector); }
+
+    /// Several radio paths on the device (TransparentRequest). Off keeps to the one path in the LoRa config.
+    enum class Paths : uint8_t {
+        Off,         // one path is all we need, or the device has not been asked yet
+        Asked,       // sent our paths; frames wait here for the answer
+        Placed,      // the device has them: frames name their path, and each gets a result
+        Unsupported, // no answer, or refused: one path until the next handshake
+    };
+    Paths getPathsState() const { return paths; }
 #endif
     meshtastic_QueueStatus getQueueStatus() override;
     bool canSleep(bool deepSleep = false) override { return txQueue.empty(); }
@@ -104,12 +116,22 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     bool sendHeartbeat();
     bool writeToRadio();
     bool forward(const meshtastic_MeshPacket *p);
-    void deliverReceived(const meshtastic_MeshPacket &p);
+    void deliverReceived(const meshtastic_MeshPacket &p, uint8_t pathId = RADIO_PATH_INVALID_ID, uint32_t airtimeMs = 0);
     void releaseFrame(meshtastic_MeshPacket *p);
     void scheduleTx();
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
     bool scheduledFrontCurrent() const;
+    void servicePaths();
+    void askForPaths();
+    void giveUpPaths(const char *why);
+    void handlePlacement(const meshtastic_TransparentPlacement &placement);
+    void handleTransmitResult(const meshtastic_TransparentTransmitResult &result);
+    bool transmitOnPath(const meshtastic_MeshPacket *p, const PathRef &path);
+    void finishInFlight(bool onAir, uint32_t airtimeMs);
+    bool cancelInFlight(NodeNum from, PacketId id, NodeNum to, const PathRef *path);
+    bool isInFlight(NodeNum from, PacketId id, const PathRef *path) const;
 #endif
+    static void fillFrame(meshtastic_MeshPacket &out, const meshtastic_MeshPacket &p);
     void serviceTxQueue();
 
     std::unique_ptr<TransparentLink> link;
@@ -128,6 +150,31 @@ class TransparentRadio : public RadioInterface, protected concurrency::OSThread
     bool txBusySet = false;
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
     volatile bool pathPaused = false;
+
+    static constexpr uint32_t PATHS_ANSWER_TIMEOUT_MS = 5000; // the device waits up to 3 s for a frame on the air
+    static constexpr uint8_t PATHS_ASK_TRIES = 2;
+    static constexpr uint32_t TX_RESULT_TIMEOUT_MS = 65 * 1000; // the device gives a frame 60 s to find a clear channel
+    Paths paths = Paths::Off;
+    uint32_t pathsAskedMs = 0;
+    uint8_t pathsAsks = 0;                // times this table has been sent
+    uint32_t pathsTable = 0;              // radioPathService.generation() of the table last sent
+    uint32_t pathsGeneration = 0;         // the number we gave it on the link
+    uint8_t pathsSent = 0;                // rows in it
+    uint8_t pathsLimit = MAX_RADIO_PATHS; // most rows the device takes
+    uint8_t pathsRefused = 0;             // rows the device called invalid
+    uint8_t pathsUsable = 0;              // rows it can send on
+    bool sidebandsPending = false;        // the device turned out to hear several SFs: add automatic sidebands
+
+    // The one frame handed to the device that has no result yet
+    struct {
+        uint32_t token = 0; // 0: none
+        uint32_t sinceMs = 0;
+        uint32_t airtimeMs = 0;
+        NodeNum from = 0;
+        NodeNum to = 0;
+        PacketId id = 0;
+        PathRef path;
+    } inFlight;
 #endif
 
     bool openAttempted = false;

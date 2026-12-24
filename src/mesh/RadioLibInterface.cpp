@@ -1055,17 +1055,17 @@ bool RadioLibInterface::removePendingTXPacketOnPath(NodeNum from, PacketId id, u
 meshtastic_MeshPacket *RadioLibInterface::handleTransmitInterrupt()
 {
     // Null if we forced the device into standby, which already completed the send.
-    meshtastic_MeshPacket *sent = detachSentPacket();
+    meshtastic_MeshPacket *sent = detachSentPacket(TxOutcome::Sent);
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // But our transmitter is definitely off now
     return sent;
 }
 
 void RadioLibInterface::completeSending()
 {
-    finishSentPacket(detachSentPacket());
+    finishSentPacket(detachSentPacket(TxOutcome::Aborted)); // the transmit interrupt has not come
 }
 
-meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
+meshtastic_MeshPacket *RadioLibInterface::detachSentPacket(TxOutcome outcome)
 {
     // Cleared first: printPacket() in finishSentPacket() can take a long time.
     auto p = sendingPacket;
@@ -1075,7 +1075,7 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
 #endif
     // Behind `if (p)`: completeSending() also runs on every setStandby(), which this restore can call
     if (p)
-        RadioPathHooks::finishTx(*this, *p, TxOutcome::Sent, false);
+        RadioPathHooks::finishTx(*this, *p, outcome, false);
     return p;
 }
 

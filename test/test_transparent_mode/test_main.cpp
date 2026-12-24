@@ -35,6 +35,7 @@
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 
 #include "mesh/StreamAPI.h"
+#include "mesh/TransparentPaths.h"
 #include "support/AuthPipelineHarness.h"
 
 // Ids for the mode-off control only: the router and its PacketHistory outlive a test, so a frame the
@@ -63,6 +64,12 @@ void setUp(void)
 
 void tearDown(void)
 {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    transparentPaths.clientGone(streamAPI);
+    if (service)
+        service->loop();
+    radioPathService.reset();
+#endif
     delete streamAPI;
     streamAPI = nullptr;
     pipelineHarnessTearDown();
@@ -346,6 +353,294 @@ void test_tx_client_frame_ignores_duty_cycle(void)
     TEST_ASSERT_EQUAL_INT32(ERRNO_OK, takeQueueStatus(TX_ID));
 }
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+
+// ---------------------------------------------------------------------------
+// Several paths: TransparentPaths (src/mesh/TransparentPaths.cpp), the device's end of TransparentRequest
+// ---------------------------------------------------------------------------
+
+static constexpr uint32_t GENERATION = 0x51000001;
+static constexpr uint8_t SIDE_ID = 5; // the client's number for its second path; ours is 1
+
+static void startOnOnePath()
+{
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    initRegion();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+}
+
+/// Path 0 as this node's LoRa config has it.
+static meshtastic_TransparentPath homePath()
+{
+    RadioPath home;
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(0), home));
+    return toTransparentPath(home, 0, true);
+}
+
+static void requestViaApi(const meshtastic_TransparentRequest &request)
+{
+    meshtastic_ToRadio message = meshtastic_ToRadio_init_zero;
+    message.which_payload_variant = meshtastic_ToRadio_transparent_request_tag;
+    message.transparent_request = request;
+    uint8_t encoded[meshtastic_ToRadio_size] = {};
+    const size_t size = pb_encode_to_bytes(encoded, sizeof(encoded), &meshtastic_ToRadio_msg, &message);
+    TEST_ASSERT_GREATER_THAN(0, size);
+    streamAPI->handleToRadio(encoded, size);
+}
+
+static meshtastic_TransparentRequest setPathsRequest(uint32_t generation, uint8_t sideSf = 9, bool sideReceives = true)
+{
+    meshtastic_TransparentRequest r = meshtastic_TransparentRequest_init_zero;
+    r.which_payload_variant = meshtastic_TransparentRequest_set_paths_tag;
+    r.set_paths.generation = generation;
+    r.set_paths.paths_count = 2;
+    r.set_paths.paths[0] = homePath();
+    r.set_paths.paths[1] = homePath();
+    r.set_paths.paths[1].id = SIDE_ID;
+    r.set_paths.paths[1].spread_factor = sideSf;
+    r.set_paths.paths[1].receive = sideReceives;
+    return r;
+}
+
+static meshtastic_TransparentResponse takeResponse(pb_size_t expected)
+{
+    meshtastic_TransparentResponse r = meshtastic_TransparentResponse_init_zero;
+    TEST_ASSERT_TRUE_MESSAGE(transparentPaths.takeResponse(streamAPI, r), "the client gets an answer");
+    TEST_ASSERT_EQUAL_UINT32(expected, r.which_payload_variant);
+    return r;
+}
+
+static meshtastic_TransparentPlacement place(const meshtastic_TransparentRequest &request)
+{
+    requestViaApi(request);
+    pipelineService->loop(); // the radio is reprogrammed from the main loop
+    return takeResponse(meshtastic_TransparentResponse_placement_tag).placement;
+}
+
+static void useSeveralPaths()
+{
+    startOnOnePath();
+    TEST_ASSERT_TRUE(place(setPathsRequest(GENERATION)).accepted);
+}
+
+static void transmitViaApi(uint32_t token, uint32_t pathId, PacketId id, uint32_t generation = GENERATION)
+{
+    meshtastic_TransparentRequest r = meshtastic_TransparentRequest_init_zero;
+    r.which_payload_variant = meshtastic_TransparentRequest_transmit_tag;
+    r.transmit.generation = generation;
+    r.transmit.path_id = pathId;
+    r.transmit.token = token;
+    r.transmit.has_packet = true;
+    r.transmit.packet = makeClientFrame(id, 32);
+    requestViaApi(r);
+}
+
+static void assertResult(uint32_t token, meshtastic_TransparentTransmitResult_Status status)
+{
+    const auto r = takeResponse(meshtastic_TransparentResponse_transmit_result_tag).transmit_result;
+    TEST_ASSERT_EQUAL_HEX32(token, r.token);
+    TEST_ASSERT_EQUAL(status, r.status);
+}
+
+/// What the driver does with a frame it took from its queue: end the attempt, then free it.
+static void radioFinishes(PacketId id, uint8_t row, TxOutcome outcome)
+{
+    meshtastic_MeshPacket *p = packetPool.allocCopy(makeClientFrame(id, 32));
+    TEST_ASSERT_NOT_NULL(p);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(row)));
+    pipelineRadio->releaseFromTxQueue(REMOTE_NODE, id, nullptr);
+    RadioPathHooks::finishTx(*pipelineRadio, *p, outcome);
+}
+
+// The whole exchange a client sees, through its encoded API: the request reaches the main loop, and the answer comes out
+// of getFromRadio() saying which paths this one-detector radio listens on and how many it could take.
+void test_paths_are_placed_and_reported_through_the_client_api(void)
+{
+    startOnOnePath();
+    mockNodeDB->addNode(LOCAL_NODE); // the config dump reports this node
+    meshtastic_ToRadio hello = meshtastic_ToRadio_init_zero;
+    hello.which_payload_variant = meshtastic_ToRadio_want_config_id_tag;
+    hello.want_config_id = SPECIAL_NONCE_ONLY_CONFIG;
+    uint8_t buf[MAX_TO_FROM_RADIO_SIZE];
+    streamAPI->handleToRadio(buf, pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &hello));
+    meshtastic_FromRadio fr;
+    auto next = [&]() {
+        fr = meshtastic_FromRadio_init_zero;
+        const size_t n = streamAPI->getFromRadio(buf);
+        TEST_ASSERT_TRUE(pb_decode_from_bytes(buf, n, &meshtastic_FromRadio_msg, &fr));
+        return n;
+    };
+    for (int i = 0; i < 200 && fr.which_payload_variant != meshtastic_FromRadio_config_complete_id_tag; i++)
+        next();
+    TEST_ASSERT_EQUAL(meshtastic_FromRadio_config_complete_id_tag, fr.which_payload_variant);
+
+    requestViaApi(setPathsRequest(GENERATION));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "a client's task never reprograms the radio");
+    pipelineService->loop();
+    for (int i = 0; i < 20 && fr.which_payload_variant != meshtastic_FromRadio_transparent_response_tag; i++)
+        next();
+    TEST_ASSERT_EQUAL(meshtastic_FromRadio_transparent_response_tag, fr.which_payload_variant);
+    const meshtastic_TransparentPlacement &placed = fr.transparent_response.placement;
+    TEST_ASSERT_TRUE(placed.accepted);
+    TEST_ASSERT_EQUAL_HEX32(GENERATION, placed.generation);
+    TEST_ASSERT_EQUAL_UINT8(MAX_RADIO_PATHS, placed.max_paths);
+    TEST_ASSERT_EQUAL_UINT8(1, placed.max_listening);
+    TEST_ASSERT_EQUAL_UINT32(2, placed.paths_count);
+    TEST_ASSERT_EQUAL(meshtastic_TransparentPlacement_Status_LISTENING, placed.paths[0].status);
+    TEST_ASSERT_EQUAL_UINT8(SIDE_ID, placed.paths[1].id);
+    TEST_ASSERT_EQUAL(meshtastic_TransparentPlacement_Status_NO_FREE_DETECTOR, placed.paths[1].status);
+    TEST_ASSERT_EQUAL_UINT8(2, radioPathService.publishedPathCount());
+}
+
+// Any path at fault refuses the whole request, says which one it was, and leaves the radio on one path.
+void test_bad_paths_are_refused_and_named(void)
+{
+    startOnOnePath();
+    struct {
+        const char *why;
+        void (*spoil)(meshtastic_TransparentRequest_SetPaths &);
+        uint8_t atFault;
+    } const cases[] = {
+        {"spreading factor", [](meshtastic_TransparentRequest_SetPaths &r) { r.paths[1].spread_factor = 13; }, 1},
+        {"outside the region", [](meshtastic_TransparentRequest_SetPaths &r) { r.paths[1].frequency = 433000000; }, 1},
+        {"unknown bandwidth", [](meshtastic_TransparentRequest_SetPaths &r) { r.paths[1].bandwidth = 333000; }, 1},
+        {"region unset",
+         [](meshtastic_TransparentRequest_SetPaths &r) { r.paths[1].region = meshtastic_Config_LoRaConfig_RegionCode_UNSET; }, 1},
+        {"2.4 GHz on a sub-GHz radio",
+         [](meshtastic_TransparentRequest_SetPaths &r) {
+             r.paths[1].region = meshtastic_Config_LoRaConfig_RegionCode_LORA_24;
+             r.paths[1].frequency = 2420000000;
+         },
+         1},
+        {"same number twice", [](meshtastic_TransparentRequest_SetPaths &r) { r.paths[1].id = 0; }, 1},
+        {"path 0 not the LoRa config's", [](meshtastic_TransparentRequest_SetPaths &r) { r.paths[0].spread_factor = 7; }, 0},
+    };
+    for (const auto &c : cases) {
+        meshtastic_TransparentRequest r = setPathsRequest(GENERATION);
+        c.spoil(r.set_paths);
+        const meshtastic_TransparentPlacement placed = place(r);
+        TEST_ASSERT_FALSE_MESSAGE(placed.accepted, c.why);
+        TEST_ASSERT_EQUAL_MESSAGE(meshtastic_TransparentPlacement_Status_INVALID, placed.paths[c.atFault].status, c.why);
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(meshtastic_TransparentPlacement_Status_INVALID, placed.paths[!c.atFault].status, c.why);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), c.why);
+    }
+    config.lora.transparent_mode = false;
+    TEST_ASSERT_FALSE_MESSAGE(place(setPathsRequest(GENERATION)).accepted, "a normal node keeps its own radio");
+}
+
+// Each frame goes out bound to the path it names, and ends in exactly one result.
+void test_each_frame_gets_one_result(void)
+{
+    useSeveralPaths();
+    struct {
+        TxOutcome outcome;
+        meshtastic_TransparentTransmitResult_Status status;
+        bool onAir;
+    } const ends[] = {{TxOutcome::Sent, meshtastic_TransparentTransmitResult_Status_SENT, true},
+                      {TxOutcome::Aborted, meshtastic_TransparentTransmitResult_Status_UNCERTAIN, true},
+                      {TxOutcome::Dropped, meshtastic_TransparentTransmitResult_Status_NOT_SENT, false}};
+    PacketId id = TX_ID + 0x100;
+    for (const auto &end : ends) {
+        pipelineRadio->holdInTxQueueOnPath(REMOTE_NODE, id, radioPathService.refFor(1));
+        transmitViaApi(id, SIDE_ID, id);
+        assertSameFrame(makeClientFrame(id, 32), *pipelineRadio->lastSent());
+        pipelineService->loop();
+        TEST_ASSERT_FALSE_MESSAGE(transparentPaths.hasResponse(streamAPI), "no result while it waits in the queue");
+        radioFinishes(id, 1, TxOutcome::Deferred);
+        TEST_ASSERT_FALSE_MESSAGE(transparentPaths.hasResponse(streamAPI), "a busy channel is not a result");
+        radioFinishes(id, 1, end.outcome);
+        const auto r = takeResponse(meshtastic_TransparentResponse_transmit_result_tag).transmit_result;
+        TEST_ASSERT_EQUAL_HEX32(id, r.token);
+        TEST_ASSERT_EQUAL(end.status, r.status);
+        TEST_ASSERT_EQUAL_MESSAGE(end.onAir, r.airtime_ms != 0, "airtime only for a frame that was on the air");
+        pipelineService->loop();
+        TEST_ASSERT_FALSE_MESSAGE(transparentPaths.hasResponse(streamAPI), "and only one result");
+        id++;
+    }
+}
+
+// A frame the queue drops never reaches the end of an attempt; the client must hear of it all the same.
+void test_a_frame_lost_from_the_queue_is_reported(void)
+{
+    useSeveralPaths();
+    pipelineRadio->holdInTxQueueOnPath(REMOTE_NODE, TX_ID, radioPathService.refFor(1));
+    transmitViaApi(1, SIDE_ID, TX_ID);
+    pipelineRadio->releaseFromTxQueue(REMOTE_NODE, TX_ID, nullptr);
+    pipelineService->loop();
+    assertResult(1, meshtastic_TransparentTransmitResult_Status_NOT_SENT);
+}
+
+// Frames that name paths the device does not have must not go out on another one.
+void test_frames_for_other_paths_are_refused(void)
+{
+    useSeveralPaths();
+    transmitViaApi(1, 3, TX_ID);
+    assertResult(1, meshtastic_TransparentTransmitResult_Status_REFUSED);
+    transmitViaApi(2, SIDE_ID, TX_ID, GENERATION + 1);
+    assertResult(2, meshtastic_TransparentTransmitResult_Status_REFUSED);
+    pipelineRadio->failSend = true;
+    transmitViaApi(3, SIDE_ID, TX_ID);
+    assertResult(3, meshtastic_TransparentTransmitResult_Status_REFUSED);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "only the last one got as far as the radio");
+}
+
+// A received frame carries the client's number for its path, or none if the radio could not tell. It waits for the
+// client without holding the paths in use, or the next change of paths could never be made.
+void test_received_frames_name_the_clients_path(void)
+{
+    useSeveralPaths();
+    radioPathService.noteReceivePlacedPaths((const PathRef[]){radioPathService.refFor(0), radioPathService.refFor(1)}, 2);
+    for (const bool known : {true, false}) {
+        const meshtastic_MeshPacket frame = makeChannelBroadcastFrom(REMOTE_NODE, NODENUM_BROADCAST, RX_ID + known);
+        meshtastic_MeshPacket *copy = packetPool.allocCopy(frame);
+        RxContext rx;
+        rx.airtimeMs = 123;
+        rx.path = known ? radioPathService.refFor(1) : PathRef{};
+        rx.flags = RX_CONTEXT_PHYSICAL | (known ? RX_CONTEXT_VALID : 0);
+        TEST_ASSERT_TRUE(known ? radioPathService.bindRxContext(copy, rx) : radioPathService.bindUnknownRxCapture(copy, rx));
+        pipelineRouter->enqueueReceivedMessage(copy);
+        pipelineRouter->runOnce();
+        TEST_ASSERT_FALSE_MESSAGE(radioPathService.isPinned(), "a waiting frame must not hold the paths");
+        const auto heard = takeResponse(meshtastic_TransparentResponse_receive_tag).receive;
+        TEST_ASSERT_EQUAL_HEX32(GENERATION, heard.generation);
+        TEST_ASSERT_EQUAL(known, heard.has_path_id);
+        if (known) {
+            TEST_ASSERT_EQUAL_UINT8(SIDE_ID, heard.path_id);
+            TEST_ASSERT_EQUAL_UINT32(123, heard.airtime_ms);
+        }
+        assertSameFrame(frame, heard.packet);
+    }
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), "and does not come a second time as FromRadio.packet");
+}
+
+// The paths belong to the client's connection, to transparent mode, and to the LoRa config that path 0 came from.
+void test_paths_end_with_the_client_the_mode_or_the_lora_config(void)
+{
+    for (int how = 0; how < 3; how++) {
+        config.lora.transparent_mode = true;
+        useSeveralPaths();
+        TEST_ASSERT_EQUAL_UINT8(2, radioPathService.publishedPathCount());
+        if (how == 0)
+            transparentPaths.clientGone(streamAPI);
+        else if (how == 1)
+            config.lora.transparent_mode = false;
+        else {
+            config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+            TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+        }
+        pipelineService->loop();
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "back to one path");
+        transmitViaApi(1, SIDE_ID, TX_ID);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "and nothing goes out on the old ones");
+        meshtastic_TransparentResponse ignored;
+        while (transparentPaths.takeResponse(streamAPI, ignored))
+            ;
+    }
+}
+#endif
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -360,6 +655,15 @@ void setup()
     RUN_TEST(test_tx_decoded_packet_for_mesh_is_refused);
     RUN_TEST(test_tx_decoded_packet_to_this_node_is_still_handled);
     RUN_TEST(test_on_device_traffic_never_reaches_radio);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    RUN_TEST(test_paths_are_placed_and_reported_through_the_client_api);
+    RUN_TEST(test_bad_paths_are_refused_and_named);
+    RUN_TEST(test_each_frame_gets_one_result);
+    RUN_TEST(test_a_frame_lost_from_the_queue_is_reported);
+    RUN_TEST(test_frames_for_other_paths_are_refused);
+    RUN_TEST(test_received_frames_name_the_clients_path);
+    RUN_TEST(test_paths_end_with_the_client_the_mode_or_the_lora_config);
+#endif
     RUN_TEST(test_tx_client_frame_ignores_duty_cycle); // last: leaves TX airtime logged
     const int result = UNITY_END();
     pipelineHarnessDestroy();

@@ -152,6 +152,10 @@ class AuthPipelineRadio : public RadioInterface
         return releaseFromTxQueue(from, id, nullptr);
     }
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path) override
+    {
+        return txQueueHoldsOnPath(from, id, path);
+    }
     bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t, const PathRef &path) override
     {
         removeCalls++;

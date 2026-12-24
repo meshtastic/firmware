@@ -1069,7 +1069,7 @@ bool NodeDB::syncSidebandChannelsForSettings(bool consumeFresh)
 bool NodeDB::sidebandWorkPending() const
 {
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
-    return sidebandChannelsSavePending || (radioType == LR2021_RADIO && loraSidebandSettingsChanged(config.lora));
+    return sidebandChannelsSavePending || (radioPathService.hearsSeveralSfs() && loraSidebandSettingsChanged(config.lora));
 #else
     return false;
 #endif
@@ -1125,7 +1125,7 @@ bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged, bool *busy
         return false;
     }
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
-    if (radioType == LR2021_RADIO && loraSidebandSettingsChanged(config.lora)) {
+    if (radioPathService.hearsSeveralSfs() && loraSidebandSettingsChanged(config.lora)) {
         initRegion();
         if (syncSidebandChannelsForSettings(false))
             sidebandChannelsSavePending = true;

@@ -10,6 +10,7 @@
 #include "RadioPathService.h"
 #include "Router.h"
 #include "Throttle.h"
+#include "TransparentPaths.h"
 #include "UptimeClock.h"
 #include "concurrency/LockGuard.h"
 #include "configuration.h"
@@ -34,6 +35,10 @@ void RadioPathService::reset()
         appliedBeacon = BeaconSnapshot{};
         appliedBeaconValid = false;
         receivePlacedMask = 0;
+        clientPaths.reset();
+        clientPathsPublished = false;
+        appliedTransmitOnly = 0;
+        remoteDetectors = 0;
         singlePathCache.store(true, std::memory_order_relaxed);
         // Serials stay monotonic across reset so an old reference cannot alias a fresh path.
     }
@@ -257,6 +262,13 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
             out.channelMasks[ch] |= 1u; // every enabled configured channel defaults to the home path
     }
 
+    // A client's paths replace the device's own beacon targets and sidebands: the client runs the mesh
+    if (radioPathService.appendClientPaths(homePath, out.paths, out.count)) {
+        for (uint8_t i = 1; i < out.count; i++)
+            out.pathChannels[i] = RADIO_PATH_CHANNEL_INVALID;
+        return true;
+    }
+
     const RegionInfo *homeRegion = getRegion(homePath.region);
     const uint32_t homeSlot = radioPathResolveFrequencySlot(config.lora, rawLead, homeRegion);
 
@@ -309,7 +321,7 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
 
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     // Automatic side detectors require a detected LR2021; never put a single-PHY SX126x/SX12xx into multipath.
-    if (mode == RadioPathRebuildMode::Full && radioType == LR2021_RADIO && out.count < MAX_RADIO_PATHS && homeRegion &&
+    if (mode == RadioPathRebuildMode::Full && radioPathService.hearsSeveralSfs() && out.count < MAX_RADIO_PATHS && homeRegion &&
         !homeRegion->wideLora) {
         const uint8_t baseCount = out.count;
         ListenCandidate candidates[MAX_RADIO_PATHS];
@@ -384,11 +396,57 @@ static void logOffDefaultSidebandChannels(const BuiltRadioPaths &built)
 }
 #endif
 
+void RadioPathService::setClientPaths(const RadioPath *paths, uint8_t count, uint8_t transmitOnly)
+{
+    std::unique_ptr<ClientPaths> next;
+    if (paths && count && count <= MAX_RADIO_PATHS) {
+        next.reset(new ClientPaths());
+        std::copy(paths, paths + count, next->paths);
+        next->count = count;
+        next->transmitOnly = transmitOnly;
+    }
+    concurrency::LockGuard guard(&lock);
+    clientPaths.swap(next);
+}
+
+bool RadioPathService::appendClientPaths(const RadioPath &home, RadioPath *paths, uint8_t &count) const
+{
+    concurrency::LockGuard guard(&lock);
+    if (!clientPaths || !sameBeaconPhy(clientPaths->paths[0], home))
+        return false;
+    for (uint8_t i = 1; i < clientPaths->count; i++)
+        paths[count++] = clientPaths->paths[i];
+    return true;
+}
+
+bool RadioPathService::clientPathsApply() const
+{
+    concurrency::LockGuard guard(&lock);
+    return clientPaths && clientPathsPublished;
+}
+
+bool RadioPathService::pathTransmitOnly(PathRef ref) const
+{
+    concurrency::LockGuard guard(&lock);
+    return findLocked(ref) && (appliedTransmitOnly & (uint8_t)(1u << ref.id));
+}
+
+bool RadioPathService::hearsSeveralSfs() const
+{
+    return radioType == LR2021_RADIO || remoteDetectors > 1;
+}
+
 bool RadioPathService::settingsMatchTable() const
 {
     BuiltRadioPaths built;
     if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
         return false;
+    {
+        concurrency::LockGuard guard(&lock);
+        const bool client = clientPaths && sameBeaconPhy(clientPaths->paths[0], built.paths[0]);
+        if (client != clientPathsPublished || (client && clientPaths->transmitOnly != appliedTransmitOnly))
+            return false;
+    }
     // With one path every channel is on it, so only its settings count
     if (built.count > 1)
         for (uint8_t ch = 0; ch < channels.getNumChannels() && ch < MAX_NUM_CHANNELS; ch++)
@@ -454,6 +512,8 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
             beaconTargets[i] = built.targetIds[i] == RADIO_PATH_INVALID_ID
                                    ? PathRef{}
                                    : PathRef{entries[built.targetIds[i]].generation, built.targetIds[i]};
+        clientPathsPublished = clientPaths && sameBeaconPhy(clientPaths->paths[0], built.paths[0]);
+        appliedTransmitOnly = clientPathsPublished ? clientPaths->transmitOnly : 0;
         updateSinglePathCacheLocked();
         captureBeaconSnapshot();
     }
@@ -474,7 +534,7 @@ bool RadioPathService::pathSidebandOffDefaultSlot(PathRef ref) const
 uint8_t RadioPathService::automaticSidebandPresets(AutoSidebandPreset *out, uint8_t maxCount) const
 {
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
-    if (!out || maxCount == 0 || radioType != LR2021_RADIO)
+    if (!out || maxCount == 0 || !hearsSeveralSfs())
         return 0;
     BuiltRadioPaths built;
     if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
@@ -699,8 +759,12 @@ void RadioPathService::restoreListen(RadioInterface &iface)
 
 void RadioPathService::finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome)
 {
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
+    transparentPaths.noteTxFinished(p, outcome);
+#else
     (void)p;
     (void)outcome;
+#endif
     restoreListen(iface);
 }
 

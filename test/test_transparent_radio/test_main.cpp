@@ -9,6 +9,7 @@
 //     MeshPacket carrying only the radio header fields and ciphertext;
 //   - RX: encrypted frames from the device reach this node's router, everything else does not;
 //   - flow control, cancellation, link loss and live reconfiguration;
+//   - several radio paths: setting them on the device, naming one for each frame, and using what it reports;
 //   - the device's own airtime figures: polled once a minute and, while fresh, used in place of this node's.
 //
 // Why: the device puts frames on the air exactly as given and leaves routing, retries and airtime to this
@@ -116,9 +117,11 @@ class CaptureRouter : public Router
     void enqueueReceivedMessage(meshtastic_MeshPacket *p) override
     {
         received.push_back(*p);
+        receivedPaths.push_back(radioPathService.rxContextFor(p).path);
         packetPool.release(p);
     }
     std::vector<meshtastic_MeshPacket> received;
+    std::vector<PathRef> receivedPaths; // the path each arrived on, invalid if unknown
 };
 
 class TestRadio : public TransparentRadio
@@ -1402,12 +1405,299 @@ void test_legacy_device_still_rejects_target_path_request(void)
     TEST_ASSERT_TRUE(resolveRadioPath(config.lora, PRIMARY_CHANNEL_NAME, RadioPathResolveOptions{}, true, res));
     RadioPath paths[2] = {res.path, res.path};
     paths[1].frequencyMHz = paths[0].frequencyMHz + 0.4f;
-    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
     bringReady();
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2)); // not asked for yet
 
     meshtastic_MeshPacket *p = makeOutgoing(0x90010002, 0);
     TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(1)));
     TEST_ASSERT_EQUAL(ERRNO_DISABLED, radio->send(p));
+}
+
+/// Two paths in our table: the LoRa config's, and one on another SF. Published after the handshake, as a settings change is.
+static void publishSidePath()
+{
+    RadioPathResolution res;
+    TEST_ASSERT_TRUE(resolveRadioPath(config.lora, PRIMARY_CHANNEL_NAME, RadioPathResolveOptions{}, true, res));
+    RadioPath rows[3] = {res.path, res.path, res.path};
+    rows[1].spreadFactor = 9;
+    rows[2].spreadFactor = 7;
+    TEST_ASSERT_TRUE(radioPathService.publish(rows, 3));
+}
+
+static meshtastic_TransparentRequest_SetPaths takeSetPaths()
+{
+    std::vector<meshtastic_ToRadio> sent = takeToRadio();
+    TEST_ASSERT_EQUAL(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_ToRadio_transparent_request_tag, sent[0].which_payload_variant);
+    TEST_ASSERT_EQUAL(meshtastic_TransparentRequest_set_paths_tag, sent[0].transparent_request.which_payload_variant);
+    return sent[0].transparent_request.set_paths;
+}
+
+static meshtastic_FromRadio responseOf(pb_size_t variant)
+{
+    meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+    fr.which_payload_variant = meshtastic_FromRadio_transparent_response_tag;
+    fr.transparent_response.which_payload_variant = variant;
+    return fr;
+}
+
+/// The device takes every path asked for, listening on `listening` of them.
+static void deviceAccepts(const meshtastic_TransparentRequest_SetPaths &req, uint8_t listening)
+{
+    meshtastic_FromRadio fr = responseOf(meshtastic_TransparentResponse_placement_tag);
+    meshtastic_TransparentPlacement &p = fr.transparent_response.placement;
+    p.generation = req.generation;
+    p.accepted = true;
+    p.max_paths = 8;
+    p.max_listening = 4;
+    p.paths_count = req.paths_count;
+    for (pb_size_t i = 0; i < req.paths_count; i++) {
+        p.paths[i].id = req.paths[i].id;
+        p.paths[i].status = i < listening ? meshtastic_TransparentPlacement_Status_LISTENING
+                                          : meshtastic_TransparentPlacement_Status_NO_FREE_DETECTOR;
+    }
+    deviceSends(fr);
+    radio->runOnce();
+}
+
+static void deviceReports(uint32_t token, meshtastic_TransparentTransmitResult_Status status, uint32_t airtimeMs)
+{
+    meshtastic_FromRadio fr = responseOf(meshtastic_TransparentResponse_transmit_result_tag);
+    fr.transparent_response.transmit_result.token = token;
+    fr.transparent_response.transmit_result.status = status;
+    fr.transparent_response.transmit_result.airtime_ms = airtimeMs;
+    deviceSends(fr);
+    radio->runOnce();
+}
+
+static meshtastic_TransparentRequest_SetPaths bringReadyOnSeveralPaths()
+{
+    bringReady();
+    publishSidePath();
+    radio->runOnce();
+    const meshtastic_TransparentRequest_SetPaths req = takeSetPaths();
+    deviceAccepts(req, 2);
+    TEST_ASSERT_EQUAL((int)TransparentRadio::Paths::Placed, (int)radio->getPathsState());
+    return req;
+}
+
+static void sendOnPath(PacketId id, uint8_t path)
+{
+    meshtastic_MeshPacket *p = makeOutgoing(id, 1);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(path)));
+    TEST_ASSERT_EQUAL(ERRNO_OK, radio->send(p));
+    Time::advanceTestMillis(2);
+    radio->runOnce();
+}
+
+static meshtastic_TransparentRequest_Transmit takeTransmit()
+{
+    std::vector<meshtastic_ToRadio> sent = takeToRadio();
+    TEST_ASSERT_EQUAL(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_ToRadio_transparent_request_tag, sent[0].which_payload_variant);
+    TEST_ASSERT_EQUAL(meshtastic_TransparentRequest_transmit_tag, sent[0].transparent_request.which_payload_variant);
+    return sent[0].transparent_request.transmit;
+}
+
+// The device is given our whole table in its own terms, and what it says it listens on is what routing then believes.
+void test_paths_are_set_on_the_device_and_its_placement_is_used(void)
+{
+    config.lora.frequency_offset = 0.01f; // our crystal's, not the device's
+    bringReady();
+    publishSidePath();
+    radio->runOnce();
+    const meshtastic_TransparentRequest_SetPaths req = takeSetPaths();
+    TEST_ASSERT_NOT_EQUAL(0, req.generation);
+    TEST_ASSERT_EQUAL_UINT32(3, req.paths_count);
+    RadioPath home;
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(0), home));
+    TEST_ASSERT_UINT32_WITHIN_MESSAGE(200, (uint32_t)((home.frequencyMHz - 0.01f) * 1e6), req.paths[0].frequency,
+                                      "without our own frequency offset");
+    TEST_ASSERT_EQUAL_UINT32(250000, req.paths[0].bandwidth);
+    TEST_ASSERT_EQUAL_UINT8(11, req.paths[0].spread_factor);
+    TEST_ASSERT_EQUAL_UINT8(1, req.paths[1].id);
+    TEST_ASSERT_EQUAL_UINT8(9, req.paths[1].spread_factor);
+
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.pathReceives(radioPathService.refFor(1)),
+                              "nothing is placed until the device says so");
+    deviceAccepts(req, 2);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+    TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(1)));
+    TEST_ASSERT_FALSE(radioPathService.pathReceives(radioPathService.refFor(2)));
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_MESSAGE(0, takeToRadio().size(), "asked once for one table");
+}
+
+// Frames wait for the answer, then go out one at a time naming their path. Airtime is counted when the device says the
+// frame was on the air, and a frame it never sent is not counted.
+void test_frames_name_their_path_and_wait_for_the_result(void)
+{
+    bringReady();
+    publishSidePath();
+    meshtastic_MeshPacket *early = makeOutgoing(0x90020001, 1);
+    TEST_ASSERT_EQUAL(ERRNO_OK, radio->send(early));
+    Time::advanceTestMillis(2);
+    radio->runOnce();
+    const meshtastic_TransparentRequest_SetPaths req = takeSetPaths(); // and no frame with it
+    deviceAccepts(req, 2);
+    meshtastic_TransparentRequest_Transmit tx = takeTransmit();
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, tx.path_id, "a frame bound to no path is the LoRa config's");
+    TEST_ASSERT_EQUAL_HEX32(0x90020001, tx.packet.id);
+
+    sendOnPath(0x90020002, 2);
+    TEST_ASSERT_EQUAL_MESSAGE(0, takeToRadio().size(), "one frame at a time");
+    TEST_ASSERT_EQUAL_UINT32(0, radio->txGood);
+    deviceReports(tx.token, meshtastic_TransparentTransmitResult_Status_SENT, 321);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->txGood);
+
+    tx = takeTransmit();
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, tx.path_id, "the device can send where it does not listen");
+    TEST_ASSERT_EQUAL_HEX32(req.generation, tx.generation);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, tx.packet.rx_snr);
+    TEST_ASSERT_EQUAL_UINT32(0, tx.packet.tx_after);
+    deviceReports(tx.token + 1, meshtastic_TransparentTransmitResult_Status_SENT, 1);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->txGood, "another frame's result is not this one's");
+    deviceReports(tx.token, meshtastic_TransparentTransmitResult_Status_NOT_SENT, 0);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->txGood);
+    TEST_ASSERT_EQUAL_UINT32(1, radio->txDrop);
+}
+
+// The router must find a frame the device still holds, or its retry timer would send a second copy. Cancelling asks the
+// device, and claims nothing: only the result says whether it came in time.
+void test_a_frame_the_device_holds_is_found_and_cancelled_there(void)
+{
+    bringReadyOnSeveralPaths();
+    sendOnPath(0x90020003, 1);
+    const meshtastic_TransparentRequest_Transmit tx = takeTransmit();
+    TEST_ASSERT_TRUE(radio->findInTxQueue(LOCAL_NODE, 0x90020003));
+    TEST_ASSERT_TRUE(radio->findInTxQueueOnPath(LOCAL_NODE, 0x90020003, radioPathService.refFor(1)));
+    TEST_ASSERT_FALSE(radio->findInTxQueueOnPath(LOCAL_NODE, 0x90020003, radioPathService.refFor(0)));
+    TEST_ASSERT_FALSE(radio->cancelSendingOnPath(LOCAL_NODE, 0x90020003, radioPathService.refFor(0)));
+    TEST_ASSERT_EQUAL_MESSAGE(0, takeToRadio().size(), "a copy on another path is another frame");
+    TEST_ASSERT_FALSE(radio->cancelSendingOnPath(LOCAL_NODE, 0x90020003, radioPathService.refFor(1)));
+    std::vector<meshtastic_ToRadio> sent = takeToRadio();
+    TEST_ASSERT_EQUAL(1, sent.size());
+    TEST_ASSERT_EQUAL(meshtastic_TransparentRequest_cancel_tag, sent[0].transparent_request.which_payload_variant);
+    TEST_ASSERT_EQUAL_HEX32(tx.token, sent[0].transparent_request.cancel);
+    deviceReports(tx.token, meshtastic_TransparentTransmitResult_Status_CANCELLED, 0);
+    TEST_ASSERT_FALSE(radio->findInTxQueue(LOCAL_NODE, 0x90020003));
+    TEST_ASSERT_EQUAL_UINT32(0, radio->txGood);
+}
+
+// A lost result must not stop the queue for ever, and the frame may have been sent, so its airtime counts.
+void test_a_missing_result_counts_as_sent_and_frees_the_queue(void)
+{
+    bringReadyOnSeveralPaths();
+    sendOnPath(0x90020004, 1);
+    takeTransmit();
+    Time::advanceTestMillis(66 * 1000);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_UINT32(1, radio->txGood);
+    TEST_ASSERT_FALSE(radio->findInTxQueue(LOCAL_NODE, 0x90020004));
+}
+
+// A frame heard on a path is tagged with it. One the device could not place, or from paths since replaced, is not
+// credited to any path.
+void test_received_frames_are_credited_to_their_path(void)
+{
+    const meshtastic_TransparentRequest_SetPaths req = bringReadyOnSeveralPaths();
+    struct {
+        uint32_t generation;
+        bool hasPath;
+        bool credited;
+    } const cases[] = {{req.generation, true, true}, {req.generation, false, false}, {req.generation + 1, true, false}};
+    for (const auto &c : cases) {
+        captureRouter->receivedPaths.clear();
+        meshtastic_FromRadio fr = responseOf(meshtastic_TransparentResponse_receive_tag);
+        meshtastic_TransparentReceive &rx = fr.transparent_response.receive;
+        rx.generation = c.generation;
+        rx.has_path_id = c.hasPath;
+        rx.path_id = 1;
+        rx.airtime_ms = 77;
+        rx.has_packet = true;
+        rx.packet.from = REMOTE_NODE;
+        rx.packet.to = NODENUM_BROADCAST;
+        rx.packet.id = 0x90030001;
+        rx.packet.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+        rx.packet.encrypted.size = 16;
+        deviceSends(fr);
+        radio->runOnce();
+        TEST_ASSERT_EQUAL(1, captureRouter->receivedPaths.size());
+        TEST_ASSERT_TRUE(captureRouter->receivedPaths[0] == (c.credited ? radioPathService.refFor(1) : PathRef{}));
+    }
+}
+
+// Firmware without TransparentRequest ignores it. After two tries we go on with one path, as before it existed.
+void test_a_device_that_never_answers_is_used_on_one_path(void)
+{
+    bringReady();
+    publishSidePath();
+    radio->runOnce();
+    takeSetPaths();
+    Time::advanceTestMillis(5001);
+    radio->runOnce();
+    takeSetPaths();
+    Time::advanceTestMillis(5001);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL((int)TransparentRadio::Paths::Unsupported, (int)radio->getPathsState());
+    TEST_ASSERT_FALSE(radioPathService.pathReceives(radioPathService.refFor(1)));
+
+    meshtastic_MeshPacket *side = makeOutgoing(0x90020005, 1);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(side, radioPathService.refFor(1)));
+    TEST_ASSERT_EQUAL_MESSAGE(ERRNO_DISABLED, radio->send(side), "never sent on the wrong path instead");
+    sendOnPath(0x90020006, 0);
+    std::vector<meshtastic_ToRadio> sent = takeToRadio();
+    TEST_ASSERT_EQUAL(1, sent.size());
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_ToRadio_packet_tag, sent[0].which_payload_variant, "the exchange it knows");
+}
+
+// A device with a shorter table, or one that can't use a path, still gets the paths it can.
+void test_refused_paths_are_left_out_and_the_rest_asked_for_again(void)
+{
+    bringReady();
+    publishSidePath();
+    radio->runOnce();
+    meshtastic_TransparentRequest_SetPaths req = takeSetPaths();
+    meshtastic_FromRadio fr = responseOf(meshtastic_TransparentResponse_placement_tag);
+    meshtastic_TransparentPlacement &p = fr.transparent_response.placement;
+    p.generation = req.generation;
+    p.max_paths = 8;
+    p.paths_count = 3;
+    for (uint8_t i = 0; i < 3; i++) {
+        p.paths[i].id = i;
+        p.paths[i].status =
+            i == 1 ? meshtastic_TransparentPlacement_Status_INVALID : meshtastic_TransparentPlacement_Status_TRANSMIT_ONLY;
+    }
+    deviceSends(fr);
+    radio->runOnce();
+    req = takeSetPaths();
+    TEST_ASSERT_EQUAL_UINT32(2, req.paths_count);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, req.paths[1].id, "path numbers stay ours");
+
+    p.generation = req.generation;
+    p.max_paths = 1;
+    p.paths_count = 2;
+    p.paths[1].id = 2;
+    p.paths[1].status = meshtastic_TransparentPlacement_Status_TRANSMIT_ONLY;
+    deviceSends(fr);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_UINT32(1, takeSetPaths().paths_count);
+}
+
+// The device drops its paths when its LoRa config changes or it restarts, so each handshake sets them again.
+void test_paths_are_set_again_after_a_new_handshake(void)
+{
+    bringReadyOnSeveralPaths();
+    meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+    fr.which_payload_variant = meshtastic_FromRadio_rebooted_tag;
+    fr.rebooted = true;
+    deviceSends(fr);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL((int)TransparentRadio::Paths::Off, (int)radio->getPathsState());
+    takeToRadio();
+    deviceSendsConfigDump(expectedDeviceLora());
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_UINT32(3, takeSetPaths().paths_count);
 }
 #endif
 
@@ -1486,6 +1776,14 @@ void setup()
     RUN_TEST(test_telemetry_before_ready_is_ignored);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT)
     RUN_TEST(test_legacy_device_still_rejects_target_path_request);
+    RUN_TEST(test_paths_are_set_on_the_device_and_its_placement_is_used);
+    RUN_TEST(test_frames_name_their_path_and_wait_for_the_result);
+    RUN_TEST(test_a_frame_the_device_holds_is_found_and_cancelled_there);
+    RUN_TEST(test_a_missing_result_counts_as_sent_and_frees_the_queue);
+    RUN_TEST(test_received_frames_are_credited_to_their_path);
+    RUN_TEST(test_a_device_that_never_answers_is_used_on_one_path);
+    RUN_TEST(test_refused_paths_are_left_out_and_the_rest_asked_for_again);
+    RUN_TEST(test_paths_are_set_again_after_a_new_handshake);
 #endif
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT
     RUN_TEST(test_legacy_device_rejects_target_radio_request_before_forwarding);
