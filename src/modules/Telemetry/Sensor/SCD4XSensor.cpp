@@ -550,13 +550,7 @@ bool SCD4XSensor::setAmbientPressure(uint32_t ambientPressure)
         return false;
     }
 
-    // Sensirion doesn't indicate if this is necessary. We send it anyway
-    error = scd4x.persistSettings();
-    if (error != SCD4X_NO_ERROR) {
-        LOG_ERROR("%s: Can't persist settings, rc=%u", sensorName, error);
-        return false;
-    }
-
+    // No persist_settings: ambient pressure isn't among the stored settings, and persisting fails while measuring
     LOG_INFO("%s: ambient pressure set", sensorName);
 
     return true;
@@ -729,7 +723,9 @@ int32_t SCD4XSensor::pendingForReadyMs()
 AdminMessageHandleResult SCD4XSensor::handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,
                                                          meshtastic_AdminMessage *response)
 {
-    AdminMessageHandleResult result;
+    // Another sensor's command, or another admin message: leave the bus clock and the measurement alone
+    if (request->which_payload_variant != meshtastic_AdminMessage_sensor_config_tag || !request->sensor_config.has_scd4x_config)
+        return AdminMessageHandleResult::NOT_HANDLED;
 
 #ifdef SCD4X_I2C_CLOCK_SPEED
     LOG_INFO("%s: reclock speed %uHz", sensorName, SCD4X_I2C_CLOCK_SPEED);
@@ -737,69 +733,47 @@ AdminMessageHandleResult SCD4XSensor::handleAdminMessage(const meshtastic_MeshPa
 #endif /* SCD4X_I2C_CLOCK_SPEED */
 
     // TODO: potentially add selftest command?
-    switch (request->which_payload_variant) {
-    case meshtastic_AdminMessage_sensor_config_tag:
-        // Check for ASC-FRC request first
-        if (!request->sensor_config.has_scd4x_config) {
-            result = AdminMessageHandleResult::NOT_HANDLED;
-            break;
+    const auto &cfg = request->sensor_config.scd4x_config;
+    bool ok = true;
+
+    // FRC/ASC/altitude/pressure/factory-reset calibration branching is shared with
+    // SCD30Sensor and the CO2-capable SEN6X variants via CO2CalibrationSensor.
+    if (cfg.has_factory_reset || cfg.has_set_asc || cfg.has_set_altitude || cfg.has_set_ambient_pressure) {
+        Co2AdminRequest co2req;
+        co2req.hasFactoryReset = cfg.has_factory_reset;
+        co2req.hasSetAsc = cfg.has_set_asc;
+        co2req.setAsc = cfg.set_asc;
+        co2req.hasTargetCo2 = cfg.has_set_target_co2_conc;
+        co2req.targetCo2 = cfg.set_target_co2_conc;
+        co2req.hasSetAltitude = cfg.has_set_altitude;
+        co2req.setAltitude = cfg.set_altitude;
+        co2req.hasSetAmbientPressure = cfg.has_set_ambient_pressure;
+        co2req.setAmbientPressure = cfg.set_ambient_pressure;
+        ok &= this->handleCo2AdminRequest(co2req, sensorName);
+    }
+
+    // A factory reset erases calibration history outright - matches the original
+    // behavior of skipping every other field when it's requested.
+    if (ok && !cfg.has_factory_reset) {
+        // Check for temperature offset
+        // NOTE: this requires to have a sensor working on stable environment
+        // And to make it between readings
+        if (cfg.has_set_temperature) {
+            ok &= this->setTemperature(cfg.set_temperature);
         }
 
-        {
-            const auto &cfg = request->sensor_config.scd4x_config;
-            bool ok = true;
-
-            // FRC/ASC/altitude/pressure/factory-reset calibration branching is shared with
-            // SCD30Sensor and the CO2-capable SEN6X variants via CO2CalibrationSensor.
-            if (cfg.has_factory_reset || cfg.has_set_asc || cfg.has_set_altitude || cfg.has_set_ambient_pressure) {
-                Co2AdminRequest co2req;
-                co2req.hasFactoryReset = cfg.has_factory_reset;
-                co2req.hasSetAsc = cfg.has_set_asc;
-                co2req.setAsc = cfg.set_asc;
-                co2req.hasTargetCo2 = cfg.has_set_target_co2_conc;
-                co2req.targetCo2 = cfg.set_target_co2_conc;
-                co2req.hasSetAltitude = cfg.has_set_altitude;
-                co2req.setAltitude = cfg.set_altitude;
-                co2req.hasSetAmbientPressure = cfg.has_set_ambient_pressure;
-                co2req.setAmbientPressure = cfg.set_ambient_pressure;
-                ok &= this->handleCo2AdminRequest(co2req, sensorName);
-            }
-
-            // A factory reset erases calibration history outright - matches the original
-            // behavior of skipping every other field when it's requested.
-            if (ok && !cfg.has_factory_reset) {
-                // Check for temperature offset
-                // NOTE: this requires to have a sensor working on stable environment
-                // And to make it between readings
-                if (cfg.has_set_temperature) {
-                    ok &= this->setTemperature(cfg.set_temperature);
-                }
-
-                // Check for low power mode
-                // NOTE: to switch from one mode to another do:
-                // setPowerMode -> startMeasurement
-                if (cfg.has_set_power_mode) {
-                    ok &= this->setPowerMode(cfg.set_power_mode);
-                }
-            }
-
-            if (!ok) {
-                result = AdminMessageHandleResult::NOT_HANDLED;
-                break;
-            }
+        // Check for low power mode
+        // NOTE: to switch from one mode to another do:
+        // setPowerMode -> startMeasurement
+        if (cfg.has_set_power_mode) {
+            ok &= this->setPowerMode(cfg.set_power_mode);
         }
-
-        result = AdminMessageHandleResult::HANDLED;
-        break;
-
-    default:
-        result = AdminMessageHandleResult::NOT_HANDLED;
     }
 
     // Start measurement mode
     this->startMeasurement();
 
-    return result;
+    return ok ? AdminMessageHandleResult::HANDLED : AdminMessageHandleResult::NOT_HANDLED;
 }
 
 #endif
