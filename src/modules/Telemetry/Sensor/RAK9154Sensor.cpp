@@ -73,7 +73,6 @@ static void onewire_evt(const uint8_t pid, const uint8_t sid, const SNHUBAPI_EVT
             break;
         case RAK_IPSO_DC_CURRENT:
             dc_cur = (msg[2] << 8) + msg[1];
-            dc_cur *= 10;
             break;
         case RAK_IPSO_DC_VOLTAGE:
             dc_vol = (msg[2] << 8) + msg[1];
@@ -103,7 +102,6 @@ static void onewire_evt(const uint8_t pid, const uint8_t sid, const SNHUBAPI_EVT
             break;
         case RAK_IPSO_DC_CURRENT:
             dc_cur = (msg[1] << 8) + msg[2];
-            dc_cur *= 10;
             break;
         case RAK_IPSO_DC_VOLTAGE:
             dc_vol = (msg[1] << 8) + msg[2];
@@ -178,7 +176,7 @@ bool RAK9154Sensor::getMetrics(meshtastic_Telemetry *measurement)
         measurement->variant.environment_metrics.has_current = true;
 
         measurement->variant.environment_metrics.voltage = (float)getBusVoltageMv() / 1000;
-        measurement->variant.environment_metrics.current = getCurrentMa();
+        measurement->variant.environment_metrics.current = dc_cur * 10;
         return true;
     } else {
         return false;
@@ -192,7 +190,7 @@ uint16_t RAK9154Sensor::getBusVoltageMv()
 
 int16_t RAK9154Sensor::getCurrentMa()
 {
-    return dc_cur;
+    return dc_cur * 10;
 }
 
 int RAK9154Sensor::getBusBatteryPercent()
