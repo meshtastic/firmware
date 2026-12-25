@@ -62,13 +62,14 @@ template <typename T> class TelemetryStore
     }
 
     /// Readings ch has not taken (on a file-backed store each one costs a read)
-    uint16_t countUnpublished(TelemetryPublishChannel ch)
+    /// Readings from the oldest one ch has not taken through the newest: how near that one is to being overwritten
+    uint16_t spanFromOldestUnpublished(TelemetryPublishChannel ch)
     {
-        uint16_t n = 0;
         TelemetryReading<T> r;
         for (uint16_t i = 0; i < size(); i++)
-            n += at(i, r) && !(r.publishedMask & ch);
-        return n;
+            if (at(i, r) && !(r.publishedMask & ch))
+                return size() - i;
+        return 0;
     }
 
     void markNewestPublished(TelemetryPublishChannel ch)

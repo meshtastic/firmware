@@ -68,7 +68,7 @@ class ScheduledTelemetryCore : public BaseTelemetryModule
     /// A batch of the readings ch has not had; overMesh also marks them as sent to the mesh
     virtual bool sendHistoryBatch(TelemetryPublishChannel ch, bool overMesh) = 0;
     virtual uint16_t historyCapacity() = 0;
-    virtual uint16_t historyCountUnpublished(TelemetryPublishChannel ch) = 0;
+    virtual uint16_t historySpanFromOldestUnpublished(TelemetryPublishChannel ch) = 0;
     virtual void publishHistoryToMqtt() = 0;
     virtual bool sendOldestHistoryToMesh() = 0;
 
@@ -188,7 +188,10 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
 #endif
     }
     uint16_t historyCapacity() override { return history->capacity(); }
-    uint16_t historyCountUnpublished(TelemetryPublishChannel ch) override { return history->countUnpublished(ch); }
+    uint16_t historySpanFromOldestUnpublished(TelemetryPublishChannel ch) override
+    {
+        return history->spanFromOldestUnpublished(ch);
+    }
     void publishHistoryToMqtt() override
     {
         publishTelemetryReadings(*history, [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });

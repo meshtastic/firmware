@@ -271,8 +271,9 @@ bool ScheduledTelemetryCore::meshFallbackDue(uint32_t nowMs, const TelemetryCade
     const uint16_t room = capacity > 1 ? capacity - 1 : 0;
     const uint32_t untilPublishMs = telemetryMqttUplinkAvailable() ? schedule.msUntilMqtt(nowMs, c) : c.mqttMs;
     const uint32_t incoming = c.readMs ? (untilPublishMs + c.readMs - 1) / c.readMs : 0;
-    // Readings the mesh already carried stay queued for the broker, but the fallback cannot help with them
-    const uint16_t pending = historyCountUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH);
+    // From the oldest reading neither path has taken through the newest: newer readings sent on their own do not
+    // move that one away from being overwritten
+    const uint16_t pending = historySpanFromOldestUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH);
     if (pending + incoming <= room)
         return false;
     LOG_INFO("%s: %u readings wait for the broker, %u more before it can take them: mesh the oldest", tag(), (unsigned)pending,

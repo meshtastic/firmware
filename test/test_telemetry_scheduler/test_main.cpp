@@ -546,10 +546,14 @@ static void test_batch_meshFallbackLeavesReadingForBroker()
     uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
     uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
     size_t size = 0;
-    TEST_ASSERT_EQUAL_UINT16(1, store.countUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH));
+    TEST_ASSERT_EQUAL_UINT16(1, store.spanFromOldestUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH));
+    // A newer reading sent on its own does not move the oldest unsent one away from being overwritten
+    store.push(aq(3), 1700000720);
+    store.markPublished(2, TELEMETRY_PUBLISHED_MESH);
+    TEST_ASSERT_EQUAL_UINT16(2, store.spanFromOldestUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH));
     TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT_OR_MESH, 10, buf, sizeof(buf), size, idx));
     TEST_ASSERT_EQUAL_UINT16(1, idx[0]);
-    TEST_ASSERT_EQUAL_UINT16(2, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
+    TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
 }
 
 // A RAM store that numbers its readings like the file store does, with chosen sequence numbers.
