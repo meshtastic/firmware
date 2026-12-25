@@ -3,6 +3,9 @@
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/remote_hardware.pb.h"
 
+/// The pins the config lists, a bit for each. A row on pin 0 is an unset one, as AdminModule reads it.
+uint64_t remoteHardwarePinMask(const meshtastic_ModuleConfig_RemoteHardwareConfig &conf);
+
 /**
  * A module that provides easy low-level remote access to device hardware.
  */
