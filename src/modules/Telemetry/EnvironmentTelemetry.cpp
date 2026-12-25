@@ -245,7 +245,8 @@ void EnvironmentTelemetryModule::alertOnLocalIaq(const meshtastic_EnvironmentMet
     const String bannerMsg = String(airquality::iaqBandLabel(band)) + " IAQ";
     LOG_INFO("IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg.c_str());
     screen->showSimpleBanner(bannerMsg.c_str(), 3000);
-    if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute())
+    if (m.iaq > 200 && moduleConfig.external_notification.enabled && externalNotificationModule &&
+        !externalNotificationModule->getMute())
         playLongBeep();
     lastAlertMs = Time::skipZero(Time::getMillis());
     lastAlertBand = alertBand;
