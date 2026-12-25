@@ -38,18 +38,22 @@
 #define PIN_LCD_GPIO_RST (24)             // Display reset, active low
 
 // PCF8563 RTC Module
-// #define PCF8563_RTC 0x51
+#define PCF8563_RTC 0x51
 
 #define GPS_BAUDRATE 115200
-#define PIN_GPS_EN 52
 #define GPS_EN_ACTIVE HIGH
 #define PIN_GPS_RESET 49
-#define GPS_RESET_MODE HIGH // Q5 inverts: GPIO high pulls RESET_N low
-#if defined(ELECROW_MX_V04)
+#if defined(ELECROW_MX_V04) // AG3352; pins from the vendor demo, untested on hardware
+#define PIN_GPS_EN 3
+#define GPS_RESET_MODE LOW // the demo drives RESETB directly, active low
 #define GPS_RX_PIN 53
 #define GPS_TX_PIN 54
-// TODO
+#define PIN_GPS_PPS 51
+#define GPS_RTC_INT 50   // demo's GPS_WAKE: rests LOW, a rising edge wakes the AG3352
+#define GPS_SLEEP_INT 52 // demo's GPS_INT (idle_int): not driven while GPS_RTC_INT is set
 #else
+#define PIN_GPS_EN 52
+#define GPS_RESET_MODE HIGH // Q5 inverts: GPIO high pulls RESET_N low
 #define GPS_RX_PIN 54
 #define GPS_TX_PIN 53
 #define PIN_GPS_PPS 42
@@ -74,9 +78,15 @@
 #define LR1110_SPI_MISO_PIN LORA_MISO
 #define LR11X0_DIO3_TCXO_VOLTAGE 3.3F
 
-#define BATTERY_PIN 51 // must match ADC_CHANNEL below, which selects the input actually read
-#define BATTERY_IMMUTABLE
-#define ADC_MULTIPLIER 1.4F
+// ADC_CHANNEL selects the input actually read; BATTERY_PIN must name the same GPIO
+#if defined(ELECROW_MX_V04)
+#define BATTERY_PIN 20
+#define ADC_CHANNEL ADC_CHANNEL_4 // ADC1
+#else
+#define BATTERY_PIN 51
 #define BAT_MEASURE_ADC_UNIT ADC_UNIT_2
 #define ADC_CHANNEL ADC_CHANNEL_2
+#endif
+#define BATTERY_IMMUTABLE
+#define ADC_MULTIPLIER 1.4F
 #define OCV_ARRAY 4200, 4080, 3980, 3920, 3870, 3820, 3790, 3750, 3700, 3600, 3100
