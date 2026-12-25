@@ -20,6 +20,11 @@ int BuzzerFeedbackThread::handleInputEvent(const InputEvent *event)
         return 0; // Let other handlers process the event
     }
 
+#ifdef BOARD_KEY_FEEDBACK
+    if (BOARD_KEY_FEEDBACK(event))
+        return 0;
+#endif
+
     // Handle different input events with appropriate buzzer feedback
     switch (event->inputEvent) {
 #ifdef INPUTDRIVER_ENCODER_TYPE

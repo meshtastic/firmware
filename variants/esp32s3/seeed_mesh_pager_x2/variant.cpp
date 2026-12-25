@@ -258,6 +258,7 @@ class AudioPowerThread : public concurrency::OSThread
     // The deadline ticker is frozen in light sleep, so power down now; playback re-inits the codec on demand.
     int beforeLightSleep(void *)
     {
+        x2CancelFeedback();
         audioAmpForceOff();
         codecPowerDown();
         return 0;
@@ -312,7 +313,21 @@ void parkPeripherals()
 
 } // namespace
 
+bool x2AudioBusy()
+{
+    return audioPlaying;
+}
+
 void x2AudioAmpSet(bool on)
+{
+    // Transfer any remaining warm-up time to the notification or speech taking over I2S.
+    const uint32_t remaining = x2CancelFeedback();
+    if (remaining > codecLeadInMs)
+        codecLeadInMs = remaining;
+    x2SetPlaybackPower(on);
+}
+
+void x2SetPlaybackPower(bool on)
 {
     if (!expanderInitialized)
         return;

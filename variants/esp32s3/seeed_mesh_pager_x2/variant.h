@@ -33,6 +33,18 @@ constexpr uint8_t EXP_PIN_GNSS_RST = 23;
 bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
 uint32_t x2TakeCodecLeadInMs();
+
+void x2SetPlaybackPower(bool on);
+bool x2AudioBusy();
+uint32_t x2CancelFeedback();
+struct _InputEvent;
+bool x2HandleFeedback(const _InputEvent *event);
+class AudioOutputI2S;
+int32_t x2ServiceFeedback(AudioOutputI2S &out);
+
+#define BOARD_KEY_FEEDBACK(event) x2HandleFeedback(event)
+#define BOARD_AUDIO_SERVICE(out) x2ServiceFeedback(out)
+
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
