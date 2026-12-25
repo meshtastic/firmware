@@ -125,6 +125,8 @@ void test_pm_bands_follow_who_limits()
     TEST_ASSERT_TRUE(pm100Band(151) == PmBand::Extreme);
     // A value past uint32_t / 10 must not wrap back into Good.
     TEST_ASSERT_TRUE(pm25Band(UINT32_MAX) == PmBand::Extreme);
+    // Without the widening, 429496730 * 10 wraps to 4 and would read Good.
+    TEST_ASSERT_TRUE(pm25Band(429496730) == PmBand::Extreme);
 }
 
 void test_index_from_float_stays_in_range()

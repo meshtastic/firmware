@@ -48,15 +48,13 @@ void Readings::storeRemote(const meshtastic_MeshPacket &mp)
         favorite.store(mp);
 }
 
-const meshtastic_MeshPacket *Readings::shown(Source source, uint32_t &atMs, bool *isLocal) const
+const meshtastic_MeshPacket *Readings::shown(Source source, uint32_t &atMs) const
 {
     const Slot *slot = &local;
     if (source == Source::FavoriteNodesOnly)
         slot = &favorite;
     else if (source == Source::Mesh && mesh.packet != nullptr && (local.packet == nullptr || meshIsNewest))
         slot = &mesh;
-    if (isLocal)
-        *isLocal = slot == &local;
     atMs = slot->atMs;
     // A node unfavorited since it sent no longer belongs to Favorite Nodes Only
     if (slot == &favorite && slot->packet != nullptr && !nodeDB->isFavorite(getFrom(slot->packet)))

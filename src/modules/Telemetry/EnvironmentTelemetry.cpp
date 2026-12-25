@@ -220,7 +220,36 @@ void EnvironmentTelemetryModule::refreshDisplayedMeasurement()
     if (localPacket != nullptr) {
         readings.storeLocal(*localPacket);
         packetPool.release(localPacket);
+        alertOnLocalIaq(local.variant.environment_metrics);
     }
+}
+
+// IAQ alert: banner above 150, buzzer above 200. Raised where our own sensor's sample is stored, so it
+// follows the local air whatever the screen shows; a remote reading never touches the alert state.
+void EnvironmentTelemetryModule::alertOnLocalIaq(const meshtastic_EnvironmentMetrics &m)
+{
+#if HAS_SCREEN
+    if (!m.has_iaq || screen == nullptr)
+        return;
+    const airquality::IaqBand band = airquality::iaqBand(m.iaq);
+    const uint8_t alertBand = m.iaq > 150 ? (uint8_t)band - (uint8_t)airquality::IaqBand::LightlyPolluted : 0;
+    if (!alertBand) {
+        lastAlertBand = 0; // back under the threshold: re-arm escalation
+        return;
+    }
+    // A step up in band bypasses the cooldown: a fast climb through two bands would
+    // otherwise show only the first banner and never reach the buzzer.
+    const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
+    if (alertBand <= lastAlertBand && !cooledDown)
+        return;
+    const String bannerMsg = String(airquality::iaqBandLabel(band)) + " IAQ";
+    LOG_INFO("IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg.c_str());
+    screen->showSimpleBanner(bannerMsg.c_str(), 3000);
+    if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute())
+        playLongBeep();
+    lastAlertMs = Time::skipZero(Time::getMillis());
+    lastAlertBand = alertBand;
+#endif
 }
 
 void EnvironmentTelemetryModule::i2cScanFinished(ScanI2C *i2cScanner)
@@ -536,40 +565,11 @@ std::vector<EnvironmentTelemetryModule::DisplayMetric> EnvironmentTelemetryModul
 void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
     uint32_t atMs;
-    bool isLocal;
-    const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs, &isLocal);
+    const meshtastic_MeshPacket *packet = readings.shown(getDisplaySource(), atMs);
     meshtastic_Telemetry telemetry;
     const bool decoded = telemetryscreen::decode(packet, meshtastic_Telemetry_environment_metrics_tag, telemetry);
     const std::vector<telemetryscreen::Row> rows =
         decoded ? environmentRows(telemetry.variant.environment_metrics) : std::vector<telemetryscreen::Row>();
-
-    // === IAQ alert: banner above 150, buzzer above 200 ===
-    // Only our own sensor's reading may touch the alert state. In Mesh display mode this frame also
-    // draws remote nodes, and letting a remote one re-arm the ladder would replay the banner
-    // and buzzer for local air that has not recovered. Each sample alerts at most once, so a
-    // last-known reading kept on screen after a failed read cannot repeat it.
-    const auto &m = telemetry.variant.environment_metrics;
-    if (decoded && m.has_iaq && isLocal && atMs != lastAlertSampleMs) {
-        const airquality::IaqBand band = airquality::iaqBand(m.iaq);
-        const uint8_t alertBand = m.iaq > 150 ? (uint8_t)band - (uint8_t)airquality::IaqBand::LightlyPolluted : 0;
-        if (!alertBand) {
-            lastAlertBand = 0; // back under the threshold: re-arm escalation
-        } else {
-            // A step up in band bypasses the cooldown: a fast climb through two bands would
-            // otherwise show only the first banner and never reach the buzzer.
-            const bool cooledDown = lastAlertMs == 0 || Throttle::hasElapsed(lastAlertMs, IAQ_ALERT_COOLDOWN_MS);
-            if (alertBand > lastAlertBand || cooledDown) {
-                const String bannerMsg = String(airquality::iaqBandLabel(band)) + " IAQ";
-                LOG_INFO("drawFrame: IAQ %d (own) - showing banner: %s", m.iaq, bannerMsg.c_str());
-                screen->showSimpleBanner(bannerMsg.c_str(), 3000);
-                if (m.iaq > 200 && moduleConfig.external_notification.enabled && !externalNotificationModule->getMute())
-                    playLongBeep();
-                lastAlertMs = Time::skipZero(Time::getMillis());
-                lastAlertBand = alertBand;
-                lastAlertSampleMs = atMs;
-            }
-        }
-    }
 
     const int selected = telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)EnvMetric::Temperature});
     const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Environment" : "Env.";
@@ -781,6 +781,7 @@ bool EnvironmentTelemetryModule::sendTelemetry(NodeNum dest, bool phoneOnly)
             else
                 p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
             readings.storeLocal(*p);
+            alertOnLocalIaq(m.variant.environment_metrics);
             if (phoneOnly) {
                 LOG_INFO("Send packet to phone");
                 service->sendToPhone(p);

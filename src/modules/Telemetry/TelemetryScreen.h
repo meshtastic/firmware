@@ -44,8 +44,8 @@ class Readings
     void storeLocal(const meshtastic_MeshPacket &mp);
     // Ignores packets attributed to this node: a client's telemetry is not our sensor's reading
     void storeRemote(const meshtastic_MeshPacket &mp);
-    // Mesh shows whichever arrived last, ours or another node's. isLocal: the reading is our sensor's
-    const meshtastic_MeshPacket *shown(Source source, uint32_t &atMs, bool *isLocal = nullptr) const;
+    // Mesh shows whichever arrived last, ours or another node's
+    const meshtastic_MeshPacket *shown(Source source, uint32_t &atMs) const;
 
   private:
     struct Slot {
