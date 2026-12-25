@@ -874,11 +874,19 @@ uint32_t RadioInterface::getTxDelayMsec()
     /** We wait a random multiple of 'slotTimes' (see definition in header file) in order to avoid collisions.
     The pool to take a random multiple from is the contention window (CW), which size depends on the
     current channel utilization. */
-    float channelUtil = airTime->channelUtilizationPercent();
-    //uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, CWmax * 0.5) * slotTimeMsec;
-    //No longer based on channel utilization.  Increased slots to reduce chances of collision but not so many that causes other collision problems.
+    /*Routers always have 16 slots to reduce collision and to get priority.
+    Clients have 16 slots to avoid collision or 30 if there is crowding.
+    Back off is capped at 30 as that leads to cascading problems.
+    Slot times that allow 46 use 46 instead.
+    Less then 5 second reboot timer for some devices on LongSlow
+    */
+    if (shouldRebroadcastEarlyLikeRouter(p)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
+    else {
+        float channelUtil = airTime->channelUtilizationPercent();
+        uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
+        // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
+        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : ((5 > slotTimeMsec * (CWmax/3 + ROUTER_BRACKET + 2) && channelUtil > 40) ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
+    }
 }
 
 /** The CW size to use when calculating SNR_based delays */
