@@ -1689,22 +1689,27 @@ void menuHandler::positionBaseMenu()
 
 void menuHandler::radarBearingsMenu()
 {
-    enum optionsNumbers { Back, TrackingView, ToggleHeading, ToggleFavorites, ZoomIn, ZoomOut };
-    static const char *optionsArray[] = {
-        "Back",    "Tracking View",
-        nullptr, // ToggleHeading - filled dynamically below
-        nullptr, // ToggleFavorites - filled dynamically below
-        "Zoom In", "Zoom Out",
+    enum optionsNumbers { Back, TrackingView, ToggleHeading, ToggleFavorites, ToggleLabels, ZoomIn, ZoomOut };
+    static const char *optionsArray[ZoomOut + 1];
+    static int optionsEnumArray[ZoomOut + 1];
+    int optionsCount = 0;
+    auto addOption = [&](int id, const char *label) {
+        optionsEnumArray[optionsCount] = id;
+        optionsArray[optionsCount++] = label;
     };
-    static int optionsEnumArray[] = {Back, TrackingView, ToggleHeading, ToggleFavorites, ZoomIn, ZoomOut};
-
-    optionsArray[ToggleHeading] = graphics::RadarRenderer::isNorthUp() ? "Switch to HDG-UP" : "Switch to N-UP";
-    optionsArray[ToggleFavorites] = config.display.radar_favorites_only ? "Show: All Nodes" : "Show: Favorites Only";
+    addOption(Back, "Back");
+    addOption(TrackingView, "Tracking View");
+    addOption(ToggleHeading, graphics::RadarRenderer::isNorthUp() ? "Switch to HDG-UP" : "Switch to N-UP");
+    addOption(ToggleFavorites, config.display.radar_favorites_only ? "Show: All Nodes" : "Show: Favorites Only");
+    if (!graphics::isCompactPanel(screen->getDisplayDevice()))
+        addOption(ToggleLabels, graphics::RadarRenderer::isLabelsOnly() ? "Show: Node List" : "Show: Radar Only");
+    addOption(ZoomIn, "Zoom In");
+    addOption(ZoomOut, "Zoom Out");
 
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Radar Options";
     bannerOptions.optionsArrayPtr = optionsArray;
-    bannerOptions.optionsCount = sizeof(optionsEnumArray) / sizeof(optionsEnumArray[0]);
+    bannerOptions.optionsCount = optionsCount;
     bannerOptions.optionsEnumPtr = optionsEnumArray;
 
     bannerOptions.bannerCallback = [](int selected) -> void {
@@ -1723,6 +1728,10 @@ void menuHandler::radarBearingsMenu()
         } else if (selected == ToggleFavorites) {
             config.display.radar_favorites_only = !config.display.radar_favorites_only;
             service->reloadConfig(SEGMENT_CONFIG);
+            screen->setFrames(Screen::FOCUS_PRESERVE);
+            screen->runNow();
+        } else if (selected == ToggleLabels) {
+            graphics::RadarRenderer::toggleLabelsOnly();
             screen->setFrames(Screen::FOCUS_PRESERVE);
             screen->runNow();
         } else if (selected == ZoomIn) {

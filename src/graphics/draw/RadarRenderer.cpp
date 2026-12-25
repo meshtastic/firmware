@@ -2,6 +2,7 @@
 #if HAS_SCREEN
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "RadarFullLayout.h"
 #include "RadarRenderer.h"
 #include "UIRenderer.h"
 #include "gps/GeoCoord.h"
@@ -24,6 +25,7 @@ namespace RadarRenderer
 
 static bool s_forceNorthUp = false; // override IMU → fixed north-up
 static int s_zoomLevel = 0;         // -2..+2, 0 = auto
+static bool s_labelsOnly = false;
 
 bool isNorthUp()
 {
@@ -33,6 +35,16 @@ bool isNorthUp()
 void toggleNorthUp()
 {
     s_forceNorthUp = !s_forceNorthUp;
+}
+
+bool isLabelsOnly()
+{
+    return s_labelsOnly;
+}
+
+void toggleLabelsOnly()
+{
+    s_labelsOnly = !s_labelsOnly;
 }
 
 void zoomIn()
@@ -281,12 +293,53 @@ static void drawCompactList(OLEDDisplay *display, int16_t x, int16_t y, const En
 
 /** Plot a node on the radar at the correct bearing/distance position. */
 static void plotNode(OLEDDisplay *display, int cx, int cy, int radius, float bearingRad, float headingRad, float norm,
-                     uint8_t markerIdx)
+                     uint8_t markerIdx, int &px, int &py)
 {
     const float rel = bearingRad - headingRad;
-    const int px = cx + (int)(radius * norm * sinf(rel));
-    const int py = cy - (int)(radius * norm * cosf(rel));
+    px = cx + (int)(radius * norm * sinf(rel));
+    py = cy - (int)(radius * norm * cosf(rel));
     drawMarker(display, px, py, markerIdx);
+}
+
+/** True for markers drawn with the 2x2 pen, whose ink sits half a pixel below their centre. */
+static bool penMarker(uint8_t sym)
+{
+    return thickMarkers() && sym != 0 && sym != 3 && sym != 8;
+}
+
+/** Short name beside each marker, closest first; a label with no free spot is dropped, its marker stays. */
+static void drawNodeLabels(OLEDDisplay *display, const uint8_t *font, const std::vector<LabelBox> &markers,
+                           const std::vector<const meshtastic_NodeInfoLite *> &nodes, const LabelBox &bounds,
+                           std::vector<LabelBox> taken)
+{
+    display->setFont(font);
+    display->setTextAlignment(TEXT_ALIGN_LEFT);
+    const int h = _fontHeight(font) - 1;
+    const int r = markerRadius();
+    for (size_t i = 0; i < nodes.size(); i++) {
+        char name[10] = "";
+        nodeLabel(name, sizeof(name), nodes[i]);
+        for (char *c = name; *c; c++) {
+            if (*c == '\n' || *c == '\r')
+                *c = ' ';
+        }
+        const int w = display->getStringWidth(name);
+        const int px = (markers[i].x0 + markers[i].x1) / 2;
+        const int py = (markers[i].y0 + markers[i].y1) / 2 - 1 + (penMarker((uint8_t)i) ? 1 : 0);
+        std::vector<LabelBox> blocked = taken;
+        for (size_t j = 0; j < markers.size(); j++) {
+            if (j != i)
+                blocked.push_back(markers[j]);
+        }
+        LabelBox box;
+        if (!placeLabel(px, py, r, w, h, bounds, blocked, box))
+            continue;
+        display->setColor(BLACK);
+        display->fillRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+        display->setColor(WHITE);
+        display->drawString(box.x0, box.y0, name);
+        taken.push_back(box);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +362,7 @@ static void plotNode(OLEDDisplay *display, int cx, int cy, int radius, float bea
 void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
 {
     const bool compact = graphics::isCompactPanel(display);
+    const bool labelsOnly = s_labelsOnly && !compact;
     const int headerH = compact ? 0 : FONT_HEIGHT_SMALL - 1;
     const int sw = SCREEN_WIDTH;
     const int sh = SCREEN_HEIGHT;
@@ -448,7 +502,9 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // -----------------------------------------------------------------------
     // Capped at half the width so the node list keeps a usable column.
     // Compact: everything right of the tiny-font list column.
-    const int fullDiam = compact ? std::min(sh - 2, sw - kCompactListW) : std::min(contentH - 2 * pad, sw / 2);
+    const int fullDiam = compact      ? std::min(sh - 2, sw - kCompactListW)
+                         : labelsOnly ? std::min(contentH - 2 * pad, sw - 2 * pad)
+                                      : std::min(contentH - 2 * pad, sw / 2);
     const int minDiam = fullDiam * 3 / 4;
     int radarDiam = fullDiam;
     int radarPad = pad;
@@ -462,7 +518,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
         radarDiam = fullDiam - std::max(0, deficit - fromPad);
         return radarDiam >= minDiam;
     };
-    if (!compact && !fitRadar() && listFont != FONT_SMALL_LOCAL) {
+    if (!compact && !labelsOnly && !fitRadar() && listFont != FONT_SMALL_LOCAL) {
         listFont = FONT_SMALL_LOCAL;
         listFontH = _fontHeight(FONT_SMALL_LOCAL);
         fitRadar();
@@ -470,7 +526,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     radarDiam = std::max(radarDiam, minDiam);
 
     const int radarRadius = radarDiam / 2;
-    const int radarCX = compact ? x + sw - 1 - radarRadius : x + sw - radarPad - radarRadius;
+    const int radarCX = compact ? x + sw - 1 - radarRadius : labelsOnly ? x + sw / 2 : x + sw - radarPad - radarRadius;
     const int radarCY = y + headerH + contentH / 2;
 
     // Node list panel fills the space to the left of the radar circle.
@@ -504,6 +560,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // smallest available font, right-aligned flush inside the SE arc point.
     // All 3 rings labelled; the outer ring number echoes the header scale.
     // -----------------------------------------------------------------------
+    std::vector<LabelBox> takenBoxes = {{radarCX, radarCY, radarCX + 1, radarCY + 1}};
     if (currentResolution == ScreenResolution::High) {
         display->setFont(FONT_SMALL_LOCAL);
         display->setTextAlignment(TEXT_ALIGN_CENTER);
@@ -517,6 +574,8 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
             const int lx = radarCX + (int)(ringR * sinf(oppNBrg));
             const int ly = radarCY - (int)(ringR * cosf(oppNBrg)) - kRingFontH;
             display->drawString(lx, ly, ringLabel);
+            const int halfW = display->getStringWidth(ringLabel) / 2 + 1;
+            takenBoxes.push_back({lx - halfW, ly, lx + halfW, ly + kRingFontH});
         }
     }
 
@@ -535,6 +594,8 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
         display->setFont(nFont);
         display->setTextAlignment(TEXT_ALIGN_CENTER);
         display->drawString(nx, ny - nHalfH, "N");
+        const int nHalfW = display->getStringWidth("N") / 2 + 1;
+        takenBoxes.push_back({nx - nHalfW, ny - nHalfH, nx + nHalfW, ny + nHalfH});
     }
 
     // Own-node marker: single pixel at centre.
@@ -548,9 +609,23 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // node number modulo N caused symbol collisions when several plotted
     // nodes shared a residue.
     // -----------------------------------------------------------------------
+    std::vector<LabelBox> markerBoxes;
+    std::vector<const meshtastic_NodeInfoLite *> plottedNodes;
+    const int mr = markerRadius() + 1;
     for (int i = 0; i < plottedCount; i++) {
         const Entry &e = entries[i];
-        plotNode(display, radarCX, radarCY, radarRadius, e.bearingRad, headingRad, std::min(e.distM / scale, 1.0f), (uint8_t)i);
+        int px = 0, py = 0;
+        plotNode(display, radarCX, radarCY, radarRadius, e.bearingRad, headingRad, std::min(e.distM / scale, 1.0f), (uint8_t)i,
+                 px, py);
+        markerBoxes.push_back({px - mr, py - mr, px + mr + 1, py + mr + 1});
+        plottedNodes.push_back(e.node);
+    }
+
+    if (labelsOnly) {
+        drawNodeLabels(display, FONT_SMALL_LOCAL, markerBoxes, plottedNodes, {x, y + headerH, x + sw, y + sh - listFooterH},
+                       takenBoxes);
+        graphics::drawCommonFooter(display, x, y, false);
+        return;
     }
 
     // Compact list was drawn with the header step above.
