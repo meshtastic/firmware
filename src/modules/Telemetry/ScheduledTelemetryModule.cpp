@@ -271,7 +271,8 @@ bool ScheduledTelemetryCore::meshFallbackDue(uint32_t nowMs, const TelemetryCade
     const uint16_t room = capacity > 1 ? capacity - 1 : 0;
     const uint32_t untilPublishMs = telemetryMqttUplinkAvailable() ? schedule.msUntilMqtt(nowMs, c) : c.mqttMs;
     const uint32_t incoming = c.readMs ? (untilPublishMs + c.readMs - 1) / c.readMs : 0;
-    const uint16_t pending = historyCountUnpublished(TELEMETRY_PUBLISHED_MQTT);
+    // Readings the mesh already carried stay queued for the broker, but the fallback cannot help with them
+    const uint16_t pending = historyCountUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH);
     if (pending + incoming <= room)
         return false;
     LOG_INFO("%s: %u readings wait for the broker, %u more before it can take them: mesh the oldest", tag(), (unsigned)pending,
@@ -362,7 +363,7 @@ int32_t ScheduledTelemetryCore::runSchedule(uint32_t pollMs)
 
     // Readings the broker would not get before the store overwrites them go to the mesh, one packet a step
     if (directUplink && meshAllowed && meshFallbackDue(nowMs, c)) {
-        const bool sent = c.batchReadings ? sendHistoryBatch(TELEMETRY_PUBLISHED_MQTT, true) : sendOldestHistoryToMesh();
+        const bool sent = c.batchReadings ? sendHistoryBatch(TELEMETRY_PUBLISHED_MQTT_OR_MESH, true) : sendOldestHistoryToMesh();
         if (sent) {
             noteSentToMesh();
             if (transmitHistory)

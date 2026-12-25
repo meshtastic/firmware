@@ -535,6 +535,23 @@ static void test_batch_takesUnpublishedOldestFirstWithTimeOrDelta()
     TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
 }
 
+// A reading the mesh fallback carried stays queued for the broker, but the fallback does not send it again
+static void test_batch_meshFallbackLeavesReadingForBroker()
+{
+    RamTelemetryStore<meshtastic_AirQualityMetrics> store(4);
+    store.push(aq(1), 1700000000);
+    store.push(aq(2), 1700000360);
+    store.markPublished(0, TELEMETRY_PUBLISHED_MESH);
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    TEST_ASSERT_EQUAL_UINT16(1, store.countUnpublished(TELEMETRY_PUBLISHED_MQTT_OR_MESH));
+    TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT_OR_MESH, 10, buf, sizeof(buf), size, idx));
+    TEST_ASSERT_EQUAL_UINT16(1, idx[0]);
+    TEST_ASSERT_EQUAL_UINT16(2, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
+}
+
 // A RAM store that numbers its readings like the file store does, with chosen sequence numbers.
 struct NumberedStore : RamTelemetryStore<meshtastic_AirQualityMetrics> {
     std::vector<uint32_t> seqs;
@@ -959,6 +976,7 @@ void setup()
     RUN_TEST(test_batch_takesUnpublishedOldestFirstWithTimeOrDelta);
     RUN_TEST(test_batch_firstTimedAfterUntimedKeepsDelta);
     RUN_TEST(test_batch_stopsAtUnreadableSlot);
+    RUN_TEST(test_batch_meshFallbackLeavesReadingForBroker);
     RUN_TEST(test_batch_stopsAtSentReading);
     RUN_TEST(test_batch_capsAtMaxReadings);
     RUN_TEST(test_batch_shrinksToFit);

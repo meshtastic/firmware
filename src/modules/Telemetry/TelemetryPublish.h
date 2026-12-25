@@ -100,9 +100,8 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
         LOG_INFO("Telemetry: publish %u buffered readings to MQTT, %u bytes", (unsigned)taken, (unsigned)size);
     }
 
-    store.markPublished(indices, taken, target);
-    if (overMesh && target != TELEMETRY_PUBLISHED_MESH)
-        store.markPublished(indices, taken, TELEMETRY_PUBLISHED_MESH);
+    // Over the mesh only the mesh has them: the broker still takes them once it is reachable again
+    store.markPublished(indices, taken, overMesh ? TELEMETRY_PUBLISHED_MESH : target);
     return taken;
 }
 
@@ -121,7 +120,7 @@ template <typename T> uint32_t autofitTelemetryReadMs(TelemetryStore<T> &store, 
     return readMs > configured.readMs ? readMs : 0;
 }
 
-/// Send the oldest reading ch has not taken to the mesh alone, as Telemetry, and mark it for ch and the mesh.
+/// Send the oldest reading ch has not taken to the mesh alone, as Telemetry, and mark it for the mesh only.
 /// @return true if sent
 template <typename T, typename Alloc>
 bool sendOldestTelemetryToMesh(TelemetryStore<T> &store, TelemetryPublishChannel ch, Alloc alloc)
@@ -139,7 +138,6 @@ bool sendOldestTelemetryToMesh(TelemetryStore<T> &store, TelemetryPublishChannel
         if (service->sendToMesh(p, RX_SRC_LOCAL, false) != ERRNO_OK)
             return false;
         const uint16_t one[] = {i};
-        store.markPublished(one, 1, ch);
         store.markPublished(one, 1, TELEMETRY_PUBLISHED_MESH);
         return true;
     }

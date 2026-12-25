@@ -12,6 +12,8 @@ enum TelemetryPublishChannel : uint8_t {
     TELEMETRY_PUBLISHED_MESH = 1 << 0,
     TELEMETRY_PUBLISHED_PHONE = 1 << 1,
     TELEMETRY_PUBLISHED_MQTT = 1 << 2,
+    // Taken by neither the broker nor the mesh: what the mesh fallback sends. A selector, not a mark
+    TELEMETRY_PUBLISHED_MQTT_OR_MESH = TELEMETRY_PUBLISHED_MQTT | TELEMETRY_PUBLISHED_MESH,
 };
 
 template <typename T> struct TelemetryReading {

@@ -195,7 +195,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     }
     bool sendOldestHistoryToMesh() override
     {
-        return sendOldestTelemetryToMesh(*history, TELEMETRY_PUBLISHED_MQTT,
+        return sendOldestTelemetryToMesh(*history, TELEMETRY_PUBLISHED_MQTT_OR_MESH,
                                          [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
     }
 
