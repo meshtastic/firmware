@@ -320,10 +320,15 @@ bool x2AudioBusy()
 
 void x2AudioAmpSet(bool on)
 {
-    // Transfer any remaining warm-up time to the notification or speech taking over I2S.
-    const uint32_t remaining = x2CancelFeedback();
-    if (remaining > codecLeadInMs)
-        codecLeadInMs = remaining;
+    if (on) {
+        // Preserve the remaining warm-up time when another source takes over I2S.
+        const uint32_t remaining = x2CancelFeedback();
+        if (remaining > codecLeadInMs)
+            codecLeadInMs = remaining;
+    } else if (x2FeedbackActive()) {
+        // Notification cleanup must not interrupt independent key feedback.
+        return;
+    }
     x2SetPlaybackPower(on);
 }
 

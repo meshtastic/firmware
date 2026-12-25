@@ -64,6 +64,11 @@ bool x2HandleFeedback(const InputEvent *event)
     return true;
 }
 
+bool x2FeedbackActive()
+{
+    return player != nullptr;
+}
+
 uint32_t x2CancelFeedback()
 {
     pendingTone = nullptr;
@@ -83,7 +88,11 @@ int32_t x2ServiceFeedback(AudioOutputI2S &out)
 
         const char *request = pendingTone;
         pendingTone = nullptr;
-        if (x2AudioBusy())
+        // The buzzer mode may have changed since the key event was queued.
+        const auto mode = config.device.buzzer_mode;
+        if (x2AudioBusy() || mode == meshtastic_Config_DeviceConfig_BuzzerMode_DISABLED ||
+            mode == meshtastic_Config_DeviceConfig_BuzzerMode_NOTIFICATIONS_ONLY ||
+            mode == meshtastic_Config_DeviceConfig_BuzzerMode_DIRECT_MSG_ONLY)
             return AUDIO_THREAD_INTERVAL_MS;
 
         x2SetPlaybackPower(true);

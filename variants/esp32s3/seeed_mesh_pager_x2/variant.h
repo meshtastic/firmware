@@ -36,6 +36,7 @@ uint32_t x2TakeCodecLeadInMs();
 
 void x2SetPlaybackPower(bool on);
 bool x2AudioBusy();
+bool x2FeedbackActive();
 uint32_t x2CancelFeedback();
 struct _InputEvent;
 bool x2HandleFeedback(const _InputEvent *event);
