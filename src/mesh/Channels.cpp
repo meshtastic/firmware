@@ -406,7 +406,7 @@ meshtastic_Channel &Channels::getByIndex(ChannelIndex chIndex)
 meshtastic_Channel &Channels::getByName(const char *chName)
 {
     for (ChannelIndex i = 0; i < getNumChannels(); i++) {
-        if (strcasecmp(getGlobalId(i), chName) == 0) {
+        if (channelFile.channels[i].role != meshtastic_Channel_Role_DISABLED && strcasecmp(getGlobalId(i), chName) == 0) {
             return channelFile.channels[i];
         }
     }

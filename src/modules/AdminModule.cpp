@@ -24,6 +24,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "modules/RemoteHardwareModule.h"
 #include "modules/RoutingModule.h"
 #ifdef ARCH_NRF52
 #include "main.h"
@@ -1728,6 +1729,9 @@ void AdminModule::handleGetModuleConfig(const meshtastic_MeshPacket &req, const 
 
 void AdminModule::handleGetNodeRemoteHardwarePins(const meshtastic_MeshPacket &req)
 {
+    if (!req.decoded.want_response) {
+        return;
+    }
     meshtastic_AdminMessage r = meshtastic_AdminMessage_init_default;
     r.which_payload_variant = meshtastic_AdminMessage_get_node_remote_hardware_pins_response_tag;
     meshtastic_NodeRemoteHardwarePinsResponse &pins = r.get_node_remote_hardware_pins_response;
@@ -1737,8 +1741,8 @@ void AdminModule::handleGetNodeRemoteHardwarePins(const meshtastic_MeshPacket &r
         }
         pins.node_remote_hardware_pins[pins.node_remote_hardware_pins_count++] = devicestate.node_remote_hardware_pins[i];
     }
-    for (uint8_t i = 0; i < moduleConfig.remote_hardware.available_pins_count; i++) {
-        if (!moduleConfig.remote_hardware.available_pins[i].gpio_pin) {
+    for (uint8_t i = 0; moduleConfig.remote_hardware.enabled && i < moduleConfig.remote_hardware.available_pins_count; i++) {
+        if (!isRemoteHardwarePin(moduleConfig.remote_hardware.available_pins[i].gpio_pin)) {
             continue;
         }
         meshtastic_NodeRemoteHardwarePin nodePin = meshtastic_NodeRemoteHardwarePin_init_default;

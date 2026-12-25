@@ -67,7 +67,7 @@ uint64_t remoteHardwarePinMask(const meshtastic_ModuleConfig_RemoteHardwareConfi
     uint64_t mask = 0;
     for (pb_size_t i = 0; i < conf.available_pins_count; i++) {
         const uint8_t pin = conf.available_pins[i].gpio_pin;
-        if (pin != 0 && pin < NUM_GPIOS) {
+        if (isRemoteHardwarePin(pin)) {
             mask |= 1ULL << pin;
         }
     }
@@ -153,7 +153,6 @@ int32_t RemoteHardwareModule::runOnce()
             lastWatchMsec = millis();
 
             if (curVal != previousWatch) {
-                previousWatch = curVal;
                 LOG_INFO("Broadcast GPIOS 0x%llx changed", curVal);
 
                 // Something changed!  Tell the world with a broadcast message
@@ -164,7 +163,9 @@ int32_t RemoteHardwareModule::runOnce()
                 if (p) {
                     // Falls back to the primary channel when there is no gpio channel
                     p->channel = channels.getByName(Channels::gpioChannel).index;
-                    service->sendToMesh(p);
+                    // An unsent change stays pending for the next interval
+                    if (service->sendToMesh(p) == ERRNO_OK)
+                        previousWatch = curVal;
                 }
             }
         }

@@ -3,7 +3,13 @@
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/remote_hardware.pb.h"
 
-/// The pins the config lists, a bit for each. A row on pin 0 is an unset one, as AdminModule reads it.
+/// Whether an available_pins row names a pin: 0 is an unset row, and a pin has to fit the 64-bit mask.
+constexpr bool isRemoteHardwarePin(uint8_t pin)
+{
+    return pin != 0 && pin < 64;
+}
+
+/// The pins the config lists, a bit for each.
 uint64_t remoteHardwarePinMask(const meshtastic_ModuleConfig_RemoteHardwareConfig &conf);
 
 /**

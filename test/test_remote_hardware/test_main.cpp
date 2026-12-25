@@ -5,8 +5,8 @@
 // other pins. A watched pin's level belongs to that channel, whose members alone may read the pin. A client can only
 // offer a node's pins if the reply lists them.
 // Regressions guarded: summing the rows' bits, where four empty rows carry into pin 2 and open it; broadcasting a
-// watched pin's change on the primary channel; and a pin list request that reaches no handler, or a
-// reply with no count or no pin, which encodes as nothing.
+// watched pin's change on the primary channel or a disabled one, or losing it when the send is refused; and a pin list request
+// that reaches no handler, or a reply with no count or no pin, which encodes as nothing.
 
 #include "MeshTypes.h" // include BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -53,9 +53,10 @@ class RecordingRouter : public Router
     {
         sent.push_back(*p);
         packetPool.release(p);
-        return ERRNO_OK;
+        return result;
     }
 
+    ErrorCode result = ERRNO_OK;
     std::vector<meshtastic_MeshPacket> sent;
 };
 
@@ -79,6 +80,9 @@ struct SavedGlobals {
 SavedGlobals saved;
 RecordingRouter *testRouter = nullptr;
 MockMeshService *mockService = nullptr;
+// Freed in tearDown: a failed assertion skips destructors, and both register themselves globally.
+RemoteHardwareTestShim *remoteHardware = nullptr;
+AdminModuleTestShim *admin = nullptr;
 
 void installChannel(ChannelIndex index, meshtastic_Channel_Role role, const char *name)
 {
@@ -99,15 +103,30 @@ meshtastic_ModuleConfig_RemoteHardwareConfig listing(const std::vector<uint8_t> 
     return conf;
 }
 
-// Watches a pin nobody listed, so no pin is touched, and returns the channel the first report goes out on.
-ChannelIndex channelOfWatchReport()
+// Nobody listed the pin, so none is touched; the first poll still reports its level.
+RemoteHardwareTestShim &watchPin5()
 {
-    RemoteHardwareTestShim module;
+    remoteHardware = new RemoteHardwareTestShim();
     meshtastic_HardwareMessage watch = meshtastic_HardwareMessage_init_zero;
     watch.type = meshtastic_HardwareMessage_Type_WATCH_GPIOS;
     watch.gpio_mask = 1ULL << 5;
     const meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
-    module.handleReceivedProtobuf(request, &watch);
+    remoteHardware->handleReceivedProtobuf(request, &watch);
+    return *remoteHardware;
+}
+
+meshtastic_AdminMessage pinsRequest()
+{
+    meshtastic_AdminMessage request = meshtastic_AdminMessage_init_zero;
+    request.which_payload_variant = meshtastic_AdminMessage_get_node_remote_hardware_pins_request_tag;
+    request.get_node_remote_hardware_pins_request = true;
+    return request;
+}
+
+// The channel the first report of a watch goes out on.
+ChannelIndex channelOfWatchReport()
+{
+    RemoteHardwareTestShim &module = watchPin5();
     module.runOnce();
 
     TEST_ASSERT_EQUAL_UINT32(1, testRouter->sent.size());
@@ -148,33 +167,70 @@ void test_watchReport_withoutAGpioChannel_goesOutOnThePrimary()
     TEST_ASSERT_EQUAL_UINT8(kPrimary, channelOfWatchReport());
 }
 
-void test_pinsReply_listsTheNodesOwnPins()
+void test_watchReport_skipsADisabledGpioChannel()
 {
-    moduleConfig.remote_hardware = listing({4, 0, 33});
-    strcpy(moduleConfig.remote_hardware.available_pins[2].name, "Gate");
-    AdminModuleTestShim admin;
-    meshtastic_AdminMessage request = meshtastic_AdminMessage_init_zero;
-    request.which_payload_variant = meshtastic_AdminMessage_get_node_remote_hardware_pins_request_tag;
-    request.get_node_remote_hardware_pins_request = true;
+    installChannel(kSecondary - 1, meshtastic_Channel_Role_DISABLED, "gpio");
+    installChannel(kSecondary, meshtastic_Channel_Role_SECONDARY, "gpio");
+    TEST_ASSERT_EQUAL_UINT8(kSecondary, channelOfWatchReport());
+}
+
+void test_watchReport_thatWasNotSent_isSentNextTime()
+{
+    RemoteHardwareTestShim &module = watchPin5();
+    testRouter->result = ERRNO_NO_INTERFACES;
+    module.runOnce();
+    testRouter->result = ERRNO_OK;
+    Time::setTestMillis(2 * kPastWatchInterval);
+    module.runOnce();
+    Time::setTestMillis(3 * kPastWatchInterval);
+    module.runOnce();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, testRouter->sent.size(), "one refused, one sent, and no repeat of an unchanged pin");
+}
+
+// Decoded from the wire: a missing count or has_pin is only lost in the encoding.
+meshtastic_NodeRemoteHardwarePinsResponse askForPins()
+{
+    meshtastic_AdminMessage request = pinsRequest();
     meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
     packet.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     packet.decoded.want_response = true;
-    admin.handleReceivedProtobuf(packet, &request);
-    TEST_ASSERT_NOT_NULL(admin.reply());
+    admin->handleReceivedProtobuf(packet, &request);
+    TEST_ASSERT_NOT_NULL(admin->reply());
 
-    // Decoded from the wire: a missing count or has_pin is only lost in the encoding.
     meshtastic_AdminMessage reply = meshtastic_AdminMessage_init_zero;
-    const auto &payload = admin.reply()->decoded.payload;
+    const auto &payload = admin->reply()->decoded.payload;
     TEST_ASSERT_TRUE(pb_decode_from_bytes(payload.bytes, payload.size, &meshtastic_AdminMessage_msg, &reply));
-    admin.drainReply();
-
     TEST_ASSERT_EQUAL_INT(meshtastic_AdminMessage_get_node_remote_hardware_pins_response_tag, reply.which_payload_variant);
-    const auto &pins = reply.get_node_remote_hardware_pins_response;
+    return reply.get_node_remote_hardware_pins_response;
+}
+
+void test_pinsReply_listsTheNodesUsablePins()
+{
+    moduleConfig.remote_hardware = listing({4, 0, 64, 33});
+    strcpy(moduleConfig.remote_hardware.available_pins[3].name, "Gate");
+    const auto pins = askForPins();
     TEST_ASSERT_EQUAL_UINT32(2, pins.node_remote_hardware_pins_count);
     TEST_ASSERT_EQUAL_HEX32(kLocalNode, pins.node_remote_hardware_pins[0].node_num);
     TEST_ASSERT_EQUAL_UINT8(4, pins.node_remote_hardware_pins[0].pin.gpio_pin);
     TEST_ASSERT_EQUAL_UINT8(33, pins.node_remote_hardware_pins[1].pin.gpio_pin);
     TEST_ASSERT_EQUAL_STRING("Gate", pins.node_remote_hardware_pins[1].pin.name);
+}
+
+void test_pinsReply_whenDisabled_listsNoPins()
+{
+    moduleConfig.remote_hardware = listing({4});
+    moduleConfig.remote_hardware.enabled = false;
+    TEST_ASSERT_EQUAL_UINT32(0, askForPins().node_remote_hardware_pins_count);
+}
+
+// Building a reply can rotate the session key, and nobody would learn the new one.
+void test_pinsRequest_withoutWantResponse_buildsNoReply()
+{
+    meshtastic_AdminMessage request = pinsRequest();
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    admin->handleReceivedProtobuf(packet, &request);
+    TEST_ASSERT_NULL(admin->reply());
 }
 
 } // namespace
@@ -200,6 +256,7 @@ void setUp(void)
     service = mockService;
     testRouter = new RecordingRouter();
     router = testRouter;
+    admin = new AdminModuleTestShim();
 
     // A watch reports at most every 30 seconds, counted from 0.
     Time::setTestMillis(kPastWatchInterval);
@@ -208,6 +265,10 @@ void setUp(void)
 void tearDown(void)
 {
     Time::useRealClock();
+    delete remoteHardware;
+    remoteHardware = nullptr;
+    admin->drainReply();
+    delete admin;
     while (meshtastic_MeshPacket *queued = mockService->getForPhone())
         packetPool.release(queued);
     service = saved.service;
@@ -232,7 +293,11 @@ void setup()
     RUN_TEST(test_pinMask_pinsPastTheMask_areIgnored);
     RUN_TEST(test_watchReport_goesOutOnTheGpioChannel);
     RUN_TEST(test_watchReport_withoutAGpioChannel_goesOutOnThePrimary);
-    RUN_TEST(test_pinsReply_listsTheNodesOwnPins);
+    RUN_TEST(test_watchReport_skipsADisabledGpioChannel);
+    RUN_TEST(test_watchReport_thatWasNotSent_isSentNextTime);
+    RUN_TEST(test_pinsReply_listsTheNodesUsablePins);
+    RUN_TEST(test_pinsReply_whenDisabled_listsNoPins);
+    RUN_TEST(test_pinsRequest_withoutWantResponse_buildsNoReply);
     exit(UNITY_END());
 }
 
