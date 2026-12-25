@@ -5,7 +5,7 @@
 // other pins. A watched pin's level belongs to that channel, whose members alone may read the pin. A client can only
 // offer a node's pins if the reply lists them.
 // Regressions guarded: summing the rows' bits, where four empty rows carry into pin 2 and open it; broadcasting a
-// watched pin's change on the primary channel or a disabled one, or losing it when the send is refused; and a pin list request
+// watched pin's change on the primary channel, or losing it when the send is refused; and a pin list request
 // that reaches no handler, or a reply with no count or no pin, which encodes as nothing.
 
 #include "MeshTypes.h" // include BEFORE TestUtil.h
@@ -29,7 +29,7 @@ namespace
 
 constexpr NodeNum kLocalNode = 0x11111111;
 constexpr ChannelIndex kPrimary = 0;
-constexpr ChannelIndex kSecondary = 2; // not 1, so an index is not mistaken for a flag
+constexpr ChannelIndex kGpio = 2; // not 1, so an index is not mistaken for a flag
 constexpr uint32_t kPastWatchInterval = 60 * 1000;
 
 class StubRadioInterface : public RadioInterface
@@ -104,13 +104,14 @@ meshtastic_ModuleConfig_RemoteHardwareConfig listing(const std::vector<uint8_t> 
 }
 
 // Nobody listed the pin, so none is touched; the first poll still reports its level.
-RemoteHardwareTestShim &watchPin5()
+RemoteHardwareTestShim &watchPin5(ChannelIndex channel)
 {
     remoteHardware = new RemoteHardwareTestShim();
     meshtastic_HardwareMessage watch = meshtastic_HardwareMessage_init_zero;
     watch.type = meshtastic_HardwareMessage_Type_WATCH_GPIOS;
     watch.gpio_mask = 1ULL << 5;
-    const meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
+    meshtastic_MeshPacket request = meshtastic_MeshPacket_init_zero;
+    request.channel = channel;
     remoteHardware->handleReceivedProtobuf(request, &watch);
     return *remoteHardware;
 }
@@ -121,17 +122,6 @@ meshtastic_AdminMessage pinsRequest()
     request.which_payload_variant = meshtastic_AdminMessage_get_node_remote_hardware_pins_request_tag;
     request.get_node_remote_hardware_pins_request = true;
     return request;
-}
-
-// The channel the first report of a watch goes out on.
-ChannelIndex channelOfWatchReport()
-{
-    RemoteHardwareTestShim &module = watchPin5();
-    module.runOnce();
-
-    TEST_ASSERT_EQUAL_UINT32(1, testRouter->sent.size());
-    TEST_ASSERT_EQUAL_INT(meshtastic_PortNum_REMOTE_HARDWARE_APP, testRouter->sent[0].decoded.portnum);
-    return testRouter->sent[0].channel;
 }
 
 void test_pinMask_listedPins()
@@ -155,28 +145,17 @@ void test_pinMask_pinsPastTheMask_areIgnored()
     TEST_ASSERT_EQUAL_HEX64(1ULL << 63, remoteHardwarePinMask(listing({63, 64, 68})));
 }
 
-void test_watchReport_goesOutOnTheGpioChannel()
+void test_watchReport_goesOutOnTheChannelItWasAskedForOn()
 {
-    installChannel(kSecondary, meshtastic_Channel_Role_SECONDARY, "gpio");
-    TEST_ASSERT_EQUAL_UINT8(kSecondary, channelOfWatchReport());
-}
-
-void test_watchReport_withoutAGpioChannel_goesOutOnThePrimary()
-{
-    installChannel(kSecondary, meshtastic_Channel_Role_SECONDARY, "team");
-    TEST_ASSERT_EQUAL_UINT8(kPrimary, channelOfWatchReport());
-}
-
-void test_watchReport_skipsADisabledGpioChannel()
-{
-    installChannel(kSecondary - 1, meshtastic_Channel_Role_DISABLED, "gpio");
-    installChannel(kSecondary, meshtastic_Channel_Role_SECONDARY, "gpio");
-    TEST_ASSERT_EQUAL_UINT8(kSecondary, channelOfWatchReport());
+    watchPin5(kGpio).runOnce();
+    TEST_ASSERT_EQUAL_UINT32(1, testRouter->sent.size());
+    TEST_ASSERT_EQUAL_INT(meshtastic_PortNum_REMOTE_HARDWARE_APP, testRouter->sent[0].decoded.portnum);
+    TEST_ASSERT_EQUAL_UINT8(kGpio, testRouter->sent[0].channel);
 }
 
 void test_watchReport_thatWasNotSent_isSentNextTime()
 {
-    RemoteHardwareTestShim &module = watchPin5();
+    RemoteHardwareTestShim &module = watchPin5(kGpio);
     testRouter->result = ERRNO_NO_INTERFACES;
     module.runOnce();
     testRouter->result = ERRNO_OK;
@@ -248,8 +227,9 @@ void setUp(void)
     devicestate.node_remote_hardware_pins_count = 0;
 
     memset(&channelFile, 0, sizeof(channelFile));
-    channelFile.channels_count = kSecondary + 1;
+    channelFile.channels_count = kGpio + 1;
     installChannel(kPrimary, meshtastic_Channel_Role_PRIMARY, "primary");
+    installChannel(kGpio, meshtastic_Channel_Role_SECONDARY, "gpio");
     channels.onConfigChanged();
 
     mockService = new MockMeshService();
@@ -291,9 +271,7 @@ void setup()
     RUN_TEST(test_pinMask_unsetRows_openNoPin);
     RUN_TEST(test_pinMask_repeatedPin_doesNotOpenTheNext);
     RUN_TEST(test_pinMask_pinsPastTheMask_areIgnored);
-    RUN_TEST(test_watchReport_goesOutOnTheGpioChannel);
-    RUN_TEST(test_watchReport_withoutAGpioChannel_goesOutOnThePrimary);
-    RUN_TEST(test_watchReport_skipsADisabledGpioChannel);
+    RUN_TEST(test_watchReport_goesOutOnTheChannelItWasAskedForOn);
     RUN_TEST(test_watchReport_thatWasNotSent_isSentNextTime);
     RUN_TEST(test_pinsReply_listsTheNodesUsablePins);
     RUN_TEST(test_pinsReply_whenDisabled_listsNoPins);

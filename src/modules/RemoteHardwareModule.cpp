@@ -122,6 +122,7 @@ bool RemoteHardwareModule::handleReceivedProtobuf(const meshtastic_MeshPacket &r
 
         case meshtastic_HardwareMessage_Type_WATCH_GPIOS: {
             watchGpios = p.gpio_mask;
+            watchChannel = req.channel;
             lastWatchMsec = 0; // Force a new publish soon
             previousWatch =
                 ~watchGpios;   // generate a 'previous' value which is guaranteed to not match (to force an initial publish)
@@ -161,8 +162,7 @@ int32_t RemoteHardwareModule::runOnce()
                 r.gpio_value = curVal;
                 meshtastic_MeshPacket *p = allocDataProtobuf(r);
                 if (p) {
-                    // Falls back to the primary channel when there is no gpio channel
-                    p->channel = channels.getByName(Channels::gpioChannel).index;
+                    p->channel = watchChannel;
                     // An unsent change stays pending for the next interval
                     if (service->sendToMesh(p) == ERRNO_OK)
                         previousWatch = curVal;

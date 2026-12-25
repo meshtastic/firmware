@@ -20,6 +20,9 @@ class RemoteHardwareModule : public ProtobufModule<meshtastic_HardwareMessage>, 
     /// The current set of GPIOs we've been asked to watch for changes
     uint64_t watchGpios = 0;
 
+    /// The channel the watch was asked for on, where its reports go
+    ChannelIndex watchChannel = 0;
+
     /// The previously read value of watched pins
     uint64_t previousWatch = 0;
 

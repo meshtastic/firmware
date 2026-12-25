@@ -468,11 +468,13 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         handleGetDeviceMetadata(mp);
         break;
     }
+#ifndef ARCH_STM32WL // never has the module, and has no flash to spare
     case meshtastic_AdminMessage_get_node_remote_hardware_pins_request_tag: {
         LOG_DEBUG("Client got remote hardware pins");
         handleGetNodeRemoteHardwarePins(mp);
         break;
     }
+#endif
     case meshtastic_AdminMessage_factory_reset_config_tag: {
         LOG_INFO("Initiate factory config reset");
         // Keep BLE active while reset cleanup performs nRF flash operations.
