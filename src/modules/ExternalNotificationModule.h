@@ -97,6 +97,8 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
 #if !MESHTASTIC_EXCLUDE_RTTTL
     void handleGetRingtone(const meshtastic_MeshPacket &req, meshtastic_AdminMessage *response);
     void handleSetRingtone(const char *from_msg);
+    /// Play the ringtone for this many seconds, repeating it as needed. 0 stops playback.
+    void handlePlayRingtone(uint32_t seconds);
 #endif
 
   protected:
@@ -114,8 +116,16 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     void triggerBuzzerOutput();
     void triggerVibraOutput();
     void armNagCycle();
+    /// Silence the ringtone on every backend, leaving alone any output an active alert is driving.
+    void stopRingtone();
 
     bool isNagging = false;
+
+    /// A client asked for the ringtone. Kept out of buzzerShouldAlert so an incoming text does not nag.
+    /// The other two are read only while this is set.
+    bool ringtoneRequested = false;
+    uint32_t ringtoneStartedAt = 0;
+    uint32_t ringtoneDurationMs = 0;
 
     bool isSilenced = false;
     bool buzzerShouldAlert = false;
