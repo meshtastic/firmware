@@ -1832,7 +1832,7 @@ void test_send_extends_other_pending_deadlines_by_selected_path_airtime(void)
     channels.onConfigChanged();
     TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
     uint8_t masks[MAX_NUM_CHANNELS] = {};
-    masks[0] = 3; // shared channel on intended and receive-placed side path
+    masks[0] = 3; // shared channel on lead and receive-placed side path
     channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
     PathRef home = radioPathService.refFor(0), side = radioPathService.refFor(1);
     TEST_ASSERT_TRUE(home.valid() && side.valid());

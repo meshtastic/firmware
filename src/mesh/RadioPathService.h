@@ -11,7 +11,7 @@
 
 constexpr uint8_t RADIO_PATH_CHANNEL_INVALID = 0xff;
 
-enum class RadioPathRebuildMode : uint8_t { Full = 0, IntendedOnly = 1 };
+enum class RadioPathRebuildMode : uint8_t { Full = 0, LeadOnly = 1 };
 
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
 /// Whole feature off: single-path stub; calls fold away so no sidecar/hook/listen-set code is emitted.
@@ -30,11 +30,11 @@ class RadioPathService
     bool isLive(PathRef ref) const { return ref.valid(); }
     bool singlePath() const { return true; }
     void noteReceivePlacedPaths(const PathRef *, uint8_t) {}
-    uint8_t leadChannelForPath(PathRef) const { return channels.getPrimaryIndex(); }
-    uint8_t intendedLeadChannel() const { return channels.getPrimaryIndex(); }
-    PathRef intendedPath() const { return PathRef{1, 0}; }
+    uint8_t ownChannelForPath(PathRef) const { return channels.getPrimaryIndex(); }
+    uint8_t leadPathChannel() const { return channels.getPrimaryIndex(); }
+    PathRef leadPath() const { return PathRef{1, 0}; }
     float activeDutyCycleLimit() const { return 100.0f; }
-    RadioPathRole pathRole(PathRef) const { return RadioPathRole::Intended; }
+    RadioPathRole pathRole(PathRef) const { return RadioPathRole::Lead; }
     bool pathReceives(PathRef) const { return true; }
     uint32_t txPacketTimeMsec(RadioInterface &, const meshtastic_MeshPacket &) const { return 0; }
     uint8_t copyPublishedPaths(RadioPath *, PathRef *, uint8_t) const { return 0; }
@@ -103,8 +103,8 @@ class RadioPathService : public RadioPathHook
     /// True while the published table is the client's.
     bool clientPathsApply() const;
     bool pathTransmitOnly(PathRef ref) const;
-    /// Copy the client's side paths behind the home path. False if there are none for it.
-    bool appendClientPaths(const RadioPath &home, RadioPath *paths, uint8_t &count) const;
+    /// Copy the client's side paths behind the lead path. False if there are none for it.
+    bool appendClientPaths(const RadioPath &lead, RadioPath *paths, uint8_t &count) const;
 
     /// True if this radio, or the transparent device used as one, listens on several SFs at once.
     bool hearsSeveralSfs() const;
@@ -119,16 +119,17 @@ class RadioPathService : public RadioPathHook
     void noteReceivePlacedPaths(const PathRef *refs, uint8_t count);
     /// True when this path was joined by a sideband channel on a non-default frequency slot.
     bool pathSidebandOffDefaultSlot(PathRef ref) const;
-    /// Automatic sideband presets with names, nearest to the intended SF first.
+    /// Automatic sideband presets with names, nearest to the lead SF first.
     uint8_t automaticSidebandPresets(AutoSidebandPreset *out, uint8_t maxCount) const;
-    uint8_t leadChannelForPath(PathRef ref) const;
-    uint8_t intendedLeadChannel() const;
-    /// Projection of the one configured intended mesh path.
-    PathRef intendedPath() const;
+    /// The channel a path sends on when nothing asks for another: the primary on the lead path.
+    uint8_t ownChannelForPath(PathRef ref) const;
+    uint8_t leadPathChannel() const;
+    /// Path 0, the settings the user configured.
+    PathRef leadPath() const;
     /// Strictest duty-cycle limit across the paths routine traffic can use: all but the beacon-only ones.
     float activeDutyCycleLimit() const;
     RadioPathRole pathRole(PathRef ref) const;
-    /// True when the path is receive-placed (intended path always receives; side paths need receivePlacedMask).
+    /// True when the path is receive-placed (lead path always receives; side paths need receivePlacedMask).
     bool pathReceives(PathRef ref) const;
     /// Snapshot published path entries and refs in id order; returns count copied.
     uint8_t copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const;
@@ -152,7 +153,7 @@ class RadioPathService : public RadioPathHook
     float txDutyCycleLimit(const RadioInterface &iface, const meshtastic_MeshPacket &p) const override;
     /// True when target-aware duty gating applies: multi-path, or a bound beacon target on one receive path.
     bool usesTargetPathDutyLimit(const meshtastic_MeshPacket &p) const;
-    /// Queue rank: intended path 0, every other path 1; no/unknown/stale path uses 1.
+    /// Queue rank: lead path 0, every other path 1; no/unknown/stale path uses 1.
     uint8_t packetPathRank(const meshtastic_MeshPacket &p) const;
     bool selectTx(meshtastic_MeshPacket &p, const TxIntent &intent) override;
     uint8_t channelForPacket(const meshtastic_MeshPacket &p) const override;
@@ -202,7 +203,7 @@ class RadioPathService : public RadioPathHook
         uint16_t refs = 0;
         bool valid = false;
         bool sidebandOffDefaultSlot = false;
-        RadioPathRole role = RadioPathRole::Intended;
+        RadioPathRole role = RadioPathRole::Lead;
     };
 
     mutable concurrency::Lock lock;
@@ -212,7 +213,7 @@ class RadioPathService : public RadioPathHook
     std::atomic<bool> singlePathCache{true};
     uint8_t pathCount = 0;
     PathRef beaconTargets[4];
-    uint8_t leadChannels[MAX_RADIO_PATHS] = {};
+    uint8_t pathChannels[MAX_RADIO_PATHS] = {};
     struct BeaconTargetSnapshot {
         bool has_preset = false;
         meshtastic_Config_LoRaConfig_ModemPreset preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;

@@ -143,8 +143,8 @@ ErrorCode TransparentRadio::send(meshtastic_MeshPacket *p)
             packetPool.release(p);
             return ERRNO_DISABLED;
         }
-        const PathRef home = radioPathService.refFor(0);
-        if (radioPathService.publishedPathCount() > 1 && !(ctx.path == home) &&
+        const PathRef lead = radioPathService.refFor(0);
+        if (radioPathService.publishedPathCount() > 1 && !(ctx.path == lead) &&
             !(paths == Paths::Placed && (pathsUsable & (1u << ctx.path.id)))) {
             LOG_WARN("Transparent radio: %s cannot place path %u for 0x%08x", link->describe().c_str(), (unsigned)ctx.path.id,
                      p->id);
@@ -914,8 +914,8 @@ void TransparentRadio::giveUpPaths(const char *why)
     LOG_WARN("Transparent radio: %s stays on one path: %s", link->describe().c_str(), why);
     paths = Paths::Unsupported;
     pathsUsable = 1;
-    const PathRef home = radioPathService.refFor(0);
-    radioPathService.noteReceivePlacedPaths(&home, 1);
+    const PathRef lead = radioPathService.refFor(0);
+    radioPathService.noteReceivePlacedPaths(&lead, 1);
 #if RADIO_PATHS_AUTO_SIDEBANDS
     if (radioPathService.hearsSeveralSfs()) { // the device before this one did
         radioPathService.noteRemoteDetectors(1);
@@ -1056,7 +1056,7 @@ void TransparentRadio::deliverReceived(const meshtastic_MeshPacket &p, uint8_t p
     printPacket("Lora RX", mp);
     RxStatus status;
     status.airtimeMs = airtimeMs;
-    status.detectorValid = pathId != RADIO_PATH_INVALID_ID; // else unknown: never attribute it to the home path
+    status.detectorValid = pathId != RADIO_PATH_INVALID_ID; // else unknown: never attribute it to the lead path
     status.detector = pathId;
     deliverToReceiver(mp, RadioPathHooks::captureRx(*this, status));
 #else
@@ -1156,8 +1156,8 @@ void TransparentRadio::serviceTxQueue()
             return;
         }
         const bool bound = lookup == PacketContextLookup::Present && (ctx.flags & PACKET_CONTEXT_BOUND) && ctx.path.valid();
-        const PathRef home = radioPathService.refFor(0);
-        const PathRef path = bound ? ctx.path : home;
+        const PathRef lead = radioPathService.refFor(0);
+        const PathRef path = bound ? ctx.path : lead;
         if (bound && !radioPathService.validatePacketContext(ctx)) {
             LOG_WARN("Transparent radio: drop 0x%08x, its path is gone or it is too late", p->id);
             txDrop++;
@@ -1166,7 +1166,7 @@ void TransparentRadio::serviceTxQueue()
                 printPacket("Sent via transparent radio", p); // counted when its result comes
             else
                 txDrop++;
-        } else if (path != home && radioPathService.publishedPathCount() > 1) {
+        } else if (path != lead && radioPathService.publishedPathCount() > 1) {
             LOG_WARN("Transparent radio: drop 0x%08x, the device is on one path", p->id);
             txDrop++;
         } else if (forward(p)) {

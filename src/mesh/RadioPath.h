@@ -11,8 +11,19 @@
  *   Listen  A detector receives on it. The LR2021 has four, a main and three side detectors, so it hears up to four SFs
  *           at once on one frequency and bandwidth. Every other radio has one.
  *   Visit   A beacon target. The radio retunes, sends, and goes back to listening. The settings hold up to four.
- * Row 0 is the intended path: the settings the user configured, and always a listen row. A target that matches an
+ * Row 0 is the lead path: the settings the user configured, and always a listen row. A target that matches an
  * existing row shares it.
+ *
+ *   Lead       The path, SF or settings the user configured: row 0. What the node starts itself goes out here unless the
+ *              channel or the peer calls for another path.
+ *   Side       Any other path or SF a detector receives on.
+ *   Sideband   A side path the node added by itself, on the lead path's frequency and bandwidth. Its role is Derived.
+ *   Target     A path a beacon is sent to. It is only received on if it also gets a detector.
+ *   Main and side detector
+ *              Semtech's names for the LR2021's hardware, which say nothing about which SF leads. The main detector takes
+ *              the lowest SF of the set when receiving, and the highest when checking several SFs with CAD.
+ *   Primary and secondary
+ *              Channels, never paths.
  *
  *   Board                Listen  Visit  Rows
  *   LR2021, Portduino         4      4     8
@@ -152,7 +163,7 @@ struct RadioPath {
 };
 
 enum class RadioPathRole : uint8_t {
-    Intended,
+    Lead,
     BeaconTarget,
     Derived,
 };
@@ -200,7 +211,7 @@ struct RadioPathResolution {
 
 // Pure resolver: no globals, logs or writes. When clamp is true, invalid fields are repaired
 // and every repair is recorded in issues; when false, the first failure leaves valid false.
-bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char *rawLeadChannelName,
+bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char *rawPrimaryChannelName,
                       const RadioPathResolveOptions &options, bool clamp, RadioPathResolution &out);
 
 bool validateRadioPathConfig(const meshtastic_Config_LoRaConfig &candidate, RadioPathIssue *issue = nullptr);
@@ -248,7 +259,7 @@ const RegionInfo *radioPathRegionSwapForPreset(meshtastic_Config_LoRaConfig_Regi
 
 uint32_t radioPathFrequencySlotCount(const meshtastic_Config_LoRaConfig &loraConfig, const RegionInfo *region);
 
-uint32_t radioPathResolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *rawLeadChannelName,
+uint32_t radioPathResolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *rawPrimaryChannelName,
                                        const RegionInfo *region = nullptr);
 
 struct RadioDiscoveryCorrection {

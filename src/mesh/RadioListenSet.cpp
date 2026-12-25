@@ -85,21 +85,21 @@ ListenSetIssue validateListenSet(const RadioPath *paths, uint8_t count, ListenSe
     if (order == ListenSetOrder::Rx) {
         for (uint8_t i = 1; i < count; i++)
             if (paths[i].spreadFactor <= paths[i - 1].spreadFactor)
-                return ListenSetIssue::WrongMainOrder;
+                return ListenSetIssue::WrongMainDetector;
     } else if (order == ListenSetOrder::Cad) {
         for (uint8_t i = 1; i < count; i++)
             if (paths[i].spreadFactor >= paths[i - 1].spreadFactor)
-                return ListenSetIssue::WrongMainOrder;
+                return ListenSetIssue::WrongMainDetector;
     }
 
     const uint8_t mainSf = order == ListenSetOrder::Unordered ? minSf : paths[0].spreadFactor;
     const uint8_t sides = count - 1;
-    if (sides > LR2021_MAX_SIDES)
+    if (sides > LR2021_MAX_SIDE_DETECTORS)
         return ListenSetIssue::TooManyDetectors;
     if (first.bandwidthKHz > 500.0f && sides > 2)
         return ListenSetIssue::BandwidthSidesLimit;
     if (mainSf >= 10 && sides > 1)
-        return ListenSetIssue::MainSpreadingFactorSidesLimit;
+        return ListenSetIssue::MainDetectorSidesLimit;
 
     const uint64_t bwHz = (uint64_t)std::ceil((double)first.bandwidthKHz * 1000.0);
     if (bwHz == 0 || factorSum * bwHz >= LR2021_DETECTION_BUDGET)
@@ -118,8 +118,8 @@ static ListenOmissionReason omissionForIssue(ListenSetIssue issue)
         return ListenOmissionReason::SpreadTooWide;
     case ListenSetIssue::BandwidthSidesLimit:
         return ListenOmissionReason::BandwidthSidesLimit;
-    case ListenSetIssue::MainSpreadingFactorSidesLimit:
-        return ListenOmissionReason::MainSpreadingFactorSidesLimit;
+    case ListenSetIssue::MainDetectorSidesLimit:
+        return ListenOmissionReason::MainDetectorSidesLimit;
     case ListenSetIssue::DetectionBudgetExceeded:
         return ListenOmissionReason::DetectionBudgetExceeded;
     case ListenSetIssue::RfMismatch:
@@ -183,8 +183,8 @@ ListenSetPlan buildListenSet(const ListenCandidate *candidates, uint8_t candidat
     uint8_t orderedCount = 0;
     const uint8_t maxOrdered = sizeof(ordered) / sizeof(ordered[0]);
 
-    // Intended paths first, then explicit requests, each in configured/request order.
-    for (auto kind : {ListenCandidateKind::Intended, ListenCandidateKind::Explicit}) {
+    // Lead paths first, then explicit requests, each in configured/request order.
+    for (auto kind : {ListenCandidateKind::Lead, ListenCandidateKind::Explicit}) {
         for (uint8_t i = 0; i < candidateCount; i++)
             if (candidates[i].kind == kind ||
                 (kind == ListenCandidateKind::Explicit && candidates[i].kind == ListenCandidateKind::Automatic)) {
@@ -211,9 +211,9 @@ ListenSetPlan buildListenSet(const ListenCandidate *candidates, uint8_t candidat
         if (options.reservedPathIds & (uint8_t)(1u << id))
             usedId[id] = true;
 
-    // Automatic sidebands derive from intended paths, faster down to SF7, then slower fill.
+    // Automatic sidebands derive from lead paths, faster down to SF7, then slower fill.
     for (uint8_t ii = 0; ii < orderedCount; ii++) {
-        if (ordered[ii].kind != ListenCandidateKind::Intended)
+        if (ordered[ii].kind != ListenCandidateKind::Lead)
             continue;
         const uint8_t parentSf = ordered[ii].path.spreadFactor;
         const bool widePolicy = isWidePolicyPath(ordered[ii].path);
@@ -268,7 +268,7 @@ ListenSetPlan buildListenSet(const ListenCandidate *candidates, uint8_t candidat
             continue;
         }
         const ListenCandidate &c = ordered[i];
-        // Selection validation always uses RX order (smallest SF on the main detector).
+        // Selection validation always uses RX order (lowest SF on the main detector).
         RadioPath tentative[LR2021_MAX_DETECTORS];
         uint8_t at = selectedCount;
         for (uint8_t j = 0; j < selectedCount; j++)

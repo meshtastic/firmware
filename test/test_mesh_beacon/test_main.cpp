@@ -1406,7 +1406,7 @@ static void test_broadcaster_explicitTarget_onHomeRadio_keepsRunningOverrideFreq
 #else
     RadioPath path;
     TEST_ASSERT_TRUE(radioPathService.resolve(mockRouter->sentContexts[0].path, path));
-    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentContexts[0].path == radioPathService.intendedPath(),
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentContexts[0].path == radioPathService.leadPath(),
                              "a target on the running radio and slot must bind path 0");
     TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.001f, 927.0f, path.frequencyMHz, "path 0 keeps the running override frequency");
 #endif
@@ -1861,7 +1861,7 @@ static void test_broadcaster_secondaryChannelOnHomeRadio_needsNoSwitch(void)
     const PacketContext &ctx = mockRouter->sentContexts[0];
     RadioPath target, home;
     TEST_ASSERT_TRUE(radioPathService.resolve(ctx.path, target));
-    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.intendedPath(), home));
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.leadPath(), home));
     TEST_ASSERT_EQUAL_UINT8(1, ctx.channelIndex);
     TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.0001f, home.frequencyMHz, target.frequencyMHz,
                                      "a secondary channel on the home radio stays on the home frequency");

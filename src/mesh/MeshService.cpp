@@ -457,7 +457,7 @@ void MeshService::handleTransparentToRadio(const meshtastic_MeshPacket &p)
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
         // Unbound, it would go out on whichever SF the main detector is on
         if (!radioPathService.singlePath())
-            radioPathService.bindPacket(a, radioPathService.intendedPath());
+            radioPathService.bindPacket(a, radioPathService.leadPath());
 #endif
         res = router->sendTransparent(a);
     } else {

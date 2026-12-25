@@ -503,7 +503,7 @@ static void configureMqttPathFixture(PathRef &target)
     paths[1].spreadFactor = 9;
     TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
     uint8_t masks[MAX_NUM_CHANNELS] = {};
-    masks[0] = 1; // "test" stays on intended path 0
+    masks[0] = 1; // "test" stays on lead path 0
     masks[1] = 2; // "MediumFast" belongs to its SF9 sideband only
     channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
     target = radioPathService.refFor(1);
@@ -519,7 +519,7 @@ void test_subscriptionsUseSidebandChannelOwnName(void)
     MQTTUnitTest::restart();
     TEST_ASSERT_TRUE_MESSAGE(pubsub->subscriptions_.count("msh/2/e/MediumFast/+"),
                              "the MediumFast sideband channel is subscribed under its own name");
-    TEST_ASSERT_TRUE_MESSAGE(pubsub->subscriptions_.count("msh/2/e/test/+"), "the intended channel keeps its own topic");
+    TEST_ASSERT_TRUE_MESSAGE(pubsub->subscriptions_.count("msh/2/e/test/+"), "the lead path's channel keeps its own topic");
     TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, radioPathService.refFor(0)), "MediumFast is not a member of path 0");
 }
 
@@ -690,7 +690,7 @@ void test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath(void)
 }
 
 // Uplink uses the channel's own name and the packet's path: MediumFast publishes its topic on SF9,
-// while a path-0 channel publishes the intended channel's topic.
+// while a path-0 channel publishes the lead path's channel's topic.
 void test_uplinkUsesChannelOwnNameAndPath(void)
 {
     PathRef target;

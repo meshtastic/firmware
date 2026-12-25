@@ -3299,7 +3299,7 @@ static void test_adminDispatch_deferred_rfConfigEditWithPendingReply()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset);
     TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
     RadioPath resolved;
-    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.intendedPath(), resolved));
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.leadPath(), resolved));
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, resolved.preset);
     assertDeferredCommitFinished(radio, dispatchRouter, 1);
 }
@@ -3347,7 +3347,7 @@ static void test_adminDispatch_deferred_mqttBoundEditWithPendingReply()
 
     TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
     RadioPath resolved;
-    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.intendedPath(), resolved));
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.leadPath(), resolved));
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, resolved.preset);
     assertDeferredCommitFinished(radio, dispatchRouter, 1);
 }
@@ -3560,10 +3560,10 @@ static void test_applyCommittedRadioConfig_codingRateOnlyEditStillReconfigures()
     TEST_ASSERT_EQUAL_UINT16_MESSAGE(committedBefore, nodeDB->committedLoraSlot(),
                                      "the CR-only edit must not move the committed slot");
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
-    const PathRef intended = radioPathService.intendedPath();
+    const PathRef lead = radioPathService.leadPath();
     RadioPath resolved;
-    TEST_ASSERT_TRUE(radioPathService.resolve(intended, resolved));
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, resolved.codingRate, "the rebuilt home path must carry the stored CR8");
+    TEST_ASSERT_TRUE(radioPathService.resolve(lead, resolved));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, resolved.codingRate, "the rebuilt lead path must carry the stored CR8");
 #endif
 }
 

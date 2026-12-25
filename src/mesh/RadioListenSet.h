@@ -4,7 +4,7 @@
 #include <cstdint>
 
 constexpr uint8_t LR2021_MAX_DETECTORS = 4;
-constexpr uint8_t LR2021_MAX_SIDES = 3;
+constexpr uint8_t LR2021_MAX_SIDE_DETECTORS = 3;
 constexpr uint64_t LR2021_DETECTION_BUDGET = 32000000ULL;
 
 enum class ListenSetIssue : uint8_t {
@@ -14,7 +14,7 @@ enum class ListenSetIssue : uint8_t {
     SpreadingFactorOutOfRange,
     SpreadTooWide,
     BandwidthSidesLimit,
-    MainSpreadingFactorSidesLimit,
+    MainDetectorSidesLimit,
     DetectionBudgetExceeded,
     RfMismatch,
     BandwidthInvalid,
@@ -22,7 +22,7 @@ enum class ListenSetIssue : uint8_t {
     CrcMismatch,
     PreambleInvalid,
     SyncWordInvalid,
-    WrongMainOrder,
+    WrongMainDetector,
 };
 
 enum class ListenSetOrder : uint8_t { Unordered, Rx, Cad };
@@ -32,7 +32,7 @@ enum class ListenOmissionReason : uint8_t {
     SpreadingFactorOutOfRange,
     SpreadTooWide,
     BandwidthSidesLimit,
-    MainSpreadingFactorSidesLimit,
+    MainDetectorSidesLimit,
     DetectionBudgetExceeded,
     RfMismatch,
     HeaderMismatch,
@@ -44,7 +44,7 @@ enum class ListenOmissionReason : uint8_t {
     WideBandPolicy,
 };
 
-enum class ListenCandidateKind : uint8_t { Intended, Explicit, Automatic };
+enum class ListenCandidateKind : uint8_t { Lead, Explicit, Automatic };
 
 struct ListenCandidate {
     RadioPath path;
@@ -88,11 +88,11 @@ bool lr2021LdroRecommended(uint8_t sf, float bwKHz);
 // TX-compatible LDRO rule: symbol time >= 16 ms.
 bool lr2021AutoLdro(uint8_t sf, float bwKHz);
 
-// Pure validator for an LR2021 multi-SF set; order selects RX (smallest main) or CAD (largest main).
+// Pure validator for an LR2021 multi-SF set; order selects RX (lowest SF on the main detector) or CAD (highest).
 ListenSetIssue validateListenSet(const RadioPath *paths, uint8_t count, ListenSetOrder order = ListenSetOrder::Unordered);
 
-// Pure RX listen-set builder: priority order intended, explicit, then automatic derived sidebands;
-// sorts selected entries by SF (smallest SF is detector 0) while keeping stable logical path IDs.
+// Pure RX listen-set builder: priority order lead, explicit, then automatic derived sidebands;
+// sorts selected entries by SF (lowest SF is detector 0) while keeping stable logical path IDs.
 ListenSetPlan buildListenSet(const ListenCandidate *candidates, uint8_t candidateCount, const ListenSetBuildOptions &options);
 
 // Map the LR2021 one-hot RX detector status to its captured path; invalid or multi-bit is unattributed.

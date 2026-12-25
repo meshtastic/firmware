@@ -372,7 +372,7 @@ static void startOnOnePath()
 }
 
 /// Path 0 as this node's LoRa config has it.
-static meshtastic_TransparentPath homePath()
+static meshtastic_TransparentPath lead()
 {
     RadioPath home;
     TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(0), home));
@@ -396,8 +396,8 @@ static meshtastic_TransparentRequest setPathsRequest(uint32_t generation, uint8_
     r.which_payload_variant = meshtastic_TransparentRequest_set_paths_tag;
     r.set_paths.generation = generation;
     r.set_paths.paths_count = 2;
-    r.set_paths.paths[0] = homePath();
-    r.set_paths.paths[1] = homePath();
+    r.set_paths.paths[0] = lead();
+    r.set_paths.paths[1] = lead();
     r.set_paths.paths[1].id = SIDE_ID;
     r.set_paths.paths[1].spread_factor = sideSf;
     r.set_paths.paths[1].receive = sideReceives;

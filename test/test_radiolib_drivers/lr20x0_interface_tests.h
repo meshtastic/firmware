@@ -275,7 +275,7 @@ static void test_lr20x0_applyRegulator_keeps_a_refused_SetRegMode_to_itself()
 // Boot with a saved mesh_beacon target (MEDIUM_FAST, slot 1). Pin the whole boot-time call chain: NodeDB settings ->
 // RadioPathService rebuild -> LR2021Interface::init -> LR20x0Interface::init -> LR2021Interface::reconfigure -> buildListenSet
 // -> applySideDetectors. A saved target that shares the home RF with a faster SF makes the target
-// the main detector and the intended home path a side detector. RecordingHal advances millis, so a
+// the main detector and the lead path a side detector. RecordingHal advances millis, so a
 // wait loop here cannot spin forever; an init that refuses or misses the side detector fails below.
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
 static void test_lr20x0_interface_boots_with_saved_beacon_target()
@@ -314,8 +314,8 @@ static void test_lr20x0_interface_boots_with_saved_beacon_target()
     initRegion();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, radioPathService.publishedPathCount(), "home plus saved beacon target");
-    RadioPath homePath;
-    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(0), homePath));
+    RadioPath lead;
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(0), lead));
 
     RecordingHal &bootHal = freshHal();
     // begin() -> modSetup() sets the LR2021 status width to 16 bits before these reads, so each
@@ -329,7 +329,7 @@ static void test_lr20x0_interface_boots_with_saved_beacon_target()
     const auto *side = bootHal.last(op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG));
     TEST_ASSERT_NOT_NULL_MESSAGE(side, "boot must program the saved target's listen set");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, side->size(), "opcode plus one side detector config byte");
-    const uint8_t sideByte = (uint8_t)((homePath.spreadFactor << 4) | ((homePath.flags & RADIO_PATH_FLAG_LDRO) ? (1u << 2) : 0));
+    const uint8_t sideByte = (uint8_t)((lead.spreadFactor << 4) | ((lead.flags & RADIO_PATH_FLAG_LDRO) ? (1u << 2) : 0));
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(sideByte, (*side)[2], "home SF11 is the side detector beside target SF9 main");
     RadioPath armed[LR2021_MAX_DETECTORS];
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, iface.armedPaths(armed, LR2021_MAX_DETECTORS),
@@ -682,7 +682,7 @@ static void test_lr2021_coldBootAutoSidebandsAfterDetection()
     channels.onConfigChanged();
     initRegion();
     TEST_ASSERT_TRUE_MESSAGE(radioPathService.rebuildFromSettings(), "boot path table builds before detection");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "boot table has only the intended path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "boot table has only the lead path");
 
     bootSinglePathLr2021WithHal(hal, iface);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG)),
@@ -708,12 +708,12 @@ static void test_lr2021_coldBootAutoSidebandsAfterDetection()
     const uint8_t expectedSf[] = {8, 9, 10, 11};
     for (uint8_t i = 0; i < 4; i++)
         TEST_ASSERT_EQUAL_UINT8(expectedSf[i], armed[i].spreadFactor);
-    const char *line = "LR2021 listen set: 4 det, main SF8, sides SF9 SF10 SF11";
+    const char *line = "LR2021 listen set: lead SF11, main detector SF8, side detectors SF9 SF10 SF11";
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, countOccurrences(sink.text, line), "multi-detector listen set is logged at INFO once");
     radioType = savedType;
 }
 
-static void test_lr2021_coldBootAutoSidebandFailureFallsBackToIntendedPath()
+static void test_lr2021_coldBootAutoSidebandFailureFallsBackToLeadPath()
 {
     RecordingHal &hal = freshHal();
     auto &iface = lr20x0Interface(hal);
@@ -755,12 +755,12 @@ static void test_lr2021_coldBootAutoSidebandFailureFallsBackToIntendedPath()
     console->setDestination(&Serial);
     portduino_config.logoutputlevel = savedLogLevel;
 
-    TEST_ASSERT_TRUE_MESSAGE(prepared, "fallback leaves the radio usable on the intended path");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "fallback keeps only the intended path");
+    TEST_ASSERT_TRUE_MESSAGE(prepared, "fallback leaves the radio usable on the lead path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "fallback keeps only the lead path");
     TEST_ASSERT_TRUE_MESSAGE(radioPathService.singlePath(), "fallback goes back to single-path mode");
     RadioPath armed[LR2021_MAX_DETECTORS];
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, iface.armedPaths(armed, LR2021_MAX_DETECTORS), "one intended detector is armed");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(11, armed[0].spreadFactor, "intended LongFast SF is restored");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, iface.armedPaths(armed, LR2021_MAX_DETECTORS), "one detector is armed, for the lead path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(11, armed[0].spreadFactor, "lead LongFast SF is restored");
     TEST_ASSERT_TRUE_MESSAGE(iface.receiving(), "fallback arms receive");
     TEST_ASSERT_FALSE_MESSAGE(iface.rxOfflineNow(), "fallback leaves RX online");
     TEST_ASSERT_FALSE_MESSAGE(iface.disabledNow(), "fallback does not disable the radio");
@@ -1312,7 +1312,7 @@ static void runLr20x0InterfaceTests()
 #endif
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr2021_coldBootAutoSidebandsAfterDetection);
-    RUN_TEST(test_lr2021_coldBootAutoSidebandFailureFallsBackToIntendedPath);
+    RUN_TEST(test_lr2021_coldBootAutoSidebandFailureFallsBackToLeadPath);
     RUN_TEST(test_lr2021_regionCorrectionRebuildSkipsSecondSetup);
 #endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)

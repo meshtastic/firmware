@@ -255,7 +255,7 @@ class RadioInterface
     bool reconfigureWithPath(const RadioPath &path, const PathRef &pathRef = PathRef{});
 #endif
 
-    /** Refresh the applied path reference after a path-table rebuild left the home PHY unchanged. */
+    /** Refresh the applied path reference after a path-table rebuild left the lead path's settings unchanged. */
     bool refreshAppliedPath();
 
     /** The delay to use for retransmitting dropped packets */
@@ -493,7 +493,7 @@ std::unique_ptr<RadioInterface> initLoRa();
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
 /// True only when detection may rebuild paths and program the listen set: correction succeeded and reboot is not pending.
 bool shouldPrepareRadioPathsAfterDetection(bool correctionOk, bool pathsAlreadyRebuilt, bool rebootScheduled);
-/// Rebuild paths and program the listen set after an LR2021 detection; falls back to the intended path alone on failure.
+/// Rebuild paths and program the listen set after an LR2021 detection; falls back to the lead path alone on failure.
 bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebuilt);
 #if RADIO_PATHS_AUTO_SIDEBANDS
 /// Write fresh-start default sideband channels once after detection; returns true when channels changed.

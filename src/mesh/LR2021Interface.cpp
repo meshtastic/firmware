@@ -58,7 +58,8 @@ bool LR2021Interface::init()
         if (appliedValid)
             radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount);
 #if RADIO_DEBUG
-        LOG_INFO("LR2021 listen set: %u det, main SF%u", (unsigned)appliedCount, (unsigned)getResolvedPath().spreadFactor);
+        LOG_INFO("LR2021 listen set: %u listening, main detector SF%u", (unsigned)appliedCount,
+                 (unsigned)getResolvedPath().spreadFactor);
 #endif
         return true;
     }
@@ -91,10 +92,10 @@ int16_t LR2021Interface::applySideDetectors(const ListenSetPlan &plan, bool &sid
     }
     int16_t state = lora.standby(RADIOLIB_LR2021_STANDBY_RC);
     if (state != RADIOLIB_ERR_NONE) {
-        LOG_ERROR("LR2021 side standby failed: %s%d", radioLibErr, state);
+        LOG_ERROR("LR2021 side detector standby failed: %s%d", radioLibErr, state);
         return state;
     }
-    LR2021LoRaSideDetector_t cfg[LR2021_MAX_SIDES] = {};
+    LR2021LoRaSideDetector_t cfg[LR2021_MAX_SIDE_DETECTORS] = {};
     for (uint8_t i = 1; i < plan.count; i++) {
         const RadioPath &path = plan.entries[i].path;
         auto &det = cfg[i - 1];
@@ -105,11 +106,11 @@ int16_t LR2021Interface::applySideDetectors(const ListenSetPlan &plan, bool &sid
     }
     state = lora.setSideDetector(cfg, plan.count - 1);
     if (state != RADIOLIB_ERR_NONE) {
-        LOG_ERROR("LR2021 side program failed: %s%d", radioLibErr, state);
+        LOG_ERROR("LR2021 side detector program failed: %s%d", radioLibErr, state);
         const int16_t clearState = clearSideDetectors();
         sideConfigCleared = clearState == RADIOLIB_ERR_NONE;
         if (!sideConfigCleared)
-            LOG_ERROR("LR2021 side clear after failed program failed: %s%d", radioLibErr, clearState);
+            LOG_ERROR("LR2021 side detector clear after failed program failed: %s%d", radioLibErr, clearState);
     } else {
         sideConfigCleared = true;
     }
@@ -122,15 +123,20 @@ void LR2021Interface::logListenSet(const ListenSetPlan &plan)
         return;
     char sides[32] = {};
     size_t len = 0;
-    for (uint8_t i = 1; i < plan.count; i++) {
+    unsigned leadSf = 0; // stays 0 if the lead path could not be placed
+    for (uint8_t i = 0; i < plan.count; i++) {
+        if (plan.entries[i].pathId == 0)
+            leadSf = plan.entries[i].path.spreadFactor;
+        if (i == 0)
+            continue;
         const int n =
             snprintf(sides + len, sizeof(sides) - len, "%sSF%u", i > 1 ? " " : "", (unsigned)plan.entries[i].path.spreadFactor);
         if (n <= 0 || (size_t)n >= sizeof(sides) - len)
             break;
         len += (size_t)n;
     }
-    LOG_INFO("LR2021 listen set: %u det, main SF%u, sides %s", (unsigned)plan.count, (unsigned)plan.entries[0].path.spreadFactor,
-             sides);
+    LOG_INFO("LR2021 listen set: lead SF%u, main detector SF%u, side detectors %s", leadSf,
+             (unsigned)plan.entries[0].path.spreadFactor, sides);
 }
 
 void LR2021Interface::buildPublishedListenSet(ListenSetPlan &plan, PathRef *refs, uint8_t &publishedCount) const
@@ -152,7 +158,7 @@ void LR2021Interface::buildPublishedListenSet(ListenSetPlan &plan, PathRef *refs
 #endif
         candidates[candidateCount].path = paths[i];
         candidates[candidateCount].pathId = i;
-        candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Intended : ListenCandidateKind::Explicit;
+        candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Lead : ListenCandidateKind::Explicit;
         candidates[candidateCount].order = i;
         candidateCount++;
     }
@@ -238,7 +244,7 @@ bool LR2021Interface::reconfigure()
         if (appliedCount > 1 || desiredCount > 1) {
             int16_t clearState = standbyAndClearSideDetectors();
             if (clearState != RADIOLIB_ERR_NONE) {
-                LOG_ERROR("LR2021 side clear failed: %s%d", radioLibErr, clearState);
+                LOG_ERROR("LR2021 side detector clear failed: %s%d", radioLibErr, clearState);
                 appliedValid = false;
                 return false;
             }
@@ -269,7 +275,7 @@ bool LR2021Interface::reconfigure()
     if (count == 0) {
         int16_t clearState = standbyAndClearSideDetectors();
         if (clearState != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR2021 side clear failed: %s%d", radioLibErr, clearState);
+            LOG_ERROR("LR2021 side detector clear failed: %s%d", radioLibErr, clearState);
             clearAppliedMap();
             return false;
         }
@@ -290,14 +296,14 @@ bool LR2021Interface::reconfigure()
 
     const ListenSetEntry &main = plan.entries[0];
     if (main.pathId >= count || !refs[main.pathId].valid()) {
-        LOG_ERROR("LR2021 listen set has no main");
+        LOG_ERROR("LR2021 listen set has no main detector");
         return false;
     }
 
     if (plan.count > 1 || appliedCount > 1 || desiredCount > 1) {
         int16_t clearState = standbyAndClearSideDetectors();
         if (clearState != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR2021 side clear failed: %s%d", radioLibErr, clearState);
+            LOG_ERROR("LR2021 side detector clear failed: %s%d", radioLibErr, clearState);
             appliedValid = false;
             radioPathService.noteReceivePlacedPaths(nullptr, 0);
             return false;

@@ -465,7 +465,7 @@ static void test_reconfigureWithPath_programsTargetWithoutConfig()
     config.lora.tx_power = 17;
     const meshtastic_Config_LoRaConfig committed = config.lora;
     testRadio->reconfigure();
-    const RadioPath homePath = testRadio->getResolvedPath();
+    const RadioPath lead = testRadio->getResolvedPath();
 
     meshtastic_Config_LoRaConfig target = meshtastic_Config_LoRaConfig_init_zero;
     target.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
@@ -484,8 +484,8 @@ static void test_reconfigureWithPath_programsTargetWithoutConfig()
     TEST_ASSERT_EQUAL_INT8(10, testRadio->getPower());
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, res.path.frequencyMHz, testRadio->getResolvedPath().frequencyMHz);
 
-    TEST_ASSERT_TRUE(testRadio->reconfigureWithPathPublic(homePath));
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, homePath.frequencyMHz, testRadio->getFreq());
+    TEST_ASSERT_TRUE(testRadio->reconfigureWithPathPublic(lead));
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, lead.frequencyMHz, testRadio->getFreq());
     TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_US, testRadio->getResolvedPath().region);
 }
 

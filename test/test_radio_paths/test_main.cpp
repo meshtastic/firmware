@@ -1,13 +1,13 @@
 // Pure radio-path resolution: resolveRadioPath() and validateRadioPathConfig() in src/mesh/RadioPath.cpp,
 // plus the purity of RadioInterface::validateConfigLora().
 //
-// Why: a path is an immutable RF snapshot resolved from candidate settings and a raw lead channel name.
+// Why: a path is an immutable RF snapshot resolved from candidate settings and a raw primary channel name.
 // Why: validation must be pure so an invalid candidate cannot change global slot flags, log, or notify.
 // Regression guarded: resolveRadioPath must match the documented slot/frequency/power rules across
 // presets, custom modem settings, override frequency/offset and UNSET/regulatory-pinned regions;
 // validateConfigLora() must not mutate uses_default_frequency_slot/uses_custom_channel_name or emit
 // diagnostics, or a rejected candidate would move a healthy radio's slot flags. MeshPacketQueue
-// ordering in src/mesh/MeshPacketQueue.cpp keeps priority first, then path rank (intended path 0,
+// ordering in src/mesh/MeshPacketQueue.cpp keeps priority first, then path rank (lead path 0,
 // every other path 1), then mesh-before-local and arrival order; single path has no rank.
 // Feature-specific path-table/sidecar/listen-set cases are compiled only when those features exist;
 // feature-off builds keep the pure resolver/validation, single-path timing and queue-order tests.
@@ -825,7 +825,7 @@ void test_lr2021ListenSet_validatorRuleBoundaries()
     p[1] = listenPath(9);
     TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::None, (int)validateListenSet(p, 2, ListenSetOrder::Rx));
     std::swap(p[0], p[1]);
-    TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::WrongMainOrder, (int)validateListenSet(p, 2, ListenSetOrder::Rx));
+    TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::WrongMainDetector, (int)validateListenSet(p, 2, ListenSetOrder::Rx));
     TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::None, (int)validateListenSet(p, 2, ListenSetOrder::Cad));
 
     p[0] = listenPath(7);
@@ -847,7 +847,7 @@ void test_lr2021ListenSet_validatorRuleBoundaries()
     TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::None, (int)validateListenSet(p, 3));
     for (uint8_t i = 0; i < 3; i++)
         p[i] = listenPath(10 + i, 125.0f);
-    TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::MainSpreadingFactorSidesLimit, (int)validateListenSet(p, 3));
+    TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::MainDetectorSidesLimit, (int)validateListenSet(p, 3));
     TEST_ASSERT_EQUAL_INT((int)ListenSetIssue::None, (int)validateListenSet(p, 2));
 }
 
@@ -912,7 +912,7 @@ void test_lr2021ListenSet_builderSidebandPreference()
     options.revision = 7;
 
     ListenCandidate c;
-    c.kind = ListenCandidateKind::Intended;
+    c.kind = ListenCandidateKind::Lead;
     c.pathId = 0;
     c.order = 0;
     c.path = listenPath(9, 250.0f, 915.0f, meshtastic_Config_LoRaConfig_RegionCode_US, 16);
@@ -987,7 +987,7 @@ void test_lr2021ListenSet_sideSfsForEveryLead()
     for (float bw : {125.0f, 250.0f, 500.0f}) {
         for (const auto &expected : cases) {
             ListenCandidate c;
-            c.kind = ListenCandidateKind::Intended;
+            c.kind = ListenCandidateKind::Lead;
             c.pathId = 0;
             c.path = listenPath(expected.lead, bw);
             const ListenSetPlan plan = buildListenSet(&c, 1, options);
@@ -1015,7 +1015,7 @@ void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
     options.autoSidebands = true;
 
     ListenCandidate c;
-    c.kind = ListenCandidateKind::Intended;
+    c.kind = ListenCandidateKind::Lead;
     c.pathId = 0;
     c.order = 0;
     c.path = listenPath(7, 812.5f, 2440.0f, meshtastic_Config_LoRaConfig_RegionCode_LORA_24);
@@ -1057,11 +1057,11 @@ void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
     TEST_ASSERT_EQUAL_UINT8(2, plan.count);
     TEST_ASSERT_EQUAL_INT(1, countOmissionReason(plan, ListenOmissionReason::DetectionBudgetExceeded));
 
-    // Explicit requests fill four slots before automatic sidebands; intended keeps its id.
+    // Explicit requests fill four slots before automatic sidebands; lead keeps its id.
     ListenCandidate priorities[4];
     priorities[0] = c;
     priorities[0].path = listenPath(9, 250.0f);
-    priorities[0].kind = ListenCandidateKind::Intended;
+    priorities[0].kind = ListenCandidateKind::Lead;
     priorities[0].pathId = 0;
     priorities[0].order = 5;
     const uint8_t explicitSf[] = {7, 8, 10};
@@ -1082,7 +1082,7 @@ void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
     TEST_ASSERT_EQUAL_INT(0, countOmissionReason(plan, ListenOmissionReason::AutoSidebandsDisabled));
     TEST_ASSERT_GREATER_THAN_INT(0, countOmissionReason(plan, ListenOmissionReason::Capacity));
 
-    // Stable logical ids when an explicit path moves the intended SF to another detector.
+    // Stable logical ids when an explicit path moves the lead SF to another detector.
     ListenCandidate withSf7[2];
     withSf7[0] = priorities[0];
     withSf7[1] = priorities[0];
@@ -1091,7 +1091,7 @@ void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
     withSf7[1].order = 0;
     withSf7[1].path.spreadFactor = 7;
     plan = buildListenSet(withSf7, 2, options);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(2, findListenEntry(plan, 0), "intended SF9 is detector 2 when SF7 and SF8 are present");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(2, findListenEntry(plan, 0), "lead SF9 is detector 2 when SF7 and SF8 are present");
     TEST_ASSERT_EQUAL_INT(0, findListenEntry(plan, 7));
     TEST_ASSERT_EQUAL_INT(1, findListenEntry(plan, 1)); // derived SF8 keeps its parent+SF id
 
@@ -1100,14 +1100,14 @@ void test_lr2021ListenSet_builderWidePolicyPriorityAndStableIds()
     withSf5[1] = withSf7[1];
     withSf5[1].path.spreadFactor = 5;
     plan = buildListenSet(withSf5, 2, options);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(3, findListenEntry(plan, 0), "intended SF9 moves to detector 3 under SF5");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(3, findListenEntry(plan, 0), "lead SF9 moves to detector 3 under SF5");
     TEST_ASSERT_EQUAL_INT(0, findListenEntry(plan, 7));
     TEST_ASSERT_EQUAL_INT(2, findListenEntry(plan, 1));
 
     ListenSetBuildOptions manual = options;
     manual.autoSidebands = false;
     plan = buildListenSet(&c, 1, manual);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, plan.count, "automatic sidebands off leaves only the intended path");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, plan.count, "automatic sidebands off leaves only the lead path");
     TEST_ASSERT_GREATER_OR_EQUAL_INT(5, countOmissionReason(plan, ListenOmissionReason::AutoSidebandsDisabled));
 }
 #endif
@@ -1188,7 +1188,7 @@ static void configureSidebandFixture(SidebandFixture &f, meshtastic_Config_LoRaC
     config.lora.region = region;
     config.lora.use_preset = true;
     config.lora.modem_preset = parentPreset;
-    config.lora.coding_rate = 8; // verify derived sidebands keep the parent's intended coding rate
+    config.lora.coding_rate = 8; // verify derived sidebands keep the parent's lead coding rate
     config.lora.channel_num = channelNum;
     config.lora.override_frequency = overrideFrequency;
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
@@ -1217,7 +1217,7 @@ static void configureSidebandFixture(SidebandFixture &f, meshtastic_Config_LoRaC
     RadioPathResolution homeRes;
     TEST_ASSERT_TRUE(resolveRadioPath(config.lora, "", RadioPathResolveOptions{}, true, homeRes));
     ListenCandidate c;
-    c.kind = ListenCandidateKind::Intended;
+    c.kind = ListenCandidateKind::Lead;
     c.pathId = 0;
     c.order = 0;
     c.path = homeRes.path;
@@ -1230,7 +1230,7 @@ static void configureSidebandFixture(SidebandFixture &f, meshtastic_Config_LoRaC
     for (uint8_t e = 0; e < plan.count && f.count < MAX_RADIO_PATHS; e++) {
         const ListenSetEntry &entry = plan.entries[e];
         if (entry.pathId < 1)
-            continue; // path 0 is the intended path
+            continue; // path 0 is the lead path
         f.paths[f.count++] = entry.path;
     }
     TEST_ASSERT_TRUE_MESSAGE(f.count > 1, "fixture needs automatic sidebands");
@@ -1328,7 +1328,7 @@ void test_sidebandEU868_movesMediumFastChannelToSf9Only(void)
     TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, f.refs[0]), "MediumFast channel is not on path 0");
     TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, f.refs[sidebandIdForSf(f, 8)]), "one channel belongs to one SF only");
     TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, f.refs[sidebandIdForSf(f, 10)]), "one channel belongs to one SF only");
-    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(0, f.refs[0]), "blank primary stays on the intended path");
+    TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(0, f.refs[0]), "blank primary stays on the lead path");
     TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(0, f.refs[sf9]), "blank channel does not inherit a sideband");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)(1u << sf9), channels.pathMaskFor(1),
                                     "MediumFast channel mask is the sideband bit only");
@@ -1849,7 +1849,7 @@ void test_origin_dmOnReceivePlacedBeaconTarget(void)
     nodeDB->noteRfEvidence(peer, target, 0, true);
 
     // Channel 0 shared by path 0 and a receive-placed SF9 target. A DM to a peer
-    // heard directly there goes out on that target, with the intended path as its compatible fallback.
+    // heard directly there goes out on that target, with the lead path as its compatible fallback.
     meshtastic_MeshPacket *dm = makeLocalDm(peer, 0x71600001, true);
     TxIntent intent;
     intent.localOrigin = true;
@@ -1857,7 +1857,7 @@ void test_origin_dmOnReceivePlacedBeaconTarget(void)
     PacketContext ctx;
     TEST_ASSERT_TRUE(packetPool.readPacketContext(dm, ctx));
     TEST_ASSERT_TRUE_MESSAGE(ctx.path == target, "DM must go out on the receive-placed beacon target");
-    TEST_ASSERT_TRUE_MESSAGE(ctx.fallbackPath == radioPathService.intendedPath(), "shared channel gives an intended fallback");
+    TEST_ASSERT_TRUE_MESSAGE(ctx.fallbackPath == radioPathService.leadPath(), "shared channel gives a lead fallback");
     TEST_ASSERT_EQUAL_UINT8(0, ctx.channelIndex);
     packetPool.release(dm);
 }
@@ -1878,12 +1878,12 @@ void test_origin_txOnlyBeaconTargetNeverChosen(void)
     TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*dm, intent));
     PacketContext ctx;
     TEST_ASSERT_TRUE(packetPool.readPacketContext(dm, ctx));
-    TEST_ASSERT_TRUE_MESSAGE(ctx.path == radioPathService.intendedPath(),
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == radioPathService.leadPath(),
                              "a TX-only beacon target is never chosen even with direct evidence");
     packetPool.release(dm);
 }
 
-void test_origin_unprovenTargetWithoutWantAckFallsBackToIntended(void)
+void test_origin_unprovenTargetWithoutWantAckFallsBackToLead(void)
 {
     PathRef target, unused;
     configureBeaconTargetOriginFixture(false, target, unused);
@@ -1898,7 +1898,7 @@ void test_origin_unprovenTargetWithoutWantAckFallsBackToIntended(void)
     TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*dm, intent));
     PacketContext ctx;
     TEST_ASSERT_TRUE(packetPool.readPacketContext(dm, ctx));
-    TEST_ASSERT_TRUE_MESSAGE(ctx.path == radioPathService.intendedPath(),
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == radioPathService.leadPath(),
                              "unproven side evidence without want_ack must not probe the target");
     packetPool.release(dm);
 }
@@ -1919,15 +1919,15 @@ void test_origin_targetProbeFallbackAndSuppression(void)
     PacketContext ctx;
     TEST_ASSERT_TRUE(packetPool.readPacketContext(probe, ctx));
     TEST_ASSERT_TRUE(ctx.path == target);
-    TEST_ASSERT_TRUE(ctx.fallbackPath == radioPathService.intendedPath());
+    TEST_ASSERT_TRUE(ctx.fallbackPath == radioPathService.leadPath());
     packetPool.release(probe);
 
     nodeDB->notePathFailure(peer, target, Time::getMillis() + 60000);
     meshtastic_MeshPacket *suppressed = makeLocalDm(peer, 0x71600005, true);
     TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*suppressed, intent));
     TEST_ASSERT_TRUE(packetPool.readPacketContext(suppressed, ctx));
-    TEST_ASSERT_TRUE_MESSAGE(ctx.path == radioPathService.intendedPath(),
-                             "a suppressed target is skipped in favour of the intended path");
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == radioPathService.leadPath(),
+                             "a suppressed target is skipped in favour of the lead path");
     packetPool.release(suppressed);
 }
 
@@ -1949,7 +1949,7 @@ void test_origin_pkiDmHeardOnlyOnTargetStaysThereNoFallback(void)
     PacketContext ctx;
     TEST_ASSERT_TRUE(packetPool.readPacketContext(dm, ctx));
     TEST_ASSERT_TRUE_MESSAGE(ctx.path == target, "PKI DM heard only on target goes out there");
-    TEST_ASSERT_FALSE_MESSAGE(ctx.fallbackPath.valid(), "no intended evidence means no intended fallback");
+    TEST_ASSERT_FALSE_MESSAGE(ctx.fallbackPath.valid(), "no lead evidence means no lead fallback");
     TEST_ASSERT_EQUAL_UINT8(0, dm->channel);
     packetPool.release(dm);
 }
@@ -1964,7 +1964,7 @@ void test_sidebandEU868_primaryChannelNeverLeavesPath0(void)
     TEST_ASSERT_TRUE_MESSAGE(channels.channelOnPath(0, f.refs[0]), "primary channel must stay on path 0");
     TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(0, f.refs[sf9]), "primary channel must never move to a sideband");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1u, channels.pathMaskFor(0), "primary channel keeps path-0-only mask");
-    TEST_ASSERT_TRUE_MESSAGE(radioPathService.channelForPath(f.refs[0], 0) == 0, "path 0 still has its lead channel");
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.channelForPath(f.refs[0], 0) == 0, "path 0 still has its own channel");
     RadioPath side;
     TEST_ASSERT_TRUE(radioPathService.resolve(f.refs[sf9], side));
 }
@@ -2062,10 +2062,10 @@ void test_sidebandWithNoChannel_doesNotDecodeAndRelaysOpaque(void)
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, f.paths[sf9].frequencyMHz, radio.getResolvedPath().frequencyMHz);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(9, radio.getResolvedPath().spreadFactor, "relay transmits on SF9");
     RadioPathHooks::finishTx(radio, *relay, TxOutcome::Dropped);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(11, radio.getResolvedPath().spreadFactor, "finishTx restores intended SF11");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(11, radio.getResolvedPath().spreadFactor, "finishTx restores lead SF11");
 }
 
-void test_sidebandEU868_sendsOnChannelSfAndChannel0StaysIntended(void)
+void test_sidebandEU868_sendsOnChannelSfAndChannel0StaysLead(void)
 {
     SidebandFixture f;
     configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_EU_868,
@@ -2117,7 +2117,7 @@ void test_sidebandEU868_sendsOnChannelSfAndChannel0StaysIntended(void)
     homeIntent.channel = 0;
     TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*home, homeIntent));
     TEST_ASSERT_TRUE(packetPool.readPacketContext(home, ctx));
-    TEST_ASSERT_TRUE_MESSAGE(ctx.path == f.refs[0], "own default channel-0 broadcast stays on intended path");
+    TEST_ASSERT_TRUE_MESSAGE(ctx.path == f.refs[0], "own default channel-0 broadcast stays on lead path");
     TEST_ASSERT_EQUAL_UINT8(0, ctx.channelIndex);
     TEST_ASSERT_TRUE(RadioPathHooks::prepareTx(radio, *home));
     TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio.targetReconfigures, "channel 0 needs no sideband retune");
@@ -2177,10 +2177,10 @@ void test_sidebandDecodedRelayAndReplyStayOnArrivalPath(void)
     packetPool.release(reply);
 }
 
-/* A private channel is heard on every SF we listen on, but what we start ourselves leaves on the intended SF.
+/* A private channel is heard on every SF we listen on, but what we start ourselves leaves on the lead SF.
  * Answers go back where the request came from.
  * The secondary here is the sideband's own public channel: nothing private may be answered or relayed on it. */
-void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended(void)
+void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnLead(void)
 {
     SidebandFixture f;
     configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_EU_868,
@@ -2274,7 +2274,7 @@ void test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended(void)
     TEST_ASSERT_EQUAL_INT16(-1, channels.receiveHashForPath(0, f.refs[sf9]));
 }
 
-void test_sidebandNoChannelPkiDmWithoutIntendedEvidenceDoesNotRetryIntended(void)
+void test_sidebandNoChannelPkiDmWithoutLeadEvidenceDoesNotRetryLead(void)
 {
     SidebandFixture f;
     configureSidebandFixture(f, meshtastic_Config_LoRaConfig_RegionCode_EU_868,
@@ -2310,20 +2310,20 @@ void test_sidebandNoChannelPkiDmWithoutIntendedEvidenceDoesNotRetryIntended(void
     PacketContext ctx;
     TEST_ASSERT_TRUE(packetPool.readPacketContext(dm, ctx));
     TEST_ASSERT_TRUE_MESSAGE(ctx.path == f.refs[sf9], "PKI DM selects the peer's heard sideband");
-    TEST_ASSERT_FALSE_MESSAGE(ctx.fallbackPath.valid(), "no intended-path evidence means no retry on the intended path");
+    TEST_ASSERT_FALSE_MESSAGE(ctx.fallbackPath.valid(), "no lead-path evidence means no retry on the lead path");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(RADIO_PATH_CHANNEL_INVALID, ctx.channelIndex,
                                     "sideband PKI DM must not fall back to channel 0");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, dm->channel, "PKI keeps its wire channel 0");
     packetPool.release(dm);
 
-    // Once the peer is also heard on the intended path, the sideband probe may fall back there.
+    // Once the peer is also heard on the lead path, the sideband probe may fall back there.
     nodeDB->noteRfEvidence(peer, f.refs[0], 0, true);
     nodeDB->noteRfEvidence(peer, f.refs[sf9], RADIO_PATH_CHANNEL_INVALID, true); // keep sideband as last heard
     dm = makePkiDm(0x71580008);
     TEST_ASSERT_TRUE(RadioPathHooks::selectTx(*dm, intent));
     TEST_ASSERT_TRUE(packetPool.readPacketContext(dm, ctx));
     TEST_ASSERT_TRUE(ctx.path == f.refs[sf9]);
-    TEST_ASSERT_TRUE_MESSAGE(ctx.fallbackPath == f.refs[0], "with intended-path evidence, a sideband timeout may retry there");
+    TEST_ASSERT_TRUE_MESSAGE(ctx.fallbackPath == f.refs[0], "with lead-path evidence, a sideband timeout may retry there");
     packetPool.release(dm);
 }
 #endif
@@ -2344,7 +2344,7 @@ void test_channels_pathMasksAndBlankNameHashCache()
     TEST_ASSERT_EQUAL_UINT8(1, channels.pathMaskFor(0));
     TEST_ASSERT_EQUAL_UINT8(3, channels.pathMaskFor(1));
     TEST_ASSERT_EQUAL_UINT8(1, channels.pathMaskFor(2));
-    TEST_ASSERT_EQUAL_UINT8(channels.getPrimaryIndex(), radioPathService.intendedLeadChannel());
+    TEST_ASSERT_EQUAL_UINT8(channels.getPrimaryIndex(), radioPathService.leadPathChannel());
     TEST_ASSERT_TRUE(channels.channelOnPath(2, home));
     TEST_ASSERT_TRUE(channels.channelOnPath(1, home));
     TEST_ASSERT_TRUE(channels.channelOnPath(1, target));
@@ -2490,7 +2490,8 @@ void test_rebuild_dedupsBeaconPhyAcrossChannelsAndHome()
     bt.has_frequency_slot = false;
     channels.onConfigChanged();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(), "target matching the home PHY reuses path 0");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.publishedPathCount(),
+                                    "target matching the lead path's settings reuses path 0");
     TEST_ASSERT_TRUE(radioPathService.beaconPathForTarget(0) == radioPathService.refFor(0));
     TEST_ASSERT_TRUE(channels.channelOnPath(1, radioPathService.refFor(0)));
 }
@@ -2643,7 +2644,7 @@ void test_effectiveChannel_boundPacketKeepsItsChannel()
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, bound, "once bound, channel 0 is channel 0");
 }
 
-void test_sendLocal_packetFromThirdNodeKeepsChannelAndIntendedPath()
+void test_sendLocal_packetFromThirdNodeKeepsChannelAndLeadPath()
 {
     radioPathService.reset();
     moduleConfig = meshtastic_LocalModuleConfig_init_zero;
@@ -2729,7 +2730,7 @@ void test_sendLocal_packetFromThirdNodeKeepsChannelAndIntendedPath()
 
     TEST_ASSERT_EQUAL_UINT32(1, capture.sentPackets.size());
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, capture.sentPackets[0].channel, "a packet from another node keeps channel 0");
-    TEST_ASSERT_TRUE_MESSAGE(capture.sentPaths[0] == home, "it stays on the intended path, not the peer's side path");
+    TEST_ASSERT_TRUE_MESSAGE(capture.sentPaths[0] == home, "it stays on the lead path, not the peer's side path");
     TEST_ASSERT_EQUAL_UINT8(0, capture.sentChannels[0]);
 }
 
@@ -2781,7 +2782,7 @@ void test_single_path_beacon_target_keeps_beacon_hook_owner()
     const RadioPath home = radio.getResolvedPath();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, radioPathService.publishedPathCount(), "home plus TX-only beacon target");
-    TEST_ASSERT_TRUE_MESSAGE(radioPathService.singlePath(), "one intended path plus TX-only beacon stays single-path");
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.singlePath(), "one lead path plus TX-only beacon stays single-path");
     const PathRef beaconRef = radioPathService.beaconPathForTarget(0);
     TEST_ASSERT_TRUE(beaconRef.valid());
     TEST_ASSERT_EQUAL_INT((int)RadioPathRole::BeaconTarget, (int)radioPathService.pathRole(beaconRef));
@@ -2828,7 +2829,7 @@ void test_single_path_beacon_target_keeps_beacon_hook_owner()
     Time::useRealClock();
 }
 
-// A stored coding_rate higher than the preset CR stays on the resolved home path and survives the
+// A stored coding_rate higher than the preset CR stays on the resolved lead path and survives the
 // beacon-target switch and restore: applyPathSnapshot() must put cr back to the stored CR, not the
 // preset's CR.
 void test_beaconTargetRestoreKeepsCustomCodingRateUnderPreset()
@@ -2849,7 +2850,7 @@ void test_beaconTargetRestoreKeepsCustomCodingRateUnderPreset()
     const RadioPath home = radio.getResolvedPath();
     TEST_ASSERT_EQUAL_INT((int)meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, (int)home.preset);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, home.codingRate, "stored CR8 must override LONG_FAST preset CR5");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, radio.getCr(), "applyPathSnapshot must load the home path's CR8 into cr");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, radio.getCr(), "applyPathSnapshot must load the lead path's CR8 into cr");
 
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     const PathRef beaconRef = radioPathService.beaconPathForTarget(0);
@@ -2880,7 +2881,7 @@ void test_beaconTargetRestoreKeepsCustomCodingRateUnderPreset()
     TEST_ASSERT_EQUAL_INT((int)meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, (int)radio.getResolvedPath().preset);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, home.frequencyMHz, radio.getResolvedPath().frequencyMHz);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, radio.getResolvedPath().codingRate,
-                                    "restore must reapply the stored CR8 on the home path");
+                                    "restore must reapply the stored CR8 on the lead path");
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, radio.getCr(), "restore's applyPathSnapshot must restore cr to CR8");
     TEST_ASSERT_FALSE(radioPathService.isPinned());
     Time::useRealClock();
@@ -3025,7 +3026,7 @@ void test_ownerTx_targetSwitchesAndCadBusyRestoreOrder()
     TEST_ASSERT_EQUAL_INT(1, radio.targetReconfigures);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, target.frequencyMHz, radio.getResolvedPath().frequencyMHz);
 
-    // CAD busy defers the packet: the home path is restored but ownership stays with the queue.
+    // CAD busy defers the packet: the lead path is restored but ownership stays with the queue.
     RadioPathHooks::finishTx(radio, *p, TxOutcome::Deferred);
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, home.frequencyMHz, radio.getResolvedPath().frequencyMHz);
     TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_US, radio.getResolvedPath().region);
@@ -3211,7 +3212,7 @@ void test_txDelays_useBoundPathSlots()
     packetPool.release(unbound);
 }
 
-void test_retransmissionFallback_usesIntendedPathOnMultiPath()
+void test_retransmissionFallback_usesLeadPathOnMultiPath()
 {
     configureOwnerChannelFixture();
     OwnerTestRadio radio;
@@ -3220,18 +3221,16 @@ void test_retransmissionFallback_usesIntendedPathOnMultiPath()
     configureTxTimingPaths(radio, paths, refs);
     radio.packetTimeMs = 1000;
 
-    meshtastic_MeshPacket *intended = makeTimingPacket(0x71000201, &refs[0], true);
+    meshtastic_MeshPacket *lead = makeTimingPacket(0x71000201, &refs[0], true);
     meshtastic_MeshPacket *unbound = makeTimingPacket(0x71000202);
-    const uint32_t retransIntended = radio.getRetransmissionMsec(intended);
+    const uint32_t retransLead = radio.getRetransmissionMsec(lead);
     const uint32_t retransUnbound = radio.getRetransmissionMsec(unbound);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(retransIntended, retransUnbound,
-                                     "a multi-path fallback uses the intended path's airtime and slot");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(retransLead, retransUnbound, "a multi-path fallback uses the lead path's airtime and slot");
     const uint32_t airtime = radioPathTimeOnAirMsec(paths[0], 32 + sizeof(PacketHeader));
     const uint32_t expected = 2 * airtime + 56 * 44 + 4500;
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected, retransUnbound,
-                                     "fallback timing matches intended path 0, not the SF7 main detector");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected, retransUnbound, "fallback timing matches lead path 0, not the SF7 main detector");
 
-    packetPool.release(intended);
+    packetPool.release(lead);
     packetPool.release(unbound);
 }
 
@@ -3335,7 +3334,7 @@ static meshtastic_MeshPacket *makeRankPacket(PacketId id, const PathRef *ref, me
     return p;
 }
 
-// The tie rule: equal priority orders by path rank (intended path 0 first, other paths 1), then
+// The tie rule: equal priority orders by path rank (lead path 0 first, other paths 1), then
 // mesh-before-local and arrival order. A lead local text must go ahead of a waiting side
 // relay of the same priority; higher priority still wins; side-side and single-path order ignore rank.
 static void test_queue_leadLocalTextPrecedesSideRelayOnEqualPriority()
@@ -3415,15 +3414,15 @@ static void test_queue_pathRank_noUnknownStaleAndCachedWhileQueued()
 {
     PathRef refs[3];
     configureRankPaths(refs);
-    meshtastic_MeshPacket *intended = makeRankPacket(0x71002301, &refs[0], meshtastic_MeshPacket_Priority_HIGH, true);
+    meshtastic_MeshPacket *lead = makeRankPacket(0x71002301, &refs[0], meshtastic_MeshPacket_Priority_HIGH, true);
     meshtastic_MeshPacket *side = makeRankPacket(0x71002302, &refs[1], meshtastic_MeshPacket_Priority_HIGH, true);
     meshtastic_MeshPacket *unbound = makeTimingPacket(0x71002303, nullptr, false);
     unbound->from = nodeDB->getNodeNum();
-    TEST_ASSERT_EQUAL_UINT8(0, radioPathService.packetPathRank(*intended));
+    TEST_ASSERT_EQUAL_UINT8(0, radioPathService.packetPathRank(*lead));
     TEST_ASSERT_EQUAL_UINT8(1, radioPathService.packetPathRank(*side));
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, radioPathService.packetPathRank(*unbound), "no path has the default rank");
 
-    // Enqueue while live intended: caches rank 0; resetting the path table leaves it rank 0 in queue.
+    // Enqueue while live lead: caches rank 0; resetting the path table leaves it rank 0 in queue.
     MeshPacketQueue q(4);
     meshtastic_MeshPacket *oldLead = makeRankPacket(0x71002304, &refs[0], meshtastic_MeshPacket_Priority_HIGH, true);
     TEST_ASSERT_TRUE(q.enqueue(oldLead));
@@ -3440,7 +3439,7 @@ static void test_queue_pathRank_noUnknownStaleAndCachedWhileQueued()
     const PacketId backId = back ? back->id : 0;
     packetPool.release(front);
     packetPool.release(back);
-    packetPool.release(intended);
+    packetPool.release(lead);
     packetPool.release(side);
     packetPool.release(unbound);
     packetPool.release(stale);
@@ -3580,17 +3579,17 @@ void setup()
 #endif
     RUN_TEST(test_origin_dmOnReceivePlacedBeaconTarget);
     RUN_TEST(test_origin_txOnlyBeaconTargetNeverChosen);
-    RUN_TEST(test_origin_unprovenTargetWithoutWantAckFallsBackToIntended);
+    RUN_TEST(test_origin_unprovenTargetWithoutWantAckFallsBackToLead);
     RUN_TEST(test_origin_targetProbeFallbackAndSuppression);
     RUN_TEST(test_origin_pkiDmHeardOnlyOnTargetStaysThereNoFallback);
     RUN_TEST(test_sidebandEU868_primaryChannelNeverLeavesPath0);
     RUN_TEST(test_sidebandUS_movesMediumFastChannelAndMarksOffDefaultSlot);
     RUN_TEST(test_sidebandEU868_decodesMediumFastOnlyOnItsSideband);
     RUN_TEST(test_sidebandWithNoChannel_doesNotDecodeAndRelaysOpaque);
-    RUN_TEST(test_sidebandEU868_sendsOnChannelSfAndChannel0StaysIntended);
+    RUN_TEST(test_sidebandEU868_sendsOnChannelSfAndChannel0StaysLead);
     RUN_TEST(test_sidebandDecodedRelayAndReplyStayOnArrivalPath);
-    RUN_TEST(test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnIntended);
-    RUN_TEST(test_sidebandNoChannelPkiDmWithoutIntendedEvidenceDoesNotRetryIntended);
+    RUN_TEST(test_sidebandPrivateChannel_receivesOnEverySfAndSendsOnLead);
+    RUN_TEST(test_sidebandNoChannelPkiDmWithoutLeadEvidenceDoesNotRetryLead);
 #endif
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_channels_pathMasksAndBlankNameHashCache);
@@ -3609,7 +3608,7 @@ void setup()
     RUN_TEST(test_activePathsShareStrictestDutyCycleLimit);
     RUN_TEST(test_single_path_hooks_are_inert);
     RUN_TEST(test_effectiveChannel_boundPacketKeepsItsChannel);
-    RUN_TEST(test_sendLocal_packetFromThirdNodeKeepsChannelAndIntendedPath);
+    RUN_TEST(test_sendLocal_packetFromThirdNodeKeepsChannelAndLeadPath);
     RUN_TEST(test_ownerWireHashOverrideReachesEncodedHeader);
     RUN_TEST(test_single_path_beacon_target_keeps_beacon_hook_owner);
     RUN_TEST(test_beaconTargetRestoreKeepsCustomCodingRateUnderPreset);
@@ -3622,7 +3621,7 @@ void setup()
     RUN_TEST(test_queue_singlePathIgnoresRank);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_txDelays_useBoundPathSlots);
-    RUN_TEST(test_retransmissionFallback_usesIntendedPathOnMultiPath);
+    RUN_TEST(test_retransmissionFallback_usesLeadPathOnMultiPath);
     RUN_TEST(test_txDelay_queueFrontUsesFrontBoundPath);
     RUN_TEST(test_txDelay_oneReceivePathBeaconTargetUsesMemberSlot);
     RUN_TEST(test_queue_leadLocalTextPrecedesSideRelayOnEqualPriority);

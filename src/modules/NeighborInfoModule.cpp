@@ -128,12 +128,12 @@ Will be used for broadcast.
 int32_t NeighborInfoModule::runOnce()
 {
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS
-    const ChannelIndex lead = channels.getPrimaryIndex();
+    const ChannelIndex channel = channels.getPrimaryIndex();
 #else
-    const ChannelIndex lead = radioPathService.intendedLeadChannel();
+    const ChannelIndex channel = radioPathService.leadPathChannel();
 #endif
     const bool eligiblePath = moduleConfig.neighbor_info.transmit_over_lora &&
-                              (!channels.isDefaultChannel(lead) || !RadioInterface::uses_default_frequency_slot);
+                              (!channels.isDefaultChannel(channel) || !RadioInterface::uses_default_frequency_slot);
     if (eligiblePath && airTime->isTxAllowedChannelUtil(true) && airTime->isTxAllowedAirUtil())
         sendNeighborInfo(NODENUM_BROADCAST, false);
     else

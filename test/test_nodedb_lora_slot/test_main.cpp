@@ -330,7 +330,7 @@ static void configureEvidenceFixture()
     TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
     uint8_t masks[MAX_NUM_CHANNELS] = {};
     masks[0] = 0x03; // channel 0 is a member of both paths
-    masks[1] = 0x01; // channel 1 belongs to the home path only
+    masks[1] = 0x01; // channel 1 belongs to the lead path only
     channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
 }
 

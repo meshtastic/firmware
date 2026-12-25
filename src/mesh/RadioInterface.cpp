@@ -394,7 +394,7 @@ bool shouldPrepareRadioPathsAfterDetection(bool correctionOk, bool pathsAlreadyR
 static bool rebuildAndProgramRadioPaths(RadioInterface *rIf, RadioPathRebuildMode mode)
 {
     if (!radioPathService.rebuildFromSettings(mode)) {
-        LOG_ERROR("Radio path rebuild failed (%s)", mode == RadioPathRebuildMode::IntendedOnly ? "intended path" : "listen set");
+        LOG_ERROR("Radio path rebuild failed (%s)", mode == RadioPathRebuildMode::LeadOnly ? "lead path" : "listen set");
         return false;
     }
     if (!rIf->reconfigure()) {
@@ -410,12 +410,12 @@ bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebui
         return true;
     if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::Full))
         return true;
-    LOG_ERROR("LR2021 automatic sideband setup failed; using intended path only");
-    if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::IntendedOnly)) {
-        LOG_ERROR("LR2021 radio listening on intended path only");
+    LOG_ERROR("LR2021 automatic sideband setup failed; using lead path only");
+    if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::LeadOnly)) {
+        LOG_ERROR("LR2021 radio listening on lead path only");
         return true;
     }
-    LOG_ERROR("LR2021 intended-path listen setup failed");
+    LOG_ERROR("LR2021 lead-path listen setup failed");
     return false;
 }
 
@@ -449,11 +449,11 @@ bool applyFreshSidebandChannelsAfterDetection()
     initRegion();
     bool rebuilt = radioPathService.rebuildFromSettings();
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
-    bool intendedOnly = false;
+    bool leadOnly = false;
     if (!rebuilt && radioType == LR2021_RADIO) {
-        LOG_ERROR("Region correction listen-set rebuild failed; retrying intended path only");
-        rebuilt = radioPathService.rebuildFromSettings(RadioPathRebuildMode::IntendedOnly);
-        intendedOnly = rebuilt;
+        LOG_ERROR("Region correction listen-set rebuild failed; retrying lead path only");
+        rebuilt = radioPathService.rebuildFromSettings(RadioPathRebuildMode::LeadOnly);
+        leadOnly = rebuilt;
     }
 #endif
     if (!rebuilt) {
@@ -477,9 +477,9 @@ bool applyFreshSidebandChannelsAfterDetection()
     }
     if (rIf && !rIf->reconfigure()) {
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
-        if (radioType == LR2021_RADIO && !intendedOnly) {
-            LOG_ERROR("Region correction listen-set program failed; retrying intended path only");
-            if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::IntendedOnly)) {
+        if (radioType == LR2021_RADIO && !leadOnly) {
+            LOG_ERROR("Region correction listen-set program failed; retrying lead path only");
+            if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::LeadOnly)) {
                 if (pathsRebuilt)
                     *pathsRebuilt = true;
                 return true;
@@ -1047,7 +1047,7 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
              radioPathService.resolve(ctx.path, attempt))
         haveAttempt = true;
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
-    if (!haveAttempt && !radioPathService.singlePath() && radioPathService.resolve(radioPathService.intendedPath(), attempt))
+    if (!haveAttempt && !radioPathService.singlePath() && radioPathService.resolve(radioPathService.leadPath(), attempt))
         haveAttempt = true;
 #endif
     uint32_t packetAirtime = haveAttempt ? radioPathTimeOnAirMsec(attempt, (uint32_t)(numbytes + sizeof(PacketHeader)))
@@ -1363,7 +1363,7 @@ bool RadioInterface::reconfigureWithPath(const RadioPath &path, const PathRef &p
 
 bool RadioInterface::refreshAppliedPath()
 {
-    const PathRef ref = radioPathService.intendedPath();
+    const PathRef ref = radioPathService.leadPath();
     RadioPath path;
     if (!radioPathService.resolve(ref, path))
         return false;
@@ -1555,7 +1555,7 @@ static RadioPathResolveOptions radioPathResolveOptions()
     return options;
 }
 
-static const char *rawLeadChannelName()
+static const char *rawPrimaryChannelName()
 {
     return channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
 }
@@ -1773,7 +1773,7 @@ bool RadioInterface::validateConfigLora(const meshtastic_Config_LoRaConfig &lora
 bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraConfig, bool clamp)
 {
     RadioPathResolution res;
-    const bool ok = resolveRadioPath(loraConfig, rawLeadChannelName(), radioPathResolveOptions(), clamp, res);
+    const bool ok = resolveRadioPath(loraConfig, rawPrimaryChannelName(), radioPathResolveOptions(), clamp, res);
     if (!clamp)
         return ok;
     reportRadioPathIssues(res);
@@ -1945,19 +1945,19 @@ bool RadioInterface::applyModemConfig()
     RadioPathResolution res;
     RadioPathResolveOptions options = radioPathResolveOptions();
     options.ownSettings = true;
-    if (!resolveRadioPath(loraConfig, rawLeadChannelName(), options, true, res)) {
+    if (!resolveRadioPath(loraConfig, rawPrimaryChannelName(), options, true, res)) {
         LOG_ERROR("Invalid LoRa config: no RF path");
         return false;
     }
-    applyPathSnapshot(res.path, radioPathService.intendedPath());
+    applyPathSnapshot(res.path, radioPathService.leadPath());
     const RadioPath &path = resolvedPath;
     uses_default_frequency_slot = res.usesDefaultFrequencySlot;
     uses_custom_channel_name = res.customChannelName;
     const uint32_t channel_num = path.slot == RADIO_PATH_SLOT_OVERRIDE ? (uint32_t)-1 : path.slot;
 
     const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-    const char *rawLead = rawLeadChannelName();
-    const char *channelName = (rawLead && *rawLead) ? rawLead : presetName;
+    const char *rawPrimary = rawPrimaryChannelName();
+    const char *channelName = (rawPrimary && *rawPrimary) ? rawPrimary : presetName;
     const RegionInfo *pathRegion = getRegion(path.region);
     const uint32_t numFreqSlots = radioPathFrequencySlotCount(loraConfig, pathRegion);
     LOG_INFO("Radio freq=%.3f, offset=%.3f", path.frequencyMHz - path.frequencyOffsetMHz, path.frequencyOffsetMHz);

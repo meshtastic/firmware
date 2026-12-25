@@ -320,8 +320,8 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
         if (isToUs(p.get()) || (nodeInfoLiteHasUser(tx) && nodeInfoLiteHasUser(rx))) {
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
             if (!radioPathService.singlePath()) {
-                const PathRef intended = radioPathService.intendedPath();
-                if (intended.valid() && !radioPathService.bindPacket(p.get(), intended)) {
+                const PathRef lead = radioPathService.leadPath();
+                if (lead.valid() && !radioPathService.bindPacket(p.get(), lead)) {
                     LOG_INFO("Ignore MQTT PKI downlink: retired path");
                     return;
                 }

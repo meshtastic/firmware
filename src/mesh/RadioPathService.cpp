@@ -30,8 +30,8 @@ void RadioPathService::reset()
         pathCount = 0;
         for (auto &ref : beaconTargets)
             ref = PathRef{};
-        for (auto &lead : leadChannels)
-            lead = RADIO_PATH_CHANNEL_INVALID;
+        for (auto &channel : pathChannels)
+            channel = RADIO_PATH_CHANNEL_INVALID;
         appliedBeacon = BeaconSnapshot{};
         appliedBeaconValid = false;
         receivePlacedMask = 0;
@@ -124,7 +124,7 @@ bool RadioPathService::publishLocked(const RadioPath *paths, uint8_t count)
         entries[i].path = paths[i];
         entries[i].generation = commitSerial;
         entries[i].valid = true;
-        entries[i].role = i == 0 ? RadioPathRole::Intended : RadioPathRole::Derived;
+        entries[i].role = i == 0 ? RadioPathRole::Lead : RadioPathRole::Derived;
     }
     pathCount = count;
     receivePlacedMask = 0;
@@ -246,37 +246,37 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
         parent = -1;
     out.pathChannels[0] = channels.getNumChannels() ? channels.getPrimaryIndex() : 0;
 
-    const char *rawLead = channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
+    const char *rawPrimary = channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
     RadioPathResolution res;
     RadioPathResolveOptions ownOptions = options;
     ownOptions.ownSettings = true;
-    if (!resolveRadioPath(config.lora, rawLead, ownOptions, true, res)) {
-        LOG_WARN("Radio paths: no home path");
+    if (!resolveRadioPath(config.lora, rawPrimary, ownOptions, true, res)) {
+        LOG_WARN("Radio paths: no lead path");
         return false;
     }
     out.paths[out.count++] = res.path;
-    const RadioPath homePath = res.path;
+    const RadioPath lead = res.path;
     for (uint8_t ch = 0; ch < channels.getNumChannels() && ch < MAX_NUM_CHANNELS; ch++) {
         const meshtastic_Channel &c = channels.getByIndex((ChannelIndex)ch);
         if (c.has_settings && c.role != meshtastic_Channel_Role_DISABLED)
-            out.channelMasks[ch] |= 1u; // every enabled configured channel defaults to the home path
+            out.channelMasks[ch] |= 1u; // every enabled configured channel defaults to the lead path
     }
 
     // A client's paths replace the device's own beacon targets and sidebands: the client runs the mesh
-    if (radioPathService.appendClientPaths(homePath, out.paths, out.count)) {
+    if (radioPathService.appendClientPaths(lead, out.paths, out.count)) {
         for (uint8_t i = 1; i < out.count; i++)
             out.pathChannels[i] = RADIO_PATH_CHANNEL_INVALID;
         return true;
     }
 
-    const RegionInfo *homeRegion = getRegion(homePath.region);
-    const uint32_t homeSlot = radioPathResolveFrequencySlot(config.lora, rawLead, homeRegion);
+    const RegionInfo *leadRegion = getRegion(lead.region);
+    const uint32_t homeSlot = radioPathResolveFrequencySlot(config.lora, rawPrimary, leadRegion);
 
-    if (mode != RadioPathRebuildMode::IntendedOnly && moduleConfig.has_mesh_beacon) {
+    if (mode != RadioPathRebuildMode::LeadOnly && moduleConfig.has_mesh_beacon) {
         const auto &bcfg = moduleConfig.mesh_beacon;
         const uint8_t targetCount = std::min<pb_size_t>(bcfg.broadcast_targets_count, RADIO_PATH_VISITS);
         if (targetCount == 0)
-            out.targetIds[0] = 0; // empty target list beacons on the running home path
+            out.targetIds[0] = 0; // empty target list beacons on the lead path
         for (uint8_t ti = 0; ti < targetCount; ti++) {
             const auto &bt = bcfg.broadcast_targets[ti];
             const BeaconTargetResolution resolved = resolveBeaconTarget(config.lora, channels, homeSlot, &bt);
@@ -321,8 +321,8 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
 
 #if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     // Automatic side detectors require a detected LR2021; never put a single-PHY SX126x/SX12xx into multipath.
-    if (mode == RadioPathRebuildMode::Full && radioPathService.hearsSeveralSfs() && out.count < MAX_RADIO_PATHS && homeRegion &&
-        !homeRegion->wideLora) {
+    if (mode == RadioPathRebuildMode::Full && radioPathService.hearsSeveralSfs() && out.count < MAX_RADIO_PATHS && leadRegion &&
+        !leadRegion->wideLora) {
         const uint8_t baseCount = out.count;
         ListenCandidate candidates[MAX_RADIO_PATHS];
         uint8_t candidateCount = 0;
@@ -336,7 +336,7 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
 #endif
             candidates[candidateCount].path = out.paths[i];
             candidates[candidateCount].pathId = i;
-            candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Intended : ListenCandidateKind::Explicit;
+            candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Lead : ListenCandidateKind::Explicit;
             candidates[candidateCount].order = i;
             candidateCount++;
         }
@@ -354,7 +354,7 @@ static bool buildRadioPaths(RadioPathRebuildMode mode, BuiltRadioPaths &out, boo
         for (uint8_t e = 0; e < plan.count && out.count < MAX_RADIO_PATHS; e++) {
             const ListenSetEntry &entry = plan.entries[e];
             if (entry.pathId < baseCount)
-                continue; // existing intended/target paths stay authoritative
+                continue; // existing lead and target paths stay authoritative
             out.parentIds[out.count] = 0;
             out.pathChannels[out.count] = RADIO_PATH_CHANNEL_INVALID; // no members unless a matching channel claims it
             out.paths[out.count++] = entry.path;
@@ -409,10 +409,10 @@ void RadioPathService::setClientPaths(const RadioPath *paths, uint8_t count, uin
     clientPaths.swap(next);
 }
 
-bool RadioPathService::appendClientPaths(const RadioPath &home, RadioPath *paths, uint8_t &count) const
+bool RadioPathService::appendClientPaths(const RadioPath &lead, RadioPath *paths, uint8_t &count) const
 {
     concurrency::LockGuard guard(&lock);
-    if (!clientPaths || !sameBeaconPhy(clientPaths->paths[0], home))
+    if (!clientPaths || !sameBeaconPhy(clientPaths->paths[0], lead))
         return false;
     for (uint8_t i = 1; i < clientPaths->count; i++)
         paths[count++] = clientPaths->paths[i];
@@ -458,10 +458,10 @@ bool RadioPathService::settingsMatchTable() const
     for (uint8_t i = 0; i < built.count; i++) {
         const RadioPath &live = entries[i].path, &next = built.paths[i];
         const RadioPathRole role =
-            i == 0 ? RadioPathRole::Intended : (built.parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
+            i == 0 ? RadioPathRole::Lead : (built.parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
         if (!entries[i].valid || entries[i].role != role || !sameBeaconPhy(live, next) || live.rxGain != next.rxGain ||
             live.fem != next.fem || live.nominalPower != next.nominalPower ||
-            live.frequencyOffsetMHz != next.frequencyOffsetMHz || (i && leadChannels[i] != built.pathChannels[i]))
+            live.frequencyOffsetMHz != next.frequencyOffsetMHz || (i && pathChannels[i] != built.pathChannels[i]))
             return false;
     }
     for (uint8_t i = 0; i < RADIO_PATH_VISITS; i++) {
@@ -479,7 +479,7 @@ bool RadioPathService::refreshChannels()
         return true;
     const bool changed = channels.applyPathTable(built.paths, built.count, built.channelMasks, channelRevision());
     concurrency::LockGuard guard(&lock);
-    leadChannels[0] = built.pathChannels[0]; // the primary may have moved to another slot
+    pathChannels[0] = built.pathChannels[0]; // the primary may have moved to another slot
     return changed;
 }
 
@@ -490,22 +490,22 @@ bool RadioPathService::rebuildFromSettings(RadioPathRebuildMode mode)
         return false;
 
     {
-        // Entries, roles and lead channels in one step, so no reader sees new paths with the old meaning
+        // Entries, roles and own channels in one step, so no reader sees new paths with the old meaning
         concurrency::LockGuard guard(&lock);
         if (built.count > MAX_RADIO_PATHS || !publishLocked(built.paths, built.count)) {
             LOG_WARN("Path rebuild refused: busy");
             return false;
         }
         for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++)
-            leadChannels[i] = i < built.count ? built.pathChannels[i] : RADIO_PATH_CHANNEL_INVALID;
+            pathChannels[i] = i < built.count ? built.pathChannels[i] : RADIO_PATH_CHANNEL_INVALID;
         for (uint8_t i = 0; i < MAX_RADIO_PATHS; i++) {
             if (i >= built.count) {
                 entries[i].role = RadioPathRole::BeaconTarget;
                 entries[i].sidebandOffDefaultSlot = false;
                 continue;
             }
-            entries[i].role = i == 0 ? RadioPathRole::Intended
-                                     : (built.parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
+            entries[i].role =
+                i == 0 ? RadioPathRole::Lead : (built.parentIds[i] >= 0 ? RadioPathRole::Derived : RadioPathRole::BeaconTarget);
             entries[i].sidebandOffDefaultSlot = built.offDefaultSlots[i];
         }
         for (uint8_t i = 0; i < 4; i++)
@@ -539,7 +539,7 @@ uint8_t RadioPathService::automaticSidebandPresets(AutoSidebandPreset *out, uint
     BuiltRadioPaths built;
     if (!buildRadioPaths(RadioPathRebuildMode::Full, built, false))
         return 0;
-    const uint8_t intendedSf = built.paths[0].spreadFactor;
+    const uint8_t leadSf = built.paths[0].spreadFactor;
     struct PresetChoice {
         const char *name;
         uint8_t spreadFactor;
@@ -561,7 +561,7 @@ uint8_t RadioPathService::automaticSidebandPresets(AutoSidebandPreset *out, uint
         if (!duplicate)
             choices[choiceCount++] = {name, built.paths[i].spreadFactor};
     }
-    auto distance = [intendedSf](uint8_t sf) { return sf > intendedSf ? sf - intendedSf : intendedSf - sf; };
+    auto distance = [leadSf](uint8_t sf) { return sf > leadSf ? sf - leadSf : leadSf - sf; };
     std::stable_sort(choices, choices + choiceCount, [&](const PresetChoice &a, const PresetChoice &b) {
         const int da = distance(a.spreadFactor);
         const int db = distance(b.spreadFactor);
@@ -623,13 +623,13 @@ bool RadioPathService::isLive(PathRef ref) const
     return findLocked(ref) != nullptr;
 }
 
-uint8_t RadioPathService::leadChannelForPath(PathRef ref) const
+uint8_t RadioPathService::ownChannelForPath(PathRef ref) const
 {
     concurrency::LockGuard guard(&lock);
     const Entry *entry = findLocked(ref);
     if (!entry || ref.id >= pathCount)
         return RADIO_PATH_CHANNEL_INVALID;
-    return leadChannels[ref.id];
+    return pathChannels[ref.id];
 }
 
 uint8_t RadioPathService::copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const
@@ -648,7 +648,7 @@ uint8_t RadioPathService::copyPublishedPaths(RadioPath *paths, PathRef *refs, ui
     return n;
 }
 
-PathRef RadioPathService::intendedPath() const
+PathRef RadioPathService::leadPath() const
 {
     return refFor(0);
 }
@@ -705,7 +705,7 @@ bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p
     }
     if (single && pathRole(ctx.path) != RadioPathRole::BeaconTarget) {
         beginAttempt();
-        return true; // beacon target sharing the home PHY needs validation, no retune
+        return true; // beacon target sharing the lead path's settings needs validation, no retune
     }
     RadioPath target;
     if (!resolve(ctx.path, target))
@@ -773,7 +773,7 @@ uint8_t RadioPathService::packetPathRank(const meshtastic_MeshPacket &p) const
     PacketContext ctx;
     const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
     if (lookup != PacketContextLookup::Present || !ctx.path.valid() || !isLive(ctx.path))
-        return 1; // no path, unknown or stale: default rank, behind the live intended path
+        return 1; // no path, unknown or stale: default rank, behind the live lead path
     return ctx.path.id == 0 ? 0 : 1;
 }
 
@@ -845,8 +845,8 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
     }
     if (singlePath())
         return false;
-    const PathRef intended = intendedPath();
-    if (!intended.valid())
+    const PathRef lead = leadPath();
+    if (!lead.valid())
         return false;
 
     if (lookup == PacketContextLookup::Present) {
@@ -891,7 +891,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
     if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
         return false;
 
-    // Choose by receive placement, not role: the intended path always receives; side paths need receivePlacedMask.
+    // Choose by receive placement, not role: the lead path always receives; side paths need receivePlacedMask.
     auto selectForChannel = [&](ChannelIndex channel) -> PathRef {
         const uint8_t pathCount = publishedPathCount();
         for (uint8_t id = 0; id < pathCount; id++) {
@@ -906,7 +906,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
         const ChannelIndex requested = p.channel;
         if (requested >= channels.getNumChannels())
             return false;
-        PathRef selected = intended;
+        PathRef selected = lead;
         if (!channels.channelOnPath(requested, selected)) {
             selected = selectForChannel(requested);
             if (!selected.valid())
@@ -923,7 +923,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
         return false; // preserve an invalid requested channel so encode reports NO_CHANNEL
 
     ChannelIndex channel;
-    PathRef selected = intended;
+    PathRef selected = lead;
     PathRef fallback;
     const bool pkiPacket = !isBroadcast(p.to) && (p.pki_encrypted || willUsePki(&p));
 
@@ -931,9 +931,9 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
         if (intent.explicitChannel)
             channel = requested;
         else if (requested == 0)
-            channel = intendedLeadChannel();
+            channel = leadPathChannel();
         else
-            channel = channelForPath(intended, requested);
+            channel = channelForPath(lead, requested);
         if (channel >= channels.getNumChannels())
             return false;
         if (!channels.channelOnPath(channel, selected)) {
@@ -947,7 +947,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
             (nodeDB && p.to != 0 && p.to != nodeDB->getNodeNum() && nodeDB->getRfEvidence(p.to, evidence)) ? &evidence : nullptr;
         const uint8_t pathCount = publishedPathCount();
         uint8_t chosenId = RADIO_PATH_INVALID_ID;
-        const bool explicitSideOnly = intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, intended);
+        const bool explicitSideOnly = intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, lead);
         if (ev) {
             const uint8_t eligible = ev->directMask | ev->provenMask;
             auto compatible = [&](uint8_t id) -> bool {
@@ -993,22 +993,20 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
                 selected = ref;
                 channel = cand;
                 const bool weakEvidence = chosenId != 0 && !(ev->provenMask & (uint8_t)(1u << chosenId));
-                const bool intendedEvidence = ((ev->directMask | ev->provenMask) & 1u) != 0;
-                const bool compatibleFallback =
-                    p.want_ack && (pkiPacket ? intendedEvidence : sameWirePath(ref, intended, channel));
-                const bool explicitSideHere =
-                    intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, intended);
+                const bool leadEvidence = ((ev->directMask | ev->provenMask) & 1u) != 0;
+                const bool compatibleFallback = p.want_ack && (pkiPacket ? leadEvidence : sameWirePath(ref, lead, channel));
+                const bool explicitSideHere = intent.explicitChannel && !pkiPacket && !channels.channelOnPath(requested, lead);
                 // Inferred side paths probe only with a usable fallback; PKI with sideband-only evidence stays
                 // there; an explicit side-only channel goes there and retries there.
                 if (weakEvidence && !compatibleFallback && !pkiPacket && !explicitSideHere) {
-                    selected = intended;
-                    channel = intent.explicitChannel ? requested : channelForPath(intended, requested);
+                    selected = lead;
+                    channel = intent.explicitChannel ? requested : channelForPath(lead, requested);
                     fallback = PathRef{};
                 } else if (compatibleFallback) {
-                    fallback = intended;
+                    fallback = lead;
                 }
             } else {
-                channel = intent.explicitChannel ? requested : channelForPath(intended, requested);
+                channel = intent.explicitChannel ? requested : channelForPath(lead, requested);
             }
         } else if (explicitSideOnly) {
             // A message on a side-only channel goes out on its receiving path and retries there.
@@ -1018,7 +1016,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
             selected = side;
             channel = requested;
         } else {
-            channel = intent.explicitChannel ? requested : channelForPath(intended, requested);
+            channel = intent.explicitChannel ? requested : channelForPath(lead, requested);
         }
         // A PKI DM has no channel member requirement: a sideband with no members still carries it.
         if (channel >= channels.getNumChannels()) {
@@ -1028,7 +1026,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
         } else if (!pkiPacket && !channels.channelOnPath(channel, selected)) {
             if (intent.explicitChannel)
                 return false;
-            channel = channelForPath(intended, requested);
+            channel = channelForPath(lead, requested);
             if (channel >= channels.getNumChannels())
                 return false;
         }
@@ -1139,7 +1137,7 @@ bool RadioPathService::pathReceives(PathRef ref) const
     if (!ref.valid() || ref.id >= MAX_RADIO_PATHS)
         return false;
     if (ref.id == 0)
-        return true; // the intended path is always the node's receive anchor
+        return true; // the lead path is always the node's receive anchor
     concurrency::LockGuard guard(&lock);
     return findLocked(ref) && (receivePlacedMask & (uint8_t)(1u << ref.id));
 }
@@ -1162,13 +1160,13 @@ uint32_t RadioPathService::txPacketTimeMsec(RadioInterface &iface, const meshtas
     return iface.getPacketTime(totalLen, false);
 }
 
-uint8_t RadioPathService::intendedLeadChannel() const
+uint8_t RadioPathService::leadPathChannel() const
 {
-    const PathRef home = intendedPath();
-    if (home.valid()) {
-        const uint8_t lead = leadChannelForPath(home);
-        if (lead != RADIO_PATH_CHANNEL_INVALID)
-            return lead;
+    const PathRef lead = leadPath();
+    if (lead.valid()) {
+        const uint8_t channel = ownChannelForPath(lead);
+        if (channel != RADIO_PATH_CHANNEL_INVALID)
+            return channel;
     }
     return channels.getPrimaryIndex();
 }
@@ -1176,19 +1174,19 @@ uint8_t RadioPathService::intendedLeadChannel() const
 uint8_t RadioPathService::channelForPath(PathRef ref, uint8_t requested)
 {
     bool valid = false;
-    uint8_t lead = RADIO_PATH_CHANNEL_INVALID;
+    uint8_t own = RADIO_PATH_CHANNEL_INVALID;
     {
         concurrency::LockGuard guard(&lock);
         valid = findLocked(ref) != nullptr;
         if (valid && ref.id < pathCount)
-            lead = leadChannels[ref.id];
+            own = pathChannels[ref.id];
     }
     if (!valid)
         return channels.getPrimaryIndex();
     if (requested < channels.getNumChannels() && channels.channelOnPath(requested, ref))
         return requested;
-    if (lead < channels.getNumChannels() && channels.channelOnPath(lead, ref))
-        return lead;
+    if (own < channels.getNumChannels() && channels.channelOnPath(own, ref))
+        return own;
     return RADIO_PATH_CHANNEL_INVALID;
 }
 

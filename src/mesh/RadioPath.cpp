@@ -78,7 +78,7 @@ uint32_t radioPathFrequencySlotCount(const meshtastic_Config_LoRaConfig &loraCon
     return (uint32_t)round((region->freqEnd - region->freqStart + region->profile->spacing) / (edges + (bwKHz / 1000)));
 }
 
-uint32_t radioPathResolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *rawLeadChannelName,
+uint32_t radioPathResolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *rawPrimaryChannelName,
                                        const RegionInfo *region)
 {
     if (!region)
@@ -92,12 +92,12 @@ uint32_t radioPathResolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraC
         return 1;
 
     const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-    const char *channelName = (rawLeadChannelName && *rawLeadChannelName) ? rawLeadChannelName : presetName;
+    const char *channelName = (rawPrimaryChannelName && *rawPrimaryChannelName) ? rawPrimaryChannelName : presetName;
     const char *hashOf = (region->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) ? presetName : channelName;
     return (radioPathHash(hashOf) % numFreqSlots) + 1;
 }
 
-bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char *rawLeadChannelName,
+bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char *rawPrimaryChannelName,
                       const RadioPathResolveOptions &options, bool clamp, RadioPathResolution &out)
 {
     out = RadioPathResolution{};
@@ -192,13 +192,13 @@ bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char 
     }
 
     const char *presetName = DisplayFormatters::getModemPresetDisplayName(lora.modem_preset, false, lora.use_preset);
-    const char *leadName = (rawLeadChannelName && *rawLeadChannelName) ? rawLeadChannelName : presetName;
+    const char *primaryName = (rawPrimaryChannelName && *rawPrimaryChannelName) ? rawPrimaryChannelName : presetName;
     bool usesDefaultSlot = false;
     if (lora.override_frequency == 0) {
         const uint32_t numFreqSlots = radioPathFrequencySlotCount(lora, region);
         meshtastic_Config_LoRaConfig unpinned = lora;
         unpinned.channel_num = 0;
-        const uint32_t derivedSlot = radioPathResolveFrequencySlot(unpinned, rawLeadChannelName, region);
+        const uint32_t derivedSlot = radioPathResolveFrequencySlot(unpinned, rawPrimaryChannelName, region);
         usesDefaultSlot = (lora.channel_num == 0) || (lora.channel_num == derivedSlot);
         if (lora.channel_num > numFreqSlots) {
             RadioPathIssueRecord rec;
@@ -216,7 +216,7 @@ bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char 
         }
     }
     out.usesDefaultFrequencySlot = usesDefaultSlot;
-    out.customChannelName = strcmp(leadName, presetName) != 0;
+    out.customChannelName = strcmp(primaryName, presetName) != 0;
 
     float bwKHz = 0;
     uint8_t sf = 0;
@@ -264,7 +264,7 @@ bool resolveRadioPath(const meshtastic_Config_LoRaConfig &candidate, const char 
         frequency = lora.override_frequency;
         slot = RADIO_PATH_SLOT_OVERRIDE;
     } else {
-        slot = radioPathResolveFrequencySlot(lora, rawLeadChannelName, region) - 1;
+        slot = radioPathResolveFrequencySlot(lora, rawPrimaryChannelName, region) - 1;
         const float width = region->profile->spacing + (region->profile->padding * 2) + (bwKHz / 1000);
         frequency = region->freqStart + (bwKHz / 2000) + region->profile->padding + (slot * width);
     }

@@ -1438,7 +1438,7 @@ void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPac
         const bool channelOk =
             !mp.pki_encrypted && mp.channel < channels.getNumChannels() && channels.channelOnPath(mp.channel, rx->path);
         noteRfEvidence(mp.from, rx->path, channelOk ? mp.channel : RADIO_PATH_CHANNEL_INVALID, getHopsAway(mp, 1) == 0);
-        // Legacy projection follows the committed home path only; target/stale captures do not stamp home.
+        // Legacy projection follows the committed lead path only; target/stale captures do not stamp home.
         if (rx->path.id == 0) {
             const uint16_t slot = currentLoraSlot().fingerprint();
             if (!nodeInfoLiteHeardOnSlot(info, slot)) {

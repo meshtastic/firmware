@@ -592,7 +592,7 @@ int32_t NextHopRouter::doRetransmissions()
                 LOG_DEBUG("Send retransmission fr=0x%08x,to=0x%08x,id=0x%08x, tries left=%d", p.packet->from, p.packet->to,
                           p.packet->id, p.numRetransmissions);
 
-                // A reliable probe that timed out falls back once to the compatible intended path,
+                // A reliable probe that timed out falls back once to the compatible lead path,
                 // suppressing further probes to this peer for ten minutes.
                 PacketContext pctx;
                 if (packetPool.lookupPacketContext(p.packet, pctx) == PacketContextLookup::Present && pctx.path.valid() &&
@@ -603,7 +603,7 @@ int32_t NextHopRouter::doRetransmissions()
                         nodeDB->notePathFailure(p.packet->to, preferred, Time::getMillis() + PROBE_SUPPRESS_MS);
                     if (radioPathService.bindPacket(p.packet, fallback, ch)) {
 #if RADIO_DEBUG
-                        LOG_INFO("Probe timed out, retry on intended path for 0x%08x", p.packet->to);
+                        LOG_INFO("Probe timed out, retry on lead path for 0x%08x", p.packet->to);
 #endif
                     }
                 }

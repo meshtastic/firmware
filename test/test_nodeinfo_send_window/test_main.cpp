@@ -478,7 +478,7 @@ static RadioPath makeNodeInfoHomePath()
     return p;
 }
 
-// home path 0 on channel 0; side path 1 on channel 1 when sideHasChannel, otherwise no member.
+// lead path 0 on channel 0; side path 1 on channel 1 when sideHasChannel, otherwise no member.
 static void configureNodeInfoPaths(PathRef &homeRef, PathRef &sideRef, bool sideHasChannel)
 {
     radioPathService.reset();
@@ -510,7 +510,7 @@ static void configureNodeInfoPaths(PathRef &homeRef, PathRef &sideRef, bool side
     channels.onConfigChanged();
 
     if (sideHasChannel) {
-        // Build through rebuildFromSettings() so the side path's lead channel is populated.
+        // Build through rebuildFromSettings() so the side path's own channel is populated.
         moduleConfig.has_mesh_beacon = true;
         moduleConfig.mesh_beacon.broadcast_targets_count = 1;
         auto &bt = moduleConfig.mesh_beacon.broadcast_targets[0];
@@ -580,21 +580,21 @@ void test_nodeInfo_sidebandNoMemberDropsWithoutFallback(void)
     RxContext rx = nodeInfoRxFor(side);
     TEST_ASSERT_FALSE_MESSAGE(mod->sendOurNodeInfo(0x12345678, false, 0, true, &rx),
                               "a sideband with no member channel cannot carry a channel NodeInfo");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "do not fall back to the intended SF");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "do not fall back to the lead SF");
     TEST_ASSERT_TRUE(mockRouter->sentPaths.empty());
     // A repeated request on the same path does not try another SF either.
     TEST_ASSERT_FALSE(mod->sendOurNodeInfo(0x12345678, false, 0, true, &rx));
     TEST_ASSERT_EQUAL_UINT32(0, mockRouter->sentPackets.size());
 }
 
-void test_nodeInfo_broadcastStaysIntendedPath(void)
+void test_nodeInfo_broadcastStaysLeadPath(void)
 {
     PathRef home, side;
     configureNodeInfoPaths(home, side, true);
     TEST_ASSERT_TRUE(mod->sendOurNodeInfo(NODENUM_BROADCAST, false, 0, false));
     TEST_ASSERT_EQUAL_UINT32(1, mockRouter->sentPaths.size());
-    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentPaths[0] == home, "a broadcast NodeInfo stays on intended path 0");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, mockRouter->sentChannels[0], "broadcast uses the intended channel");
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->sentPaths[0] == home, "a broadcast NodeInfo stays on lead path 0");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, mockRouter->sentChannels[0], "broadcast uses the lead path's channel");
 }
 
 void test_nodeInfo_onePathIgnoresArrivalPath(void)
@@ -640,7 +640,7 @@ void test_nodeInfo_sideAnswerLeavesBroadcastAndHistoryAlone(void)
     TEST_ASSERT_TRUE(mod->sendOurNodeInfo(0x12345678, false, 0, true, &rx));
     TEST_ASSERT_TRUE(mockRouter->sentPaths[0] == side);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(sentinel, (uint32_t)mod->broadcastCountdownMsForTests(),
-                                     "a side answer must not postpone the intended-path broadcast");
+                                     "a side answer must not postpone the lead-path broadcast");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(beforeHistory, transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP),
                                      "a side answer must not stamp path 0's TransmitHistory");
 }
@@ -744,7 +744,7 @@ NI_TEST_ENTRY void setup()
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
     RUN_TEST(test_nodeInfo_arrivalReplyUsesSidebandPath);
     RUN_TEST(test_nodeInfo_sidebandNoMemberDropsWithoutFallback);
-    RUN_TEST(test_nodeInfo_broadcastStaysIntendedPath);
+    RUN_TEST(test_nodeInfo_broadcastStaysLeadPath);
     RUN_TEST(test_nodeInfo_onePathIgnoresArrivalPath);
     RUN_TEST(test_nodeInfo_sideAnswerLeavesBroadcastAndHistoryAlone);
     RUN_TEST(test_nodeInfo_path0FloorSurvivesRestartOnMultiPath);

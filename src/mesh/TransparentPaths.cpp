@@ -40,7 +40,7 @@ bool knownBandwidth(uint32_t hz)
 }
 
 /// The client's path in this device's terms, or false if this radio or region does not allow it.
-bool fromTransparentPath(const meshtastic_TransparentPath &in, const RadioPath &home, RadioPath &out)
+bool fromTransparentPath(const meshtastic_TransparentPath &in, const RadioPath &lead, RadioPath &out)
 {
     const RegionInfo *region = getRegion(in.region);
     RadioInterface *iface = router ? router->getRadioIface() : nullptr;
@@ -62,9 +62,9 @@ bool fromTransparentPath(const meshtastic_TransparentPath &in, const RadioPath &
         in.coding_rate > LORA_CR_MAX || in.sync_word > 0xff || in.preamble_length < 6)
         return false;
 
-    out = home; // front end, frequency offset and header settings are this device's
+    out = lead; // front end, frequency offset and header settings are this device's
     out.region = region->code;
-    out.frequencyMHz = mhz + home.frequencyOffsetMHz;
+    out.frequencyMHz = mhz + lead.frequencyOffsetMHz;
     out.bandwidthKHz = khz;
     out.slot = RADIO_PATH_SLOT_OVERRIDE;
     out.spreadFactor = in.spread_factor;
@@ -432,19 +432,19 @@ void TransparentPaths::place()
     placement.paths_count = req.paths_count;
 
     RadioPath paths[MAX_RADIO_PATHS];
-    RadioPath home;
+    RadioPath lead;
     uint8_t transmitOnly = 0;
     bool ok = req.generation && config.lora.transparent_mode && req.paths_count > 0 && req.paths_count <= MAX_RADIO_PATHS &&
-              radioPathService.resolve(radioPathService.refFor(0), home);
+              radioPathService.resolve(radioPathService.refFor(0), lead);
     for (uint8_t i = 0; i < req.paths_count; i++) {
         placement.paths[i].id = req.paths[i].id;
         bool valid = false;
         if (i < MAX_RADIO_PATHS && ok) {
-            valid = fromTransparentPath(req.paths[i], home, paths[i]);
+            valid = fromTransparentPath(req.paths[i], lead, paths[i]);
             if (i == 0) { // the LoRa config decides path 0, so the two must agree
-                valid = valid && req.paths[0].id == 0 && sameChannel(paths[0], home) &&
-                        paths[0].spreadFactor == home.spreadFactor && paths[0].codingRate == home.codingRate;
-                paths[0] = home;
+                valid = valid && req.paths[0].id == 0 && sameChannel(paths[0], lead) &&
+                        paths[0].spreadFactor == lead.spreadFactor && paths[0].codingRate == lead.codingRate;
+                paths[0] = lead;
             }
             for (uint8_t j = 0; j < i; j++)
                 valid = valid && req.paths[j].id != req.paths[i].id;
@@ -478,7 +478,7 @@ void TransparentPaths::place()
         if (radioPathService.pathReceives(radioPathService.refFor(i)))
             status = meshtastic_TransparentPlacement_Status_LISTENING;
         else if (req.paths[i].receive)
-            status = sameChannel(paths[i], home) && listening >= placement.max_listening
+            status = sameChannel(paths[i], lead) && listening >= placement.max_listening
                          ? meshtastic_TransparentPlacement_Status_NO_FREE_DETECTOR
                          : meshtastic_TransparentPlacement_Status_CANNOT_LISTEN_TOGETHER;
     }
