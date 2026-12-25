@@ -885,7 +885,7 @@ uint32_t RadioInterface::getTxDelayMsec()
         float channelUtil = airTime->channelUtilizationPercent();
         uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
         // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : ((5 > slotTimeMsec * (CWmax/3 + ROUTER_BRACKET + 2) && channelUtil > 40) ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
+        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : ((SHORT_REBOOT_TIME > slotTimeMsec * (CWmax/3 + ROUTER_BRACKET + 2) && channelUtil > 40) ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
     }
 }
 
