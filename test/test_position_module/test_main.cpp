@@ -22,7 +22,8 @@
 // sendOurPosition() being attempted with nothing to send on, a skip stamping the cadence or
 // consuming the channel change, the notice never coming back after sharing is switched on and off
 // again (including when the on period only ever saw busy-channel ticks or a direct
-// sendOurPosition() from AdminModule), and a router refusal being treated as sent. The log lines are read through
+// sendOurPosition() from AdminModule), a router refusal being treated as sent, and a node with LoRa TX off publishing its
+// position to MQTT every 5 s because the disabled radio's answer counted as a refusal. The log lines are read through
 // console->setDestination() at the info log level; sends are what the router was handed.
 //
 // Also allocReply() on a TAK tracker: it answers no position request (see the tests' own comment).
@@ -701,6 +702,22 @@ static void test_runOnce_routerRefusal_retriesEveryTick()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kTicks + 1, positionSends(), "an accepted send must stamp the cadence");
 }
 
+// With LoRa TX off (tx_enabled false) the radio answers ERRNO_DISABLED, but Router::send() has already handed the packet to
+// MQTT and UDP by then. That send must stamp the cadence like an accepted one: otherwise every 5 s tick publishes the
+// position again. The next one still goes out once the interval has passed.
+static void test_runOnce_radioDisabled_keepsCadence()
+{
+    installGateFixture();
+    setPositionSharing(true);
+    gateRouter->sendResult = ERRNO_DISABLED;
+    tick(kTicks);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, positionSends(), "a disabled radio must not make every tick publish again");
+
+    Time::advanceTestMillis(kPastEveryIntervalMs);
+    tick(kTicks);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, positionSends(), "the next broadcast must follow when the interval has passed");
+}
+
 // trySmartBroadcast() gets the same gate, silently: a new fix far from the last broadcast with sharing off neither
 // enters sendOurPosition() nor logs. The opt-in half proves the same call does reach a send, so the first half is
 // not passing because the smart path bailed out for some other reason.
@@ -962,6 +979,7 @@ void setup()
     RUN_TEST(test_runOnce_sharingOnOnlyWhileChannelBusy_noticeStillReturns);
     RUN_TEST(test_directSendWhileSharing_reArmsNotice);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);
+    RUN_TEST(test_runOnce_radioDisabled_keepsCadence);
     RUN_TEST(test_trySmartBroadcast_sharingOff_isQuiet);
     RUN_TEST(test_takTrackerPli_fullPrecisionPrivateChannel_sendsExactFix);
     RUN_TEST(test_takTrackerPli_belowFullPrecision_sendsNothing);
