@@ -16,6 +16,7 @@
 #include "UIRenderer.h"
 #include "airtime.h"
 #include "gps/GeoCoord.h"
+#include "graphics/BootSplash.h"
 #include "graphics/EmoteRenderer.h"
 #include "graphics/SharedUIDisplay.h"
 #include "graphics/TFTColorRegions.h"
@@ -2081,23 +2082,25 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     graphics::drawCommonFooter(display, x, y);
 }
 
-#ifdef USERPREFS_OEM_TEXT
+bool UIRenderer::hasOEMBootScreen()
+{
+    BootSplash splash;
+    return getBootSplash(splash);
+}
 
 void UIRenderer::drawOEMIconScreen(const char *upperMsg, OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
-    static const uint8_t xbm[] = USERPREFS_OEM_IMAGE_DATA;
-    if (currentResolution == ScreenResolution::High) {
-        display->drawXbm(x + (SCREEN_WIDTH - USERPREFS_OEM_IMAGE_WIDTH) / 2,
-                         y + (SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM - USERPREFS_OEM_IMAGE_HEIGHT) / 2 + 2, USERPREFS_OEM_IMAGE_WIDTH,
-                         USERPREFS_OEM_IMAGE_HEIGHT, xbm);
-    } else {
-
-        display->drawXbm(x + (SCREEN_WIDTH - USERPREFS_OEM_IMAGE_WIDTH) / 2,
-                         y + (SCREEN_HEIGHT - USERPREFS_OEM_IMAGE_HEIGHT) / 2 + 2, USERPREFS_OEM_IMAGE_WIDTH,
-                         USERPREFS_OEM_IMAGE_HEIGHT, xbm);
+    BootSplash splash;
+    if (!getBootSplash(splash))
+        return;
+    const bool highRes = currentResolution == ScreenResolution::High;
+    if (splash.xbm) {
+        const int16_t textRoom = highRes ? FONT_HEIGHT_MEDIUM : 0;
+        display->drawXbm(x + (SCREEN_WIDTH - splash.width) / 2, y + (SCREEN_HEIGHT - textRoom - splash.height) / 2 + 2,
+                         splash.width, splash.height, splash.xbm);
     }
 
-    switch (USERPREFS_OEM_FONT_SIZE) {
+    switch (splash.fontSize) {
     case 0:
         display->setFont(FONT_SMALL);
         break;
@@ -2110,8 +2113,11 @@ void UIRenderer::drawOEMIconScreen(const char *upperMsg, OLEDDisplay *display, O
     }
 
     display->setTextAlignment(TEXT_ALIGN_LEFT);
-    const char *title = USERPREFS_OEM_TEXT;
-    if (currentResolution == ScreenResolution::High) {
+    const char *title = splash.text;
+    if (!splash.xbm) {
+        // Text-only splash: nothing to sit under, so centre it on every screen size
+        display->drawString(x + getStringCenteredX(title), y + (SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM) / 2, title);
+    } else if (highRes) {
         display->drawString(x + getStringCenteredX(title), y + SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM, title);
     }
     display->setFont(FONT_SMALL);
@@ -2141,8 +2147,6 @@ void UIRenderer::drawOEMBootScreen(OLEDDisplay *display, OLEDDisplayUiState *sta
     const char *region = myRegion ? myRegion->name : NULL;
     drawOEMIconScreen(region, display, state, x, y);
 }
-
-#endif
 
 // Navigation bar overlay implementation
 static int16_t lastFrameIndex = -1;

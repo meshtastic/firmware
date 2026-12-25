@@ -162,8 +162,8 @@ void test_configured_or_default_hop_limit()
     const uint8_t result = Default::getConfiguredOrDefaultHopLimit(config.lora.hop_limit);
 
 #if USERPREFS_EVENT_MODE
-    TEST_ASSERT_EQUAL_UINT8(Default::eventModeHopLimit, result);
-    TEST_ASSERT_EQUAL_UINT8(Default::eventModeHopLimit, Default::getConfiguredOrDefaultHopLimit(Default::eventModeHopLimit));
+    TEST_ASSERT_EQUAL_UINT8(eventMode::hopLimit(), result);
+    TEST_ASSERT_EQUAL_UINT8(eventMode::hopLimit(), Default::getConfiguredOrDefaultHopLimit(eventMode::hopLimit()));
 #else
     TEST_ASSERT_EQUAL_UINT8(HOP_MAX, result);
 #endif
@@ -178,7 +178,7 @@ void test_event_mode_caps_optimized_response()
     request.hop_limit = HOP_MAX - 4;
 
     RoutingModule module;
-    TEST_ASSERT_EQUAL_UINT8(std::min<uint8_t>(6, Default::eventModeHopLimit), module.getHopLimitForResponse(request));
+    TEST_ASSERT_EQUAL_UINT8(std::min<uint8_t>(6, eventMode::hopLimit()), module.getHopLimitForResponse(request));
 }
 #endif
 

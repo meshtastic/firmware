@@ -173,14 +173,18 @@ constexpr bool shouldDeferBootPersistence(bool bootInitializationInProgress, boo
     return bootInitializationInProgress && (!configLoadComplete || configDecodeFailed);
 }
 
-#if USERPREFS_EVENT_MODE
-static constexpr auto RADIO_PROFILE_STORAGE = radioProfileStoragePaths(true);
-#else
-static constexpr auto RADIO_PROFILE_STORAGE = radioProfileStoragePaths(false);
-#endif
-static constexpr const char *configFileName = RADIO_PROFILE_STORAGE.config;
-static constexpr const char *channelFileName = RADIO_PROFILE_STORAGE.channels;
-static constexpr const char *backupFileName = RADIO_PROFILE_STORAGE.backup;
+// The active radio profile's files. Event mode is decided at boot, so loadFromDisk() picks the set before any access.
+inline const char *configFileName = STANDARD_CONFIG_FILE_NAME;
+inline const char *channelFileName = STANDARD_CHANNEL_FILE_NAME;
+inline const char *backupFileName = STANDARD_BACKUP_FILE_NAME;
+
+inline void selectRadioProfileStorage(bool eventMode)
+{
+    const auto paths = radioProfileStoragePaths(eventMode);
+    configFileName = paths.config;
+    channelFileName = paths.channels;
+    backupFileName = paths.backup;
+}
 static constexpr const char *uiconfigFileName = "/prefs/uiconfig.proto";
 static constexpr const char *moduleConfigFileName = "/prefs/module.proto";
 
@@ -508,6 +512,8 @@ class NodeDB
                    bool fullAtomic = true);
 
     void installRoleDefaults(meshtastic_Config_DeviceConfig_Role role);
+    /// The module-config half of installRoleDefaults(), for when the rest of config must stay as it is
+    void installRoleModuleDefaults(meshtastic_Config_DeviceConfig_Role role);
 
     const meshtastic_NodeInfoLite *readNextMeshNode(uint32_t &readIndex);
 
@@ -697,6 +703,10 @@ class NodeDB
 
     bool notifyPendingLicensedIdentityMigration();
 
+    /// Tell the app when event mode found no room at boot for its own config and channel files.
+    /// saveToDisk() skips them then, so changes last only until the next reboot. False when nothing was sent.
+    bool notifyEventStorageFull();
+
     bool createNewIdentity();
 
     /// Mint the identity keypair outside the boot path and re-seat my_node_num == crc32(public_key).
@@ -765,11 +775,9 @@ class NodeDB
     // Defer automatic writes until config load is healthy to protect device and node data from damaged configs.
     bool bootInitializationInProgress = true;
     bool configLoadComplete = false;
-#if USERPREFS_EVENT_MODE
     // The active event profile is intentionally non-durable when there was not
     // enough room to create it safely at boot. A later boot retries the check.
     bool eventProfileStorageUnavailable = false;
-#endif
     uint32_t lastNodeDbSave = 0;     // when we last saved our db to flash
     uint32_t lastFullEvictionMs = 0; // when we last evicted to admit a new node, once the db is full
     uint32_t lastBackupAttempt = 0;  // when we last tried a backup automatically or manually

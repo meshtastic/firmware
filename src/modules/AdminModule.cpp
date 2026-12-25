@@ -34,6 +34,7 @@
 #endif
 
 #include "Default.h"
+#include "EventMode.h"
 #include "MeshRadio.h"
 #include "MessageStore.h"
 #include "RadioInterface.h"
@@ -947,6 +948,12 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             requiresReboot = false;
         }
         config.device = c.payload_variant.device;
+        // In event mode nobody is a Router or Router Late. Clamp before the role checks below,
+        // so a refused router role doesn't install router defaults on the way to CLIENT.
+        if (eventMode::active() && (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+                                    config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE)) {
+            config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+        }
         if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_NONE &&
             (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
              config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE)) {
@@ -956,8 +963,8 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             sendWarning(meshtastic_ClientNotification_NotificationType_ROUTER_REBROADCAST_NONE_REJECTED, warning);
         }
         // If we're setting router role for the first time, install its intervals
-        if (existingRole != c.payload_variant.device.role) {
-            nodeDB->installRoleDefaults(c.payload_variant.device.role);
+        if (existingRole != config.device.role) {
+            nodeDB->installRoleDefaults(config.device.role);
             changes |= SEGMENT_NODEDATABASE | SEGMENT_DEVICESTATE; // Some role defaults affect owner
         }
         if (config.device.node_info_broadcast_secs < min_node_info_broadcast_secs) {
@@ -974,13 +981,6 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                 requiresReboot = true;
             }
         }
-#if USERPREFS_EVENT_MODE
-        // If we're in event mode, nobody is a Router or Router Late
-        if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
-            config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
-            config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
-        }
-#endif
         break;
     } // case meshtastic_Config_device_tag
     case meshtastic_Config_position_tag:

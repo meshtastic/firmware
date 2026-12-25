@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "Default.h"
+#include "EventMode.h"
 #include "ProtobufModule.h"
 #include "concurrency/OSThread.h"
 
@@ -127,16 +128,13 @@ class PositionModule : public ProtobufModule<meshtastic_Position>, private concu
     bool hasGPS();
     uint32_t lastSentReply = 0; // Last time we sent a position reply (used for reply throttling only)
 
-#if USERPREFS_EVENT_MODE
-    // In event mode we want to prevent excessive position broadcasts
-    // we set the minimum interval to 5m
+    // In event mode we want to prevent excessive position broadcasts: the minimum interval is 5m
     const uint32_t minimumTimeThreshold =
-        max(uint32_t(300000), Default::getConfiguredOrDefaultMs(config.position.broadcast_smart_minimum_interval_secs,
-                                                                default_broadcast_smart_minimum_interval_secs));
-#else
-    const uint32_t minimumTimeThreshold = Default::getConfiguredOrDefaultMs(config.position.broadcast_smart_minimum_interval_secs,
-                                                                            default_broadcast_smart_minimum_interval_secs);
-#endif
+        eventMode::active()
+            ? max(uint32_t(300000), Default::getConfiguredOrDefaultMs(config.position.broadcast_smart_minimum_interval_secs,
+                                                                      default_broadcast_smart_minimum_interval_secs))
+            : Default::getConfiguredOrDefaultMs(config.position.broadcast_smart_minimum_interval_secs,
+                                                default_broadcast_smart_minimum_interval_secs);
 };
 
 struct SmartPosition {
