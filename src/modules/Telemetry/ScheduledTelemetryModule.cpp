@@ -1,6 +1,6 @@
 #include "configuration.h"
 
-#if HAS_TELEMETRY
+#if HAS_TELEMETRY && (!MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR || !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR)
 
 #include "ScheduledTelemetryModule.h"
 
@@ -62,7 +62,8 @@ uint32_t ScheduledTelemetryCore::lastMeshMs() const
 
 bool ScheduledTelemetryCore::readsSensors()
 {
-    return measuring && !sensorListHook().empty();
+    // Not the sleep-capable list: Power, Health and some Environment sensors are fixed and absent from it
+    return measuring && foundSensors;
 }
 
 uint32_t ScheduledTelemetryCore::msUntilNeededAwake()
@@ -239,7 +240,8 @@ bool ScheduledTelemetryCore::screenShowsModule()
 
 bool ScheduledTelemetryCore::startMeasuring(uint32_t &firstRunMs)
 {
-    if (firstRunMs == UINT32_MAX) {
+    foundSensors = firstRunMs != UINT32_MAX;
+    if (!foundSensors) {
         if (!measurementEnabledHook() || !isPowerSavingSensor())
             return false;
         LOG_WARN("%s: no sensor found, keep sleeping on the read schedule", tag());
@@ -292,10 +294,12 @@ int32_t ScheduledTelemetryCore::runSchedule(uint32_t pollMs)
 
     if (meshDue) {
         bool sent = false;
-        if (shouldSendToMesh(historyHasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue, meshAllowed))
+        if (shouldSendToMesh(historyHasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue, meshAllowed)) {
             sent = c.batchReadings ? sendBufferedTelemetry() : sendTelemetry(NODENUM_BROADCAST, false);
-        if (sent) {
+            // One attempt per request: a failed one leaves the reading to the scheduled retries, not a sleep-blocking loop
             immediateSendRequested = false;
+        }
+        if (sent) {
             schedule.onMeshSent(nowMs);
             noteSentToMesh();
             if (transmitHistory)
