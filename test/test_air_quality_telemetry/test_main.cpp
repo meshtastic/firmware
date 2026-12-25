@@ -151,6 +151,30 @@ static void test_store_fileSurvivesReopen()
     TEST_ASSERT_FALSE(r.publishedMask & TELEMETRY_PUBLISHED_MESH);
 }
 
+// A filesystem whose files cannot be opened, as flash failing under the store would behave
+struct UnopenableFs {
+    bool exists(const char *path) { return FSCom.exists(path); }
+    bool remove(const char *path) { return FSCom.remove(path); }
+    template <typename M> auto open(const char *, M) -> decltype(FSCom.open(STORE_PATH, FILE_O_READ)) { return {}; }
+};
+
+// A file that is there but cannot be opened is an I/O error, not a new layout: it keeps its readings
+static void test_store_fileKeptWhenUnopenable()
+{
+    freshStoreFile();
+    {
+        FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
+        TEST_ASSERT_TRUE(s.push(11U, 1000U));
+    }
+    UnopenableFs failing;
+    auto *broken = makeFileTelemetryStore<uint32_t>(STORE_PATH, 4, failing);
+    TEST_ASSERT_FALSE(broken->isUsable());
+    delete broken;
+
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
+    TEST_ASSERT_EQUAL_UINT16(1, s.size());
+}
+
 // Reopening at a different capacity cannot reuse the slots, so the file is rebuilt rather than
 // decoded as nonsense. Same path as a firmware build whose payload struct changed size.
 static void test_store_fileRebuiltWhenGeometryChanges()
@@ -361,6 +385,7 @@ void setup()
 #ifdef FSCom
     RUN_TEST(test_store_fileHonoursContract);
     RUN_TEST(test_store_fileSurvivesReopen);
+    RUN_TEST(test_store_fileKeptWhenUnopenable);
     RUN_TEST(test_store_fileRebuiltWhenGeometryChanges);
     RUN_TEST(test_store_fileRebuiltWhenTruncated);
     RUN_TEST(test_store_fileKeepsOrderAcrossReopenWhenFull);
