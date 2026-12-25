@@ -3673,22 +3673,25 @@ static bool filesystemStillReadable()
     concurrency::LockGuard g(spiLock);
 
     auto dir = FSCom.open("/prefs", FILE_O_READ);
-    if (!dir)
-        return false;
-    dir.close();
+    const bool dirReadable = !!dir;
+    if (dirReadable)
+        dir.close();
 
-    // An existing pref proves the metadata chain resolves; a fresh device has none to check.
+    // A directory open can fail transiently. Try each known preference before giving up.
+    bool found = false;
     for (const char *name : {deviceStateFileName, configFileName, channelFileName}) {
         if (!FSCom.exists(name))
             continue;
+        found = true;
         auto f = FSCom.open(name, FILE_O_READ);
         if (!f)
-            return false;
+            continue;
         const bool readable = f.read() >= 0;
         f.close();
-        return readable;
+        if (readable)
+            return true;
     }
-    return true;
+    return dirReadable && !found;
 }
 
 bool NodeDB::saveToDisk(int saveWhat)
