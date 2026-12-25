@@ -33,6 +33,7 @@
 namespace
 {
 constexpr uint16_t kPreferredBleMtu = 517;
+constexpr int32_t kAdvertisingRetryMs = 1000;
 constexpr uint16_t kPreferredBleTxOctets = 251;
 constexpr uint16_t kPreferredBleTxTimeUs = (kPreferredBleTxOctets + 14) * 8;
 } // namespace
@@ -223,16 +224,17 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
     {
         // Service a deferred advertising restart from onDisconnect, gated on ble_hs_synced() so we
         // never re-enter the GAP API while the host is still mid-reset.
-        if (pendingStartAdvertising) {
-            if (checkIsConnected()) {
-                pendingStartAdvertising = false; // a new physical connection beat us to it; nothing to do
-            } else if (ble_hs_synced()) {
-                pendingStartAdvertising = false;
-                if (nimbleBluetooth) {
-                    nimbleBluetooth->startAdvertising();
+        if (pendingStartAdvertising.exchange(false)) {
+            // Do not restart an inactive/draining server, or one that already has a physical connection.
+            if (!bleDraining && nimbleBluetooth && nimbleBluetooth->isActive() && !checkIsConnected()) {
+                if (!ble_hs_synced()) {
+                    pendingStartAdvertising = true;
+                    return 200; // host still re-syncing after a reset; retry shortly
                 }
-            } else {
-                return 200; // host still re-syncing after a reset; retry shortly
+                if (!nimbleBluetooth->startAdvertising()) {
+                    pendingStartAdvertising = true;
+                    return kAdvertisingRetryMs; // a transient start failure must not strand the device
+                }
             }
         }
 
@@ -261,7 +263,7 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
         }
 
         // the run is triggered via NimbleBluetoothToRadioCallback and NimbleBluetoothFromRadioCallback
-        return INT32_MAX;
+        return pendingStartAdvertising ? 0 : INT32_MAX;
     }
 
     virtual void onConfigStart() override
@@ -811,9 +813,14 @@ class NimbleBluetoothServerCallback : public BLEServerCallbacks
     }
 };
 
-void NimbleBluetooth::startAdvertising()
+bool NimbleBluetooth::startAdvertising()
 {
+    if (bleDraining || !ble_hs_synced())
+        return false;
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    // The Arduino BLE host-sync callback can already have recovered advertising.
+    if (pAdvertising->isAdvertising())
+        return true;
     pAdvertising->stop();
     pAdvertising->reset();
 
@@ -830,9 +837,10 @@ void NimbleBluetooth::startAdvertising()
 
     if (!pAdvertising->start(0)) {
         LOG_ERROR("BLE advertising start failed");
-    } else {
-        LOG_DEBUG("BLE Advertising started");
+        return false;
     }
+    LOG_DEBUG("BLE Advertising started");
+    return true;
 }
 
 void NimbleBluetooth::shutdown()
@@ -991,7 +999,10 @@ void NimbleBluetooth::setup()
     static NimbleBluetoothServerCallback serverCallbacks(this); // safe: NimbleBluetooth is a never-deleted singleton
     bleServer->setCallbacks(&serverCallbacks);
     setupService();
-    startAdvertising();
+    if (!startAdvertising()) {
+        pendingStartAdvertising = true;
+        bluetoothPhoneAPI->setIntervalFromNow(kAdvertisingRetryMs);
+    }
 }
 
 void NimbleBluetooth::setupService()
