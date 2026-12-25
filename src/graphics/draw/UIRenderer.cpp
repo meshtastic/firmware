@@ -1934,7 +1934,7 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     // Compact panels: GPS status row above is shared; scroll down for coordinates+elevation.
 #if defined(OLED_COMPACT_UI)
     if (compactPanel) {
-        if (positionViewIndex == 0) {
+        if (positionViewIndex == 0 && !config.position.fixed_position) {
             // Compass comes from the IMU/magnetometer, not GPS - keep it showing even with GPS off.
             const int compassTop = textPos[line];
             int availableHeight = SCREEN_HEIGHT - compassTop - 1;
@@ -1981,7 +1981,7 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
 #endif
 
     // If GPS is off or not present (and position isn't fixed), no need to display these parts
-    if (hasGpsData) {
+    if (hasGpsData && !config.position.fixed_position) {
         // === Second Row: Last GPS Fix ===
         // When showing the phone's position, "Last:" is the age of the last phone update instead.
         uint32_t delta = 0;
@@ -2007,7 +2007,9 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
         } else {
             display->drawString(x + BASEUI_BODY_LR_MARGIN, textPos[line++] + y, "Last: ?");
         }
+    }
 
+    if (hasGpsData) {
         // === Third Row: Line 1 GPS Info ===
         UIRenderer::drawGpsCoordinates(display, x, textPos[line++] + y, gpsStatus, "line1");
 
@@ -2029,7 +2031,7 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     }
 #if !defined(OLED_TINY)
     // === Draw Compass ===
-    if (validHeading || statusLine1) {
+    if (!config.position.fixed_position && (validHeading || statusLine1)) {
         // --- Compass Rendering: landscape (wide) screens use original side-aligned logic ---
         if (SCREEN_WIDTH > SCREEN_HEIGHT) {
             const int16_t topY = textPos[1] + y;
