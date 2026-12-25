@@ -165,6 +165,14 @@ static uint32_t currentPeer = 0;
 static std::vector<int> seenChannels;
 static std::vector<uint32_t> seenPeers;
 
+// Unread channel messages, per channel index, cleared when the thread is shown
+static uint8_t unreadPerChannel[MAX_NUM_CHANNELS] = {};
+
+uint8_t getUnreadCount(uint8_t channelIndex)
+{
+    return channelIndex < MAX_NUM_CHANNELS ? unreadPerChannel[channelIndex] : 0;
+}
+
 // Public helper so menus / store can clear stale registries
 void clearThreadRegistries()
 {
@@ -413,6 +421,10 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
 
     // Clear the unread message indicator when viewing the message
     hasUnreadMessage = false;
+    if (currentMode == ThreadMode::ALL)
+        memset(unreadPerChannel, 0, sizeof(unreadPerChannel));
+    else if (currentMode == ThreadMode::CHANNEL && currentChannel >= 0 && currentChannel < (int)MAX_NUM_CHANNELS)
+        unreadPerChannel[currentChannel] = 0;
 
     // Filter messages based on thread mode
     std::deque<StoredMessage> filtered;
@@ -1164,6 +1176,10 @@ void handleNewMessage(OLEDDisplay *display, const StoredMessage &sm, const mesht
         const bool menuShowing = NotificationRenderer::isMenuShowing();
 
         const bool isMuted = isMutedForPacket(packet);
+
+        if (!isMuted && sm.type == MessageType::BROADCAST && sm.channelIndex < MAX_NUM_CHANNELS &&
+            unreadPerChannel[sm.channelIndex] < UINT8_MAX)
+            unreadPerChannel[sm.channelIndex]++;
 
         // Banner logic
         const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(packet.from);
