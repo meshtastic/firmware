@@ -251,8 +251,8 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         display->drawString(centerX + 1, bigY, big.value);
         display->setFont(FONT_SMALL);
         captionY = bigY + FONT_HEIGHT_LARGE - 3;
-        // Only where a row is free below the large value: on 64x32 the last row runs into it
-        showAge = ageY >= bigY + FONT_HEIGHT_LARGE - 3;
+        // Only where a row is free below the large value and its caption: on 64x32 the last row runs into them
+        showAge = ageY >= captionY + (big.caption != nullptr ? FONT_HEIGHT_SMALL - 3 : 0);
     }
 
     display->setTextAlignment(TEXT_ALIGN_CENTER);
