@@ -62,6 +62,18 @@ static uint64_t digitalReads(uint64_t mask, uint64_t maskAvailable)
     return res;
 }
 
+uint64_t remoteHardwarePinMask(const meshtastic_ModuleConfig_RemoteHardwareConfig &conf)
+{
+    uint64_t mask = 0;
+    for (pb_size_t i = 0; i < conf.available_pins_count; i++) {
+        const uint8_t pin = conf.available_pins[i].gpio_pin;
+        if (isRemoteHardwarePin(pin)) {
+            mask |= 1ULL << pin;
+        }
+    }
+    return mask;
+}
+
 RemoteHardwareModule::RemoteHardwareModule()
     : ProtobufModule("remotehardware", meshtastic_PortNum_REMOTE_HARDWARE_APP, &meshtastic_HardwareMessage_msg),
       concurrency::OSThread("RemoteHardware")
@@ -70,9 +82,7 @@ RemoteHardwareModule::RemoteHardwareModule()
     boundChannel = Channels::gpioChannel;
 
     // Pull available pin allowlist from config and build a bitmask out of it for fast comparisons later
-    for (uint8_t i = 0; i < 4; i++) {
-        availablePins += 1ULL << moduleConfig.remote_hardware.available_pins[i].gpio_pin;
-    }
+    availablePins = remoteHardwarePinMask(moduleConfig.remote_hardware);
 }
 
 bool RemoteHardwareModule::handleReceivedProtobuf(const meshtastic_MeshPacket &req, meshtastic_HardwareMessage *pptr)
@@ -112,6 +122,7 @@ bool RemoteHardwareModule::handleReceivedProtobuf(const meshtastic_MeshPacket &r
 
         case meshtastic_HardwareMessage_Type_WATCH_GPIOS: {
             watchGpios = p.gpio_mask;
+            watchChannel = req.channel;
             lastWatchMsec = 0; // Force a new publish soon
             previousWatch =
                 ~watchGpios;   // generate a 'previous' value which is guaranteed to not match (to force an initial publish)
@@ -143,7 +154,6 @@ int32_t RemoteHardwareModule::runOnce()
             lastWatchMsec = millis();
 
             if (curVal != previousWatch) {
-                previousWatch = curVal;
                 LOG_INFO("Broadcast GPIOS 0x%llx changed", curVal);
 
                 // Something changed!  Tell the world with a broadcast message
@@ -151,8 +161,12 @@ int32_t RemoteHardwareModule::runOnce()
                 r.type = meshtastic_HardwareMessage_Type_GPIOS_CHANGED;
                 r.gpio_value = curVal;
                 meshtastic_MeshPacket *p = allocDataProtobuf(r);
-                if (p)
-                    service->sendToMesh(p);
+                if (p) {
+                    p->channel = watchChannel;
+                    // An unsent change stays pending for the next interval
+                    if (service->sendToMesh(p) == ERRNO_OK)
+                        previousWatch = curVal;
+                }
             }
         }
     } else {

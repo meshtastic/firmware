@@ -3,6 +3,15 @@
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/remote_hardware.pb.h"
 
+/// Whether an available_pins row names a pin: 0 is an unset row, and a pin has to fit the 64-bit mask.
+constexpr bool isRemoteHardwarePin(uint8_t pin)
+{
+    return pin != 0 && pin < 64;
+}
+
+/// The pins the config lists, a bit for each.
+uint64_t remoteHardwarePinMask(const meshtastic_ModuleConfig_RemoteHardwareConfig &conf);
+
 /**
  * A module that provides easy low-level remote access to device hardware.
  */
@@ -10,6 +19,9 @@ class RemoteHardwareModule : public ProtobufModule<meshtastic_HardwareMessage>, 
 {
     /// The current set of GPIOs we've been asked to watch for changes
     uint64_t watchGpios = 0;
+
+    /// The channel the watch was asked for on, where its reports go
+    ChannelIndex watchChannel = 0;
 
     /// The previously read value of watched pins
     uint64_t previousWatch = 0;
