@@ -43,8 +43,7 @@ template <typename FsT> class FileTelemetryStoreCore
     FsT &fs;
     const char *path;
     Header hdr = {};
-    bool usable = false;   // readable: its readings stay available, also to a RAM fallback
-    bool writable = false; // takes new readings and marks
+    bool usable = false;
 
     // Derived from the records on open, never persisted: a header committed per push could not
     // roll back a push that overwrote the oldest slot.
@@ -67,18 +66,6 @@ template <typename FsT> class FileTelemetryStoreCore
     {
         concurrency::LockGuard g(spiLock);
         return fs.exists(path);
-    }
-
-    /// false when the file cannot be opened, so its size is unknown
-    bool fileSize(uint32_t &n)
-    {
-        concurrency::LockGuard g(spiLock);
-        auto f = fs.open(path, FILE_O_READ);
-        if (!f)
-            return false;
-        n = f.size();
-        f.close();
-        return true;
     }
 
     /// Into buf
@@ -159,36 +146,32 @@ template <typename FsT> class FileTelemetryStoreCore
         return ok;
     }
 
-    enum class HeaderRead : uint8_t { Ok, Short, IoError };
-    HeaderRead readHeader()
+    /// @return false when the file cannot be opened; a header that does not read stays zeroed, so it matches no layout
+    bool readHeader(uint32_t &fileSize)
     {
         concurrency::LockGuard g(spiLock);
         auto f = fs.open(path, FILE_O_READ);
         if (!f)
-            return HeaderRead::IoError;
-        const bool ok = f.read((uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr);
+            return false;
+        fileSize = f.size();
+        if (f.read((uint8_t *)&hdr, sizeof(hdr)) != sizeof(hdr))
+            hdr = {};
         f.close();
-        return ok ? HeaderRead::Ok : HeaderRead::Short;
+        return true;
     }
 
     /// Rebuild ring order from the records themselves; the oldest is the lowest sequence present.
     /// A torn slot between valid ones stays inside the span, unreadable through at(), so indices keep matching slots
-    /// @return false if a slot could not be read at all (I/O), so the view may be incomplete
-    bool scanSlots()
+    void scanSlots()
     {
         uint32_t oldestSeq = UINT32_MAX;
         uint16_t newest = 0;
         bool any = false;
-        bool readAll = true;
         head = count = 0;
         lastSeq = 0;
 
         for (uint16_t i = 0; i < hdr.slots; i++) {
-            if (!readSlot(i)) {
-                readAll = false;
-                continue;
-            }
-            if (!bufValid())
+            if (!readSlot(i) || !bufValid())
                 continue; // empty, or torn mid-write
 
             any = true;
@@ -204,7 +187,6 @@ template <typename FsT> class FileTelemetryStoreCore
         }
         if (any)
             count = (newest + hdr.slots - head) % hdr.slots + 1;
-        return readAll;
     }
 
   public:
@@ -218,37 +200,24 @@ template <typename FsT> class FileTelemetryStoreCore
         if (!buf)
             return;
 
-        // There but unreadable is an I/O error, not a layout change: keep the file and let the caller use RAM
         const bool exists = fileExists();
-        const HeaderRead header = exists ? readHeader() : HeaderRead::Short;
-        if (header == HeaderRead::IoError) {
+        uint32_t size = 0;
+        if (exists && !readHeader(size)) {
             LOG_ERROR("Telemetry store: cannot open %s", path);
             return;
         }
 
-        // A different payload layout or ring size cannot be read back - start over.
-        if (header != HeaderRead::Ok || hdr.magic != MAGIC || hdr.version != VERSION || hdr.recordSize != recordSize ||
-            hdr.slots != slots) {
+        // A different payload layout or ring size cannot be read back, and an interrupted preallocation leaves a
+        // file shorter than its header claims - start over.
+        if (hdr.magic != MAGIC || hdr.version != VERSION || hdr.recordSize != recordSize || hdr.slots != slots ||
+            size < offsetOf(slots)) {
             if (exists)
-                LOG_INFO("Telemetry store: %s has a different layout, recreating", path);
-            usable = writable = create(slots);
+                LOG_WARN("Telemetry store: %s is invalid or has a different layout, recreating", path);
+            usable = create(slots);
             return;
         }
 
-        uint32_t size;
-        if (!fileSize(size)) {
-            LOG_ERROR("Telemetry store: cannot open %s", path);
-            return;
-        }
-        // Shorter than the geometry its header claims: an interrupted preallocation leaves that,
-        // and readSlot() would run off the end
-        if (size < offsetOf(slots)) {
-            LOG_WARN("Telemetry store: %s is short of its geometry, recreating", path);
-            usable = writable = create(slots);
-            return;
-        }
-
-        usable = writable = true;
+        usable = true;
         scanSlots();
         LOG_INFO("Telemetry store: %s reopened, %u/%u readings", path, (unsigned)count, (unsigned)hdr.slots);
     }
@@ -260,7 +229,7 @@ template <typename FsT> class FileTelemetryStoreCore
 
     bool push(const void *metrics, uint32_t time, uint32_t deltaSecs)
     {
-        if (!writable || hdr.slots == 0)
+        if (!usable || hdr.slots == 0)
             return false;
 
         memset(buf, 0, recordSize);
@@ -270,28 +239,15 @@ template <typename FsT> class FileTelemetryStoreCore
         setU32At(DELTA_AT, deltaSecs);
         memcpy(buf + metricsAt, metrics, metricsSize);
 
-        // A full ring overwrites its oldest slot, so a failed write here has already damaged it
         const uint16_t slot = (head + count) % hdr.slots;
         if (!writeSlot(slot)) {
-            const uint32_t attemptedSeq = lastSeq + 1;
-            const uint16_t oldHead = head, oldCount = count;
-            const uint32_t oldSeq = lastSeq;
-            memset(buf, 0, recordSize);
-            if (!writeSlot(slot))
-                writable = false; // what it holds can still be read
-            // Order the ring from what the slots hold now: the failed write may still have landed in the oldest slot
-            if (!scanSlots()) {
-                // Unreadable slots would empty the view: keep the old one, minus the slot just written over
-                head = oldHead;
-                count = oldCount;
-                lastSeq = oldSeq;
-                if (count == hdr.slots) {
-                    head = (head + 1) % hdr.slots;
-                    count--;
-                }
-            }
             LOG_WARN("Telemetry store: %s slot %u write failed", path, (unsigned)slot);
-            return lastSeq == attemptedSeq; // the write landed after all: stored, so not stored again elsewhere
+            // A full ring overwrites its oldest slot, so that reading is gone; a retry writes the same slot
+            if (count == hdr.slots) {
+                head = (head + 1) % hdr.slots;
+                count--;
+            }
+            return false;
         }
 
         // The record carries its own order, so this is bookkeeping, not a second commit that could
@@ -306,8 +262,8 @@ template <typename FsT> class FileTelemetryStoreCore
     }
 
     uint16_t size() const { return usable ? count : 0; }
-    uint16_t capacity() const { return writable ? hdr.slots : 0; }
-    bool isUsable() const { return writable; }
+    uint16_t capacity() const { return usable ? hdr.slots : 0; }
+    bool isUsable() const { return usable; }
 
     bool at(uint16_t i, void *metrics, uint32_t &time, uint32_t &deltaSecs, uint8_t &publishedMask, uint32_t &seq)
     {
@@ -327,7 +283,7 @@ template <typename FsT> class FileTelemetryStoreCore
 
     void markPublished(const uint16_t *indices, uint16_t n, TelemetryPublishChannel ch)
     {
-        if (!writable)
+        if (!usable)
             return;
         concurrency::LockGuard g(spiLock);
         auto f = fs.open(path, TELEMETRY_STORE_O_RW);
