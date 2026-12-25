@@ -1200,8 +1200,9 @@ void Power::readPowerStatus()
         if (hasBattery) {
             batteryVoltageMv = batteryLevel->getBattVoltage();
             // If the AXP192 returns a valid battery percentage, use it
-            if (batteryLevel->getBatteryPercent() >= 0) {
-                batteryChargePercent = batteryLevel->getBatteryPercent();
+            const int measuredBatteryPercent = batteryLevel->getBatteryPercent();
+            if (measuredBatteryPercent >= 0) {
+                batteryChargePercent = measuredBatteryPercent;
             } else {
                 // If the AXP192 returns a percentage less than 0, the feature is either
                 // not supported or there is an error In that case, we compute an

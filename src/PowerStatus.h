@@ -71,8 +71,9 @@ class PowerStatus : public Status
 
     bool matches(const PowerStatus *newStatus) const
     {
-        return (newStatus->getHasBattery() != hasBattery || newStatus->getHasUSB() != hasUSB ||
-                newStatus->getBatteryVoltageMv() != batteryVoltageMv);
+        return !initialized || newStatus->hasBattery != hasBattery || newStatus->hasUSB != hasUSB ||
+               newStatus->isCharging != isCharging || newStatus->getBatteryVoltageMv() != batteryVoltageMv ||
+               newStatus->getBatteryChargePercent() != getBatteryChargePercent();
     }
     int updateStatus(const PowerStatus *newStatus)
     {
