@@ -101,6 +101,10 @@ class TrafficManagementModule : public MeshModule, private concurrency::OSThread
         return exhaustRequested && exhaustRequestedFrom == getFrom(&mp) && exhaustRequestedId == mp.id;
     }
 
+    /// Undecodable traffic is relayed by NextHopRouter::relayOpaquePacket() without reaching modules,
+    /// so the router calls this to apply unknown_packet_threshold. True means: do not relay.
+    bool shouldDropOpaque(const meshtastic_MeshPacket &mp);
+
     // Injectable monotonic clock (ms): tests advance s_testNowMs instead of sleeping across
     // ticks (mirrors HopScalingModule); production reads millis().
     inline static uint32_t s_testNowMs = 0;
