@@ -43,6 +43,7 @@ size_t SafeFile::write(uint8_t ch)
     if (!f)
         return 0;
 
+    ++expectedBytes;
     hash ^= ch;
     return f.write(ch);
 }
@@ -52,6 +53,7 @@ size_t SafeFile::write(const uint8_t *buffer, size_t size)
     if (!f)
         return 0;
 
+    expectedBytes += size;
     for (size_t i = 0; i < size; i++) {
         hash ^= buffer[i];
     }
@@ -64,7 +66,7 @@ size_t SafeFile::write(const uint8_t *buffer, size_t size)
  *
  * @return false for failure
  */
-bool SafeFile::close()
+bool SafeFile::close(bool commit)
 {
     if (!f)
         return false;
@@ -72,6 +74,14 @@ bool SafeFile::close()
     spiLock->lock();
     f.close();
     spiLock->unlock();
+
+    if (!commit) {
+        concurrency::LockGuard g(spiLock);
+        String filenameTmp = filename;
+        filenameTmp += ".tmp";
+        FSCom.remove(filenameTmp.c_str());
+        return false;
+    }
 
     if (!testReadback())
         return false;
@@ -101,14 +111,16 @@ bool SafeFile::testReadback()
     }
 
     int c = 0;
+    size_t bytesRead = 0;
     uint8_t test_hash = 0;
     while ((c = f2.read()) >= 0) {
+        ++bytesRead;
         test_hash ^= (uint8_t)c;
     }
     f2.close();
 
-    if (test_hash != hash) {
-        LOG_ERROR("Readback failed hash mismatch");
+    if (bytesRead != expectedBytes || test_hash != hash) {
+        LOG_ERROR("Readback failed length or hash check");
         return false;
     }
 
