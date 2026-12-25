@@ -183,9 +183,9 @@ class TelemetryScheduler
         if (mesh < ms)
             ms = mesh;
         if (c.mqttMs) {
-            const uint32_t mqtt = remaining(nowMs, lastMqttMs, c.mqttMs);
-            if (mqtt < ms)
-                ms = mqtt;
+            const uint32_t mqttRemainingMs = remaining(nowMs, lastMqttMs, c.mqttMs);
+            if (mqttRemainingMs < ms)
+                ms = mqttRemainingMs;
         }
         return ms;
     }

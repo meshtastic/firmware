@@ -161,9 +161,10 @@ void ScheduledTelemetryCore::captureReading(uint32_t nowMs, const TelemetryCaden
     // A reading the store refused does not count as the previous one for deltaSecs
     schedule.onRead(nowMs, onCadence, valid && stored, cadence.readMs, sharedReadAnchorMs(this));
 
-    // A mesh send due in this step copies the phone, so it would get the same reading twice
-    const bool meshCopySoon =
-        stored && schedule.meshDue(nowMs, lastMeshMs(), cadence) && !cadence.batchReadings && meshAirtimeAllowed();
+    // A mesh send due in this step copies the phone, so it would get the same reading twice. With the direct
+    // uplink the mesh does not take the reading, so the phone gets its own copy
+    const bool meshCopySoon = stored && meshTakesReadings(cadence) && schedule.meshDue(nowMs, lastMeshMs(), cadence) &&
+                              !cadence.batchReadings && meshAirtimeAllowed();
     if (valid && phoneConnected && !meshCopySoon && service->hasToPhoneRoomForTelemetry() &&
         sendTelemetry(NODENUM_BROADCAST, true) && stored)
         historyMarkNewestPublished(TELEMETRY_PUBLISHED_PHONE);
@@ -258,6 +259,12 @@ bool ScheduledTelemetryCore::startMeasuring(uint32_t &firstRunMs)
     return true;
 }
 
+bool ScheduledTelemetryCore::meshTakesReadings(const TelemetryCadence &c) const
+{
+    // With the direct uplink the broker takes the readings; the mesh only on an immediate request or as a fallback
+    return !(c.mqttMs && telemetryMqttUplinkConfigured()) || immediateSendRequested;
+}
+
 bool ScheduledTelemetryCore::meshFallbackDue(uint32_t nowMs, const TelemetryCadence &c)
 {
     const uint16_t capacity = historyCapacity();
@@ -317,8 +324,8 @@ int32_t ScheduledTelemetryCore::runSchedule(uint32_t pollMs)
 
     if (meshDue) {
         bool sent = false;
-        const bool meshTakesReadings = !directUplink || immediateSendRequested;
-        if (shouldSendToMesh(meshTakesReadings && historyHasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue, meshAllowed)) {
+        if (shouldSendToMesh(meshTakesReadings(c) && historyHasUnpublishedNewest(TELEMETRY_PUBLISHED_MESH), meshDue,
+                             meshAllowed)) {
             sent = c.batchReadings ? sendBufferedTelemetry() : sendTelemetry(NODENUM_BROADCAST, false);
             // One attempt per request: a failed one leaves the reading to the scheduled retries, not a sleep-blocking loop
             immediateSendRequested = false;

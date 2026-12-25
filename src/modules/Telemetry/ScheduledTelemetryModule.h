@@ -110,6 +110,7 @@ class ScheduledTelemetryCore : public BaseTelemetryModule
     bool startMeasuring(uint32_t &firstRunMs);
     /// Direct uplink: the readings the broker has not taken, plus those due before it can next take them, would no
     /// longer fit the store. With the broker out of reach that is one publish interval's readings.
+    bool meshTakesReadings(const TelemetryCadence &c) const;
     bool meshFallbackDue(uint32_t nowMs, const TelemetryCadence &c);
     void notifySleepAfterSend();
     /// One scheduled step: read when due, publish to mesh and MQTT, then sleep or return ms to the next action.
