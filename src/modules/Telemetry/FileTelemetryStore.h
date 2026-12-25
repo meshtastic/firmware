@@ -268,10 +268,10 @@ template <typename FsT> class FileTelemetryStoreCore
         const uint16_t slot = (head + count) % hdr.slots;
         if (!writeSlot(slot)) {
             memset(buf, 0, recordSize);
-            if (writeSlot(slot))
-                scanSlots(); // that slot is gone, the rest of the ring is still good
-            else
+            if (!writeSlot(slot))
                 writable = false; // what it holds can still be read
+            // Order the ring from what the slots hold now: the failed write may still have landed in the oldest slot
+            scanSlots();
             LOG_WARN("Telemetry store: %s slot %u write failed", path, (unsigned)slot);
             return false;
         }
@@ -320,13 +320,13 @@ template <typename FsT> class FileTelemetryStoreCore
             if (indices[k] >= size())
                 continue;
             // Just the mask byte; the metrics beside it are unchanged
-            const uint32_t at = offsetOf((head + indices[k]) % hdr.slots) + MASK_AT;
+            const uint32_t maskOffset = offsetOf((head + indices[k]) % hdr.slots) + MASK_AT;
             uint8_t mask = 0;
-            f.seek(at);
+            f.seek(maskOffset);
             if (f.read(&mask, 1) != 1 || (mask & ch))
                 continue; // already marked: skip the write rather than rewrite the same byte
             mask |= ch;
-            f.seek(at);
+            f.seek(maskOffset);
             ok = f.write(&mask, 1) == 1 && ok;
         }
         f.flush();

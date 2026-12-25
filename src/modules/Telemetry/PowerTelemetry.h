@@ -89,7 +89,6 @@ class PowerTelemetryModule : private concurrency::OSThread,
         unregisterForSharedSleep();
         return disable();
     }
-
 };
 
 #endif

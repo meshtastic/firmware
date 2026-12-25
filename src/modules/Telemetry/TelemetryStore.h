@@ -162,9 +162,13 @@ template <typename T> uint16_t copyTelemetryReadings(TelemetryStore<T> &from, Te
 {
     uint16_t copied = 0;
     TelemetryReading<T> r;
+    bool gap = false; // a reading was skipped, so the next one's delta no longer measures from its predecessor
     for (uint16_t i = 0; i < from.size(); i++) {
-        if (!from.at(i, r) || !to.push(r.metrics, r.time, r.deltaSecs))
+        if (!from.at(i, r) || !to.push(r.metrics, r.time, gap ? 0 : r.deltaSecs)) {
+            gap = true;
             continue;
+        }
+        gap = false;
         for (TelemetryPublishChannel ch : {TELEMETRY_PUBLISHED_MESH, TELEMETRY_PUBLISHED_PHONE, TELEMETRY_PUBLISHED_MQTT}) {
             if (r.publishedMask & ch)
                 to.markPublished(to.size() - 1, ch);

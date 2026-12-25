@@ -1,5 +1,10 @@
 #pragma once
 
+#include "configuration.h"
+
+// The scheduler needs TelemetrySensor, which exists only with a sensor group built in
+#if HAS_TELEMETRY && (!MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR || !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR)
+
 #include "BaseTelemetryModule.h"
 #include "Default.h"
 #include "MeshService.h"
@@ -73,7 +78,8 @@ class ScheduledTelemetryCore : public BaseTelemetryModule
     bool hasLatest = false;
     bool latestSeeded = false; // latest came from history, not from a read this boot
     bool warmingUp = false;
-    bool measuring = false; // initialised with sensors to read, so it takes part in the shared sleep
+    bool measuring = false;    // initialised with sensors to read, so it takes part in the shared sleep
+    bool foundSensors = false; // a sensor answered at init, fixed or sleep-capable
     bool firstTime = true;
     bool immediateSendRequested = false;
     bool latestOnPhone = false; // the newest reading already reached the phone queue, as its own packet or a mesh copy
@@ -208,3 +214,5 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
             LOG_ERROR("%s history: no memory for a store, telemetry disabled", Derived::TAG);
     }
 };
+
+#endif

@@ -831,6 +831,16 @@ static void test_store_copyKeepsReadingsAndMasks()
     TEST_ASSERT_TRUE(small.at(0, r));
     TEST_ASSERT_EQUAL_UINT32(20U, r.metrics.pm25_standard);
     TEST_ASSERT_EQUAL_UINT8(TELEMETRY_PUBLISHED_MQTT, r.publishedMask);
+
+    // Past an unreadable reading the next delta is unknown, not measured from the reading before the hole
+    HoleStore holed(1);
+    holed.push(aq(1), 0U, 60U);
+    holed.push(aq(2), 0U, 60U);
+    holed.push(aq(3), 0U, 60U);
+    RamTelemetryStore<meshtastic_AirQualityMetrics> after(4);
+    TEST_ASSERT_EQUAL_UINT16(2, copyTelemetryReadings(holed, after));
+    TEST_ASSERT_TRUE(after.at(1, r));
+    TEST_ASSERT_EQUAL_UINT32(0U, r.deltaSecs);
 }
 
 // ------------------------------------------------------------------ shared deep sleep
