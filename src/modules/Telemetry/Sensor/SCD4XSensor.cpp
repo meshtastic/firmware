@@ -3,9 +3,36 @@
 #if !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR && __has_include(<SensirionI2cScd4x.h>)
 
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
+#include "FSCommon.h"
 #include "SCD4XSensor.h"
+#include "SPILock.h"
+#include "SafeFile.h"
+#ifdef ARCH_ESP32
+#include <esp_system.h>
+#endif
 
 #define SCD4X_NO_ERROR 0
+
+namespace
+{
+// The last reset left the sensor powered (deep sleep wake, software reset): it may still be measuring. After a power-on
+// or anything unidentified it is idle and needs the full init.
+bool sensorStayedPowered()
+{
+// A board that switches a peripheral rail off before sleeping may power the sensor from it, which the reset reason
+// can't tell, so it always gets the full init.
+// TODO: untested on such a board (e.g. a RAK4631 with the sensor on the switched 3V3 rail)
+#if defined(PIN_3V3_EN) || defined(PIN_POWER_EN) || defined(VEXT_ENABLE)
+    return false;
+#elif defined(ARCH_NRF52)
+    return readResetReason() & (POWER_RESETREAS_OFF_Msk | POWER_RESETREAS_SREQ_Msk);
+#elif defined(ARCH_ESP32)
+    return esp_reset_reason() == ESP_RST_DEEPSLEEP || esp_reset_reason() == ESP_RST_SW;
+#else
+    return false;
+#endif
+}
+} // namespace
 
 SCD4XSensor::SCD4XSensor() : TelemetrySensor(meshtastic_TelemetrySensorType_SCD4X, "SCD4X") {}
 
@@ -27,6 +54,15 @@ bool SCD4XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
     // From SCD4X library
     delay(30);
+
+    // Only low power keeps measuring through sleep: normal mode is stopped between reads (canSleep)
+    loadPowerMode();
+
+    if (lowPower && keepRunningMeasurement()) {
+        status = 1;
+        initI2CSensor();
+        return true;
+    }
 
     // Stop periodic measurement
     if (!stopMeasurement()) {
@@ -68,22 +104,41 @@ bool SCD4XSensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
 
 bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 {
-
-    if (state != SCD4X_MEASUREMENT) {
-        LOG_ERROR("%s: Not in measurement mode", sensorName);
-        return false;
-    }
-
-    uint16_t co2, error;
-    float temperature, humidity;
-
 #ifdef SCD4X_I2C_CLOCK_SPEED
     LOG_DEBUG("%s: reclock speed %uHz", sensorName, SCD4X_I2C_CLOCK_SPEED);
     ReClockI2CGuard clockGuard(reClockI2C, SCD4X_I2C_CLOCK_SPEED);
 #endif /* SCD4X_I2C_CLOCK_SPEED */
 
+    if (state != SCD4X_MEASUREMENT) {
+        LOG_ERROR("%s: Not in measurement mode", sensorName);
+        // A failed restart is never retried by the scheduler (low-power mode does not sleep): retry it here
+        if (state == SCD4X_IDLE && startMeasurement())
+            co2MeasureStarted = millis();
+        return false;
+    }
+
+    uint16_t co2 = 0, error = SCD4X_NO_ERROR;
+    float temperature, humidity;
+
     bool dataReady = false;
     uint8_t dataReadyTries = 0;
+
+    // The reading taken at init stands in until the sensor has a newer one, for one update interval at most. A failed
+    // query counts as no newer data
+    if (hasInitReading) {
+        if (initReadingFresh() && (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR || !dataReady)) {
+            hasInitReading = false;
+            measurement->variant.air_quality_metrics.has_co2_temperature = true;
+            measurement->variant.air_quality_metrics.has_co2_humidity = true;
+            measurement->variant.air_quality_metrics.has_co2 = true;
+            measurement->variant.air_quality_metrics.co2_temperature = initTemperature;
+            measurement->variant.air_quality_metrics.co2_humidity = initHumidity;
+            measurement->variant.air_quality_metrics.co2 = initCo2;
+            return true;
+        }
+        hasInitReading = false;
+        dataReady = false;
+    }
 
     while (!dataReady && (dataReadyTries < SCD4X_MAX_RETRIES)) {
         error = scd4x.getDataReadyStatus(dataReady);
@@ -96,8 +151,14 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
 
     if (error != SCD4X_NO_ERROR || !dataReady) {
         LOG_ERROR("SCD4X: Data is not ready");
+        // The kept measurement was not running after all: start it the full way, again on the next read if this fails
+        if (keptAtInit && stopMeasurement() && startMeasurement()) {
+            keptAtInit = false;
+            co2MeasureStarted = millis();
+        }
         return false;
     }
+    keptAtInit = false;
 
     error = scd4x.readMeasurement(co2, temperature, humidity);
 
@@ -163,6 +224,26 @@ bool SCD4XSensor::performFRC(uint32_t targetCO2)
     return true;
 }
 
+bool SCD4XSensor::keepRunningMeasurement()
+{
+    // Still measuring from before a reboot or deep sleep: keep it, so its readings carry on without a restart and the
+    // ~35 s wait for the first one. Only commands allowed in idle and periodic mode (datasheet 3.5): new data means it is
+    // measuring, and is read now since a read empties it. No data is common while measuring (often the next reading is
+    // still due), but an idle sensor answers the same, so that is kept only if the sensor stayed powered
+    bool dataReady = false;
+    if (scd4x.getDataReadyStatus(dataReady) != SCD4X_NO_ERROR || (!dataReady && !sensorStayedPowered()))
+        return false;
+    if (dataReady && scd4x.readMeasurement(initCo2, initTemperature, initHumidity) == SCD4X_NO_ERROR && initCo2 > 0) {
+        hasInitReading = true;
+        initReadingAt = millis();
+    }
+    LOG_INFO("%s: kept measuring", sensorName);
+    state = SCD4X_MEASUREMENT;
+    keptAtInit = !dataReady;                        // no data yet: unconfirmed until a read gets some
+    co2MeasureStarted = millis() - SCD4X_WARMUP_MS; // already past its first reading
+    return true;
+}
+
 /**
  * @brief Start measurement mode
  * @note This function should not change the clock
@@ -225,6 +306,7 @@ bool SCD4XSensor::stopMeasurement()
 bool SCD4XSensor::setPowerMode(bool _lowPower)
 {
     lowPower = _lowPower;
+    savePowerMode();
 
     if (!stopMeasurement()) {
         return false;
@@ -714,8 +796,39 @@ int32_t SCD4XSensor::wakeUpTimeMs()
     return SCD4X_WARMUP_MS;
 }
 
+void SCD4XSensor::loadPowerMode()
+{
+#ifdef FSCom
+    concurrency::LockGuard g(spiLock);
+    auto file = FSCom.open(SCD4X_STATE_FILE, FILE_O_READ);
+    if (!file)
+        return; // never set: low power
+    uint8_t mode = 1;
+    if (file.read(&mode, 1) == 1)
+        lowPower = mode != 0;
+    file.close();
+#endif
+}
+
+void SCD4XSensor::savePowerMode()
+{
+#ifdef FSCom
+    auto file = SafeFile(SCD4X_STATE_FILE);
+    file.write((uint8_t)(lowPower ? 1 : 0));
+    if (!file.close())
+        LOG_WARN("%s: can't save the power mode", sensorName);
+#endif
+}
+
+bool SCD4XSensor::initReadingFresh()
+{
+    return hasInitReading && millis() - initReadingAt < (lowPower ? SCD4X_LOW_POWER_PERIOD_MS : SCD4X_PERIOD_MS);
+}
+
 int32_t SCD4XSensor::pendingForReadyMs()
 {
+    if (initReadingFresh())
+        return 0;
     uint32_t sinceCO2MeasureStarted = millis() - co2MeasureStarted;
     LOG_DEBUG("%s: Since measure started: %ums", sensorName, sinceCO2MeasureStarted);
 
