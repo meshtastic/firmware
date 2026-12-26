@@ -1,5 +1,5 @@
 #include "configuration.h"
-#if defined(ARCH_ESP32) && defined(USE_SX1280) && !MESHTASTIC_EXCLUDE_AUDIO
+#if defined(ARCH_ESP32) && defined(HAS_CODEC2_RADIO) && !MESHTASTIC_EXCLUDE_AUDIO
 #include "AudioModule.h"
 #include "FSCommon.h"
 #include "MeshService.h"
@@ -40,6 +40,12 @@ AudioModule *audioModule;
 #endif
 
 #include "graphics/ScreenFonts.h"
+
+// Voice only on a wide (2.4 GHz) region: an LR2021 also runs sub-GHz, where a full codec2 packet takes seconds of airtime.
+static bool audioActive()
+{
+    return moduleConfig.audio.codec2_enabled && myRegion->profile->audioPermitted && myRegion->wideLora;
+}
 
 void run_codec2(void *parameter)
 {
@@ -100,7 +106,7 @@ AudioModule::AudioModule() : SinglePortModule("Audio", meshtastic_PortNum_AUDIO_
     // moduleConfig.audio.i2s_sck = 14;
     // moduleConfig.audio.ptt_pin = 39;
 
-    if ((moduleConfig.audio.codec2_enabled) && (myRegion->profile->audioPermitted)) {
+    if (audioActive()) {
         LOG_INFO("Set up codec2 in mode %u", (moduleConfig.audio.bitrate ? moduleConfig.audio.bitrate : AUDIO_MODULE_MODE) - 1);
         codec2 = codec2_create((moduleConfig.audio.bitrate ? moduleConfig.audio.bitrate : AUDIO_MODULE_MODE) - 1);
         memcpy(tx_header.magic, c2_magic, sizeof(c2_magic));
@@ -143,7 +149,7 @@ void AudioModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int
 
 int32_t AudioModule::runOnce()
 {
-    if ((moduleConfig.audio.codec2_enabled) && (myRegion->profile->audioPermitted)) {
+    if (codec2 && audioActive()) { // codec2 is set up only if audio was active at boot
         esp_err_t res;
         if (firstTime) {
             // Set up I2S Processor configuration. This will produce 16bit samples at 8 kHz instead of 12 from the ADC
@@ -274,7 +280,7 @@ void AudioModule::sendPayload(NodeNum dest, bool wantReplies)
 
 ProcessMessage AudioModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
-    if ((moduleConfig.audio.codec2_enabled) && (myRegion->profile->audioPermitted)) {
+    if (codec2 && audioActive()) { // codec2 is set up only if audio was active at boot
         auto &p = mp.decoded;
         if (!isFromUs(&mp)) {
             size_t n = p.payload.size;
