@@ -10,6 +10,7 @@ import re
 from datetime import datetime
 from typing import Dict
 
+from log_codes import list_path, post_link
 from readprops import readProps
 
 Import("env")
@@ -355,11 +356,22 @@ try:
     r_owner = (
         subprocess.check_output(["git", "config", "--get", "remote.origin.url"])
         .decode("utf-8")
-        .strip().split("/")
+        .strip().rstrip("/").split("/")
     )
-    repo_owner = r_owner[-2] + "/" + r_owner[-1].replace(".git", "")
+    repo_owner = r_owner[-2] + "/" + re.sub(r"\.git$", "", r_owner[-1])
 except subprocess.CalledProcessError:
     repo_owner = "unknown"
+
+# What a coded log line ends with: the version, and the repository if it is not meshtastic/firmware.
+log_code_version = verObj["long"]
+log_code_repo = re.sub(r"^.*[:@]", "", repo_owner)  # an ssh remote's "git@github.com:" goes
+# Kept short: it goes on every coded line, and a log record holds 384 bytes.
+if (
+    re.fullmatch(r"[\w.-]+/[\w.-]+", log_code_repo)
+    and len(log_code_repo) <= 64
+    and log_code_repo.lower() != "meshtastic/firmware"
+):
+    log_code_version += "@" + log_code_repo
 
 jsonLoc = env["PROJECT_DIR"] + "/userPrefs.jsonc"
 with open(jsonLoc) as f:
@@ -420,6 +432,11 @@ flags = [
         "-DBUILD_EPOCH=" + str(build_epoch),
     ] + pref_flags
 
+defines = [d if isinstance(d, (tuple, list)) else (d, 1) for d in env.get("CPPDEFINES", [])]
+log_codes_on = any(str(name).startswith("MESHTASTIC_LOG_CODE_") and str(value) != "0" for name, value in defines)
+if log_codes_on:
+    flags.append("-DLOG_CODE_VERSION=" + env.StringifyMacro(log_code_version))
+
 print("Using flags:")
 for flag in flags:
     print(flag)
@@ -470,6 +487,18 @@ def load_boot_logo(source, target, env):
         env.Execute(f"mkdir -p {dest_dir} && rm -f {dest_path}")
         # Copy the logo to the `data/boot` directory
         env.Execute(f"cp {source_path} {dest_path}")
+
+# A build with coded log levels writes the list that decodes its logs, and fails if two messages share a code.
+def list_log_codes(source, target, env):
+    return post_link(
+        str(target[0]),
+        list_path(env.subst("$BUILD_DIR"), env.subst("$PROGNAME"), verObj["long"]),
+        env.subst("$ARDUINO_LIB_COMPILE_FLAG"),
+        env.get("CPPDEFINES", []),
+    )
+
+if log_codes_on:
+    env.AddPostAction("$BUILD_DIR/${PROGNAME}${PROGSUFFIX}", list_log_codes)
 
 # Load the boot logo on TFT builds
 if ("HAS_TFT", 1) in env.get("CPPDEFINES", []):
