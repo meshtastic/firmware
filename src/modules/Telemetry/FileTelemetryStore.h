@@ -160,6 +160,21 @@ template <typename FsT> class FileTelemetryStoreCore
         return true;
     }
 
+    /// Over a damaged header, leaving the records as they are
+    bool writeHeader(uint16_t slots)
+    {
+        concurrency::LockGuard g(spiLock);
+        auto f = fs.open(path, TELEMETRY_STORE_O_RW);
+        if (!f)
+            return false;
+        hdr = {MAGIC, VERSION, recordSize, slots};
+        f.seek(0); // the flag-mode backends open at the end
+        const bool ok = f.write((const uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr);
+        f.flush();
+        f.close();
+        return ok;
+    }
+
     /// Rebuild ring order from the records themselves; the oldest is the lowest sequence present.
     /// A torn slot between valid ones stays inside the span, unreadable through at(), so indices keep matching slots
     void scanSlots()
@@ -205,6 +220,15 @@ template <typename FsT> class FileTelemetryStoreCore
         if (exists && !readHeader(size)) {
             LOG_ERROR("Telemetry store: cannot open %s", path);
             return;
+        }
+
+        // Without its header a file of the expected size still holds the readings, and each record checks itself
+        if (exists && hdr.magic != MAGIC && size == offsetOf(slots)) {
+            LOG_WARN("Telemetry store: %s header is damaged, rewriting it", path);
+            if (!writeHeader(slots)) {
+                LOG_ERROR("Telemetry store: cannot write the header of %s", path);
+                return; // keep the file for the next boot
+            }
         }
 
         // A different payload layout or ring size cannot be read back, and an interrupted preallocation leaves a

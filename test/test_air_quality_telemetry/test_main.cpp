@@ -234,6 +234,41 @@ static void test_store_fileRebuiltWhenTruncated()
     TEST_ASSERT_TRUE(s.isEmpty());
 }
 
+// A damaged header is rewritten, and the readings behind it survive
+static void test_store_fileRecoversFromDamagedHeader()
+{
+    freshStoreFile();
+    {
+        FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
+        for (uint32_t v : {11U, 22U, 33U, 44U, 55U}) // wraps
+            TEST_ASSERT_TRUE(s.push(v, 1000U + v));
+    }
+
+    uint8_t header[FileTelemetryStore<uint32_t>::headerBytes()];
+    const uint8_t garbage[sizeof(header)] = {};
+    File w = FSCom.open(STORE_PATH, "r+");
+    TEST_ASSERT_TRUE(w);
+    TEST_ASSERT_EQUAL_INT(sizeof(header), w.read(header, sizeof(header)));
+    w.seek(0);
+    TEST_ASSERT_EQUAL_INT(sizeof(garbage), w.write(garbage, sizeof(garbage)));
+    w.close();
+
+    FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
+    TelemetryReading<uint32_t> r;
+    TEST_ASSERT_EQUAL_UINT16(4, s.size());
+    TEST_ASSERT_TRUE(s.at(0, r));
+    TEST_ASSERT_EQUAL_UINT32(22U, r.metrics);
+    TEST_ASSERT_TRUE(s.newest(r));
+    TEST_ASSERT_EQUAL_UINT32(55U, r.metrics);
+    TEST_ASSERT_EQUAL_UINT32(1055U, r.time);
+
+    uint8_t rewritten[sizeof(header)] = {};
+    File f = FSCom.open(STORE_PATH, FILE_O_READ);
+    TEST_ASSERT_EQUAL_INT(sizeof(rewritten), f.read(rewritten, sizeof(rewritten)));
+    f.close();
+    TEST_ASSERT_EQUAL_MEMORY(header, rewritten, sizeof(header));
+}
+
 // Ring order is derived from the records, so a wrapped ring reopens in the same order it had, with
 // no separately committed header to disagree with them.
 static void test_store_fileKeepsOrderAcrossReopenWhenFull()
@@ -388,6 +423,7 @@ void setup()
     RUN_TEST(test_store_fileKeptWhenUnopenable);
     RUN_TEST(test_store_fileRebuiltWhenGeometryChanges);
     RUN_TEST(test_store_fileRebuiltWhenTruncated);
+    RUN_TEST(test_store_fileRecoversFromDamagedHeader);
     RUN_TEST(test_store_fileKeepsOrderAcrossReopenWhenFull);
     RUN_TEST(test_store_fileRejectsTornRecord);
     RUN_TEST(test_store_fileKeepsIndicesPastTornMiddleSlot);
