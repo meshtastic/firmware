@@ -61,12 +61,14 @@ void drawSegmentedDisplayColon(OLEDDisplay *display, int x, int y, float scale)
     display->fillRect(topAndBottomX, bottomY, segmentHeight, segmentHeight);
 }
 
-void drawSegmentedDisplayCharacter(OLEDDisplay *display, int x, int y, uint8_t number, float scale)
+void drawSegmentedDisplayCharacter(OLEDDisplay *display, int x, int y, char character, float scale)
 {
-    // Read 7-segment pattern for the digit from flash
-    uint8_t seg[7];
-    for (uint8_t i = 0; i < 7; i++) {
-        seg[i] = pgm_read_byte(&digitSegments[number][i]);
+    // Default to a dash (segment 7); load a pattern only for decimal digits.
+    uint8_t seg[7] = {0, 0, 0, 0, 0, 0, 1};
+    if (character >= '0' && character <= '9') {
+        for (uint8_t i = 0; i < 7; i++) {
+            seg[i] = pgm_read_byte(&digitSegments[character - '0'][i]);
+        }
     }
 
     uint16_t segmentWidth = SEGMENT_WIDTH * scale;
@@ -163,7 +165,9 @@ void drawDigitalClockFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int1
     }
 
     bool isPM = hour >= 12;
-    if (config.display.use_12h_clock) {
+    if (rtc_sec == 0) {
+        strcpy(timeString, "--:--");
+    } else if (config.display.use_12h_clock) {
         hour %= 12;
         if (hour == 0) {
             hour = 12;
@@ -277,12 +281,24 @@ void drawDigitalClockFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int1
                 hourMinuteTextX += (uint16_t)(4.5f * scale);
             }
         } else {
-            drawSegmentedDisplayCharacter(display, hourMinuteTextX, hourMinuteTextY, character - '0', scale);
+            drawSegmentedDisplayCharacter(display, hourMinuteTextX, hourMinuteTextY, character, scale);
 
             hourMinuteTextX += segmentWidth + (segmentHeight * 2) + 4;
         }
 
         hourMinuteTextX += CLOCK_CHAR_GAP;
+    }
+
+    if (rtc_sec == 0) {
+        display->setFont(FONT_TINY);
+        const char *message = "Waiting for time sync";
+        if (bottomRowY + _fontHeight(FONT_TINY) <= display->getHeight() &&
+            display->getStringWidth(message) <= display->getWidth()) {
+            display->setTextAlignment(TEXT_ALIGN_CENTER);
+            display->drawString(display->getWidth() / 2, bottomRowY, message);
+        }
+        graphics::drawCommonFooter(display, x, y);
+        return;
     }
 
     // draw seconds string + AM/PM
@@ -360,11 +376,12 @@ void drawAnalogClockFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     display->drawCircle(centerX, centerY, radius);
 
     uint32_t rtc_sec = getValidTime(RTCQuality::RTCQualityDevice, true); // Display local timezone
-    if (rtc_sec > 0) {
+    // The dial is independent of time validity; only the hands need a synchronized RTC.
+    {
         int hour, minute, second;
         decomposeTime(rtc_sec, hour, minute, second);
 
-        if (config.display.use_12h_clock) {
+        if (rtc_sec > 0 && config.display.use_12h_clock) {
             bool isPM = hour >= 12;
             display->setFont(FONT_SMALL);
             int yOffset = (currentResolution == ScreenResolution::High) ? 1 : 0;
@@ -481,6 +498,20 @@ void drawAnalogClockFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                     display->drawLine(startX, startY, endX, endY);
                 }
             }
+        }
+
+        if (rtc_sec == 0) {
+            display->fillCircle(centerX, centerY, 2);
+            display->setFont(FONT_TINY);
+            const char *message = "Waiting for time sync";
+            const int messageY = centerY + radius + 2;
+            if (messageY + _fontHeight(FONT_TINY) <= display->getHeight() &&
+                display->getStringWidth(message) <= display->getWidth()) {
+                display->setTextAlignment(TEXT_ALIGN_CENTER);
+                display->drawString(centerX, messageY, message);
+            }
+            graphics::drawCommonFooter(display, x, y);
+            return;
         }
 
         // draw hour hand
