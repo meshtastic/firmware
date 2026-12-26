@@ -29,6 +29,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          # MemBrowse reads the parent commit for its diff metadata.
+          fetch-depth: 2
 
       - name: Build ${{ inputs.platform }}
         id: build
@@ -138,15 +140,72 @@ jobs:
           path: |
             release/*.mt.json
 
-  # Memory report on MemBrowse from this build's artifact. PRs and pushes only: merge-queue,
-  # nightly and release runs rebuild commits MemBrowse already has.
-  membrowse:
-    needs: pio-build
-    if: github.repository == 'meshtastic/firmware' && contains(fromJSON('["push", "pull_request"]'), github.event_name)
-    uses: ./.github/workflows/membrowse_report.yml
-    with:
-      version: ${{ inputs.version }}
-      platform: ${{ inputs.platform }}
-      pio_env: ${{ inputs.pio_env }}
-    secrets:
-      MEMBROWSE_API_KEY: ${{ secrets.MEMBROWSE_API_KEY }}
+      # Memory report on MemBrowse from this build's ELF, here rather than in a job of its own so it
+      # does not wait for a GitHub-hosted runner. PRs and pushes only: merge-queue, nightly and
+      # release runs rebuild commits MemBrowse already has. Informational, like firmware-size-report:
+      # a MemBrowse outage or budget alert must not fail the build that ci-gate checks.
+      - name: MemBrowse - locate ELF, linker scripts and map
+        id: membrowse-files
+        if: github.repository == 'meshtastic/firmware' && contains(fromJSON('["push", "pull_request"]'), github.event_name)
+        continue-on-error: true
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          shopt -s nullglob
+          elf=(release/firmware-*.elf)
+          ld=(release/*.ld)
+          map=(release/*.map)
+          factory=(release/firmware-*.factory.bin)
+          manifest=(release/firmware-*.mt.json)
+          if [[ ${#elf[@]} -ne 1 ]]; then
+            echo "::error::Expected one ELF in release/, found ${#elf[@]}"
+            exit 1
+          fi
+          if [[ ${#ld[@]} -eq 0 ]]; then
+            echo "::warning::No linker scripts in release/; MemBrowse falls back to default Code/Data regions"
+          fi
+          if [[ ${#map[@]} -eq 0 ]]; then
+            echo "::warning::No map file in release/; MemBrowse cannot attribute symbols to libraries"
+          fi
+          # ESP32: the compiled partition table sits at 0x8000 in the factory image. The app runs from
+          # ota_0, named "app" or "app0"; the other slot may be the much smaller OTA loader.
+          partitions=""
+          app_partition=""
+          if [[ $PLATFORM == esp32* ]]; then
+            app_partition=$(jq -r 'first(.part[]? | select(.type == "app" and .subtype == "ota_0") | .name) // empty' "${manifest[0]:-/dev/null}")
+            if [[ ${#factory[@]} -eq 1 && -n $app_partition ]]; then
+              partitions=$RUNNER_TEMP/partitions.bin
+              dd if="${factory[0]}" of="$partitions" bs=1024 skip=32 count=3 status=none
+            else
+              app_partition=""
+              echo "::warning::No partition table in release/; MemBrowse measures flash against the MMU windows"
+            fi
+          fi
+          {
+            echo "elf=${elf[0]}"
+            echo "ld=${ld[*]}"
+            echo "map=${map[0]:-}"
+            echo "partitions=$partitions"
+            echo "app_partition=$app_partition"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: MemBrowse - analyze
+        if: steps.membrowse-files.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        # v1.5.1. Pinned to a SHA rather than @v1: a bad push to their v1 tag broke every membrowse
+        # job on 2026-10-20. Keep the pin in membrowse-comment.yml the same.
+        uses: membrowse/membrowse-action@eaa0844881e1b4ae2ebce0568bbb1810e43eebcc # v1.5.1
+        with:
+          target_name: ${{ inputs.pio_env }}
+          elf: ${{ steps.membrowse-files.outputs.elf }}
+          ld: ${{ steps.membrowse-files.outputs.ld }}
+          map_file: ${{ steps.membrowse-files.outputs.map }}
+          # ESP32 only, empty elsewhere: report flash as the app image against its partition.
+          partition_table: ${{ steps.membrowse-files.outputs.partitions }}
+          partition_name: ${{ steps.membrowse-files.outputs.app_partition }}
+          # nRF52 and RP2xx0 size .heap to fill the RAM left after .bss, which pins RAM at ~100%
+          # and hides static RAM growth (what bin/ram_budgets.json gates).
+          skip_sections: .heap
+          api_key: ${{ secrets.MEMBROWSE_API_KEY }}
+          verbose: INFO
