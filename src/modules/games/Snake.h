@@ -10,18 +10,18 @@
  * Deliberately free of Arduino / Screen / heap dependencies so it can be unit-tested natively
  * (see test/test_snake) and reused by the Snake adapter below without pulling in the display stack.
  *
- * The board is a fixed GRID_W x GRID_H grid of cells. The snake body lives in a ring buffer
- * sized to the whole board, plus an occupancy bitmap for O(1) collision and food-placement
- * checks. No dynamic allocation: total state is ~1 KB and statically sized.
+ * The board is GRID_W cells wide and rows() tall. The snake body lives in a ring buffer sized to
+ * the largest board, plus an occupancy bitmap for O(1) collision and food-placement checks. No
+ * dynamic allocation: total state is ~2 KB and statically sized.
  */
 class SnakeGame
 {
   public:
-    // Playfield dimensions in cells. Chosen so that at CELL_PX = 4 the board is 128x48, leaving
-    // a 16 px score bar at the top of a 128x64 OLED (see Snake.cpp for the pixel layout).
-    static constexpr uint8_t GRID_W = 32;
-    static constexpr uint8_t GRID_H = 12;
-    static constexpr uint16_t CELL_COUNT = static_cast<uint16_t>(GRID_W) * GRID_H; // 384
+    // Playfield dimensions in cells. Sized so that at CELL_PX = 4 the board and its border exactly
+    // fill a 128x64 (default) or 128x128 (tallest) OLED below the score bar (layout in Snake.cpp).
+    static constexpr uint8_t GRID_W = 31;
+    static constexpr uint8_t GRID_H = 11; // default, and the minimum
+    static constexpr uint8_t MAX_GRID_H = 27;
 
     // Initial snake length at the start of a game.
     static constexpr uint8_t START_LEN = 3;
@@ -39,23 +39,22 @@ class SnakeGame
      */
     void reset(uint32_t seed);
 
+    /// Board height for the next reset(), clamped to GRID_H..MAX_GRID_H. Call only before reset().
+    void setRows(int16_t rows);
+    uint8_t rows() const { return gridRows; }
+
     /**
-     * Latch a new heading to be applied on the next step(). A 180-degree reversal of the
-     * currently-committed direction is rejected (returns false) because it would immediately
-     * run the head into the neck. Comparing against the committed direction (not the pending
-     * one) means multiple key presses within a single tick can't chain into a reversal.
+     * Queue a heading. Each step() commits one, so a quick U-turn (two presses inside one tick)
+     * takes both turns. A 180 of the last queued heading replaces it when that is legal, so a
+     * mispress can be corrected. Returns false if ignored: a reversal into the neck, or a full queue.
      */
     bool setDirection(Direction d);
 
     /**
      * Steer relative to the current heading: a quarter turn clockwise, or counter-clockwise.
      * Clockwise is what the player sees on screen (UP -> RIGHT -> DOWN -> LEFT), remembering that
-     * y grows downward. A quarter turn from the committed heading can never be a reversal, so
-     * unlike setDirection() this always takes.
-     *
-     * Turning from the committed direction rather than the pending one is deliberate, and matches
-     * setDirection()'s reasoning: two presses inside one tick then settle on a single quarter
-     * turn instead of chaining into the 180 that would run the head into the neck.
+     * y grows downward. Relative to the last queued heading, so two presses inside one tick make
+     * a U-turn over two steps.
      */
     void turn(bool clockwise);
 
@@ -88,18 +87,22 @@ class SnakeGame
     void placeFoodAt(uint8_t x, uint8_t y) { foodCell = {x, y}; }
 
   private:
-    static constexpr uint16_t CAP = CELL_COUNT; // ring capacity == board size (len is tracked explicitly)
+    // Ring capacity == largest board (len is tracked explicitly)
+    static constexpr uint16_t CAP = static_cast<uint16_t>(GRID_W) * MAX_GRID_H;
 
     Cell body[CAP] = {0};
     uint16_t headIdx = 0; // ring index of the head (front) cell
     uint16_t tailIdx = 0; // ring index of the tail (oldest) cell
     uint16_t len = 0;     // number of live body cells
 
-    uint8_t occ[(CELL_COUNT + 7) / 8] = {0}; // occupancy bitmap, indexed by cellIndex()
+    uint8_t occ[(CAP + 7) / 8] = {0}; // occupancy bitmap, indexed by cellIndex()
 
+    uint8_t gridRows = GRID_H;
     Cell foodCell = {0, 0};
     Direction dir = DIR_RIGHT;
-    Direction pendingDir = DIR_RIGHT;
+    static constexpr uint8_t MAX_TURNS = 2;
+    Direction turns[MAX_TURNS] = {DIR_RIGHT, DIR_RIGHT}; // queued headings, oldest first
+    uint8_t turnCount = 0;
     uint32_t points = 0;
     uint32_t rng = 1; // xorshift32 state (never 0)
     bool alive = false;
@@ -134,7 +137,7 @@ class Snake : public Game
 
     const char *name() const override { return "Snake"; }
 
-    void start(uint32_t seed) override { game.reset(seed); }
+    void start(uint32_t seed) override;
     bool tick() override { return game.step(); }
     bool isPlaying() const override { return game.isPlaying(); }
     uint32_t score() const override { return game.score(); }
