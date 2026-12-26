@@ -44,6 +44,8 @@ int32_t LinuxInput::runOnce()
         fd = open(portduino_config.keyboardDevice.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0)
             return disable();
+        // EVIOCGRAB takes any non-NULL pointer as "grab this device".
+        // cppcheck-suppress intToPointerCast
         ret = ioctl(fd, EVIOCGRAB, (void *)1);
         if (ret != 0)
             return disable();
@@ -155,11 +157,9 @@ int32_t LinuxInput::runOnce()
                     case KEY_LEFT: // Left
                         e.inputEvent = INPUT_BROKER_LEFT;
                         break;
-                        e.kbchar = INPUT_BROKER_LEFT;
                     case KEY_RIGHT: // Right
                         e.inputEvent = INPUT_BROKER_RIGHT;
                         break;
-                        e.kbchar = 0;
                     case KEY_ENTER: // Enter
                         e.inputEvent = INPUT_BROKER_SELECT;
                         break;
