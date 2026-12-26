@@ -1394,6 +1394,39 @@ static bool ackNeedsPkcFallback(const meshtastic_MeshPacket *p, ChannelIndex chI
 
 /** Return 0 for success or a Routing_Error code for failure
  */
+void prepareOwnPacketForEncoding(meshtastic_MeshPacket *p, ChannelIndex chIndex)
+{
+    p->decoded.has_bitfield = true;
+    p->decoded.bitfield |= (config.lora.config_ok_to_mqtt << BITFIELD_OK_TO_MQTT_SHIFT);
+    p->decoded.bitfield |= (p->decoded.want_response << BITFIELD_WANT_RESPONSE_SHIFT);
+    // We own signing for packets we originate; discard any signature a client preset.
+    // Outside the XEdDSA guard: the field exists in the protobuf on every build, and a
+    // stale/garbage signature transmitted by a non-signing build would hard-fail
+    // verification at every XEdDSA-enabled receiver that knows our key.
+    p->decoded.xeddsa_signature.size = 0;
+#if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
+    // Compatible never signs, and an AES-CCM channel's tag already authenticates the packet.
+    // NodeInfo and position are signed even when unicast: they are PKI-excluded, so a signature is their
+    // only authentication, and a NodeInfo carries the key a peer will use for PKI. Ham mode has no PKI, so
+    // it signs the unicasts PKI would otherwise cover; an ack carries its ack proof instead (AckProof.h).
+    // A traceroute is never signed: every hop rewrites it. Use the exact encoded size: signing then
+    // failing TOO_LARGE would break packets deliverable unsigned.
+    const bool signingPolicy = config.security.packet_signature_policy !=
+                               meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
+    const bool hamInPlaceOfPki = owner.is_licensed && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP;
+    const bool signableDestination = hamInPlaceOfPki || isBroadcast(p->to) ||
+                                     p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
+                                     p->decoded.portnum == meshtastic_PortNum_POSITION_APP;
+    if (signingPolicy && !channels.isAEADEnabled(chIndex) && !p->pki_encrypted && signableDestination &&
+        p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && signedDataFits(&p->decoded)) {
+        if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
+            p->decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+            LOG_TRACE("XEdDSA signed packet 0x%08x", p->id);
+        }
+    }
+#endif
+}
+
 meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
 {
     concurrency::LockGuard g(cryptLock);
@@ -1402,37 +1435,8 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
 
     // If the packet is not yet encrypted, do so now
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
-        if (isFromUs(p)) {
-            p->decoded.has_bitfield = true;
-            p->decoded.bitfield |= (config.lora.config_ok_to_mqtt << BITFIELD_OK_TO_MQTT_SHIFT);
-            p->decoded.bitfield |= (p->decoded.want_response << BITFIELD_WANT_RESPONSE_SHIFT);
-            // We own signing for packets we originate; discard any signature a client preset.
-            // Outside the XEdDSA guard: the field exists in the protobuf on every build, and a
-            // stale/garbage signature transmitted by a non-signing build would hard-fail
-            // verification at every XEdDSA-enabled receiver that knows our key.
-            p->decoded.xeddsa_signature.size = 0;
-#if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
-            // Compatible never signs, and an AES-CCM channel's tag already authenticates the packet.
-            // NodeInfo and position are signed even when unicast: they are PKI-excluded, so a signature is their
-            // only authentication, and a NodeInfo carries the key a peer will use for PKI. Ham mode has no PKI, so
-            // it signs the unicasts PKI would otherwise cover; an ack carries its ack proof instead (AckProof.h).
-            // A traceroute is never signed: every hop rewrites it. Use the exact encoded size: signing then
-            // failing TOO_LARGE would break packets deliverable unsigned.
-            const bool signingPolicy = config.security.packet_signature_policy !=
-                                       meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
-            const bool hamInPlaceOfPki = owner.is_licensed && p->decoded.portnum != meshtastic_PortNum_ROUTING_APP;
-            const bool signableDestination = hamInPlaceOfPki || isBroadcast(p->to) ||
-                                             p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
-                                             p->decoded.portnum == meshtastic_PortNum_POSITION_APP;
-            if (signingPolicy && !channels.isAEADEnabled(p->channel) && !p->pki_encrypted && signableDestination &&
-                p->decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP && signedDataFits(&p->decoded)) {
-                if (crypto->xeddsa_sign(p->from, p->id, p->to, &p->decoded, p->decoded.xeddsa_signature.bytes)) {
-                    p->decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
-                    LOG_TRACE("XEdDSA signed packet 0x%08x", p->id);
-                }
-            }
-#endif
-        }
+        if (isFromUs(p))
+            prepareOwnPacketForEncoding(p, p->channel);
 
         size_t numbytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p->decoded);
 
@@ -1774,8 +1778,8 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
         if (shouldIgnoreNonstandardPorts && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
             !IS_ONE_OF(p->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
                        meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_NODEINFO_APP, meshtastic_PortNum_ROUTING_APP,
-                       meshtastic_PortNum_TELEMETRY_APP, meshtastic_PortNum_ADMIN_APP, meshtastic_PortNum_ALERT_APP,
-                       meshtastic_PortNum_KEY_VERIFICATION_APP, meshtastic_PortNum_WAYPOINT_APP,
+                       meshtastic_PortNum_TELEMETRY_APP, meshtastic_PortNum_TELEMETRY_HISTORY_APP, meshtastic_PortNum_ADMIN_APP,
+                       meshtastic_PortNum_ALERT_APP, meshtastic_PortNum_KEY_VERIFICATION_APP, meshtastic_PortNum_WAYPOINT_APP,
                        meshtastic_PortNum_STORE_FORWARD_APP, meshtastic_PortNum_TRACEROUTE_APP,
                        meshtastic_PortNum_STORE_FORWARD_PLUSPLUS_APP)) {
             LOG_DEBUG("Ignore packet on non-standard portnum for CORE_PORTNUMS_ONLY");

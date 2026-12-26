@@ -938,3 +938,62 @@ void MQTT::perhapsReportToMap()
     // Update the last report time
     last_report_to_map = Time::skipZero(Time::getMillis());
 }
+
+#if HAS_NETWORKING
+bool MQTT::uplinksOwnPacketsOn(ChannelIndex chIndex)
+{
+    // Not by proxy: the phone's queue drops its oldest message when full, and the readings would be marked published
+    return !moduleConfig.mqtt.proxy_to_client_enabled && isConnectedDirectly() &&
+           channels.getByIndex(chIndex).settings.uplink_enabled;
+}
+
+bool MQTT::publishOwnPacket(meshtastic_MeshPacket &mp)
+{
+    const ChannelIndex chIndex = channels.getPrimaryIndex();
+    if (!uplinksOwnPacketsOn(chIndex))
+        return false;
+    const char *channelId = channels.getGlobalId(chIndex);
+
+    // Router::send() never sees this packet, so sign and encrypt it here the way it would on air, under the same lock:
+    // signing and the channel cipher keep shared state
+    {
+        concurrency::LockGuard cryptGuard(cryptLock);
+        prepareOwnPacketForEncoding(&mp, chIndex);
+        if (moduleConfig.mqtt.encryption_enabled) {
+            uint8_t scratch[sizeof(mp.encrypted.bytes)];
+            const size_t numBytes = pb_encode_to_bytes(scratch, sizeof(scratch), &meshtastic_Data_msg, &mp.decoded);
+            const int16_t hash = channels.setActiveByIndex(chIndex);
+            if (hash < 0) {
+                LOG_WARN("MQTT publishOwnPacket: no usable channel key, drop");
+                return false;
+            }
+            mp.channel = hash;
+            if (channels.isAEADEnabled(chIndex)) {
+                // Same AES-CCM as Router on an AEAD channel, or receivers reject it
+                if (numBytes + MESHTASTIC_AEAD_OVERHEAD > sizeof(mp.encrypted.bytes) ||
+                    !crypto->encryptPacketCCM(channels.getKey(chIndex), mp.from, mp.to, mp.id, numBytes, scratch,
+                                              mp.encrypted.bytes)) {
+                    LOG_WARN("MQTT publishOwnPacket: AEAD encryption failed, drop");
+                    return false;
+                }
+                mp.encrypted.size = numBytes + MESHTASTIC_AEAD_OVERHEAD;
+            } else {
+                crypto->encryptPacket(mp.from, mp.id, numBytes, scratch);
+                memcpy(mp.encrypted.bytes, scratch, numBytes);
+                mp.encrypted.size = numBytes;
+            }
+            mp.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+        }
+    }
+
+    std::string nodeId = nodeDB->getNodeId();
+    const meshtastic_ServiceEnvelope env = {
+        .packet = &mp, .channel_id = const_cast<char *>(channelId), .gateway_id = const_cast<char *>(nodeId.c_str())};
+    const size_t numBytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_ServiceEnvelope_msg, &env);
+    if (topicRoot != moduleConfig.mqtt.root)
+        reinitTopics();
+    const std::string topic = cryptTopic + channelId + "/" + nodeId;
+    LOG_DEBUG("MQTT publish own packet to %s, %u bytes", topic.c_str(), (unsigned)numBytes);
+    return publish(topic.c_str(), bytes, numBytes, false);
+}
+#endif

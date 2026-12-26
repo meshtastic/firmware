@@ -395,6 +395,9 @@ void resetAdminKeyFallbackBudget();
  */
 meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p);
 
+/** Bitfield and signature of a packet we originate, as perhapsEncode() sets them; also used by the direct MQTT uplink */
+void prepareOwnPacketForEncoding(meshtastic_MeshPacket *p, ChannelIndex chIndex);
+
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 /** Enforce the configured XEdDSA receive policy. The caller must hold cryptLock.
  * Returns false when the packet must be dropped; *keyMismatch says whether a signature failed against a key. */
