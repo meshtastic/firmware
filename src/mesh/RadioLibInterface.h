@@ -39,17 +39,18 @@
 // 1 = send each radio command as one buffered SPI transfer, instead of RadioLib's one
 // SPI.transfer() call per byte. On nRF52 and ESP32 that per-byte call is its own DMA transfer, which
 // put a 200-byte payload write about 1.9 ms past the end of a SHORT_TURBO channel scan; buffered, it
-// finishes inside the scan. On every other architecture there is no buffered call to use.
+// finishes inside the scan. Ambiq also has the buffered call; the other architectures do not.
 // This guards a virtual override, so it must hold the same value in every translation unit: set it
 // here rather than per-env, or the vtable disagrees across the build.
 #ifndef RADIO_SPI_BULK
-#if ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32)
+#if ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_AMBIQ)
 #define RADIO_SPI_BULK 1
 #else
 #define RADIO_SPI_BULK 0
 #endif
 #endif
-#if RADIO_SPI_BULK && !(ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32))
+#if RADIO_SPI_BULK &&                                                                                                            \
+    !(ARCH_PORTDUINO || defined(ARDUINO_NRF52_ADAFRUIT) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_AMBIQ))
 #error "RADIO_SPI_BULK: no buffered SPI call on this architecture"
 #endif
 
