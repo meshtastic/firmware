@@ -477,10 +477,18 @@ static uint8_t lastToRadio[MAX_TO_FROM_RADIO_SIZE];
 
 class NimbleBluetoothToRadioCallback : public BLECharacteristicCallbacks
 {
-    void onWrite(BLECharacteristic *pCharacteristic) override
+    void onWrite(BLECharacteristic *pCharacteristic, ble_gap_conn_desc *desc) override
     {
         // CAUTION: This callback runs in the NimBLE task!!! Don't do anything except communicate with the main task's runOnce.
         // Assumption: onWrite is serialized by NimBLE, so we don't need to lock here against multiple concurrent onWrite calls.
+
+        // The BLE core skips onConnect() when the connect event carries a non-zero status, even though
+        // the link can still come up. In NO_PIN mode nothing else records the handle, so checkIsConnected()
+        // would then close the PhoneAPI session mid-config. Every session starts with a ToRadio write.
+        if (desc && nimbleBluetoothConnHandle.load() != desc->conn_handle) {
+            LOG_WARN("BLE write on conn %u without a recorded connection; recording it", desc->conn_handle);
+            nimbleBluetoothConnHandle = desc->conn_handle;
+        }
 
         int currentWriteCount = bluetoothPhoneAPI->writeCount.fetch_add(1);
 
