@@ -140,7 +140,7 @@ AdminMessageHandleResult SHTXXSensor::handleAdminMessage(const meshtastic_MeshPa
                 newAccuracy = SHTSensor::SHT_ACCURACY_HIGH;
             } else {
                 LOG_ERROR("%s: incorrect accuracy setting", sensorName);
-                result = AdminMessageHandleResult::HANDLED;
+                result = AdminMessageHandleResult::NOT_HANDLED;
                 break;
             }
             this->setAccuracy(newAccuracy);
