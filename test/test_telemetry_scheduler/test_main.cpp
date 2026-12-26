@@ -225,6 +225,9 @@ static void test_scheduler_publishesRideOnReadsWhenSleepy()
 
     // Wake-ups drift: a publish a few seconds short of due goes with this read, not the next one
     const uint32_t read5 = 1000U + 5 * READ_MS;
+    // Woken by another module, before its own read: the batch would leave long after its newest reading
+    TEST_ASSERT_FALSE(s.meshDue(read5, 3000U, sleepyCadence()));
+    s.onRead(read5, true, false, READ_MS); // a failed read still lets the pending readings out
     TEST_ASSERT_TRUE(s.meshDue(read5, 3000U, sleepyCadence()));
     TEST_ASSERT_FALSE(s.meshDue(read5, 3000U, cadence()));
 }
@@ -235,6 +238,7 @@ static void test_scheduler_slackDoesNotShortenRetry()
     TelemetryScheduler s;
     const uint32_t now = 1000U + MESH_MS;
     s.onMeshSkipped(now, TelemetryScheduler::MESH_RETRY_MS);
+    s.onRead(now + 1000U, true, true);
     TEST_ASSERT_FALSE(s.meshDue(now + 1000U, 1000U, sleepyCadence()));
     TEST_ASSERT_FALSE(s.meshDue(now + TelemetryScheduler::MESH_RETRY_MS - 1U, 1000U, sleepyCadence()));
     TEST_ASSERT_TRUE(s.meshDue(now + TelemetryScheduler::MESH_RETRY_MS, 1000U, sleepyCadence()));

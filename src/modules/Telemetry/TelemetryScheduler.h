@@ -111,9 +111,12 @@ class TelemetryScheduler
     }
 
     /// Due now, or for publishOnReads within PUBLISH_SLACK_MS: the read wake-up that comes just before it carries it.
+    /// Only right after a read then, even a failed one: without a clock, receivers date a batch by its arrival.
     /// The slack is for the interval only, a retry backoff always runs out in full.
     bool meshDue(uint32_t nowMs, uint32_t lastMeshMs, const TelemetryCadence &c) const
     {
+        if (c.publishOnReads && remaining(nowMs, lastReadMs, PUBLISH_SLACK_MS) == 0)
+            return false;
         return remaining(nowMs, lastMeshMs, c.meshMs) <= publishSlackMs(c) &&
                remaining(nowMs, lastMeshAttemptMs, meshRetryMs) == 0;
     }
