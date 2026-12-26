@@ -2656,6 +2656,8 @@ void menuHandler::BrightnessPickerMenu()
             screen->getDisplayDevice()->setBrightness(uiconfig.screen_brightness);
 #endif
 
+            screen->setNormalBrightness(uiconfig.screen_brightness);
+
             // Save to device
             saveUIConfig();
 
@@ -3070,7 +3072,7 @@ void menuHandler::screenOptionsMenu()
     bool hasSupportBrightness = false;
 #endif
 
-    enum optionsNumbers { Back, Brightness, FrameToggles, DisplayUnits, MessageBubbles, Theme, KeyboardLight };
+    enum optionsNumbers { Back, Brightness, FrameToggles, DisplayUnits, MessageBubbles, Theme, KeyboardLight, IdleScreen };
     static const char *optionsArray[8] = {"Back"};
     static int optionsEnumArray[8] = {Back};
     int options = 1;
@@ -3083,6 +3085,11 @@ void menuHandler::screenOptionsMenu()
 
     optionsArray[options] = "Frame Visibility";
     optionsEnumArray[options++] = FrameToggles;
+
+    if (screen->supportsIdleScreen()) {
+        optionsArray[options] = "Idle Screen";
+        optionsEnumArray[options++] = IdleScreen;
+    }
 
     optionsArray[options] = "Display Units";
     optionsEnumArray[options++] = DisplayUnits;
@@ -3111,6 +3118,9 @@ void menuHandler::screenOptionsMenu()
             screen->runNow();
         } else if (selected == FrameToggles) {
             menuHandler::menuQueue = menuHandler::FrameToggles;
+            screen->runNow();
+        } else if (selected == IdleScreen) {
+            menuHandler::menuQueue = menuHandler::IdleScreenMenu;
             screen->runNow();
         } else if (selected == DisplayUnits) {
             menuHandler::menuQueue = menuHandler::DisplayUnits;
@@ -3736,6 +3746,9 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case ScreenOptionsMenu:
         screenOptionsMenu();
+        break;
+    case IdleScreenMenu:
+        screen->showIdleScreenMenu();
         break;
     case PowerMenu:
         powerMenu();

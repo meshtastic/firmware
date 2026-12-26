@@ -285,8 +285,8 @@ static void darkEnter()
 {
     LOG_POWERFSM("State: darkEnter");
     setBluetoothEnableUnlessRestarting();
-    if (screen)
-        screen->setOn(false);
+    if (screen && screen->setIdle())
+        return;
     // Screen timeout enters DARK; ensure backlight also turns off.
     screenOffForTimeout();
 }

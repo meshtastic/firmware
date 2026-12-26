@@ -52,6 +52,7 @@ class menuHandler
         WifiToggleMenu,
         BluetoothToggleMenu,
         ScreenOptionsMenu,
+        IdleScreenMenu,
         PowerMenu,
         SystemBaseMenu,
         KeyVerificationInit,

@@ -696,10 +696,28 @@ void Screen::doDeepSleep()
 #endif
 }
 
+bool Screen::hasBrightness() const
+{
+    return BASEUI_HAS_BRIGHTNESS;
+}
+
+void Screen::setDisplayBrightness(uint8_t level)
+{
+#if BASEUI_HAS_BRIGHTNESS
+#if defined(ST7789_CS)
+    static_cast<TFTDisplay *>(dispdev)->setDisplayBrightness(level);
+#else
+    dispdev->setBrightness(level);
+#endif
+#endif
+}
+
 void Screen::handleSetOn(bool on, FrameCallback einkScreensaver)
 {
     if (!useDisplay)
         return;
+
+    setIdle(false);
 
     if (on != screenOn) {
         // Here rather than in setOn(): turning on is queued, and a later off can overtake it
@@ -908,11 +926,7 @@ void Screen::setup()
     ui->getUiState()->userData = this;     // Allow static callbacks to access Screen instance
 
     // Apply loaded brightness
-#if defined(ST7789_CS)
-    static_cast<TFTDisplay *>(dispdev)->setDisplayBrightness(brightness);
-#elif defined(USE_OLED) || defined(USE_SSD1306) || defined(USE_SH1106) || defined(USE_SH1107) || defined(USE_SPISSD1306)
-    dispdev->setBrightness(brightness);
-#endif
+    setDisplayBrightness(brightness);
     LOG_INFO("Applied screen brightness: %d", brightness);
 
 #if defined(MESHTASTIC_LOCKDOWN) && defined(USE_EINK)
@@ -1107,6 +1121,11 @@ void Screen::forceDisplay(bool forceUiUpdate)
 
 static uint32_t lastScreenTransition;
 
+void Screen::updateLastScreenTransition()
+{
+    lastScreenTransition = millis();
+}
+
 void Screen::applyQuarterTurns()
 {
 #if HAS_SCREEN_AUTO_ROTATE && USE_TFTDISPLAY
@@ -1227,6 +1246,9 @@ int32_t Screen::runOnce()
         case Cmd::SET_OFF:
             handleSetOn(false);
             break;
+        case Cmd::SET_IDLE:
+            handleIdle();
+            break;
         case Cmd::ON_PRESS:
             if (NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
                 showFrame(FrameDirection::NEXT);
@@ -1282,6 +1304,9 @@ int32_t Screen::runOnce()
         }
     }
 
+    if (idle)
+        handleIdle();
+
     if (!screenOn) { // If we didn't just wake and the screen is still off, then
                      // stop updating until it is on again
 #ifdef MESHTASTIC_LOCKDOWN
@@ -1327,7 +1352,7 @@ int32_t Screen::runOnce()
     // standard screen switching is stopped.
     if (showingNormalScreen) {
         // standard screen loop handling here
-        if (config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
+        if (!idle && config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
             NotificationRenderer::current_notification_type != notificationTypeEnum::text_input &&
             !Throttle::isWithinTimespanMs(lastScreenTransition, config.display.auto_screen_carousel_secs * 1000)) {
 
@@ -1430,8 +1455,8 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
 
 // Regenerate the normal set of frames, focusing a specific frame if requested
 // Called when a frame should be added / removed, or custom frames should be cleared
-// No-op on other boards, so this costs them no flash/RAM.
-#if defined(OLED_COMPACT_UI)
+// Titles also populate the idle-screen picker.
+#if defined(OLED_COMPACT_UI) || BASEUI_HAS_IDLE_SCREEN
 #define PUSH_FRAME_TITLE(x) frameTitles.push_back(x)
 #define CLEAR_FRAME_TITLES() frameTitles.clear()
 #else
@@ -1731,6 +1756,7 @@ void Screen::setFrames(FrameFocus focus)
 
     // Store the info about this frameset, for future setFrames calls
     this->framesetInfo = fsi;
+    updateIdleSelection();
 
 #ifdef USERPREFS_UI_TEST_LOG
     logFrameChange("rebuild", ui->getUiState()->currentFrame);
@@ -2051,7 +2077,7 @@ void Screen::handleOnPress()
     // If we are in a transition, the press must have bounced, drop it.
     if (ui->getUiState()->frameState == FIXED) {
         ui->nextFrame();
-        lastScreenTransition = millis();
+        updateLastScreenTransition();
         setFastFramerate();
     }
 }
@@ -2135,7 +2161,7 @@ void Screen::showFrame(FrameDirection direction)
             ui->previousFrame();
         }
 
-        lastScreenTransition = millis();
+        updateLastScreenTransition();
         setFastFramerate();
     }
 }
@@ -2387,35 +2413,35 @@ int Screen::handleInputEvent(const InputEvent *event)
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f1", 0);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F2) {
                 this->ui->switchToFrame(1);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f2", 1);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F3) {
                 this->ui->switchToFrame(2);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f3", 2);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F4) {
                 this->ui->switchToFrame(3);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f4", 3);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F5) {
                 this->ui->switchToFrame(4);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f5", 4);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_UP_LONG) {
                 // Long press up button for fast frame switching
@@ -2535,7 +2561,7 @@ int Screen::handlePowerBankAttention(const PowerBank *)
 #ifdef USERPREFS_UI_TEST_LOG
     logFrameChange("powerbank", framesetInfo.positions.powerBank);
 #endif
-    lastScreenTransition = millis();
+    updateLastScreenTransition();
     setFastFramerate();
     return 0;
 }
