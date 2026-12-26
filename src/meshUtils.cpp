@@ -140,6 +140,18 @@ size_t pb_string_length(const char *str, size_t max_len)
     return len;
 }
 
+void keepLogOnOneLine(const char *format, char *message, int length)
+{
+    const char *formatEnd = format + strlen(format);
+    for (; formatEnd > format && formatEnd[-1] == '\n'; formatEnd--)
+        length--; // the format's own line ends stay
+    if (memchr(format, '\n', formatEnd - format))
+        return;
+    for (; length > 0 && *message; length--, message++)
+        if (*message == '\n' || *message == '\r')
+            *message = '#';
+}
+
 bool sanitizeUtf8(char *buf, size_t bufSize)
 {
     if (!buf || bufSize == 0)
