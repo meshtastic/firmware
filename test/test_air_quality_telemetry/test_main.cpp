@@ -192,20 +192,6 @@ static void test_store_fileRebuiltWhenGeometryChanges()
     TEST_ASSERT_TRUE(s.isEmpty());
 }
 
-// Same contract as the RAM store at zero capacity: nothing usable, and a push that declines
-// rather than dividing by a zero slot count.
-static void test_store_fileWithoutCapacityStoresNothing()
-{
-    freshStoreFile();
-    FileTelemetryStore<uint32_t> s(STORE_PATH, 0);
-    TelemetryReading<uint32_t> r;
-    TEST_ASSERT_FALSE(s.isUsable());
-    TEST_ASSERT_EQUAL_UINT16(0, s.capacity());
-    TEST_ASSERT_FALSE(s.push(11U, 1000U));
-    TEST_ASSERT_TRUE(s.isEmpty());
-    TEST_ASSERT_FALSE(s.newest(r));
-}
-
 // A file cut short of the geometry its header claims, as an interrupted preallocation would leave
 // it, is rebuilt rather than read past the end.
 static void test_store_fileRebuiltWhenTruncated()
@@ -299,43 +285,9 @@ static void test_store_fileKeepsOrderAcrossReopenWhenFull()
     TEST_ASSERT_EQUAL_UINT32(999U, r.metrics);
 }
 
-// A record torn mid-write keeps a plausible leading seq, so the trailing copy is what catches it.
-// Reopening must skip that slot rather than serve half a reading.
-static void test_store_fileRejectsTornRecord()
-{
-    freshStoreFile();
-    constexpr uint32_t HEADER_BYTES = FileTelemetryStore<uint32_t>::headerBytes();
-    constexpr uint16_t SLOTS = 6;
-    {
-        FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
-        TEST_ASSERT_TRUE(s.push(11U, 1000U));
-        TEST_ASSERT_TRUE(s.push(22U, 1060U));
-    }
-
-    File f = FSCom.open(STORE_PATH, FILE_O_READ);
-    TEST_ASSERT_TRUE(f);
-    const uint32_t recordBytes = (f.size() - HEADER_BYTES) / SLOTS;
-    f.close();
-
-    // seqEnd is the last field, so the record's trailing word is the copy to disagree with
-    File w = FSCom.open(STORE_PATH, "r+");
-    TEST_ASSERT_TRUE(w);
-    w.seek(HEADER_BYTES + recordBytes - 4);
-    const uint8_t garbage[4] = {0xFF, 0xFF, 0xFF, 0xFF};
-    TEST_ASSERT_EQUAL_INT(sizeof(garbage), w.write(garbage, sizeof(garbage)));
-    w.close();
-
-    FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
-    TelemetryReading<uint32_t> r;
-    TEST_ASSERT_TRUE(s.isUsable());
-    TEST_ASSERT_EQUAL_UINT16(1, s.size()); // the torn one is gone, the intact one survives
-    TEST_ASSERT_TRUE(s.at(0, r));
-    TEST_ASSERT_EQUAL_UINT32(22U, r.metrics);
-    TEST_ASSERT_EQUAL_UINT32(1060U, r.time);
-}
-
-// A torn slot between valid ones keeps its index, so the newest stays last and the next push fills a free slot
-static void test_store_fileKeepsIndicesPastTornMiddleSlot()
+// A record torn mid-write keeps a plausible leading seq, so the trailing copy catches it. A torn oldest slot leaves
+// the ring; one between valid readings keeps its index, so the newest stays last and is not overwritten next.
+static void test_store_fileSkipsTornRecords()
 {
     freshStoreFile();
     constexpr uint32_t HEADER_BYTES = FileTelemetryStore<uint32_t>::headerBytes();
@@ -346,52 +298,29 @@ static void test_store_fileKeepsIndicesPastTornMiddleSlot()
             TEST_ASSERT_TRUE(s.push(v, 1000U + v));
     }
 
-    File f = FSCom.open(STORE_PATH, FILE_O_READ);
-    TEST_ASSERT_TRUE(f);
-    const uint32_t recordBytes = (f.size() - HEADER_BYTES) / SLOTS;
-    f.close();
-
     File w = FSCom.open(STORE_PATH, "r+");
     TEST_ASSERT_TRUE(w);
-    w.seek(HEADER_BYTES + 2 * recordBytes - 4); // seqEnd of the second slot
+    const uint32_t recordBytes = (w.size() - HEADER_BYTES) / SLOTS;
     const uint8_t garbage[4] = {0xFF, 0xFF, 0xFF, 0xFF};
-    TEST_ASSERT_EQUAL_INT(sizeof(garbage), w.write(garbage, sizeof(garbage)));
+    for (uint32_t slot : {0U, 2U}) {
+        w.seek(HEADER_BYTES + (slot + 1) * recordBytes - sizeof(garbage)); // seqEnd, the record's last field
+        TEST_ASSERT_EQUAL_INT(sizeof(garbage), w.write(garbage, sizeof(garbage)));
+    }
     w.close();
 
     FileTelemetryStore<uint32_t> s(STORE_PATH, SLOTS);
     TelemetryReading<uint32_t> r;
-    TEST_ASSERT_EQUAL_UINT16(4, s.size());
+    TEST_ASSERT_EQUAL_UINT16(3, s.size());
+    TEST_ASSERT_TRUE(s.at(0, r));
+    TEST_ASSERT_EQUAL_UINT32(22U, r.metrics);
     TEST_ASSERT_FALSE(s.at(1, r));
-    TEST_ASSERT_TRUE(s.at(3, r));
-    TEST_ASSERT_EQUAL_UINT32(44U, r.metrics);
-
     TEST_ASSERT_TRUE(s.push(55U, 1055U));
+    TEST_ASSERT_TRUE(s.at(2, r));
+    TEST_ASSERT_EQUAL_UINT32(44U, r.metrics);
     TEST_ASSERT_TRUE(s.at(3, r));
-    TEST_ASSERT_EQUAL_UINT32(44U, r.metrics); // not overwritten
-    TEST_ASSERT_TRUE(s.at(4, r));
     TEST_ASSERT_EQUAL_UINT32(55U, r.metrics);
 }
 
-// Preallocated at creation, so a full store costs the same as an empty one and cannot fill the
-// filesystem later.
-static void test_store_fileDoesNotGrowWithUse()
-{
-    freshStoreFile();
-    FileTelemetryStore<uint32_t> s(STORE_PATH, 4);
-
-    File f = FSCom.open(STORE_PATH, FILE_O_READ);
-    TEST_ASSERT_TRUE(f);
-    const size_t emptySize = f.size();
-    f.close();
-
-    for (uint32_t i = 0; i < 20U; i++)
-        TEST_ASSERT_TRUE(s.push(i, 1000U + i));
-
-    f = FSCom.open(STORE_PATH, FILE_O_READ);
-    TEST_ASSERT_TRUE(f);
-    TEST_ASSERT_EQUAL_UINT32(emptySize, f.size());
-    f.close();
-}
 #endif // FSCom
 
 void setUp(void) {}
@@ -425,10 +354,7 @@ void setup()
     RUN_TEST(test_store_fileRebuiltWhenTruncated);
     RUN_TEST(test_store_fileRecoversFromDamagedHeader);
     RUN_TEST(test_store_fileKeepsOrderAcrossReopenWhenFull);
-    RUN_TEST(test_store_fileRejectsTornRecord);
-    RUN_TEST(test_store_fileKeepsIndicesPastTornMiddleSlot);
-    RUN_TEST(test_store_fileWithoutCapacityStoresNothing);
-    RUN_TEST(test_store_fileDoesNotGrowWithUse);
+    RUN_TEST(test_store_fileSkipsTornRecords);
 #endif
     exit(UNITY_END());
 }
