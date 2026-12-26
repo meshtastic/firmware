@@ -477,6 +477,22 @@ void test_merge_preserves_highest_hop_limit(void)
     TEST_ASSERT_FALSE(wasUpgraded);
 }
 
+void test_repeated_existing_relayers_preserve_our_relay_record(void)
+{
+    auto packet = makePacket(0x1111, 100, 3, NO_NEXT_HOP_PREFERENCE, OUR_RELAY_ID);
+    ph->wasSeenRecently(&packet);
+    packet.hop_limit = 2;
+    // Only three distinct relayers: no eviction is needed in the six-entry list.
+    for (uint8_t relayer : {0xBB, 0xCC, 0xBB, 0xCC, 0xBB, 0xCC}) {
+        packet.relay_node = relayer;
+        ph->wasSeenRecently(&packet);
+        TEST_ASSERT_TRUE_MESSAGE(ph->wasRelayer(OUR_RELAY_ID, packet.id, packet.from),
+                                 "Repeated relayers must not displace our original transmission record");
+    }
+    TEST_ASSERT_TRUE(ph->wasRelayer(0xBB, packet.id, packet.from));
+    TEST_ASSERT_TRUE(ph->wasRelayer(0xCC, packet.id, packet.from));
+}
+
 void test_merge_heard_back_stores_relay_node(void)
 {
     // First: we relay (hop_limit=3)
@@ -767,6 +783,7 @@ void setup()
     RUN_TEST(test_merge_preserves_original_next_hop);
     RUN_TEST(test_merge_preserves_highest_hop_limit);
     RUN_TEST(test_merge_heard_back_stores_relay_node);
+    RUN_TEST(test_repeated_existing_relayers_preserve_our_relay_record);
 
     // Group 8 - Fallback-to-Flooding Detection
     RUN_TEST(test_fallback_detected);

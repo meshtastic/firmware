@@ -182,7 +182,8 @@ bool PacketHistory::wasSeenRecently(const meshtastic_MeshPacket *p, bool withUpd
             r.hop_limit |= found->hop_limit & HEARD_FROM_SENDER_MASK;
 
             // Add the existing relayed_by to the new record, avoiding duplicates
-            for (uint8_t i = 0; i < (NUM_RELAYERS - startIdx); i++) {
+            uint8_t destIdx = startIdx;
+            for (uint8_t i = 0; i < NUM_RELAYERS && destIdx < NUM_RELAYERS; i++) {
                 if (found->relayed_by[i] == 0)
                     continue;
 
@@ -195,7 +196,7 @@ bool PacketHistory::wasSeenRecently(const meshtastic_MeshPacket *p, bool withUpd
                 }
 
                 if (!exists) {
-                    r.relayed_by[i + startIdx] = found->relayed_by[i];
+                    r.relayed_by[destIdx++] = found->relayed_by[i];
                 }
             }
             r.next_hop = found->next_hop; // keep the original next_hop (such that we check whether we were originally asked)
