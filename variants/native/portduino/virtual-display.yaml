@@ -1,0 +1,9 @@
+# meshtasticd with a simulated radio and a Virtual display. See VIRTUAL_DISPLAY.md in this directory.
+Lora:
+  Module: sim
+Display:
+  Panel: Virtual
+  Width: 128
+  Height: 64
+General:
+  MACAddress: 02:CA:FE:00:00:01

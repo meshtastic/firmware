@@ -174,14 +174,21 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
             LOG_INFO("Ignore decoded admin packet");
             return;
         }
+        // The PKI topic names no channel, so a decoded envelope on it would be stamped onto the primary
+        // channel below without that channel's downlink_enabled ever being checked. It only carries
+        // plaintext direct messages, so accept nothing that is not addressed to us.
+        if (strcmp(e.channel_id, "PKI") == 0 && !isToUs(p.get())) {
+            LOG_INFO("Ignore decoded PKI-topic msg not to us");
+            return;
+        }
         p->channel = ch.index;
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Already-decoded downlink skips perhapsDecode's crypto path entirely, so enforce the
-        // signature policy here: verify a carried signature and apply unsigned-downgrade
-        // protection for known signers. Without this, a peer on a plaintext broker could
-        // impersonate a signing node with unsigned broadcasts. Hold cryptLock like the RF path
-        // (perhapsDecode) does - checkXeddsaReceivePolicy -> xeddsa_verify mutates shared
-        // CryptoEngine cache state, and MQTT ingress can run on a different task.
+        // signature policy here: verify a carried signature, and in Strict drop an unsigned one.
+        // Without this, a peer on a plaintext broker could forge a signed node's packets. Hold
+        // cryptLock like the RF path (perhapsDecode) does - checkXeddsaReceivePolicy ->
+        // xeddsa_verify mutates shared CryptoEngine cache state, and MQTT ingress can run on a
+        // different task.
         if (passesRoutingAuthGate(p.get()) != RoutingAuthVerdict::ACCEPT) {
             LOG_INFO("Ignore decoded msg failing XEdDSA policy");
             return;
@@ -675,6 +682,7 @@ bool MQTT::isValidConfig(const meshtastic_ModuleConfig_MQTTConfig &config, MQTTC
                 meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
                 if (cn) {
                     cn->level = meshtastic_LogRecord_Level_WARNING;
+                    cn->type = meshtastic_ClientNotification_NotificationType_MQTT_SERVER_UNREACHABLE;
                     cn->time = getValidTime(RTCQualityFromNet);
                     strncpy(cn->message, warning, sizeof(cn->message) - 1);
                     cn->message[sizeof(cn->message) - 1] = '\0';
@@ -691,6 +699,7 @@ bool MQTT::isValidConfig(const meshtastic_ModuleConfig_MQTTConfig &config, MQTTC
         meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
         if (cn) {
             cn->level = meshtastic_LogRecord_Level_ERROR;
+            cn->type = meshtastic_ClientNotification_NotificationType_MQTT_PROXY_TO_CLIENT_REQUIRED;
             cn->time = getValidTime(RTCQualityFromNet);
             strncpy(cn->message, warning, sizeof(cn->message) - 1);
             cn->message[sizeof(cn->message) - 1] = '\0'; // Ensure null termination
@@ -709,6 +718,7 @@ bool MQTT::isValidConfig(const meshtastic_ModuleConfig_MQTTConfig &config, MQTTC
         meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
         if (cn) {
             cn->level = meshtastic_LogRecord_Level_ERROR;
+            cn->type = meshtastic_ClientNotification_NotificationType_MQTT_DEFAULT_SERVER_PORT_INVALID;
             cn->time = getValidTime(RTCQualityFromNet);
             strncpy(cn->message, warning, sizeof(cn->message) - 1);
             cn->message[sizeof(cn->message) - 1] = '\0'; // Ensure null termination
@@ -782,11 +792,24 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
 
     LOG_DEBUG("MQTT onSend - Publish ");
     const meshtastic_MeshPacket *p;
+    meshtastic_MeshPacket *coerced = nullptr;
     if (moduleConfig.mqtt.encryption_enabled) {
         p = &mp_encrypted;
         LOG_DEBUG("encrypted message");
+    } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+               mp_decoded.decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
+        // Admin payloads carry channel keys and session passkeys: publish them only as sent over the air.
+        if (mp_encrypted.which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+            LOG_DEBUG("MQTT onSend - drop decoded admin message");
+            return;
+        }
+        p = &mp_encrypted;
     } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         p = &mp_decoded;
+        // A signed payload is published as sent: a coerced copy would no longer verify at downlink gateways.
+        if (mp_decoded.decoded.portnum == meshtastic_PortNum_NODEINFO_APP && mp_decoded.decoded.xeddsa_signature.size == 0 &&
+            (coerced = packetPool.allocCopy(mp_decoded, 0)) && coerceNodeInfoUserId(*coerced))
+            p = coerced;
         LOG_DEBUG("portnum %i message", mp_decoded.decoded.portnum);
     } else {
         LOG_DEBUG("nothing, pkt not decrypted");
@@ -800,6 +823,8 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
                                             .channel_id = const_cast<char *>(channelId),
                                             .gateway_id = const_cast<char *>(nodeId.c_str())};
     size_t numBytes = pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_ServiceEnvelope_msg, &env);
+    if (coerced)
+        packetPool.release(coerced);
     if (topicRoot != moduleConfig.mqtt.root)
         reinitTopics(); // root changed before runOnce() noticed
     std::string topic = cryptTopic + channelId + "/" + nodeId;

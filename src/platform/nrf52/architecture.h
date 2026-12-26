@@ -121,6 +121,8 @@
 #define HW_VENDOR meshtastic_HardwareModel_ME25LS01_4Y10TD
 #elif defined(MS24SF1)
 #define HW_VENDOR meshtastic_HardwareModel_MS24SF1
+#elif defined(NODARA)
+#define HW_VENDOR meshtastic_HardwareModel_NODARA
 #elif defined(PRIVATE_HW) || defined(FEATHER_DIY)
 #define HW_VENDOR meshtastic_HardwareModel_PRIVATE_HW
 #elif defined(HELTEC_T114)
@@ -133,6 +135,8 @@
 #define HW_VENDOR meshtastic_HardwareModel_XIAO_NRF52_KIT
 #elif defined(SEEED_SOLAR_NODE)
 #define HW_VENDOR meshtastic_HardwareModel_SEEED_SOLAR_NODE
+#elif defined(HELTEC_MESH_POCKET_V2)
+#define HW_VENDOR meshtastic_HardwareModel_HELTEC_MESH_POCKET_V2
 #elif defined(HELTEC_MESH_POCKET)
 #define HW_VENDOR meshtastic_HardwareModel_HELTEC_MESH_POCKET
 #elif defined(SEEED_WIO_TRACKER_L1_EINK)

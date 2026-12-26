@@ -22,7 +22,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "Screen.h"
 #include "NodeDB.h"
+#include "PowerFSM.h"
 #include "PowerMon.h"
+#include "ScreenMirror.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "configuration.h"
@@ -49,6 +51,7 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #include "draw/MessageRenderer.h"
 #include "draw/NodeListRenderer.h"
 #include "draw/NotificationRenderer.h"
+#include "draw/PowerBankPage.h"
 #include "draw/UIRenderer.h"
 #include "graphics/TFTColorRegions.h"
 #include "modules/CannedMessageModule.h"
@@ -98,14 +101,13 @@ extern MessageStore messageStore;
 #endif
 
 #if ARCH_PORTDUINO
+#include "graphics/VirtualDisplay.h"
 #include "modules/StoreForwardModule.h"
 #include "platform/portduino/PortduinoGlue.h"
 #endif
 
-#if defined(T_LORA_PAGER)
 // KB backlight control
 #include "input/cardKbI2cImpl.h"
-#endif
 
 using namespace meshtastic; /** @todo remove */
 
@@ -132,12 +134,7 @@ static uint32_t targetFramerate = IDLE_FRAMERATE;
 static inline void prepareFrameColorRegions()
 {
 #if GRAPHICS_TFT_COLORING_ENABLED
-    clearTFTColorRegions();
-    // Full-frame FrameMono inversion for themes that need it (e.g. light themes).
-    if (isThemeFullFrameInvert()) {
-        setAndRegisterTFTColorRole(TFTColorRole::FrameMono, getThemeBodyFg(), getThemeBodyBg(), 0, 0, screen->getWidth(),
-                                   screen->getHeight());
-    }
+    resetTFTColorRegions(screen->getWidth(), screen->getHeight());
 #endif
 }
 #endif
@@ -182,6 +179,15 @@ static void drawLockdownLockScreen(OLEDDisplay *display)
 }
 #endif
 
+// Hands ScreenMirror the committed framebuffer; a no-op unless a client is armed.
+static inline void screenMirrorCapture()
+{
+#if HAS_SCREEN_MIRROR
+    if (screen)
+        screenMirror.onRendered(screen->getDisplayDevice());
+#endif
+}
+
 static inline void updateUiFrame(OLEDDisplayUi *ui)
 {
 #ifdef MESHTASTIC_LOCKDOWN
@@ -209,6 +215,7 @@ static inline void updateUiFrame(OLEDDisplayUi *ui)
             NotificationRenderer::drawBannercallback(display, ui->getUiState());
         }
         display->display();
+        screenMirrorCapture(); // the locked frame, matching the panel's redaction
         return;
     }
 #endif
@@ -216,6 +223,7 @@ static inline void updateUiFrame(OLEDDisplayUi *ui)
     prepareFrameColorRegions();
 #endif
     ui->update();
+    screenMirrorCapture();
 }
 // Global variables for alert banner - explicitly define with extern "C" linkage to prevent optimization
 
@@ -239,6 +247,7 @@ static bool heartbeat = false;
 
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
+#include <cmath>
 
 // Usage: int stringWidth = formatDateTime(datetimeStr, sizeof(datetimeStr), rtc_sec, display);
 // End Functions to write date/time to the screen
@@ -318,7 +327,7 @@ void Screen::showSimpleBanner(const char *message, uint32_t durationMs)
 }
 
 // Called to trigger a banner with custom message and duration
-void Screen::showOverlayBanner(BannerOverlayOptions banner_overlay_options)
+void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_options)
 {
 #ifdef USE_EINK
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Skip full refresh for all overlay menus
@@ -432,6 +441,9 @@ void Screen::showTextInput(const char *header, const char *initialText, uint32_t
                            std::function<void(const std::string &)> textCallback)
 {
     LOG_INFO("showTextInput header='%s', durationMs=%d", header ? header : "NULL", durationMs);
+#ifdef USE_EINK
+    EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Show the keyboard at once, like the overlay menus
+#endif
 
     // Start OnScreenKeyboardModule session (non-touch variant)
     OnScreenKeyboardModule::instance().start(header, initialText, durationMs, textCallback);
@@ -491,7 +503,7 @@ static void drawGamesFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int1
 float Screen::estimatedHeading(double lat, double lon)
 {
     static double oldLat, oldLon;
-    static float b = -1.0f;
+    static float b = NAN;
     static uint32_t lastHeadingAtMs = 0;
     const uint32_t now = Time::stampMillis();
     const uint32_t gpsUpdateIntervalSecs =
@@ -520,7 +532,7 @@ float Screen::estimatedHeading(double lat, double lon)
     if (d < 10) { // haven't moved enough, keep previous heading (invalid until first real movement)
         if (lastHeadingAtMs != 0 && (now - lastHeadingAtMs) >= headingStaleMs) {
             // Heading is stale after prolonged no-movement; force reacquire.
-            b = -1.0f;
+            b = NAN;
             oldLat = lat;
             oldLon = lon;
         }
@@ -599,7 +611,18 @@ Screen::Screen(ScanI2C::DeviceAddress address, meshtastic_Config_DisplayConfig_O
         LOG_ERROR("HUB75 panel requested but rpi-rgb-led-matrix not compiled in");
 #endif
     } else if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
-        if (portduino_config.displayPanel != no_screen) {
+        if (portduino_config.displayPanel == virtual_screen) {
+            uint32_t w = portduino_config.displayWidth > 0 ? portduino_config.displayWidth : 128;
+            uint32_t h = portduino_config.displayHeight > 0 ? portduino_config.displayHeight : 64;
+            // BaseUI's navigation needs the 64x48 class at least, and OLEDDisplay sizes its buffer in 16 bits
+            if (w < 64 || h < 48 || w * ((h + 7) / 8) > UINT16_MAX) {
+                LOG_ERROR("Virtual display %ux%u is unsupported, using 128x64", (unsigned)w, (unsigned)h);
+                w = 128;
+                h = 64;
+            }
+            LOG_DEBUG("Make VirtualDisplay %ux%u", (unsigned)w, (unsigned)h);
+            dispdev = new VirtualDisplay(w, h);
+        } else if (portduino_config.displayPanel != no_screen) {
             LOG_DEBUG("Make TFTDisplay");
             dispdev = new TFTDisplay(address.address, -1, -1, geometry,
                                      (address.port == ScanI2C::I2CPort::WIRE1) ? HW_I2C::I2C_TWO : HW_I2C::I2C_ONE);
@@ -679,6 +702,9 @@ void Screen::handleSetOn(bool on, FrameCallback einkScreensaver)
         return;
 
     if (on != screenOn) {
+        // Here rather than in setOn(): turning on is queued, and a later off can overtake it
+        if (cardKbI2cImpl)
+            cardKbI2cImpl->toggleBacklight(on);
         if (on) {
             LOG_INFO("Turn on screen");
             powerMon->setState(meshtastic_PowerMon_State_Screen_On);
@@ -981,7 +1007,8 @@ void Screen::setup()
 
 #if ARCH_PORTDUINO
     if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
-        if (portduino_config.touchscreenModule) {
+        // the touch read goes through TFTDisplay's panel, which the Virtual panel has none of
+        if (portduino_config.touchscreenModule && portduino_config.displayPanel != virtual_screen) {
             touchScreenImpl1 =
                 new TouchScreenImpl1(dispdev->getWidth(), dispdev->getHeight(), static_cast<TFTDisplay *>(dispdev)->getTouch);
             touchScreenImpl1->init();
@@ -1003,6 +1030,10 @@ void Screen::setup()
 #endif
     if (inputBroker)
         inputObserver.observe(inputBroker);
+#if HAS_POWERBANK
+    if (powerBank && powerBank->hasDetail())
+        powerBankObserver.observe(&powerBank->attentionRequested);
+#endif
 
     // Load persisted messages into RAM
     messageStore.loadFromFlash();
@@ -1014,10 +1045,6 @@ void Screen::setup()
 
 void Screen::setOn(bool on, FrameCallback einkScreensaver)
 {
-#if defined(T_LORA_PAGER)
-    if (cardKbI2cImpl)
-        cardKbI2cImpl->toggleBacklight(on);
-#endif
     if (!on) {
 #ifdef MESHTASTIC_LOCKDOWN
         // Screen powering off (idle timeout, shutdown, deep sleep) latches
@@ -1080,6 +1107,30 @@ void Screen::forceDisplay(bool forceUiUpdate)
 
 static uint32_t lastScreenTransition;
 
+void Screen::applyQuarterTurns()
+{
+#if HAS_SCREEN_AUTO_ROTATE && USE_TFTDISPLAY
+    const int8_t turns = pendingQuarterTurns.exchange(-1);
+    if (turns < 0)
+        return;
+    auto *tft = static_cast<TFTDisplay *>(dispdev);
+    if (tft->getQuarterTurns() == turns)
+        return;
+    tft->setQuarterTurns(turns);
+    displayWidth = dispdev->width();
+    displayHeight = dispdev->height();
+    graphics::currentResolution = graphics::determineScreenResolution(displayHeight, displayWidth);
+    // Messages are wrapped to the old width
+    graphics::MessageRenderer::clearMessageCache();
+#if HAS_TOUCHSCREEN
+    // A finger down during the turn moved between frames: no swipe from it
+    if (touchScreenImpl1)
+        touchScreenImpl1->ignoreCurrentContact();
+#endif
+    setFastFramerate();
+#endif
+}
+
 int32_t Screen::runOnce()
 {
     // If we don't have a screen, don't ever spend any CPU for us.
@@ -1108,6 +1159,10 @@ int32_t Screen::runOnce()
 
         lastFrameIndex = currentFrameIndex;
     }
+
+#if HAS_SCREEN_AUTO_ROTATE && USE_TFTDISPLAY
+    applyQuarterTurns();
+#endif
 
     menuHandler::handleMenuSwitch(dispdev);
 
@@ -1229,6 +1284,11 @@ int32_t Screen::runOnce()
 
     if (!screenOn) { // If we didn't just wake and the screen is still off, then
                      // stop updating until it is on again
+#ifdef MESHTASTIC_LOCKDOWN
+        // the last committed frame may predate the lock
+        if (!meshtastic_security::shouldRedactDisplay())
+#endif
+            screenMirrorCapture(); // a request while off still gets the last committed frame
         textMessageFrameShown = false;
         enabled = false;
         return 0;
@@ -1448,7 +1508,7 @@ void Screen::setFrames(FrameFocus focus)
     indicatorIcons.push_back(icon_mail);
     PUSH_FRAME_TITLE("Messages");
 
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     if (!hiddenFrames.nodelist_nodes) {
         fsi.positions.nodelist_nodes = numframes;
         normalFrames[numframes++] = graphics::NodeListRenderer::drawDynamicListScreen_Nodes;
@@ -1464,7 +1524,7 @@ void Screen::setFrames(FrameFocus focus)
 #endif
 
 // Show detailed node views only on E-Ink builds
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     if (!hiddenFrames.nodelist_lastheard) {
         fsi.positions.nodelist_lastheard = numframes;
         normalFrames[numframes++] = graphics::NodeListRenderer::drawLastHeardScreen;
@@ -1485,7 +1545,7 @@ void Screen::setFrames(FrameFocus focus)
     }
 #endif
 #if HAS_GPS
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     if (!hiddenFrames.nodelist_bearings) {
         fsi.positions.nodelist_bearings = numframes;
         normalFrames[numframes++] = graphics::NodeListRenderer::drawNodeListWithCompasses;
@@ -1512,6 +1572,18 @@ void Screen::setFrames(FrameFocus focus)
         indicatorIcons.push_back(icon_system);
         PUSH_FRAME_TITLE("System");
     }
+#if HAS_POWERBANK
+    if (powerBank && powerBank->hasDetail()) {
+        fsi.positions.powerBank = numframes;
+#if USE_POWER_BANK_GRAPHIC_PAGE
+        normalFrames[numframes++] = graphics::PowerBankPage::drawGraphicFrame;
+#else
+        normalFrames[numframes++] = graphics::PowerBankPage::drawFrame;
+#endif
+        indicatorIcons.push_back(icon_power_bank);
+        PUSH_FRAME_TITLE("Power");
+    }
+#endif
 #if !defined(DISPLAY_CLOCK_FRAME)
     if (!hiddenFrames.clock) {
         fsi.positions.clock = numframes;
@@ -1676,7 +1748,7 @@ void Screen::setFrameImmediateDraw(FrameCallback *drawFrames)
 
 void Screen::toggleFrameVisibility(const std::string &frameName)
 {
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     if (frameName == "nodelist_nodes") {
         hiddenFrames.nodelist_nodes = !hiddenFrames.nodelist_nodes;
     }
@@ -1684,7 +1756,7 @@ void Screen::toggleFrameVisibility(const std::string &frameName)
         hiddenFrames.nodelist_location = !hiddenFrames.nodelist_location;
     }
 #endif
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     if (frameName == "nodelist_lastheard") {
         hiddenFrames.nodelist_lastheard = !hiddenFrames.nodelist_lastheard;
     }
@@ -1696,7 +1768,7 @@ void Screen::toggleFrameVisibility(const std::string &frameName)
     }
 #endif
 #if HAS_GPS
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     if (frameName == "nodelist_bearings") {
         hiddenFrames.nodelist_bearings = !hiddenFrames.nodelist_bearings;
     }
@@ -1724,13 +1796,13 @@ void Screen::toggleFrameVisibility(const std::string &frameName)
 
 bool Screen::isFrameHidden(const std::string &frameName) const
 {
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     if (frameName == "nodelist_nodes")
         return hiddenFrames.nodelist_nodes;
     if (frameName == "nodelist_location")
         return hiddenFrames.nodelist_location;
 #endif
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     if (frameName == "nodelist_lastheard")
         return hiddenFrames.nodelist_lastheard;
     if (frameName == "nodelist_hopsignal")
@@ -1739,7 +1811,7 @@ bool Screen::isFrameHidden(const std::string &frameName) const
         return hiddenFrames.nodelist_distance;
 #endif
 #if HAS_GPS
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     if (frameName == "nodelist_bearings")
         return hiddenFrames.nodelist_bearings;
 #endif
@@ -1821,17 +1893,17 @@ uint32_t Screen::packHiddenFrames() const
     setBit(mask, FVBIT_SYSTEM, hiddenFrames.system);
     setBit(mask, FVBIT_HOME, hiddenFrames.home);
     setBit(mask, FVBIT_CLOCK, hiddenFrames.clock);
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     setBit(mask, FVBIT_NODELIST_NODES, hiddenFrames.nodelist_nodes);
     setBit(mask, FVBIT_NODELIST_LOCATION, hiddenFrames.nodelist_location);
 #endif
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     setBit(mask, FVBIT_NODELIST_LASTHEARD, hiddenFrames.nodelist_lastheard);
     setBit(mask, FVBIT_NODELIST_HOPSIGNAL, hiddenFrames.nodelist_hopsignal);
     setBit(mask, FVBIT_NODELIST_DISTANCE, hiddenFrames.nodelist_distance);
 #endif
 #if HAS_GPS
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     setBit(mask, FVBIT_NODELIST_BEARINGS, hiddenFrames.nodelist_bearings);
 #endif
     setBit(mask, FVBIT_GPS, hiddenFrames.gps);
@@ -1850,17 +1922,17 @@ void Screen::applyHiddenFramesMask(uint32_t mask)
     hiddenFrames.system = getBit(mask, FVBIT_SYSTEM);
     hiddenFrames.home = getBit(mask, FVBIT_HOME);
     hiddenFrames.clock = getBit(mask, FVBIT_CLOCK);
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     hiddenFrames.nodelist_nodes = getBit(mask, FVBIT_NODELIST_NODES);
     hiddenFrames.nodelist_location = getBit(mask, FVBIT_NODELIST_LOCATION);
 #endif
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     hiddenFrames.nodelist_lastheard = getBit(mask, FVBIT_NODELIST_LASTHEARD);
     hiddenFrames.nodelist_hopsignal = getBit(mask, FVBIT_NODELIST_HOPSIGNAL);
     hiddenFrames.nodelist_distance = getBit(mask, FVBIT_NODELIST_DISTANCE);
 #endif
 #if HAS_GPS
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     hiddenFrames.nodelist_bearings = getBit(mask, FVBIT_NODELIST_BEARINGS);
 #endif
     hiddenFrames.gps = getBit(mask, FVBIT_GPS);
@@ -2012,6 +2084,8 @@ void Screen::logFrameChange(const char *reason, uint8_t targetIdx)
         name = "nodelist_bearings";
     else if (targetIdx == p.system)
         name = "system";
+    else if (targetIdx == p.powerBank)
+        name = "powerBank";
     else if (targetIdx == p.gps)
         name = "gps";
     else if (targetIdx == p.lora)
@@ -2170,6 +2244,9 @@ int Screen::handleInputEvent(const InputEvent *event)
         NotificationRenderer::inEvent = *event;
         static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
         ui->setOverlays(overlays, 2);
+        // E-Ink: each key press redraws the keyboard at once, with a fast refresh (no rate limit, no full refresh while
+        // typing; the next frame after it takes the full refresh)
+        EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST);
         setFastFramerate(); // Draw ASAP
         updateUiFrame(ui);
         return 0;
@@ -2383,6 +2460,13 @@ int Screen::handleInputEvent(const InputEvent *event)
                            this->ui->getUiState()->currentFrame >= framesetInfo.positions.firstFavorite &&
                            this->ui->getUiState()->currentFrame <= framesetInfo.positions.lastFavorite) {
                     menuHandler::favoriteBaseMenu();
+                } else if ((this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_location ||
+                            this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_bearings) &&
+                           config.display.bearings_view_radar) {
+                    // Bearings/distance frame is being drawn as a radar - use the
+                    // radar-specific options menu (zoom, heading, favorites filter,
+                    // Tracking View picker).
+                    menuHandler::radarBearingsMenu();
                 } else if (this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_nodes ||
                            this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_location ||
                            this->ui->getUiState()->currentFrame == framesetInfo.positions.nodelist_lastheard ||
@@ -2438,6 +2522,24 @@ bool Screen::isGamesFrameShown()
 {
     return framesetInfo.positions.games != 255 && ui && ui->getUiState()->currentFrame == framesetInfo.positions.games;
 }
+
+#if HAS_POWERBANK
+int Screen::handlePowerBankAttention(const PowerBank *)
+{
+    // Leave a menu, a banner or a module that holds the buttons alone; the press is ignored, not queued.
+    if (!ui || !showingNormalScreen || isInteractionBusy() || NotificationRenderer::isOverlayBannerShowing() ||
+        menuHandler::menuQueue != menuHandler::MenuNone || framesetInfo.positions.powerBank == 255)
+        return 0;
+    powerFSM.trigger(EVENT_INPUT); // turns the screen on, or restarts its timeout so the page stays up
+    ui->switchToFrame(framesetInfo.positions.powerBank);
+#ifdef USERPREFS_UI_TEST_LOG
+    logFrameChange("powerbank", framesetInfo.positions.powerBank);
+#endif
+    lastScreenTransition = millis();
+    setFastFramerate();
+    return 0;
+}
+#endif
 
 void Screen::showHomeFrame()
 {

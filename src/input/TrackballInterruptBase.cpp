@@ -43,6 +43,60 @@ TrackballInterruptBase::PressResult TrackballInterruptBase::updatePress(bool irq
     return PressResult::None;
 }
 
+TrackballInterruptBase::TrackballInterruptBaseActionType
+TrackballInterruptBase::updateDirection(TrackballInterruptBaseActionType latched, uint8_t lowMask)
+{
+    const uint8_t DIRECTION_REPEAT_THRESHOLD = 3; // polls between repeats
+
+    staleLowMask &= lowMask;
+
+    // The held direction wins while it stays down, so brushing a neighbour neither fires nor repeats.
+    if (heldDirection != TB_ACTION_NONE && !heldReleased && (lowMask & directionBit(heldDirection))) {
+        if (latched == heldDirection) {
+            // A new edge on the held pin: let go and pressed again between polls.
+            directionInterval = 0;
+            directionStartTime = Time::skipZero(Time::getMillis());
+            return heldDirection;
+        }
+        if (directionInterval < DIRECTION_REPEAT_THRESHOLD)
+            directionInterval++;
+        if (directionInterval < DIRECTION_REPEAT_THRESHOLD || !Throttle::hasElapsed(directionStartTime, LONG_PRESS_DURATION))
+            return TB_ACTION_NONE;
+        directionInterval = 0;
+        return heldDirection;
+    }
+
+    TrackballInterruptBaseActionType next = TB_ACTION_NONE;
+    if (heldDirection != TB_ACTION_NONE && !(lowMask & directionBit(latched))) {
+        // Released: a direction pressed since takes over, as when rolling a stick without centring it.
+        // Only a fallback, since the latch knows which press came last.
+        for (auto a : {TB_ACTION_UP, TB_ACTION_DOWN, TB_ACTION_LEFT, TB_ACTION_RIGHT}) {
+            if (lowMask & ~staleLowMask & directionBit(a)) {
+                next = a;
+                break;
+            }
+        }
+    }
+    if (next == TB_ACTION_NONE && (lowMask & directionBit(latched)))
+        next = latched;
+
+    heldDirection = next;
+    heldReleased = false;
+    directionInterval = 0;
+    if (next != TB_ACTION_NONE) {
+        directionStartTime = Time::skipZero(Time::getMillis());
+        staleLowMask = lowMask & ~directionBit(next);
+    }
+    return next;
+}
+
+void TrackballInterruptBase::noteDirectionRelease(uint8_t lowMask)
+{
+    staleLowMask &= lowMask;
+    if (!(lowMask & directionBit(heldDirection)))
+        heldReleased = true;
+}
+
 void TrackballInterruptBase::init(uint8_t pinDown, uint8_t pinUp, uint8_t pinLeft, uint8_t pinRight, uint8_t pinPress,
                                   input_broker_event eventDown, input_broker_event eventUp, input_broker_event eventLeft,
                                   input_broker_event eventRight, input_broker_event eventPressed,
@@ -102,11 +156,9 @@ int32_t TrackballInterruptBase::runOnce()
         down_counter = 0;
         lastInterruptTime = 0;
     }
-#ifdef INPUT_DEBUG
     if (left_counter > 0 || right_counter > 0 || up_counter > 0 || down_counter > 0) {
-        LOG_DEBUG("L %u R %u U %u D %u, time %u", left_counter, right_counter, up_counter, down_counter, millis());
+        LOG_INPUT("L %u R %u U %u D %u, time %u", left_counter, right_counter, up_counter, down_counter, millis());
     }
-#endif
 #endif
 
     bool pressLatched = false;
@@ -127,97 +179,53 @@ int32_t TrackballInterruptBase::runOnce()
         }
     }
 
-    if (directionDetected && directionStartTime > 0) {
-        uint32_t directionDuration = millis() - directionStartTime;
-        uint8_t directionPressedNow = 0;
-        directionInterval++;
-
-        if (!digitalRead(_pinUp)) {
-            directionPressedNow = TB_ACTION_UP;
-        } else if (!digitalRead(_pinDown)) {
-            directionPressedNow = TB_ACTION_DOWN;
-        } else if (!digitalRead(_pinLeft)) {
-            directionPressedNow = TB_ACTION_LEFT;
-        } else if (!digitalRead(_pinRight)) {
-            directionPressedNow = TB_ACTION_RIGHT;
-        }
-
-        const uint8_t DIRECTION_REPEAT_THRESHOLD = 3;
-
-        if (directionPressedNow == TB_ACTION_NONE) {
-            // Reset state
-            directionDetected = false;
-            directionStartTime = 0;
-            directionInterval = 0;
-            this->action = TB_ACTION_NONE;
-        } else if (directionDuration >= LONG_PRESS_DURATION && directionInterval >= DIRECTION_REPEAT_THRESHOLD &&
-                   e.inputEvent == INPUT_BROKER_NONE) {
-            // repeat event when long press these direction, unless a press event already claimed this poll.
-            switch (directionPressedNow) {
-            case TB_ACTION_UP:
-                e.inputEvent = this->_eventUp;
-                break;
-            case TB_ACTION_DOWN:
-                e.inputEvent = this->_eventDown;
-                break;
-            case TB_ACTION_LEFT:
-                e.inputEvent = this->_eventLeft;
-                break;
-            case TB_ACTION_RIGHT:
-                e.inputEvent = this->_eventRight;
-                break;
-            }
-
-            directionInterval = 0;
-        }
-    }
-
 #if TB_THRESHOLD
     // A starting press suppresses direction events as it always has, and a press event already
     // emitted this poll (a release classified on a later poll) must not be overwritten either.
     if (!pressLatched && e.inputEvent == INPUT_BROKER_NONE) {
         if (up_counter >= TB_THRESHOLD) {
-#ifdef INPUT_DEBUG
-            LOG_DEBUG("Trackball event UP %u", millis());
-#endif
+            LOG_INPUT("Trackball event UP %u", millis());
             e.inputEvent = this->_eventUp;
         } else if (down_counter >= TB_THRESHOLD) {
-#ifdef INPUT_DEBUG
-            LOG_DEBUG("Trackball event DOWN %u", millis());
-#endif
+            LOG_INPUT("Trackball event DOWN %u", millis());
             e.inputEvent = this->_eventDown;
         } else if (left_counter >= TB_THRESHOLD) {
-#ifdef INPUT_DEBUG
-            LOG_DEBUG("Trackball event LEFT %u", millis());
-#endif
+            LOG_INPUT("Trackball event LEFT %u", millis());
             e.inputEvent = this->_eventLeft;
         } else if (right_counter >= TB_THRESHOLD) {
-#ifdef INPUT_DEBUG
-            LOG_DEBUG("Trackball event RIGHT %u", millis());
-#endif
+            LOG_INPUT("Trackball event RIGHT %u", millis());
             e.inputEvent = this->_eventRight;
         }
     }
 #else
-    // A press event already claimed this poll: a direction IRQ must not overwrite the tap.
-    if (e.inputEvent == INPUT_BROKER_NONE) {
-        if (this->action == TB_ACTION_UP && !digitalRead(_pinUp) && !directionDetected) {
-            directionDetected = true;
-            directionStartTime = Time::skipZero(Time::getMillis());
+    auto lowBit = [](uint8_t pin, TrackballInterruptBaseActionType a) -> uint8_t {
+        return (pin != 255 && !digitalRead(pin)) ? directionBit(a) : 0;
+    };
+    const uint8_t lowMask = lowBit(_pinUp, TB_ACTION_UP) | lowBit(_pinDown, TB_ACTION_DOWN) | lowBit(_pinLeft, TB_ACTION_LEFT) |
+                            lowBit(_pinRight, TB_ACTION_RIGHT);
+    if (e.inputEvent != INPUT_BROKER_NONE) {
+        // A press event already claimed this poll: a direction must not overwrite the tap.
+        noteDirectionRelease(lowMask);
+    } else {
+        // Consume the latch: a click in progress keeps action alive across polls, which would re-emit.
+        const TrackballInterruptBaseActionType latched = this->action;
+        if (directionBit(latched))
+            this->action = TB_ACTION_NONE;
+        switch (updateDirection(latched, lowMask)) {
+        case TB_ACTION_UP:
             e.inputEvent = this->_eventUp;
-            // send event first,will automatically trigger every 50ms * 3 after 500ms
-        } else if (this->action == TB_ACTION_DOWN && !digitalRead(_pinDown) && !directionDetected) {
-            directionDetected = true;
-            directionStartTime = Time::skipZero(Time::getMillis());
+            break;
+        case TB_ACTION_DOWN:
             e.inputEvent = this->_eventDown;
-        } else if (this->action == TB_ACTION_LEFT && !digitalRead(_pinLeft) && !directionDetected) {
-            directionDetected = true;
-            directionStartTime = Time::skipZero(Time::getMillis());
+            break;
+        case TB_ACTION_LEFT:
             e.inputEvent = this->_eventLeft;
-        } else if (this->action == TB_ACTION_RIGHT && !digitalRead(_pinRight) && !directionDetected) {
-            directionDetected = true;
-            directionStartTime = Time::skipZero(Time::getMillis());
+            break;
+        case TB_ACTION_RIGHT:
             e.inputEvent = this->_eventRight;
+            break;
+        default:
+            break;
         }
     }
 #endif
@@ -237,7 +245,9 @@ int32_t TrackballInterruptBase::runOnce()
     // Only update lastEvent for non-press actions or completed press actions
     if (this->action != TB_ACTION_PRESSED || !pressDetected) {
         lastEvent = action;
-        if (!pressDetected) {
+        // A direction still latched here hasn't been consumed (a press claimed this poll, or the edge just
+        // arrived): leave it for the next poll, which drops it if the pin has gone high.
+        if (!pressDetected && !directionBit(this->action)) {
             this->action = TB_ACTION_NONE;
         }
     }
@@ -252,7 +262,7 @@ void TrackballInterruptBase::intPressHandler()
         return;
     lastPressInterruptTime = Time::getMillis();
     pressIrqTime = lastPressInterruptTime;
-    pressIrqSeq++;
+    pressIrqSeq = pressIrqSeq + 1;
     this->action = TB_ACTION_PRESSED;
 }
 
@@ -263,7 +273,7 @@ void TrackballInterruptBase::intDownHandler()
     lastInterruptTime = Time::skipZero(Time::getMillis());
 
 #if TB_THRESHOLD
-    down_counter++;
+    down_counter = down_counter + 1;
 #endif
 }
 
@@ -274,7 +284,7 @@ void TrackballInterruptBase::intUpHandler()
     lastInterruptTime = Time::skipZero(Time::getMillis());
 
 #if TB_THRESHOLD
-    up_counter++;
+    up_counter = up_counter + 1;
 #endif
 }
 
@@ -284,7 +294,7 @@ void TrackballInterruptBase::intLeftHandler()
         this->action = TB_ACTION_LEFT;
     lastInterruptTime = Time::skipZero(Time::getMillis());
 #if TB_THRESHOLD
-    left_counter++;
+    left_counter = left_counter + 1;
 #endif
 }
 
@@ -294,6 +304,6 @@ void TrackballInterruptBase::intRightHandler()
         this->action = TB_ACTION_RIGHT;
     lastInterruptTime = Time::skipZero(Time::getMillis());
 #if TB_THRESHOLD
-    right_counter++;
+    right_counter = right_counter + 1;
 #endif
 }

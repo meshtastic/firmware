@@ -1,0 +1,8 @@
+# CLEAN. The Virtual panel has no hardware, so spidev0.0, which an SPI display without a spidev
+# opens, stays free for a MAX31865. Expect no findings.
+Lora:
+  Module: sim
+Display:
+  Panel: Virtual
+MAX31865:
+  spidev: spidev0.0

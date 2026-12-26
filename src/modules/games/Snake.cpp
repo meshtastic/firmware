@@ -4,6 +4,11 @@
 // Pure SnakeGame logic (no display/FS dependencies; always compiled)
 // ===========================================================================
 
+void SnakeGame::setRows(int16_t rows)
+{
+    gridRows = rows < GRID_H ? GRID_H : (rows > MAX_GRID_H ? MAX_GRID_H : static_cast<uint8_t>(rows));
+}
+
 void SnakeGame::reset(uint32_t seed)
 {
     memset(occ, 0, sizeof(occ));
@@ -16,9 +21,9 @@ void SnakeGame::reset(uint32_t seed)
     // Spawn a START_LEN snake horizontally in the middle of the board, heading right, with the
     // head at the centre and the body trailing to its left.
     const uint8_t cx = GRID_W / 2;
-    const uint8_t cy = GRID_H / 2;
+    const uint8_t cy = gridRows / 2;
     dir = DIR_RIGHT;
-    pendingDir = DIR_RIGHT;
+    turnCount = 0;
     tailIdx = 0;
     for (uint8_t i = 0; i < START_LEN; i++) {
         const uint8_t x = static_cast<uint8_t>(cx - (START_LEN - 1) + i);
@@ -39,9 +44,19 @@ bool SnakeGame::isReverse(Direction a, Direction b)
 
 bool SnakeGame::setDirection(Direction d)
 {
-    if (isReverse(dir, d))
+    const Direction last = turnCount ? turns[turnCount - 1] : dir;
+    if (d == last)
+        return true; // already heading there (e.g. a held key repeating)
+    if (isReverse(last, d)) {
+        if (turnCount == 0)
+            return false;
+        // d is perpendicular to the heading before the turn it replaces, so it can't be a reversal
+        turns[turnCount - 1] = d;
+        return true;
+    }
+    if (turnCount == MAX_TURNS)
         return false;
-    pendingDir = d;
+    turns[turnCount++] = d;
     return true;
 }
 
@@ -51,7 +66,8 @@ void SnakeGame::turn(bool clockwise)
     // clockwise cycle the player sees is UP -> RIGHT -> DOWN -> LEFT.
     static constexpr Direction CW[4] = {DIR_RIGHT, DIR_LEFT, DIR_UP, DIR_DOWN};
     static constexpr Direction CCW[4] = {DIR_LEFT, DIR_RIGHT, DIR_DOWN, DIR_UP};
-    setDirection(clockwise ? CW[dir] : CCW[dir]);
+    const Direction last = turnCount ? turns[turnCount - 1] : dir;
+    setDirection(clockwise ? CW[last] : CCW[last]);
 }
 
 uint32_t SnakeGame::nextRandom()
@@ -66,14 +82,15 @@ uint32_t SnakeGame::nextRandom()
 
 bool SnakeGame::placeFood()
 {
-    const uint16_t free = static_cast<uint16_t>(CELL_COUNT - len);
+    const uint16_t cellCount = static_cast<uint16_t>(GRID_W) * gridRows;
+    const uint16_t free = static_cast<uint16_t>(cellCount - len);
     if (free == 0)
         return false; // board full -> caller treats as a win
 
     // Pick the k-th free cell (k uniform in [0, free)) via a single linear scan. Deterministic,
-    // always valid, and cheap for a 384-cell board -- no rejection sampling / near-full special case.
+    // always valid, and cheap even for the 837-cell board -- no rejection sampling / near-full special case.
     uint16_t k = static_cast<uint16_t>(nextRandom() % free);
-    for (uint16_t idx = 0; idx < CELL_COUNT; idx++) {
+    for (uint16_t idx = 0; idx < cellCount; idx++) {
         if (!getOcc(idx)) {
             if (k == 0) {
                 foodCell = {static_cast<uint8_t>(idx % GRID_W), static_cast<uint8_t>(idx / GRID_W)};
@@ -90,7 +107,11 @@ bool SnakeGame::step()
     if (!alive)
         return false;
 
-    dir = pendingDir; // commit the latched heading
+    if (turnCount) { // commit one queued turn
+        dir = turns[0];
+        turns[0] = turns[1];
+        turnCount--;
+    }
 
     const Cell h = body[headIdx];
     int16_t nx = h.x;
@@ -111,7 +132,7 @@ bool SnakeGame::step()
     }
 
     // Wall collision (signed math catches the 0-- underflow too).
-    if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H) {
+    if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= gridRows) {
         alive = false;
         return false;
     }
@@ -162,16 +183,24 @@ bool SnakeGame::step()
 #include "graphics/images.h"
 #include "main.h"
 
-// --- Pixel layout on a 128x64 OLED -----------------------------------------------------------
-// Each cell is CELL_PX square. The GRID_W x GRID_H playfield (128x48) is bottom-aligned, leaving
-// a SCORE_H-pixel score bar across the top. On taller displays the board bottom-aligns and
-// centres horizontally; screen edges are the walls.
+// --- Pixel layout ----------------------------------------------------------------------------
+// Each cell is CELL_PX square. The playfield is as tall as fits below a SCORE_H-pixel score bar
+// (up to MAX_GRID_H rows), bottom-aligned and centred horizontally. A border marks all four walls:
+// a 1 px line, then a 1 px gap so the snake doesn't merge with it.
 static constexpr int16_t CELL_PX = 4;
 static constexpr int16_t SCORE_H = 16;
+static constexpr int16_t BORDER = 2; // line + gap, each side
 
 Snake::Snake()
 {
     scores_.load();
+}
+
+void Snake::start(uint32_t seed)
+{
+    if (screen && screen->getDisplayDevice())
+        game.setRows((screen->getDisplayDevice()->getHeight() - SCORE_H - 2 * BORDER) / CELL_PX);
+    game.reset(seed);
 }
 
 int32_t Snake::tickIntervalMs() const
@@ -256,15 +285,18 @@ void Snake::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
         snprintf(buf, sizeof(buf), "Hi %lu", static_cast<unsigned long>(scores_.scoreAt(0)));
         display->drawString(x + display->getWidth() - 2, y + 2, buf);
     }
-    display->drawLine(x, y + SCORE_H - 1, x + display->getWidth() - 1, y + SCORE_H - 1);
 
     // Board is bottom-aligned; centre it horizontally.
     const int16_t boardW = SnakeGame::GRID_W * CELL_PX;
-    const int16_t boardH = SnakeGame::GRID_H * CELL_PX;
+    const int16_t boardH = game.rows() * CELL_PX;
     const int16_t ox = x + (display->getWidth() - boardW) / 2;
-    const int16_t oy = y + display->getHeight() - boardH;
+    const int16_t oy = y + display->getHeight() - boardH - BORDER;
+    display->drawRect(ox - BORDER, oy - BORDER, boardW + 2 * BORDER, boardH + 2 * BORDER); // the walls
 
-    for (uint16_t i = 0; i < game.length(); i++) {
+    // After a crash the host keeps drawing the final board: blink the head to show where it ended.
+    const bool hideHead = !game.isPlaying() && (millis() / 150) % 2;
+    const uint16_t drawLen = game.length() - (hideHead ? 1 : 0);
+    for (uint16_t i = 0; i < drawLen; i++) {
         SnakeGame::Cell c = game.bodyAt(i);
         display->fillRect(ox + c.x * CELL_PX, oy + c.y * CELL_PX, CELL_PX, CELL_PX);
     }

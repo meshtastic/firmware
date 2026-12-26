@@ -21,6 +21,7 @@
 #include "graphics/TFTColorRegions.h"
 #include "graphics/TFTPalette.h"
 #include "graphics/TimeFormatters.h"
+#include "graphics/draw/NotificationRenderer.h"
 #include "graphics/images.h"
 #include "main.h"
 #include "target_specific.h"
@@ -127,7 +128,7 @@ static inline void drawMonoCompass(OLEDDisplay *display, int16_t compassX, int16
     const StandardCompassNeedlePoints points =
         computeStandardCompassNeedlePoints(compassX, compassY, static_cast<uint16_t>(compassRadius * 2), -heading, 0.0f);
 
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     display->setColor(WHITE);
     display->drawTriangle(points.northTipX, points.northTipY, points.northLeftX, points.northLeftY, points.northRightX,
                           points.northRightY);
@@ -341,7 +342,7 @@ static inline void drawStandardCompassNeedle(OLEDDisplay *display, int16_t compa
         computeStandardCompassNeedlePoints(compassX, compassY, compassDiam, headingRadian, 9.0f);
 
     display->setColor(WHITE);
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     display->drawTriangle(points.northTipX, points.northTipY, points.northLeftX, points.northLeftY, points.northRightX,
                           points.northRightY);
     display->drawTriangle(points.southTipX, points.southTipY, points.southLeftX, points.southLeftY, points.southRightX,
@@ -519,14 +520,55 @@ extern GeoCoord geoCoord;
 // Threshold values for the GPS lock accuracy bar display
 extern uint32_t dopThresholds[5];
 
+// A phone position older than this is treated as stale and not labelled "Phone GPS".
+static constexpr uint32_t PHONE_POSITION_MAX_AGE_SECS = 30 * 60;
+
+// The phone's clock can run a little ahead of the node's, so a fresh phone position may carry a time
+// slightly in the future. Without this allowance the label flickered to "No GPS" until the node's clock caught up.
+static constexpr uint32_t PHONE_CLOCK_SKEW_SECS = 5 * 60;
+
+// Age in seconds of the current localPosition, or UINT32_MAX if it has no usable time
+// (no RTC time yet, no position time, or a position time more than PHONE_CLOCK_SKEW_SECS in the future).
+static uint32_t localPositionAgeSecs()
+{
+    const uint32_t now = getValidTime(RTCQualityFromNet);
+    if (now == 0 || localPosition.time == 0 || localPosition.time > now + PHONE_CLOCK_SKEW_SECS)
+        return UINT32_MAX;
+    return localPosition.time > now ? 0 : now - localPosition.time;
+}
+
+// True when the position to show came from the phone (or another client) and is recent:
+// - no fixed position and no onboard GPS lock,
+// - localPosition has coordinates that weren't produced by the onboard GPS (LOC_INTERNAL),
+// - its timestamp is recent. A position restored from flash after a reboot keeps its old time,
+//   so it ages out here instead of being shown as a live phone position.
+static bool usingPhonePosition(const meshtastic::GPSStatus *gps)
+{
+    return !config.position.fixed_position && !(gps && gps->getHasLock()) &&
+           (localPosition.latitude_i != 0 || localPosition.longitude_i != 0) &&
+           localPosition.location_source != meshtastic_Position_LocSource_LOC_INTERNAL &&
+           localPositionAgeSecs() <= PHONE_POSITION_MAX_AGE_SECS;
+}
+
+// Feed geoCoord from whichever source is active (phone position or onboard/fixed GPS).
+static void updateGeoCoordFromSource(const meshtastic::GPSStatus *gps)
+{
+    if (usingPhonePosition(gps))
+        geoCoord.updateCoords(localPosition.latitude_i, localPosition.longitude_i, localPosition.altitude);
+    else if (gps)
+        geoCoord.updateCoords(int32_t(gps->getLatitude()), int32_t(gps->getLongitude()), int32_t(gps->getAltitude()));
+}
+
 // Draw GPS status summary (satellite icon + status text).
-// Handles all GPS states: disabled / not present / fixed position / no lock / sat count.
+// Handles all GPS states: disabled / not present / fixed position / phone / no lock / sat count.
 void UIRenderer::drawGps(OLEDDisplay *display, int16_t x, int16_t y, const meshtastic::GPSStatus *gps, bool center)
 {
     char textString[12];
     if (config.position.fixed_position) {
         // Fixed position overrides live GPS state, regardless of gps_mode
         snprintf(textString, sizeof(textString), "Fixed GPS");
+    } else if (usingPhonePosition(gps)) {
+        snprintf(textString, sizeof(textString), "Phone GPS");
     } else if (config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT) {
         snprintf(textString, sizeof(textString), "No GPS");
     } else if (config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
@@ -560,14 +602,15 @@ void UIRenderer::drawGps(OLEDDisplay *display, int16_t x, int16_t y, const mesht
 void UIRenderer::drawGpsAltitude(OLEDDisplay *display, int16_t x, int16_t y, const meshtastic::GPSStatus *gps)
 {
     char displayLine[32];
-    if (!gps->getIsConnected() && !config.position.fixed_position) {
+    const bool phone = usingPhonePosition(gps);
+    if (!gps->getIsConnected() && !config.position.fixed_position && !phone) {
         // displayLine = "No GPS Module";
         // display->drawString(x + (SCREEN_WIDTH - (display->getStringWidth(displayLine))) / 2, y, displayLine);
-    } else if (!gps->getHasLock() && !config.position.fixed_position) {
+    } else if (!gps->getHasLock() && !config.position.fixed_position && !phone) {
         // displayLine = "No GPS Lock";
         // display->drawString(x + (SCREEN_WIDTH - (display->getStringWidth(displayLine))) / 2, y, displayLine);
     } else {
-        geoCoord.updateCoords(int32_t(gps->getLatitude()), int32_t(gps->getLongitude()), int32_t(gps->getAltitude()));
+        updateGeoCoordFromSource(gps);
         if (config.display.units == meshtastic_Config_DisplayConfig_DisplayUnits_IMPERIAL)
             snprintf(displayLine, sizeof(displayLine), "Altitude: %.0fft", geoCoord.getAltitude() * METERS_TO_FEET);
         else
@@ -582,20 +625,21 @@ void UIRenderer::drawGpsCoordinates(OLEDDisplay *display, int16_t x, int16_t y, 
 {
     auto gpsFormat = uiconfig.gps_format;
     char displayLine[32];
+    const bool phone = usingPhonePosition(gps);
 
-    if (!gps->getIsConnected() && !config.position.fixed_position) {
+    if (!gps->getIsConnected() && !config.position.fixed_position && !phone) {
         if (strcmp(mode, "line1") == 0) {
             strcpy(displayLine, "No GPS present");
             display->drawString(x + BASEUI_BODY_LR_MARGIN, y, displayLine);
         }
-    } else if (!gps->getHasLock() && !config.position.fixed_position) {
+    } else if (!gps->getHasLock() && !config.position.fixed_position && !phone) {
         if (strcmp(mode, "line1") == 0) {
             strcpy(displayLine, gps->getHasTime() ? "GPS Time Only" : "No GPS Lock");
             display->drawString(x + BASEUI_BODY_LR_MARGIN, y, displayLine);
         }
     } else {
 
-        geoCoord.updateCoords(int32_t(gps->getLatitude()), int32_t(gps->getLongitude()), int32_t(gps->getAltitude()));
+        updateGeoCoordFromSource(gps);
 
         if (gpsFormat != meshtastic_DeviceUIConfig_GpsCoordinateFormat_DMS) {
             char coordinateLine_1[22];
@@ -721,7 +765,7 @@ void UIRenderer::drawNodes(OLEDDisplay *display, int16_t x, int16_t y, const mes
         x = (SCREEN_WIDTH - contentWidth) / 2;
     }
 
-#if (defined(USE_EINK) || defined(HAS_SPI_TFT)) && !defined(DISPLAY_FORCE_SMALL_FONTS)
+#if BASEUI_LARGE_FONTS
 
     if (currentResolution == ScreenResolution::High) {
         NodeListRenderer::drawScaledXBitmap16x16(x, y - 1, 8, 8, imgUser, display);
@@ -1302,7 +1346,7 @@ void UIRenderer::drawFavoriteNode(OLEDDisplay *display, OLEDDisplayUiState *stat
         } else {
             const int yBelowContent = (line > 0 && line <= 5) ? (getTextPositions(display)[line - 1] + FONT_HEIGHT_SMALL + 2)
                                                               : getTextPositions(display)[1];
-#if defined(USE_EINK)
+#if BASEUI_EINK_LAYOUT
             const int iconSize = (currentResolution == ScreenResolution::High) ? 16 : 8;
             const int navBarHeight = iconSize + 6;
 #else
@@ -1441,7 +1485,7 @@ void UIRenderer::drawDeviceFocused(OLEDDisplay *display, OLEDDisplayUiState *sta
     int chutil_bar_width = (currentResolution == ScreenResolution::High) ? 100 : 50;
     int chutil_bar_max_fill = chutil_bar_width - 2; // Account for border
     if (!config.bluetooth.enabled) {
-#if defined(USE_EINK)
+#if BASEUI_EINK_LAYOUT
         chutil_bar_width = (currentResolution == ScreenResolution::High) ? 50 : 30;
 #else
         chutil_bar_width = (currentResolution == ScreenResolution::High) ? 80 : 40;
@@ -1845,8 +1889,8 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     config.display.heading_bold = origBold;
 
     // === Update GeoCoord ===
-    geoCoord.updateCoords(int32_t(gpsStatus->getLatitude()), int32_t(gpsStatus->getLongitude()),
-                          int32_t(gpsStatus->getAltitude()));
+    const bool phonePosition = usingPhonePosition(gpsStatus);
+    updateGeoCoordFromSource(gpsStatus);
 
     const meshtastic_NodeInfoLite *ourNode = nodeDB->getMeshNode(nodeDB->getNodeNum());
     const bool hasOwnPositionFix = (ourNode && nodeDB->hasValidPosition(ourNode));
@@ -1884,13 +1928,13 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     }
 
     // GPS data (coordinates/altitude) is available whenever GPS is enabled or a fixed position is set.
-    const bool hasGpsData =
-        config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED || config.position.fixed_position;
+    const bool hasGpsData = config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ||
+                            config.position.fixed_position || phonePosition;
 
     // Compact panels: GPS status row above is shared; scroll down for coordinates+elevation.
 #if defined(OLED_COMPACT_UI)
     if (compactPanel) {
-        if (positionViewIndex == 0) {
+        if (positionViewIndex == 0 && !config.position.fixed_position) {
             // Compass comes from the IMU/magnetometer, not GPS - keep it showing even with GPS off.
             const int compassTop = textPos[line];
             int availableHeight = SCREEN_HEIGHT - compassTop - 1;
@@ -1937,12 +1981,21 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
 #endif
 
     // If GPS is off or not present (and position isn't fixed), no need to display these parts
-    if (hasGpsData) {
+    if (hasGpsData && !config.position.fixed_position) {
         // === Second Row: Last GPS Fix ===
-        if (gpsStatus->getLastFixMillis() > 0) {
-            uint32_t delta = millis() - gpsStatus->getLastFixMillis();
+        // When showing the phone's position, "Last:" is the age of the last phone update instead.
+        uint32_t delta = 0;
+        bool haveLast = false;
+        if (phonePosition) {
+            delta = localPositionAgeSecs() * 1000; // usingPhonePosition() guarantees a valid, bounded age
+            haveLast = true;
+        } else if (gpsStatus->getLastFixMillis() > 0) {
+            delta = millis() - gpsStatus->getLastFixMillis();
+            haveLast = true;
+        }
+        if (haveLast) {
             char uptimeStr[32];
-#if defined(USE_EINK)
+#if BASEUI_EINK_LAYOUT
             // E-Ink: skip seconds, show only days/hours/mins
             getUptimeStr(delta, "Last: ", uptimeStr, sizeof(uptimeStr), false);
 #else
@@ -1954,7 +2007,9 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
         } else {
             display->drawString(x + BASEUI_BODY_LR_MARGIN, textPos[line++] + y, "Last: ?");
         }
+    }
 
+    if (hasGpsData) {
         // === Third Row: Line 1 GPS Info ===
         UIRenderer::drawGpsCoordinates(display, x, textPos[line++] + y, gpsStatus, "line1");
 
@@ -1976,7 +2031,7 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
     }
 #if !defined(OLED_TINY)
     // === Draw Compass ===
-    if (validHeading || statusLine1) {
+    if (!config.position.fixed_position && (validHeading || statusLine1)) {
         // --- Compass Rendering: landscape (wide) screens use original side-aligned logic ---
         if (SCREEN_WIDTH > SCREEN_HEIGHT) {
             const int16_t topY = textPos[1] + y;
@@ -1997,7 +2052,7 @@ void UIRenderer::drawCompassAndLocationScreen(OLEDDisplay *display, OLEDDisplayU
             // Portrait or square: put compass at the bottom and centered, scaled to fit available space
             // For E-Ink screens, account for navigation bar at the bottom!
             const int yBelowContent = textPos[5] + FONT_HEIGHT_SMALL + 2;
-#if defined(USE_EINK)
+#if BASEUI_EINK_LAYOUT
             const int margin = 4;
             int availableHeight = SCREEN_HEIGHT - yBelowContent - 24; // Leave extra space for nav bar on E-Ink
 #else
@@ -2232,7 +2287,10 @@ void UIRenderer::drawNavigationBar(OLEDDisplay *display, OLEDDisplayUiState *sta
         navBarLastShown = Time::skipZero(Time::getMillis()); // Mark when it disappeared
     }
 
-    if (!navBarVisible && navBarLastShown != 0 && !cosmeticRefreshDone) {
+    // Not while the on-screen keyboard is up: its key presses demand fast refreshes, and COSMETIC would override that.
+    // The cleanup runs on a later frame, once the keyboard has closed
+    if (!navBarVisible && navBarLastShown != 0 && !cosmeticRefreshDone &&
+        NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
         if (millis() - navBarLastShown > 10000) {  // 10s after hidden
             EINK_ADD_FRAMEFLAG(display, COSMETIC); // One-time ghost cleanup
             cosmeticRefreshDone = true;

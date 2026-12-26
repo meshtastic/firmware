@@ -1,0 +1,13 @@
+# FAULT: a Lora section written next to the WisBlock placement. Without the refusal its IRQ 5 is
+# silently replaced by the resolved IRQ. Expect an ERROR that Lora is set in this file as well as by
+# the WisBlock modules, and exit 1.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+Lora:
+  Module: sx1262
+  IRQ: 5
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300

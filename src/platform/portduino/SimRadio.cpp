@@ -135,12 +135,21 @@ bool SimRadio::isChannelActive()
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
 bool SimRadio::cancelSending(NodeNum from, PacketId id)
 {
-    auto p = txQueue.remove(from, id);
+    return releaseCancelled(txQueue.remove(from, id), id);
+}
+
+bool SimRadio::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
+}
+
+bool SimRadio::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
+{
     if (p)
         packetPool.release(p); // free the packet we just removed
 
     bool result = (p != NULL);
-    LOG_DEBUG("cancelSending id=0x%08x, removed=%d", id, result);
+    LOG_DEBUG_RADIO("cancelSending id=0x%08x, removed=%d", id, result);
     return result;
 }
 
@@ -219,7 +228,10 @@ void SimRadio::startSend(meshtastic_MeshPacket *txp)
     // decrypt them as if they had arrived over the air (see unpackAndReceive()).
     bool carryEncrypted = p->pki_encrypted;
     if (!carryEncrypted) {
-        perhapsDecode(p);
+        // Decode a copy: a packet that decrypts but fails its signature check goes on as the original ciphertext.
+        meshtastic_MeshPacket decoded = *p;
+        if (perhapsDecode(&decoded) == DecodeState::DECODE_SUCCESS)
+            *p = decoded;
         // Channel packets we couldn't decrypt (e.g. relaying an unknown channel) are carried too.
         carryEncrypted = (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag);
     }
@@ -397,29 +409,9 @@ int16_t SimRadio::readData(uint8_t *data, size_t len)
     return state;
 }
 
-/**
- * Calculate airtime per
- * https://www.rs-online.com/designspark/rel-assets/ds-assets/uploads/knowledge-items/application-notes-for-the-internet-of-things/LoRa%20Design%20Guide.pdf
- * section 4
- *
- * @return num msecs for the packet
- */
 uint32_t SimRadio::getPacketTime(uint32_t pl, bool received)
 {
-    float bandwidthHz = bw * 1000.0f;
-    bool headDisable = false; // we currently always use the header
-    float tSym = (1 << sf) / bandwidthHz;
-
-    bool lowDataOptEn = tSym > 16e-3 ? true : false; // Needed if symbol time is >16ms
-
-    float tPreamble = (preambleLength + 4.25f) * tSym;
-    float numPayloadSym =
-        8 + max(ceilf(((8.0f * pl - 4 * sf + 28 + 16 - 20 * headDisable) / (4 * (sf - 2 * lowDataOptEn))) * cr), 0.0f);
-    float tPayload = numPayloadSym * tSym;
-    float tPacket = tPreamble + tPayload;
-
-    uint32_t msecs = tPacket * 1000;
-    return msecs;
+    return computeTimeOnAirMsec(pl);
 }
 
 int16_t SimRadio::getCurrentRSSI()

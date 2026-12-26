@@ -1,5 +1,5 @@
 #include "Breakout.h"
-#include <cstring> // strcmp, for the joystick-source test in handleInput()
+#include <cstring> // strcmp, for the stick-source test in isPolledStickRepeat()
 
 // ===========================================================================
 // Pure BreakoutGame logic (no display/FS dependencies; always compiled)
@@ -29,7 +29,7 @@ void BreakoutGame::serveBall()
     // side is chosen randomly so successive serves are not identical.
 
     ballPxX = static_cast<int32_t>(BOARD_W / 2) * SUBPX;
-    ballPxY = static_cast<int32_t>(PADDLE_Y - 2) * SUBPX;
+    ballPxY = static_cast<int32_t>(paddleY() - 2) * SUBPX;
     ballVx = (nextRandom() & 1u) ? 28 : -28;
     ballVy = -BALL_VY;
     ballDocked = true; // wait for the player to fire before the ball moves
@@ -93,7 +93,7 @@ bool BreakoutGame::step()
     // no physics, collisions or life losses happen until the player fires it.
     if (ballDocked) {
         ballPxX = static_cast<int32_t>(paddleLeft + PADDLE_W / 2) * SUBPX;
-        ballPxY = static_cast<int32_t>(PADDLE_Y - 2) * SUBPX;
+        ballPxY = static_cast<int32_t>(paddleY() - 2) * SUBPX;
         return true;
     }
 
@@ -127,8 +127,8 @@ bool BreakoutGame::step()
     }
 
     // Bricks: at most one brick per step (single, blocky reflection off the bottom/top face).
-    if (py >= BRICK_TOP && py < BRICK_TOP + BRICK_ROWS * BRICK_H) {
-        const int r = (py - BRICK_TOP) / BRICK_H;
+    if (py >= BRICK_TOP && py < BRICK_TOP + BRICK_ROWS * brickH()) {
+        const int r = (py - BRICK_TOP) / brickH();
         const int c = px / BRICK_W;
         if (r >= 0 && r < BRICK_ROWS && c >= 0 && c < BRICK_COLS && bricks[r][c]) {
             bricks[r][c] = 0;
@@ -143,9 +143,9 @@ bool BreakoutGame::step()
     }
 
     // Paddle: bounce up and steer horizontally based on where the ball struck.
-    if (ballVy > 0 && py >= PADDLE_Y - 1 && py <= PADDLE_Y + PADDLE_H) {
+    if (ballVy > 0 && py >= paddleY() - 1 && py <= paddleY() + PADDLE_H) {
         if (px >= paddleLeft && px < paddleLeft + PADDLE_W) {
-            ballPxY = static_cast<int32_t>(PADDLE_Y - 1) * SUBPX;
+            ballPxY = static_cast<int32_t>(paddleY() - 1) * SUBPX;
             ballVy = -BALL_VY;
             // Six zones across the paddle map to increasing outward angles; no zone is vertical.
             static const int16_t vxByZone[6] = {-48, -28, -8, 8, 28, 48};
@@ -159,7 +159,7 @@ bool BreakoutGame::step()
     }
 
     // Ball lost past the bottom edge.
-    if (py >= BOARD_H) {
+    if (py >= height) {
         if (livesLeft > 0)
             livesLeft--;
         if (livesLeft == 0) {
@@ -184,6 +184,9 @@ bool BreakoutGame::step()
 #include "graphics/TFTPalette.h"
 #include "graphics/images.h"
 #include "main.h"
+#if ARCH_PORTDUINO
+#include "input/ArcadeBonnet.h"
+#endif
 #if ARCH_PORTDUINO && defined(__linux__)
 #include "input/LinuxJoystick.h"
 #endif
@@ -216,6 +219,13 @@ Breakout::Breakout()
     scores_.load();
 }
 
+void Breakout::start(uint32_t seed)
+{
+    if (screen && screen->getDisplayDevice())
+        game.setHeight(screen->getDisplayDevice()->getHeight());
+    game.reset(seed);
+}
+
 int32_t Breakout::tickIntervalMs() const
 {
     // Tick at twice the ball's cadence: the ball advances every other step() (BreakoutGame::step),
@@ -227,19 +237,56 @@ int32_t Breakout::tickIntervalMs() const
     return iv / 2;
 }
 
-bool Breakout::tick()
+// The held horizontal zone (-1 / 0 / +1) of whichever polled stick is pushed: the USB gamepad's
+// D-pad or the Arcade Bonnet's joystick. Both report it the instant the stick moves, independent of
+// their slow typematic repeat.
+static int heldPaddleZone()
 {
 #if ARCH_PORTDUINO && defined(__linux__)
-    // Poll the joystick's held direction directly so the paddle glides continuously instead of
-    // creeping along at the D-pad's slow auto-repeat rate.
-    if (aLinuxJoystick) {
-        const int held = aLinuxJoystick->heldXZone();
-        if (held < 0)
-            game.movePaddle(-PADDLE_POLL_STEP);
-        else if (held > 0)
-            game.movePaddle(PADDLE_POLL_STEP);
-    }
+    if (aLinuxJoystick && aLinuxJoystick->heldXZone() != 0)
+        return aLinuxJoystick->heldXZone();
 #endif
+#if ARCH_PORTDUINO
+    if (arcadeBonnet && arcadeBonnet->heldXZone() != 0)
+        return arcadeBonnet->heldXZone();
+#endif
+    return 0;
+}
+
+// True if this LEFT/RIGHT is a polled stick's own repeat while that stick is held, which tick()
+// already turns into paddle movement. All three parts are load-bearing:
+//   source  -- the event actually came from that stick. Without it, LEFT/RIGHT from the keyboard
+//              or touchscreen is swallowed too; aLinuxJoystick is constructed on every Linux host
+//              whether or not a gamepad is configured, so a pointer check alone is true even with
+//              nothing attached.
+//   kbchar  -- no button produced it, so it is the stick axis. A shoulder button mapped to
+//              left/right is a discrete press the axis poll knows nothing about, and must still
+//              nudge the paddle.
+//   heldX   -- the axis is what is driving right now, so tick() already has it covered.
+static bool isPolledStickRepeat(const InputEvent *event)
+{
+    if (event->kbchar != 0 || !event->source)
+        return false;
+#if ARCH_PORTDUINO && defined(__linux__)
+    if (aLinuxJoystick && aLinuxJoystick->originName() && strcmp(event->source, aLinuxJoystick->originName()) == 0)
+        return aLinuxJoystick->heldXZone() != 0;
+#endif
+#if ARCH_PORTDUINO
+    if (arcadeBonnet && arcadeBonnet->originName() && strcmp(event->source, arcadeBonnet->originName()) == 0)
+        return arcadeBonnet->heldXZone() != 0;
+#endif
+    return false;
+}
+
+bool Breakout::tick()
+{
+    // Poll the stick's held direction directly so the paddle glides continuously instead of
+    // creeping along at the D-pad's slow auto-repeat rate.
+    const int held = heldPaddleZone();
+    if (held < 0)
+        game.movePaddle(-PADDLE_POLL_STEP);
+    else if (held > 0)
+        game.movePaddle(PADDLE_POLL_STEP);
     return game.step();
 }
 
@@ -249,24 +296,9 @@ void Breakout::handleInput(const InputEvent *event)
     switch (ev) {
     case INPUT_BROKER_LEFT:
     case INPUT_BROKER_RIGHT:
-#if ARCH_PORTDUINO && defined(__linux__)
-        // While the stick is held, tick() polls heldXZone() and moves the paddle itself, so the
-        // joystick's own discrete (and slow) repeat events would double-move. Suppress exactly
-        // those and nothing else.
-        //
-        // All three parts are load-bearing:
-        //   source  -- the event actually came from this gamepad. Without it, LEFT/RIGHT from the
-        //              keyboard or touchscreen is swallowed too; aLinuxJoystick is constructed on
-        //              every Linux host whether or not a gamepad is configured, so a pointer check
-        //              alone is true even with nothing attached.
-        //   kbchar  -- no button produced it, so it is the D-pad axis. A shoulder button mapped to
-        //              left/right is a discrete press the axis poll knows nothing about, and must
-        //              still nudge the paddle.
-        //   heldX   -- the axis is what is driving right now, so tick() already has it covered.
-        if (aLinuxJoystick && event->kbchar == 0 && event->source && aLinuxJoystick->originName() &&
-            strcmp(event->source, aLinuxJoystick->originName()) == 0 && aLinuxJoystick->heldXZone() != 0)
+        // While a polled stick is held, tick() moves the paddle itself; its repeats would double-move.
+        if (isPolledStickRepeat(event))
             break;
-#endif
         if (ev == INPUT_BROKER_LEFT)
             game.moveLeft();
         else
@@ -325,15 +357,22 @@ void Breakout::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     for (uint8_t i = 0; i < game.lives(); i++)
         display->fillRect(x + display->getWidth() - 3 - i * 4, y + 2, 2, 2);
 
+    // Centre the board on wider displays, with lines marking the side walls.
+    if (display->getWidth() > BreakoutGame::BOARD_W) {
+        x += (display->getWidth() - BreakoutGame::BOARD_W) / 2;
+        display->drawLine(x - 1, y, x - 1, y + display->getHeight() - 1);
+        display->drawLine(x + BreakoutGame::BOARD_W, y, x + BreakoutGame::BOARD_W, y + display->getHeight() - 1);
+    }
+
     // Bricks.
     for (uint8_t r = 0; r < BreakoutGame::BRICK_ROWS; r++)
         for (uint8_t c = 0; c < BreakoutGame::BRICK_COLS; c++)
             if (game.brickAt(r, c))
-                display->fillRect(x + c * BreakoutGame::BRICK_W, y + BreakoutGame::BRICK_TOP + r * BreakoutGame::BRICK_H,
-                                  BreakoutGame::BRICK_W - 1, BreakoutGame::BRICK_H - 1);
+                display->fillRect(x + c * BreakoutGame::BRICK_W, y + BreakoutGame::BRICK_TOP + r * game.brickH(),
+                                  BreakoutGame::BRICK_W - 1, game.brickH() - 1);
 
     // Paddle.
-    display->fillRect(x + game.paddleX(), y + BreakoutGame::PADDLE_Y, BreakoutGame::PADDLE_W, BreakoutGame::PADDLE_H);
+    display->fillRect(x + game.paddleX(), y + game.paddleY(), BreakoutGame::PADDLE_W, BreakoutGame::PADDLE_H);
 
     // Ball.
     display->fillRect(x + game.ballX(), y + game.ballY(), 2, 2);
@@ -341,7 +380,7 @@ void Breakout::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     // Waiting to serve: prompt the player (the ball rides the paddle until then).
     if (game.isBallDocked()) {
         display->setTextAlignment(TEXT_ALIGN_CENTER);
-        display->drawString(x + display->getWidth() / 2, y + BreakoutGame::PADDLE_Y - FONT_HEIGHT_SMALL - 4, "B TO SERVE");
+        display->drawString(x + BreakoutGame::BOARD_W / 2, y + game.paddleY() - FONT_HEIGHT_SMALL - 4, "B TO SERVE");
     }
 
 #if GRAPHICS_TFT_COLORING_ENABLED
@@ -350,10 +389,10 @@ void Breakout::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     // last so the ball always wins where it overlaps.
     const uint16_t bg = graphics::getThemeBodyBg();
     for (uint8_t r = 0; r < BreakoutGame::BRICK_ROWS; r++)
-        graphics::registerTFTColorRegionDirect(x, y + BreakoutGame::BRICK_TOP + r * BreakoutGame::BRICK_H, BreakoutGame::BOARD_W,
-                                               BreakoutGame::BRICK_H - 1, brickRowColor(r), bg);
-    graphics::registerTFTColorRegionDirect(x + game.paddleX(), y + BreakoutGame::PADDLE_Y, BreakoutGame::PADDLE_W,
-                                           BreakoutGame::PADDLE_H, graphics::TFTPalette::Blue, bg);
+        graphics::registerTFTColorRegionDirect(x, y + BreakoutGame::BRICK_TOP + r * game.brickH(), BreakoutGame::BOARD_W,
+                                               game.brickH() - 1, brickRowColor(r), bg);
+    graphics::registerTFTColorRegionDirect(x + game.paddleX(), y + game.paddleY(), BreakoutGame::PADDLE_W, BreakoutGame::PADDLE_H,
+                                           graphics::TFTPalette::Blue, bg);
     graphics::registerTFTColorRegionDirect(x + game.ballX(), y + game.ballY(), 2, 2, graphics::TFTPalette::White, bg);
 #endif
 }
