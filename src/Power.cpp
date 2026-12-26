@@ -29,6 +29,7 @@
 #include "power/PowerBank.h"
 #include "power/PowerHAL.h"
 #include "power/SGM41562.h"
+#include "power/SY6970.h"
 #include "sleep.h"
 #ifdef ARCH_ESP32
 // #include <driver/adc.h>
@@ -1179,6 +1180,24 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
     return counter > LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN;
 }
 
+/// Turns one battery-voltage sample into the decisions readPowerStatus() needs. Returns false when
+/// the sample is unusable: nothing may be published or counted, and presence stays unknown.
+bool classifyBatterySample(bool sampleValid, uint16_t sampleMv, OptionalBool &hasBattery, int32_t &voltageMv)
+{
+    hasBattery = OptUnknown;
+    voltageMv = -1;
+    if (!sampleValid)
+        return false;
+    // The zero code is a successful read that means "no battery", not a failed one.
+    if (sampleMv == 0) {
+        hasBattery = OptFalse;
+        return true;
+    }
+    hasBattery = OptTrue;
+    voltageMv = sampleMv;
+    return true;
+}
+
 /// Reads power status to powerStatus singleton.
 //
 // TODO(girts): move this and other axp stuff to power.h/power.cpp.
@@ -1191,14 +1210,33 @@ void Power::readPowerStatus()
                                           // code doesn't run every time
     OptionalBool isChargingNow = OptUnknown;
 
+    // One validated voltage sample per poll on T-Deck Max: presence, reporting and the low-voltage
+    // counter all read the same number, so a failed read cannot be mixed with a good one.
+    bool sampleApplies = false;
+    bool sampleValid = true;
+    uint16_t sampleMv = 0;
+#if (defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM) || defined(PIO_UNIT_TESTING)
+    const OptionalBool lipoSample = sampleLipoBattVoltage(sampleMv);
+    sampleApplies = lipoSample != OptUnknown;
+    sampleValid = lipoSample == OptTrue;
+#endif
+
+    if (sampleApplies) {
+        // A failed sample leaves presence unknown: nothing below publishes it as a measurement.
+        sampleValid = classifyBatterySample(sampleValid, sampleMv, hasBattery, batteryVoltageMv);
+    }
+
     if (batteryLevel) {
-        hasBattery = batteryLevel->isBatteryConnect() ? OptTrue : OptFalse;
+        if (!sampleApplies) {
+            hasBattery = batteryLevel->isBatteryConnect() ? OptTrue : OptFalse;
+            if (hasBattery == OptTrue)
+                batteryVoltageMv = batteryLevel->getBattVoltage();
+        }
 #ifndef NRF_APM
         usbPowered = batteryLevel->isVbusIn() ? OptTrue : OptFalse;
         isChargingNow = batteryLevel->isCharging() ? OptTrue : OptFalse;
 #endif
-        if (hasBattery) {
-            batteryVoltageMv = batteryLevel->getBattVoltage();
+        if (hasBattery == OptTrue) {
             // If the AXP192 returns a valid battery percentage, use it
             if (batteryLevel->getBatteryPercent() >= 0) {
                 batteryChargePercent = batteryLevel->getBatteryPercent();
@@ -1235,6 +1273,11 @@ void Power::readPowerStatus()
 
     // Notify any status instances that are observing us
     const PowerStatus powerStatus2 = PowerStatus(hasBattery, usbPowered, isChargingNow, batteryVoltageMv, batteryChargePercent);
+#ifdef PIO_UNIT_TESTING
+    testHasBattery = hasBattery;
+    testVoltageMv = batteryVoltageMv;
+    testBatteryPercent = batteryChargePercent;
+#endif
 
     // Log battery-presence transitions once; skip OptUnknown so we don't lie before the first probe.
     static OptionalBool prevHasBattery = OptUnknown;
@@ -1311,16 +1354,21 @@ void Power::readPowerStatus()
     // is 2.0 to 2.5V, current OCV min is set to 3100 that is large enough.
     //
 
-    if (batteryLevel) {
-        // getBattVoltage() reports pack voltage; the OCV table is per cell.
-        const bool shutdownNow =
-            updateLowVoltageCounter(low_voltage_counter, powerStatus2.getHasBattery(), powerStatus2.getHasUSB(),
-                                    batteryLevel->getBattVoltage(), OCV[NUM_OCV_POINTS - 1] * NUM_CELLS);
-        if (low_voltage_counter)
-            LOG_DEBUG("Low voltage counter: %d/%d", low_voltage_counter, LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN);
-        if (shutdownNow) {
-            LOG_INFO("Low voltage detected, trigger deep sleep");
-            powerFSM.trigger(EVENT_LOW_BATTERY);
+    if (sampleApplies || batteryLevel) {
+        // A failed sample neither increments nor resets the counter: skip the poll entirely.
+        if (!sampleApplies || sampleValid) {
+            // The sample is reused here so the counter cannot disagree with the published voltage.
+            const uint16_t packMv = sampleApplies ? sampleMv : batteryLevel->getBattVoltage();
+            // The OCV table is per cell; both of these report pack voltage.
+            const bool shutdownNow =
+                updateLowVoltageCounter(low_voltage_counter, powerStatus2.getHasBattery(), powerStatus2.getHasUSB(), packMv,
+                                        OCV[NUM_OCV_POINTS - 1] * NUM_CELLS);
+            if (low_voltage_counter)
+                LOG_DEBUG("Low voltage counter: %d/%d", low_voltage_counter, LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN);
+            if (shutdownNow) {
+                LOG_INFO("Low voltage detected, trigger deep sleep");
+                powerFSM.trigger(EVENT_LOW_BATTERY);
+            }
         }
     }
 }
@@ -2074,9 +2122,14 @@ class LipoCharger : public HasBatteryLevel
     {
         if (PPM == nullptr) {
             PPM = new XPowersPPM;
-            bool result = PPM->init(Wire, I2C_SDA, I2C_SCL, BQ25896_ADDR);
+#ifdef T_DECK_MAX
+            constexpr uint8_t chargerAddress = SY6970_SLAVE_ADDRESS;
+#else
+            constexpr uint8_t chargerAddress = BQ25896_ADDR;
+#endif
+            bool result = PPM->init(Wire, I2C_SDA, I2C_SCL, chargerAddress);
             if (result) {
-                LOG_INFO("PPM BQ25896 init succeeded");
+                LOG_INFO("PPM charger init succeeded");
                 // Set the minimum operating voltage. Below this voltage, the PPM will
                 // protect PPM->setSysPowerDownVoltage(3100);
 
@@ -2105,7 +2158,7 @@ class LipoCharger : public HasBatteryLevel
                 // function
                 PPM->enableCharge();
             } else {
-                LOG_WARN("PPM BQ25896 init failed");
+                LOG_WARN("PPM charger init failed");
                 delete PPM;
                 PPM = nullptr;
                 return false;
@@ -2150,7 +2203,7 @@ class LipoCharger : public HasBatteryLevel
         bq = nullptr;
         // init() bails out mid-sequence, so hand the next bus user a sane driver state.
         recoverI2CBus();
-        LOG_WARN("BQ27220 init failed (%d retries left), use BQ25896 for battery state", (int)gaugeAttemptsLeft);
+        LOG_WARN("BQ27220 init failed (%d retries left), use charger for battery state", (int)gaugeAttemptsLeft);
     }
 
     /**
@@ -2166,7 +2219,47 @@ class LipoCharger : public HasBatteryLevel
     /**
      * The raw voltage of the battery in millivolts, or NAN if unknown
      */
-    virtual uint16_t getBattVoltage() override { return bq ? bq->getVoltage() : PPM->getBattVoltage(); }
+    virtual uint16_t getBattVoltage() override
+    {
+        uint16_t mv = 0;
+        return readValidatedBatteryVoltage(mv) ? mv : 0;
+    }
+
+    /**
+     * One checked pack-voltage sample: bq first, then the charger. False means the read failed,
+     * which the poll must not confuse with the SY6970's valid zero code ("no battery").
+     */
+    bool readValidatedBatteryVoltage(uint16_t &mv)
+    {
+        if (bq) {
+            // The vendor readRegU16() ignores transfer status; check it here so a failed gauge
+            // read cannot publish a stale or uninitialized voltage as a valid sample.
+            Wire.beginTransmission(BQ27220_I2C_ADDRESS);
+            Wire.write(CommandVoltage);
+            if (Wire.endTransmission(false) != 0)
+                return false;
+            if (Wire.requestFrom(BQ27220_I2C_ADDRESS, static_cast<uint8_t>(2)) != 2)
+                return false;
+            const int lo = Wire.read();
+            const int hi = Wire.read();
+            if (lo < 0 || hi < 0)
+                return false;
+            mv = static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
+            return true;
+        }
+        if (!PPM)
+            return false;
+#ifdef T_DECK_MAX
+        const int raw = PPM->readRegister(POWERS_PPM_REG_0EH);
+        if (raw < 0)
+            return false;
+        mv = sy6970BatteryVoltageMv(raw);
+        return true;
+#else
+        mv = PPM->getBattVoltage(); // the vendor API has no failure signal to preserve
+        return true;
+#endif
+    }
 
     /**
      * return true if there is a battery installed in this unit
@@ -2176,19 +2269,29 @@ class LipoCharger : public HasBatteryLevel
     /**
      * return true if there is an external power source detected
      */
-    virtual bool isVbusIn() override { return PPM->isVbusIn(); }
+    virtual bool isVbusIn() override { return PPM ? PPM->isVbusIn() : false; }
 
     /**
      * return true if the battery is currently charging
      */
     virtual bool isCharging() override
     {
-        bool isCharging = PPM->isCharging();
+#ifdef T_DECK_MAX
+        // SY6970's own isCharging() reports DONE (charge terminated) as charging; only an active
+        // phase means current is flowing. A failed read is not evidence of charging.
+        bool isCharging = false;
+        if (PPM) {
+            const uint8_t state = sy6970ChargeStateFromRegister(PPM->readRegister(POWERS_PPM_REG_0BH));
+            isCharging = sy6970ChargeStateIsActive(state);
+        }
+#else
+        bool isCharging = PPM ? PPM->isCharging() : false;
+#endif
         if (bq) {
             if (isCharging) {
                 LOG_TRACE("BQ27220 time to full charge: %d min", bq->getTimeToFull());
             } else {
-                if (!PPM->isVbusIn()) {
+                if (!isVbusIn()) {
                     LOG_TRACE("BQ27220 time to empty: %d min (%d mAh)", bq->getTimeToEmpty(), bq->getRemainingCapacity());
                 }
             }
@@ -2198,6 +2301,17 @@ class LipoCharger : public HasBatteryLevel
 };
 
 LipoCharger lipoCharger;
+
+/// T-Deck Max: the LipoCharger is the only source that can report a failed voltage read, so it is
+/// the only one that needs the single-sample path.
+#if defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM
+meshtastic::OptionalBool Power::sampleLipoBattVoltage(uint16_t &mv)
+{
+    if (batteryLevel != &lipoCharger)
+        return OptUnknown;
+    return lipoCharger.readValidatedBatteryVoltage(mv) ? OptTrue : OptFalse;
+}
+#endif
 
 /**
  * Init the Lipo battery charger
@@ -2228,6 +2342,14 @@ bool Power::lipoChargerInit()
 }
 
 void Power::lipoChargerRetry() {}
+#endif
+
+#if defined(PIO_UNIT_TESTING) && !(defined(T_DECK_MAX) && defined(HAS_PPM) && HAS_PPM)
+meshtastic::OptionalBool Power::sampleLipoBattVoltage(uint16_t &mv)
+{
+    (void)mv;
+    return OptUnknown;
+}
 #endif
 
 #ifdef HELTEC_MESH_SOLAR
