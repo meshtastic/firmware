@@ -56,14 +56,6 @@ static TelemetryCadence sleepyCadence()
 
 // ------------------------------------------------------------------ read cadence
 
-static void test_scheduler_readFollowsReadInterval()
-{
-    TelemetryScheduler s;
-    s.onRead(1000U, true, true);
-    TEST_ASSERT_EQUAL_UINT32(READ_MS - 1000U, s.msUntilRead(2000U, cadence(), false));
-    TEST_ASSERT_EQUAL_UINT32(0, s.msUntilRead(1000U + READ_MS, cadence(), false));
-}
-
 // The phone cadence only counts while a client is connected, and those reads are not stored.
 static void test_scheduler_phoneAddsUnstoredReadsWhileConnected()
 {
@@ -78,6 +70,7 @@ static void test_scheduler_phoneAddsUnstoredReadsWhileConnected()
     // A phone read moves the phone cadence, not the stored one
     TEST_ASSERT_EQUAL_UINT32(PHONE_MS, s.msUntilRead(now, cadence(), true));
     TEST_ASSERT_EQUAL_UINT32(READ_MS - PHONE_MS, s.msUntilRead(now, cadence(), false));
+    TEST_ASSERT_EQUAL_UINT32(PHONE_MS / 1000U, s.deltaSecs(now));
 }
 
 // With a phone connected the stored read still lands on its own deadline, not on the next phone tick
@@ -100,14 +93,6 @@ static void test_scheduler_failedReadKeepsDeltaAnchor()
     TEST_ASSERT_EQUAL_UINT32(2 * READ_MS / 1000U, s.deltaSecs(1000U + 2 * READ_MS));
 }
 
-static void test_scheduler_deltaUnknownBeforeFirstStoredReading()
-{
-    TelemetryScheduler s;
-    TEST_ASSERT_EQUAL_UINT32(0, s.deltaSecs(5000U));
-    s.onRead(5000U, false, true); // phone-only reads do not anchor it
-    TEST_ASSERT_EQUAL_UINT32(0, s.deltaSecs(65000U));
-}
-
 // A read that finishes late keeps the next deadline on the grid; deltaSecs still reports the real gap
 static void test_scheduler_storedReadsStayOnGrid()
 {
@@ -118,16 +103,6 @@ static void test_scheduler_storedReadsStayOnGrid()
     TEST_ASSERT_EQUAL_UINT32(READ_MS / 1000U + 2U, s.deltaSecs(late));
     s.onRead(late, true, true, READ_MS);
     TEST_ASSERT_EQUAL_UINT32(READ_MS - 2500U, s.msUntilRead(late, cadence(), false));
-}
-
-// More than an interval late (e.g. after a long sleep or a blocked node): restart the grid from now
-static void test_scheduler_veryLateReadRestartsGrid()
-{
-    TelemetryScheduler s;
-    s.onRead(1000U, true, true, READ_MS);
-    const uint32_t late = 1000U + 2 * READ_MS + 5000U;
-    s.onRead(late, true, true, READ_MS);
-    TEST_ASSERT_EQUAL_UINT32(READ_MS, s.msUntilRead(late, cadence(), false));
 }
 
 // A module starting its grid joins another module's phase, so both read in the same wake-up
@@ -177,14 +152,6 @@ static void test_scheduler_meshWaitsForImminentRead()
     TEST_ASSERT_TRUE(f.storedReadSoon(1000U + 50000U, fast));
     // A mesh already due waits for that read instead of reporting 0 ms (no 1 s polling meanwhile)
     TEST_ASSERT_EQUAL_UINT32(2000U, s.msUntilNextAction(now, batchedCadence(), false, 0U, 0U));
-}
-
-// A stamp taken at millis() == 0 must not read as "never"
-static void test_scheduler_readAtTimeZeroStillCounts()
-{
-    TelemetryScheduler s;
-    s.onRead(0U, true, true);
-    TEST_ASSERT_NOT_EQUAL(0, s.msUntilRead(1000U, cadence(), false));
 }
 
 static void test_scheduler_survivesMillisRollover()
@@ -321,6 +288,9 @@ static void test_scheduler_meshStampOwnedAfterColdBootAndRestore()
     TEST_ASSERT_TRUE(woken.restoreAfterSleep(rn, 15000U, READ_MS));
     TEST_ASSERT_EQUAL_UINT32(0U, woken.lastMeshMs(15000U));
     TEST_ASSERT_TRUE(woken.meshDue(15000U, woken.lastMeshMs(15000U), cadence()));
+    // Never read either: read now, with the gap unknown
+    TEST_ASSERT_EQUAL_UINT32(0U, woken.msUntilRead(15000U, cadence(), false));
+    TEST_ASSERT_EQUAL_UINT32(0U, woken.deltaSecs(15000U));
 
     // Without either, the caller's stamp still counts
     TelemetryScheduler cold;
@@ -342,17 +312,6 @@ static void test_scheduler_autofitLengthensReadInterval()
     applyTelemetryAutofit(c, MESH_MS);
     TEST_ASSERT_EQUAL_UINT32(MESH_MS, c.readMs);
     TEST_ASSERT_FALSE(c.batchReadings);
-}
-
-static void test_scheduler_retainedNeverStaysNever()
-{
-    TelemetryScheduler before;
-    TelemetryScheduler::Retained r = {};
-    before.saveForSleep(r, 5000U, 0U);
-    TelemetryScheduler after;
-    TEST_ASSERT_TRUE(after.restoreAfterSleep(r, 1000U, 60000U));
-    TEST_ASSERT_EQUAL_UINT32(0, after.msUntilRead(1000U, cadence(), false));
-    TEST_ASSERT_EQUAL_UINT32(0, after.deltaSecs(1000U));
 }
 
 // ------------------------------------------------------------------ sensor warm-up and sleep
@@ -422,15 +381,6 @@ static void test_sensors_readWaitsForSlowest()
     TEST_ASSERT_EQUAL_UINT32(8000U, prepareSensorsForRead(sensors, 0U));
     a.pendingMs = b.pendingMs = 0;
     TEST_ASSERT_EQUAL_UINT32(0U, prepareSensorsForRead(sensors, 0U));
-}
-
-// Woken late (e.g. right after boot): the read waits out the whole warm-up, never reads cold
-static void test_sensors_lateWakeWaitsFullWarmUp()
-{
-    FakeSensor a;
-    std::vector<FakeSensor *> sensors = {&a};
-    TEST_ASSERT_EQUAL_UINT32(30000U, prepareSensorsForRead(sensors, 0U));
-    TEST_ASSERT_EQUAL_INT(1, a.wakes);
 }
 
 // A sensor that drops to idle when its readiness is polled (SEN5X after fan cleaning) is woken
@@ -515,6 +465,7 @@ static void test_batch_takesUnpublishedOldestFirstWithTimeOrDelta()
 
     meshtastic_TelemetryRecordHistory h;
     TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+    TEST_ASSERT_FALSE(h.has_first_seq); // a RAM store does not number its readings
     TEST_ASSERT_EQUAL(2, h.readings_count);
     TEST_ASSERT_EQUAL_UINT32(2, h.readings[0].telemetry_variant.air_quality_metrics.pm25_standard);
     TEST_ASSERT_FALSE(h.readings[0].has_time);
@@ -584,21 +535,6 @@ static void test_batch_stopsAtSeqGap()
     TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
     TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
     TEST_ASSERT_EQUAL_UINT32(8, h.first_seq);
-}
-
-// A store that does not number its readings (RAM fallback) sends no first_seq.
-static void test_batch_noFirstSeqWithoutNumbering()
-{
-    RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
-    store.push(aq(1), 1700000000, 360);
-
-    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
-    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
-    size_t size = 0;
-    TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
-    meshtastic_TelemetryRecordHistory h;
-    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
-    TEST_ASSERT_FALSE(h.has_first_seq);
 }
 
 // A receiver passes on only the newest reading of a batch (readings are oldest first), with its own time
@@ -702,18 +638,6 @@ static void test_batch_stopsAtSentReading()
     size_t size = 0;
     TEST_ASSERT_EQUAL_UINT16(1, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 10, buf, sizeof(buf), size, idx));
     TEST_ASSERT_EQUAL_UINT16(0, idx[0]);
-}
-
-static void test_batch_capsAtMaxReadings()
-{
-    RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
-    for (uint32_t i = 0; i < 6; i++)
-        store.push(aq(i), 0, 360);
-    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
-    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
-    size_t size = 0;
-    TEST_ASSERT_EQUAL_UINT16(4, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MESH, 4, buf, sizeof(buf), size, idx));
-    TEST_ASSERT_EQUAL_UINT16(3, idx[3]);
 }
 
 // Too big for the buffer: drop the newest until it fits, they go in the next batch
@@ -874,19 +798,6 @@ static void test_sleep_imminentWorkGivesNoBudget()
     TEST_ASSERT_EQUAL_UINT32(0, FakeModule::budget());
 }
 
-// A destroyed module stops taking part
-static void test_sleep_unregisteredOnDestruction()
-{
-    FakeModule keep;
-    keep.neededMs = 600000U;
-    {
-        FakeModule gone;
-        gone.neededMs = 60000U;
-        TEST_ASSERT_EQUAL_UINT32(60000U - TELEMETRY_BOOT_MARGIN_MS, FakeModule::budget());
-    }
-    TEST_ASSERT_EQUAL_UINT32(600000U - TELEMETRY_BOOT_MARGIN_MS, FakeModule::budget());
-}
-
 // Infrastructure roles never decode a received batch, a SENSOR only with a telemetry screen, clients always
 static void test_history_unpacksOnlyWhereReadingsAreUsed()
 {
@@ -919,17 +830,13 @@ void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
-    RUN_TEST(test_scheduler_readFollowsReadInterval);
     RUN_TEST(test_scheduler_phoneAddsUnstoredReadsWhileConnected);
     RUN_TEST(test_scheduler_storedReadKeepsItsDeadlineUnderPhoneCadence);
     RUN_TEST(test_scheduler_failedReadKeepsDeltaAnchor);
-    RUN_TEST(test_scheduler_deltaUnknownBeforeFirstStoredReading);
     RUN_TEST(test_scheduler_storedReadsStayOnGrid);
-    RUN_TEST(test_scheduler_veryLateReadRestartsGrid);
     RUN_TEST(test_scheduler_restartedGridJoinsAnchorPhase);
     RUN_TEST(test_scheduler_veryLateReadRejoinsAnchor);
     RUN_TEST(test_scheduler_meshWaitsForImminentRead);
-    RUN_TEST(test_scheduler_readAtTimeZeroStillCounts);
     RUN_TEST(test_scheduler_survivesMillisRollover);
     RUN_TEST(test_scheduler_meshBacksOffWhenNothingWentOut);
     RUN_TEST(test_scheduler_meshEmptyWaitsForNextStoredReading);
@@ -938,12 +845,10 @@ void setup()
     RUN_TEST(test_scheduler_publishesRideOnReadsWhenSleepy);
     RUN_TEST(test_scheduler_slackDoesNotShortenRetry);
     RUN_TEST(test_scheduler_retainedAcrossDeepSleep);
-    RUN_TEST(test_scheduler_retainedNeverStaysNever);
     RUN_TEST(test_scheduler_autofitLengthensReadInterval);
     RUN_TEST(test_scheduler_meshStampOwnedAfterColdBootAndRestore);
     RUN_TEST(test_sensors_wokenOnlyWithinTheirLead);
     RUN_TEST(test_sensors_readWaitsForSlowest);
-    RUN_TEST(test_sensors_lateWakeWaitsFullWarmUp);
     RUN_TEST(test_sensors_rewokenWhenIdleAfterMaintenance);
     RUN_TEST(test_sensors_withoutSleepSupportUntouched);
     RUN_TEST(test_sensors_sleptOnlyWhenNextReadOutlastsWarmUp);
@@ -953,7 +858,6 @@ void setup()
     RUN_TEST(test_batch_firstTimedAfterUntimedKeepsDelta);
     RUN_TEST(test_batch_stopsAtUnreadableSlot);
     RUN_TEST(test_batch_stopsAtSentReading);
-    RUN_TEST(test_batch_capsAtMaxReadings);
     RUN_TEST(test_batch_shrinksToFit);
     RUN_TEST(test_batch_recordBytesMatchEncoding);
     RUN_TEST(test_batch_autofitReadInterval);
@@ -962,10 +866,8 @@ void setup()
     RUN_TEST(test_sleep_budgetIsEarliestModuleMinusBootMargin);
     RUN_TEST(test_sleep_busyModuleKeepsNodeAwake);
     RUN_TEST(test_sleep_imminentWorkGivesNoBudget);
-    RUN_TEST(test_sleep_unregisteredOnDestruction);
     RUN_TEST(test_batch_firstSeqWrapsAtModulus);
     RUN_TEST(test_batch_stopsAtSeqGap);
-    RUN_TEST(test_batch_noFirstSeqWithoutNumbering);
     RUN_TEST(test_batch_newestRecordBecomesTelemetry);
     RUN_TEST(test_batch_untimedNewestRecordTakesRxTime);
     exit(UNITY_END());

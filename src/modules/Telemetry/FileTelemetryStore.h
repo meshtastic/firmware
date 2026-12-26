@@ -216,14 +216,14 @@ template <typename FsT> class FileTelemetryStoreCore
             return;
 
         const bool exists = fileExists();
-        uint32_t size = 0;
-        if (exists && !readHeader(size)) {
+        uint32_t fileBytes = 0;
+        if (exists && !readHeader(fileBytes)) {
             LOG_ERROR("Telemetry store: cannot open %s", path);
             return;
         }
 
         // Without its header a file of the expected size still holds the readings, and each record checks itself
-        if (exists && hdr.magic != MAGIC && size == offsetOf(slots)) {
+        if (exists && hdr.magic != MAGIC && fileBytes == offsetOf(slots)) {
             LOG_WARN("Telemetry store: %s header is damaged, rewriting it", path);
             if (!writeHeader(slots)) {
                 LOG_ERROR("Telemetry store: cannot write the header of %s", path);
@@ -234,7 +234,7 @@ template <typename FsT> class FileTelemetryStoreCore
         // A different payload layout or ring size cannot be read back, and an interrupted preallocation leaves a
         // file shorter than its header claims - start over.
         if (hdr.magic != MAGIC || hdr.version != VERSION || hdr.recordSize != recordSize || hdr.slots != slots ||
-            size < offsetOf(slots)) {
+            fileBytes < offsetOf(slots)) {
             if (exists)
                 LOG_WARN("Telemetry store: %s is invalid or has a different layout, recreating", path);
             usable = create(slots);
