@@ -150,8 +150,19 @@ void ScheduledTelemetryCore::captureReading(uint32_t nowMs, const TelemetryCaden
         latestSeeded = false;
         latestOnPhone = false;
         onNewLatestHook(m, false);
-        if (stored)
-            stored = storeReading(m, m.time, schedule.deltaSecs(nowMs));
+        if (stored) {
+            const uint32_t deltaSecs = schedule.deltaSecs(nowMs);
+            uint32_t time = m.time;
+            // A sleeping node wakes without a clock while its network is out: count on from the previous reading. Only
+            // for the outage, or the sleep timer's error would add up for good
+            if (!time && deltaSecs && telemetryMqttUplinkConfigured() && !telemetryMqttUplinkAvailable()) {
+                meshtastic_Telemetry previous = meshtastic_Telemetry_init_zero;
+                uint8_t publishedMask = 0;
+                if (historyNewest(previous, publishedMask) && previous.time)
+                    time = previous.time + deltaSecs;
+            }
+            stored = storeReading(m, time, deltaSecs);
+        }
         if (stored)
             updateAutofit();
         LOG_INFO("%s: read %s, %u stored", tag(), stored ? "stored" : "for phone", (unsigned)historySize());
@@ -281,6 +292,21 @@ bool ScheduledTelemetryCore::meshFallbackDue(uint32_t nowMs, const TelemetryCade
     return true;
 }
 
+uint32_t ScheduledTelemetryCore::newestReadingTime()
+{
+    const uint32_t now = getValidTime(RTCQualityDevice);
+    return now && schedule.lastValidMs ? now - schedule.deltaSecs(Time::getMillis()) : 0;
+}
+
+bool ScheduledTelemetryCore::sendAsBatch(const TelemetryCadence &c, TelemetryPublishChannel ch)
+{
+#if MESHTASTIC_EXCLUDE_TELEMETRY_BATCH
+    return false;
+#else
+    return c.batchReadings || !historyOldestHasTime(ch);
+#endif
+}
+
 void ScheduledTelemetryCore::notifySleepAfterSend()
 {
     if (!isPowerSavingSensor())
@@ -348,7 +374,7 @@ int32_t ScheduledTelemetryCore::runSchedule(uint32_t pollMs)
     // attempt still counts so an awake node does not spin, and a sleepy one retries on the next read.
     if (schedule.mqttDue(nowMs, c)) {
         if (telemetryMqttUplinkAvailable()) {
-            if (c.batchReadings) {
+            if (sendAsBatch(c, TELEMETRY_PUBLISHED_MQTT)) {
                 // A batch is one packet: go on until the broker has every reading, or refuses one
                 for (uint8_t i = 0;
                      i < TELEMETRY_MAX_MQTT_BATCHES_PER_PUBLISH && sendHistoryBatch(TELEMETRY_PUBLISHED_MQTT, false); i++) {
@@ -364,7 +390,9 @@ int32_t ScheduledTelemetryCore::runSchedule(uint32_t pollMs)
 
     // Readings the broker would not get before the store overwrites them go to the mesh, one packet a step
     if (directUplink && meshAllowed && meshFallbackDue(nowMs, c)) {
-        const bool sent = c.batchReadings ? sendHistoryBatch(TELEMETRY_PUBLISHED_MQTT_OR_MESH, true) : sendOldestHistoryToMesh();
+        const bool sent = sendAsBatch(c, TELEMETRY_PUBLISHED_MQTT_OR_MESH)
+                              ? sendHistoryBatch(TELEMETRY_PUBLISHED_MQTT_OR_MESH, true)
+                              : sendOldestHistoryToMesh();
         if (sent) {
             noteSentToMesh();
             if (transmitHistory)

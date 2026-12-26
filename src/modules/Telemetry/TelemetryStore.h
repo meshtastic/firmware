@@ -140,6 +140,46 @@ template <typename T> class RamTelemetryStore : public TelemetryStore<T>
     }
 };
 
+/// Dates the readings taken without a valid clock from their neighbours, through deltaSecs. Ask oldest first.
+/// newestTime is when the newest reading was taken, 0 if there is still no clock.
+template <typename T> class TelemetryDating
+{
+    TelemetryStore<T> &store;
+    uint32_t newestTime;
+    uint16_t lastIndex = 0;
+    uint32_t lastTime = 0;
+
+    uint32_t backFromLaterReading(uint16_t i)
+    {
+        TelemetryReading<T> r;
+        uint32_t gap = 0;
+        for (uint16_t k = i + 1; k < store.size(); k++) {
+            if (!store.at(k, r) || r.deltaSecs == 0)
+                return 0;
+            gap += r.deltaSecs;
+            if (r.time)
+                return r.time - gap;
+        }
+        return newestTime ? newestTime - gap : 0;
+    }
+
+  public:
+    TelemetryDating(TelemetryStore<T> &store, uint32_t newestTime) : store(store), newestTime(newestTime) {}
+
+    /// Capture time of reading r at index i, 0 if nothing dates it
+    uint32_t timeOf(uint16_t i, const TelemetryReading<T> &r)
+    {
+        uint32_t t = r.time;
+        if (!t && lastTime && r.deltaSecs && i == lastIndex + 1)
+            t = lastTime + r.deltaSecs;
+        else if (!t)
+            t = backFromLaterReading(i);
+        lastIndex = i;
+        lastTime = t;
+        return t;
+    }
+};
+
 /// After a reboot the delta chain is broken, so readings without a time can't be placed any more: mark them taken
 /// by every consumer so they are never sent. Returns how many the mesh had not had yet.
 template <typename T> uint16_t dropTimelessTelemetryReadings(TelemetryStore<T> &store)

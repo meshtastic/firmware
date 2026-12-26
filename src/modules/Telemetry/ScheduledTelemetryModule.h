@@ -69,6 +69,8 @@ class ScheduledTelemetryCore : public BaseTelemetryModule
     virtual bool sendHistoryBatch(TelemetryPublishChannel ch, bool overMesh) = 0;
     virtual uint16_t historyCapacity() = 0;
     virtual uint16_t historySpanFromOldestUnpublished(TelemetryPublishChannel ch) = 0;
+    /// The oldest reading ch has not had can be sent with its capture time
+    virtual bool historyOldestHasTime(TelemetryPublishChannel ch) = 0;
     virtual void publishHistoryToMqtt() = 0;
     virtual bool sendOldestHistoryToMesh() = 0;
 
@@ -112,6 +114,10 @@ class ScheduledTelemetryCore : public BaseTelemetryModule
     /// longer fit the store. With the broker out of reach that is one publish interval's readings.
     bool meshTakesReadings(const TelemetryCadence &c) const;
     bool meshFallbackDue(uint32_t nowMs, const TelemetryCadence &c);
+    /// When the newest stored reading was taken, by the clock as it is now; 0 without one
+    uint32_t newestReadingTime();
+    /// Batching, or readings without a time: a batch carries the gaps and sequence that date them, a Telemetry does not
+    bool sendAsBatch(const TelemetryCadence &c, TelemetryPublishChannel ch);
     void notifySleepAfterSend();
     /// One scheduled step: read when due, publish to mesh and MQTT, then sleep or return ms to the next action.
     /// @param pollMs soonest poll a sensor asked for, UINT32_MAX for none
@@ -184,7 +190,7 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
         (void)overMesh;
         return false;
 #else
-        return sendTelemetryBatch(*history, self().allocDataPacket(), ch, overMesh) != 0;
+        return sendTelemetryBatch(*history, self().allocDataPacket(), ch, overMesh, newestReadingTime()) != 0;
 #endif
     }
     uint16_t historyCapacity() override { return history->capacity(); }
@@ -192,13 +198,24 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
     {
         return history->spanFromOldestUnpublished(ch);
     }
+    bool historyOldestHasTime(TelemetryPublishChannel ch) override
+    {
+        TelemetryReading<TMetrics> reading;
+        TelemetryDating<TMetrics> dating(*history, newestReadingTime());
+        for (uint16_t i = 0; i < history->size(); i++) {
+            if (history->at(i, reading) && !(reading.publishedMask & ch))
+                return dating.timeOf(i, reading) != 0;
+        }
+        return true;
+    }
     void publishHistoryToMqtt() override
     {
-        publishTelemetryReadings(*history, [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
+        publishTelemetryReadings(*history, newestReadingTime(),
+                                 [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
     }
     bool sendOldestHistoryToMesh() override
     {
-        return sendOldestTelemetryToMesh(*history, TELEMETRY_PUBLISHED_MQTT_OR_MESH,
+        return sendOldestTelemetryToMesh(*history, TELEMETRY_PUBLISHED_MQTT_OR_MESH, newestReadingTime(),
                                          [this](const meshtastic_Telemetry &t) { return self().allocDataProtobuf(t); });
     }
 

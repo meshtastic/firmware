@@ -56,7 +56,8 @@ inline size_t telemetryBatchBudget(uint8_t channel = 0, bool signatureRoom = tru
 /// Send the readings target has not had as one TelemetryRecordHistory (owns p), marked once taken.
 /// @return readings sent, 0 if none
 template <typename T>
-uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, TelemetryPublishChannel target, bool overMesh)
+uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, TelemetryPublishChannel target, bool overMesh,
+                            uint32_t newestTime)
 {
     if (!p)
         return 0;
@@ -65,11 +66,11 @@ uint16_t sendTelemetryBatch(TelemetryStore<T> &store, meshtastic_MeshPacket *p, 
     uint16_t indices[TELEMETRY_MAX_READINGS_PER_BATCH];
     size_t size = 0;
     uint16_t taken = encodeTelemetryBatch(store, target, maxReadings, p->decoded.payload.bytes, telemetryBatchBudget(p->channel),
-                                          size, indices);
+                                          size, indices, newestTime);
     // A reading too big to fit next to a signature goes alone and unsigned, or it would hold back every later one
     if (taken == 0)
         taken = encodeTelemetryBatch(store, target, 1, p->decoded.payload.bytes, telemetryBatchBudget(p->channel, false), size,
-                                     indices);
+                                     indices, newestTime);
     if (taken == 0) {
         packetPool.release(p);
         return 0;
@@ -123,12 +124,14 @@ template <typename T> uint32_t autofitTelemetryReadMs(TelemetryStore<T> &store, 
 /// Send the oldest reading ch has not taken to the mesh alone, as Telemetry, and mark it for the mesh only.
 /// @return true if sent
 template <typename T, typename Alloc>
-bool sendOldestTelemetryToMesh(TelemetryStore<T> &store, TelemetryPublishChannel ch, Alloc alloc)
+bool sendOldestTelemetryToMesh(TelemetryStore<T> &store, TelemetryPublishChannel ch, uint32_t newestTime, Alloc alloc)
 {
+    TelemetryDating<T> dating(store, newestTime);
     TelemetryReading<T> reading;
     for (uint16_t i = 0; i < store.size(); i++) {
         if (!store.at(i, reading) || (reading.publishedMask & ch))
             continue;
+        reading.time = dating.timeOf(i, reading);
         meshtastic_MeshPacket *p = alloc(toTelemetry(reading));
         if (!p)
             return false;
@@ -146,14 +149,17 @@ bool sendOldestTelemetryToMesh(TelemetryStore<T> &store, TelemetryPublishChannel
 
 /// Publish the readings the broker has not had one by one as Telemetry, oldest first, until one is refused.
 /// @return readings published
-template <typename T, typename Alloc> uint16_t publishTelemetryReadings(TelemetryStore<T> &store, Alloc alloc)
+template <typename T, typename Alloc>
+uint16_t publishTelemetryReadings(TelemetryStore<T> &store, uint32_t newestTime, Alloc alloc)
 {
 #if !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
     uint16_t sent = 0;
     TelemetryReading<T> reading;
+    TelemetryDating<T> dating(store, newestTime);
     for (uint16_t i = 0; i < store.size() && sent < TELEMETRY_MAX_READINGS_PER_BATCH; i++) {
         if (!store.at(i, reading) || (reading.publishedMask & TELEMETRY_PUBLISHED_MQTT))
             continue;
+        reading.time = dating.timeOf(i, reading);
         meshtastic_MeshPacket *p = alloc(toTelemetry(reading));
         if (!p)
             break;
@@ -171,6 +177,7 @@ template <typename T, typename Alloc> uint16_t publishTelemetryReadings(Telemetr
     return sent;
 #else
     (void)store;
+    (void)newestTime;
     (void)alloc;
     return 0;
 #endif

@@ -689,6 +689,40 @@ static void test_batch_firstTimedAfterUntimedKeepsDelta()
     TEST_ASSERT_FALSE(h.readings[1].has_delta_secs);
 }
 
+// Readings stored before the clock was valid get their capture time once there is one.
+static void test_dating_fillsMissingTimesFromGaps()
+{
+    RamTelemetryStore<meshtastic_AirQualityMetrics> store(8);
+    TelemetryReading<meshtastic_AirQualityMetrics> r;
+    store.push(aq(1), 0, 0);
+    store.push(aq(2), 0, 600);
+    store.push(aq(3), 0, 590);
+
+    TelemetryDating<meshtastic_AirQualityMetrics> noClock(store, 0);
+    store.at(0, r);
+    TEST_ASSERT_EQUAL_UINT32(0, noClock.timeOf(0, r));
+
+    TelemetryDating<meshtastic_AirQualityMetrics> clock(store, 1700002000);
+    const uint32_t expected[] = {1700000810, 1700001410, 1700002000};
+    for (uint16_t i = 0; i < 3; i++) {
+        store.at(i, r);
+        TEST_ASSERT_EQUAL_UINT32(expected[i], clock.timeOf(i, r));
+    }
+
+    uint8_t buf[meshtastic_Constants_DATA_PAYLOAD_LEN];
+    uint16_t idx[TELEMETRY_MAX_READINGS_PER_BATCH];
+    size_t size = 0;
+    meshtastic_TelemetryRecordHistory h;
+    encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 1, buf, sizeof(buf), size, idx, 1700002000);
+    TEST_ASSERT_TRUE(decodeBatch(buf, size, h));
+    TEST_ASSERT_EQUAL_UINT32(expected[0], h.readings[0].time);
+
+    store.push(aq(4), 1700003000, 0); // after a gap of unknown length nothing dates them
+    TelemetryDating<meshtastic_AirQualityMetrics> broken(store, 1700003000);
+    store.at(2, r);
+    TEST_ASSERT_EQUAL_UINT32(0, broken.timeOf(2, r));
+}
+
 // A slot that cannot be read ends the batch: a delta across it would misdate the readings before it.
 struct HoleStore : RamTelemetryStore<meshtastic_AirQualityMetrics> {
     uint16_t hole;
@@ -979,6 +1013,7 @@ void setup()
     RUN_TEST(test_history_unpacksOnlyWhereReadingsAreUsed);
     RUN_TEST(test_batch_takesUnpublishedOldestFirstWithTimeOrDelta);
     RUN_TEST(test_batch_firstTimedAfterUntimedKeepsDelta);
+    RUN_TEST(test_dating_fillsMissingTimesFromGaps);
     RUN_TEST(test_batch_stopsAtUnreadableSlot);
     RUN_TEST(test_batch_meshFallbackLeavesReadingForBroker);
     RUN_TEST(test_batch_stopsAtSentReading);

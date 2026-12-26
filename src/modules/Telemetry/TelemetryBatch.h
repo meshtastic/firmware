@@ -166,10 +166,11 @@ inline uint32_t telemetryAutofitReadMs(uint32_t readMs, uint32_t meshMs, uint16_
 }
 
 /// Encode the oldest readings ch has not taken, up to maxReadings, shrunk to fit buf; their indices go to indices[].
+/// newestTime dates the ones without a time (TelemetryDating); 0 = no clock, they carry their delta.
 /// @return readings encoded, 0 if there were none or nothing fits
 template <typename T>
 uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel ch, uint16_t maxReadings, uint8_t *buf,
-                              size_t bufSize, size_t &encodedSize, uint16_t *indices)
+                              size_t bufSize, size_t &encodedSize, uint16_t *indices, uint32_t newestTime = 0)
 {
     if (maxReadings > TELEMETRY_MAX_READINGS_PER_BATCH)
         maxReadings = TELEMETRY_MAX_READINGS_PER_BATCH;
@@ -183,6 +184,7 @@ uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel 
     uint16_t taken = 0;
     uint32_t firstSeq = 0, lastSeq = 0;
     TelemetryReading<T> reading;
+    TelemetryDating<T> dating(store, newestTime);
     bool previousUntimed = false;
     for (uint16_t i = 0; i < store.size() && taken < maxReadings; i++) {
         if (!store.at(i, reading)) {
@@ -190,6 +192,8 @@ uint16_t encodeTelemetryBatch(TelemetryStore<T> &store, TelemetryPublishChannel 
                 break;
             continue;
         }
+        if (newestTime && !(reading.publishedMask & ch))
+            reading.time = dating.timeOf(i, reading);
         const bool untimed = reading.time == 0;
         if (reading.publishedMask & ch) {
             if (taken > 0) // a reading sent already: a delta across it would misdate the ones before
