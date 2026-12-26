@@ -21,6 +21,10 @@ static BLECharacteristic logRadio = BLECharacteristic(BLEUuid(LOGRADIO_UUID_16))
 static BLEDis bledis;             // DIS (Device Information Service) helper class instance
 static BLEBas blebas;             // BAS (Battery Service) helper class instance
 static int lastBatteryLevel = -1; // last value written to BAS, to skip redundant writes/notifies
+// BAS notifications still owed to the client. A bonded phone may wait for one instead of reading the level, so each
+// connection gets a few even if the level never changes: the first can come before the phone listens.
+static constexpr uint8_t BATTERY_NOTIFIES_ON_CONNECT = 3;
+static volatile uint8_t batteryNotifiesDue = 0;
 #ifndef BLE_DFU_SECURE
 namespace
 {
@@ -162,6 +166,7 @@ void onConnect(uint16_t conn_handle)
     // Get the reference to current connection
     BLEConnection *connection = Bluefruit.Connection(conn_handle);
     connectionHandle = conn_handle;
+    batteryNotifiesDue = BATTERY_NOTIFIES_ON_CONNECT;
     char central_name[32] = {0};
     connection->getPeerName(central_name, sizeof(central_name));
     LOG_INFO("BLE Connected to %s", central_name);
@@ -470,11 +475,14 @@ void NRF52Bluetooth::setup()
     bledis.setModel(optstr(HW_VERSION));
     bledis.setFirmwareRev(optstr(APP_VERSION));
     bledis.begin();
-    // Start the BLE Battery Service and set it to 100%
+    // Start the BLE Battery Service with the current level, or 0 while it is still unknown
     LOG_INFO("Init the Battery Service");
     blebas.begin();
-    blebas.write(0); // Unknown battery level for now
-    lastBatteryLevel = 0;
+    uint8_t initialLevel = (powerStatus && powerStatus->getHasBattery()) ? powerStatus->getBatteryChargePercent() : 0;
+    if (initialLevel > 100)
+        initialLevel = 100;
+    blebas.write(initialLevel);
+    lastBatteryLevel = initialLevel;
     // Setup the Heart Rate Monitor service using
     // BLEService and BLECharacteristic classes
     LOG_INFO("Init the Mesh bluetooth service");
@@ -511,10 +519,15 @@ void updateBatteryLevel(uint8_t level)
 
     if (level > 100) // BAS battery level must stay within 0-100
         level = 100;
-    if (level == lastBatteryLevel)
-        return;
-    lastBatteryLevel = level;
-    blebas.write(level);
+    if (level != lastBatteryLevel) {
+        lastBatteryLevel = level;
+        blebas.write(level);
+        if (batteryNotifiesDue == 0)
+            batteryNotifiesDue = 1;
+    }
+    // notify() fails until the client has subscribed; what is owed then waits for the next call
+    if (batteryNotifiesDue > 0 && nrf52Bluetooth->isConnected() && blebas.notify(level))
+        batteryNotifiesDue = batteryNotifiesDue - 1;
 }
 void NRF52Bluetooth::clearBonds()
 {
