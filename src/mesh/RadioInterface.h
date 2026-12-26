@@ -120,7 +120,7 @@ class RadioInterface
     static constexpr uint8_t CWmax = 90; // maximum CWsize
     static constexpr uint8_t ROUTER_BRACKET = 16;  //Defines the number of time slots in router bracket.
     static constexpr uint8_t REBROADCAST_BRACKET = 40;  //Defines the number of time slots in rebroadcast bracket.
-    static constexpr uint8_t SHORT_REBOOT_TIME = 5;  //Defines the short reboot time some devices reboot after.
+    static constexpr uint8_t SHORT_REBOOT_TIME = 5000;  //Defines the short reboot time some devices reboot after (5s).
 
     meshtastic_MeshPacket *sendingPacket = NULL; // The packet we are currently sending
     uint32_t lastTxStart = 0L;
