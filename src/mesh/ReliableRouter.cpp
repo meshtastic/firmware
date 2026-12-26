@@ -46,16 +46,24 @@ ErrorCode ReliableRouter::send(meshtastic_MeshPacket *p)
         }
     }
 
+    const bool broadcast = isBroadcast(p->to);
+    const PacketId id = p->id;
+    const uint32_t airtimeMsec = iface ? iface->getPacketTime(p) : 0;
+
+    ErrorCode result = broadcast ? FloodingRouter::send(p) : NextHopRouter::send(p);
+
     /* If we have pending retransmissions, add the airtime of this packet to it, because during that time we cannot receive an
-       (implicit) ACK. Otherwise, we might retransmit too early.
+       (implicit) ACK. Otherwise, we might retransmit too early. Only once the radio has taken the packet, though: a refused
+       send (queue full, duty cycle, declined) uses no airtime, and pushing the deadlines out anyway would let repeated
+       refused answers postpone unrelated retransmissions indefinitely.
      */
-    for (auto i = pending.begin(); i != pending.end(); i++) {
-        if (i->first.id != p->id) {
-            i->second.nextTxMsec += iface->getPacketTime(p);
+    if (result == ERRNO_OK) {
+        for (auto i = pending.begin(); i != pending.end(); i++) {
+            if (i->first.id != id) {
+                i->second.nextTxMsec += airtimeMsec;
+            }
         }
     }
-
-    ErrorCode result = isBroadcast(p->to) ? FloodingRouter::send(p) : NextHopRouter::send(p);
     // Duty-cycle rejections may clear before the scheduled retry.
     if (retransmitting && result != ERRNO_OK && result != meshtastic_Routing_Error_DUTY_CYCLE_LIMIT)
         stopRetransmission(key);
@@ -153,11 +161,11 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                            (nodeDB->getMeshNode(p->from) == nullptr || nodeDB->getMeshNode(p->from)->public_key.size == 0)) {
                     LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
                     sendAckNak(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, getFrom(p), p->id, channels.getPrimaryIndex(),
-                               routingModule->getHopLimitForResponse(*p));
+                               routingModule->getHopLimitForResponse(*p), false, nullptr, true);
                 } else {
                     // Send a 'NO_CHANNEL' error on the primary channel if want_ack packet destined for us cannot be decoded
                     sendAckNak(meshtastic_Routing_Error_NO_CHANNEL, getFrom(p), p->id, channels.getPrimaryIndex(),
-                               routingModule->getHopLimitForResponse(*p));
+                               routingModule->getHopLimitForResponse(*p), false, nullptr, true);
                 }
             } else if (p->next_hop == nodeDB->getLastByteOfNodeNum(getNodeNum()) && p->hop_limit > 0) {
                 // No wantAck, but we need to ACK with hop limit of 0 if we were the next hop to stop their retransmissions

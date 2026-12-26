@@ -465,26 +465,31 @@ meshtastic_Routing_Error Router::refusalFor(NodeNum from, PacketId id) const
 /**
  * Send an ack or a nak packet back towards whoever sent idFrom
  */
-void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
+bool Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
+                        bool ackWantsAck, const meshtastic_MeshPacket *relaySource, bool preserveChannel)
 {
-    routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource);
+    return routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck, relaySource, preserveChannel);
 }
 
 void Router::nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err)
 {
     for (const auto &answered : undecodableAnswered) {
-        if (answered.from == p->from && answered.id == p->id)
-            return; // a later copy of a frame already answered
+        if (answered.from == p->from && answered.id == p->id && answered.err == err)
+            return; // a later copy of a frame already answered this way
     }
-    undecodableAnswered[undecodableAnswerNext] = {p->from, p->id};
-    undecodableAnswerNext = (undecodableAnswerNext + 1) % undecodableAnswerCapacity;
 
     if (err == meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY)
         LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
     else
-        LOG_INFO("PKI packet from 0x%08x does not decrypt with the key we hold, send NO_CHANNEL", p->from);
-    sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p));
+        LOG_INFO("Undecodable packet from 0x%08x, send NO_CHANNEL", p->from);
+    // Record the answer only once it is actually queued: a pool-empty, duty-cycle or queue-full
+    // failure must not burn the dedup slot, or the sender's retransmission is never answered.
+    // Primary is explicit here: the sender may not hold the channel it was last heard on.
+    if (!sendAckNak(err, getFrom(p), p->id, channels.getPrimaryIndex(), routingModule->getHopLimitForResponse(*p), false, nullptr,
+                    true))
+        return;
+    undecodableAnswered[undecodableAnswerNext] = {p->from, p->id, err};
+    undecodableAnswerNext = (undecodableAnswerNext + 1) % undecodableAnswerCapacity;
 }
 
 void Router::abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p)
@@ -511,7 +516,7 @@ meshtastic_QueueStatus Router::getQueueStatus()
         return iface->getQueueStatus();
 }
 
-ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
+ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src, bool preserveChannel)
 {
     if (p->to == 0) {
         LOG_ERROR("Packet received with to=0");
@@ -521,7 +526,8 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
         printPacket("Enqueued local", p);
         // Preserve the trusted origin explicitly. Queueing used to erase src and make a local
         // phone/module packet indistinguishable from remote already-decoded ingress.
-        deliverLocal(p, src);
+        if (!deliverLocal(p, src))
+            return ERRNO_LOCAL_DROPPED; // loopback dropped; caller releases, must not dedup/report delivered
         return ERRNO_SHOULD_RELEASE;
     } else if (!iface) {
         // We must be sending to remote nodes also, fail if no interface found
@@ -545,8 +551,9 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
             deliverLocal(p, src);
         }
 
-        // don't override if a channel was requested and no need to set it when PKI is enforced
-        if (!p->channel && !p->pki_encrypted && !isBroadcast(p->to)) {
+        // don't override if a channel was requested and no need to set it when PKI is enforced;
+        // preserveChannel marks an explicit index-0 selection (ack/nak), which is a request too
+        if (!preserveChannel && !p->channel && !p->pki_encrypted && !isBroadcast(p->to)) {
             ChannelIndex chIndex = getEffectiveChannelIndex(p);
             if (chIndex) {
                 p->channel = chIndex;
@@ -954,17 +961,21 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
         // told.
         if (wantsUnknownPublicKeyAnswer(p))
             return RoutingAuthVerdict::NAK_UNKNOWN_PUBKEY;
-        // A key we hold that does not decrypt is stale on one side. No retransmission decodes either, so the sender is
+        // No retransmission decodes either - a stale key, or a channel frame that does not read - so the sender is
         // told instead of retrying until it gives up.
-        if (wantsStaleKeyAnswer(p))
+        if (wantsNoChannelAnswer(p))
             return RoutingAuthVerdict::NAK_NO_CHANNEL;
         LOG_WARN("Decryptable packet failed decoding, drop");
         return RoutingAuthVerdict::REJECT;
     }
 
-    // Only an explicit unknown-channel result remains eligible for opaque relay.
-    if (state == DecodeState::DECODE_OPAQUE)
+    // A frame on a channel we do not hold, addressed to us and asking for an answer, is told so; relaying it
+    // onward cannot deliver it. Anything else unknown-channel remains eligible for opaque relay.
+    if (state == DecodeState::DECODE_OPAQUE) {
+        if (wantsNoChannelAnswer(p))
+            return RoutingAuthVerdict::NAK_NO_CHANNEL;
         return RoutingAuthVerdict::OPAQUE_RELAY_ONLY;
+    }
     storeRoutingAuthCache(wire, authCandidate);
     return RoutingAuthVerdict::ACCEPT;
 }
@@ -1284,14 +1295,16 @@ static bool signedDataFits(meshtastic_Data *d)
 }
 #endif
 
-#if !(MESHTASTIC_EXCLUDE_PKI)
-/** An encrypted unicast to us on channel 0, large enough to be PKI: the frames the decryptor tries the sender's key on. */
+/** An encrypted unicast to us on channel 0, large enough to be PKI: the frames the decryptor tries the sender's key on.
+ * Shape only, so it stays available without PKI support: a licensed node must still recognise such a frame to
+ * leave it unanswered (wantsNoChannelAnswer()). */
 static bool isPkiToUs(const meshtastic_MeshPacket *p)
 {
     return p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag && p->channel == 0 && isToUs(p) && !isFromUs(p) &&
            !isBroadcast(p->to) && p->encrypted.size > MESHTASTIC_PKC_OVERHEAD;
 }
 
+#if !(MESHTASTIC_EXCLUDE_PKI)
 /** The decryptor's own lookup (hot, warm and key-proven cold tier). */
 static bool holdKeyForDecrypt(NodeNum n)
 {
@@ -1313,18 +1326,26 @@ bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p)
 {
     if (!p->want_ack || !isPkiFromUnknownKey(p))
         return false; // nobody is waiting for the answer
-    // RoutingModule::handleReceivedProtobuf() screened frames before sniffReceived() answered one; the gate answers earlier.
+    // A licensed node tries no PKI, so it does not answer PKI-shaped frames at all - the same
+    // screening wantsNoChannelAnswer() applies, including senders not known to be unlicensed.
+    if (owner.is_licensed && isPkiToUs(p))
+        return false;
     return !(owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed);
 }
 
-bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p)
+bool wantsNoChannelAnswer(const meshtastic_MeshPacket *p)
 {
-#if !(MESHTASTIC_EXCLUDE_PKI)
-    // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale.
-    return p->want_ack && !owner.is_licensed && isPkiToUs(p) && holdKeyForDecrypt(p->from);
-#else
-    return false;
-#endif
+    if (!p->want_ack || !isToUs(p) || isFromUs(p) || p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
+        return false; // nobody is waiting for the answer
+    // The same licensed screening as wantsUnknownPublicKeyAnswer(): a licensed node does not serve a
+    // sender it knows to be unlicensed.
+    if (owner.is_licensed && nodeDB->getLicenseStatus(p->from) == UserLicenseStatus::NotLicensed)
+        return false;
+    // A licensed node tries no PKI, so a key it holds was never tested and cannot be called stale. The shape
+    // check is not PKI support, so this screening holds in MESHTASTIC_EXCLUDE_PKI builds too.
+    if (owner.is_licensed && isPkiToUs(p))
+        return false;
+    return true;
 }
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
@@ -1591,7 +1612,7 @@ bool Router::dequeueDeferredLocal(DeferredLocal &out)
     return true;
 }
 
-void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
+bool Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
 {
     // Top level: handle synchronously, exactly as before the depth guard existed.
     bool nested;
@@ -1601,7 +1622,7 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
     }
     if (!nested) {
         handleReceived(p, src);
-        return;
+        return true;
     }
 
     // Nested: a module sent this from inside callModules(). Defer a copy so the outermost
@@ -1619,13 +1640,13 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
                 queued = enqueueDeferredLocal(copy, src);
         }
         if (queued)
-            return;
+            return true;
         if (!stillNested) {
             // The drain finished first, so nothing would pick this up. Go through handleReceived()
             // rather than dispatchReceived() so a loopback from its modules still defers.
             handleReceived(copy, src);
             packetPool.release(copy);
-            return;
+            return true;
         }
     }
 
@@ -1638,6 +1659,7 @@ void Router::deliverLocal(meshtastic_MeshPacket *p, RxSource src)
 #ifdef PIO_UNIT_TESTING
     deferredLocalDropped++;
 #endif
+    return false;
 }
 
 /**

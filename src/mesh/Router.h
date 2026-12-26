@@ -104,7 +104,10 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      *
      * NOTE: This method will free the provided packet (even if we return an error code)
      */
-    ErrorCode sendLocal(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO);
+    // preserveChannel: p->channel is an explicit selection (undecodable/PKI answers on primary),
+    // so destination-channel inference must not replace it - notably primary index 0, which
+    // inference would otherwise rewrite to the destination's stored channel.
+    ErrorCode sendLocal(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO, bool preserveChannel = false);
 
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     bool cancelSending(NodeNum from, PacketId id);
@@ -250,10 +253,11 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /**
      * Send an ack or a nak packet back towards whoever sent idFrom
      */
-    void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
+    /** @return true if the ack/nak was allocated and accepted for sending (queued or delivered locally). */
+    bool sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr, bool preserveChannel = false);
 
-    /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id). */
+    /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id, err). */
     void nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err);
 
   private:
@@ -296,11 +300,14 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     OpaqueUplink opaqueUplinkSeen[opaqueUplinkCapacity] = {};
     uint8_t opaqueUplinkNext = 0;
 
-    /// (from, id) of the undecodable frames the gate answered, so that a later copy of one is not answered again.
-    /// The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop that copy.
+    /// (from, id, err) of the undecodable frames the gate answered, so that a later copy of one is not answered
+    /// again. The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop
+    /// that copy. The error is part of the key: a NO_CHANNEL answer must not suppress the PKI_UNKNOWN_PUBKEY
+    /// answer (the sender's key-recovery signal) for the same frame, or the other way round.
     struct UndecodableAnswer {
         NodeNum from;
         PacketId id;
+        meshtastic_Routing_Error err;
     };
     static constexpr uint8_t undecodableAnswerCapacity = 8;
     UndecodableAnswer undecodableAnswered[undecodableAnswerCapacity] = {};
@@ -314,7 +321,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * nRF52 task stack on a config save. Does not consume p; the caller's existing free path is
      * unchanged.
      */
-    void deliverLocal(meshtastic_MeshPacket *p, RxSource src);
+    /// @return false only when a nested deferral was dropped (copy alloc failed / queue full).
+    bool deliverLocal(meshtastic_MeshPacket *p, RxSource src);
 
     /// Depth of handleReceived() frames currently on the stack. >0 means a module is dispatching,
     /// so a locally-sent loopback packet must be deferred rather than handled synchronously.
@@ -419,9 +427,9 @@ bool isPkiFromUnknownKey(const meshtastic_MeshPacket *p);
 /** Such a frame that asked for an answer and whose sender we may answer: answered with PKI_UNKNOWN_PUBKEY. */
 bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p);
 
-/** The same frame from a sender whose key we do hold, asking for an answer: one side's key is stale. Answered with
- * NO_CHANNEL. */
-bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p);
+/** An undecodable encrypted unicast to us asking for an answer - a stale key, a channel we do not hold, or a
+ * channel frame that does not read. Answered with NO_CHANNEL. */
+bool wantsNoChannelAnswer(const meshtastic_MeshPacket *p);
 
 extern Router *router;
 
