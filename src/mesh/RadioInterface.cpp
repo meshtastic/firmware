@@ -877,7 +877,7 @@ uint32_t RadioInterface::getTxDelayMsec(meshtastic_MeshPacket *p)
     /*Routers always have 16 slots to reduce collision and to get priority.
     Clients have 16 slots to avoid collision or 30 if there is crowding.
     Back off is capped at 30 as that leads to cascading problems.
-    Slot times that allow 46 use 46 instead. (disabled until variable propagation is put in)
+    Slot times that allow 46 use 46 instead.
     Less then 5 second reboot timer for some devices on LongSlow
     */
     if (shouldRebroadcastEarlyLikeRouter(p)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
@@ -885,7 +885,7 @@ uint32_t RadioInterface::getTxDelayMsec(meshtastic_MeshPacket *p)
         float channelUtil = airTime->channelUtilizationPercent();
         uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
         // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : CWmax/3)) * slotTimeMsec;
+        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : ((5 > slotTimeMsec * (CWmax/3 + ROUTER_BRACKET + 2) && channelUtil > 40) ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
     }
 }
 
