@@ -1794,6 +1794,7 @@ void menuHandler::environmentTelemetrySourceMenu()
             return;
         }
 
+        const auto previousSource = EnvironmentTelemetryModule::getDisplaySource();
         if (selected == LocalSensor) {
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::LocalSensor);
         } else if (selected == Mesh) {
@@ -1802,6 +1803,13 @@ void menuHandler::environmentTelemetrySourceMenu()
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
         }
 
+        if (EnvironmentTelemetryModule::getDisplaySource() != previousSource) {
+            if (saveUIConfig()) {
+                EnvironmentTelemetryModule::refreshDisplaySource();
+            } else {
+                EnvironmentTelemetryModule::setDisplaySource(previousSource);
+            }
+        }
         screen->runNow();
     };
     screen->showOverlayBanner(bannerOptions);
@@ -3802,9 +3810,9 @@ void menuHandler::toggleNodeMuted(uint32_t nodeNum)
     nodeDB->saveToDisk();
 }
 
-void menuHandler::saveUIConfig()
+bool menuHandler::saveUIConfig()
 {
-    nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
+    return nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
 }
 
 } // namespace graphics
