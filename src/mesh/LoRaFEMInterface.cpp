@@ -404,7 +404,7 @@ bool LoRaFEMInterface::addLnaAutoSample(int16_t rssiLnaOn, int16_t rssiLnaOff)
     return windowDone;
 }
 
-int8_t LoRaFEMInterface::powerConversion(int8_t loraOutputPower)
+int LoRaFEMInterface::powerConversion(int loraOutputPower)
 {
 #if defined(RF_PA_DETECT_PIN)
     if (!high_power_pa) {
