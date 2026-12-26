@@ -1298,6 +1298,59 @@ static void test_earlyRelay_clientBaseDirectFavoriteClientBaseIsLate()
                                     meshtastic_Config_DeviceConfig_Role_CLIENT_BASE));
 }
 
+// Exercise the shared scheduler with the short slots and turnaround gap used by fast modems.
+// Fixed bounds catch a missed gap on one relay path without depending on the random seed.
+class FastTestRadio : public TestableRadioInterface
+{
+  public:
+    RadioTiming getRadioTiming() const override { return {1, 1000, minDelayMsec}; }
+    void applyModemConfig() override { configCalls++; }
+    uint32_t minDelayMsec = 10;
+    unsigned configCalls = 0;
+};
+
+// Unity can jump past local destructors on failure. Release registered observers and threads in tearDown.
+static FastTestRadio *fastRadio;
+static AirTime *idleAirTime;
+static AirTime *previousAirTime;
+
+static void test_radio_backend_timing_and_configuration()
+{
+    fastRadio = new FastTestRadio();
+    RadioInterface &radio = *fastRadio;
+    TEST_ASSERT_TRUE(radio.init());
+    TEST_ASSERT_TRUE(radio.reconfigure());
+    TEST_ASSERT_EQUAL_UINT32(2, fastRadio->configCalls);
+
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.rx_snr = -20;
+    previousAirTime = airTime;
+    airTime = idleAirTime = new AirTime();
+    const auto retry = radio.getRetransmissionMsec(&packet);
+    const auto initial = radio.getTxDelayMsec();
+    const auto legacyRetry = testRadio->getRetransmissionMsec(&packet);
+    fastRadio->minDelayMsec = 10000;
+    const auto slowRetry = radio.getRetransmissionMsec(&packet);
+    fastRadio->minDelayMsec = 10;
+
+    const auto role = config.device.role;
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    const auto early = radio.getTxDelayMsecWeighted(&packet);
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    const auto late = radio.getTxDelayMsecWeighted(&packet);
+    config.device.role = role;
+
+    // Zero fixture airtime, idle CW=3, 8 + 16 + 32 contention slots. Default SF9/BW125 gives 26 ms.
+    TEST_ASSERT_EQUAL_UINT32(4500 + 56 * 26, legacyRetry);
+    TEST_ASSERT_EQUAL_UINT32(24 * 26, testRadio->getTxDelayMsecWeightedWorst(-20));
+    TEST_ASSERT_EQUAL_UINT32(1056 + 2 * 10, retry);
+    TEST_ASSERT_EQUAL_UINT32(1056 + 2 * 10000, slowRetry);
+    TEST_ASSERT_TRUE(initial >= 10 && initial < 18);
+    TEST_ASSERT_TRUE(early >= 10 && early < 16);
+    TEST_ASSERT_TRUE(late >= 26 && late < 34);
+    TEST_ASSERT_EQUAL_UINT32(34, radio.getTxDelayMsecWeightedWorst(-20));
+}
+
 void setUp(void)
 {
     mockMeshService = new MockMeshService();
@@ -1311,6 +1364,13 @@ void setUp(void)
 }
 void tearDown(void)
 {
+    delete fastRadio;
+    fastRadio = nullptr;
+    if (idleAirTime) {
+        airTime = previousAirTime;
+        delete idleAirTime;
+        idleAirTime = nullptr;
+    }
     delete testRadio;
     testRadio = nullptr;
     service = nullptr;
@@ -1736,6 +1796,7 @@ void setup()
     initializeTestEnvironment();
 
     UNITY_BEGIN();
+    RUN_TEST(test_radio_backend_timing_and_configuration);
     RUN_TEST(test_lr20x0BandClassification);
     RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);
