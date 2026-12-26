@@ -1,0 +1,3 @@
+WisBlock:
+  Type: sensor
+  Hosts: [rak4631]

@@ -1,0 +1,27 @@
+# WisBlock core connector signals to ESP32-S3 GPIOs, from the RAK3312 schematic. IO7 (GPIO4) drives the
+# LoRa radio and SW1 (GPIO35) is taken by PSRAM. The radio holds the default SPI, so the connector SPI
+# (SCK 13, MISO 10, MOSI 11) is a separate HSPI bus the firmware sets up when a placed module uses it.
+Host:
+  Header: wisblock-core
+  Buses:
+    I2C1: Wire
+    SPI: WisBlockSPI
+    UART1: Serial1
+  BusSetup:
+    SPI:
+      WISBLOCK_SPI_PORT: HSPI
+      WISBLOCK_SPI_SCK: 13
+      WISBLOCK_SPI_MISO: 10
+      WISBLOCK_SPI_MOSI: 11
+  Pins:
+    LED1: 46
+    LED2: 45
+    AIN0: 1
+    AIN1: 2
+    SPI_CS: 12
+    IO1: 21
+    IO2: 14
+    IO3: 41
+    IO4: 42
+    IO5: 38
+    IO6: 39

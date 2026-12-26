@@ -1,5 +1,7 @@
 WisBlock:
   Type: sensor
+  Provides: [environment]
+  Libraries: [arduino-sht]
 
 I2C:
   I2CDevice: I2C

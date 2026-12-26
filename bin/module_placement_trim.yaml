@@ -1,0 +1,59 @@
+# Driver classes and libraries a Trim: yes placement may leave out (bin/module_placement.py).
+# Classes maps each WisBlock.Provides class to the MESHTASTIC_EXCLUDE_* flags that drop it.
+# Libraries lists sensor driver libraries guarded by __has_include, so lib_ignore removes the driver.
+Classes:
+  screen: [MESHTASTIC_EXCLUDE_SCREEN]
+  environment: [MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR]
+  air-quality: [MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR]
+  health: [MESHTASTIC_EXCLUDE_HEALTH_TELEMETRY]
+  power: [MESHTASTIC_EXCLUDE_POWER_TELEMETRY]
+  motion: [MESHTASTIC_EXCLUDE_ACCELEROMETER, MESHTASTIC_EXCLUDE_MAGNETOMETER]
+Libraries:
+  - Adafruit ADS1X15
+  - Adafruit AHTX0
+  - Adafruit BME280 Library
+  - Adafruit BME680 Library
+  - Adafruit BMP085 Library
+  - Adafruit BMP280 Library
+  - Adafruit BMP3XX Library
+  - Adafruit DPS310
+  - Adafruit DS248x
+  - Adafruit INA219
+  - Adafruit INA260 Library
+  - Adafruit LIS3DH
+  - Adafruit LPS2X
+  - Adafruit LSM6DS
+  - Adafruit LTR390 Library
+  - Adafruit MAX31865 library
+  - Adafruit MCP9808 Library
+  - Adafruit MLX90614 Library
+  - Adafruit MPU6050
+  - Adafruit PCT2075
+  - Adafruit SPA06_003
+  - Adafruit TSL2561
+  - Adafruit TSL2591 Library
+  - Adafruit VEML7700 Library
+  - BH1750_WE
+  - ClosedCube OPT3001
+  - DFRobot_BMM150
+  - DFRobot_LarkWeatherStation
+  - DFRobot_RTU
+  - DFRobot_RainfallSensor
+  - EmotiBit MLX90632
+  - GxEPD2
+  - Grove - Laser PM2.5 Sensor HM3301
+  - ICM42670P
+  - INA226
+  - INA3221
+  - QMC5883LCompass
+  - RAK12035_SoilMoisture
+  - RAKwireless RAK12034
+  - Sensirion I2C SCD30
+  - Sensirion I2C SCD4x
+  - Sensirion I2C SFA3x
+  - SparkFun 9DoF IMU Breakout - ICM 20948 - Arduino Library
+  - SparkFun AS3935 Lightning Detector Arduino Library
+  - SparkFun MAX3010x Pulse and Proximity Sensor Library
+  - SparkFun MMC5983MA Magnetometer Arduino Library
+  - SparkFun Qwiic Scale NAU7802 Arduino Library
+  - arduino-sht

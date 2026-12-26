@@ -1,7 +1,6 @@
 #ifndef ARCH_PORTDUINO_WASM
 
 #include "WisBlockConfig.h"
-#include "PeripheralConfig.h"
 #include "PortduinoGlue.h"
 #include <algorithm>
 #include <cctype>
@@ -23,6 +22,21 @@ std::vector<WisBlockFinding> findings;
 
 const std::set<std::string> kSlotMetaKeys = {"Type"};
 const std::set<std::string> kExclusivePathSignals = {"SPI_CS", "UART"};
+const std::map<std::string, std::set<std::string>> kSlotSignals = {
+    {"io", {"SPI_CS", "I2C", "UART", "AIN0", "AIN1", "IO1", "IO2", "IO3", "IO4", "IO5", "IO6", "IO7", "RESET"}},
+    {"sensor", {"SPI_CS", "I2C", "UART", "GPIO1", "GPIO2"}},
+    {"i2c", {"I2C"}},
+};
+
+bool isSlotSignal(const YAML::Node &slot, const std::string &s)
+{
+    if (kSlotMetaKeys.count(s))
+        return false;
+    if (slot[s])
+        return true;
+    const auto standard = kSlotSignals.find(slot["Type"].as<std::string>(""));
+    return standard != kSlotSignals.end() && standard->second.count(s);
+}
 
 void error(const std::string &message)
 {
@@ -95,8 +109,7 @@ bool checkName(const std::string &what, const std::string &name)
 bool mentionsSignal(const YAML::Node &node, const YAML::Node &slot)
 {
     if (node.IsScalar()) {
-        const std::string s = node.as<std::string>("");
-        return !kSlotMetaKeys.count(s) && slot[s];
+        return isSlotSignal(slot, node.as<std::string>(""));
     }
     if (node.IsSequence())
         for (const auto &item : node)
@@ -228,7 +241,7 @@ YAML::Node Resolver::substitute(const YAML::Node &node, const YAML::Node &slot, 
     drop = false;
     if (node.IsScalar()) {
         const std::string s = node.as<std::string>("");
-        if (kSlotMetaKeys.count(s) || !slot[s])
+        if (!isSlotSignal(slot, s))
             return YAML::Clone(node);
         const Signal resolved = resolve(slot, slotName, s);
         recordUse(s, resolved, owner + " " + slotName + "." + s);
@@ -305,6 +318,14 @@ void Resolver::mergeSection(const std::string &section, const YAML::Node &body, 
     }
 }
 
+bool listsSetting(const YAML::Node &module, const std::string &setting)
+{
+    for (const auto &listed : module["WisBlock"]["Settings"])
+        if (listed.as<std::string>("") == setting)
+            return true;
+    return false;
+}
+
 bool Resolver::overridesFit(const YAML::Node &module, const YAML::Node &slot, const std::map<std::string, YAML::Node> &overrides,
                             const std::string &where)
 {
@@ -330,8 +351,7 @@ bool Resolver::overridesFit(const YAML::Node &module, const YAML::Node &slot, co
             } else if (mentionsSignal(body[key], slot)) {
                 error(where + "." + section + "." + key + " is wired by the slot and cannot be set here");
                 fit = false;
-            } else if (const PeripheralKey *tunable = peripheralKey(section, key);
-                       !tunable || tunable->kind != PeripheralValue::Int) {
+            } else if (!listsSetting(module, section + "." + key)) {
                 error(where + "." + section + "." + key + " cannot be set in a placement");
                 fit = false;
             }
@@ -380,6 +400,40 @@ void Resolver::placeModule(const YAML::Node &carrierSlots, const std::string &sl
     }
     if (!overridesFit(module, slot, overrides, where))
         return;
+    const YAML::Node targets = module["WisBlock"]["Targets"];
+    if (targets) {
+        bool supported = false;
+        if (targets.IsSequence())
+            for (const auto &target : targets)
+                supported = supported || target.as<std::string>("") == "meshtasticd";
+        if (!supported) {
+            error(moduleName + " in " + slotName + ": " + moduleName + " is not supported in a meshtasticd build");
+            return;
+        }
+    }
+    const YAML::Node hosts = module["WisBlock"]["Hosts"];
+    if (hosts) {
+        bool listed = false;
+        if (hosts.IsSequence())
+            for (const auto &host : hosts)
+                listed = listed || host.as<std::string>("") == hostName;
+        if (!listed) {
+            error(moduleName + " in " + slotName + ": " + moduleName + " is not supported on host " + hostName);
+            return;
+        }
+    }
+    const YAML::Node reserves = module["WisBlock"]["Reserves"];
+    if (reserves && !reserves.IsSequence())
+        error(moduleName + ": WisBlock.Reserves must be a list");
+    for (const auto &reserved : reserves) {
+        const std::string signal = reserved.as<std::string>("");
+        if (!isSlotSignal(slot, signal)) {
+            error(moduleName + ": WisBlock.Reserves names " + signal + ", which is not a " + slotType + " slot signal");
+            continue;
+        }
+        if (slot[signal])
+            recordUse(signal, resolve(slot, slotName, signal), owner + " " + slotName + "." + signal);
+    }
 
     for (const auto &entry : module) {
         const std::string section = entry.first.as<std::string>("");

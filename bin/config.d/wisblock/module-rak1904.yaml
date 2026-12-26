@@ -1,5 +1,7 @@
 WisBlock:
   Type: sensor
+  Provides: [motion]
+  Libraries: [Adafruit LIS3DH]
 
 I2C:
   I2CDevice: I2C
