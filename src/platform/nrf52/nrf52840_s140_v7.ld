@@ -49,4 +49,17 @@ SECTIONS
   } > RAM
 } INSERT AFTER .data;
 
+/* RAM the startup code neither copies nor zeroes, so it survives a soft reset (telemetry sleep state) */
+SECTIONS
+{
+  .noinit (NOLOAD) :
+  {
+    . = ALIGN(4);
+    PROVIDE(__start_noinit = .);
+    KEEP(*(.noinit*))
+    . = ALIGN(4);
+    PROVIDE(__stop_noinit = .);
+  } > RAM
+} INSERT AFTER .bss;
+
 INCLUDE "nrf52_common.ld"

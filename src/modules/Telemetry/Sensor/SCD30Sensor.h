@@ -54,6 +54,7 @@ class SCD30Sensor : public TelemetrySensor, public CO2CalibrationSensor
     // Parameters
     uint16_t ascActive = 1;
     uint16_t measurementInterval = 2;
+    uint32_t measureStarted = 0;
 
   public:
     SCD30Sensor();
