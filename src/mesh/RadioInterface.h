@@ -241,7 +241,7 @@ class RadioInterface
     [[nodiscard]] uint32_t getRetransmissionMsec(const meshtastic_MeshPacket *p);
 
     /** The delay to use when we want to send something */
-    [[nodiscard]] uint32_t getTxDelayMsec(const meshtastic_MeshPacket *p);
+    [[nodiscard]] uint32_t getTxDelayMsec(meshtastic_MeshPacket *p);
 
     /** The CW to use when calculating SNR_based delays */
     [[nodiscard]] uint8_t getCWsize(float snr);
