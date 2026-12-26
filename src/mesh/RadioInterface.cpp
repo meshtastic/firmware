@@ -869,7 +869,7 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
 }
 
 /** The delay to use when we want to send something */
-uint32_t RadioInterface::getTxDelayMsec(const meshtastic_MeshPacket *p)
+uint32_t RadioInterface::getTxDelayMsec(meshtastic_MeshPacket *p)
 {
     /** We wait a random multiple of 'slotTimes' (see definition in header file) in order to avoid collisions.
     The pool to take a random multiple from is the contention window (CW), which size depends on the
