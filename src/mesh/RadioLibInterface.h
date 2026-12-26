@@ -3,6 +3,9 @@
 #include "MeshPacketQueue.h"
 #include "RadioInterface.h"
 #include "concurrency/NotifiedWorkerThread.h"
+#ifdef ARCH_ESP32
+#include "sleep.h" // loraWakeGuardBegin/End: attach/detach must not drop the armed light-sleep wake
+#endif
 
 #include <RadioLib.h>
 #include <sys/types.h>
@@ -236,7 +239,14 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     {
         if (!isrEverArmed)
             return;
+#ifdef ARCH_ESP32
+        // detachInterrupt() drops the pin's light-sleep wake enable; the guard re-arms it (#12100).
+        const bool wakeHeld = loraWakeGuardBegin();
+#endif
         clearRadioIsr();
+#ifdef ARCH_ESP32
+        loraWakeGuardEnd(wakeHeld);
+#endif
     }
 
     /**
@@ -246,7 +256,14 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     {
         // Latch before arming: the ISR can fire the moment the handler is installed.
         isrEverArmed = true;
+#ifdef ARCH_ESP32
+        // attachInterrupt() likewise replaces the wake level type with the edge type (#12100).
+        const bool wakeHeld = loraWakeGuardBegin();
+#endif
         setRadioIsr(callback);
+#ifdef ARCH_ESP32
+        loraWakeGuardEnd(wakeHeld);
+#endif
     }
 
     /**
