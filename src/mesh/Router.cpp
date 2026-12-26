@@ -335,11 +335,21 @@ void Router::useReceivedPayload(meshtastic_MeshPacket *relay) const
     if (relay->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP)
         return;
 #endif
-    fixPriority(relay); // Priority is derived from the decoded payload, which is about to be replaced
-    relay->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
-    relay->encrypted = frame->encrypted;
-    relay->channel = frame->channel; // The channel hash as received, not the local index decoding resolved
-    relay->pki_encrypted = frame->pki_encrypted;
+    // The channel hash as received, not the local index decoding resolved
+    useEncodedPayload(relay, frame->encrypted.bytes, frame->encrypted.size, frame->channel, frame->pki_encrypted);
+}
+
+void Router::useEncodedPayload(meshtastic_MeshPacket *p, const pb_byte_t *bytes, pb_size_t size, uint8_t channel,
+                               bool pkiEncrypted)
+{
+    if (size > sizeof(p->encrypted.bytes))
+        return;     // Stays decoded, so send() encodes it as before
+    fixPriority(p); // Priority is derived from the decoded payload, which is about to be replaced
+    p->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    memcpy(p->encrypted.bytes, bytes, size);
+    p->encrypted.size = size;
+    p->channel = channel;
+    p->pki_encrypted = pkiEncrypted;
 }
 
 /**
@@ -719,6 +729,11 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
         return meshtastic_Routing_Error_TOO_LARGE;
     }
 
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+    if (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag && isFromUs(p))
+        noteWireForm(p);
+#endif
+
     assert(iface); // This should have been detected already in sendLocal (or we just received a packet from outside)
     return iface->send(p);
 }
@@ -1023,7 +1038,7 @@ static void adminKeyFallbackRefund()
 }
 #endif
 
-DecodeState perhapsDecode(meshtastic_MeshPacket *p)
+DecodeState perhapsDecode(meshtastic_MeshPacket *p, bool authenticate)
 {
     concurrency::LockGuard g(cryptLock);
 
@@ -1199,8 +1214,10 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
         // Run before merging local-only bitfield state into the decoded Data.
         bool keyMismatch = false;
-        if (!checkXeddsaReceivePolicy(p, &keyMismatch))
+        if (authenticate && !checkXeddsaReceivePolicy(p, &keyMismatch))
             return keyMismatch ? DecodeState::DECODE_SIGNATURE_MISMATCH : DecodeState::DECODE_POLICY_REJECT;
+#else
+        (void)authenticate;
 #endif
 
         if (p->decoded.has_bitfield)
@@ -1980,12 +1997,11 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
     }
     if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY ||
         authVerdict == RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY) {
-        // A packet we originated but cannot decrypt (a PKI DM we sent, overheard being rebroadcast)
-        // is opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit
-        // ACK that marks a DM "Delivered to mesh" never fires. The ACK is header-only (from/id), so
-        // generate it here from the still-encrypted packet before opaque relay.
+        // A packet we originated but cannot decrypt (notably a PKI DM overheard being rebroadcast) is
+        // opaque to us and would otherwise skip shouldFilterReceived entirely, so the implicit ACK
+        // never fires. The recorded frame check needs no decode of the copy, so run it here first.
         if (isFromUs(p))
-            perhapsGenerateImplicitAckForOwnOverheard(p);
+            perhapsAckOurRelayedPacket(p);
         relayOpaquePacket(p);
         if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY)
             perhapsUplinkOpaquePki(p);

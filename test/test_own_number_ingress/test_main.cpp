@@ -195,7 +195,7 @@ void test_echo_of_our_own_packet_still_acks_implicitly(void)
     ours.hop_limit = 2;
     ours.want_ack = true;
     pipelineRouter->remember(&ours); // what NextHopRouter/FloodingRouter::send records
-    pipelineRouter->addPending(ours, UINT32_MAX);
+    pipelineRouter->addPending(ours, pendingDeadlineInFuture());
     TEST_ASSERT_EQUAL(1, pipelineRouter->pendingCount());
 
     runPipelineIngress(makeRelayedCopy(ours));
@@ -215,7 +215,7 @@ void test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone(void)
     meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
     ours.id = OUR_PKI_DM_ID;
     ours.want_ack = true;
-    pipelineRouter->addPending(ours, UINT32_MAX);
+    pipelineRouter->addPending(ours, pendingDeadlineInFuture());
 
     // As overheard: still ciphertext, on a channel hash we hold no key for, one hop spent.
     meshtastic_MeshPacket overheard = meshtastic_MeshPacket_init_zero;
