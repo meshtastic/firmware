@@ -172,20 +172,20 @@ void GeoCoord::latLongToUTM(const double lat, const double lon, UTM &utm)
     // here can be far outside real geographic bounds. Clamp the derived UTM zone (valid 1..60) and the
     // latitude-band index so the lookups below cannot read out of bounds (GeoCoord.cpp:128 stack over/
     // under-read on e.g. latitude_i = INT32_MAX/INT32_MIN).
-    utm.zone = std::min(std::max(int((lon + 180) / 6 + 1), 1), 60);
+    double lonTemp = (lon + 180) - int((lon + 180) / 360) * 360 - 180; // Make sure the longitude is between -180.00 .. 179.9
+    utm.zone = std::min(std::max(int((lonTemp + 180) / 6 + 1), 1), 60);
     int bandIdx = std::min(std::max(int(lat / 8 + 10), 0), int(latBands.length()) - 1);
     utm.band = latBands[bandIdx];
-    double a = 6378137;                                                // WGS84 - equatorial radius
-    double k0 = 0.9996;                                                // UTM point scale on the central meridian
-    double eccSquared = 0.00669438;                                    // eccentricity squared
-    double lonTemp = (lon + 180) - int((lon + 180) / 360) * 360 - 180; // Make sure the longitude is between -180.00 .. 179.9
+    double a = 6378137;             // WGS84 - equatorial radius
+    double k0 = 0.9996;             // UTM point scale on the central meridian
+    double eccSquared = 0.00669438; // eccentricity squared
     double latRad = toRadians(lat);
     double lonRad = toRadians(lonTemp);
 
     // Special Zones for Norway and Svalbard
     if (lat >= 56.0 && lat < 64.0 && lonTemp >= 3.0 && lonTemp < 12.0) // Norway
         utm.zone = 32;
-    if (lat >= 72.0 && lat < 84.0) { // Svalbard
+    if (lat >= 72.0 && lat <= 84.0) { // Svalbard
         if (lonTemp >= 0.0 && lonTemp < 9.0)
             utm.zone = 31;
         else if (lonTemp >= 9.0 && lonTemp < 21.0)
