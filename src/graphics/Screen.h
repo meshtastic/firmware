@@ -781,9 +781,18 @@ class Screen : public concurrency::OSThread
     };
     IdleScreenSelection<IdleFrame> idleSelection;
     bool idle = false;
+#if BASEUI_HAS_IDLE_SCREEN
+    OverlayCallback *idleSavedOverlays = nullptr;
+    uint8_t idleSavedOverlayCount = 0;
+    bool idleOverlaysSaved = false;
+    std::vector<OverlayCallback> idleVisibleOverlays;
+#endif
     IdleFrame getIdleFrame(size_t index) const;
     void updateIdleSelection();
     void handleIdle();
+    void updateIdleOverlays();
+    void refreshIdleFrame();
+    void updateUiFrame();
     void updateLastScreenTransition();
     bool hasBrightness() const;
     void setDisplayBrightness(uint8_t level);

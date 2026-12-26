@@ -40,14 +40,52 @@ void Screen::updateIdleSelection()
                          frameCount, [this](size_t index) { return getIdleFrame(index); });
 }
 
+void Screen::refreshIdleFrame()
+{
+    setFastFramerate();
+    updateUiFrame();
+}
+
+void Screen::updateIdleOverlays()
+{
+#if BASEUI_HAS_IDLE_SCREEN
+    if (!ui)
+        return;
+    const auto current = ui->getOverlays();
+    if (idle) {
+        if (!idleOverlaysSaved || current != idleVisibleOverlays.data()) {
+            idleSavedOverlays = current;
+            idleSavedOverlayCount = ui->getOverlayCount();
+            idleOverlaysSaved = true;
+        }
+        idleVisibleOverlays.clear();
+        idleVisibleOverlays.reserve(idleSavedOverlayCount);
+        for (uint8_t i = 0; i < idleSavedOverlayCount; ++i) {
+            if (idleSavedOverlays[i] != UIRenderer::drawNavigationBar)
+                idleVisibleOverlays.push_back(idleSavedOverlays[i]);
+        }
+        ui->setOverlays(idleVisibleOverlays.data(), idleVisibleOverlays.size());
+    } else if (idleOverlaysSaved) {
+        // A newer registration takes precedence over the saved list.
+        if (current == idleVisibleOverlays.data())
+            ui->setOverlays(idleSavedOverlays, idleSavedOverlayCount);
+        idleOverlaysSaved = false;
+    }
+#endif
+}
+
 bool Screen::setIdle(bool idle)
 {
     if (!idle) {
         if (this->idle) {
             this->idle = false;
             updateLastScreenTransition();
+            updateIdleOverlays();
+            if (showingNormalScreen) {
+                UIRenderer::notifyScreenWoke();
+                refreshIdleFrame();
+            }
             setDisplayBrightness(brightness);
-            UIRenderer::notifyScreenWoke();
         }
         return false;
     }
@@ -76,14 +114,17 @@ void Screen::handleIdle()
     }
     if (!screenOn)
         handleSetOn(true);
-    if (!idle)
-        setDisplayBrightness(std::min<uint8_t>(brightness, 16));
+    const bool enteringIdle = !idle;
 
     if (ui->getUiState()->currentFrame != idleSelection.getPosition()) {
         ui->switchToFrame(idleSelection.getPosition());
         setFastFramerate();
     }
     idle = true;
+    if (enteringIdle) {
+        refreshIdleFrame();
+        setDisplayBrightness(std::min<uint8_t>(brightness, 16));
+    }
 }
 
 void Screen::showIdleScreenMenu()

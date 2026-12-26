@@ -3,6 +3,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "Power.h"
+#include "Screen.h"
 #include "draw/NodeListRenderer.h"
 #include "gps/RTC.h"
 #include "graphics/ScreenFonts.h"
@@ -104,6 +105,11 @@ void drawRoundedHighlight(OLEDDisplay *display, int16_t x, int16_t y, int16_t w,
 void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const char *titleStr, bool force_no_invert, bool show_date,
                       bool transparent_background, bool use_title_color_override, uint16_t title_color_override)
 {
+    if (screen && screen->isIdle()) {
+        force_no_invert = true;
+        transparent_background = true;
+    }
+
     constexpr int HEADER_OFFSET_Y = 1 + BASEUI_HEADER_MARGIN;
     y += HEADER_OFFSET_Y;
 
