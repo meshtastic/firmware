@@ -674,9 +674,10 @@ void TransparentRadio::scheduleTx()
     uint32_t delay;
     if (p->tx_after)
         delay = Throttle::deadlinePassedAt(now, p->tx_after) ? 0 : p->tx_after - now;
-    else if (p->rx_snr == 0 && p->rx_rssi == 0) // generated here
-        delay = getTxDelayMsec();
-    else // a relay: SNR-weighted, so the best-placed relayer goes first and the rest can cancel
+    else if (p->rx_snr == 0 && p->rx_rssi == 0) { // generated here
+        meshtastic_MeshPacket *p = txQueue.getFront();  //Gets p for getTxDelayMsec
+        delay = getTxDelayMsec(p);
+    } else // a relay: SNR-weighted, so the best-placed relayer goes first and the rest can cancel
         delay = getTxDelayMsecWeighted(p);
     const uint32_t busy = (txBusySet && !Throttle::deadlinePassedAt(now, txBusyUntilMs)) ? txBusyUntilMs - now : 0;
     // An explicit tx_after is a deadline of its own, so it overlaps the busy time rather than following it.
