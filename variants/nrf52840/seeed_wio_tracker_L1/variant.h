@@ -187,4 +187,8 @@ extern "C" {
 }
 #endif
 
+#ifdef SEEED_WIO_TRACKER_L1_SENSE
+#include "sense.h"
+#endif
+
 #endif //  _SEEED_TRACKER_L1_H_
