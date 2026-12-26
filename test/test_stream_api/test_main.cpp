@@ -960,7 +960,7 @@ void test_server_api_short_write_retains_tail_and_keeps_link()
 
 // APIServerPort::runOnce (src/mesh/api/ServerAPI.cpp) used to close the client being served as soon as anything
 // connected, so a port scan or a health check dropped the phone. Regression guarded: a connection that sends
-// nothing displaces nobody, and gives up its place in the queue after 5 s rather than holding it.
+// nothing displaces nobody, and is closed after 5 s.
 void test_api_server_silent_connection_is_closed_without_dropping_client()
 {
     ScopedMeshService scopedService;
@@ -1032,6 +1032,25 @@ void test_api_server_client_opening_replaces_served_client()
     TEST_ASSERT_TRUE(app.open);
 }
 
+// Only one accepted connection waits at a time. Regression guarded: a silent one holding that place, which kept a
+// client that had already spoken waiting until the silent one timed out.
+void test_api_server_client_is_not_held_up_by_silent_connection()
+{
+    ScopedMeshService scopedService;
+    Time::setTestMillis(1000);
+    ScriptedConnection stale({0x94});
+    ScriptedConnection silent;
+    ScriptedConnection phone({0x94});
+    APIServerPortShim server;
+
+    server.connect(stale);
+    server.connect(silent);
+    server.connect(phone);
+    TEST_ASSERT_FALSE(silent.open);
+    TEST_ASSERT_FALSE(stale.open);
+    TEST_ASSERT_TRUE(phone.open);
+}
+
 /// Unity per-test setup; fixtures are local to each test.
 void setUp(void) {}
 /// Unity per-test teardown; restores state that a failed assert's longjmp would leak.
@@ -1064,6 +1083,7 @@ void setup()
     RUN_TEST(test_api_server_silent_connection_is_closed_without_dropping_client);
     RUN_TEST(test_api_server_closes_other_protocols_unread);
     RUN_TEST(test_api_server_client_opening_replaces_served_client);
+    RUN_TEST(test_api_server_client_is_not_held_up_by_silent_connection);
     RUN_TEST(test_lockdown_admin_gate_ignores_wire_from);
     RUN_TEST(test_lockdown_admin_gate_rejects_undecodable_admin);
     RUN_TEST(test_want_config_includes_status_message_module_config);

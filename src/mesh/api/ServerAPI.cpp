@@ -159,7 +159,8 @@ template <class T, class U> int32_t APIServerPort<T, U>::runOnce()
         openAPI.reset();
     }
 
-    if (!hasPending) {
+    // A waiting connection that has said nothing yields to a newer one, so it cannot hold up a client.
+    if (!hasPending || pending.available() <= 0) {
 #ifdef ARCH_ESP32
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
         auto client = U::accept();
@@ -172,6 +173,7 @@ template <class T, class U> int32_t APIServerPort<T, U>::runOnce()
         auto client = U::available();
 #endif
         if (client) {
+            dropPending();
             pending = client;
             hasPending = true;
             pendingSinceMs = Time::getMillis();
