@@ -18,6 +18,9 @@ inline bool isCoordinatePortnum(meshtastic_PortNum portnum)
 }
 
 bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p);
+
+// A waypoint the user marked local-only: stored on this device, never put on the air.
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p);
 /// Retarget a locally-originated coordinate packet that would be blocked on the event channel onto the
 /// position channel (see findPositionChannel). Returns true if p->channel was changed; false when the
 /// packet is not a blocked event coordinate packet or no channel carries positions.

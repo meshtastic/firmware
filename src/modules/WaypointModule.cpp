@@ -177,7 +177,8 @@ ProcessMessage WaypointModule::handleReceived(const meshtastic_MeshPacket &mp)
     return ProcessMessage::CONTINUE;
 #else
     StoredWaypoint stored;
-    if (!waypointStore.addFromPacket(mp, isFromUs(&mp), &stored))
+    // Ignored leaves `stored` as it was, so anything but Applied must not reach the banner below.
+    if (waypointStore.addFromPacket(mp, isFromUs(&mp), &stored) != WaypointIngest::Applied)
         return ProcessMessage::CONTINUE;
 
     powerFSM.trigger(EVENT_RECEIVED_MSG);

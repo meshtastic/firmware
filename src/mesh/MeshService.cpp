@@ -298,7 +298,9 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
             handleTransparentToRadio(p);
             return;
         }
-        if (!isToUs(&p)) {
+        // A local-only waypoint is for this node whatever it is addressed to, and sendLocal() redirects it here, so it
+        // belongs with the admin case rather than with the frames transparent mode refuses.
+        if (!isToUs(&p) && !isLocalOnlyWaypoint(&p)) {
             (void)sendQueueStatusToPhone(router->getQueueStatus(), ERRNO_DISABLED, p.id);
             return;
         }
@@ -431,6 +433,9 @@ ErrorCode MeshService::sendToMesh(meshtastic_MeshPacket *p, RxSource src, bool c
     const bool localDelivery = isToUs(p);
     if (src == RX_SRC_LOCAL && localDelivery)
         ccToPhone = true;
+    // sendLocal() redirects a local-only waypoint from us to ourselves, so SHOULD_RELEASE below means it was stored,
+    // not refused. Decided here rather than from p->to afterwards: the router may have freed the packet by then.
+    const bool deliveredLocally = localDelivery || (isFromUs(p) && isLocalOnlyWaypoint(p));
 
     // Note: We might return !OK if our fifo was full, at that point the only option we have is to drop it
     ErrorCode res = router->sendLocal(p, src);
@@ -441,7 +446,8 @@ ErrorCode MeshService::sendToMesh(meshtastic_MeshPacket *p, RxSource src, bool c
     if (!config.lora.transparent_mode || src == RX_SRC_USER) {
         meshtastic_QueueStatus qs = router->getQueueStatus();
         // SHOULD_RELEASE means "caller frees", not a send failure, so don't report it as one.
-        ErrorCode r = sendQueueStatusToPhone(qs, (res == ERRNO_SHOULD_RELEASE && localDelivery) ? ERRNO_OK : res, mesh_packet_id);
+        ErrorCode r =
+            sendQueueStatusToPhone(qs, (res == ERRNO_SHOULD_RELEASE && deliveredLocally) ? ERRNO_OK : res, mesh_packet_id);
         if (r != ERRNO_OK) {
             LOG_DEBUG("Can't send status to phone");
         }

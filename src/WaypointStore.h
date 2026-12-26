@@ -36,10 +36,14 @@ struct StoredWaypoint {
     }
 };
 
+// What a packet did to the store. Ignored means it was handled and deliberately changed nothing, so the caller must not
+// announce it: *stored is left untouched on that path.
+enum class WaypointIngest { Malformed, Ignored, Applied };
+
 class WaypointStore : public Observable<const WaypointStore *>
 {
   public:
-    bool addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored = nullptr);
+    WaypointIngest addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored = nullptr);
     bool purgeExpired(uint32_t now = 0);
     bool removeWaypoint(uint32_t id);
     bool setNotificationPreference(uint32_t id, WaypointNotificationPreference preference, bool enabled);
@@ -59,7 +63,7 @@ class WaypointStore : public Observable<const WaypointStore *>
     static void clearWireNotificationPreferences(meshtastic_Waypoint &wp);
 
   private:
-    void addStoredWaypoint(const StoredWaypoint &entry);
+    bool addStoredWaypoint(const StoredWaypoint &entry, bool locallyAuthored);
     bool removeWaypointById(uint32_t id);
     void notifyChanged();
 
