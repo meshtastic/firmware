@@ -832,28 +832,25 @@ static void test_batch_autofitReadInterval()
     TEST_ASSERT_EQUAL_UINT32(1800000U, telemetryAutofitReadMs(1800000U, 1800000U, 1));
 }
 
-// After a reboot, readings without a time can't be placed: dropped for every consumer
-static void test_store_dropTimelessMarksOnlyReadingsWithoutTime()
+// After a reboot, only the readings that no later one dates are dropped, for every consumer
+static void test_store_dropTimelessKeepsDatableReadings()
 {
     RamTelemetryStore<meshtastic_AirQualityMetrics> store(4);
-    store.push(aq(10), 1000U);
+    store.push(aq(10), 0U);
     store.push(aq(20), 0U, 60U);
-    store.push(aq(30), 0U, 60U);
-    store.push(aq(40), 1180U);
-    store.markPublished(2, TELEMETRY_PUBLISHED_MESH);
+    store.push(aq(30), 0U); // a reboot before this one: its gap is unknown
+    store.push(aq(40), 1180U, 60U);
+    store.markPublished(0, TELEMETRY_PUBLISHED_MESH);
 
-    // Only the timeless reading the mesh had not had counts; both end up taken by every consumer
+    // Only the dropped reading the mesh had not had counts
     TEST_ASSERT_EQUAL_UINT16(1, dropTimelessTelemetryReadings(store));
     const uint8_t all = TELEMETRY_PUBLISHED_MESH | TELEMETRY_PUBLISHED_PHONE | TELEMETRY_PUBLISHED_MQTT;
-    TelemetryReading<meshtastic_AirQualityMetrics> r;
-    TEST_ASSERT_TRUE(store.at(0, r));
-    TEST_ASSERT_EQUAL_UINT8(0, r.publishedMask);
-    TEST_ASSERT_TRUE(store.at(1, r));
-    TEST_ASSERT_EQUAL_UINT8(all, r.publishedMask);
-    TEST_ASSERT_TRUE(store.at(2, r));
-    TEST_ASSERT_EQUAL_UINT8(all, r.publishedMask);
-    TEST_ASSERT_TRUE(store.at(3, r));
-    TEST_ASSERT_EQUAL_UINT8(0, r.publishedMask);
+    const uint8_t expected[] = {all, all, 0, 0};
+    for (uint16_t i = 0; i < 4; i++) {
+        TelemetryReading<meshtastic_AirQualityMetrics> r;
+        TEST_ASSERT_TRUE(store.at(i, r));
+        TEST_ASSERT_EQUAL_UINT8(expected[i], r.publishedMask);
+    }
     TEST_ASSERT_EQUAL_UINT16(0, dropTimelessTelemetryReadings(store));
 }
 
@@ -1022,7 +1019,7 @@ void setup()
     RUN_TEST(test_batch_recordBytesMatchEncoding);
     RUN_TEST(test_batch_autofitReadInterval);
     RUN_TEST(test_store_copyKeepsReadingsAndMasks);
-    RUN_TEST(test_store_dropTimelessMarksOnlyReadingsWithoutTime);
+    RUN_TEST(test_store_dropTimelessKeepsDatableReadings);
     RUN_TEST(test_sleep_budgetIsEarliestModuleMinusBootMargin);
     RUN_TEST(test_sleep_busyModuleKeepsNodeAwake);
     RUN_TEST(test_sleep_imminentWorkGivesNoBudget);
