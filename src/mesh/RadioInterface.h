@@ -116,8 +116,11 @@ class RadioInterface
     uint32_t preambleTimeMsec = 165;                              // calculated on startup, this is the default for LongFast
     static constexpr uint32_t PROCESSING_TIME_MSEC =
         4500;                           // time to construct, process and construct a packet again (empirically determined)
-    static constexpr uint8_t CWmin = 3; // minimum CWsize
-    static constexpr uint8_t CWmax = 8; // maximum CWsize
+    static constexpr uint8_t CWmin = 0; // minimum CWsize
+    static constexpr uint8_t CWmax = 90; // maximum CWsize
+    static constexpr uint8_t ROUTER_BRACKET = 16;  //Defines the number of time slots in router bracket.
+    static constexpr uint8_t REBROADCAST_BRACKET = 40;  //Defines the number of time slots in rebroadcast bracket.
+    static constexpr uint32_t SHORT_REBOOT_TIME = 5000;  //Defines the short reboot time some devices reboot after (5s).
 
     meshtastic_MeshPacket *sendingPacket = NULL; // The packet we are currently sending
     uint32_t lastTxStart = 0L;
@@ -238,7 +241,7 @@ class RadioInterface
     [[nodiscard]] uint32_t getRetransmissionMsec(const meshtastic_MeshPacket *p);
 
     /** The delay to use when we want to send something */
-    [[nodiscard]] uint32_t getTxDelayMsec();
+    [[nodiscard]] uint32_t getTxDelayMsec(meshtastic_MeshPacket *p);
 
     /** The CW to use when calculating SNR_based delays */
     [[nodiscard]] uint8_t getCWsize(float snr);
