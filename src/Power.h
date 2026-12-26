@@ -39,6 +39,26 @@ static constexpr uint8_t LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN = LOW_VOLTAGE_SHUT
 /// Advance the low-battery shutdown counter by one reading; true once the device should deep sleep.
 bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uint16_t battMv, uint16_t cutoffMv);
 
+/// Post-TX battery rail recovery window (ms) before reading voltage again.
+#ifndef BATTERY_TX_SETTLE_MS
+#define BATTERY_TX_SETTLE_MS 1000
+#endif
+
+/// Retry delay (ms) for Power::runOnce() while a radio TX is still active.
+#ifndef POWER_TX_DEFER_RETRY_MS
+#define POWER_TX_DEFER_RETRY_MS 500
+#endif
+
+/// Upper bound (ms) on consecutive TX battery-read deferrals so continuous TX cannot starve readings.
+#ifndef POWER_TX_MAX_DEFER_MS
+#define POWER_TX_MAX_DEFER_MS (60 * 1000)
+#endif
+
+/// Returns 0 when the radio is idle long enough after TX for a clean battery read, or the retry delay (ms).
+uint32_t batteryReadDeferralMs(bool isTxActive, bool hasCompletedTx, uint32_t lastTxEndMs, bool &isDeferring,
+                               uint32_t &deferredSinceMs, uint32_t settleMs = BATTERY_TX_SETTLE_MS,
+                               uint32_t txRetryMs = POWER_TX_DEFER_RETRY_MS, uint32_t maxDeferMs = POWER_TX_MAX_DEFER_MS);
+
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/Sensor/nullSensor.h"
 #if __has_include(<Adafruit_INA219.h>)
@@ -152,6 +172,8 @@ class Power : public concurrency::OSThread
     // Periodic free-heap logging: time of the last line emitted, and the reading it carried
     uint32_t lastHeapLogTime = 0;
     uint32_t lastHeapLogFree = 0;
+    bool txDeferring = false;
+    uint32_t txDeferredSinceMs = 0;
 
 #ifdef ARCH_ESP32
     // Get notified when lightsleep begins and ends

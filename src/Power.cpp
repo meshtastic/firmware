@@ -18,6 +18,7 @@
 #include "MessageStore.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
+#include "RadioLibInterface.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "WaypointStore.h"
@@ -1179,6 +1180,40 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
     return counter > LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN;
 }
 
+uint32_t batteryReadDeferralMs(bool isTxActive, bool hasCompletedTx, uint32_t lastTxEndMs, bool &isDeferring,
+                               uint32_t &deferredSinceMs, uint32_t settleMs, uint32_t txRetryMs, uint32_t maxDeferMs)
+{
+    uint32_t waitMs = 0;
+    if (isTxActive) {
+        waitMs = txRetryMs;
+    } else if (hasCompletedTx && settleMs > 0) {
+        waitMs = Throttle::remainingMs(lastTxEndMs, settleMs);
+    }
+
+    if (waitMs == 0) {
+        isDeferring = false;
+        return 0;
+    }
+
+    if (!isDeferring) {
+        isDeferring = true;
+        // unset-sentinel-ok: isDeferring is the armed flag, so 0 is a legal stamp
+        deferredSinceMs = Time::getMillis();
+        return (maxDeferMs > 0 && waitMs > maxDeferMs) ? maxDeferMs : waitMs;
+    }
+
+    if (maxDeferMs > 0) {
+        const uint32_t budgetLeft = Throttle::remainingMs(deferredSinceMs, maxDeferMs);
+        if (budgetLeft == 0) {
+            isDeferring = false;
+            return 0;
+        }
+        if (budgetLeft < waitMs)
+            waitMs = budgetLeft;
+    }
+    return waitMs;
+}
+
 /// Reads power status to powerStatus singleton.
 //
 // TODO(girts): move this and other axp stuff to power.h/power.cpp.
@@ -1372,7 +1407,21 @@ void Power::logHeapUsage()
 
 int32_t Power::runOnce()
 {
-    readPowerStatus();
+    // Skip sampling under PA load (or while rails rebound) so TX voltage sag cannot look like a flat battery.
+    const bool wasDeferring = txDeferring;
+    uint32_t deferMs = 0;
+    if (RadioLibInterface::instance) {
+        deferMs = batteryReadDeferralMs(RadioLibInterface::instance->isSending(), RadioLibInterface::instance->hasCompletedTx(),
+                                        RadioLibInterface::instance->getLastTxEndMs(), txDeferring, txDeferredSinceMs);
+    } else {
+        txDeferring = false;
+    }
+
+    if (deferMs == 0) {
+        readPowerStatus();
+    } else if (!wasDeferring) {
+        LOG_DEBUG("Power: defer battery read %ums (radio TX/settle)", deferMs);
+    }
     logHeapUsage();
     lipoChargerRetry();
 
@@ -1423,6 +1472,9 @@ int32_t Power::runOnce()
         PMU->clearIrqStatus();
     }
 #endif
+    if (deferMs > 0)
+        return (int32_t)deferMs;
+
     // Only read once every 20 seconds once the power status for the app has been
     // initialized
     return (statusHandler && statusHandler->isInitialized()) ? (1000 * 20) : RUN_SAME;
