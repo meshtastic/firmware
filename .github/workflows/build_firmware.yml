@@ -189,6 +189,16 @@ jobs:
             echo "app_partition=$app_partition"
           } >> "$GITHUB_OUTPUT"
 
+      # Python for MemBrowse, on PATH with LD_LIBRARY_PATH. The toolcache build looks for libpython
+      # under /opt/hostedtoolcache, and self-hosted runners keep the toolcache elsewhere. The action
+      # sets up its own Python without LD_LIBRARY_PATH whenever the runner already has one.
+      - name: MemBrowse - set up Python
+        if: steps.membrowse-files.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
       - name: MemBrowse - analyze
         if: steps.membrowse-files.outcome == 'success'
         continue-on-error: true
