@@ -151,6 +151,8 @@ class StreamAPITestShim : public StreamAPI
 class MockTcpClient : public Stream
 {
   public:
+    /// An unconnected client, as a server with nobody waiting returns.
+    MockTcpClient() : backing(nullptr), linkUp(nullptr) {}
     /// Bind the mock to shared scripted output and link state.
     MockTcpClient(ScriptedStream *backing, bool *linkUp) : backing(backing), linkUp(linkUp) {}
 
@@ -170,9 +172,14 @@ class MockTcpClient : public Stream
     void flush() override { backing->flush(); }
 
     /// Report the shared link state ServerAPI gates writes on.
-    bool connected() const { return *linkUp; }
+    bool connected() const { return linkUp && *linkUp; }
     /// Drop the shared link, as a real client.stop() would.
-    void stop() { *linkUp = false; }
+    void stop()
+    {
+        if (linkUp)
+            *linkUp = false;
+    }
+    explicit operator bool() const { return connected(); }
 
   private:
     ScriptedStream *backing;
@@ -189,6 +196,61 @@ class ServerAPIShim : public ServerAPI<MockTcpClient>
     using ServerAPI<MockTcpClient>::finishPendingFrame;
     using ServerAPI<MockTcpClient>::hasRetainedFrame;
     using ServerAPI<MockTcpClient>::writeFrame;
+};
+
+/// One end of a TCP connection: scripted input, and whether the server still has it open.
+class ScriptedConnection : public ScriptedStream
+{
+  public:
+    explicit ScriptedConnection(std::deque<uint8_t> bytes = {}) : input(std::move(bytes)) {}
+
+    int available() override { return (int)input.size(); }
+    int peek() override { return input.empty() ? -1 : input.front(); }
+    int read() override
+    {
+        int c = peek();
+        if (c >= 0)
+            input.pop_front();
+        return c;
+    }
+
+    MockTcpClient client() { return MockTcpClient(this, &open); }
+
+    std::deque<uint8_t> input;
+    bool open = true;
+};
+
+/// Listening socket that hands out queued connections, one per poll.
+class MockTcpServer
+{
+  public:
+    explicit MockTcpServer(int) {}
+    void begin() {}
+    MockTcpClient available()
+    {
+        if (waiting.empty())
+            return MockTcpClient();
+        MockTcpClient next = waiting.front();
+        waiting.pop_front();
+        return next;
+    }
+
+    std::deque<MockTcpClient> waiting;
+};
+
+/// Exposes the accept loop so each poll can be driven directly.
+class APIServerPortShim : public APIServerPort<ServerAPIShim, MockTcpServer>
+{
+  public:
+    APIServerPortShim() : APIServerPort<ServerAPIShim, MockTcpServer>(4403) {}
+
+    void connect(ScriptedConnection &connection)
+    {
+        waiting.push_back(connection.client());
+        runOnce();
+    }
+
+    using APIServerPort<ServerAPIShim, MockTcpServer>::runOnce;
 };
 
 /// Minimal PhoneAPI transport for config-stream tests.
@@ -896,11 +958,86 @@ void test_server_api_short_write_retains_tail_and_keeps_link()
     TEST_ASSERT_EQUAL_UINT64_ARRAY(expectedRequests.data(), stream.requestedLengths.data(), expectedRequests.size());
 }
 
+// APIServerPort::runOnce (src/mesh/api/ServerAPI.cpp) used to close the client being served as soon as anything
+// connected, so a port scan or a health check dropped the phone. Regression guarded: a connection that sends
+// nothing displaces nobody, and gives up its place in the queue after 5 s rather than holding it.
+void test_api_server_silent_connection_is_closed_without_dropping_client()
+{
+    ScopedMeshService scopedService;
+    Time::setTestMillis(1000);
+    ScriptedConnection phone({0x94});
+    ScriptedConnection silent;
+    APIServerPortShim server;
+
+    server.connect(phone);
+    server.connect(silent);
+    Time::advanceTestMillis(4999);
+    server.runOnce();
+    TEST_ASSERT_TRUE(silent.open);
+
+    Time::advanceTestMillis(1);
+    server.runOnce();
+    TEST_ASSERT_FALSE(silent.open);
+    TEST_ASSERT_TRUE(phone.open);
+}
+
+// Only a connection that opens as a client does is served by APIServerPort::runOnce. Regression guarded: one that
+// opens any other way is closed with none of it read, whether or not a client is being served.
+void test_api_server_closes_other_protocols_unread()
+{
+    ScopedMeshService scopedService;
+    ScriptedConnection first({'G', 'E', 'T', ' '});
+    ScriptedConnection phone({0x94});
+    ScriptedConnection second({'G', 'E', 'T', ' '});
+    APIServerPortShim server;
+
+    server.connect(first);
+    TEST_ASSERT_FALSE(first.open);
+    TEST_ASSERT_EQUAL_UINT(4, first.input.size());
+
+    server.connect(phone);
+    server.connect(second);
+    TEST_ASSERT_FALSE(second.open);
+    TEST_ASSERT_EQUAL_UINT(4, second.input.size());
+    TEST_ASSERT_TRUE(phone.open);
+}
+
+// The other half of the contract: a reconnecting client must still take over from its own stale connection. Clients
+// open with a frame (0x94) or, in meshtastic-python, a run of 0xC3. Regression guarded: refusing either opening,
+// waiting for the old link to die, closing the new socket at the handover, or eating its first byte.
+void test_api_server_client_opening_replaces_served_client()
+{
+    ScopedMeshService scopedService;
+    Time::setTestMillis(1000);
+    ScriptedConnection stale({0x94});
+    ScriptedConnection python({0xc3, 0xc3});
+    ScriptedConnection app; // connects first, speaks a moment later
+    APIServerPortShim server;
+
+    server.connect(stale);
+    server.connect(python);
+    TEST_ASSERT_FALSE(stale.open);
+    TEST_ASSERT_TRUE(python.open);
+    TEST_ASSERT_EQUAL_UINT(2, python.input.size());
+
+    server.connect(app);
+    TEST_ASSERT_TRUE(python.open);
+    app.input = {0x94, 0xc3};
+    server.runOnce();
+    TEST_ASSERT_FALSE(python.open);
+    TEST_ASSERT_EQUAL_UINT(2, app.input.size());
+
+    Time::advanceTestMillis(5000);
+    server.runOnce();
+    TEST_ASSERT_TRUE(app.open);
+}
+
 /// Unity per-test setup; fixtures are local to each test.
 void setUp(void) {}
 /// Unity per-test teardown; restores state that a failed assert's longjmp would leak.
 void tearDown(void)
 {
+    Time::useRealClock();
     if (scratchNodeDB) {
         nodeDB = savedNodeDB;
         delete scratchNodeDB;
@@ -924,6 +1061,9 @@ void setup()
     RUN_TEST(test_stream_api_gates_logs_and_marks_them_best_effort);
     RUN_TEST(test_stream_api_encodes_log_with_invalid_utf8);
     RUN_TEST(test_server_api_short_write_retains_tail_and_keeps_link);
+    RUN_TEST(test_api_server_silent_connection_is_closed_without_dropping_client);
+    RUN_TEST(test_api_server_closes_other_protocols_unread);
+    RUN_TEST(test_api_server_client_opening_replaces_served_client);
     RUN_TEST(test_lockdown_admin_gate_ignores_wire_from);
     RUN_TEST(test_lockdown_admin_gate_rejects_undecodable_admin);
     RUN_TEST(test_want_config_includes_status_message_module_config);

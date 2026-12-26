@@ -13,6 +13,11 @@
 #define START2 0xc3
 #define HEADER_LEN 4
 
+bool StreamAPI::isClientOpening(uint8_t firstByte)
+{
+    return firstByte == START1 || firstByte == START2;
+}
+
 /// Poll the underlying stream, drain output, and update connection state.
 int32_t StreamAPI::runOncePart()
 {

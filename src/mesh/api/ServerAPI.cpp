@@ -4,12 +4,15 @@
 
 #include "ServerAPI.h"
 #include "Throttle.h"
+#include "UptimeClock.h"
 #include "concurrency/LockGuard.h"
 #include <Arduino.h>
 #include <cstdlib>
 #include <new>
 
 static constexpr uint32_t TCP_IDLE_TIMEOUT_MS = 15 * 60 * 1000UL;
+/// How long an accepted connection may stay silent before it is closed.
+static constexpr uint32_t TCP_OPENING_TIMEOUT_MS = 5 * 1000UL;
 
 template <typename T>
 ServerAPI<T>::ServerAPI(T &_client) : StreamAPI(&client), concurrency::OSThread("ServerAPI"), client(_client)
@@ -100,9 +103,53 @@ template <class T> int32_t ServerAPI<T>::runOnce()
 
 template <class T, class U> APIServerPort<T, U>::APIServerPort(int port) : U(port), concurrency::OSThread("ApiServer") {}
 
+template <class T, class U> APIServerPort<T, U>::~APIServerPort()
+{
+    dropPending();
+}
+
 template <class T, class U> void APIServerPort<T, U>::init()
 {
     U::begin();
+}
+
+/// Close the waiting connection. Explicit, because not every client type closes its socket when destroyed.
+template <class T, class U> void APIServerPort<T, U>::dropPending()
+{
+    if (hasPending)
+        pending.stop();
+    pending = typename T::ClientType();
+    hasPending = false;
+}
+
+/// Hand the waiting connection to a new T, in place of any client being served.
+template <class T, class U> void APIServerPort<T, U>::servePending()
+{
+    // Close any previous connection (see FIXME in header file)
+    if (openAPI) {
+        LOG_INFO("Force close previous TCP connection");
+        openAPI.reset();
+    }
+
+    // A ServerAPI carries the stream rx/tx buffers plus the FromRadio/ToRadio scratch, several
+    // KB in one block. On ESP32 a new that cannot get that block is a reboot (see the note on
+    // openAPI in the header), and std::nothrow does not help there because libstdc++ builds it
+    // on the throwing form. malloc() does return nullptr, so take the block from malloc() and
+    // construct in place; if there is no room drop this connection instead of the node - the
+    // client retries and the next accept gets a fresh look at the heap. The T constructors do
+    // not allocate (default-constructed containers, fixed-size thread table), so nothing inside
+    // the placement new can throw either.
+    void *block = malloc(sizeof(T));
+    if (!block) {
+        LOG_ERROR("No heap for API connection (%u bytes), dropping client", (unsigned)sizeof(T));
+        dropPending();
+        return;
+    }
+    openAPI.reset(new (block) T(pending));
+    // T holds its own copy of the socket now, so let go of this one without stopping it.
+    pending = typename T::ClientType();
+    hasPending = false;
+    // cppcheck-suppress memleak ; block is owned by openAPI via placement new, freed by MallocDeleter
 }
 
 template <class T, class U> int32_t APIServerPort<T, U>::runOnce()
@@ -112,50 +159,47 @@ template <class T, class U> int32_t APIServerPort<T, U>::runOnce()
         openAPI.reset();
     }
 
+    if (!hasPending) {
 #ifdef ARCH_ESP32
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-    auto client = U::accept();
+        auto client = U::accept();
 #else
-    auto client = U::available();
+        auto client = U::available();
 #endif
 #elif defined(ARCH_RP2040) || defined(ARCH_NRF52)
-    auto client = U::accept();
+        auto client = U::accept();
 #else
-    auto client = U::available();
+        auto client = U::available();
 #endif
-    if (client) {
-        // Close any previous connection (see FIXME in header file)
-        if (openAPI) {
+        if (client) {
+            pending = client;
+            hasPending = true;
+            pendingSinceMs = Time::getMillis();
+        }
+    }
+
+    if (hasPending) {
+        if (pending.available() <= 0) {
+            if (!pending.connected() || Throttle::hasElapsed(pendingSinceMs, TCP_OPENING_TIMEOUT_MS)) {
+                LOG_INFO("Close TCP connection that sent nothing");
+                dropPending();
+            }
+        } else if (!StreamAPI::isClientOpening((uint8_t)pending.peek())) {
+            LOG_WARN("Close TCP connection that is not an API client");
+            dropPending();
+        } else {
 #if RAK_4631
             // RAK13800 Ethernet requests periodically take more time
             // This backoff addresses most cases keeping max wait < 1s
             // Reconnections are delayed by full wait time
-            if (waitTime < 400) {
+            if (openAPI && waitTime < 400) {
                 waitTime *= 2;
                 LOG_INFO("Previous TCP connection still open, try again in %dms", waitTime);
                 return waitTime;
             }
 #endif
-            LOG_INFO("Force close previous TCP connection");
-            openAPI.reset();
+            servePending();
         }
-
-        // A ServerAPI carries the stream rx/tx buffers plus the FromRadio/ToRadio scratch, several
-        // KB in one block. On ESP32 a new that cannot get that block is a reboot (see the note on
-        // openAPI in the header), and std::nothrow does not help there because libstdc++ builds it
-        // on the throwing form. malloc() does return nullptr, so take the block from malloc() and
-        // construct in place; if there is no room drop this connection instead of the node - the
-        // client retries and the next accept gets a fresh look at the heap. The T constructors do
-        // not allocate (default-constructed containers, fixed-size thread table), so nothing inside
-        // the placement new can throw either.
-        void *block = malloc(sizeof(T));
-        if (!block) {
-            LOG_ERROR("No heap for API connection (%u bytes), dropping client", (unsigned)sizeof(T));
-            client.stop();
-        } else {
-            openAPI.reset(new (block) T(client));
-        }
-        // cppcheck-suppress memleak ; block is owned by openAPI via placement new, freed by MallocDeleter
     }
 
 #if RAK_4631
