@@ -1,5 +1,16 @@
 #include "configuration.h"
 
+#include <stdint.h>
+
+// Adafruit_DS248x keeps one search state for the whole chip, so every new channel or retry must start it cleanly.
+template <typename OneWireDriver> bool resetAndSearchOneWire(OneWireDriver &driver, uint8_t *rom)
+{
+    if (!driver.OneWireSearchReset()) {
+        return false;
+    }
+    return driver.OneWireSearch(rom);
+}
+
 #if !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && __has_include(<Adafruit_DS248x.h>)
 
 #include "../detect/ReClockI2C.h"
@@ -8,7 +19,8 @@
 #include <Adafruit_DS248x.h>
 
 #ifndef DS248X_I2C_CLOCK_SPEED
-#define DS248X_I2C_CLOCK_SPEED 400000
+// Max speed 400kHz, but on a bus shared with 100kHz sensors the chip and its probes are often not found after the change
+#define DS248X_I2C_CLOCK_SPEED 100000
 #endif
 
 #ifndef DS18B20_CMD_SKIP_ROM
@@ -71,6 +83,7 @@ class DS248XSensor : public TelemetrySensor
     ReClockI2C reClockI2C;
 #endif
     void printROM(const uint8_t *rom);
+    bool searchROM(uint8_t *rom);
     bool isValidROM(const uint8_t *rom);
     float readTemperatureROM(const uint8_t *rom);
     bool readTemperatureChannel(uint8_t channel);

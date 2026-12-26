@@ -8,7 +8,10 @@
 #include "TelemetrySensor.h"
 #include <Seeed_HM330X.h>
 
-#define HM330X_I2C_CLOCK_SPEED 400000
+#ifndef HM330X_I2C_CLOCK_SPEED
+// Max speed 400kHz; 100kHz like the other sensors, as changing speed on a shared bus makes sensors refuse commands
+#define HM330X_I2C_CLOCK_SPEED 100000
+#endif
 #define HM330X_WARMUP_MS 30000
 #define HM330X_NO_ERROR 0
 #define HM330X_FRAME_LENGTH 30

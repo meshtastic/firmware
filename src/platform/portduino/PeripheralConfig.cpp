@@ -32,19 +32,6 @@ std::string spidevKey(const std::string &path, int host = -1)
     return "/dev/spidev" + std::to_string(host & 0x0f) + "." + std::to_string(host >> 4);
 }
 
-bool displayOnSpi()
-{
-    switch (portduino_config.displayPanel) {
-    case no_screen:
-    case x11:
-    case fb:
-    case hub75:
-        return false;
-    default:
-        return true;
-    }
-}
-
 bool touchscreenOnSpi()
 {
     return (portduino_config.touchscreenModule == xpt2046 || portduino_config.touchscreenModule == stmpe610) &&
@@ -58,6 +45,20 @@ std::string describePin(const pinMapping &pin)
 }
 
 } // namespace
+
+bool displayOnSpi()
+{
+    switch (portduino_config.displayPanel) {
+    case no_screen:
+    case x11:
+    case fb:
+    case hub75:
+    case virtual_screen:
+        return false;
+    default:
+        return true;
+    }
+}
 
 const std::vector<PeripheralSpec> &peripheralSpecs()
 {

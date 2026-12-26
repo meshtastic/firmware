@@ -311,6 +311,8 @@ Chips that meshtasticd reaches by its own spidev or GPIO lines, read from the ta
 | `peripheral-spidev-on-implicit-display.yaml` | MAX31865 on spidev0.0, which an SPI display without a spidev opens; refused. |
 | `peripheral-spidev-zero-padded.yaml`         | Display on spidev00.0 and MAX31865 on spidev0.0, one chip select; refused.   |
 | `peripheral-spidev-on-display.yaml`          | MAX31865 on the display's spidev; refused.                                   |
+| `peripheral-virtual-panel-spidev.yaml`       | A Virtual panel leaves spidev0.0 to MAX31865; clean.                         |
+| `peripheral-virtual-panel-pins.yaml`         | A Virtual panel's leftover display and touch pins go to LIS3DH; clean.       |
 
 ## WisBlock carrier and modules (`WisBlock`)
 
