@@ -680,6 +680,28 @@ void test_sendQueued(void)
     TEST_ASSERT_EQUAL(decoded.id, env.packet->id);
 }
 
+// A queued all-seen copy marked disallowDefaultServer must be dropped if the address switches to the default broker.
+void test_queuedDisallowedCopyDroppedOnSwitchToDefaultServer(void)
+{
+    strcpy(moduleConfig.mqtt.address, "mqtt.example.local");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_FALSE(mqtt->isUsingDefaultServer());
+
+    pubsub->connected_ = false;
+    pubsub->refuseConnection_ = true;
+    TEST_ASSERT_TRUE(loopUntil([] { return !unitTest->getPubSub().connected(); }));
+
+    mqtt->onSend(encrypted, decoded, 0, true);
+    TEST_ASSERT_EQUAL(1, unitTest->queueSize());
+    TEST_ASSERT_TRUE(pubsub->published_.empty());
+
+    strcpy(moduleConfig.mqtt.address, default_mqtt_address);
+    TEST_ASSERT_TRUE(mqtt->isUsingDefaultServer());
+    pubsub->refuseConnection_ = false;
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->getPubSub().connected() && unitTest->queueSize() == 0; }));
+    TEST_ASSERT_TRUE(pubsub->published_.empty());
+}
+
 // Verify reconnecting with the proxy enabled does not reconnect to a MQTT server.
 void test_reconnectProxyDoesNotReconnectMqtt(void)
 {
@@ -1477,6 +1499,22 @@ void test_usingCustomServer(void)
     TEST_ASSERT_FALSE(mqtt->isUsingDefaultServer());
 }
 
+// isUsingDefaultServer treats whitespace, case differences, and a trailing DNS root dot as the default broker.
+void test_usingDefaultServerNormalized(void)
+{
+    strcpy(moduleConfig.mqtt.address, "  MQTT.MESHTASTIC.ORG. :1883");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_TRUE(mqtt->isUsingDefaultServer());
+
+    strcpy(moduleConfig.mqtt.address, "mqtt.meshtastic.org.");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_TRUE(mqtt->isUsingDefaultServer());
+
+    strcpy(moduleConfig.mqtt.address, "mqtt.example.local");
+    MQTTUnitTest::restart();
+    TEST_ASSERT_FALSE(mqtt->isUsingDefaultServer());
+}
+
 // Test that isEnabled returns true the MQTT module is enabled.
 void test_enabled(void)
 {
@@ -1725,6 +1763,7 @@ void setup()
     RUN_TEST(test_noRangeTestAppOnDefaultServer);
     RUN_TEST(test_noDetectionSensorAppOnDefaultServer);
     RUN_TEST(test_sendQueued);
+    RUN_TEST(test_queuedDisallowedCopyDroppedOnSwitchToDefaultServer);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);
     RUN_TEST(test_receiveEmptyMeshPacket);
     RUN_TEST(test_receiveDecodedProto);
@@ -1782,6 +1821,7 @@ void setup()
     RUN_TEST(test_usingDefaultServerWithPort);
     RUN_TEST(test_usingDefaultServerWithInvalidPort);
     RUN_TEST(test_usingCustomServer);
+    RUN_TEST(test_usingDefaultServerNormalized);
     RUN_TEST(test_enabled);
     RUN_TEST(test_disabled);
     RUN_TEST(test_mqttInitSkipsAllocationWhenDisabled);
