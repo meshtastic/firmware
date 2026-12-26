@@ -114,8 +114,8 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 // SX1262 drives a 1 W external PA; use the fixed PA config, not RadioLib's table.
 #define SX126X_NO_POWER_OPTIMIZATION_TABLE
 
-// Chip-side drive ceiling; limitPower() already subtracted the PA gain. TODO: verify on bench.
-#define SX126X_MAX_POWER 22
+// Seeed's Wio-SX1262-1W datasheet allows 12 dBm drive at most; above 15 risks PA damage.
+#define SX126X_MAX_POWER 12
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Power Management
