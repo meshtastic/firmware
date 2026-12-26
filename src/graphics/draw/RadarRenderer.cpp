@@ -1,5 +1,7 @@
 #include "configuration.h"
 #if HAS_SCREEN
+#include "CourseHeading.h"
+#include "GPSStatus.h"
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "RadarRenderer.h"
@@ -24,6 +26,7 @@ namespace RadarRenderer
 
 static bool s_forceNorthUp = false; // override IMU → fixed north-up
 static int s_zoomLevel = 0;         // -2..+2, 0 = auto
+static CourseHeading s_course;
 
 bool isNorthUp()
 {
@@ -306,6 +309,22 @@ static void plotNode(OLEDDisplay *display, int cx, int cy, int radius, float bea
  * config.display.bearings_view_radar is true.  The caller draws the footer; this
  * function owns the header and content area.
  */
+// Compass if present, else GPS course while moving.
+static bool currentHeadingDeg(float &headingDeg)
+{
+    if (screen->hasHeading()) {
+        headingDeg = screen->getHeading();
+        return true;
+    }
+    if (!gpsStatus)
+        return false;
+    const uint32_t now = millis();
+    const uint32_t lastFix = gpsStatus->getLastFixMillis();
+    const uint32_t fixAgeMs = lastFix ? now - lastFix : UINT32_MAX;
+    return s_course.update(gpsStatus->getHasLock(), fixAgeMs, gpsStatus->getGroundSpeed(), gpsStatus->getHeading(), now,
+                           headingDeg);
+}
+
 void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
 {
     const bool compact = graphics::isCompactPanel(display);
@@ -347,9 +366,9 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     const double myLat = ourPos.latitude_i * 1e-7;
     const double myLon = ourPos.longitude_i * 1e-7;
 
-    // Heading-up only with a compass; GPS track heading spins on stationary jitter, so no-compass stays north-up.
-    const bool headingUp = screen->hasHeading() && !s_forceNorthUp;
-    const float headingRad = headingUp ? screen->getHeading() * DEG_TO_RAD : 0.0f;
+    float headingDeg = 0.0f;
+    const bool headingUp = !s_forceNorthUp && currentHeadingDeg(headingDeg);
+    const float headingRad = headingUp ? headingDeg * DEG_TO_RAD : 0.0f;
 
     // -----------------------------------------------------------------------
     // Collect remote nodes with valid positions.
