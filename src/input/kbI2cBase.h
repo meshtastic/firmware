@@ -3,6 +3,7 @@
 #include "BBQ10Keyboard.h"
 #include "HeldKeyRepeat.h"
 #include "InputBroker.h"
+#include "KeiMeshKeypad.h"
 #include "MPR121Keyboard.h"
 #include "Wire.h"
 #include "concurrency/OSThread.h"
@@ -35,6 +36,9 @@ class KbI2cBase : public Observable<const InputEvent *>, public concurrency::OST
 
     BBQ10Keyboard Q10keyboard;
     MPR121Keyboard MPRkeyboard;
+#ifdef HAS_KEIMESH_KEYPAD
+    KeiMeshKeypad keiMeshKeypad;
+#endif
     std::unique_ptr<TCA8418KeyboardBase> TCAKeyboard;
     bool is_sym = false;
 
