@@ -145,15 +145,35 @@ bool webHostAllowed(const char *host, const char *const *ownNames, size_t ownNam
     return false;
 }
 
+// The host name in an http(s)://<name>[:port] setting; empty when it has none.
+static void configuredHostName(const char *configured, char *name, size_t size)
+{
+    name[0] = '\0';
+    const char *start;
+    if (strncasecmp(configured, "https://", 8) == 0)
+        start = configured + 8;
+    else if (strncasecmp(configured, "http://", 7) == 0)
+        start = configured + 7;
+    else
+        return;
+    const size_t len = strcspn(start, ":/");
+    if (len < size) {
+        memcpy(name, start, len);
+        name[len] = '\0';
+    }
+}
+
 bool webHostAllowed(const char *host)
 {
+    char configuredName[sizeof(config.network.web_allowed_origin)];
+    configuredHostName(config.network.web_allowed_origin, configuredName, sizeof(configuredName));
 #ifdef ARCH_PORTDUINO
     char hostname[256] = {0};
 #ifndef _WIN32 // Windows builds have no web server (PiWebServer needs ulfius)
     if (gethostname(hostname, sizeof(hostname) - 1) != 0)
         hostname[0] = '\0';
 #endif
-    const char *names[] = {hostname, portduino_config.webserver_hostname.c_str()};
+    const char *names[] = {hostname, portduino_config.webserver_hostname.c_str(), configuredName};
     return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #elif defined(ARCH_ESP32) && HAS_WIFI
     // The mDNS name (WiFiAPClient) and the DHCP hostname it registers, "Meshtastic-" and the last two MAC bytes.
@@ -161,9 +181,10 @@ bool webHostAllowed(const char *host)
     getMacAddr(dmac);
     char dhcpName[16];
     snprintf(dhcpName, sizeof(dhcpName), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
-    const char *names[] = {"Meshtastic", dhcpName};
+    const char *names[] = {"Meshtastic", dhcpName, configuredName};
     return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #else
-    return webHostAllowed(host, nullptr, 0);
+    const char *names[] = {configuredName};
+    return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #endif
 }
