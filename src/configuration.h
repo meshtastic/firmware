@@ -233,9 +233,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #ifdef SEEED_WIO_TRACKER_L1_PRO_1W
 // Indexed by SX1262 output power in dBm, matching RadioInterface::limitPower().
-// TODO: verify against measured output.
+// Bench: 2/5/9/12 dBm drive gave 20.1/23.1/26.1/28.1 dBm out, matching Seeed's Fig. 7.
 #define NUM_PA_POINTS 22
-#define TX_GAIN_LORA 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10
+#define TX_GAIN_LORA 18, 18, 18, 18, 18, 18, 17, 17, 17, 17, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16
 #endif
 
 // Default system gain to 0 if not defined
