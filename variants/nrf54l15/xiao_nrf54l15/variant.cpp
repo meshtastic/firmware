@@ -13,7 +13,9 @@ const uint32_t g_ADigitalPinMap[] = {
     // 16 LED P2.00, 17 button P0.00, 18 SAMD11 RX (nRF TX) P1.09, 19 SAMD11 TX (nRF RX) P1.08
     64, 0, 41, 40,
     // 20 IMU/mic power P0.01, 21 RF switch power P2.03, 22 RF path select P2.05, 23 VBAT divider enable P1.15
-    1, 67, 69, 47};
+    1, 67, 69, 47,
+    // 24 VBAT divider sense P1.14
+    46};
 
 void initVariant()
 {
