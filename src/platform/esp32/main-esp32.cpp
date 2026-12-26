@@ -120,6 +120,23 @@ static const char *getBluetoothReleaseReason()
 #endif
 
 #if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+// The condition setBluetoothEnable() starts NimBLE under: WiFi takes the radio instead
+static bool isBluetoothConfiguredToStart()
+{
+#if defined(USE_WS5500) || defined(USE_CH390D)
+    return config.bluetooth.enabled && !config.network.wifi_enabled;
+#elif HAS_WIFI
+    return !isWifiAvailable() && config.bluetooth.enabled;
+#else
+    return config.bluetooth.enabled;
+#endif
+}
+
+bool esp32BluetoothStackWanted()
+{
+    return !bluetoothMemoryReleased && isBluetoothConfiguredToStart();
+}
+
 void setBluetoothEnable(bool enable)
 {
     if (enable && bluetoothMemoryReleased) {
@@ -130,14 +147,7 @@ void setBluetoothEnable(bool enable)
         return;
     }
 
-#if defined(USE_WS5500) || defined(USE_CH390D)
-    if ((config.bluetooth.enabled == true) && (config.network.wifi_enabled == false))
-#elif HAS_WIFI
-    if (!isWifiAvailable() && config.bluetooth.enabled == true)
-#else
-    if (config.bluetooth.enabled == true)
-#endif
-    {
+    if (isBluetoothConfiguredToStart()) {
         if (!nimbleBluetooth) {
             nimbleBluetooth = new NimbleBluetooth();
         }
