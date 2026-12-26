@@ -125,7 +125,8 @@ int32_t ExternalNotificationModule::runOnce()
                 setExternalState(1, !getExternal(1));
             }
             // Only toggle buzzer output if not using PWM mode (to avoid conflict with RTTTL)
-            if (!moduleConfig.external_notification.use_pwm && Throttle::hasElapsed(externalTurnedOn[2], delay)) {
+            if (!moduleConfig.external_notification.use_pwm && buzzerShouldAlert &&
+                Throttle::hasElapsed(externalTurnedOn[2], delay)) {
                 LOG_DEBUG("EXTERNAL 2 %d compared to %d", externalTurnedOn[2] + moduleConfig.external_notification.output_ms,
                           millis());
                 setExternalState(2, !getExternal(2));
@@ -162,12 +163,16 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
         }
 
+        // The ringtone plays once per alert; only nag_timeout asks for it to be repeated while the outputs stay on
+        const bool repeatRingtone =
+            isNagging && moduleConfig.external_notification.nag_timeout && !Throttle::deadlinePassed(nagCycleCutoff);
+
         // Play RTTTL over i2s audio interface if enabled as buzzer
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
         if (moduleConfig.external_notification.use_i2s_as_buzzer) {
             if (audioThread->isPlaying()) {
                 // Continue playing
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (repeatRingtone && buzzerShouldAlert) {
                 audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
             }
             // we need fast updates to play the RTTTL
@@ -179,7 +184,7 @@ int32_t ExternalNotificationModule::runOnce()
         if (canBuzz() && buzzerShouldAlert) {
             if (nrf52RtttlPlayer.isPlaying()) {
                 nrf52RtttlPlayer.play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (repeatRingtone) {
                 nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
             }
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
@@ -190,7 +195,7 @@ int32_t ExternalNotificationModule::runOnce()
         if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() && buzzerShouldAlert) {
             if (rtttl::isPlaying()) {
                 rtttl::play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (repeatRingtone) {
                 // start the song again if we have time left
                 rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
             }
@@ -470,11 +475,13 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
             // Alert GPIO Buzzer when receiving a bell = alertBellBuzzer: true
             // Alert GPIO Buzzer when receiving a message = alertMessageBuzzer: true
             // If you are already buzzing, keep going
-            buzzerShouldAlert =
-                buzzerShouldAlert || (canBuzz() && ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
-                                                    (moduleConfig.external_notification.alert_message_buzzer && !is_muted)));
+            const bool buzzerSuppressed = buzzerModeIsDirectOnly && !isDmToUs && !containsBell;
+            const bool buzzerPacketShouldAlert = canBuzz() && !buzzerSuppressed &&
+                                                 ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
+                                                  (moduleConfig.external_notification.alert_message_buzzer && !is_muted));
+            buzzerShouldAlert = buzzerShouldAlert || buzzerPacketShouldAlert;
 
-            if (genericShouldAlert || vibraShouldAlert || buzzerShouldAlert) {
+            if (genericShouldAlert || vibraShouldAlert || buzzerPacketShouldAlert) {
                 armNagCycle();
             }
 
@@ -491,14 +498,15 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
                 triggerVibraOutput();
             }
 
-            if (buzzerShouldAlert) {
+            if (buzzerSuppressed && canBuzz() &&
+                ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
+                 (moduleConfig.external_notification.alert_message_buzzer && !is_muted))) {
+                LOG_INFO("Buzzer suppressed: mode DIRECT_MSG_ONLY");
+            }
+
+            if (buzzerPacketShouldAlert) {
                 LOG_INFO("externalNotificationModule - Buzzer alert");
-                if (buzzerModeIsDirectOnly && !isDmToUs && !containsBell) {
-                    LOG_INFO("Buzzer suppressed: mode DIRECT_MSG_ONLY");
-                } else {
-                    // Buzz if buzzer mode is not in DIRECT_MSG_ONLY or is DM to us
-                    triggerBuzzerOutput();
-                }
+                triggerBuzzerOutput();
             }
 
             setIntervalFromNow(0); // run once so we know if we should do something
@@ -515,12 +523,17 @@ void ExternalNotificationModule::triggerBuzzerOutput()
     if (moduleConfig.external_notification.use_i2s_as_buzzer) {
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
         audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+#elif defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
+        nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
 #endif
     } else if (moduleConfig.external_notification.use_pwm) {
 #if !MESHTASTIC_EXCLUDE_RTTTL
         rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
 #endif
     } else {
+#if defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
+        nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
+#endif
         setExternalState(2, true);
     }
 }
