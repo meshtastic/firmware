@@ -595,6 +595,13 @@ template <typename T> void LR11x0Interface<T>::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
+    // clear the rxOffline that retries the recovery
+    if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {
+        LOG_ERROR("LR11x0 RX offline: chip setup still incomplete");
+        rxOffline = true;
+        return;
+    }
 
     int16_t err = trySetStandby();
 
@@ -679,6 +686,8 @@ template <typename T> bool LR11x0Interface<T>::resumeRunningReceive()
 template <typename T> bool INTERRUPT_ATTR LR11x0Interface<T>::rearmReceiveFromIsr()
 {
     // The interrupt cannot call RadioLib, so the readout task, above the main loop, re-arms as soon as it returns.
+    if (chipSetupIncomplete)
+        return false; // startReceive() on the radio thread retries the recovery first
     rearmState = REARM_PENDING;
     if (requestRearmFromIsr())
         return true;

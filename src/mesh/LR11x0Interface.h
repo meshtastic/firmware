@@ -124,7 +124,15 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     bool resumeRunningReceive() override;
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
-    bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+    bool recoverChipStateLoss() override
+    {
+        chipSetupIncomplete = !(reinitChip() && programModemParams() == RADIOLIB_ERR_NONE);
+        return !chipSetupIncomplete;
+    }
+
+    /// A recovery reset the chip but failed part of its setup (CRC, regulator, RF switch table, modem params). Every RX
+    /// start retries the recovery until one succeeds, so no RX entry point arms a chip that may hear nothing.
+    volatile bool chipSetupIncomplete = false; // also read by the TX_DONE interrupt
 
     /** Reset the chip after a frame that can have slipped its RX buffer pointer (Lora-net/SWDR001#9); at most once a
      *  minute, so a chip that keeps slipping still spends nearly all its time listening */
