@@ -6,7 +6,6 @@
 #include "main.h"
 #if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 #include "nimble/NimbleBluetooth.h"
-#include "nimble/FlipperLink.h"
 #endif
 
 #if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH && __has_include(<esp_bt.h>)
@@ -145,12 +144,6 @@ void setBluetoothEnable(bool enable)
         if (enable && !nimbleBluetooth->isActive()) {
             powerMon->setState(meshtastic_PowerMon_State_BT_On);
             nimbleBluetooth->setup();
-            // Bring up the Flipper Zero link once the BLE stack exists.
-            // It shares the controller with the phone-facing peripheral role.
-            if (!flipperLink) {
-                flipperLink = new FlipperLink();
-            }
-            flipperLink->setup();
         }
         // For ESP32, no way to recover from bluetooth shutdown without reboot
         // BLE advertising automatically stops when MCU enters light-sleep(?)

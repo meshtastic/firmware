@@ -116,6 +116,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MESHTASTIC_ENABLE_FRAME_INJECTION 0
 #endif
 
+// ESP32 BLE central link to a Flipper Zero running ZeroMesh, enabled per env by [flipper_link] in esp32-common.ini.
+// The peer cannot pair: it gets full client access, unauthenticated and unencrypted.
+#ifndef MESHTASTIC_ENABLE_FLIPPER_LINK
+#define MESHTASTIC_ENABLE_FLIPPER_LINK 0
+#endif
+
 // Answer a unicast NodeInfo request aimed at another node from our local cache, replying with the
 // sender spoofed as that node. Off by default; enable per-build with
 // -D MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE=1. Unit-test builds opt in so the suite keeps

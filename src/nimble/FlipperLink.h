@@ -2,105 +2,130 @@
 
 #include "configuration.h"
 
-#if defined(ARCH_ESP32) && !defined(MESHTASTIC_EXCLUDE_BLUETOOTH)
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 
+#include "FlipperLinkBuffer.h"
 #include "StreamAPI.h"
 #include "concurrency/Lock.h"
 #include "concurrency/OSThread.h"
-#include <NimBLEDevice.h>
+#include "mesh/StreamFrameWriter.h"
+#include <atomic>
+#include <memory>
 
-/**
- * Link to a Flipper Zero running ZeroMesh.
- *
- * The Flipper's BLE stack (ST "light" copro firmware) is peripheral-only: it
- * can advertise and accept a connection, but it can never scan or dial out.
- * So the radio has to be the central. We scan for the ZeroMesh GATT service,
- * connect, and then speak the ordinary Meshtastic stream protocol over two
- * characteristics.
- *
- * Direction, from this radio's point of view:
- *   - we WRITE FromRadio to the Flipper's RX characteristic
- *   - we SUBSCRIBE for ToRadio on the Flipper's TX characteristic
- *
- * The wire encoding is plain StreamAPI framing (0x94C3 + big-endian length),
- * so everything above the transport is stock Meshtastic code.
- */
+#include "host/ble_gap.h"
+#include "host/ble_hs.h"
 
-/* "ZEROMESH" spelled out in the UUID, low byte selects the attribute. */
-#define FLIPPER_LINK_SERVICE_UUID "5a45524f-4d45-5348-0000-000000000001"
-#define FLIPPER_LINK_RX_CHAR_UUID "5a45524f-4d45-5348-0000-000000000002"
-#define FLIPPER_LINK_TX_CHAR_UUID "5a45524f-4d45-5348-0000-000000000003"
+// Client link to a Flipper Zero running ZeroMesh. Its radio is peripheral-only, so the node dials out and
+// speaks StreamAPI framing over GATT. No pairing on the Flipper side: neither authenticated nor encrypted.
 
-/* The Flipper advertises this 16-bit service rather than the 128-bit one --
-   there is not room for both a 128-bit UUID and the device name in a legacy
-   advertisement. We filter on it to pick candidates, then confirm the real
-   service by discovery after connecting. */
-#define FLIPPER_LINK_ADV_UUID16 0x18FF
-
-/* The Flipper's characteristics cap out here regardless of negotiated MTU. */
-#define FLIPPER_LINK_MAX_CHUNK 244
-
-#define FLIPPER_LINK_RX_BUF_SIZE 2048
-
-/**
- * Arduino Stream over the pair of remote characteristics.
- *
- * push() runs on the NimBLE task; the Stream reads happen on the Meshtastic
- * main task, so the ring buffer is the one thing that needs locking.
- */
+/// Arduino Stream over the pair of remote characteristics. Filled from the NimBLE task, read from the main task.
 class FlipperLinkStream : public Stream
 {
   public:
-    /// Called from the NimBLE notify callback. Safe to call from that task.
     void push(const uint8_t *data, size_t len);
 
-    /// Attach/detach the characteristic we write outgoing bytes to.
-    void setRemoteRx(NimBLERemoteCharacteristic *c) { remoteRx = c; }
+    /// Set where outgoing bytes are written.
+    void attach(uint16_t conn, uint16_t attr);
+    void detach() { connHandle = BLE_HS_CONN_HANDLE_NONE; }
+    void clear();
 
-    void reset();
-
-    // --- Stream ---
     int available() override;
     int read() override;
     int peek() override;
-    size_t write(uint8_t c) override;
-    size_t write(const uint8_t *buf, size_t size) override;
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    /// Short when the BLE buffer pool is busy; the caller keeps the tail and retries.
+    size_t write(const uint8_t *data, size_t size) override;
     void flush() override {}
 
   private:
     concurrency::Lock lock;
-    uint8_t buf[FLIPPER_LINK_RX_BUF_SIZE] = {0};
-    size_t head = 0; // write index
-    size_t tail = 0; // read index
-    size_t count = 0;
-
-    NimBLERemoteCharacteristic *remoteRx = nullptr;
+    FlipperLinkBuffer<2048> rx;
+    std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
+    std::atomic<uint16_t> attrHandle{0};
 };
 
-class FlipperLinkAPI : public StreamAPI, private concurrency::OSThread
+/// One client session. Built per connection, because StreamAPI's parser keeps a partial frame across a drop.
+class FlipperLinkAPI : public StreamAPI
 {
   public:
-    explicit FlipperLinkAPI(FlipperLinkStream *s) : StreamAPI(s), concurrency::OSThread("FlipperLink") {}
+    explicit FlipperLinkAPI(FlipperLinkStream &s) : StreamAPI(&s), link(s) {}
+
+    int32_t service();
 
   protected:
     bool checkIsConnected() override;
-    int32_t runOnce() override;
-};
+    /// Not a serial console: stay out of the SERIAL power state, which exists to turn Bluetooth off.
+    void onConnectionChanged(bool connected) override {}
 
-class FlipperLink
-{
-  public:
-    /// Start scanning for a Flipper and keep the link up. Idempotent.
-    void setup();
-
-    bool isConnected() const;
-
-    /// Called from the connect task only.
-    void serviceLink();
+    bool writeFrame(uint8_t *buf, size_t len, bool bestEffort) override;
+    bool finishPendingFrame() override;
+    bool hasRetainedFrame() override;
+    bool canEncodeLogRecord() override { return !hasRetainedFrame(); }
 
   private:
-    bool connectTo(NimBLEAdvertisedDevice *dev);
-    void teardown();
+    FlipperLinkStream &link;
+    StreamFrameWriter frameWriter;
+};
+
+/// Finds the Flipper, keeps the connection up and owns the session.
+class FlipperLink : private concurrency::OSThread
+{
+  public:
+    FlipperLink() : concurrency::OSThread("FlipperLink") {}
+
+    /// Look for a Flipper and keep the link up. Call once the BLE stack is running.
+    void setup();
+
+    /// Drop the link. Call before the BLE stack is torn down.
+    void shutdown();
+
+    bool isConnected() const { return state == State::UP; }
+
+  protected:
+    int32_t runOnce() override;
+
+  private:
+    enum class State : uint8_t { STOPPED, IDLE, SCANNING, CONNECTING, DISCOVERING, UP };
+
+    struct MallocDeleter {
+        void operator()(FlipperLinkAPI *p) const;
+    };
+
+    /// Move between states only if nothing else (shutdown(), a disconnect) got there first.
+    bool advance(State from, State to) { return state.compare_exchange_strong(from, to); }
+
+    bool openSession();
+    void startScan();
+    void drop(const char *why);
+    void reject(const char *why);
+
+    // Everything below runs in the NimBLE task.
+    void onAdvertisement(const ble_gap_disc_desc &disc);
+    void onConnect(int status, uint16_t conn);
+    void onDisconnect(int reason);
+    static int onGapEvent(ble_gap_event *event, void *arg);
+    static int onMtu(uint16_t conn, const ble_gatt_error *error, uint16_t mtu, void *arg);
+    static int onService(uint16_t conn, const ble_gatt_error *error, const ble_gatt_svc *svc, void *arg);
+    static int onCharacteristic(uint16_t conn, const ble_gatt_error *error, const ble_gatt_chr *chr, void *arg);
+    static int onDescriptor(uint16_t conn, const ble_gatt_error *error, uint16_t chrValHandle, const ble_gatt_dsc *dsc,
+                            void *arg);
+    static int onSubscribed(uint16_t conn, const ble_gatt_error *error, ble_gatt_attr *attr, void *arg);
+
+    std::atomic<State> state{State::STOPPED};
+    std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
+    std::atomic<uint32_t> connectedAtMs{0};
+
+    FlipperLinkStream stream;
+    std::unique_ptr<FlipperLinkAPI, MallocDeleter> api;
+
+    // Discovery results, NimBLE task only.
+    uint16_t svcStart = 0, svcEnd = 0;
+    uint16_t rxHandle = 0, txHandle = 0, cccdHandle = 0;
+
+    // Last peer that advertised our 16-bit id without being ZeroMesh, NimBLE task only.
+    ble_addr_t peerAddr = {};
+    ble_addr_t rejectedAddr = {};
+    uint32_t rejectedAtMs = 0; // 0 means none
 };
 
 extern FlipperLink *flipperLink;
