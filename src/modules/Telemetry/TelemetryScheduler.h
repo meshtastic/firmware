@@ -190,7 +190,7 @@ class TelemetryScheduler
     }
 
     /// Kept in memory that survives deep sleep (RTC_DATA_ATTR on ESP32), so the cadence and deltaSecs
-    /// carry on after a timer wake-up instead of restarting with millis()
+    /// carry on after a wake-up instead of restarting with millis()
     struct Retained {
         static constexpr uint32_t MAGIC = 0x54534348; // "TSCH"
         uint32_t magic;

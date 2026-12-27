@@ -233,7 +233,8 @@ bool BaseTelemetryModule::restoreScheduleAfterSleep(TelemetrySleepSlot slot, Tel
         return false;
     const uint32_t nowMs = Time::getMillis();
 #ifdef ARCH_ESP32
-    if (wakeCause != ESP_SLEEP_WAKEUP_TIMER)
+    // Any wake from deep sleep, a button too: the RTC clock kept running. A restart has no wake cause
+    if (wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED)
         return false;
     TelemetryScheduler::Retained &r = retainedSchedules[slot];
     return schedule.restoreAfterSleep(r, nowMs, (uint32_t)((esp_rtc_get_time_us() - r.clockUs) / 1000));
