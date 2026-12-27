@@ -122,6 +122,7 @@ class RadioInterface
     static constexpr uint8_t REBROADCAST_BRACKET = 40;  //Defines the number of time slots in rebroadcast bracket.
     static constexpr uint32_t SHORT_REBOOT_TIME = 5000;  //Defines the short reboot time some devices reboot after (5s).
     static constexpr uint8_t TIMESLOTS_MAX = 56;  //Defines the number of timeslots for the cutoff for SHORT_REBOOT_TIME.
+    static constexpr uint8_t LONG_TIMESLOT_TRACKER_BRACKET = 4;  //Defines the number of slots the Track Bracket gets on the longer timeslots.
 
     meshtastic_MeshPacket *sendingPacket = NULL; // The packet we are currently sending
     uint32_t lastTxStart = 0L;
