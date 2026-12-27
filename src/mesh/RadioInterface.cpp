@@ -880,12 +880,16 @@ uint32_t RadioInterface::getTxDelayMsec(meshtastic_MeshPacket *p)
     Slot times that allow 46 use 46 instead.
     Less then 5 second reboot timer for some devices on LongSlow
     */
-    if (shouldRebroadcastEarlyLikeRouter(p)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
+    float channelUtil = airTime->channelUtilizationPercent();
+    //uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
+    if (SHORT_REBOOT_TIME/slotTimeMsec < TIMESLOTS_MAX) {
+        if ((config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER || config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) && config.power.is_power_saving) return random(0, 4); //4 slots allows LongSlow trackers to always be able to finish broadcasting before sleep.
+        else if (shouldRebroadcastEarlyLikeRouter(p)) return random(4, ROUTER_BRACKET + 4) * slotTimeMsec;  //Routers get the 16 slots after tracker bracket for backoff delay.  Keeps the small tracker bracket empty.
+        else random(4, (channelUtil < 30 ? ROUTER_BRACKET + 4 : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET + 4 : CWmax/3 + 4 ))) * slotTimeMsec; //Clients start with Router backoff and expand as channel utilization increases
+    } else if (shouldRebroadcastEarlyLikeRouter(p)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
     else {
-        float channelUtil = airTime->channelUtilizationPercent();
-        uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
         // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : ((SHORT_REBOOT_TIME > slotTimeMsec * (CWmax/3 + ROUTER_BRACKET + 2) && channelUtil > 40) ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
+        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
     }
 }
 
