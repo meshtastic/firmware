@@ -1033,7 +1033,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             rxBad++;
             airTime->logAirtime(RX_ALL_LOG, rxMsec);
             rxBufferSuspect = true; // on the LR11x0 such a frame can slip the RX buffer pointer
-        } else if (radioBuffer.header.to == 0) {
+        } else if (false && radioBuffer.header.to == 0) {
             // No sender addresses node 0. An LR11x0 whose RX buffer pointer slipped reads each frame 4 bytes early, which
             // puts 4 zero bytes in `to`; relayed, such a frame would put garbage on the mesh.
             LOG_WARN("Ignore received packet to node 0 (fr=0x%08x id=0x%08x)", radioBuffer.header.from, radioBuffer.header.id);
