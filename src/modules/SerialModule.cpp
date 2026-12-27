@@ -392,10 +392,7 @@ int32_t SerialModule::runOnce()
                 while (serialInstance->available()) {
                     serialPayloadSize = serialInstance->readBytes(serialBytes, meshtastic_Constants_DATA_PAYLOAD_LEN);
 #endif
-                    if (moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_TEXTMSG)
-                        serialPayloadSize = sanitizeTextMessagePayload(serialBytes, serialPayloadSize);
-                    if (serialPayloadSize > 0)
-                        serialModuleRadio->sendPayload();
+                    serialModuleRadio->sendPayload();
                 }
             }
 #endif
@@ -491,6 +488,11 @@ void SerialModule::sendTelemetry(meshtastic_Telemetry m)
  */
 void SerialModuleRadio::sendPayload(NodeNum dest, bool wantReplies)
 {
+    if (moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_TEXTMSG)
+        serialPayloadSize = sanitizeTextMessagePayload(serialBytes, serialPayloadSize);
+    if (serialPayloadSize == 0)
+        return;
+
     const meshtastic_Channel *ch = (boundChannel != NULL) ? &channels.getByName(boundChannel) : NULL;
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
