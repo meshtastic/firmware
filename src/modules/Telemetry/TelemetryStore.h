@@ -180,15 +180,14 @@ template <typename T> class TelemetryDating
     }
 };
 
-/// After a reboot the delta chain is broken, so readings without a time that no later reading dates can't be placed any
-/// more: mark them taken by every consumer so they are never sent. Returns how many the mesh had not had yet.
+/// After a reboot the delta chain is broken, so readings without a time can't be placed any more: mark them taken
+/// by every consumer so they are never sent. Returns how many the mesh had not had yet.
 template <typename T> uint16_t dropTimelessTelemetryReadings(TelemetryStore<T> &store)
 {
     uint16_t dropped = 0;
     TelemetryReading<T> r;
     for (uint16_t i = 0; i < store.size(); i++) {
-        // Dated from later readings only: an earlier one can be overwritten first
-        if (!store.at(i, r) || TelemetryDating<T>(store, 0).timeOf(i, r) != 0)
+        if (!store.at(i, r) || r.time != 0)
             continue;
         if (!(r.publishedMask & TELEMETRY_PUBLISHED_MESH))
             dropped++;
