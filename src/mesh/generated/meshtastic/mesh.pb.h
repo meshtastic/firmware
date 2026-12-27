@@ -1921,7 +1921,9 @@ typedef struct _meshtastic_LoRaRegionPresetMap {
  when the client disconnects, so a client sends this after requesting config, and again after
  any later want_config_id. Each message replaces the previous one; all flags off ends it.
  Ignored when sent before want_config_id. The device answers with
- FromRadio.rx_report_subscription, holding what it put in effect. */
+ FromRadio.rx_report_subscription, holding what it put in effect.
+ Lockdown coming on also ends it: the device then sends FromRadio.rx_report_subscription
+ with every flag off, and unlocking does not restore it, so the client subscribes again. */
 typedef struct _meshtastic_RxReportSubscription {
     /* Send an RxReport for every packet the device receives: the first copy and each repeat. */
     bool rx_reports;
@@ -2706,7 +2708,7 @@ extern "C" {
 #define meshtastic_ToRadio_xmodemPacket_tag      5
 #define meshtastic_ToRadio_mqttClientProxyMessage_tag 6
 #define meshtastic_ToRadio_heartbeat_tag         7
-#define meshtastic_ToRadio_rx_report_subscription_tag 8
+#define meshtastic_ToRadio_rx_report_subscription_tag 10
 #define meshtastic_NodeRemoteHardwarePin_node_num_tag 1
 #define meshtastic_NodeRemoteHardwarePin_pin_tag 2
 #define meshtastic_ChunkedPayload_payload_id_tag 1
@@ -3102,7 +3104,7 @@ X(a, STATIC,   ONEOF,    BOOL,     (payload_variant,disconnect,disconnect),   4)
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,xmodemPacket,xmodemPacket),   5) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,mqttClientProxyMessage,mqttClientProxyMessage),   6) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,heartbeat,heartbeat),   7) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,rx_report_subscription,rx_report_subscription),   8)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload_variant,rx_report_subscription,rx_report_subscription),  10)
 #define meshtastic_ToRadio_CALLBACK NULL
 #define meshtastic_ToRadio_DEFAULT NULL
 #define meshtastic_ToRadio_payload_variant_packet_MSGTYPE meshtastic_MeshPacket

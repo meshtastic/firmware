@@ -1202,9 +1202,11 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             rxSubAnswerPending = false;
         } else if (rxReports.hasFor(this)) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
-            if (!getAdminAuthorized())
-                rxReports.release(this); // lockdown came on after it subscribed
-            else
+            if (!getAdminAuthorized()) {
+                rxReports.release(this); // lockdown came on after it subscribed: say it has ended
+                fromRadioScratch.which_payload_variant = meshtastic_FromRadio_rx_report_subscription_tag;
+                fromRadioScratch.rx_report_subscription = meshtastic_RxReportSubscription_init_zero;
+            } else
 #endif
                 rxReports.nextFor(this, fromRadioScratch);
         } else if (replayPending()) {
