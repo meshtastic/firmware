@@ -14,44 +14,17 @@
 //
 // Leaving RX with standby must empty the RX FIFO: it appends, so what a cut-off frame left there is read out
 // as the start of the next frame, which then fails to decode.
+//
+// Transmit power below the chip's minimum: see InterfaceFixture.h. The LR2021 has one minimum per band, and RadioLib picks
+// the band by frequency, so the region alone must not decide it.
 
+#include "InterfaceFixture.h"
 #include "RecordingHal.h"
 #include "TestUtil.h"
 #include "lr2021_tests.h"
 #include "mesh/LR2021Interface.h"
 #include "mesh/MeshRadio.h"
 #include "mesh/NodeDB.h"
-
-// A LockingArduinoHal, as the interface requires, that forwards everything to the suite's RecordingHal.
-// spiBeginTransaction() skips the base class, which takes spiLock: nothing here shares the bus.
-class RecordingLockingHal : public LockingArduinoHal
-{
-  public:
-    explicit RecordingLockingHal(RecordingHal &rec) : LockingArduinoHal(SPI, SPISettings()), rec(rec) {}
-
-    void init() override {}
-    void term() override {}
-    void pinMode(uint32_t pin, uint32_t mode) override { rec.pinMode(pin, mode); }
-    void digitalWrite(uint32_t pin, uint32_t value) override { rec.digitalWrite(pin, value); }
-    uint32_t digitalRead(uint32_t pin) override { return rec.digitalRead(pin); }
-    void attachInterrupt(uint32_t num, void (*cb)(void), uint32_t mode) override { rec.attachInterrupt(num, cb, mode); }
-    void detachInterrupt(uint32_t num) override { rec.detachInterrupt(num); }
-    void delay(RadioLibTime_t ms) override { rec.delay(ms); }
-    void delayMicroseconds(RadioLibTime_t us) override { rec.delayMicroseconds(us); }
-    RadioLibTime_t millis() override { return rec.millis(); }
-    RadioLibTime_t micros() override { return rec.micros(); }
-    long pulseIn(uint32_t pin, uint32_t state, RadioLibTime_t timeout) override { return rec.pulseIn(pin, state, timeout); }
-    void spiBegin() override {}
-    void spiBeginTransaction() override {}
-    void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override { rec.spiTransfer(out, len, in); }
-    void spiEndTransaction() override {}
-    void spiEnd() override {}
-    void yield() override {}
-    uint32_t pinToInterrupt(uint32_t pin) override { return pin; }
-
-  private:
-    RecordingHal &rec;
-};
 
 static constexpr uint32_t LR20X0_TEST_IRQ_PIN = 7;
 
@@ -230,6 +203,84 @@ static void test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo()
     TEST_ASSERT_GREATER_THAN_INT_MESSAGE(clear, setRx, "RX FIFO cleared after RX was re-armed");
 }
 
+// A second interface for the tests that run init(): begin() leaves the driver on 16-bit status framing, which the
+// replies scripted for the shared one above do not fit. The packet type is repeated so it parses with either width.
+static TestLr2021Interface &lr20x0PowerInterface(RecordingHal &hal)
+{
+    static RecordingLockingHal lockingHal(hal);
+    static TestLr2021Interface *iface = new TestLr2021Interface(&lockingHal);
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x04, 0x01, 0x18}, 1);
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04,
+              {0x04, RADIOLIB_LR2021_PACKET_TYPE_LORA, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+    hal.reply({0, 0, 0, 0, 0, 0}, 0x00, {0x04, 0x04}); // no IRQ pending, or startReceive() queues a phantom RX_DONE
+    return *iface;
+}
+
+// SetTxParams carries a PA table value, not dBm: 0x08 is the sub-GHz table's -9 dBm entry, 0xDA the 2.4 GHz table's -19.
+static void assertLr20x0TxPower(const RecordingHal &hal, uint8_t paVal, bool highBand)
+{
+    const auto *tx = hal.last(op16(RADIOLIB_LR2021_CMD_SET_TX_PARAMS));
+    TEST_ASSERT_NOT_NULL_MESSAGE(tx, "no SetTxParams: RadioLib refused the power");
+    TEST_ASSERT_EQUAL_HEX8(paVal, (*tx)[2]);
+    const auto *pa = hal.last(op16(RADIOLIB_LR2021_CMD_SET_PA_CONFIG));
+    TEST_ASSERT_NOT_NULL(pa);
+    TEST_ASSERT_EQUAL_HEX8(highBand ? 0x80 : 0x00, (*pa)[2] & 0x80);
+}
+
+static void test_lr20x0_init_raises_a_low_power_to_the_sub_ghz_minimum()
+{
+    useLoraConfig(meshtastic_Config_LoRaConfig_RegionCode_US, -128);
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0PowerInterface(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    assertLr20x0TxPower(hal, 0x08, false);
+}
+
+static void test_lr20x0_init_raises_a_low_power_to_the_2g4_minimum()
+{
+    useLoraConfig(meshtastic_Config_LoRaConfig_RegionCode_LORA_24, -128);
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0PowerInterface(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    assertLr20x0TxPower(hal, 0xDA, true);
+}
+
+// The 2.4 GHz region tuned below 1.5 GHz uses the sub-GHz PA, which refuses the 2.4 GHz minimum.
+static void test_lr20x0_minimum_follows_the_frequency_not_the_region()
+{
+    useLoraConfig(meshtastic_Config_LoRaConfig_RegionCode_LORA_24, -128);
+    config.lora.override_frequency = 915.0f;
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0PowerInterface(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    assertLr20x0TxPower(hal, 0x08, false);
+}
+
+static void test_lr20x0_reconfigure_raises_a_low_power_without_a_reinit()
+{
+    useLoraConfig(meshtastic_Config_LoRaConfig_RegionCode_US, 10);
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0PowerInterface(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    hal.transactions.clear();
+    config.lora.tx_power = -128;
+    TEST_ASSERT_TRUE(iface.reconfigure());
+    assertLr20x0TxPower(hal, 0x08, false);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_GET_VERSION)), "went through begin()");
+}
+
+static void test_lr20x0_band_hop_raises_a_low_power_to_the_new_bands_minimum()
+{
+    useLoraConfig(meshtastic_Config_LoRaConfig_RegionCode_US, 10);
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0PowerInterface(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    hal.transactions.clear();
+    useLoraConfig(meshtastic_Config_LoRaConfig_RegionCode_LORA_24, -128);
+    TEST_ASSERT_TRUE(iface.reconfigure());
+    assertLr20x0TxPower(hal, 0xDA, true);
+}
+
 static void runLr20x0InterfaceTests()
 {
     RUN_TEST(test_lr20x0_isChannelActive_starts_a_cad_the_chip_accepts);
@@ -240,4 +291,9 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_applyRegulator_sends_SetRegMode_from_standby_rc);
     RUN_TEST(test_lr20x0_applyRegulator_keeps_a_refused_SetRegMode_to_itself);
     RUN_TEST(test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo);
+    RUN_TEST(test_lr20x0_init_raises_a_low_power_to_the_sub_ghz_minimum);
+    RUN_TEST(test_lr20x0_init_raises_a_low_power_to_the_2g4_minimum);
+    RUN_TEST(test_lr20x0_minimum_follows_the_frequency_not_the_region);
+    RUN_TEST(test_lr20x0_reconfigure_raises_a_low_power_without_a_reinit);
+    RUN_TEST(test_lr20x0_band_hop_raises_a_low_power_to_the_new_bands_minimum);
 }

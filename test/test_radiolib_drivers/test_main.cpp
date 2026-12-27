@@ -30,6 +30,9 @@
 // (f1af229, 7.8.0), the SX128x first-byte status (#1872, 7.8.0), and the DC-DC workaround's retune
 // and error path (#1864, #1880).
 //
+// The *_interface_tests.h files run a whole radio interface instead of a bare driver. Besides the CAD above they pin the
+// transmit power: a request below the chip's minimum must be raised to it, or init() fails and the node has no radio.
+//
 // Anything that decodes a chip reply (begin(), readData(), getRSSI(), updateFirmware()) needs replies
 // scripted per opcode; each family's header lists those under "Grows here".
 #include "TestUtil.h"
@@ -39,8 +42,10 @@
 #include "lr11x0_tests.h"
 #include "lr2021_tests.h"
 #include "lr20x0_interface_tests.h"
+#include "rf95_interface_tests.h"
 #include "sx126x_tests.h"
 #include "sx127x_tests.h"
+#include "sx128x_interface_tests.h"
 #include "sx128x_tests.h"
 
 void setUp(void) {}
@@ -52,7 +57,9 @@ void setup()
     UNITY_BEGIN();
     runSx126xTests();
     runSx127xTests();
+    runRf95InterfaceTests();
     runSx128xTests();
+    runSx128xInterfaceTests();
     runLr11x0Tests();
     runLr2021Tests();          // after the rest: its DC-DC tests abort under ASan on a RadioLib with the #1864 overrun
     runLr20x0InterfaceTests(); // its setSpreadingFactor() runs that same DC-DC workaround

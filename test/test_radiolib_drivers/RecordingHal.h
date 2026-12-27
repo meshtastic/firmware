@@ -166,7 +166,8 @@ class RecordingHal : public RadioLibHal
         for (size_t i = 1; i < len; i++) {
             uint8_t &reg = registers[(addr + i - 1) & 0x7F];
             if (out[0] & 0x80)
-                reg = out[i], in[i] = 0;
+                // IRQ flags clear on a written 1; stored as plain writes, a clear would read back as every flag set
+                reg = &reg == &registers[RADIOLIB_SX127X_REG_IRQ_FLAGS] ? reg & ~out[i] : out[i], in[i] = 0;
             else
                 in[i] = reg;
         }
