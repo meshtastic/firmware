@@ -1032,7 +1032,6 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             LOG_WARN("Ignore received packet too short");
             rxBad++;
             airTime->logAirtime(RX_ALL_LOG, rxMsec);
-            rxBufferSuspect = true; // on the LR11x0 such a frame can slip the RX buffer pointer
         } else if (radioBuffer.header.to == 0) {
             // No sender addresses node 0. An LR11x0 whose RX buffer pointer slipped reads each frame 4 bytes early, which
             // puts 4 zero bytes in `to`; relayed, such a frame would put garbage on the mesh.
@@ -1161,7 +1160,6 @@ bool RadioLibInterface::irqPolledOverUsb() const
 void RadioLibInterface::rearmReceive()
 {
     if (rxBufferSuspect) {
-        rxBufferSuspect = false;
         if (resyncRxBuffer()) {
             cadHandedToRx = false; // the chip was reset: no RX is running to pick back up
             startReceive();
