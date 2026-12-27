@@ -1185,6 +1185,19 @@ void NodeDB::installDefaultNodeDatabase()
 #endif
 }
 
+/** Fill config.transport from the switches it replaces: LoRa always, UDP when its deprecated bit is set. */
+static void deriveTransportConfig()
+{
+    config.has_transport = true;
+    config.transport.enabled[0] = meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA;
+    config.transport.enabled_count = 1;
+#if HAS_UDP_MULTICAST
+    if (config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST)
+        config.transport.enabled[config.transport.enabled_count++] =
+            meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP;
+#endif
+}
+
 void NodeDB::installDefaultConfig(bool preserveKey = false)
 {
     uint8_t private_key_temp[32];
@@ -1442,11 +1455,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
 #endif // UDP Multicast
 
     // Every radio runs LoRa; UDP follows the userprefs bit above.
-    config.has_transport = true;
-    config.transport = meshtastic_Config_TransportConfig_init_default;
-    TransportConfig::set(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA, true);
-    if (config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST)
-        TransportConfig::set(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP, true);
+    deriveTransportConfig();
 
 #ifdef USERPREFS_NETWORK_WIFI_ENABLED
     config.network.wifi_enabled = USERPREFS_NETWORK_WIFI_ENABLED;
@@ -3255,12 +3264,8 @@ void NodeDB::loadFromDisk()
     }
     if (!config.has_transport) {
         // A config saved before the transport list existed: derive it from the switches it replaces.
-        config.has_transport = true;
-        config.transport = meshtastic_Config_TransportConfig_init_default;
-        TransportConfig::set(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA, true);
-        const bool udp = config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
-        TransportConfig::set(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP, udp);
-        LOG_INFO("Derived transport config from enabled_protocols: udp=%d", udp);
+        deriveTransportConfig();
+        LOG_INFO("Derived transport config from enabled_protocols: %u transports", config.transport.enabled_count);
         saveToDisk(SEGMENT_CONFIG);
     }
 #if ARCH_PORTDUINO
