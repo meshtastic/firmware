@@ -841,12 +841,17 @@ class TestableRadioLibInterface : public RadioLibInterface
     // What a driver whose RX buffer pointer can slip is asked to do at the re-arm; resyncResets is its answer
     uint32_t rxResyncs = 0;
     bool resyncResets = true;
+    bool resyncLeavesOffline = false; // a reset whose setup failed, as LR11x0Interface reports it
     bool resyncRxBuffer() override
     {
         rxResyncs++;
+        if (resyncLeavesOffline)
+            rxOffline = true;
         return resyncResets;
     }
     void rearmReceivePublic() { rearmReceive(); }
+    bool rxOfflinePublic() const { return rxOffline; }
+    bool isReceivingPublic() const { return isReceiving; }
 
     // Chip-specific hooks this test never reaches
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
@@ -1213,6 +1218,26 @@ static void test_rearmReceive_resyncsAfterTooShortOrNodeZeroFrame()
     radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
     radioIf.rearmReceivePublic();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, radioIf.rxResyncs, "a frame to node 0 must ask for a resync");
+    TEST_ASSERT_TRUE_MESSAGE(radioIf.isReceivingPublic(), "a reset that succeeded is followed by RX");
+}
+
+// The LR11x0 reset behind that resync re-runs begin() and then restores the setup begin() does not: CRC, regulator and,
+// on boards like the T1000-E, the RF switch table. When that setup fails, the driver leaves RX offline.
+//
+// Pinned: the re-arm then does not start RX, so the chip stays offline for periodicRadioMaintenance() to retry through
+// the recovery ladder. Regression guarded: arming RX on a chip missing its RF switch table, which can be accepted and
+// look healthy while hearing nothing, and clearing the offline state that would have retried the setup.
+static void test_rearmReceive_failedResyncLeavesRxOffline()
+{
+    RxDeliveryRig rig;
+    TestableRadioLibInterface radioIf;
+    radioIf.resyncLeavesOffline = true;
+
+    radioIf.receiveCaptured(rig.frame, sizeof(PacketHeader) - 1, true, true);
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxResyncs);
+    TEST_ASSERT_TRUE_MESSAGE(radioIf.rxOfflinePublic(), "a reset that left setup undone must stay offline");
+    TEST_ASSERT_FALSE_MESSAGE(radioIf.isReceivingPublic(), "RX must not be armed on a chip whose setup failed");
 }
 
 // RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp:
@@ -1926,6 +1951,7 @@ void setup()
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_frameToNodeZeroIsDropped);
     RUN_TEST(test_rearmReceive_resyncsAfterTooShortOrNodeZeroFrame);
+    RUN_TEST(test_rearmReceive_failedResyncLeavesRxOffline);
     RUN_TEST(test_staleRxFlagAction_keepsFlagsInsideTheWindow);
     RUN_TEST(test_staleRxFlagAction_windowEndsAtExactlyOneMaxPacket);
     RUN_TEST(test_staleRxFlagAction_barePreambleIsOnlyCleared);

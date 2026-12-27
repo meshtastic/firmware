@@ -527,10 +527,13 @@ template <typename T> bool LR11x0Interface<T>::resyncRxBuffer()
     rearmState = REARM_NONE; // the reset below ends any RX the task armed; the caller arms it again
 #endif
     LOG_WARN("LR11x0 RX buffer may have slipped, resetting the chip");
-    const bool ok = recoverChipStateLoss();
-    if (!ok)
-        LOG_ERROR("LR11x0 reset after an RX buffer slip failed");
-    return true; // reset or not, the chip left RX: the caller must arm it again in full
+    if (!recoverChipStateLoss()) {
+        // Its setup (RF switch table, CRC, regulator) may be missing: leave RX off for the recovery ladder to retry,
+        // rather than arm an RX that may hear nothing and clear the offline state that would retry it
+        LOG_ERROR("LR11x0 reset after an RX buffer slip failed, RX offline");
+        rxOffline = true;
+    }
+    return true; // the chip left RX either way
 }
 
 template <typename T> int16_t LR11x0Interface<T>::trySetStandby()
