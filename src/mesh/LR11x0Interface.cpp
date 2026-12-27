@@ -1,5 +1,6 @@
 #if RADIOLIB_EXCLUDE_LR11X0 != 1
 #include "LR11x0Interface.h"
+#include "LR11x0Power.h"
 #include "Throttle.h"
 #include "configuration.h"
 #include "error.h"
@@ -173,11 +174,7 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     RadioLibInterface::init();
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
-        limitPower(LR1120_MAX_POWER);
-    } else {
-        limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
-    }
+    limitChipPower();
 
 #ifdef LR11X0_RF_SWITCH_SUBGHZ
     pinMode(LR11X0_RF_SWITCH_SUBGHZ, OUTPUT);
@@ -363,12 +360,29 @@ template <typename T> bool LR11x0Interface<T>::init()
     return res == RADIOLIB_ERR_NONE;
 }
 
+template <typename T> void LR11x0Interface<T>::limitChipPower()
+{
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+        limitPower(LR1120_MAX_POWER);
+    } else {
+        limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
+    }
+
+#ifdef LR11X0_FORCE_HP_PA
+    const int8_t minPower = lr11x0MinPower(getFreq(), true);
+#else
+    const int8_t minPower = lr11x0MinPower(getFreq(), false);
+#endif
+    if (power < minPower)
+        power = minPower;
+}
+
 template <typename T> int16_t LR11x0Interface<T>::applyOutputPower()
 {
 #ifdef LR11X0_FORCE_HP_PA
     // The board reaches its sub-GHz antenna only through the high-power PA, but RadioLib picks the
-    // low-power PA at 14 dBm and below. The high-power PA's lower limit is -9 dBm.
-    return lora.setOutputPower(power < -9 ? (int8_t)-9 : power, true);
+    // low-power PA at 14 dBm and below.
+    return lora.setOutputPower(power, true);
 #else
     return lora.setOutputPower(power);
 #endif
@@ -401,11 +415,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
-        limitPower(LR1120_MAX_POWER);
-    } else {
-        limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
-    }
+    limitChipPower();
 
     err = lora.setPreambleLength(preambleLength);
     if (err != RADIOLIB_ERR_NONE) {
@@ -437,11 +447,7 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
 {
     // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
     // config value, and the recovery path reaches begin() without passing through the params clamp
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
-        limitPower(LR1120_MAX_POWER);
-    } else {
-        limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
-    }
+    limitChipPower();
 
     rxArmedContinuous = false; // begin() resets the chip
     int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, resolvedTcxoVoltage);
