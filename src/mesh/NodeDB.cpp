@@ -1189,13 +1189,8 @@ void NodeDB::installDefaultNodeDatabase()
 static void deriveTransportConfig()
 {
     config.has_transport = true;
-    config.transport.enabled[0] = meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA;
-    config.transport.enabled_count = 1;
-#if HAS_UDP_MULTICAST
-    if (config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST)
-        config.transport.enabled[config.transport.enabled_count++] =
-            meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP;
-#endif
+    TransportConfig::rebuild(config.transport,
+                             config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST);
 }
 
 void NodeDB::installDefaultConfig(bool preserveKey = false)
@@ -3290,7 +3285,7 @@ void NodeDB::loadFromDisk()
     }
     if (portduino_config.enable_UDP) {
         config.network.enabled_protocols = meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
-        TransportConfig::set(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP, true);
+        TransportConfig::rebuild(config.transport, true);
     }
 
 #endif

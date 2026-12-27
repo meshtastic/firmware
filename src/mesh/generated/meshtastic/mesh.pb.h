@@ -1865,10 +1865,11 @@ typedef struct _meshtastic_DeviceMetadata {
  hardware address is known. Empty when the device has no BLE radio or the
  address cannot be determined. */
     char ble_address[18];
-    /* Every transport this node can run that Config.TransportConfig.enabled switches,
- whether or not it is enabled there. A client offers a switch for each one listed
- here, backed by that field, and for nothing else. Values enabled is not the
- switch for are never listed: TRANSPORT_MQTT (switched by MQTTConfig.enabled),
+    /* Every transport Config.TransportConfig.enabled switches on this node, whether or not
+ it is enabled there. A client offers a switch for each one listed here, backed by that
+ field, and for nothing else. One the node always runs, as firmware does TRANSPORT_LORA,
+ is not listed, nor are values enabled is not the switch for: TRANSPORT_MQTT
+ (switched by MQTTConfig.enabled),
  TRANSPORT_UNICAST_UDP (part of TRANSPORT_MULTICAST_UDP), TRANSPORT_INTERNAL and
  TRANSPORT_API. Empty on firmware older than 2.8.5. */
     pb_size_t supported_transports_count;

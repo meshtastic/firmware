@@ -1449,10 +1449,8 @@ extern meshtastic_DeviceMetadata getDeviceMetadata()
     }
 #endif
 
-    // Every transport this build can run, whether or not config.transport enables it.
+    // Every transport config.transport can switch on this build. Not LoRa, which it always keeps on.
     deviceMetadata.supported_transports_count = 0;
-    deviceMetadata.supported_transports[deviceMetadata.supported_transports_count++] =
-        meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA;
 #if HAS_UDP_MULTICAST
     deviceMetadata.supported_transports[deviceMetadata.supported_transports_count++] =
         meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP;

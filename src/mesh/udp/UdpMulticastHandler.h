@@ -112,7 +112,8 @@ class UdpMulticastHandler final : public MeshTransportBase, private concurrency:
     // On the main loop: decode and hand to the router.
     void handleDatagram(const uint8_t *data, size_t packetLength)
     {
-        if (!isRunning) {
+        // Switched off without a reboot, the socket stays open
+        if (!isRunning || !isEnabled()) {
             return;
         }
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;

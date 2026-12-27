@@ -641,7 +641,7 @@ typedef struct _meshtastic_Config_NetworkConfig {
     /* Flags for enabling/disabling network protocols.
  Superseded by Config.TransportConfig.enabled, which names every transport by one key.
  Firmware 2.8.5 carries UDP_BROADCAST into TRANSPORT_MULTICAST_UDP on first boot and
- reads only the new field from then on. */
+ keeps the two in step from then on, so a write of either one switches UDP. */
     uint32_t enabled_protocols;
     /* Enable/Disable ipv6 support */
     bool ipv6_enabled;
@@ -837,10 +837,12 @@ typedef struct _meshtastic_Config_SessionkeyConfig {
  Every transport is named by one key, Transport, whether it is a radio on
  firmware or a bearer an app node runs. Each transport's own settings stay in
  its own section (LoRaConfig, NetworkConfig, MQTTConfig); this section only
- says which run. A node lists what it can run in DeviceMetadata.supported_transports. */
+ says which run. A node lists what it can switch in DeviceMetadata.supported_transports. */
 typedef struct _meshtastic_Config_TransportConfig {
     /* The transports this node runs. A transport absent here is off, one the node
- cannot run (not in DeviceMetadata.supported_transports) is ignored.
+ cannot switch (not in DeviceMetadata.supported_transports) is ignored on write.
+ A node may keep one running that it does not offer to switch, and still list it here:
+ firmware always keeps TRANSPORT_LORA.
  On first boot of firmware 2.8.5 this is derived from the fields it replaces:
  TRANSPORT_LORA always, since an UNSET lora.region alone keeps the radio off the air,
  and TRANSPORT_MULTICAST_UDP when network.enabled_protocols has UDP_BROADCAST. */

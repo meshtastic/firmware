@@ -1028,21 +1028,27 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         writeSecret(config.network.wifi_psk, sizeof(config.network.wifi_psk), prevPsk);
 #if HAS_UDP_MULTICAST
         // A client still switching UDP through the deprecated bit keeps its switch.
-        TransportConfig::set(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP,
-                             config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST);
+        TransportConfig::rebuild(config.transport,
+                                 config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST);
 #endif
         break;
     }
     case meshtastic_Config_transport_tag:
         LOG_INFO("Set config: Transport");
         config.has_transport = true;
-        config.transport = c.payload_variant.transport;
 #if HAS_UDP_MULTICAST
-        // The deprecated bit keeps telling an older client the truth about UDP.
-        if (TransportConfig::enables(config.transport, meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP))
-            config.network.enabled_protocols |= meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
-        else
-            config.network.enabled_protocols &= ~meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+        {
+            const bool udp = TransportConfig::enables(c.payload_variant.transport,
+                                                      meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP);
+            TransportConfig::rebuild(config.transport, udp);
+            // The deprecated bit keeps telling an older client the truth about UDP.
+            if (udp)
+                config.network.enabled_protocols |= meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+            else
+                config.network.enabled_protocols &= ~meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+        }
+#else
+        TransportConfig::rebuild(config.transport, false);
 #endif
         break;
     case meshtastic_Config_display_tag:

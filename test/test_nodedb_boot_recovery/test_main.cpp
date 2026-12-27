@@ -232,6 +232,32 @@ static void test_restoredConfig_recoversOriginalIdentity(void)
     assertIdentityMatchesBaseline();
 }
 
+// A config.proto saved before config.transport existed (NodeDB::loadFromDisk derives it). The upgrade must keep UDP on
+// for a node that had it, and the file it writes back must load: transport is a packed array near the end of the file,
+// which readcb (mesh-pb-constants.cpp) once ran past, so every later boot froze on "decode failed".
+static void test_configWithoutTransport_derivesItOnceAndStillLoads(void)
+{
+    TEST_MESSAGE("=== Pre-transport config.proto: UDP carried over, rewritten file loads ===");
+    config.has_transport = false;
+    config.transport = meshtastic_Config_TransportConfig_init_zero;
+    config.network.enabled_protocols = meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+    rebootNodeDB();
+    TEST_ASSERT_TRUE(config.has_transport);
+    TEST_ASSERT_EQUAL_UINT(2, config.transport.enabled_count);
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA, config.transport.enabled[0]);
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP, config.transport.enabled[1]);
+
+    rebootNodeDB();
+    TEST_ASSERT_FALSE(NodeDBTestShim::decodeFailed(nodeDB));
+    TEST_ASSERT_EQUAL_UINT(2, config.transport.enabled_count);
+    assertIdentityMatchesBaseline();
+
+    writeFileBytes(configFileName, goodConfigBytes.data(), goodConfigBytes.size());
+    rebootNodeDB();
+}
+
 // --- Absent config: fresh install, not a freeze ---
 
 static void test_absentConfig_takesFreshInstallPath(void)
@@ -498,6 +524,7 @@ NBR_TEST_ENTRY void setup()
     RUN_TEST(test_corruptConfig_freezesIdentity_leavesFileUntouched);
     RUN_TEST(test_degradedBoot_runtimeConfigSaveStillPersists);
     RUN_TEST(test_restoredConfig_recoversOriginalIdentity);
+    RUN_TEST(test_configWithoutTransport_derivesItOnceAndStillLoads);
 
     printf("\n=== Fresh install vs freeze scoping ===\n");
     RUN_TEST(test_absentConfig_takesFreshInstallPath);

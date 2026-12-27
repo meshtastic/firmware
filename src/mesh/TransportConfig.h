@@ -1,5 +1,6 @@
 #pragma once
 
+#include "configuration.h"
 #include "mesh/generated/meshtastic/config.pb.h"
 
 /** The list in config.transport.enabled, which says which transports this node runs. */
@@ -15,21 +16,17 @@ inline bool enables(const meshtastic_Config_TransportConfig &cfg, meshtastic_Con
     return false;
 }
 
-/** Put `t` in or take it out of `cfg.enabled`. False when a full list refused an add. */
-inline bool set(meshtastic_Config_TransportConfig &cfg, meshtastic_Config_TransportConfig_Transport t, bool on)
+/**
+ * Rewrite the list with only what this build can run, so a client's duplicates or unsupported entries never fill it.
+ * LoRa is always in it: nothing switches the radio off here yet.
+ */
+inline void rebuild(meshtastic_Config_TransportConfig &cfg, bool udp)
 {
-    const pb_size_t capacity = sizeof(cfg.enabled) / sizeof(cfg.enabled[0]);
-    pb_size_t kept = 0;
-    for (pb_size_t i = 0; i < cfg.enabled_count; i++) {
-        if (cfg.enabled[i] != t)
-            cfg.enabled[kept++] = cfg.enabled[i];
-    }
-    cfg.enabled_count = kept;
-    if (!on)
-        return true;
-    if (kept >= capacity)
-        return false;
-    cfg.enabled[cfg.enabled_count++] = t;
-    return true;
+    cfg.enabled[0] = meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA;
+    cfg.enabled_count = 1;
+#if HAS_UDP_MULTICAST
+    if (udp)
+        cfg.enabled[cfg.enabled_count++] = meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP;
+#endif
 }
 } // namespace TransportConfig
