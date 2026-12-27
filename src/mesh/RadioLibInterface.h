@@ -566,7 +566,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** Reset a chip whose RX buffer pointer may have slipped, so the next frame is read from where the chip wrote it.
      *  Asked by rearmReceive() after a frame shorter than a header or one addressed to node 0. True when the chip was
-     *  reset, which the re-arm then follows with a full startReceive(); a chip without the fault answers false. */
+     *  reset, which the re-arm then follows with a full startReceive() - unless the driver set rxOffline because the
+     *  reset left setup undone, for periodicRadioMaintenance() to retry. A chip without the fault answers false. */
     virtual bool resyncRxBuffer() { return false; }
 
     /// Set by handleReceiveInterrupt() for a frame that suggests a slipped RX buffer; rearmReceive() acts on it
