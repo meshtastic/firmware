@@ -1165,8 +1165,7 @@ void RadioLibInterface::rearmReceive()
         if (resyncRxBuffer()) {
             cadHandedToRx = false; // the chip was reset: no RX is running to pick back up
             // A reset that left setup undone is periodicRadioMaintenance()'s to retry, through the recovery ladder
-            if (!rxOffline)
-                startReceive();
+            startReceive();
             return;
         }
     }
