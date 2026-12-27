@@ -1134,6 +1134,7 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             fromRadioScratch.which_payload_variant = meshtastic_FromRadio_queueStatus_tag;
             fromRadioScratch.queueStatus = *queueStatusPacketForPhone;
             releaseQueueStatusPhonePacket();
+#if !MESHTASTIC_EXCLUDE_MQTT
         } else if (mqttClientProxyMessageForPhone) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
@@ -1145,6 +1146,7 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
                 fromRadioScratch.mqttClientProxyMessage = *mqttClientProxyMessageForPhone;
                 releaseMqttClientProxyPhonePacket();
             }
+#endif
         } else if (xmodemPacketForPhone.control != meshtastic_XModem_Control_NUL) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
@@ -1819,8 +1821,10 @@ bool PhoneAPI::available()
     case STATE_SEND_PACKETS: {
         if (!queueStatusPacketForPhone)
             queueStatusPacketForPhone = service->getQueueStatusForPhone();
+#if !MESHTASTIC_EXCLUDE_MQTT
         if (!mqttClientProxyMessageForPhone)
             mqttClientProxyMessageForPhone = service->getMqttClientProxyMessageForPhone();
+#endif
         if (!clientNotification)
             clientNotification = service->getClientNotificationForPhone();
         bool hasPacket = !!queueStatusPacketForPhone || !!mqttClientProxyMessageForPhone || !!clientNotification;
