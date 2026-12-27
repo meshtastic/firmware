@@ -515,6 +515,23 @@ template <typename T> void LR11x0Interface<T>::clearRadioIsr()
     lora.clearIrqAction();
 }
 
+template <typename T> bool LR11x0Interface<T>::resyncRxBuffer()
+{
+    // A damaged frame can move the RX buffer base 8 bytes while GetRxBufferStatus moves its offset 4, after which every
+    // frame is read 4 bytes early until the chip is reset or transmits. A reset puts the two back in step.
+    if (lastRxResyncMs && Throttle::isWithinTimespanMs(lastRxResyncMs, 60 * 1000UL))
+        return false;
+    lastRxResyncMs = Time::skipZero(Time::getMillis());
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rearmState = REARM_NONE; // the reset below ends any RX the task armed; the caller arms it again
+#endif
+    LOG_WARN("LR11x0 RX buffer may have slipped, resetting the chip");
+    const bool ok = recoverChipStateLoss();
+    if (!ok)
+        LOG_ERROR("LR11x0 reset after an RX buffer slip failed");
+    return true; // reset or not, the chip left RX: the caller must arm it again in full
+}
+
 template <typename T> int16_t LR11x0Interface<T>::trySetStandby()
 {
     // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start

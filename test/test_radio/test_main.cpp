@@ -838,6 +838,16 @@ class TestableRadioLibInterface : public RadioLibInterface
         handleReceiveInterrupt(&info);
     }
 
+    // What a driver whose RX buffer pointer can slip is asked to do at the re-arm; resyncResets is its answer
+    uint32_t rxResyncs = 0;
+    bool resyncResets = true;
+    bool resyncRxBuffer() override
+    {
+        rxResyncs++;
+        return resyncResets;
+    }
+    void rearmReceivePublic() { rearmReceive(); }
+
     // Chip-specific hooks this test never reaches
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
     int16_t getCurrentRSSI() override { return 0; }
@@ -1142,6 +1152,67 @@ static void test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame the FIFO holds is delivered");
     TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
     TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+}
+
+// An LR11x0 (LR1110 on the T1000-E) can slip its RX buffer pointer on a damaged frame: the chip moves its buffer base 8
+// bytes while the offset GetRxBufferStatus reports moves 4 (Lora-net/SWDR001#9). Every later frame is then read from 4
+// bytes before where the chip wrote it, which puts 4 zero bytes in `to` and shifts every other field one slot along. In
+// the field the node decoded nothing until it next transmitted or rebooted, and it relayed one of those frames as is.
+//
+// Pinned: a frame addressed to node 0 is not delivered and counts as bad. No sender addresses node 0, so this costs a
+// healthy radio nothing. Regression guarded: delivering a misread frame, which the router would take at face value and,
+// for a shifted broadcast, relay onto the mesh with a garbage header.
+static void test_handleReceiveInterrupt_frameToNodeZeroIsDropped()
+{
+    RxDeliveryRig rig;
+    TestableRadioLibInterface radioIf;
+    uint8_t toZero[sizeof(rig.frame)];
+    memcpy(toZero, rig.frame, sizeof(toZero));
+    PacketHeader h;
+    memcpy(&h, toZero, sizeof(h));
+    h.to = 0;
+    memcpy(toZero, &h, sizeof(h));
+
+    radioIf.receiveCaptured(toZero, sizeof(toZero), true, true);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.counter.received, "a frame addressed to node 0 must not be delivered");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxBad);
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf.rxGood);
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a broadcast is delivered as before");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+}
+
+// The slip in the test above begins on a frame shorter than a Meshtastic header (in the field log, on every one of the
+// three such frames) and shows afterwards as frames addressed to node 0. Either one has the re-arm that follows ask the
+// driver to put its RX buffer back in step, once: the LR11x0 resets the chip, which is what a reboot did.
+//
+// Pinned: a too-short frame and a frame to node 0 each lead to one resync at the next re-arm, and a good frame to none;
+// the request is spent by that re-arm. Regression guarded: a slipped LR11x0 left deaf until it happens to transmit, or
+// a chip reset on every re-arm once one bad frame was seen.
+static void test_rearmReceive_resyncsAfterTooShortOrNodeZeroFrame()
+{
+    RxDeliveryRig rig;
+    TestableRadioLibInterface radioIf;
+
+    radioIf.receiveCaptured(rig.frame, sizeof(PacketHeader) - 1, true, true);
+    TEST_ASSERT_EQUAL_UINT32(0, rig.counter.received);
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxResyncs, "a frame shorter than a header must ask for a resync");
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxResyncs, "the re-arm that acted on it spends the request");
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxResyncs, "a good frame must not reset the chip");
+
+    PacketHeader h;
+    memcpy(&h, rig.frame, sizeof(h));
+    h.to = 0;
+    memcpy(rig.frame, &h, sizeof(h));
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, radioIf.rxResyncs, "a frame to node 0 must ask for a resync");
 }
 
 // RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp:
@@ -1853,6 +1924,8 @@ void setup()
     RUN_TEST(test_handleReceiveInterrupt_capturedFrameWithoutHeaderCrcIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
+    RUN_TEST(test_handleReceiveInterrupt_frameToNodeZeroIsDropped);
+    RUN_TEST(test_rearmReceive_resyncsAfterTooShortOrNodeZeroFrame);
     RUN_TEST(test_staleRxFlagAction_keepsFlagsInsideTheWindow);
     RUN_TEST(test_staleRxFlagAction_windowEndsAtExactlyOneMaxPacket);
     RUN_TEST(test_staleRxFlagAction_barePreambleIsOnlyCleared);

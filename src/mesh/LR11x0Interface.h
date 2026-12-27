@@ -126,6 +126,11 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
 
+    /** Reset the chip after a frame that can have slipped its RX buffer pointer (Lora-net/SWDR001#9); at most once a
+     *  minute, so a chip that keeps slipping still spends nearly all its time listening */
+    bool resyncRxBuffer() override;
+    uint32_t lastRxResyncMs = 0; // 0: never
+
     /// The TCXO Vref that init() settled on, so reinitChip() can begin() with the same oscillator setup
     float resolvedTcxoVoltage = 0;
 };
