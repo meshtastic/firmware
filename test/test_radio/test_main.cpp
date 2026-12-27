@@ -15,6 +15,7 @@
 #include "MeshRadio.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "PortduinoGlue.h"
 #include "RadioInterface.h"
 #include "RadioLibInterface.h"
 #include "Router.h"
@@ -92,6 +93,8 @@ class TestableRadioInterface : public RadioInterface
     uint8_t getCr() const { return cr; }
     uint8_t getSf() const { return sf; }
     float getBw() const { return bw; }
+    int8_t getPower() const { return power; }
+    void limitPowerPublic(int8_t loraMaxPower) { limitPower(loraMaxPower); }
 
     size_t beginSendingPublic(meshtastic_MeshPacket *p) { return beginSending(p); }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
@@ -1298,6 +1301,64 @@ static void test_earlyRelay_clientBaseDirectFavoriteClientBaseIsLate()
                                     meshtastic_Config_DeviceConfig_Role_CLIENT_BASE));
 }
 
+// RadioInterface::limitPower() in src/mesh/RadioInterface.cpp: turns config.lora.tx_power into the chip
+// drive by subtracting the board's PA gain, then clamps to the driver's ceiling.
+// Why: tx_power is a client-supplied int8_t with no lower bound. Subtracting the gain in int8_t made a
+// very low request wrap to a large positive value, which the ceiling then turned into full drive: asking
+// for the least power transmitted the most. On a 1 W PA board that also exceeds the vendor's drive limit.
+// Regression guarded: doing the subtraction in int8_t again (or dropping the INT8_MIN clamp).
+struct PaGainScope {
+    int savedPoints = portduino_config.num_pa_points;
+    uint16_t savedGain[22];
+    bool savedLicensed = devicestate.owner.is_licensed;
+    int8_t savedTxPower = config.lora.tx_power;
+    PaGainScope(int points, const uint16_t *gain)
+    {
+        memcpy(savedGain, portduino_config.tx_gain_lora, sizeof(savedGain));
+        portduino_config.num_pa_points = points;
+        memcpy(portduino_config.tx_gain_lora, gain, points * sizeof(uint16_t));
+        devicestate.owner.is_licensed = false;
+    }
+    ~PaGainScope()
+    {
+        portduino_config.num_pa_points = savedPoints;
+        memcpy(portduino_config.tx_gain_lora, savedGain, sizeof(savedGain));
+        devicestate.owner.is_licensed = savedLicensed;
+        config.lora.tx_power = savedTxPower;
+    }
+};
+
+// Wio Tracker L1 Pro 1W curve and ceiling.
+static const uint16_t kL1Pro1wGain[22] = {18, 18, 18, 18, 18, 18, 17, 17, 17, 17, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16};
+
+static void test_limitPower_curveVeryLowRequestStaysLow()
+{
+    PaGainScope scope(22, kL1Pro1wGain);
+    config.lora.tx_power = -115; // -115 - 18 = -133 wrapped to +123 in int8_t
+    testRadio->limitPowerPublic(12);
+    TEST_ASSERT_LESS_OR_EQUAL_INT(-9, testRadio->getPower()); // at or below the SX126x floor
+}
+
+static void test_limitPower_singleGainVeryLowRequestStaysLow()
+{
+    const uint16_t gain[1] = {25}; // EBYTE E22-900M33S
+    PaGainScope scope(1, gain);
+    config.lora.tx_power = -110; // -110 - 25 = -135 wrapped to +121 in int8_t
+    testRadio->limitPowerPublic(8);
+    TEST_ASSERT_LESS_OR_EQUAL_INT(-9, testRadio->getPower());
+}
+
+static void test_limitPower_curveNormalRequestsUnchanged()
+{
+    PaGainScope scope(22, kL1Pro1wGain);
+    config.lora.tx_power = 20;
+    testRadio->limitPowerPublic(12);
+    TEST_ASSERT_EQUAL_INT(2, testRadio->getPower());
+    config.lora.tx_power = 30; // US limit; the curve asks for 14, the ceiling holds it at 12
+    testRadio->limitPowerPublic(12);
+    TEST_ASSERT_EQUAL_INT(12, testRadio->getPower());
+}
+
 void setUp(void)
 {
     mockMeshService = new MockMeshService();
@@ -1736,6 +1797,9 @@ void setup()
     initializeTestEnvironment();
 
     UNITY_BEGIN();
+    RUN_TEST(test_limitPower_curveVeryLowRequestStaysLow);
+    RUN_TEST(test_limitPower_singleGainVeryLowRequestStaysLow);
+    RUN_TEST(test_limitPower_curveNormalRequestsUnchanged);
     RUN_TEST(test_lr20x0BandClassification);
     RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);
