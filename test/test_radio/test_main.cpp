@@ -16,6 +16,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PortduinoGlue.h"
+#include "PowerMon.h"
 #include "RadioInterface.h"
 #include "RadioLibInterface.h"
 #include "Router.h"
@@ -1051,12 +1052,17 @@ struct RxDeliveryRig {
     CountingRxRouter counter;
     Router *savedRouter = router;
     AirTime *savedAirTime = airTime;
+    bool installedPowerMon = false; // a re-arm reports through powerMon, which boot normally creates
     uint8_t frame[sizeof(PacketHeader) + 4] = {};
 
     RxDeliveryRig()
     {
         router = &counter;
         airTime = new AirTime();
+        if (!powerMon) {
+            powerMonInit();
+            installedPowerMon = true;
+        }
         PacketHeader h = {};
         h.to = NODENUM_BROADCAST;
         h.from = 0x0e807cf0;
@@ -1068,6 +1074,10 @@ struct RxDeliveryRig {
     }
     ~RxDeliveryRig()
     {
+        if (installedPowerMon) {
+            delete powerMon;
+            powerMon = nullptr;
+        }
         delete airTime;
         airTime = savedAirTime;
         router = savedRouter;
