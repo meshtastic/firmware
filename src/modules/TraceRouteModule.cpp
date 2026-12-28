@@ -573,7 +573,17 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
     }
 
     if (runState == TRACEROUTE_STATE_TRACKING) {
-        LOG_INFO("TraceRoute already in progress");
+        //Gives an error message if you try to traceroute while a traceroute is in progress and blocks the attempt to traceroute.
+        unsigned long wait = (trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000;
+        bannerText = String("Wait for ") + String(wait) + String("s");
+        resultText = "";
+        clearResultLines();
+
+        requestFocus();
+        UIFrameEvent e;
+        e.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
+        notifyObservers(&e);
+        LOG_INFO("TraceRoute has %lu seconds left", wait);
         return false;
     }
 
