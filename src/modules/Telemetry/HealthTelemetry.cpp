@@ -248,10 +248,15 @@ meshtastic_MeshPacket *HealthTelemetryModule::allocReply()
         }
         // Check for a request for health metrics
         if (decoded->which_variant == meshtastic_Telemetry_health_metrics_tag) {
+            if (isReplyTooSoon(req, lastReplyMs)) {
+                LOG_DEBUG("Skip Health telemetry reply: sent one <3min ago");
+                ignoreRequest = true; // no reply and no NAK
+                return NULL;
+            }
             meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
             if (getHealthTelemetry(&m)) {
                 LOG_INFO("Health telemetry reply to request");
-                return allocDataProtobuf(m);
+                return trackReply(req, allocDataProtobuf(m), lastReplyMs);
             } else {
                 return NULL;
             }
