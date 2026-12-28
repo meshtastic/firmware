@@ -574,7 +574,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
 
     if (runState == TRACEROUTE_STATE_TRACKING) {
         //Gives an error message if you try to traceroute while a traceroute is in progress and blocks the attempt to traceroute.
-        unsigned long wait = (trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000;
+        unsigned long wait = max((trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000,0);
         bannerText = String("Wait for ") + String(wait) + String("s");
         resultText = "";
         clearResultLines();
@@ -589,7 +589,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
 
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
         // Cooldown
-        unsigned long wait = (cooldownMs - (now - lastTraceRouteTime)) / 1000;
+        unsigned long wait = max((cooldownMs - (now - lastTraceRouteTime)) / 1000,0);
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
@@ -725,7 +725,7 @@ void TraceRouteModule::launch(NodeNum node)
 
     unsigned long now = Time::stampMillis();
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
-        unsigned long wait = (cooldownMs - (now - lastTraceRouteTime)) / 1000;
+        unsigned long wait = map((cooldownMs - (now - lastTraceRouteTime)) / 1000,0);
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
