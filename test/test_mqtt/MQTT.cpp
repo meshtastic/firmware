@@ -147,14 +147,19 @@ class MockPubSubServer : public WiFiClient
             return 0;
         buffer_.clear();
         command_.clear();
+        lateReply_.clear();
         connected_ = true;
         return 1;
     }
 
     int available() override
     {
-        if (buffer_.empty())
+        if (buffer_.empty()) {
+            // Nothing for this caller, but there will be for the next one
+            if (!lateReply_.empty())
+                buffer_.push_back(std::exchange(lateReply_, {}));
             return 0;
+        }
         return buffer_.front().size();
     }
 
@@ -220,7 +225,7 @@ class MockPubSubServer : public WiFiClient
 
         case MQTTPINGREQ:
             LOG_DEBUG("MQTTPINGREQ");
-            buffer_.push_back(std::string("\xd0\x00", 2));
+            (delayReplies_ ? lateReply_ : buffer_.emplace_back()) = std::string("\xd0\x00", 2);
             break;
 
         case MQTTPUBLISH: {
@@ -255,6 +260,8 @@ class MockPubSubServer : public WiFiClient
     bool refuseConnection_ = false;       // Simulate a failed connection.
     bool failWrites_ = false;             // Simulate a stalled connection: writes fail but the socket stays open.
     bool leaveUnread_ = false;            // Simulate a server that stopped reading: writes succeed but never reach it.
+    bool delayReplies_ = false;           // Ping replies arrive just after the client has looked for them.
+    std::string lateReply_;               // The reply held back by delayReplies_.
     PacketId rejectId_ = 0;               // Close the connection whenever this packet arrives, as for a denied publish.
     int rejected_ = 0;                    // Times rejectId_ arrived.
     uint32_t ipAddress_ = 0x01010101;     // IP address of the MQTT server.
@@ -310,6 +317,7 @@ class MQTTUnitTest : public MQTT
     using MQTT::pingReplyTimeoutMs;
     using MQTT::reconnect;
     int queueSize() { return mqttQueue.numUsed() + (unconfirmed ? 1 : 0); }
+    int unconfirmedTries() { return unconfirmed ? unconfirmed->tries : 0; }
     void reportToMap(std::optional<uint32_t> precision = std::nullopt)
     {
         if (precision.has_value())
@@ -961,6 +969,38 @@ void test_sendQueued_resendsWhenReplyIsLost(void)
 
     loopUntil([] { return pubsub->published_.size() >= 3; });
     TEST_ASSERT_EQUAL_STRING("101 101 102", publishedIds().c_str());
+}
+
+// A ping reply can arrive at any moment, also right after the MQTT thread looked for it. If PubSubClient then reads it, it
+// confirms nothing: the drain stops, and a healthy link is dropped when the ping times out.
+void test_sendQueued_replyArrivingAfterTheCheckConfirms(void)
+{
+    pubsub->delayReplies_ = true;
+    queueWhileDisconnected({101, 102, 103});
+
+    loopUntil([] { return pubsub->published_.size() >= 3 && unitTest->queueSize() == 0; });
+    TEST_ASSERT_EQUAL_STRING("101 102 103", publishedIds().c_str());
+    TEST_ASSERT_EQUAL(0, unitTest->queueSize());
+}
+
+// The pool for messages to the phone runs out when the phone reads slowly. A queued packet must wait for room there.
+void test_sendQueued_fullProxyPoolKeepsPacket(void)
+{
+    std::list<meshtastic_MqttClientProxyMessage *> held;
+    while (meshtastic_MqttClientProxyMessage *m = mqttClientProxyMessagePool.allocZeroed())
+        held.push_back(m);
+    queueWhileDisconnected({101, 102});
+    moduleConfig.mqtt.proxy_to_client_enabled = true;
+
+    const bool tried = loopUntil([] { return unitTest->unconfirmedTries() >= 1; });
+    const bool noneSent = mockMeshService->messages_.empty();
+    for (meshtastic_MqttClientProxyMessage *m : held)
+        mqttClientProxyMessagePool.release(m);
+    TEST_ASSERT_TRUE(tried);
+    TEST_ASSERT_TRUE(noneSent);
+
+    loopUntil([] { return mockMeshService->messages_.size() >= 2; });
+    TEST_ASSERT_EQUAL_STRING("101 102", proxiedIds().c_str());
 }
 
 // Some servers close the connection on a publish they do not allow. Resending such a packet forever would block the
@@ -2033,6 +2073,8 @@ void setup()
     RUN_TEST(test_sendQueued_linkDyingUnreadLosesNothing);
     RUN_TEST(test_sendQueued_newPacketWaitsForUnconfirmedPacket);
     RUN_TEST(test_sendQueued_resendsWhenReplyIsLost);
+    RUN_TEST(test_sendQueued_replyArrivingAfterTheCheckConfirms);
+    RUN_TEST(test_sendQueued_fullProxyPoolKeepsPacket);
     RUN_TEST(test_sendQueued_rejectedPacketDoesNotBlockQueue);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);
     RUN_TEST(test_receiveEmptyMeshPacket);

@@ -17,6 +17,7 @@
 #include <EthernetClient.h>
 #endif
 
+#include <atomic>
 #include <memory>
 #if HAS_NETWORKING
 #include <PubSubClient.h>
@@ -76,7 +77,8 @@ class MQTT : private concurrency::OSThread
 
     /// Taken from the queue but not yet known to have reached the broker. Only runOnce() may change it.
     std::unique_ptr<QueueEntry> unconfirmed;
-    bool awaitingPingReply = false; // The broker's reply confirms the entry above
+    std::atomic<bool> holdsUnconfirmed{false}; // For onSend(), which may run on another task
+    bool awaitingPingReply = false;            // The broker's reply confirms the entry above
     uint32_t pingSentMs = 0;
     uint32_t pingReplyTimeoutMs = 10 * 1000;
 
@@ -141,6 +143,8 @@ class MQTT : private concurrency::OSThread
     /// Called when a new publish arrives from the MQTT server
     void onReceive(char *topic, byte *payload, size_t length);
 
+    void releaseUnconfirmed();
+
     /// Publish the oldest queued packet, unless the one before it is still unconfirmed.
     void publishQueuedMessages();
 
@@ -149,7 +153,8 @@ class MQTT : private concurrency::OSThread
     Client *brokerClient = nullptr;
 
     /// Release the unconfirmed packet if the broker has replied to the ping sent after it.
-    void checkPingReply();
+    /// Returns false if nothing has arrived that pubSub.loop() could read.
+    bool checkPingReply();
 #endif
 
     void publishNodeInfo();

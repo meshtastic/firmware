@@ -631,8 +631,9 @@ int32_t MQTT::runOnce()
         return 200;
     }
 #if HAS_NETWORKING
-    checkPingReply();
-    if (!pubSub.loop()) {
+    // loop() would swallow a ping reply that arrives after we looked, so let it read only what we have seen
+    const bool linkUp = (awaitingPingReply && !checkPingReply()) ? pubSub.connected() : pubSub.loop();
+    if (!linkUp) {
         if (!wantConnection)
             return 5000; // If we don't want connection now, check again in 5 secs
         else {
@@ -741,6 +742,13 @@ void MQTT::publishNodeInfo()
 {
     // TODO: NodeInfo broadcast over MQTT only (NODENUM_BROADCAST_NO_LORA)
 }
+
+void MQTT::releaseUnconfirmed()
+{
+    unconfirmed.reset();
+    holdsUnconfirmed = false;
+}
+
 void MQTT::publishQueuedMessages()
 {
     const bool proxy = moduleConfig.mqtt.proxy_to_client_enabled;
@@ -760,13 +768,14 @@ void MQTT::publishQueuedMessages()
     if (!unconfirmed) {
         if (mqttQueue.isEmpty())
             return;
+        holdsUnconfirmed = true; // Before the queue can look empty to onSend()
         unconfirmed.reset(mqttQueue.dequeuePtr(0));
     }
 
     // Some brokers close the connection on a publish they don't allow: don't let that packet block the queue
     if (unconfirmed->tries++ >= maxQueuePublishTries) {
         LOG_WARN("MQTT packet not confirmed after %u tries, drop it", maxQueuePublishTries);
-        unconfirmed.reset();
+        releaseUnconfirmed();
         return;
     }
 
@@ -774,7 +783,8 @@ void MQTT::publishQueuedMessages()
     const bool published = publish(unconfirmed->topic.c_str(), unconfirmed->envBytes.data(), unconfirmed->envBytes.size(), false);
     if (proxy) {
         awaitingPingReply = false;
-        unconfirmed.reset();
+        if (published) // else no room for it on the way to the phone, try again
+            releaseUnconfirmed();
         return;
     }
 #if HAS_NETWORKING
@@ -792,15 +802,16 @@ void MQTT::publishQueuedMessages()
 }
 
 #if HAS_NETWORKING
-void MQTT::checkPingReply()
+bool MQTT::checkPingReply()
 {
-    if (!awaitingPingReply)
-        return;
-    // Called once before each pubSub.loop(), which reads one whole packet, so the next byte always starts a packet
-    if (brokerClient->available() > 0 && brokerClient->peek() == MQTTPINGRESP) {
+    if (brokerClient->available() <= 0)
+        return false;
+    // pubSub.loop() reads one whole packet per call, so the next byte always starts a packet
+    if (brokerClient->peek() == MQTTPINGRESP) {
         awaitingPingReply = false;
-        unconfirmed.reset();
+        releaseUnconfirmed();
     }
+    return true;
 }
 #endif
 
@@ -887,7 +898,7 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
 
     const bool canPublish = moduleConfig.mqtt.proxy_to_client_enabled || this->isConnectedDirectly();
     // While a backlog drains, new packets join its end so they are not published ahead of older ones
-    if (canPublish && mqttQueue.isEmpty() && !unconfirmed) {
+    if (canPublish && mqttQueue.isEmpty() && !holdsUnconfirmed) {
         LOG_DEBUG("MQTT Publish %s, %u bytes", topic.c_str(), numBytes);
         publish(topic.c_str(), bytes, numBytes, false);
     } else {
