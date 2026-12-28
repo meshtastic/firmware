@@ -574,7 +574,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
 
     if (runState == TRACEROUTE_STATE_TRACKING) {
         //Gives an error message if you try to traceroute while a traceroute is in progress and blocks the attempt to traceroute.
-        unsigned long wait = clamp((trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000,unsigned long(0),unsigned long(trackingTimeoutMs/1000));
+        unsigned long wait = clamp((trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         resultText = "";
         clearResultLines();
@@ -589,7 +589,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
 
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
         // Cooldown
-        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,unsigned long(0),unsigned long(trackingTimeoutMs/1000));
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
@@ -725,7 +725,7 @@ void TraceRouteModule::launch(NodeNum node)
 
     unsigned long now = Time::stampMillis();
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
-        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,unsigned long(0),unsigned long(trackingTimeoutMs/1000));
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
@@ -897,7 +897,7 @@ int32_t TraceRouteModule::runOnce()
 
     // Update cooldown display every second
     if (runState == TRACEROUTE_STATE_COOLDOWN) {
-        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,unsigned long(0),unsigned long(trackingTimeoutMs/1000));
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
         if (wait > 0) {
             String newBannerText = String("Wait for ") + String(wait) + String("s");
             bannerText = newBannerText;
