@@ -423,7 +423,7 @@ void NextHopRouter::cancelRelayAnsweredBy(const meshtastic_MeshPacket *reply)
         stopRetransmission(origFrom, origId);
 
     if (iface && iface->cancelSendingTo(origFrom, origId, answeredBy)) {
-        LOG_DEBUG("Rxd an ACK/reply not for me, cancel rebroadcast of 0x%08x", origId);
+        LOG_DEBUG("Answered elsewhere, cancel rebroadcast of 0x%08x", origId);
         removeRelayer(nodeDB->getLastByteOfNodeNum(getNodeNum()), origId, origFrom);
     }
 }

@@ -1,23 +1,26 @@
 name: Post Web Flasher Build Placeholder
 
-# Drops an immediate "build in progress" comment when a PR opens, so the web
+# Drops a "build in progress" comment when a PR's CI run starts, so the web
 # flasher entry shows up right away. The real CI-driven workflow
 # (flasher-link-comment.yml) later replaces it in place via the shared marker.
 #
-# SECURITY: this uses pull_request_target (write token, runs for fork PRs) but is
-# safe because it never checks out or runs PR code and posts a fully static body
-# - no PR title, branch name, or other untrusted input is used anywhere.
+# SECURITY: workflow_run has a write token, also for fork PRs. This is safe because
+# it never checks out or runs PR code and posts a fully static body - no PR title,
+# branch name, or other untrusted input is used anywhere.
 
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 
 permissions:
   pull-requests: write
 
 jobs:
   post-placeholder:
-    if: github.repository == 'meshtastic/firmware'
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.repository == 'meshtastic/firmware'
     continue-on-error: true
     runs-on: ubuntu-26.04
     steps:
@@ -27,7 +30,18 @@ jobs:
           script: |
             const marker = '<!-- web-flasher-link -->';
             const { owner, repo } = context.repo;
-            const pr = context.payload.pull_request;
+            const run = context.payload.workflow_run;
+
+            // workflow_run.pull_requests is empty for fork PRs, so match the head SHA
+            // (same lookup as the real workflow).
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            const pr = openPrs.find((p) => p.head.sha === run.head_sha);
+            if (!pr) {
+              core.info(`No open pull request matches commit ${run.head_sha}; skipping.`);
+              return;
+            }
 
             // Trusted authors only (matches the real workflow). author_association
             // can't reflect private org membership for the token, so concealed

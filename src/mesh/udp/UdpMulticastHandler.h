@@ -1,8 +1,10 @@
 #pragma once
 #if HAS_UDP_MULTICAST
+#include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "main.h"
 #include "mesh/Router.h"
+#include "mesh/udp/UdpRxQueue.h"
 
 #if HAS_ETHERNET && defined(ARCH_NRF52)
 #include "mesh/eth/ethClient.h"
@@ -24,10 +26,19 @@
 
 #define UDP_MULTICAST_DEFAUL_PORT 4403 // Default port for UDP multicast is same as TCP api server
 
-class UdpMulticastHandler final
+// The receive callback runs on the UDP task (libuv's thread on meshtasticd, async_udp on ESP32), but the router's
+// receive queue and the packet pool belong to the main loop. The callback only queues the datagram; runOnce() decodes it.
+#ifdef ARCH_NRF52
+static constexpr size_t UDP_RX_SLOTS = 4;
+#else
+static constexpr size_t UDP_RX_SLOTS = 8;
+#endif
+static constexpr int32_t UDP_RX_POLL_MS = 20;
+
+class UdpMulticastHandler final : private concurrency::OSThread
 {
   public:
-    UdpMulticastHandler() : isRunning(false) { udpIpAddress = IPAddress(239, 0, 0, 69); }
+    UdpMulticastHandler() : concurrency::OSThread("UdpMulticast"), isRunning(false) { udpIpAddress = IPAddress(239, 0, 0, 69); }
 
     void start()
     {
@@ -65,6 +76,7 @@ class UdpMulticastHandler final
         isRunning = false;
     }
 
+    // On the UDP task: hand the datagram to the main loop.
     void onReceive(AsyncUDPPacket &packet)
     {
         if (!isRunning) {
@@ -78,9 +90,26 @@ class UdpMulticastHandler final
         // FIXME(PORTDUINO): arduino lacks IPAddress::toString()
         LOG_DEBUG("UDP broadcast from: %s, len=%u", packet.remoteIP().toString().c_str(), packetLength);
 #endif
+        if (!rxQueue.push(packet.data(), packetLength))
+            LOG_WARN("UDP drop: queue full or len %u too long", packetLength);
+    }
+
+    int32_t runOnce() override
+    {
+        static uint8_t datagram[meshtastic_MeshPacket_size];
+        rxQueue.drain(datagram, [this](const uint8_t *data, size_t len) { handleDatagram(data, len); });
+        return UDP_RX_POLL_MS; // anything left over waits for the next poll
+    }
+
+    // On the main loop: decode and hand to the router.
+    void handleDatagram(const uint8_t *data, size_t packetLength)
+    {
+        if (!isRunning) {
+            return;
+        }
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
         LOG_DEBUG("Decoding MeshPacket from UDP len=%u", packetLength);
-        bool isPacketDecoded = pb_decode_from_bytes(packet.data(), packetLength, &meshtastic_MeshPacket_msg, &mp);
+        bool isPacketDecoded = pb_decode_from_bytes(data, packetLength, &meshtastic_MeshPacket_msg, &mp);
         if (isPacketDecoded && router && mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
             // Drop packets with spoofed local origin - no legitimate LAN node should send from=0 or our own nodeNum
             if (isFromUs(&mp)) {
@@ -149,5 +178,6 @@ class UdpMulticastHandler final
     IPAddress udpIpAddress;
     AsyncUDP udp;
     bool isRunning;
+    UdpRxQueue<UDP_RX_SLOTS, meshtastic_MeshPacket_size> rxQueue;
 };
 #endif // HAS_UDP_MULTICAST

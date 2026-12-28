@@ -24,6 +24,10 @@ bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p);
 bool coerceCoordinatePacketToPositionChannel(meshtastic_MeshPacket *p);
 bool willUsePki(const meshtastic_MeshPacket *p);
 
+/// The channel index an outgoing packet is encrypted with: a DM from us with channel 0 that is not marked
+/// pki_encrypted goes out on the channel its destination was last heard on.
+ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p);
+
 /// rx_time/has_rx_time for "now": a real epoch when the clock is trustworthy, else a
 /// Time::getUptimeSecs() placeholder with valid=false. Uptime seconds are monotonic, so
 /// reconciliation against a later epoch is exact at any age.
@@ -359,8 +363,17 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 #endif
 };
 
-enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT };
-enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT, NAK_UNKNOWN_PUBKEY, NAK_NO_CHANNEL };
+// DECODE_SIGNATURE_MISMATCH: a signature failed against the key we hold for the sender, or the one its NodeInfo claims.
+enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT, DECODE_SIGNATURE_MISMATCH };
+// SIGNATURE_MISMATCH_RELAY_ONLY: relay as OPAQUE_RELAY_ONLY, but it decrypted on a channel, so it is never uplinked as PKI.
+enum class RoutingAuthVerdict {
+    ACCEPT,
+    OPAQUE_RELAY_ONLY,
+    REJECT,
+    NAK_UNKNOWN_PUBKEY,
+    NAK_NO_CHANNEL,
+    SIGNATURE_MISMATCH_RELAY_ONLY
+};
 
 /** FIXME - move this into a mesh packet class
  * Remove any encryption and decode the protobufs inside this packet (if necessary).
@@ -384,8 +397,8 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p);
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 /** Enforce the configured XEdDSA receive policy. The caller must hold cryptLock.
- * Returns false when the packet must be dropped. */
-bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p);
+ * Returns false when the packet must be dropped; *keyMismatch says whether a signature failed against a key. */
+bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p, bool *keyMismatch = nullptr);
 #endif
 
 #if !(MESHTASTIC_EXCLUDE_PKI)

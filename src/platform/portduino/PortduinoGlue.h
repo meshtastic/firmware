@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -18,6 +19,20 @@
 // YAML below (emit_yaml / loadConfig / readGPIOFromYaml) is likewise guarded.
 #include "yaml-cpp/yaml.h"
 #endif
+
+// On Windows /etc resolves to C:\etc, which any user can create, so the Linux config root maps to
+// the ProgramData directory that the MSI locks down.
+inline std::string hostConfigPath(const std::string &path)
+{
+#ifdef _WIN32
+    const std::string linuxRoot = "/etc/meshtasticd/";
+    if (path.rfind(linuxRoot, 0) == 0) {
+        const char *programData = std::getenv("ProgramData");
+        return std::string(programData ? programData : "C:\\ProgramData") + "\\Meshtastic\\" + path.substr(linuxRoot.size());
+    }
+#endif
+    return path;
+}
 
 extern struct portduino_status_struct {
     bool LoRa_in_error = false;
@@ -56,7 +71,22 @@ inline const std::unordered_map<std::string, std::string> configProducts = {
     {"RAK6421-13300-S1", "lora-RAK6421-13300-slot1.yaml"},
     {"RAK6421-13300-S2", "lora-RAK6421-13300-slot2.yaml"}};
 
-enum screen_modules { no_screen, x11, fb, st7789, st7735, st7735s, st7796, ili9341, ili9342, ili9486, ili9488, hx8357d, hub75 };
+enum screen_modules {
+    no_screen,
+    x11,
+    fb,
+    st7789,
+    st7735,
+    st7735s,
+    st7796,
+    ili9341,
+    ili9342,
+    ili9486,
+    ili9488,
+    hx8357d,
+    hub75,
+    virtual_screen
+};
 enum touchscreen_modules { no_touchscreen, xpt2046, stmpe610, gt911, ft5x06 };
 enum portduino_log_level { level_error, level_warn, level_info, level_debug, level_trace };
 enum lora_module_enum {
@@ -182,10 +212,10 @@ extern struct portduino_config_struct {
         {use_sx1268, "sx1268"}, {use_sx1280, "sx1280"}, {use_lr1110, "lr1110"}, {use_lr1120, "lr1120"},
         {use_lr1121, "lr1121"}, {use_llcc68, "LLCC68"}, {use_lr2021, "lr2021"}, {use_transparent, "transparent"}};
 
-    std::map<screen_modules, std::string> screen_names = {{x11, "X11"},         {fb, "FB"},           {st7789, "ST7789"},
-                                                          {st7735, "ST7735"},   {st7735s, "ST7735S"}, {st7796, "ST7796"},
-                                                          {ili9341, "ILI9341"}, {ili9342, "ILI9342"}, {ili9486, "ILI9486"},
-                                                          {ili9488, "ILI9488"}, {hx8357d, "HX8357D"}, {hub75, "HUB75"}};
+    std::map<screen_modules, std::string> screen_names = {
+        {x11, "X11"},         {fb, "FB"},           {st7789, "ST7789"},         {st7735, "ST7735"},   {st7735s, "ST7735S"},
+        {st7796, "ST7796"},   {ili9341, "ILI9341"}, {ili9342, "ILI9342"},       {ili9486, "ILI9486"}, {ili9488, "ILI9488"},
+        {hx8357d, "HX8357D"}, {hub75, "HUB75"},     {virtual_screen, "Virtual"}};
 
     lora_module_enum lora_module;
     bool has_rfswitch_table = false;
@@ -334,11 +364,12 @@ extern struct portduino_config_struct {
 
     // Webserver
     std::string webserver_root_path = "";
-    std::string webserver_ssl_key_path = "/etc/meshtasticd/ssl/private_key.pem";
-    std::string webserver_ssl_cert_path = "/etc/meshtasticd/ssl/certificate.pem";
+    std::string webserver_ssl_key_path = hostConfigPath("/etc/meshtasticd/ssl/private_key.pem");
+    std::string webserver_ssl_cert_path = hostConfigPath("/etc/meshtasticd/ssl/certificate.pem");
     int webserverport = -1;
     int webserver_http_port = -1;
     bool webserver_http_bind_all = false;
+    std::string webserver_hostname = ""; // a name the web API answers to besides this host's own, e.g. a reverse proxy's
 
     // Bluetooth (BLE peripheral via BlueZ; Linux only, and only when built with
     // sdbus-c++)
@@ -371,7 +402,7 @@ extern struct portduino_config_struct {
     std::string mac_address_source = "";
     int api_port = -1;
     std::string config_directory = "";
-    std::string available_directory = "/etc/meshtasticd/available.d/";
+    std::string available_directory = hostConfigPath("/etc/meshtasticd/available.d/");
     int maxtophone = 100;
     int MaxNodes = 200;
 
@@ -781,6 +812,8 @@ extern struct portduino_config_struct {
                 out << YAML::Key << "HTTPPort" << YAML::Value << webserver_http_port;
             if (webserver_http_bind_all)
                 out << YAML::Key << "HTTPBindAll" << YAML::Value << true;
+            if (webserver_hostname != "")
+                out << YAML::Key << "Hostname" << YAML::Value << webserver_hostname;
             out << YAML::EndMap; // Webserver
         }
 
