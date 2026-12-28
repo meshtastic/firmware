@@ -15,8 +15,9 @@ FlipperLink *flipperLink = nullptr;
 
 namespace
 {
-constexpr int32_t RETRY_MS = 1000; // pause between scans, so the phone-facing peripheral role gets airtime
-constexpr int32_t SCAN_MS = 3000;
+constexpr int32_t POLL_MS = 1000;
+constexpr uint32_t SCAN_PERIOD_MS = 20000; // start to start, trades a slower link-up for power and airtime
+constexpr int32_t SCAN_MS = 3000;          // a Flipper left idle advertises only every 1 to 2.5 s
 constexpr int32_t CONNECT_TIMEOUT_MS = 10000;
 constexpr uint32_t DISCOVERY_TIMEOUT_MS = 15000;
 constexpr uint32_t REJECT_MS = 5 * 60 * 1000UL;
@@ -185,7 +186,7 @@ int32_t FlipperLink::runOnce()
     if (state == State::UP) {
         if (!api && !openSession()) {
             drop("no heap for session");
-            return RETRY_MS;
+            return POLL_MS;
         }
         return api->service();
     }
@@ -197,11 +198,11 @@ int32_t FlipperLink::runOnce()
 
     if (state == State::STOPPED)
         return disable();
-    if (state == State::IDLE)
+    if (state == State::IDLE && (!lastScanAtMs || Throttle::hasElapsed(lastScanAtMs, SCAN_PERIOD_MS)))
         startScan();
     else if (state == State::DISCOVERING && Throttle::hasElapsed(connectedAtMs, DISCOVERY_TIMEOUT_MS))
         drop("discovery timed out");
-    return RETRY_MS;
+    return POLL_MS;
 }
 
 bool FlipperLink::openSession()
@@ -222,11 +223,12 @@ void FlipperLink::startScan()
 
     ble_gap_disc_params params = {};
     params.itvl = BLE_GAP_SCAN_ITVL_MS(160);
-    params.window = BLE_GAP_SCAN_WIN_MS(80);
+    params.window = BLE_GAP_SCAN_WIN_MS(160); // no gaps, so one scan is enough to hear an idle Flipper
     params.filter_duplicates = 1;
 
     if (!advance(State::IDLE, State::SCANNING))
         return;
+    lastScanAtMs = Time::stampMillis();
     const int rc = ble_gap_disc(ownAddrType, SCAN_MS, &params, onGapEvent, this);
     if (rc != 0) {
         LOG_WARN("FlipperLink: scan failed, rc=%d", rc);

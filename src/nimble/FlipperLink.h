@@ -115,6 +115,7 @@ class FlipperLink : private concurrency::OSThread
     std::atomic<State> state{State::STOPPED};
     std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
     std::atomic<uint32_t> connectedAtMs{0};
+    uint32_t lastScanAtMs = 0; // 0 means never, main task only
 
     FlipperLinkStream stream;
     std::unique_ptr<FlipperLinkAPI, MallocDeleter> api;
