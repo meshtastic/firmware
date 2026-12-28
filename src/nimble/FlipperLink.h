@@ -11,12 +11,13 @@
 #include "mesh/StreamFrameWriter.h"
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
 
 // Client link to a Flipper Zero running ZeroMesh. Its radio is peripheral-only, so the node dials out and
-// speaks StreamAPI framing over GATT. No pairing on the Flipper side: neither authenticated nor encrypted.
+// speaks StreamAPI framing over GATT. Only to the one Flipper the user paired by comparing codes on both screens.
 // Clients share one toPhoneQueue and a packet goes to whoever reads it first: connect a phone or a Flipper, not both.
 
 /// Arduino Stream over the pair of remote characteristics. Filled from the NimBLE task, read from the main task.
@@ -74,19 +75,23 @@ class FlipperLink : private concurrency::OSThread
   public:
     FlipperLink() : concurrency::OSThread("FlipperLink") {}
 
-    /// Look for a Flipper and keep the link up. Call once the BLE stack is running.
+    /// Look for the paired Flipper and keep the link up. Call once the BLE stack is running.
     void setup();
 
     /// Drop the link. Call before the BLE stack is torn down.
     void shutdown();
 
     bool isConnected() const { return state == State::UP; }
+    bool isRunning() const { return state != State::STOPPED; }
+
+    /// Take the next Flipper whose code the user confirms, in place of the one paired before.
+    void startPairing();
 
   protected:
     int32_t runOnce() override;
 
   private:
-    enum class State : uint8_t { STOPPED, IDLE, SCANNING, CONNECTING, DISCOVERING, UP };
+    enum class State : uint8_t { STOPPED, IDLE, SCANNING, CONNECTING, SECURING, DISCOVERING, UP };
 
     struct MallocDeleter {
         void operator()(FlipperLinkAPI *p) const;
@@ -95,15 +100,24 @@ class FlipperLink : private concurrency::OSThread
     /// Move between states only if nothing else (shutdown(), a disconnect) got there first.
     bool advance(State from, State to) { return state.compare_exchange_strong(from, to); }
 
+    bool isPairing() const;
+    bool isScanDue();
     bool openSession();
     void startScan();
+    void rememberPeer();
+    void updateScreen();
+    void askUser(uint32_t code);
+    void answer(bool sameCode);
     void drop(const char *why);
     void reject(const char *why);
 
     // Everything below runs in the NimBLE task.
+    void wake();
     void onAdvertisement(const ble_gap_disc_desc &disc);
     void onConnect(int status, uint16_t conn);
-    void onDisconnect(int reason);
+    void onPasskey(const ble_gap_passkey_params &params);
+    void onEncryption(int status, uint16_t conn);
+    void onDisconnect(int reason, const ble_addr_t &peer);
     static int onGapEvent(ble_gap_event *event, void *arg);
     static int onMtu(uint16_t conn, const ble_gatt_error *error, uint16_t mtu, void *arg);
     static int onService(uint16_t conn, const ble_gatt_error *error, const ble_gatt_svc *svc, void *arg);
@@ -114,8 +128,18 @@ class FlipperLink : private concurrency::OSThread
 
     std::atomic<State> state{State::STOPPED};
     std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
-    std::atomic<uint32_t> connectedAtMs{0};
+    std::atomic<uint32_t> stepStartedAtMs{0};
     uint32_t lastScanAtMs = 0; // 0 means never, main task only
+
+    // The Flipper we talk to. Written while the link is up, so never while onAdvertisement() reads it.
+    std::optional<ble_addr_t> paired;
+
+    std::atomic<uint32_t> pairingSinceMs{0}; // 0 means the user did not ask to pair
+    std::atomic<bool> pairingPeer{false};    // the current peer is a candidate, not the paired one
+    std::atomic<bool> pairingFailed{false};
+    std::atomic<uint32_t> pendingCode{0}; // code + 1 waiting for the user, 0 means none
+    uint32_t shownCode = 0;               // the one on screen, main task only
+    bool showInstructions = false;        // main task only
 
     FlipperLinkStream stream;
     std::unique_ptr<FlipperLinkAPI, MallocDeleter> api;
@@ -124,10 +148,10 @@ class FlipperLink : private concurrency::OSThread
     uint16_t svcStart = 0, svcEnd = 0;
     uint16_t rxHandle = 0, txHandle = 0, cccdHandle = 0;
 
-    // Last peer that advertised our 16-bit id without being ZeroMesh, NimBLE task only.
+    // Last peer that turned out not to be ZeroMesh or failed to pair, NimBLE task only.
     ble_addr_t peerAddr = {};
     ble_addr_t rejectedAddr = {};
-    uint32_t rejectedAtMs = 0; // 0 means none
+    std::atomic<uint32_t> rejectedAtMs{0}; // 0 means none
 };
 
 extern FlipperLink *flipperLink;

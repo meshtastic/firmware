@@ -117,7 +117,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 // ESP32 BLE central link to a Flipper Zero running ZeroMesh, enabled per env by [flipper_link] in esp32-common.ini.
-// The peer cannot pair: it gets full client access, unauthenticated and unencrypted.
+// The Flipper gets full client access. The user pairs it on the node, which takes a screen and a button.
 #ifndef MESHTASTIC_ENABLE_FLIPPER_LINK
 #if defined(PIO_UNIT_TESTING) && defined(ARCH_PORTDUINO) // covers the shared client-state code; the link itself is ESP32 only
 #define MESHTASTIC_ENABLE_FLIPPER_LINK 1

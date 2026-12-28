@@ -6,10 +6,21 @@
 #error "MESHTASTIC_ENABLE_FLIPPER_LINK needs the sdkconfig from [flipper_link] in variants/esp32/esp32-common.ini"
 #endif
 
+#if !HAS_SCREEN
+#error "MESHTASTIC_ENABLE_FLIPPER_LINK needs a screen and a button: the user compares a code to pair"
+#endif
+
+#include "PowerFSM.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "concurrency/LockGuard.h"
+#include "graphics/Screen.h"
+#include "main.h"
+#include <Preferences.h>
 #include <new>
+
+#include "host/ble_sm.h"
+#include "host/ble_store.h"
 
 FlipperLink *flipperLink = nullptr;
 
@@ -19,8 +30,14 @@ constexpr int32_t POLL_MS = 1000;
 constexpr uint32_t SCAN_PERIOD_MS = 20000; // start to start, trades a slower link-up for power and airtime
 constexpr int32_t SCAN_MS = 3000;          // a Flipper left idle advertises only every 1 to 2.5 s
 constexpr int32_t CONNECT_TIMEOUT_MS = 10000;
+constexpr uint32_t SECURE_TIMEOUT_MS = 60000; // backstop, NimBLE gives up 30 s after the last step
 constexpr uint32_t DISCOVERY_TIMEOUT_MS = 15000;
 constexpr uint32_t REJECT_MS = 5 * 60 * 1000UL;
+constexpr uint32_t PAIRING_WINDOW_MS = 2 * 60 * 1000UL;
+constexpr uint32_t CONFIRM_MS = 25000;
+
+constexpr const char *PREFS_NAMESPACE = "flipper";
+constexpr const char *PREFS_PEER = "peer";
 
 // GATT allocates only from msys_1, shared with the phone's notifies (#11245). A chunk takes 2 blocks; leave 4.
 constexpr int TX_MIN_FREE_BLOCKS = CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT + 2 + 4;
@@ -50,6 +67,44 @@ bool advertisesZeroMesh(const ble_gap_disc_desc &disc)
             return true;
     }
     return false;
+}
+
+/// The controller reports a peer it resolved with an "identity" flavour of the same address type.
+bool isSameDevice(const ble_addr_t &a, const ble_addr_t &b)
+{
+    return memcmp(a.val, b.val, sizeof(a.val)) == 0 && (a.type & 1) == (b.type & 1);
+}
+
+/// True while we hold a key for this peer that came from comparing codes.
+bool hasTrustedBond(const ble_addr_t &peer)
+{
+    ble_store_key_sec key = {};
+    ble_store_value_sec bond = {};
+    key.peer_addr = peer;
+    return ble_store_read_peer_sec(&key, &bond) == 0 && bond.ltk_present && bond.authenticated && bond.sc;
+}
+
+/// Pair by comparing codes. NimBLE copies its settings into the request right away, so the phone's are put back.
+int requestCodeComparison(uint16_t conn)
+{
+    const auto ioCap = ble_hs_cfg.sm_io_cap;
+    const auto bonding = ble_hs_cfg.sm_bonding, mitm = ble_hs_cfg.sm_mitm, sc = ble_hs_cfg.sm_sc;
+
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_YESNO;
+    ble_hs_cfg.sm_bonding = ble_hs_cfg.sm_mitm = ble_hs_cfg.sm_sc = 1;
+    const int rc = ble_gap_security_initiate(conn);
+
+    ble_hs_cfg.sm_io_cap = ioCap;
+    ble_hs_cfg.sm_bonding = bonding;
+    ble_hs_cfg.sm_mitm = mitm;
+    ble_hs_cfg.sm_sc = sc;
+    return rc;
+}
+
+void showBanner(const char *message, uint32_t durationMs)
+{
+    if (screen)
+        screen->showSimpleBanner(message, durationMs);
 }
 } // namespace
 
@@ -156,10 +211,17 @@ void FlipperLink::MallocDeleter::operator()(FlipperLinkAPI *p) const
 
 void FlipperLink::setup()
 {
-    if (!advance(State::STOPPED, State::IDLE))
+    if (state != State::STOPPED)
         return;
 
-    LOG_WARN("FlipperLink: enabled, any ZeroMesh device in range gets unauthenticated client access");
+    Preferences prefs;
+    ble_addr_t peer;
+    if (prefs.begin(PREFS_NAMESPACE, false) && prefs.getBytes(PREFS_PEER, &peer, sizeof(peer)) == sizeof(peer))
+        paired = peer;
+    prefs.end();
+    state = State::IDLE;
+
+    LOG_INFO("FlipperLink: enabled, %s", paired ? "looking for the paired Flipper" : "no Flipper paired");
     enabled = true;
     setIntervalFromNow(0);
 }
@@ -167,6 +229,7 @@ void FlipperLink::setup()
 void FlipperLink::shutdown()
 {
     state = State::STOPPED;
+    pairingSinceMs = 0;
     stream.detach();
     ble_gap_disc_cancel();
     ble_gap_conn_cancel();
@@ -181,9 +244,35 @@ void FlipperLink::shutdown()
     // The session is left to runOnce(): an admin message can get us here from inside it.
 }
 
+void FlipperLink::startPairing()
+{
+    if (!isRunning())
+        return;
+    rejectedAtMs = 0;
+    pairingPeer = false; // an attempt still under way makes room, it did not fail
+    pairingSinceMs = Time::stampMillis();
+    showInstructions = true;
+    ble_gap_conn_cancel();
+    setIntervalFromNow(0);
+}
+
+bool FlipperLink::isPairing() const
+{
+    const uint32_t since = pairingSinceMs;
+    return since && Throttle::isWithinTimespanMs(since, PAIRING_WINDOW_MS);
+}
+
 int32_t FlipperLink::runOnce()
 {
+    updateScreen();
+    if (isPairing() && !pairingPeer && connHandle != BLE_HS_CONN_HANDLE_NONE) {
+        drop("making room to pair");
+        return POLL_MS;
+    }
+
     if (state == State::UP) {
+        if (!api && pairingPeer)
+            rememberPeer();
         if (!api && !openSession()) {
             drop("no heap for session");
             return POLL_MS;
@@ -198,11 +287,95 @@ int32_t FlipperLink::runOnce()
 
     if (state == State::STOPPED)
         return disable();
-    if (state == State::IDLE && (!lastScanAtMs || Throttle::hasElapsed(lastScanAtMs, SCAN_PERIOD_MS)))
+    if (state == State::IDLE && isScanDue())
         startScan();
-    else if (state == State::DISCOVERING && Throttle::hasElapsed(connectedAtMs, DISCOVERY_TIMEOUT_MS))
+    else if (state == State::SECURING && Throttle::hasElapsed(stepStartedAtMs, SECURE_TIMEOUT_MS))
+        drop("securing the link timed out");
+    else if (state == State::DISCOVERING && Throttle::hasElapsed(stepStartedAtMs, DISCOVERY_TIMEOUT_MS))
         drop("discovery timed out");
     return POLL_MS;
+}
+
+bool FlipperLink::isScanDue()
+{
+    if (isPairing())
+        return true;
+    return paired && (!lastScanAtMs || Throttle::hasElapsed(lastScanAtMs, SCAN_PERIOD_MS)) && hasTrustedBond(*paired);
+}
+
+/// The user confirmed this Flipper: from now on it is the only one we connect to.
+void FlipperLink::rememberPeer()
+{
+    ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(connHandle, &desc) != 0)
+        return; // already gone, onDisconnect() follows
+
+    if (paired && !isSameDevice(*paired, desc.peer_id_addr))
+        ble_store_util_delete_peer(&*paired);
+    paired = desc.peer_id_addr;
+    pairingSinceMs = 0;
+    pairingPeer = false;
+
+    Preferences prefs;
+    if (!prefs.begin(PREFS_NAMESPACE, false) || prefs.putBytes(PREFS_PEER, &*paired, sizeof(*paired)) != sizeof(*paired))
+        LOG_ERROR("FlipperLink: cannot store the paired Flipper, it is forgotten at reboot");
+    prefs.end();
+    LOG_INFO("FlipperLink: paired");
+    showBanner("Flipper paired", 3000);
+}
+
+/// Show what pairing needs from the user. Not done in the menu callback: its caller clears the banner afterwards.
+void FlipperLink::updateScreen()
+{
+    if (pairingSinceMs && !isPairing())
+        pairingSinceMs = 0; // or the window would open again when millis() wraps
+
+    if (showInstructions && isPairing())
+        showBanner("Open ZeroMesh\non the Flipper", PAIRING_WINDOW_MS);
+    showInstructions = false;
+
+    if (pairingFailed.exchange(false))
+        showBanner("Flipper not paired", 3000);
+
+    const uint32_t code = pendingCode;
+    if (code && code != shownCode)
+        askUser(code - 1);
+    shownCode = code;
+}
+
+void FlipperLink::askUser(uint32_t code)
+{
+    static const char *options[] = {"No", "Yes"};
+    char message[32];
+    snprintf(message, sizeof(message), "Flipper shows\n%03u %03u ?", (unsigned)(code / 1000), (unsigned)(code % 1000));
+
+    graphics::BannerOverlayOptions banner;
+    banner.message = message;
+    banner.durationMs = CONFIRM_MS;
+    banner.optionsArrayPtr = options;
+    banner.optionsCount = 2;
+    banner.bannerCallback = [](int selected) { flipperLink->answer(selected == 1); };
+
+    powerFSM.trigger(EVENT_BLUETOOTH_PAIR);
+    if (screen)
+        screen->showOverlayBanner(banner);
+}
+
+void FlipperLink::answer(bool sameCode)
+{
+    // Only for the code the user read: that connection may be gone and another one waiting by now.
+    uint32_t code = shownCode;
+    if (!code || !pendingCode.compare_exchange_strong(code, 0))
+        return;
+
+    ble_sm_io io = {};
+    io.action = BLE_SM_IOACT_NUMCMP;
+    io.numcmp_accept = sameCode;
+    const int rc = ble_sm_inject_io(connHandle, &io);
+    if (!sameCode)
+        drop("the user saw a different code");
+    else if (rc != 0)
+        drop("too late to confirm the code");
 }
 
 bool FlipperLink::openSession()
@@ -245,17 +418,26 @@ void FlipperLink::drop(const char *why)
 
 // --- NimBLE task ---
 
-/// Drop a peer that is not ZeroMesh, and leave it alone for a while so it cannot keep the real one out.
+void FlipperLink::wake()
+{
+    setIntervalFromNow(0);
+    concurrency::mainDelay.interrupt();
+}
+
+/// Drop a peer that is not for us, and leave it alone for a while so it cannot keep the real one out.
 void FlipperLink::reject(const char *why)
 {
     rejectedAddr = peerAddr;
-    rejectedAtMs = Time::skipZero(Time::getMillis());
+    rejectedAtMs = Time::stampMillis();
     drop(why);
 }
 
 void FlipperLink::onAdvertisement(const ble_gap_disc_desc &disc)
 {
     if (state != State::SCANNING || !advertisesZeroMesh(disc))
+        return;
+    const bool candidate = isPairing();
+    if (!candidate && !(paired && isSameDevice(disc.addr, *paired)))
         return;
     if (rejectedAtMs && ble_addr_cmp(&disc.addr, &rejectedAddr) == 0 && Throttle::isWithinTimespanMs(rejectedAtMs, REJECT_MS))
         return;
@@ -269,6 +451,7 @@ void FlipperLink::onAdvertisement(const ble_gap_disc_desc &disc)
         return;
 
     peerAddr = disc.addr;
+    pairingPeer = candidate;
     const int rc = ble_gap_connect(ownAddrType, &peerAddr, CONNECT_TIMEOUT_MS, nullptr, onGapEvent, this);
     if (rc != 0) {
         LOG_WARN("FlipperLink: connect failed, rc=%d", rc);
@@ -285,24 +468,82 @@ void FlipperLink::onConnect(int status, uint16_t conn)
     }
 
     connHandle = conn;
-    connectedAtMs = millis();
+    stepStartedAtMs = millis();
     svcStart = svcEnd = rxHandle = txHandle = cccdHandle = 0;
     stream.clear();
-    if (!advance(State::CONNECTING, State::DISCOVERING)) {
+    if (!advance(State::CONNECTING, State::SECURING)) {
         drop("stopped while connecting");
         return;
     }
-    if (ble_gattc_exchange_mtu(conn, onMtu, this) != 0)
+
+    int rc;
+    if (pairingPeer) {
+        // A key we already have would be used as it is, without showing a code.
+        ble_gap_conn_desc desc;
+        rc = ble_gap_conn_find(conn, &desc);
+        if (rc == 0)
+            rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+        if (rc == 0)
+            rc = requestCodeComparison(conn);
+    } else {
+        rc = ble_gap_security_initiate(conn);
+    }
+    if (rc != 0)
+        drop("cannot secure the link");
+}
+
+void FlipperLink::onPasskey(const ble_gap_passkey_params &params)
+{
+    // Anything but comparing codes, or outside of pairing, is not what we asked for.
+    if (!pairingPeer || params.action != BLE_SM_IOACT_NUMCMP) {
+        reject("refused, unexpected way of pairing");
+        return;
+    }
+    pendingCode = params.numcmp + 1;
+    wake();
+}
+
+/// Runs after pairing, after a reconnect with the stored key, and again whenever the peer asks to refresh.
+void FlipperLink::onEncryption(int status, uint16_t conn)
+{
+    ble_gap_conn_desc desc;
+    if (status != 0 || ble_gap_conn_find(conn, &desc) != 0) {
+        LOG_WARN("FlipperLink: encryption failed, status=%d", status);
+        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+        return;
+    }
+    if (!desc.sec_state.encrypted || !desc.sec_state.authenticated || !desc.sec_state.bonded) {
+        // When a peer claims to have lost its key, NimBLE pairs again by itself, without any check by the user.
+        ble_store_util_delete_peer(&desc.peer_id_addr);
+        reject("refused, link is not authenticated");
+        return;
+    }
+
+    if (state != State::SECURING)
+        return;
+    stepStartedAtMs = millis();
+    if (advance(State::SECURING, State::DISCOVERING) && ble_gattc_exchange_mtu(conn, onMtu, this) != 0)
         drop("MTU exchange failed");
 }
 
-void FlipperLink::onDisconnect(int reason)
+void FlipperLink::onDisconnect(int reason, const ble_addr_t &peer)
 {
     LOG_INFO("FlipperLink: disconnected, reason=%d", reason);
     stream.detach();
+    pendingCode = 0;
     connHandle = BLE_HS_CONN_HANDLE_NONE;
-    if (!advance(State::UP, State::IDLE))
-        advance(State::DISCOVERING, State::IDLE);
+
+    if (pairingPeer) {
+        // Never became the paired one: keep no key, and try others until the user asks to pair again.
+        ble_store_util_delete_peer(&peer);
+        rejectedAddr = peerAddr;
+        rejectedAtMs = Time::stampMillis();
+        pairingFailed = true;
+    }
+    for (State from : {State::UP, State::DISCOVERING, State::SECURING}) {
+        if (advance(from, State::IDLE))
+            break;
+    }
 }
 
 int FlipperLink::onGapEvent(ble_gap_event *event, void *arg)
@@ -319,7 +560,13 @@ int FlipperLink::onGapEvent(ble_gap_event *event, void *arg)
         self->onConnect(event->connect.status, event->connect.conn_handle);
         break;
     case BLE_GAP_EVENT_DISCONNECT:
-        self->onDisconnect(event->disconnect.reason);
+        self->onDisconnect(event->disconnect.reason, event->disconnect.conn.peer_id_addr);
+        break;
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+        self->onPasskey(event->passkey.params);
+        break;
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        self->onEncryption(event->enc_change.status, event->enc_change.conn_handle);
         break;
     case BLE_GAP_EVENT_NOTIFY_RX:
         if (event->notify_rx.attr_handle == self->txHandle) {
@@ -409,8 +656,7 @@ int FlipperLink::onSubscribed(uint16_t conn, const ble_gatt_error *error, ble_ga
         return 0;
     }
     LOG_INFO("FlipperLink: up, MTU %u", ble_att_mtu(conn));
-    self->setIntervalFromNow(0);
-    concurrency::mainDelay.interrupt();
+    self->wake();
     return 0;
 }
 
