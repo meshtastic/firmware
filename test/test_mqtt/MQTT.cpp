@@ -148,6 +148,7 @@ class MockPubSubServer : public WiFiClient
         buffer_.clear();
         command_.clear();
         lateReply_.clear();
+        heldReplies_ = 0;
         connected_ = true;
         return 1;
     }
@@ -194,6 +195,13 @@ class MockPubSubServer : public WiFiClient
         return size;
     }
 
+    // Deliver the ping replies held back by holdReplies_.
+    void releaseReplies()
+    {
+        for (; heldReplies_ > 0; heldReplies_--)
+            buffer_.push_back(std::string("\xd0\x00", 2));
+    }
+
     // The pub/sub "server".
     // https://public.dhe.ibm.com/software/dw/webservices/ws-mqtt/MQTT_V3.1_Protocol_Specific.pdf
     void handleCommand(uint8_t header, std::string_view message)
@@ -225,7 +233,12 @@ class MockPubSubServer : public WiFiClient
 
         case MQTTPINGREQ:
             LOG_DEBUG("MQTTPINGREQ");
+            if (holdReplies_) {
+                heldReplies_++;
+                break;
+            }
             (delayReplies_ ? lateReply_ : buffer_.emplace_back()) = std::string("\xd0\x00", 2);
+            leaveUnread_ = std::exchange(stopAfterPing_, false);
             break;
 
         case MQTTPUBLISH: {
@@ -260,6 +273,9 @@ class MockPubSubServer : public WiFiClient
     bool refuseConnection_ = false;       // Simulate a failed connection.
     bool failWrites_ = false;             // Simulate a stalled connection: writes fail but the socket stays open.
     bool leaveUnread_ = false;            // Simulate a server that stopped reading: writes succeed but never reach it.
+    bool holdReplies_ = false;            // Simulate a slow link: ping replies wait for releaseReplies().
+    int heldReplies_ = 0;                 // Replies held back by holdReplies_.
+    bool stopAfterPing_ = false;          // Answer one more ping, then stop reading as for leaveUnread_.
     bool delayReplies_ = false;           // Ping replies arrive just after the client has looked for them.
     std::string lateReply_;               // The reply held back by delayReplies_.
     PacketId rejectId_ = 0;               // Close the connection whenever this packet arrives, as for a denied publish.
@@ -314,6 +330,7 @@ class MQTTUnitTest : public MQTT
         delete pubsub;
     }
     using MQTT::isValidConfig;
+    using MQTT::pingRepliesDue;
     using MQTT::pingReplyTimeoutMs;
     using MQTT::reconnect;
     int queueSize() { return mqttQueue.numUsed() + (unconfirmed ? 1 : 0); }
@@ -887,12 +904,85 @@ void test_sendQueued_queueIsBoundedWhileConnected(void)
     TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
 }
 
+// Sending one packet per round trip is slower than a busy mesh fills the queue when the link is slow. Nothing may be
+// discarded then, as nothing was when packets were published directly. Here 4 packets arrive per round trip.
+void test_sendQueued_slowLinkKeepsUpWithNewPackets(void)
+{
+    pubsub->holdReplies_ = true;
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    PacketId last = 116;
+    for (int roundTrip = 0; roundTrip < 10; roundTrip++) {
+        for (int i = 0; i < 4; i++) {
+            sendWithId(++last);
+            loopUntil([] { return true; }); // Loop once
+        }
+        pubsub->releaseReplies();
+        TEST_ASSERT_TRUE(loopUntil([] { return pubsub->buffer_.empty(); }));
+    }
+    pubsub->holdReplies_ = false;
+    pubsub->releaseReplies();
+
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; }));
+    std::string expected = "101";
+    for (PacketId id = 102; id <= last; id++)
+        expected += " " + std::to_string(id);
+    TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
+}
+
+// With several replies due, only the last one shows that the newest packet arrived. An earlier one must not confirm it,
+// or it is lost when the link dies before the server has read it.
+void test_sendQueued_onlyTheLastReplyDueConfirms(void)
+{
+    pubsub->holdReplies_ = true;
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+    for (PacketId id = 117; id <= 125; id++)
+        sendWithId(id);
+    TEST_ASSERT_TRUE(loopUntil([] { return pubsub->heldReplies_ == 6; })); // 106 went out, and the queue has room again
+
+    pubsub->buffer_.push_back(std::string("\xd0\x00", 2)); // The reply for 101
+    TEST_ASSERT_TRUE(loopUntil([] { return pubsub->buffer_.empty(); }));
+    pubsub->connected_ = false;
+    pubsub->holdReplies_ = false;
+
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; }));
+    std::string expected = "101 102 103 104 105 106";
+    for (PacketId id = 106; id <= 125; id++)
+        expected += " " + std::to_string(id);
+    TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
+}
+
+// Packets sent without waiting are lost if the link turns out to be dead, so their number is limited, and new ones must
+// not keep putting off the timeout that drops the link.
+void test_sendQueued_deadLinkIsDroppedWhileQueueIsFull(void)
+{
+    unitTest->pingReplyTimeoutMs = 500;
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->leaveUnread_ = true;
+    PacketId last = 116;
+    int maxRepliesDue = 0;
+    TEST_ASSERT_TRUE(loopUntil([&] {
+        delay(10);
+        sendWithId(++last);
+        maxRepliesDue = std::max<int>(maxRepliesDue, unitTest->pingRepliesDue);
+        return !pubsub->connected_;
+    }));
+    TEST_ASSERT_EQUAL(8, maxRepliesDue);
+
+    pubsub->leaveUnread_ = false;
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; })); // The rest goes out after the reconnect
+}
+
 // PubSubClient sends keepalive pings of its own after 15 s, and their replies look the same as the one that confirms a
 // packet. The link is dropped before that, so a late keepalive reply can never confirm a packet the server hasn't read.
 void test_sendQueued_missingPingReplyDropsLink(void)
 {
     TEST_ASSERT_LESS_THAN(MQTT_KEEPALIVE * 1000, unitTest->pingReplyTimeoutMs);
-    unitTest->pingReplyTimeoutMs = 200;
+    unitTest->pingReplyTimeoutMs = 500; // Above the 200 ms until the thread runs again after a reconnect
     queueWhileDisconnected({101, 102});
     TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
 
@@ -981,6 +1071,26 @@ void test_sendQueued_replyArrivingAfterTheCheckConfirms(void)
     loopUntil([] { return pubsub->published_.size() >= 3 && unitTest->queueSize() == 0; });
     TEST_ASSERT_EQUAL_STRING("101 102 103", publishedIds().c_str());
     TEST_ASSERT_EQUAL(0, unitTest->queueSize());
+}
+
+// PubSubClient sends a keepalive ping once it has written nothing for a while. When the main loop was held up that long,
+// it does so right after the late reply is read, and the reply to it would confirm the next packet before the server has
+// read that one. If the link then dies, the packet is lost. A new connection has no such reply on the way.
+void test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket(void)
+{
+    unitTest->getPubSub().setKeepAlive(1);
+    unitTest->pingReplyTimeoutMs = 500;
+    queueWhileDisconnected({101, 102, 103});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->stopAfterPing_ = true;
+    delay(1200); // The main loop is held up while the reply for 101 waits
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 1; })); // 103 is written but unread
+    pubsub->connected_ = false;
+    pubsub->leaveUnread_ = false;
+
+    loopUntil([] { return pubsub->published_.size() >= 3 && unitTest->queueSize() == 0; });
+    TEST_ASSERT_EQUAL_STRING("101 102 103", publishedIds().c_str());
 }
 
 // The pool for messages to the phone runs out when the phone reads slowly. A queued packet must wait for room there.
@@ -2068,12 +2178,16 @@ void setup()
     RUN_TEST(test_sendQueued_fullQueueKeepsOrderWhenReplyIsLost);
     RUN_TEST(test_sendQueued_fullQueueLosesNothingWhenPublishFails);
     RUN_TEST(test_sendQueued_queueIsBoundedWhileConnected);
+    RUN_TEST(test_sendQueued_slowLinkKeepsUpWithNewPackets);
+    RUN_TEST(test_sendQueued_onlyTheLastReplyDueConfirms);
+    RUN_TEST(test_sendQueued_deadLinkIsDroppedWhileQueueIsFull);
     RUN_TEST(test_sendQueued_missingPingReplyDropsLink);
     RUN_TEST(test_sendQueued_failedPublishLosesNothing);
     RUN_TEST(test_sendQueued_linkDyingUnreadLosesNothing);
     RUN_TEST(test_sendQueued_newPacketWaitsForUnconfirmedPacket);
     RUN_TEST(test_sendQueued_resendsWhenReplyIsLost);
     RUN_TEST(test_sendQueued_replyArrivingAfterTheCheckConfirms);
+    RUN_TEST(test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket);
     RUN_TEST(test_sendQueued_fullProxyPoolKeepsPacket);
     RUN_TEST(test_sendQueued_rejectedPacketDoesNotBlockQueue);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);

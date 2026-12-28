@@ -78,7 +78,7 @@ class MQTT : private concurrency::OSThread
     /// Taken from the queue but not yet known to have reached the broker. Only runOnce() may change it.
     std::unique_ptr<QueueEntry> unconfirmed;
     std::atomic<bool> holdsUnconfirmed{false}; // For onSend(), which may run on another task
-    bool awaitingPingReply = false;            // The broker's reply confirms the entry above
+    uint8_t pingRepliesDue = 0;                // The last one due confirms the entry above
     uint32_t pingSentMs = 0;
     uint32_t pingReplyTimeoutMs = 10 * 1000;
 

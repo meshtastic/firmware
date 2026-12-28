@@ -54,6 +54,7 @@ namespace
 {
 constexpr int reconnectMax = 5;
 constexpr uint8_t maxQueuePublishTries = 3;
+constexpr uint8_t maxPingRepliesDue = 8; // Bounds what a dying link can lose while a nearly full queue drains
 
 // FIXME - this size calculation is super sloppy, but it will go away once we dynamically alloc meshpackets
 static uint8_t bytes[meshtastic_MqttClientProxyMessage_size + 30]; // 12 for channel name and 16 for nodeid
@@ -564,7 +565,7 @@ void MQTT::reconnect()
             isMqttServerAddressPrivate = isPrivateIpAddress(clientConnection->remoteIP());
             isConnected = true;
             brokerClient = clientConnection;
-            awaitingPingReply = false; // A reply still due on the old connection is lost
+            pingRepliesDue = 0; // Replies still due on the old connection are lost
             publishNodeInfo();
             sendSubscriptions();
         } else {
@@ -632,7 +633,7 @@ int32_t MQTT::runOnce()
     }
 #if HAS_NETWORKING
     // loop() would swallow a ping reply that arrives after we looked, so let it read only what we have seen
-    const bool linkUp = (awaitingPingReply && !checkPingReply()) ? pubSub.connected() : pubSub.loop();
+    const bool linkUp = (pingRepliesDue && !checkPingReply()) ? pubSub.connected() : pubSub.loop();
     if (!linkUp) {
         if (!wantConnection)
             return 5000; // If we don't want connection now, check again in 5 secs
@@ -755,13 +756,17 @@ void MQTT::publishQueuedMessages()
     if (!proxy && !isConnected)
         return;
 #if HAS_NETWORKING
-    if (!proxy && awaitingPingReply) {
+    if (!proxy && pingRepliesDue) {
         // Give up before PubSubClient's keepalive sends a ping of its own, whose reply would look the same
         if (Throttle::hasElapsed(pingSentMs, pingReplyTimeoutMs)) {
             LOG_WARN("MQTT ping not answered, drop link");
             pubSub.disconnect();
+            return;
         }
-        return;
+        // One packet per round trip can be too slow: go on without waiting before onSend() has to discard packets
+        if (mqttQueue.numFree() > MQTT_QUEUE_HEADROOM / 2 || pingRepliesDue >= maxPingRepliesDue)
+            return;
+        releaseUnconfirmed();
     }
 #endif
 
@@ -782,7 +787,7 @@ void MQTT::publishQueuedMessages()
     LOG_INFO("publish %s, %u bytes from queue", unconfirmed->topic.c_str(), unconfirmed->envBytes.size());
     const bool published = publish(unconfirmed->topic.c_str(), unconfirmed->envBytes.data(), unconfirmed->envBytes.size(), false);
     if (proxy) {
-        awaitingPingReply = false;
+        pingRepliesDue = 0;
         if (published) // else no room for it on the way to the phone, try again
             releaseUnconfirmed();
         return;
@@ -790,9 +795,9 @@ void MQTT::publishQueuedMessages()
 #if HAS_NETWORKING
     // QoS 0 publishes are never acknowledged, but the broker answers a ping only after reading what came before it
     const uint8_t ping[] = {MQTTPINGREQ, 0};
+    pingSentMs = millis(); // Before the write, which can block: the keepalive counts from the publish
     if (published && brokerClient->write(ping, sizeof(ping)) == sizeof(ping)) {
-        awaitingPingReply = true;
-        pingSentMs = millis();
+        pingRepliesDue++;
         return;
     }
     // A stalled connection would fail every remaining entry too, so keep them for the next reconnect
@@ -808,8 +813,11 @@ bool MQTT::checkPingReply()
         return false;
     // pubSub.loop() reads one whole packet per call, so the next byte always starts a packet
     if (brokerClient->peek() == MQTTPINGRESP) {
-        awaitingPingReply = false;
-        releaseUnconfirmed();
+        if (--pingRepliesDue == 0)
+            releaseUnconfirmed();
+        // This late, loop() may send a keepalive ping, whose reply would confirm the next packet too early: reconnect
+        if (Throttle::hasElapsed(pingSentMs, pingReplyTimeoutMs))
+            pubSub.disconnect();
     }
     return true;
 }
