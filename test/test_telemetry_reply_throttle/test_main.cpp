@@ -267,6 +267,7 @@ void test_answer_on_the_clock_wrap_starts_the_limit()
 {
     Time::setTestMillis(0);
     ASSERT_OUTCOME(Outcome::Answered, device->ask(DEVICE));
+    ASSERT_OUTCOME(Outcome::Ignored, device->ask(DEVICE)); // same tick: the stamp is 1 while the clock still reads 0
     Time::advanceTestMillis(1000);
     ASSERT_OUTCOME(Outcome::Ignored, device->ask(DEVICE));
 }

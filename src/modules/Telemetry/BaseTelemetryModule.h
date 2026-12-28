@@ -53,7 +53,8 @@ class BaseTelemetryModule
     {
         if (isFromUs(&req) || config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR)
             return false;
-        return lastReplyMs && Throttle::isWithinTimespanMs(lastReplyMs, MIN_REPLY_INTERVAL_MS);
+        // Not Throttle: it reads the raw clock, which is behind a stamp taken on the tick where the clock is 0
+        return lastReplyMs && Time::stampMillis() - lastReplyMs < MIN_REPLY_INTERVAL_MS;
     }
 
     /// Note a reply that goes out on the mesh in lastReplyMs, and pass it through
@@ -61,7 +62,7 @@ class BaseTelemetryModule
                                              uint32_t &lastReplyMs)
     {
         if (reply && !isFromUs(&req))
-            lastReplyMs = Time::skipZero(Time::getMillis());
+            lastReplyMs = Time::stampMillis();
         return reply;
     }
 
