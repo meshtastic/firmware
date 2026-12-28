@@ -708,6 +708,10 @@ void TraceRouteModule::launch(NodeNum node)
         LOG_INFO("TraceRoute first init");
     }
 
+    if (runState == TRACEROUTE_STATE_TRACKING) {
+        LOG_INFO("TraceRoute already in progress");
+        return;
+    }
 
     unsigned long now = Time::stampMillis();
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
@@ -741,12 +745,6 @@ void TraceRouteModule::launch(NodeNum node)
         setResultText("Failed to send");
         resultShowTime = millis();
         tracingNode = 0;
-        return;
-    }
-
-
-    if (runState == TRACEROUTE_STATE_TRACKING) {
-        LOG_INFO("TraceRoute already in progress");
         return;
     }
     
