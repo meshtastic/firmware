@@ -886,7 +886,7 @@ uint32_t RadioInterface::getTxDelayMsec(meshtastic_MeshPacket *p)
         if ((config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER || config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) && config.power.is_power_saving) return random(0, LONG_TIMESLOT_TRACKER_BRACKET) * slotTimeMsec; //4 timeslots allows long timeslot trackers like LongSlow trackers to always be able to finish broadcasting before 5 second sleep.
         else if (shouldRebroadcastEarlyLikeRouter(p)) return random(LONG_TIMESLOT_TRACKER_BRACKET, ROUTER_BRACKET + LONG_TIMESLOT_TRACKER_BRACKET) * slotTimeMsec;  //Routers get the 16 slots after tracker bracket for backoff delay.  Keeps the small tracker bracket empty.
         else return random(LONG_TIMESLOT_TRACKER_BRACKET, (channelUtil < 30 ? ROUTER_BRACKET + LONG_TIMESLOT_TRACKER_BRACKET : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET + LONG_TIMESLOT_TRACKER_BRACKET : CWmax/3 + LONG_TIMESLOT_TRACKER_BRACKET ))) * slotTimeMsec; //Clients start with Router backoff and expand as channel utilization increases so that Routers have priority over Clients.
-    } else if (shouldRebroadcastEarlyLikeRouter(p)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
+    } else if (shouldRebroadcastEarlyLikeRouter(p) || ((config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER || config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) && config.power.is_power_saving)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
     else {
         // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
         return random(0, (channelUtil < 30 ? ROUTER_BRACKET : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
