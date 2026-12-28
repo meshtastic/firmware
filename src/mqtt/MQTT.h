@@ -153,7 +153,7 @@ class MQTT : private concurrency::OSThread
     Client *brokerClient = nullptr;
 
     /// Release the unconfirmed packet if the broker has replied to the ping sent after it.
-    /// Returns false if nothing has arrived that pubSub.loop() could read.
+    /// Returns whether anything has arrived. If so, call pubSub.loop_read() next.
     bool checkPingReply();
 #endif
 

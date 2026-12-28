@@ -632,8 +632,15 @@ int32_t MQTT::runOnce()
         return 200;
     }
 #if HAS_NETWORKING
-    // loop() would swallow a ping reply that arrives after we looked, so let it read only what we have seen
-    const bool linkUp = (pingRepliesDue && !checkPingReply()) ? pubSub.connected() : pubSub.loop();
+    bool linkUp;
+    if (pingRepliesDue) {
+        // Not loop(): it could swallow a reply that arrives after we looked, or send a keepalive ping that gets the same reply
+        if (checkPingReply())
+            pubSub.loop_read();
+        linkUp = pubSub.connected();
+    } else {
+        linkUp = pubSub.loop();
+    }
     if (!linkUp) {
         if (!wantConnection)
             return 5000; // If we don't want connection now, check again in 5 secs
@@ -757,7 +764,7 @@ void MQTT::publishQueuedMessages()
         return;
 #if HAS_NETWORKING
     if (!proxy && pingRepliesDue) {
-        // Give up before PubSubClient's keepalive sends a ping of its own, whose reply would look the same
+        // Without loop(), PubSubClient's keepalive doesn't notice a dead link
         if (Throttle::hasElapsed(pingSentMs, pingReplyTimeoutMs)) {
             LOG_WARN("MQTT ping not answered, drop link");
             pubSub.disconnect();
@@ -795,7 +802,7 @@ void MQTT::publishQueuedMessages()
 #if HAS_NETWORKING
     // QoS 0 publishes are never acknowledged, but the broker answers a ping only after reading what came before it
     const uint8_t ping[] = {MQTTPINGREQ, 0};
-    pingSentMs = millis(); // Before the write, which can block: the keepalive counts from the publish
+    pingSentMs = millis();
     if (published && brokerClient->write(ping, sizeof(ping)) == sizeof(ping)) {
         pingRepliesDue++;
         return;
@@ -809,16 +816,12 @@ void MQTT::publishQueuedMessages()
 #if HAS_NETWORKING
 bool MQTT::checkPingReply()
 {
+    // On Linux available() is never more than 1, and a byte that was peeked at must be read before a reconnect
     if (brokerClient->available() <= 0)
         return false;
-    // pubSub.loop() reads one whole packet per call, so the next byte always starts a packet
-    if (brokerClient->peek() == MQTTPINGRESP) {
-        if (--pingRepliesDue == 0)
-            releaseUnconfirmed();
-        // This late, loop() may send a keepalive ping, whose reply would confirm the next packet too early: reconnect
-        if (Throttle::hasElapsed(pingSentMs, pingReplyTimeoutMs))
-            pubSub.disconnect();
-    }
+    // pubSub.loop_read() reads one whole packet per call, so the next byte always starts a packet
+    if (brokerClient->peek() == MQTTPINGRESP && --pingRepliesDue == 0)
+        releaseUnconfirmed();
     return true;
 }
 #endif
@@ -924,9 +927,10 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
         }
         entry->topic = std::move(topic);
         entry->envBytes.assign(bytes, numBytes);
-        if (mqttQueue.enqueue(entry, 0) == false) {
-            LOG_CRIT("Can't add msg to mqttQueue");
-            abort();
+        // On nRF52 the BLE task sends too, and may have taken the last slot since the check above
+        while (!mqttQueue.enqueue(entry, 0)) {
+            LOG_WARN("MQTT queue is full, discard oldest");
+            delete mqttQueue.dequeuePtr(0);
         }
     }
 }

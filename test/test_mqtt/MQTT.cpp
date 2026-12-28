@@ -153,29 +153,35 @@ class MockPubSubServer : public WiFiClient
         return 1;
     }
 
+    // As WiFiClient does on Linux: take one byte off the socket and report only that there is one. A byte that nobody reads
+    // before the socket is closed is still there on the next connection.
     int available() override
     {
-        if (buffer_.empty()) {
-            // Nothing for this caller, but there will be for the next one
-            if (!lateReply_.empty())
-                buffer_.push_back(std::exchange(lateReply_, {}));
+        if (!connected_)
             return 0;
+        if (ready_ < 0) {
+            if (buffer_.empty()) {
+                // Nothing for this caller, but there will be for the next one
+                if (!lateReply_.empty())
+                    buffer_.push_back(std::exchange(lateReply_, {}));
+                return 0;
+            }
+            std::string &front = buffer_.front();
+            ready_ = (uint8_t)front[0];
+            front.erase(0, 1);
+            if (front.empty())
+                buffer_.pop_front();
         }
-        return buffer_.front().size();
+        return 1;
     }
 
     int read() override
     {
         assert(available());
-        std::string &front = buffer_.front();
-        char ch = front[0];
-        front = front.substr(1, front.size());
-        if (front.empty())
-            buffer_.pop_front();
-        return ch;
+        return std::exchange(ready_, -1);
     }
 
-    int peek() override { return available() ? (uint8_t)buffer_.front()[0] : -1; }
+    int peek() override { return available() ? ready_ : -1; }
 
     size_t write(uint8_t data) override { return write(&data, 1); }
     size_t write(const uint8_t *buf, size_t size) override
@@ -284,6 +290,7 @@ class MockPubSubServer : public WiFiClient
     std::string host_;                    // Requested host.
     uint16_t port_;                       // Requested port.
     std::list<std::string> buffer_;       // Buffer of messages for the pubSub client to receive.
+    int ready_ = -1;                      // The byte that available() took from buffer_, or -1.
     std::string command_;                 // Current command received from the pubSub client.
     std::set<std::string> subscriptions_; // Topics that the pubSub client has subscribed to.
     std::list<std::pair<std::string, std::variant<std::string,
@@ -334,6 +341,7 @@ class MQTTUnitTest : public MQTT
     using MQTT::pingReplyTimeoutMs;
     using MQTT::reconnect;
     int queueSize() { return mqttQueue.numUsed() + (unconfirmed ? 1 : 0); }
+    void setQueueSlots(int slots) { mqttQueue = PointerQueue<QueueEntry>(slots); }
     int unconfirmedTries() { return unconfirmed ? unconfirmed->tries : 0; }
     void reportToMap(std::optional<uint32_t> precision = std::nullopt)
     {
@@ -904,6 +912,28 @@ void test_sendQueued_queueIsBoundedWhileConnected(void)
     TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
 }
 
+// On nRF52 a packet from the phone (BLE task) and one from the radio (main loop) can both find the last slot free. The one
+// that comes second must cost the oldest entry: an abort() there restarts the node. A queue with one slot less
+// than onSend() counts on stands in for the slot that the other task took.
+void test_sendQueued_lastSlotTakenByAnotherTaskDropsOldest(void)
+{
+    constexpr int slots = MAX_MQTT_QUEUE + MQTT_QUEUE_HEADROOM - 1;
+    constexpr PacketId last = 102 + slots;
+    unitTest->setQueueSlots(slots);
+    queueWhileDisconnected({101, 102});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    for (PacketId id = 103; id <= last; id++)
+        sendWithId(id);
+    TEST_ASSERT_EQUAL(1 + slots, unitTest->queueSize()); // 1 is the unconfirmed packet
+
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; }));
+    std::string expected = "101"; // 102 made room for the last one
+    for (PacketId id = 103; id <= last; id++)
+        expected += " " + std::to_string(id);
+    TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
+}
+
 // Sending one packet per round trip is slower than a busy mesh fills the queue when the link is slow. Nothing may be
 // discarded then, as nothing was when packets were published directly. Here 4 packets arrive per round trip.
 void test_sendQueued_slowLinkKeepsUpWithNewPackets(void)
@@ -977,8 +1007,8 @@ void test_sendQueued_deadLinkIsDroppedWhileQueueIsFull(void)
     TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; })); // The rest goes out after the reconnect
 }
 
-// PubSubClient sends keepalive pings of its own after 15 s, and their replies look the same as the one that confirms a
-// packet. The link is dropped before that, so a late keepalive reply can never confirm a packet the server hasn't read.
+// PubSubClient's own keepalive is out of action while a ping reply is due, so only this timeout notices that the link is
+// dead. It must not take longer than that keepalive would.
 void test_sendQueued_missingPingReplyDropsLink(void)
 {
     TEST_ASSERT_LESS_THAN(MQTT_KEEPALIVE * 1000, unitTest->pingReplyTimeoutMs);
@@ -1073,9 +1103,9 @@ void test_sendQueued_replyArrivingAfterTheCheckConfirms(void)
     TEST_ASSERT_EQUAL(0, unitTest->queueSize());
 }
 
-// PubSubClient sends a keepalive ping once it has written nothing for a while. When the main loop was held up that long,
-// it does so right after the late reply is read, and the reply to it would confirm the next packet before the server has
-// read that one. If the link then dies, the packet is lost. A new connection has no such reply on the way.
+// PubSubClient's loop() sends a keepalive ping once nothing was written for a while. When the main loop was held up that
+// long, it would do so right after reading the late reply, and the reply to it would confirm the next packet before the
+// server has read that one. If the link then dies, the packet is lost. So loop() must not run while a reply is due.
 void test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket(void)
 {
     unitTest->getPubSub().setKeepAlive(1);
@@ -1085,6 +1115,27 @@ void test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket(void)
 
     pubsub->stopAfterPing_ = true;
     delay(1200); // The main loop is held up while the reply for 101 waits
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 1; })); // 103 is written but unread
+    pubsub->connected_ = false;
+    pubsub->leaveUnread_ = false;
+
+    loopUntil([] { return pubsub->published_.size() >= 3 && unitTest->queueSize() == 0; });
+    TEST_ASSERT_EQUAL_STRING("101 102 103", publishedIds().c_str());
+}
+
+// A ping reply can arrive in two parts. PubSubClient then waits up to 15 s for the rest, longer than its keepalive, so loop()
+// would send a ping afterwards with the same result as in the test above. Here the rest never arrives.
+void test_sendQueued_splitReplyConfirmsOnlyItsOwnPacket(void)
+{
+    unitTest->getPubSub().setKeepAlive(1);
+    unitTest->getPubSub().setSocketTimeout(1);
+    pubsub->holdReplies_ = true;
+    queueWhileDisconnected({101, 102, 103});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+
+    pubsub->buffer_.push_back("\xd0");
+    pubsub->holdReplies_ = false;
+    pubsub->stopAfterPing_ = true;
     TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 1; })); // 103 is written but unread
     pubsub->connected_ = false;
     pubsub->leaveUnread_ = false;
@@ -2178,6 +2229,7 @@ void setup()
     RUN_TEST(test_sendQueued_fullQueueKeepsOrderWhenReplyIsLost);
     RUN_TEST(test_sendQueued_fullQueueLosesNothingWhenPublishFails);
     RUN_TEST(test_sendQueued_queueIsBoundedWhileConnected);
+    RUN_TEST(test_sendQueued_lastSlotTakenByAnotherTaskDropsOldest);
     RUN_TEST(test_sendQueued_slowLinkKeepsUpWithNewPackets);
     RUN_TEST(test_sendQueued_onlyTheLastReplyDueConfirms);
     RUN_TEST(test_sendQueued_deadLinkIsDroppedWhileQueueIsFull);
@@ -2188,6 +2240,7 @@ void setup()
     RUN_TEST(test_sendQueued_resendsWhenReplyIsLost);
     RUN_TEST(test_sendQueued_replyArrivingAfterTheCheckConfirms);
     RUN_TEST(test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket);
+    RUN_TEST(test_sendQueued_splitReplyConfirmsOnlyItsOwnPacket);
     RUN_TEST(test_sendQueued_fullProxyPoolKeepsPacket);
     RUN_TEST(test_sendQueued_rejectedPacketDoesNotBlockQueue);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);
