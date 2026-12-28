@@ -731,6 +731,7 @@ void TraceRouteModule::launch(NodeNum node)
         setResultText("Service unavailable");
         resultShowTime = millis();
         tracingNode = 0;
+        return;
     }
 
     meshtastic_MeshPacket *p = router->allocForSending();
@@ -740,12 +741,13 @@ void TraceRouteModule::launch(NodeNum node)
         setResultText("Failed to send");
         resultShowTime = millis();
         tracingNode = 0;
+        return;
     }
 
 
     if (runState == TRACEROUTE_STATE_TRACKING) {
         LOG_INFO("TraceRoute already in progress");
-        return false;
+        return;
     }
     
 
