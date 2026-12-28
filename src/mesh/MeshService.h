@@ -88,7 +88,8 @@ class MeshService
         STATE_SERIAL,
         STATE_PACKET,
         STATE_HTTP,
-        STATE_ETH
+        STATE_ETH,
+        STATE_FLIPPER
     };
 
     APIState api_state = STATE_DISCONNECTED;

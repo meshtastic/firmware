@@ -274,7 +274,8 @@ class PhoneAPI
         TYPE_SERIAL,
         TYPE_PACKET,
         TYPE_HTTP,
-        TYPE_ETH
+        TYPE_ETH,
+        TYPE_FLIPPER
     };
 
     APIType api_type = TYPE_NONE;

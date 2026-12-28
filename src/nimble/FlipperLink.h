@@ -17,6 +17,7 @@
 
 // Client link to a Flipper Zero running ZeroMesh. Its radio is peripheral-only, so the node dials out and
 // speaks StreamAPI framing over GATT. No pairing on the Flipper side: neither authenticated nor encrypted.
+// Clients share one toPhoneQueue and a packet goes to whoever reads it first: connect a phone or a Flipper, not both.
 
 /// Arduino Stream over the pair of remote characteristics. Filled from the NimBLE task, read from the main task.
 class FlipperLinkStream : public Stream
@@ -48,7 +49,7 @@ class FlipperLinkStream : public Stream
 class FlipperLinkAPI : public StreamAPI
 {
   public:
-    explicit FlipperLinkAPI(FlipperLinkStream &s) : StreamAPI(&s), link(s) {}
+    explicit FlipperLinkAPI(FlipperLinkStream &s) : StreamAPI(&s), link(s) { api_type = TYPE_FLIPPER; }
 
     int32_t service();
 

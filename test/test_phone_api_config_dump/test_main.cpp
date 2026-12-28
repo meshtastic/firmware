@@ -1,6 +1,7 @@
 // PhoneAPI::getFromRadio() config-dump sequence, asserted on decoded FromRadio protobufs: the
 // order client apps depend on, the heartbeat preempt, SPECIAL_NONCE_ONLY_* jumps, mid-dump
-// restart, and the post-complete drain reaching idle.
+// restart, and the post-complete drain reaching idle. Also the client state the screen reads, for
+// a Flipper session: without it the node shows no client while one holds full access.
 #include "MeshTypes.h"
 #include "TestUtil.h"
 #include <unity.h>
@@ -11,6 +12,7 @@
 #include "NodeDB.h"
 #include "PhoneAPI.h"
 #include "Router.h"
+#include "graphics/SharedUIDisplay.h"
 #include "mesh-pb-constants.h"
 #include "meshtastic/admin.pb.h"
 #include <cstdio>
@@ -76,6 +78,7 @@ class PhoneAPITestShim : public PhoneAPI
 {
   public:
     unsigned dataNotifications = 0; // transport wake-ups, i.e. "come and read"
+    void actAsFlipper() { api_type = TYPE_FLIPPER; }
 
   protected:
     bool checkIsConnected() override { return true; }
@@ -640,6 +643,35 @@ void test_node_num_change_mid_nodes_only_restarts_sync()
     TEST_ASSERT_EQUAL_UINT32(SPECIAL_NONCE_ONLY_NODES, t.completeId);
 }
 
+/// Sync `api` as a Flipper session, the way FlipperLinkAPI presents itself.
+void syncAsFlipper()
+{
+    api->actAsFlipper();
+    startHandshake(SPECIAL_NONCE_ONLY_CONFIG);
+    DumpTranscript t;
+    TEST_ASSERT_TRUE_MESSAGE(drainUntilComplete(t), "dump stalled before config_complete_id");
+}
+
+void test_flipper_client_is_shown_until_it_closes()
+{
+    TEST_ASSERT_FALSE(graphics::isAPIConnected(service->api_state));
+    syncAsFlipper();
+    TEST_ASSERT_EQUAL(MeshService::STATE_FLIPPER, service->api_state);
+    TEST_ASSERT_TRUE_MESSAGE(graphics::isAPIConnected(service->api_state), "footer icon and node list ignore the Flipper");
+
+    api->close();
+    TEST_ASSERT_EQUAL(MeshService::STATE_DISCONNECTED, service->api_state);
+}
+
+// The state holds one client, the last to sync. A Flipper going away must not clear a phone that synced after it.
+void test_flipper_close_keeps_a_later_phone_shown()
+{
+    syncAsFlipper();
+    service->api_state = MeshService::STATE_BLE;
+    api->close();
+    TEST_ASSERT_EQUAL(MeshService::STATE_BLE, service->api_state);
+}
+
 } // namespace
 
 void setUp(void)
@@ -708,6 +740,10 @@ void setup()
     RUN_TEST(test_node_num_change_resends_my_info);
     RUN_TEST(test_node_num_change_mid_dump_restarts_sync);
     RUN_TEST(test_node_num_change_mid_nodes_only_restarts_sync);
+
+    printf("\n=== client shown on screen ===\n");
+    RUN_TEST(test_flipper_client_is_shown_until_it_closes);
+    RUN_TEST(test_flipper_close_keeps_a_later_phone_shown);
 
     exit(UNITY_END());
 }
