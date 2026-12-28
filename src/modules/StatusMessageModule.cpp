@@ -30,21 +30,24 @@ int32_t StatusMessageModule::runOnce()
         return kBroadcastIntervalMs;
 
     if (ourStatus.status[0] != '\0' || broadcastPending) {
-        if (sendStatus(ourStatus))
+        if (!airTime->isTxAllowedAirUtil())
+            return kSendRetryMs;
+        const ErrorCode res = sendStatus(ourStatus);
+        if (res == ERRNO_OK)
             broadcastPending = false;
-        else if (broadcastPending)
-            return kSendRetryMs; // a change (and a clear, which is sent only once) must not wait 12 h
+        // A change (and a clear, which is sent only once) must not wait 12 h, unless TX is off: MQTT and UDP
+        // got their copy before the radio refused, so each retry would send them another
+        else if (broadcastPending && res != ERRNO_DISABLED)
+            return kSendRetryMs;
     }
     return kBroadcastIntervalMs;
 }
 
-bool StatusMessageModule::sendStatus(const meshtastic_StatusMessage &ourStatus)
+ErrorCode StatusMessageModule::sendStatus(const meshtastic_StatusMessage &ourStatus)
 {
-    if (!airTime->isTxAllowedAirUtil())
-        return false;
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
-        return false;
+        return ERRNO_UNKNOWN;
     p->decoded.payload.size = pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes),
                                                  meshtastic_StatusMessage_fields, &ourStatus);
     p->to = NODENUM_BROADCAST;
@@ -53,7 +56,7 @@ bool StatusMessageModule::sendStatus(const meshtastic_StatusMessage &ourStatus)
     p->channel = 0;
     // cc the phone: our own broadcast is the only way a connected client learns of a remote admin change.
     // A refused send (duty cycle, no interface) gives the phone no copy either.
-    return service->sendToMesh(p, RX_SRC_LOCAL, true) == ERRNO_OK;
+    return service->sendToMesh(p, RX_SRC_LOCAL, true);
 }
 
 void StatusMessageModule::reschedule()

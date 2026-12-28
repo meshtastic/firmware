@@ -12,6 +12,8 @@
  *  - a cleared status is never broadcast, so other nodes keep showing the old one
  *  - re-saving an unchanged status triggers a needless broadcast
  *  - a refused send (duty cycle, no interface) drops the change, so a clear is never sent
+ *  - a node with LoRa TX off retries a change every 5 min, publishing it to MQTT again each time
+ *  - a periodic broadcast that falls in a busy hour is skipped for 12 h
  *  - a save from the nRF52 BLE callback during a broadcast is lost for 12 h, or, when that broadcast is
  *    refused, waits out the 5 min retry instead of its own 30 s delay
  *  - the same save lands after runOnce() returned but before run() applies its delay, which overwrites the
@@ -311,6 +313,57 @@ static void test_StatusMessage_refusedClear_staysPendingAndRetries(void)
 }
 
 /**
+ * With LoRa TX off, Router::send() has already given MQTT and UDP their copy when the radio refuses the
+ * packet with ERRNO_DISABLED. Retrying after 5 min would publish the same status there again, for as long
+ * as TX stays off, so the change waits for the 12 h run. It must stay pending: for a clear, that run is
+ * the only one that would still send it once TX is back on.
+ * Killed by: treating ERRNO_DISABLED like any other refusal (5 min interval); dropping the pending flag on
+ * it (second run sends nothing).
+ */
+static void test_StatusMessage_txDisabled_waitsForThePeriodicRun(void)
+{
+    resetConfig("Old status");
+    StatusMessageModuleTestShim module;
+    statusMessageModule = &module;
+
+    adminSetStatus("");
+    mockRouter->nextResult = ERRNO_DISABLED;
+    module.runDue();
+    TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.threadInterval());
+
+    mockRouter->nextResult = ERRNO_OK;
+    module.runDue();
+    TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_STRING("", decodeStatus(mockRouter->sentPackets[0]).status);
+}
+
+/**
+ * The airtime check stops at half the duty cycle, below the router's own limit, so a periodic broadcast can
+ * be held back in a busy hour with no change pending. The budget is a rolling hour: it must be tried again
+ * soon, not 12 h later.
+ * Killed by: retrying only when a change is pending (12 h interval); dropping the airtime check (a packet
+ * goes out in the busy hour).
+ */
+static void test_StatusMessage_busyHour_retriesPeriodicBroadcast(void)
+{
+    resetConfig("On air");
+    StatusMessageModuleTestShim module;
+    statusMessageModule = &module;
+
+    config.lora.override_duty_cycle = false;
+    testAirTime->logAirtime(TX_LOG, MS_IN_HOUR * 6 / 100); // 6%: over half of EU_868's 10%
+    module.runDue();
+    TEST_ASSERT_EQUAL(0, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_UINT32(StatusMessageModule::kSendRetryMs, module.threadInterval());
+
+    config.lora.override_duty_cycle = true; // stands in for the hour rolling on
+    module.runDue();
+    TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
+    TEST_ASSERT_EQUAL_STRING("On air", decodeStatus(mockRouter->sentPackets[0]).status);
+    TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.threadInterval());
+}
+
+/**
  * On nRF52 a BLE write runs AdminModule in the BLE callback, so a status save can land while runOnce()
  * is mid-broadcast. That save's reschedule() must survive: run() applies runOnce()'s return value, which
  * would overwrite a 30 s deadline set by the save itself, and the newer status would wait up to 12 h.
@@ -433,6 +486,8 @@ STATUS_TEST_ENTRY void setup()
     RUN_TEST(test_StatusMessage_adminClear_broadcastsEmptyStatusOnce);
     RUN_TEST(test_StatusMessage_adminUnchanged_doesNotReschedule);
     RUN_TEST(test_StatusMessage_refusedClear_staysPendingAndRetries);
+    RUN_TEST(test_StatusMessage_txDisabled_waitsForThePeriodicRun);
+    RUN_TEST(test_StatusMessage_busyHour_retriesPeriodicBroadcast);
     RUN_TEST(test_StatusMessage_saveDuringBroadcast_staysScheduled);
     RUN_TEST(test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay);
     RUN_TEST(test_StatusMessage_saveAsRunAppliesDelay_keepsItsDelay);

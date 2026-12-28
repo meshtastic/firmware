@@ -30,12 +30,12 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
     void reschedule();
 
     static constexpr int32_t kBroadcastIntervalMs = 1000 * 12 * 60 * 60;
-    // Retry for a change whose send was refused; the TX air-util budget is a rolling hour
+    // Retry when airtime is short (the TX air-util budget is a rolling hour) or the send of a change was refused
     static constexpr int32_t kSendRetryMs = 5 * 60 * 1000;
 
   private:
-    // Returns whether the broadcast was handed to the mesh
-    bool sendStatus(const meshtastic_StatusMessage &ourStatus);
+    // Returns ERRNO_OK if the broadcast was handed to the mesh, else why it was refused
+    ErrorCode sendStatus(const meshtastic_StatusMessage &ourStatus);
 
     // Polled by the main loop, which alone writes the timer: run() would overwrite a deadline set from the BLE task
     virtual long tillRun(unsigned long time) override;
