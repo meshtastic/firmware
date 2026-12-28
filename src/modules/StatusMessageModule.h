@@ -1,5 +1,7 @@
 #pragma once
 #if !MESHTASTIC_EXCLUDE_STATUS
+#include "MeshService.h"
+#include "Observer.h"
 #include "SinglePortModule.h"
 #include "configuration.h"
 #include <atomic>
@@ -21,6 +23,7 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
             this->setInterval(kBroadcastIntervalMs);
         }
         // TODO: If we have a string, set the initial delay (15 minutes maybe)
+        configChangedObserver.observe(&service->configChanged);
     }
 
     virtual int32_t runOnce() override;
@@ -40,8 +43,18 @@ class StatusMessageModule : public SinglePortModule, private concurrency::OSThre
     // Polled by the main loop, which alone writes the timer: run() would overwrite a deadline set from the BLE task
     virtual long tillRun(unsigned long time) override;
 
-    std::atomic<bool> statusChanged{false}; // set by reschedule(), from the BLE task on nRF52
-    bool broadcastPending = false;          // main loop only: a change still to be broadcast
+    // The radio settings changed, maybe turning TX on. Runs on the BLE task on nRF52
+    int onConfigChanged(void *)
+    {
+        if (broadcastPending)
+            reschedule();
+        return 0;
+    }
+    CallbackObserver<StatusMessageModule, void *> configChangedObserver =
+        CallbackObserver<StatusMessageModule, void *>(this, &StatusMessageModule::onConfigChanged);
+
+    std::atomic<bool> statusChanged{false};    // set by reschedule(), from the BLE task on nRF52
+    std::atomic<bool> broadcastPending{false}; // a change still to be broadcast, or anything refused with TX off
 
   protected:
     /** Called to handle a particular incoming message. The cached most-recent

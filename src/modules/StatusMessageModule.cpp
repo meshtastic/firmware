@@ -35,9 +35,12 @@ int32_t StatusMessageModule::runOnce()
         const ErrorCode res = sendStatus(ourStatus);
         if (res == ERRNO_OK)
             broadcastPending = false;
-        // A change (and a clear, which is sent only once) must not wait 12 h, unless TX is off: MQTT and UDP
-        // got their copy before the radio refused, so each retry would send them another
-        else if (broadcastPending && res != ERRNO_DISABLED)
+        // TX is off. MQTT and UDP got their copy before the radio refused, so a retry would send them another:
+        // onConfigChanged() sends it once TX may be on
+        else if (res == ERRNO_DISABLED)
+            broadcastPending = true;
+        // A change (and a clear, which is sent only once) must not wait 12 h
+        else if (broadcastPending)
             return kSendRetryMs;
     }
     return kBroadcastIntervalMs;

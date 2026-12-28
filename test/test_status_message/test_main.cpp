@@ -13,6 +13,7 @@
  *  - re-saving an unchanged status triggers a needless broadcast
  *  - a refused send (duty cycle, no interface) drops the change, so a clear is never sent
  *  - a node with LoRa TX off retries a change every 5 min, publishing it to MQTT again each time
+ *  - a status refused with TX off, or with no region set, stays unsent for up to 12 h after TX is turned on
  *  - a periodic broadcast that falls in a busy hour is skipped for 12 h
  *  - a save from the nRF52 BLE callback during a broadcast is lost for 12 h, or, when that broadcast is
  *    refused, waits out the 5 min retry instead of its own 30 s delay
@@ -338,6 +339,42 @@ static void test_StatusMessage_txDisabled_waitsForThePeriodicRun(void)
 }
 
 /**
+ * TX can be turned on, and the region set, without a reboot. A status that the radio refused until then must go
+ * out soon after, not with the 12 h run: on a new node the status may well be saved before the region. This
+ * holds for a change as well as for the periodic broadcast of a status saved before the last boot. Without
+ * anything refused, a change of the radio settings must not trigger a broadcast.
+ * Killed by: not observing configChanged (12 h interval); keeping only a change pending (the periodic one
+ * waits 12 h); rescheduling with nothing pending (last interval drops to 30 s).
+ */
+static void test_StatusMessage_txTurnedOn_sendsWhatWasRefused(void)
+{
+    for (const bool change : {true, false}) {
+        resetConfig(change ? "Old status" : "New status");
+        StatusMessageModuleTestShim module;
+        statusMessageModule = &module;
+        mockRouter->releaseHeld();
+        mockRouter->sentPackets.clear();
+
+        if (change)
+            adminSetStatus("New status");
+        mockRouter->nextResult = ERRNO_DISABLED;
+        module.runDue();
+        TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.threadInterval());
+
+        mockRouter->nextResult = ERRNO_OK;
+        mockSvc->configChanged.notifyObservers(NULL);
+        TEST_ASSERT_EQUAL_UINT32(MESHMODULE_MIN_BROADCAST_DELAY_MS, module.threadInterval());
+        module.runDue();
+        TEST_ASSERT_EQUAL(1, mockRouter->sentPackets.size());
+        TEST_ASSERT_EQUAL_STRING("New status", decodeStatus(mockRouter->sentPackets[0]).status);
+
+        mockSvc->configChanged.notifyObservers(NULL);
+        TEST_ASSERT_EQUAL_UINT32(kTwelveHoursMs, module.threadInterval());
+        statusMessageModule = nullptr;
+    }
+}
+
+/**
  * The airtime check stops at half the duty cycle, below the router's own limit, so a periodic broadcast can
  * be held back in a busy hour with no change pending. The budget is a rolling hour: it must be tried again
  * soon, not 12 h later.
@@ -487,6 +524,7 @@ STATUS_TEST_ENTRY void setup()
     RUN_TEST(test_StatusMessage_adminUnchanged_doesNotReschedule);
     RUN_TEST(test_StatusMessage_refusedClear_staysPendingAndRetries);
     RUN_TEST(test_StatusMessage_txDisabled_waitsForThePeriodicRun);
+    RUN_TEST(test_StatusMessage_txTurnedOn_sendsWhatWasRefused);
     RUN_TEST(test_StatusMessage_busyHour_retriesPeriodicBroadcast);
     RUN_TEST(test_StatusMessage_saveDuringBroadcast_staysScheduled);
     RUN_TEST(test_StatusMessage_saveDuringRefusedBroadcast_keepsItsDelay);
