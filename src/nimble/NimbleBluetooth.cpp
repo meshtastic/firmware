@@ -814,6 +814,11 @@ class NimbleBluetoothServerCallback : public BLEServerCallbacks
 
 void NimbleBluetooth::startAdvertising()
 {
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+    if (flipperLink && flipperLink->holdsClient())
+        return; // it starts advertising again when the Flipper is gone
+#endif
+
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->stop();
     pAdvertising->reset();

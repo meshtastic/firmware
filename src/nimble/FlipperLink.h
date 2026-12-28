@@ -16,9 +16,8 @@
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
 
-// Client link to a Flipper Zero running ZeroMesh. Its radio is peripheral-only, so the node dials out and
-// speaks StreamAPI framing over GATT. Only to the one Flipper the user paired by comparing codes on both screens.
-// Clients share one toPhoneQueue and a packet goes to whoever reads it first: connect a phone or a Flipper, not both.
+// Client link to the one Flipper Zero the user paired, running ZeroMesh. Its radio is peripheral-only, so the node dials out.
+// Bluetooth serves one client: phones cannot see the node while a Flipper has it, and it does not scan while a phone has it.
 
 /// Arduino Stream over the pair of remote characteristics. Filled from the NimBLE task, read from the main task.
 class FlipperLinkStream : public Stream
@@ -26,10 +25,12 @@ class FlipperLinkStream : public Stream
   public:
     void push(const uint8_t *data, size_t len);
 
-    /// Set where outgoing bytes are written.
     void attach(uint16_t conn, uint16_t attr);
     void detach() { connHandle = BLE_HS_CONN_HANDLE_NONE; }
-    void clear();
+
+    /// Allocate the receive buffer, false without heap for it. close() frees it and detaches.
+    bool open();
+    void close();
 
     int available() override;
     int read() override;
@@ -40,8 +41,13 @@ class FlipperLinkStream : public Stream
     void flush() override {}
 
   private:
+    using Buffer = FlipperLinkBuffer<2048>;
+    struct FreeDeleter {
+        void operator()(Buffer *p) const { free(p); }
+    };
+
     concurrency::Lock lock;
-    FlipperLinkBuffer<2048> rx;
+    std::unique_ptr<Buffer, FreeDeleter> rx; // only while a Flipper is connected
     std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
     std::atomic<uint16_t> attrHandle{0};
 };
@@ -84,6 +90,9 @@ class FlipperLink : private concurrency::OSThread
     bool isConnected() const { return state == State::UP; }
     bool isRunning() const { return state != State::STOPPED; }
 
+    /// True from dialing a Flipper until it is gone, and while pairing. The node must not advertise to phones then.
+    bool holdsClient() const { return state.load() >= State::CONNECTING || isPairing(); }
+
     /// Take the next Flipper whose code the user confirms, in place of the one paired before.
     void startPairing();
 
@@ -106,6 +115,7 @@ class FlipperLink : private concurrency::OSThread
     void startScan();
     void rememberPeer();
     void updateScreen();
+    void updateAdvertising();
     void askUser(uint32_t code);
     void answer(bool sameCode);
     void drop(const char *why);
@@ -129,7 +139,8 @@ class FlipperLink : private concurrency::OSThread
     std::atomic<State> state{State::STOPPED};
     std::atomic<uint16_t> connHandle{BLE_HS_CONN_HANDLE_NONE};
     std::atomic<uint32_t> stepStartedAtMs{0};
-    uint32_t lastScanAtMs = 0; // 0 means never, main task only
+    std::atomic<bool> advertisingPaused{false}; // by us, so it is up to us to start it again
+    uint32_t lastScanAtMs = 0;                  // 0 means never, main task only
 
     // The Flipper we talk to. Written while the link is up, so never while onAdvertisement() reads it.
     std::optional<ble_addr_t> paired;

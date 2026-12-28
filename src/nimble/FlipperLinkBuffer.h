@@ -9,8 +9,8 @@ constexpr size_t FLIPPER_LINK_MAX_CHUNK = 244;
 /// Largest payload one ATT write may carry: the MTU less the 3 byte ATT header, up to the Flipper's own cap.
 constexpr size_t flipperLinkChunkSize(uint16_t mtu)
 {
-    constexpr uint16_t minMtu = 23; // BLE minimum, also covers ble_att_mtu() returning 0 for a dropped link
-    const size_t payload = (mtu < minMtu ? minMtu : mtu) - 3;
+    constexpr uint16_t MIN_MTU = 23; // BLE minimum, also covers ble_att_mtu() returning 0 for a dropped link
+    const size_t payload = (mtu < MIN_MTU ? MIN_MTU : mtu) - 3;
     return payload < FLIPPER_LINK_MAX_CHUNK ? payload : FLIPPER_LINK_MAX_CHUNK;
 }
 
@@ -42,7 +42,6 @@ template <size_t N> class FlipperLinkBuffer
     }
 
     size_t size() const { return count; }
-    void clear() { tail = count = 0; }
 
   private:
     uint8_t buf[N] = {0};

@@ -3,7 +3,7 @@
 #if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 
 #if !CONFIG_BT_NIMBLE_ROLE_CENTRAL || !CONFIG_BT_NIMBLE_ROLE_OBSERVER || CONFIG_BT_NIMBLE_MAX_CONNECTIONS < 2
-#error "MESHTASTIC_ENABLE_FLIPPER_LINK needs the sdkconfig from [flipper_link] in variants/esp32/esp32-common.ini"
+#error "Set MESHTASTIC_ENABLE_FLIPPER_LINK in build_flags, or extra_scripts/esp32_pre.py cannot add the sdkconfig it needs"
 #endif
 
 #if !HAS_SCREEN
@@ -113,8 +113,8 @@ void showBanner(const char *message, uint32_t durationMs)
 void FlipperLinkStream::push(const uint8_t *data, size_t len)
 {
     concurrency::LockGuard g(&lock);
-    for (size_t i = 0; i < len; i++)
-        rx.push(data[i]);
+    for (size_t i = 0; rx && i < len; i++)
+        rx->push(data[i]);
 }
 
 void FlipperLinkStream::attach(uint16_t conn, uint16_t attr)
@@ -123,28 +123,37 @@ void FlipperLinkStream::attach(uint16_t conn, uint16_t attr)
     connHandle = conn;
 }
 
-void FlipperLinkStream::clear()
+bool FlipperLinkStream::open()
 {
     concurrency::LockGuard g(&lock);
-    rx.clear();
+    void *block = malloc(sizeof(Buffer)); // not new, see openSession()
+    rx.reset(block ? new (block) Buffer() : nullptr);
+    return rx != nullptr;
+}
+
+void FlipperLinkStream::close()
+{
+    detach();
+    concurrency::LockGuard g(&lock);
+    rx.reset();
 }
 
 int FlipperLinkStream::available()
 {
     concurrency::LockGuard g(&lock);
-    return (int)rx.size();
+    return rx ? (int)rx->size() : 0;
 }
 
 int FlipperLinkStream::read()
 {
     concurrency::LockGuard g(&lock);
-    return rx.pop();
+    return rx ? rx->pop() : -1;
 }
 
 int FlipperLinkStream::peek()
 {
     concurrency::LockGuard g(&lock);
-    return rx.peek();
+    return rx ? rx->peek() : -1;
 }
 
 size_t FlipperLinkStream::write(const uint8_t *data, size_t size)
@@ -248,12 +257,16 @@ void FlipperLink::startPairing()
 {
     if (!isRunning())
         return;
+    showInstructions = true;
+    setIntervalFromNow(0);
+    if (nimbleBluetooth->isConnected())
+        return;
+
     rejectedAtMs = 0;
     pairingPeer = false; // an attempt still under way makes room, it did not fail
     pairingSinceMs = Time::stampMillis();
-    showInstructions = true;
+    advertisingPaused = true;
     ble_gap_conn_cancel();
-    setIntervalFromNow(0);
 }
 
 bool FlipperLink::isPairing() const
@@ -265,9 +278,13 @@ bool FlipperLink::isPairing() const
 int32_t FlipperLink::runOnce()
 {
     updateScreen();
-    if (isPairing() && !pairingPeer && connHandle != BLE_HS_CONN_HANDLE_NONE) {
-        drop("making room to pair");
-        return POLL_MS;
+    updateAdvertising();
+    if (connHandle != BLE_HS_CONN_HANDLE_NONE) {
+        const bool makeRoom = isPairing() && !pairingPeer;
+        if (makeRoom || nimbleBluetooth->isConnected()) {
+            drop(makeRoom ? "making room to pair" : "a phone connected at the same time");
+            return POLL_MS;
+        }
     }
 
     if (state == State::UP) {
@@ -296,8 +313,25 @@ int32_t FlipperLink::runOnce()
     return POLL_MS;
 }
 
+/// Keep phones away while a Flipper holds the client, also after a restart that raced with us, and let them back in after.
+void FlipperLink::updateAdvertising()
+{
+    if (state == State::STOPPED || !advertisingPaused.exchange(false))
+        return;
+    const bool holds = holdsClient();
+    if (holds || !ble_hs_synced()) {
+        advertisingPaused = true;
+        if (holds && ble_gap_adv_active())
+            ble_gap_adv_stop();
+    } else if (!nimbleBluetooth->isConnected()) {
+        nimbleBluetooth->startAdvertising();
+    }
+}
+
 bool FlipperLink::isScanDue()
 {
+    if (nimbleBluetooth->isConnected())
+        return false;
     if (isPairing())
         return true;
     return paired && (!lastScanAtMs || Throttle::hasElapsed(lastScanAtMs, SCAN_PERIOD_MS)) && hasTrustedBond(*paired);
@@ -332,6 +366,8 @@ void FlipperLink::updateScreen()
 
     if (showInstructions && isPairing())
         showBanner("Open ZeroMesh\non the Flipper", PAIRING_WINDOW_MS);
+    else if (showInstructions && isRunning())
+        showBanner("Disconnect\nthe phone first", 3000);
     showInstructions = false;
 
     if (pairingFailed.exchange(false))
@@ -434,7 +470,7 @@ void FlipperLink::reject(const char *why)
 
 void FlipperLink::onAdvertisement(const ble_gap_disc_desc &disc)
 {
-    if (state != State::SCANNING || !advertisesZeroMesh(disc))
+    if (state != State::SCANNING || nimbleBluetooth->isConnected() || !advertisesZeroMesh(disc))
         return;
     const bool candidate = isPairing();
     if (!candidate && !(paired && isSameDevice(disc.addr, *paired)))
@@ -450,6 +486,8 @@ void FlipperLink::onAdvertisement(const ble_gap_disc_desc &disc)
     if (!advance(State::SCANNING, State::CONNECTING))
         return;
 
+    advertisingPaused = true;
+    ble_gap_adv_stop();
     peerAddr = disc.addr;
     pairingPeer = candidate;
     const int rc = ble_gap_connect(ownAddrType, &peerAddr, CONNECT_TIMEOUT_MS, nullptr, onGapEvent, this);
@@ -470,7 +508,6 @@ void FlipperLink::onConnect(int status, uint16_t conn)
     connHandle = conn;
     stepStartedAtMs = millis();
     svcStart = svcEnd = rxHandle = txHandle = cccdHandle = 0;
-    stream.clear();
     if (!advance(State::CONNECTING, State::SECURING)) {
         drop("stopped while connecting");
         return;
@@ -529,7 +566,7 @@ void FlipperLink::onEncryption(int status, uint16_t conn)
 void FlipperLink::onDisconnect(int reason, const ble_addr_t &peer)
 {
     LOG_INFO("FlipperLink: disconnected, reason=%d", reason);
-    stream.detach();
+    stream.close();
     pendingCode = 0;
     connHandle = BLE_HS_CONN_HANDLE_NONE;
 
@@ -625,7 +662,7 @@ int FlipperLink::onCharacteristic(uint16_t conn, const ble_gatt_error *error, co
 
 int FlipperLink::onDescriptor(uint16_t conn, const ble_gatt_error *error, uint16_t, const ble_gatt_dsc *dsc, void *arg)
 {
-    static const uint8_t enableNotify[2] = {0x01, 0x00};
+    static const uint8_t ENABLE_NOTIFY[2] = {0x01, 0x00};
 
     auto *self = static_cast<FlipperLink *>(arg);
     if (error->status == 0) {
@@ -636,7 +673,9 @@ int FlipperLink::onDescriptor(uint16_t conn, const ble_gatt_error *error, uint16
         self->drop("descriptor discovery failed");
     } else if (!self->cccdHandle) {
         self->reject("TX cannot notify");
-    } else if (ble_gattc_write_flat(conn, self->cccdHandle, enableNotify, sizeof(enableNotify), onSubscribed, arg) != 0) {
+    } else if (!self->stream.open()) {
+        self->drop("no heap to receive");
+    } else if (ble_gattc_write_flat(conn, self->cccdHandle, ENABLE_NOTIFY, sizeof(ENABLE_NOTIFY), onSubscribed, arg) != 0) {
         self->drop("subscribe failed");
     }
     return 0;

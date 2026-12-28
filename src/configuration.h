@@ -116,8 +116,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MESHTASTIC_ENABLE_FRAME_INJECTION 0
 #endif
 
-// ESP32 BLE central link to a Flipper Zero running ZeroMesh, enabled per env by [flipper_link] in esp32-common.ini.
-// The Flipper gets full client access. The user pairs it on the node, which takes a screen and a button.
+// ESP32 BLE link to a Flipper Zero running ZeroMesh, a full client. Pairing it takes a screen and a button.
+// Set this in build_flags, not in variant.h: extra_scripts/esp32_pre.py adds the sdkconfig that goes with it.
 #ifndef MESHTASTIC_ENABLE_FLIPPER_LINK
 #if defined(PIO_UNIT_TESTING) && defined(ARCH_PORTDUINO) // covers the shared client-state code; the link itself is ESP32 only
 #define MESHTASTIC_ENABLE_FLIPPER_LINK 1

@@ -72,17 +72,6 @@ static void test_buffer_overrun_dropsOldest()
     TEST_ASSERT_EQUAL(-1, b.pop());
 }
 
-static void test_buffer_clear_startsOver()
-{
-    FlipperLinkBuffer<4> b;
-    for (uint8_t i = 0; i < 6; i++)
-        b.push(i);
-    b.clear();
-    TEST_ASSERT_EQUAL(0, b.size());
-    b.push(9);
-    TEST_ASSERT_EQUAL(9, b.pop());
-}
-
 static void test_chunk_followsMtu_upToFlipperCap()
 {
     TEST_ASSERT_EQUAL(20, flipperLinkChunkSize(23));
@@ -107,7 +96,6 @@ void setup()
     RUN_TEST(test_buffer_acrossWrap_keepsOrder);
     RUN_TEST(test_buffer_exactlyFull_dropsNothing);
     RUN_TEST(test_buffer_overrun_dropsOldest);
-    RUN_TEST(test_buffer_clear_startsOver);
     RUN_TEST(test_chunk_followsMtu_upToFlipperCap);
     RUN_TEST(test_chunk_droppedLink_doesNotUnderflow);
     exit(UNITY_END());
