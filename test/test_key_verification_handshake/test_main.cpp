@@ -172,7 +172,8 @@ uint64_t exchangeToNumberPicker(uint32_t &securityNumber)
     return nonce;
 }
 
-bool admin(TestKeyVerification *module, meshtastic_KeyVerificationAdmin_MessageType type, uint64_t nonce, uint32_t number = 0)
+bool admin(TestKeyVerification *module, meshtastic_KeyVerificationAdmin_MessageType type, uint64_t nonce, uint32_t number = 0,
+           uint32_t packetId = 0)
 {
     meshtastic_AdminMessage req = meshtastic_AdminMessage_init_zero;
     req.which_payload_variant = meshtastic_AdminMessage_key_verification_tag;
@@ -184,6 +185,7 @@ bool admin(TestKeyVerification *module, meshtastic_KeyVerificationAdmin_MessageT
     }
     meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
     mp.from = 0;
+    mp.id = packetId;
     mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
     meshtastic_AdminMessage resp = meshtastic_AdminMessage_init_zero;
     return module->handleAdminMessageForModule(mp, &req, &resp) == AdminMessageHandleResult::HANDLED;
@@ -614,8 +616,9 @@ void test_first_contact_right_number_marks_both_sides_verified(void)
     meshtastic_KeyVerification kv4 = decode(m4);
     TEST_ASSERT_TRUE(moduleA->handleReceivedProtobuf(m4, &kv4));
     TEST_ASSERT_EQUAL_MESSAGE(2, finalPrompts(), "the initiator prompts once the commitment opens");
-    const auto &toB = serviceMock->notes[0].payload_variant.key_verification_final;
-    const auto &toA = serviceMock->notes[1].payload_variant.key_verification_final;
+    TEST_ASSERT_EQUAL(3, serviceMock->notes.size()); // [0] is the initiator's "waiting" notification
+    const auto &toB = serviceMock->notes[1].payload_variant.key_verification_final;
+    const auto &toA = serviceMock->notes[2].payload_variant.key_verification_final;
     TEST_ASSERT_EQUAL_STRING(toB.verification_characters, toA.verification_characters);
 
     admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
@@ -648,6 +651,62 @@ void test_first_contact_wrong_number_ends_the_session(void)
     crypto->setPendingPublicKey(NODE_A, ownerA.public_key.bytes);
     admin(moduleB, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
     TEST_ASSERT_FALSE(verified(NODE_A));
+}
+
+// A client takes an ack for a number with no notification before it as "wrong number", but in a first
+// contact only the peer can tell. The handler returns before the ack is queued, so a notification raised
+// inside it reaches the client first; reply_id ties it to the client's packet.
+// Regression guarded: entering AWAITING_REVEAL without telling the client.
+void test_first_contact_number_tells_the_client_it_is_waiting(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    serviceMock->notes.clear();
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number, 0x1234);
+    TEST_ASSERT_EQUAL(1, serviceMock->notes.size());
+    TEST_ASSERT_TRUE(serviceMock->notes[0].has_reply_id);
+    TEST_ASSERT_EQUAL_UINT32(0x1234, serviceMock->notes[0].reply_id);
+    TEST_ASSERT_EQUAL_MESSAGE(0, serviceMock->notes[0].which_payload_variant, "it is not a prompt");
+}
+
+// A number the router refused was never sent: do not claim to be waiting, and let the user enter it again.
+void test_first_contact_unsent_number_can_be_entered_again(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    serviceMock->notes.clear();
+    testRouter->sendResult = ERRNO_DISABLED;
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL_MESSAGE(0, serviceMock->notes.size(), "nothing was sent, so nothing is awaited");
+    testRouter->sendResult = ERRNO_OK;
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL_MESSAGE(1, testRouter->packets.size(), "the second try must be sent");
+    TEST_ASSERT_EQUAL(1, serviceMock->notes.size());
+}
+
+// A request the router refused can get no reply, so it must not hold the only session slot.
+// Regression guarded: sendInitialRequest() dropping sendToMesh()'s result.
+void test_handshake_unsent_request_leaves_the_slot_free(void)
+{
+    switchTo(NODE_A, ownerA);
+    testRouter->sendResult = ERRNO_DISABLED;
+    TEST_ASSERT_FALSE(moduleA->sendInitialRequest(NODE_B));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, moduleA->getCurrentRemoteNode(), "the session must end");
+    testRouter->sendResult = ERRNO_OK;
+    TEST_ASSERT_TRUE_MESSAGE(moduleA->sendInitialRequest(NODE_B), "the next try must not be blocked");
+}
+
+// A held key is checked on this node, so its answer is the final prompt alone, as before.
+void test_known_peer_number_sends_no_waiting_notification(void)
+{
+    uint32_t number = 0;
+    enterNumber(exchangeToNumberPicker(number), number);
+    TEST_ASSERT_EQUAL(1, serviceMock->notes.size());
+    TEST_ASSERT_EQUAL_MESSAGE(1, finalPrompts(), "only the final prompt");
 }
 
 // If the responder cannot send its salt, the initiator can never finish, so the responder must not either.
@@ -767,6 +826,10 @@ void setup()
     RUN_TEST(test_known_peer_still_gets_hash2);
     RUN_TEST(test_first_contact_right_number_marks_both_sides_verified);
     RUN_TEST(test_first_contact_wrong_number_ends_the_session);
+    RUN_TEST(test_first_contact_number_tells_the_client_it_is_waiting);
+    RUN_TEST(test_first_contact_unsent_number_can_be_entered_again);
+    RUN_TEST(test_known_peer_number_sends_no_waiting_notification);
+    RUN_TEST(test_handshake_unsent_request_leaves_the_slot_free);
     RUN_TEST(test_first_contact_mismatched_salt_is_refused);
     RUN_TEST(test_first_contact_failed_reveal_ends_the_session);
     RUN_TEST(test_first_contact_rejected_reveal_ends_the_session);

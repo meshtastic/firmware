@@ -43,6 +43,8 @@ enum KeyVerificationState {
 // 4. NodeB receives NodeA's hash1 (handleReceivedProtobuf(); required to be PKI-encrypted), checks it
 //    matches the hash1 NodeB generated, and shows the same 8-character code for final confirmation.
 //    A hash1 that does not match ends the session.
+//    In the bootstrap case NodeA cannot check the number itself, so it tells its clients it is waiting: a
+//    ClientNotification whose reply_id is the PROVIDE_SECURITY_NUMBER packet, sent ahead of that packet's ack.
 //
 // 5. Bootstrap only: NodeB then sends the salt (hash2 field, 16 bytes) PKI-encrypted. NodeA shows its
 //    final prompt only once the salt matches the commitment from step 2.
@@ -112,7 +114,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     bool hasCommitment = false;          // this session's reply carried a commitment, not hash2
     char message[40] = {0};
 
-    void processSecurityNumber(uint32_t);
+    void processSecurityNumber(uint32_t number, uint32_t requestId = 0);       // requestId: the client packet that carried it
     void computeHash1(uint32_t number, const uint8_t *peerKey, bool isSender); // sets hash1 and comparedKey
     // Over the current nonce and hash1. With a salt it gives the salted form a bootstrap reply carries.
     void computeHash2(const uint8_t *saltBytes, uint8_t *out, size_t outSize);

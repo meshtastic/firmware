@@ -42,6 +42,11 @@ bool licensedRefusesKeyVerification()
     LOG_WARN("Key verification is unavailable in licensed (ham) mode");
     return true;
 }
+
+bool sendAccepted(ErrorCode res)
+{
+    return res == ERRNO_OK || res == ERRNO_SHOULD_RELEASE; // anything else was released unsent
+}
 } // namespace
 
 KeyVerificationModule::KeyVerificationModule()
@@ -66,7 +71,7 @@ AdminMessageHandleResult KeyVerificationModule::handleAdminMessageForModule(cons
                        meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER &&
                    request->key_verification.has_security_number && currentState == KEY_VERIFICATION_SENDER_AWAITING_NUMBER &&
                    request->key_verification.nonce == currentNonce) {
-            processSecurityNumber(request->key_verification.security_number);
+            processSecurityNumber(request->key_verification.security_number, mp.id);
 
         } else if (request->key_verification.message_type == meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY &&
                    request->key_verification.nonce == currentNonce) {
@@ -213,8 +218,7 @@ bool KeyVerificationModule::sendReveal()
     if (!p)
         return false;
     p->want_ack = true; // without it the initiator never reaches its final prompt
-    const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, true);
-    return res == ERRNO_OK || res == ERRNO_SHOULD_RELEASE; // anything else was released unsent
+    return sendAccepted(service->sendToMesh(p, RX_SRC_LOCAL, true));
 }
 
 bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)
@@ -262,7 +266,10 @@ bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)
     if (!p)
         return false;
     p->decoded.want_response = true;
-    service->sendToMesh(p, RX_SRC_LOCAL, true);
+    if (!sendAccepted(service->sendToMesh(p, RX_SRC_LOCAL, true))) {
+        resetToIdle(); // no reply can come, so leave the slot free for another try
+        return false;
+    }
 
     currentState = KEY_VERIFICATION_SENDER_HAS_INITIATED;
     return true;
@@ -374,7 +381,7 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
     return responsePacket;
 }
 
-void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
+void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber, uint32_t requestId)
 {
     if (currentState != KEY_VERIFICATION_SENDER_AWAITING_NUMBER)
         return; // the on-screen picker can outlive the step that opened it
@@ -412,9 +419,19 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
     p->decoded.want_response = true;
     if (hasCommitment) {
         p->want_ack = true;
+        if (!sendAccepted(service->sendToMesh(p, RX_SRC_LOCAL, true)))
+            return;                        // still on the number step, so the user can enter it again
         currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
         currentState = KEY_VERIFICATION_SENDER_AWAITING_REVEAL;
-        service->sendToMesh(p, RX_SRC_LOCAL, true);
+        // Clients take an ack with no notification before it as a wrong number, so tell them it is not known yet.
+        meshtastic_ClientNotification *cn = clientNotificationPool.allocZeroed();
+        if (cn) {
+            cn->level = meshtastic_LogRecord_Level_INFO;
+            cn->has_reply_id = requestId != 0;
+            cn->reply_id = requestId;
+            strncpy(cn->message, "Waiting for the other node to check the security number", sizeof(cn->message) - 1);
+            service->sendClientNotification(cn);
+        }
         return;
     }
     service->sendToMesh(p, RX_SRC_LOCAL, true);
