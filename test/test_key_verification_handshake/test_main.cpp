@@ -576,8 +576,21 @@ void test_first_contact_reply_uses_the_salted_form(void)
 void test_known_peer_still_gets_hash2(void)
 {
     uint32_t number = 0;
-    exchangeToNumberPicker(number);
+    const uint64_t nonce = exchangeToNumberPicker(number);
     TEST_ASSERT_EQUAL(32, lastReply.hash2.size);
+
+    // Compared with values computed here: both roles share one hash function in the module, so a changed
+    // input order would still agree with itself and fail only against released firmware.
+    uint8_t h1[32], h2[32];
+    hash1For(number, nonce, h1);
+    SHA256 h;
+    h.update(&nonce, sizeof(nonce));
+    h.update(h1, 32);
+    h.finalize(h2, 32);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(h2, lastReply.hash2.bytes, 32, "hash2 differs from released firmware");
+    const meshtastic_KeyVerification kv3 = decode(enterNumber(nonce, number));
+    TEST_ASSERT_EQUAL(32, kv3.hash1.size);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(h1, kv3.hash1.bytes, 32, "hash1 differs from released firmware");
 }
 
 void test_first_contact_right_number_marks_both_sides_verified(void)

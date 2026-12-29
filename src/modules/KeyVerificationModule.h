@@ -108,16 +108,18 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     uint8_t comparedKey[32] = {0};
     bool hasComparedKey = false;
     static constexpr size_t COMMITMENT_SIZE = 16;
-    uint8_t salt[COMMITMENT_SIZE] = {0};       // responder: revealed once the initiator's hash1 matches
-    uint8_t commitment[COMMITMENT_SIZE] = {0}; // initiator: from the reply, checked against the salt
-    bool hasCommitment = false;                // this session's reply carried a commitment, not hash2
+    uint8_t salt[COMMITMENT_SIZE] = {0}; // responder: revealed once the initiator's hash1 matches
+    bool hasCommitment = false;          // this session's reply carried a commitment, not hash2
     char message[40] = {0};
 
     void processSecurityNumber(uint32_t);
-    void computeCommitment(const uint8_t *saltBytes, uint8_t *out); // over the current nonce and hash1
-    void promptInitiatorFinal();                                    // show the initiator's user the code to compare
-    void updateState(bool resetTimer = true);                       // check the timeouts and maybe reset the state to idle
-    void resetToIdle();                                             // Zero out module state
+    void computeHash1(uint32_t number, const uint8_t *peerKey, bool isSender); // sets hash1 and comparedKey
+    // Over the current nonce and hash1. With a salt it gives the salted form a bootstrap reply carries.
+    void computeHash2(const uint8_t *saltBytes, uint8_t *out, size_t outSize);
+    meshtastic_MeshPacket *allocForPeer(const meshtastic_KeyVerification &kv, bool pkiEncrypted);
+    void promptFinal(bool isSender);          // show our user the code to compare
+    void updateState(bool resetTimer = true); // check the timeouts and maybe reset the state to idle
+    void resetToIdle();                       // Zero out module state
 };
 
 extern KeyVerificationModule *keyVerificationModule;
