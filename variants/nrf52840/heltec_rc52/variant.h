@@ -110,7 +110,9 @@ extern "C" {
 #define PIN_SPI_MOSI (0 + 22)
 #define PIN_SPI_SCK (0 + 25)
 
-#define PIN_SPI1_MISO (-1)
+// The core indexes g_ADigitalPinMap with a uint8_t: -1 reads entry 255, past the table, and a stray byte can become
+// SPIM2's MISO pin and seize a used pin. Entry 0 here is 0xff, which nrfx reads as "MISO not used"
+#define PIN_SPI1_MISO (0)
 #define PIN_SPI1_MOSI TFT_SDA
 #define PIN_SPI1_SCK TFT_SCL
 

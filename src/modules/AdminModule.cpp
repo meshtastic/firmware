@@ -10,8 +10,10 @@
 #include "SPILock.h"
 #include "UptimeClock.h"
 #include "gps/RTC.h"
+#include "graphics/ScreenMirror.h"
 #include "input/InputBroker.h"
 #include "meshUtils.h"
+#include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <FSCommon.h>
 #include <Throttle.h>
@@ -22,6 +24,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "modules/RoutingModule.h"
 #ifdef ARCH_NRF52
 #include "main.h"
 #endif
@@ -46,6 +49,9 @@
 #if !MESHTASTIC_EXCLUDE_BEACON
 #include "modules/MeshBeaconModule.h"
 #endif
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+#include "modules/StoreForwardModule.h"
+#endif
 
 #if !MESHTASTIC_EXCLUDE_MQTT
 #include "mqtt/MQTT.h"
@@ -62,7 +68,7 @@
 #include "modules/PositionModule.h"
 #endif
 
-#if !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_I2C && !MESHTASTIC_EXCLUDE_ACCELEROMETER
+#if !MESHTASTIC_EXCLUDE_ACCELEROMETER
 #include "motion/AccelerometerThread.h"
 #endif
 // Unguarded: serialConfigIsValid() is needed on every platform. The class stays guarded in the header.
@@ -154,17 +160,26 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
-    if (messageIsResponse(r)) {
+    const bool isResponse = messageIsResponse(r);
+    // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
+    const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);
+    if (toClient && !isResponse)
+        service->handleFromRadio(&mp);
+    if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
         // local client, which PhoneAPI has already gated.
-        const pb_size_t moduleConfigTag = r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag
-                                              ? r->get_module_config_response.which_payload_variant
-                                              : 0;
-        if (mp.from != 0 && !responseIsSolicited(mp, r->which_payload_variant, moduleConfigTag)) {
+        pb_size_t configTag = 0;
+        if (r->which_payload_variant == meshtastic_AdminMessage_get_config_response_tag)
+            configTag = r->get_config_response.which_payload_variant;
+        else if (r->which_payload_variant == meshtastic_AdminMessage_get_module_config_response_tag)
+            configTag = r->get_module_config_response.which_payload_variant;
+        if (mp.from != 0 && !responseIsSolicited(mp, r->which_payload_variant, configTag)) {
             LOG_INFO("Ignore admin response from 0x%08x, no outstanding request", mp.from);
             return handled;
         }
         LOG_TRACE("Allow admin response message");
+        if (toClient)
+            service->handleFromRadio(&mp);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the
         // mesh: RF, MQTT and UDP ingress drop it, and the source gate above rejects
@@ -187,7 +202,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
 #endif
-    } else if (strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+    } else if (!mp.pki_encrypted && strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+        // Channel-encrypted only: a PKI DM decodes as channel 0, so a primary named "admin" would let any keyed node in.
         if (!config.security.admin_channel_enabled) {
             LOG_INFO("Ignore admin channel, legacy admin disabled");
             myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
@@ -336,9 +352,9 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             break;
         }
 
-        // Hardware supports 2.4 GHz - apply the config.
-        // Fail closed: null instance is treated as incapable.
-        if (RadioLibInterface::instance && RadioLibInterface::instance->wideLora()) {
+        // Hardware supports 2.4 GHz - apply the config. Ask the active interface, which is not always a RadioLib
+        // chip (meshtasticd's transparent radio is another node's). Fail closed: no interface is incapable.
+        if (router && router->getRadioIface() && router->getRadioIface()->wideLora()) {
             LOG_DEBUG("LORA_24 requested, radio hardware supports 2.4 GHz, applying");
             handleSetConfig(r->set_config, fromOthers);
             break;
@@ -651,6 +667,12 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
 
 #ifdef FSCom
+        // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
+        if (!isValidFilename(r->delete_file_request)) {
+            LOG_WARN("Refusing to delete unsafe path");
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+            break;
+        }
         spiLock->lock();
         if (FSCom.remove(r->delete_file_request)) {
             LOG_DEBUG("Deleted file");
@@ -702,6 +724,11 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         handleSendInputEvent(r->send_input_event);
         break;
     }
+    // Local connections handle these in PhoneAPI; frames never cross the mesh, so a remote request is refused.
+    case meshtastic_AdminMessage_get_display_frame_request_tag:
+    case meshtastic_AdminMessage_set_display_mirror_tag:
+        myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
+        break;
 #ifdef ARCH_PORTDUINO
     case meshtastic_AdminMessage_exit_simulator_tag:
         LOG_INFO("Exiting simulator");
@@ -721,7 +748,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     if (mp.decoded.want_response && !myReply) {
         myReply = allocErrorResponse(meshtastic_Routing_Error_NONE, &mp);
     }
-    if (mp.pki_encrypted && myReply) {
+    // A ROUTING reply is never PKC-wrapped, so perhapsEncode fails one marked pki_encrypted and the sender gets no answer
+    if (mp.pki_encrypted && myReply && myReply->decoded.portnum != meshtastic_PortNum_ROUTING_APP) {
         myReply->pki_encrypted = true;
     }
     return handled;
@@ -803,7 +831,7 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
         char longName[sizeof(o.long_name)];
         strncpy(longName, o.long_name, sizeof(longName));
         longName[sizeof(longName) - 1] = '\0';
-        clampLongName(longName);
+        clampLongName(longName, sizeof(longName));
         changed |= strcmp(owner.long_name, longName);
         strncpy(owner.long_name, longName, sizeof(owner.long_name));
         owner.long_name[sizeof(owner.long_name) - 1] = '\0';
@@ -851,8 +879,7 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
     }
 }
 
-#if !defined(ARCH_PORTDUINO) && !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR &&                            \
-    !MESHTASTIC_EXCLUDE_ACCELEROMETER
+#if !defined(ARCH_PORTDUINO) && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && !MESHTASTIC_EXCLUDE_ACCELEROMETER
 // Shared by double-tap-as-button (device) and wake-on-motion (display). Start on either flag's
 // off->on edge; stop on the on->off edge once neither needs it (disable() clears `enabled` so a
 // later re-enable restarts). Skip the stop if the sensor also drives the compass, else the heading
@@ -862,13 +889,20 @@ static void reconcileAccelerometerThread(bool wasOn, bool nowOn, bool otherFeatu
     if (!accelerometerThread) // null unless a sensor was detected at boot
         return;
 
+#ifdef MESHTASTIC_INCLUDE_INKHUD
+    if (!wasOn && nowOn)
+        accelerometerThread->setMotionPolling(true);
+    else if (wasOn && !nowOn && !otherFeatureOn && !accelerometerThread->providesHeading() && !HAS_SCREEN_AUTO_ROTATE)
+        accelerometerThread->setMotionPolling(false);
+#else
     if (!wasOn && nowOn && accelerometerThread->enabled == false) {
         accelerometerThread->enabled = true;
         accelerometerThread->start();
     } else if (wasOn && !nowOn && !otherFeatureOn && accelerometerThread->enabled == true &&
-               !accelerometerThread->providesHeading()) {
+               !accelerometerThread->providesHeading() && !HAS_SCREEN_AUTO_ROTATE) { // the screen follows its turns
         accelerometerThread->disable();
     }
+#endif
 }
 #endif
 
@@ -902,8 +936,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
     case meshtastic_Config_device_tag: {
         LOG_INFO("Set config: Device");
         config.has_device = true;
-#if !defined(ARCH_PORTDUINO) && !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR &&                            \
-    !MESHTASTIC_EXCLUDE_ACCELEROMETER
+#if !defined(ARCH_PORTDUINO) && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && !MESHTASTIC_EXCLUDE_ACCELEROMETER
         reconcileAccelerometerThread(config.device.double_tap_as_button_press,
                                      c.payload_variant.device.double_tap_as_button_press, config.display.wake_on_tap_or_motion);
 #endif
@@ -1006,8 +1039,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                    c.payload_variant.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
             config.bluetooth.enabled = false;
         }
-#if !defined(ARCH_PORTDUINO) && !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR &&                            \
-    !MESHTASTIC_EXCLUDE_ACCELEROMETER
+#if !defined(ARCH_PORTDUINO) && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && !MESHTASTIC_EXCLUDE_ACCELEROMETER
         reconcileAccelerometerThread(config.display.wake_on_tap_or_motion, c.payload_variant.display.wake_on_tap_or_motion,
                                      config.device.double_tap_as_button_press);
 #endif
@@ -1154,7 +1186,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         // Apply FEM LNA mode from config (only meaningful on hardware that supports it)
         // Note that a rejected lora config will revert this as well.
         if (loraFEMInterface.isLnaCanControl()) {
-            loraFEMInterface.setLNAEnable(validatedLora.fem_lna_mode != meshtastic_Config_LoRaConfig_FEM_LNA_Mode_DISABLED);
+            loraFEMInterface.setLnaMode(validatedLora.fem_lna_mode);
         } else if (validatedLora.fem_lna_mode != meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT) {
             // Hardware FEM does not support LNA control; normalize stored config to match actual capability
             LOG_WARN("FEM LNA mode set but FEM lacks LNA control; normalizing to NOT_PRESENT");
@@ -1426,6 +1458,15 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     // resolves a secondary channel's key against the primary, so it must see the post-update primaryIndex;
     // running the clamp first could evaluate secondaries against the previous primary and skip the clamp/warning.
     channels.onConfigChanged(); // tell the radios about this change
+    // A channel proved under the old settings must be proved again. Saved with the channels, so a hard reset
+    // cannot load the new ones beside the old proofs.
+    int saveWhat = SEGMENT_CHANNELS;
+    if (nodeDB->forgetChannelProofs())
+        saveWhat |= SEGMENT_NODEDATABASE;
+#if (defined(ARCH_ESP32) || defined(ARCH_PORTDUINO)) && !MESHTASTIC_EXCLUDE_STOREFORWARD
+    if (storeForwardModule)
+        storeForwardModule->stopReplay(); // it would go on to send broadcasts stored under the new settings
+#endif
 
     // Persist the public-key precision clamp for all channels that may be affected (e.g. secondaries
     // that inherit a now-public primary key) and warn the client once if anything was coarsened.
@@ -1443,7 +1484,7 @@ void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
     if (clamped)
         sendWarning(meshtastic_ClientNotification_NotificationType_PUBLIC_CHANNEL_POSITION_PRECISION_REDUCED,
                     publicChannelPrecisionMessage);
-    saveChanges(SEGMENT_CHANNELS, false);
+    saveChanges(saveWhat, false);
     warnOnChannelSet(channels.getByIndex(cc.index)); // passes the saved channel
     // Inside an edit transaction the queued warnings are flushed once at commit; otherwise emit now.
     if (!hasOpenEditTransaction)
@@ -1919,7 +1960,7 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     else
         strncpy(owner.long_name, p.call_sign, sizeof(owner.long_name));
     owner.long_name[sizeof(owner.long_name) - 1] = '\0';
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
     // short_name is optional per the schema, so a blank one keeps the name the node already had
     if (!isBlankName(p.short_name)) {
         strncpy(owner.short_name, p.short_name, sizeof(owner.short_name));
@@ -1969,11 +2010,16 @@ AdminModule::AdminModule() : ProtobufModule("Admin", meshtastic_PortNum_ADMIN_AP
     // boundChannel = Channels::adminChannel;
 }
 
+// On the 64-bit clock: a 32-bit age repeats every ~49.7 days, and a key issued then would read as fresh again.
+bool AdminModule::sessionPasskeyYoungerThan(uint32_t ms) const
+{
+    return Time::getMillisMonotonic() - session_time < ms;
+}
+
 void AdminModule::setPassKey(meshtastic_AdminMessage *res)
 {
-    // Regenerate once there is no session yet or the current key is older than 150s. session_time
-    // holds millis(); the Throttle check is rollover-safe, unlike the previous seconds comparison.
-    if (!sessionPasskeyValid || !Throttle::isWithinTimespanMs(session_time, 150 * 1000UL)) {
+    // Regenerate once there is no session yet or the current key is older than 150s.
+    if (!sessionPasskeyValid || !sessionPasskeyYoungerThan(150 * 1000UL)) {
         // Session passkey authenticates admin replies, so it must be unpredictable: prefer the
         // hardware RNG, falling back to the seeded CSPRNG only when no hardware source exists.
         // Hold cryptLock like the signing path does: this runs on the admin receive path, which on
@@ -1984,22 +2030,25 @@ void AdminModule::setPassKey(meshtastic_AdminMessage *res)
             if (!HardwareRNG::fill(session_passkey, sizeof(session_passkey)))
                 CryptRNG.rand(session_passkey, sizeof(session_passkey));
         }
-        session_time = millis();
+        session_time = Time::getMillisMonotonic();
         sessionPasskeyValid = true;
     }
     memcpy(res->session_passkey.bytes, session_passkey, 8);
     res->session_passkey.size = 8;
-    printBytes("Set admin key to ", res->session_passkey.bytes, 8);
+    LOG_TRACE("Set session passkey %02x%02x%02x%02x%02x%02x%02x%02x", session_passkey[0], session_passkey[1], session_passkey[2],
+              session_passkey[3], session_passkey[4], session_passkey[5], session_passkey[6], session_passkey[7]);
     // if halfway to session_expire, regenerate session_passkey, reset the timeout
     // set the key in the packet
 }
 
 bool AdminModule::checkPassKey(meshtastic_AdminMessage *res)
 { // check that the key in the packet is still valid
-    printBytes("Incoming session key: ", res->session_passkey.bytes, 8);
-    printBytes("Expected session key: ", session_passkey, 8);
+    [[maybe_unused]] const uint8_t *in = res->session_passkey.bytes;
+    LOG_TRACE("Session passkey in %02x%02x%02x%02x%02x%02x%02x%02x, expected %02x%02x%02x%02x%02x%02x%02x%02x", in[0], in[1],
+              in[2], in[3], in[4], in[5], in[6], in[7], session_passkey[0], session_passkey[1], session_passkey[2],
+              session_passkey[3], session_passkey[4], session_passkey[5], session_passkey[6], session_passkey[7]);
     // Key is valid for 300s from issue; sessionPasskeyValid guards an unissued session.
-    return (sessionPasskeyValid && Throttle::isWithinTimespanMs(session_time, 300 * 1000UL) && res->session_passkey.size == 8 &&
+    return (sessionPasskeyValid && sessionPasskeyYoungerThan(300 * 1000UL) && res->session_passkey.size == 8 &&
             memcmp(res->session_passkey.bytes, session_passkey, 8) == 0);
 }
 
@@ -2069,9 +2118,10 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     // sets it, on RX), so reading it here pinned nothing and left `from` as the sole check.
     bool keyValid = false;
     meshtastic_NodeInfoLite_public_key_t destKey = {0, {0}};
+    const ChannelIndex channel = getEffectiveChannelIndex(&p);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     const bool haveDestKey = nodeDB->copyPublicKey(p.to, destKey);
-    keyValid = haveDestKey && wouldEncryptWithPKC(&p, p.channel, haveDestKey);
+    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey);
 #endif
 
     // One entry per request (a client sends N indexed get_channel requests, each answered once, so
@@ -2094,10 +2144,14 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     slot->requestId = p.id;
     slot->sentAtMs = millis();
     slot->expectedResponse = responseVariant;
-    slot->moduleConfigType = admin.which_payload_variant == meshtastic_AdminMessage_get_module_config_request_tag
-                                 ? (uint8_t)admin.get_module_config_request
-                                 : 0;
+    if (admin.which_payload_variant == meshtastic_AdminMessage_get_config_request_tag)
+        slot->configType = (uint8_t)admin.get_config_request;
+    else if (admin.which_payload_variant == meshtastic_AdminMessage_get_module_config_request_tag)
+        slot->configType = (uint8_t)admin.get_module_config_request;
+    else
+        slot->configType = 0;
     slot->keyValid = keyValid;
+    slot->channel = channel;
     if (keyValid)
         memcpy(slot->key, destKey.bytes, 32);
     else
@@ -2105,7 +2159,30 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     LOG_DEBUG("Admin request sent to 0x%08x, expect response", p.to);
 }
 
-bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag)
+// responseIsSolicited() pairs a requested ConfigType / ModuleConfigType with its response payload tag as type + 1.
+static_assert(meshtastic_Config_device_tag == meshtastic_AdminMessage_ConfigType_DEVICE_CONFIG + 1 &&
+                  meshtastic_Config_device_ui_tag == meshtastic_AdminMessage_ConfigType_DEVICEUI_CONFIG + 1 &&
+                  _meshtastic_AdminMessage_ConfigType_MAX + 1 == meshtastic_Config_device_ui_tag,
+              "Config payload tags are no longer ConfigType + 1");
+static_assert(meshtastic_ModuleConfig_mqtt_tag == meshtastic_AdminMessage_ModuleConfigType_MQTT_CONFIG + 1 &&
+                  meshtastic_ModuleConfig_remote_hardware_tag ==
+                      meshtastic_AdminMessage_ModuleConfigType_REMOTEHARDWARE_CONFIG + 1 &&
+                  _meshtastic_AdminMessage_ModuleConfigType_MAX + 1 == meshtastic_ModuleConfig_mesh_beacon_tag,
+              "ModuleConfig payload tags are no longer ModuleConfigType + 1");
+
+// Slots with the same hash, mode and key decode the same frames, and perhapsDecode reports the lowest of them.
+static bool sameChannelKey(ChannelIndex a, ChannelIndex b)
+{
+    if (a == b)
+        return true;
+    if (a >= channels.getNumChannels() || b >= channels.getNumChannels() || channels.getHash(a) != channels.getHash(b) ||
+        channels.isAEADEnabled(a) != channels.isAEADEnabled(b))
+        return false;
+    const CryptoKey ka = channels.getKey(a), kb = channels.getKey(b);
+    return ka.length >= 0 && ka.length == kb.length && memcmp(ka.bytes, kb.bytes, ka.length) == 0;
+}
+
+bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t configTag)
 {
     // Scan every entry: several requests for the same variant may differ only in pinning, and an
     // unpinned one still authorizes the response even if a pinned one does not.
@@ -2124,10 +2201,14 @@ bool AdminModule::responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t
         // A request pinned to a PKC key must be answered over PKC by that same key.
         if (o.keyValid && (!mp.pki_encrypted || mp.public_key.size != 32 || memcmp(mp.public_key.bytes, o.key, 32) != 0))
             continue;
-        // remote_hardware is the only module config that mutates state (the pin table), so require
-        // it to answer a request for that exact subtype, not just any get_module_config_request.
-        if (moduleConfigTag == meshtastic_ModuleConfig_remote_hardware_tag &&
-            o.moduleConfigType != meshtastic_AdminMessage_ModuleConfigType_REMOTEHARDWARE_CONFIG)
+        // Any other request went out under a channel key, so only a holder of that key may answer it
+        if (!o.keyValid && (mp.pki_encrypted || !sameChannelKey(mp.channel, o.channel)))
+            continue;
+        // A config or module config response must carry the type we asked for: a remote_hardware one
+        // rewrites the pin table, and the client takes any of them as the section it requested.
+        const bool configResponse = responseVariant == meshtastic_AdminMessage_get_config_response_tag ||
+                                    responseVariant == meshtastic_AdminMessage_get_module_config_response_tag;
+        if (configResponse && configTag != (pb_size_t)o.configType + 1)
             continue;
         o.to = 0; // consume: one request authorizes one response, no replay within the window
         return true;
@@ -2176,6 +2257,14 @@ void AdminModule::handleSendInputEvent(const meshtastic_AdminMessage_InputEvent 
 
     // Wake the device if asleep
     powerFSM.trigger(EVENT_INPUT);
+
+#if HAS_MUI_MIRROR
+    // MUI builds never construct an InputBroker (Modules.cpp skips it when
+    // displaymode is COLOR), so remote input reaches the LVGL UI directly.
+    if (graphics::muiInjectInputEvent(inputEvent.event_code, inputEvent.kb_char, inputEvent.touch_x, inputEvent.touch_y))
+        return;
+#endif
+
 #if !defined(MESHTASTIC_EXCLUDE_INPUTBROKER)
     // Inject the event through InputBroker
     if (inputBroker) {

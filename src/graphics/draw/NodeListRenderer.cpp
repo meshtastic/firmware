@@ -3,6 +3,7 @@
 #include "CompassRenderer.h"
 #include "NodeDB.h"
 #include "NodeListRenderer.h"
+#include "RadarRenderer.h"
 #if !MESHTASTIC_EXCLUDE_STATUS
 #include "modules/StatusMessageModule.h"
 #endif
@@ -158,7 +159,7 @@ const char *getCurrentModeTitle_Nodes(int screenWidth)
     case MODE_LAST_HEARD:
         return "Last Heard";
     case MODE_HOP_SIGNAL:
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
         return "Hops/Sig";
 #else
         return (currentResolution == ScreenResolution::High) ? "Hops/Signal" : "Hops/Sig";
@@ -670,22 +671,15 @@ void drawNodeListScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t
     int numskipped = 0;
     int visibleNodeRows = totalRowsAvailable;
 
-    // Build filtered + ordered list
-    std::vector<int> drawList;
-    drawList.reserve(totalEntries);
-    for (int i = 0; i < totalEntries; i++) {
-        auto *n = nodeDB->getMeshNodeByIndex(i);
-
-        if (!n)
-            continue;
-        if (n->num == nodeDB->getNodeNum())
-            continue;
-        if (locationScreen && !nodeDB->hasNodePosition(n->num))
-            continue;
-
-        drawList.push_back(n->num);
+    const auto includeNode = [locationScreen](const meshtastic_NodeInfoLite *node) {
+        return node && node->num != nodeDB->getNodeNum() && (!locationScreen || nodeDB->hasNodePosition(node->num));
+    };
+    const int nodeCount = totalEntries;
+    totalEntries = 0;
+    for (int i = 0; i < nodeCount; ++i) {
+        if (includeNode(nodeDB->getMeshNodeByIndex(i)))
+            ++totalEntries;
     }
-    totalEntries = drawList.size();
     int perPage = visibleNodeRows * totalColumns;
 
     int maxScroll = 0;
@@ -704,9 +698,13 @@ void drawNodeListScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t
     int shownCount = 0;
     int rowCount = 0;
 
-    for (int idx = startIndex; idx < endIndex; idx++) {
-        uint32_t nodeNum = drawList[idx];
-        auto *node = nodeDB->getMeshNode(nodeNum);
+    int filteredIndex = 0;
+    for (int i = 0; i < nodeCount && filteredIndex < endIndex; ++i) {
+        auto *node = nodeDB->getMeshNodeByIndex(i);
+        if (!includeNode(node))
+            continue;
+        if (filteredIndex++ < startIndex)
+            continue;
         int xPos = x + (col * columnWidth);
         int yPos = y + yOffset;
         int effectiveColumnWidth = columnWidth;
@@ -815,7 +813,7 @@ void drawNodeListScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t
 // Screen Frame Functions
 // =============================
 
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
 // Node list for Last Heard and Hop Signal views
 void drawDynamicListScreen_Nodes(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
@@ -868,6 +866,13 @@ void drawDynamicListScreen_Location(OLEDDisplay *display, OLEDDisplayUiState *st
         lastSwitchTime = now;
     }
 #endif
+
+    // Radar replaces the distance/bearings render path.
+    if (config.display.bearings_view_radar) {
+        // RadarRenderer owns the BT/API icon to avoid wiping radar content.
+        graphics::RadarRenderer::drawRadarOverlay(display, x, y);
+        return;
+    }
     // On very first call (on boot or state enter)
     if (lastRenderedMode == MODE_COUNT_LOCATION) {
         currentMode_Location = MODE_DISTANCE;
@@ -895,7 +900,7 @@ void drawDynamicListScreen_Location(OLEDDisplay *display, OLEDDisplayUiState *st
 }
 #endif
 
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
 void drawLastHeardScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
     const char *title = "Last Heard";
@@ -904,7 +909,7 @@ void drawLastHeardScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_
 
 void drawHopSignalScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
-#ifdef USE_EINK
+#if BASEUI_EINK_LAYOUT
     const char *title = "Hops/Sig";
 #else
 
@@ -920,6 +925,11 @@ void drawDistanceScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t
 #endif
 void drawNodeListWithCompasses(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
+    // E-ink registers this as its own Bearings frame, bypassing the radar check in the Location frame.
+    if (config.display.bearings_view_radar) {
+        graphics::RadarRenderer::drawRadarOverlay(display, x, y);
+        return;
+    }
     float headingRadian = 0.0f;
     const auto *ourNode = nodeDB->getMeshNode(nodeDB->getNodeNum());
     meshtastic_PositionLite ourSelfPos;

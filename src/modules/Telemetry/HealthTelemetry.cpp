@@ -37,14 +37,26 @@ MLX90614Sensor mlx90614Sensor;
 
 static constexpr uint16_t TX_HISTORY_KEY_HEALTH_TELEMETRY = 0x8003;
 
+uint32_t HealthTelemetryModule::msUntilNextSend()
+{
+    const uint32_t intervalMs = Default::getConfiguredOrDefaultMsScaled(moduleConfig.telemetry.health_update_interval,
+                                                                        default_telemetry_broadcast_interval_secs, numOnlineNodes,
+                                                                        TrafficType::TELEMETRY);
+    const uint32_t lastTelemetry =
+        transmitHistory ? transmitHistory->getLastSentToMeshMillis(TX_HISTORY_KEY_HEALTH_TELEMETRY) : 0;
+    return lastTelemetry ? Throttle::remainingMs(lastTelemetry, intervalMs) : 0;
+}
+
 int32_t HealthTelemetryModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
         if (shouldDeferDeepSleep())
             return PREFLIGHT_SLEEP_RETRY_MS;
-        sleepOnNextExecution = false;
         uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(moduleConfig.telemetry.health_update_interval,
                                                                    default_telemetry_broadcast_interval_secs);
+        if (!readyForSharedSleep(nightyNightMs, nightyNightMs))
+            return PREFLIGHT_SLEEP_RETRY_MS;
+        sleepOnNextExecution = false;
         LOG_DEBUG("Sleep for %ims, then awake to send metrics again", nightyNightMs);
         doDeepSleep(nightyNightMs, true, false);
     }
@@ -68,6 +80,8 @@ int32_t HealthTelemetryModule::runOnce()
             if (max30102Sensor.hasSensor())
                 result = max30102Sensor.runOnce();
         }
+        if (result != UINT32_MAX && isPowerSavingSensor())
+            registerForSharedSleep();
         return result == UINT32_MAX ? disable() : setStartDelay();
     } else {
         // if we somehow got to a second run of this module with measurement disabled, then just wait forever
@@ -87,9 +101,9 @@ int32_t HealthTelemetryModule::runOnce()
             if (transmitHistory)
                 transmitHistory->setLastSentToMesh(TX_HISTORY_KEY_HEALTH_TELEMETRY);
         } else if (((lastSentToPhone == 0) || !Throttle::isWithinTimespanMs(lastSentToPhone, sendToPhoneIntervalMs)) &&
-                   (service->isToPhoneQueueEmpty())) {
+                   (service->hasToPhoneRoomForTelemetry())) {
             // Just send to phone when it's not our time to send to mesh yet
-            // Only send while queue is empty (phone assumed connected)
+            // Only while the to-phone queue has room (a client is draining it)
             sendTelemetry(NODENUM_BROADCAST, true);
             lastSentToPhone = Time::skipZero(Time::getMillis());
         }
@@ -169,6 +183,11 @@ void HealthTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *
 bool HealthTelemetryModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *t)
 {
     if (t->which_variant == meshtastic_Telemetry_health_metrics_tag) {
+        // A request sets the variant with no fields: it is not a reading, so it must not replace the stored measurement.
+        // ProtobufModule zeroes the struct before decoding, so an empty one compares equal to init_zero.
+        static const meshtastic_HealthMetrics empty = meshtastic_HealthMetrics_init_zero;
+        if (memcmp(&t->variant.health_metrics, &empty, sizeof(empty)) == 0)
+            return false;
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
         const char *sender = getSenderShortName(mp);
 

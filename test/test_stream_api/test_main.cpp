@@ -1,3 +1,8 @@
+// StreamAPI framing and phone handshake.
+//
+// Why: a framing or handshake regression breaks every serial/TCP client.
+// Regression guarded: a handshake packet fit, or a delivered packet rewritten after send.
+
 #include "MeshTypes.h"
 #include "SerialConsole.h"
 #include "TestUtil.h"
@@ -235,16 +240,18 @@ class LogHookStreamAPI : public StreamAPI
     bool allowLogEncoding = false;
     unsigned frameWriteCalls = 0;
     bool lastBestEffort = false;
+    std::vector<uint8_t> lastPayload;
 
   protected:
     /// Apply the configured log-encoding gate.
     bool canEncodeLogRecord() override { return allowLogEncoding; }
 
-    /// Record whether the encoded log was marked best-effort.
-    bool writeFrame(uint8_t *, size_t, bool bestEffort) override
+    /// Record the encoded log and whether it was marked best-effort.
+    bool writeFrame(uint8_t *buf, size_t len, bool bestEffort) override
     {
         frameWriteCalls++;
         lastBestEffort = bestEffort;
+        lastPayload.assign(buf + 4, buf + 4 + len); // Payload follows the 4-byte frame header
         return true;
     }
 };
@@ -448,6 +455,35 @@ void test_stream_api_gates_logs_and_marks_them_best_effort()
     api.emitTestLog("allowed %u", 2U);
     TEST_ASSERT_EQUAL_UINT(1, api.frameWriteCalls);
     TEST_ASSERT_TRUE(api.lastBestEffort);
+}
+
+/// StreamAPI::emitLogRecord() must encode a log line that holds invalid UTF-8.
+///
+/// Why: nanopb refuses to encode an invalid string (PB_VALIDATE_UTF8), and pb_encode_to_bytes() logs that failure. On
+/// FreeRTOS the caller already holds the non-recursive log mutex, so every task hung at its next log line (issue #12538).
+/// Regression guarded: dropping the sanitizeUtf8() call loses the record. The native build has no such mutex, so this
+/// does not cover the recursion guard in RedirectablePrint::log(). The bytes are a Waypoint's id field from a
+/// ThinkNode M1 that hung.
+void test_stream_api_encodes_log_with_invalid_utf8()
+{
+    ScopedMeshService scopedService;
+    ScriptedStream stream;
+    LogHookStreamAPI api(&stream);
+    api.allowLogEncoding = true;
+
+    api.emitTestLog("msg=%s end", "\x08\xb9\xdb\xe9\xe9\x09");
+    TEST_ASSERT_EQUAL_UINT(1, api.frameWriteCalls);
+    TEST_ASSERT_GREATER_THAN_UINT(0, api.lastPayload.size());
+    static meshtastic_FromRadio decoded; // Too large for the stack
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_STRING("msg=\x08????\x09 end", decoded.log_record.message);
+
+    // Valid multi-byte text is left alone
+    api.emitTestLog("caf\xc3\xa9");
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_STRING("caf\xc3\xa9", decoded.log_record.message);
 }
 
 /// Verify the real SerialConsole emits no unframed bytes in protobuf mode.
@@ -763,10 +799,6 @@ static void test_time_given_at_handshake_end_does_not_rewrite_already_sent_packe
     networkTime.tv_usec = 0;
     TEST_ASSERT_EQUAL_INT(RTCSetResultSuccess, perhapsSetRTC(RTCQualityFromNet, &networkTime));
 
-    // The already-delivered copy is a value, not a queue reference - untouched either way.
-    TEST_ASSERT_FALSE(delivered.has_rx_time);
-    TEST_ASSERT_EQUAL_UINT32(0u, delivered.rx_time);
-
     api.close();
 }
 
@@ -890,6 +922,7 @@ void setup()
     RUN_TEST(test_stream_api_short_write_reports_failure_without_flush);
     RUN_TEST(test_stream_api_finishes_pending_before_advancing_phone_api);
     RUN_TEST(test_stream_api_gates_logs_and_marks_them_best_effort);
+    RUN_TEST(test_stream_api_encodes_log_with_invalid_utf8);
     RUN_TEST(test_server_api_short_write_retains_tail_and_keeps_link);
     RUN_TEST(test_lockdown_admin_gate_ignores_wire_from);
     RUN_TEST(test_lockdown_admin_gate_rejects_undecodable_admin);

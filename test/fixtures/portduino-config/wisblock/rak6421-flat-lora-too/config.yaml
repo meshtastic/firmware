@@ -1,0 +1,11 @@
+# FAULT: a WisBlock placement with an old flat RAK13302 slot 2 config left in config.d/. Without the
+# refusal the two mix: slot 1 pins, the 1 W PA curve and both slots' enable pins. Expect an ERROR
+# naming config.d/lora-RAK6421-13302-slot2.yaml, and exit 1.
+General:
+  AvailableDirectory: ../../../../../bin/config.d/
+  ConfigDirectory: ./config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300

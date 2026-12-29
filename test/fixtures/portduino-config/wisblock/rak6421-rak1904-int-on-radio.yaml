@@ -1,0 +1,11 @@
+# FAULT: a RAK1904 in sensor slot A next to a RAK13300 in IO extension slot 1. Header pin 32 is
+# both sensor slot A GPIO1 (LIS3DH INT2) and IO extension slot 1 IO2 (a radio enable pin). Expect
+# an ERROR naming GPIO12 and both signals, and exit 1.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300
+    SensorSlotA: RAK1904
