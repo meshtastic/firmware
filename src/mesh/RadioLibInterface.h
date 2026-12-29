@@ -371,7 +371,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Write the next packet's payload while RX runs, ahead of its scan */
     virtual void stageTxEarly(meshtastic_MeshPacket *p) {}
     /** notifyLater(delay, TRANSMIT_DELAY_COMPLETED), brought forward where the payload can be staged early */
-    void scheduleTransmitDelayCompleted(uint32_t delay, bool allowShorten = false);
+    bool scheduleTransmitDelayCompleted(uint32_t delay, bool allowShorten = false);
 
     /** can we detect a LoRa preamble on the current channel?
      *  A true return means the chip may have been handed to RX in place, so the caller MUST follow it
@@ -449,6 +449,26 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * @return Timestamp after which the packet may be sent
      */
     void startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten = false);
+
+    /** The contention delay a relay is waiting out, kept so that a received frame pauses it instead of restarting it */
+    struct RelayBackoff {
+        NodeNum from = 0;
+        PacketId id = 0;
+        uint32_t startMs = 0;
+        uint32_t delayMs = 0;
+    } relayBackoff;
+
+    /** Airtime of the frames received since resumeTransmitDelay() last ran */
+    uint32_t rxBusyMs = 0;
+
+    /** Schedule a relay's delay and, if that took effect, remember it */
+    void startRelayBackoff(const meshtastic_MeshPacket *p, uint32_t delay, bool allowShorten = false);
+
+    /** After a received frame: a relay waits out what was left of its delay when the frame began, others draw again */
+    void resumeTransmitDelay();
+
+    /** The channel was busy when the delay ended: look again later, but keep a relay's delay for the frame's end */
+    void retryTransmitDelay();
 
     /** Detach the sent packet and undo its pre-TX switch; the caller re-arms RX, then finishSentPacket(). */
     meshtastic_MeshPacket *handleTransmitInterrupt();

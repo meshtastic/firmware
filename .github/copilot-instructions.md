@@ -765,6 +765,7 @@ Unit tests in `test/` directory. The canonical suite count is detected on the fl
 - `test_module_config/` - every ModuleConfig submessage survives admin set -> save -> load -> get
 - `test_traffic_management/` - Traffic management (dedup, rate-limit, hop-trim, role exceptions)
 - `test_transmit_history/` - Retransmission tracking
+- `test_tx_backoff/` - Relay contention delay across received frames
 - `test_type_conversions/` - NodeDB v25 type conversion (bitfield round-trips, NodeInfoLite)
 - `test_utf8/` - UTF-8 utilities
 - `test_warm_store/` - Warm-tier node store

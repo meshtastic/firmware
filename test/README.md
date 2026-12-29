@@ -509,5 +509,6 @@ do not infer completeness from the row count.
 | `test_tak_config`            | TAK (ATAK) team/role values   |
 | `test_traffic_management`    | Traffic management            |
 | `test_transmit_history`      | Retransmission tracking       |
+| `test_tx_backoff`            | Relay delay across RX frames  |
 | `test_type_conversions`      | NodeDB v25 type conversions   |
 | `test_utf8`                  | UTF-8 utilities               |
