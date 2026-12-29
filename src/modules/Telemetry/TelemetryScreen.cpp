@@ -125,15 +125,15 @@ size_t Pages::current(size_t count)
 void draw(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y, const char *title, const char *sender,
           uint32_t atMs, const std::vector<Row> &rows, int selected, Source source, Pages &pages, bool local)
 {
+    const uint32_t now = Time::getMillis();
 #if defined(ENVIRONMENT_DISPLAY_DEMO) && ENVIRONMENT_DISPLAY_DEMO
     sender = "DEMO";
     local = false;
-    atMs = millis() - 60000;
+    atMs = now - 60000;
 #endif
     if (state && state->frameState == IN_TRANSITION)
         pages.reset();
-    graphics::TelemetryRenderer::draw(display, x, y, title, sender, (millis() - atMs) / 1000, rows, selected, source, pages,
-                                      local);
+    graphics::TelemetryRenderer::draw(display, x, y, title, sender, (now - atMs) / 1000, rows, selected, source, pages, local);
 }
 #endif
 
