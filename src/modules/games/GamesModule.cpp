@@ -7,6 +7,7 @@
 #include "PowerFSM.h"
 #include "Snake.h"
 #include "Tetris.h"
+#include "Throttle.h"
 #include "graphics/Screen.h"
 #include "graphics/ScreenFonts.h"
 #include "main.h"
@@ -67,6 +68,25 @@ void GamesModule::goHome()
     exitToIdle();
     if (screen)
         screen->showHomeFrame();
+}
+
+bool GamesModule::interceptingKeyboardInput()
+{
+    return uiState != GAMES_IDLE && screen && screen->isGamesFrameShown();
+}
+
+bool GamesModule::isPlayingOnScreen() const
+{
+    return uiState == GAMES_PLAYING && screen && screen->isGamesFrameShown() && !screen->isOverlayBannerShowing();
+}
+
+void GamesModule::enterCrashed()
+{
+    uiState = GAMES_CRASHED;
+    crashedAtMs = millis();
+    noteActivity();
+    setIntervalFromNow(0);
+    requestRedraw();
 }
 
 void GamesModule::enterGameOver()
@@ -162,10 +182,9 @@ int32_t GamesModule::runOnce()
 {
     const uint32_t now = millis();
 
-    // Whether the games UI is actually in front of the player: a game is active (which forces the
-    // games frame), or the attract screen is the current frame. When it is, an idle stretch bounces
+    // Whether the games UI is actually in front of the player. When it is, an idle stretch bounces
     // back to the home frame so a walked-away device reads as a Meshtastic node.
-    const bool gamesVisible = (uiState != GAMES_IDLE) || (screen && screen->isGamesFrameShown());
+    const bool gamesVisible = screen && screen->isGamesFrameShown();
     if (gamesVisible) {
         if (screen && screen->isOverlayBannerShowing()) {
             // A picker or banner is up (e.g. high-score initials entry, which our handleInputEvent
@@ -181,10 +200,25 @@ int32_t GamesModule::runOnce()
         lastActivityMs = now;
     }
 
-    if (uiState == GAMES_PLAYING && active) {
-        if (!active->tick()) {
+    // A banner or another frame has taken the input, so the player can't steer: don't play on.
+    if (uiState == GAMES_PLAYING && !isPlayingOnScreen()) {
+        uiState = GAMES_PAUSED;
+        requestRedraw();
+    }
+
+    if (uiState == GAMES_CRASHED) {
+        if (Throttle::hasElapsed(crashedAtMs, CRASH_HOLD_MS)) {
             enterGameOver();
             return disable();
+        }
+        requestRedraw();
+        return 75; // twice per blink phase
+    }
+
+    if (uiState == GAMES_PLAYING && active) {
+        if (!active->tick()) {
+            enterCrashed();
+            return 0;
         }
 
         // Keep the display awake through long runs that generate no key presses.
@@ -272,7 +306,7 @@ int GamesModule::handleInputEvent(const InputEvent *event)
         } else if (active) {
             active->handleInput(event);
             if (!active->isPlaying()) {
-                enterGameOver();
+                enterCrashed();
                 return 1;
             }
             requestRedraw();
@@ -289,6 +323,9 @@ int GamesModule::handleInputEvent(const InputEvent *event)
             requestRedraw();
         }
         return 1;
+
+    case GAMES_CRASHED:
+        return 1; // swallow the presses the player was still making
 
     case GAMES_GAMEOVER:
         if (ev == INPUT_BROKER_SELECT) {
@@ -387,6 +424,7 @@ void GamesModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState * /*state*/
         break;
 
     case GAMES_PLAYING:
+    case GAMES_CRASHED:
         if (active)
             active->drawPlaying(display, x, y);
         break;

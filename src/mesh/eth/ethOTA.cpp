@@ -3,7 +3,9 @@
 
 #if HAS_ETHERNET && defined(HAS_ETHERNET_OTA)
 
+#include "ethBoundedClient.h"
 #include "ethOTA.h"
+#include "mesh/NodeDB.h"
 #include <ErriezCRC32.h>
 #include <SHA256.h>
 #include <Updater.h>
@@ -152,6 +154,12 @@ static void handleOTAClient(EthernetClient &client)
     LOG_INFO("ETH OTA: Client connected from %u.%u.%u.%u", client.remoteIP()[0], client.remoteIP()[1], client.remoteIP()[2],
              client.remoteIP()[3]);
 
+    // Managed mode refuses local admin over the API; a firmware image would undo every restriction it sets.
+    if (config.security.is_managed) {
+        LOG_WARN("ETH OTA: refusing update while managed");
+        return;
+    }
+
     // Step 1: Challenge-response authentication
     if (!authenticateClient(client)) {
         return;
@@ -263,7 +271,7 @@ static void handleOTAClient(EthernetClient &client)
 
     LOG_INFO("ETH OTA: Update staged (%u bytes). Rebooting", hdr.firmwareSize);
     client.write(OTA_OK);
-    client.flush();
+    ethFlush(client);
     delay(500);
 
     // Reboot - the built-in bootloader will apply the update from LittleFS

@@ -1,0 +1,9 @@
+# WARN: the placement template copied with every slot still commented out. Expect a WARN that no
+# module is placed, and exit 0.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+#    IOExtSlot1: RAK13300

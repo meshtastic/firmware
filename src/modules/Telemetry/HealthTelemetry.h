@@ -41,6 +41,7 @@ class HealthTelemetryModule : private concurrency::OSThread,
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_Telemetry *p) override;
     virtual int32_t runOnce() override;
+    uint32_t msUntilNextSend() override;
     /** Called to get current Health telemetry data
     @return true if it contains valid data
     */
@@ -51,9 +52,11 @@ class HealthTelemetryModule : private concurrency::OSThread,
      */
     bool sendTelemetry(NodeNum dest = NODENUM_BROADCAST, bool wantReplies = false);
 
+  protected:
+    meshtastic_MeshPacket *lastMeasurementPacket;
+
   private:
     bool firstTime = 1;
-    meshtastic_MeshPacket *lastMeasurementPacket;
     uint32_t sendToPhoneIntervalMs = SECONDS_IN_MINUTE * 1000; // Send to phone every minute
     uint32_t lastSentToPhone = 0;
     uint32_t sensor_read_error_count = 0;

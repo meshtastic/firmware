@@ -1,0 +1,11 @@
+# CLEAN. SB21 cut, so IOExtSlot2 IO4 no longer shares GPIO24 with IOExtSlot1 IO5. Expect a WARN that
+# IOExtSlot2.IO4 is not connected; the radio resolves with IRQ 18 and Busy 19 and no Reset.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  SolderBridges:
+    SB21: open
+  Slots:
+    IOExtSlot2: RAK13300

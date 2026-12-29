@@ -18,6 +18,7 @@ class RedirectablePrint : public Print
 #ifdef HAS_FREE_RTOS
     SemaphoreHandle_t inDebugPrint = nullptr;
     StaticSemaphore_t _MutexStorageSpace;
+    volatile TaskHandle_t debugPrintOwner = nullptr; // Task holding inDebugPrint
 #else
     volatile bool inDebugPrint = false;
 #endif

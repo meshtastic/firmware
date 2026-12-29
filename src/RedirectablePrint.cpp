@@ -6,6 +6,7 @@
 #include "main.h"
 #include "memGet.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include "meshUtils.h"
 #include <assert.h>
 #include <cstring>
 #include <memory>
@@ -20,6 +21,7 @@
 #if HAS_NETWORKING
 extern meshtastic::Syslog syslog;
 #endif
+
 void RedirectablePrint::rpInit()
 {
 #ifdef HAS_FREE_RTOS
@@ -134,6 +136,16 @@ void RedirectablePrint::log_to_serial(const char *logLevel, const char *format, 
             Print::write("\u001b[35m", 5);
     }
 
+    // The uptime stamp is formatted once here, for both the known-time and unknown-time headers below.
+    // The arithmetic stays in millis()'s own type, which is wider than 32 bits on Portduino.
+    char uptime[24];
+#if MESHTASTIC_LOG_MILLIS
+    auto now = millis();
+    snprintf(uptime, sizeof(uptime), "%lu.%03lu", (unsigned long)(now / 1000), (unsigned long)(now % 1000));
+#else
+    snprintf(uptime, sizeof(uptime), "%lu", (unsigned long)(millis() / 1000));
+#endif
+
     uint32_t rtc_sec = getValidTime(RTCQuality::RTCQualityDevice, true); // display local time on logfile
     if (rtc_sec > 0) {
         long hms = rtc_sec % SEC_PER_DAY;
@@ -152,13 +164,13 @@ void RedirectablePrint::log_to_serial(const char *logLevel, const char *format, 
         if (color) {
             ::printf("\u001b[0m");
         }
-        ::printf("| %02d:%02d:%02d %u.%03u ", hour, min, sec, millis() / 1000, millis() % 1000);
+        ::printf("| %02d:%02d:%02d %s ", hour, min, sec, uptime);
 #else
         printf("%s ", logLevel);
         if (color) {
             printf("\u001b[0m");
         }
-        printf("| %02d:%02d:%02d %u ", hour, min, sec, millis() / 1000);
+        printf("| %02d:%02d:%02d %s ", hour, min, sec, uptime);
 #endif
     } else {
 #ifdef ARCH_PORTDUINO
@@ -166,13 +178,13 @@ void RedirectablePrint::log_to_serial(const char *logLevel, const char *format, 
         if (color) {
             ::printf("\u001b[0m");
         }
-        ::printf("| ??:??:?? %u.%03u ", millis() / 1000, millis() % 1000);
+        ::printf("| ??:??:?? %s ", uptime);
 #else
         printf("%s ", logLevel);
         if (color) {
             printf("\u001b[0m");
         }
-        printf("| ??:??:?? %u ", millis() / 1000);
+        printf("| ??:??:?? %s ", uptime);
 #endif
     }
     auto thread = concurrency::OSThread::currentThread;
@@ -243,6 +255,7 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
             meshtastic_LogRecord logRecord = meshtastic_LogRecord_init_zero;
             logRecord.level = getLogLevel(logLevel);
             vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
+            sanitizeUtf8(logRecord.message, sizeof(logRecord.message)); // nanopb refuses to encode invalid UTF-8
             if (thread)
                 strlcpy(logRecord.source, thread->ThreadName.c_str(), sizeof(logRecord.source));
             logRecord.time = getValidTime(RTCQuality::RTCQualityDevice, true);
@@ -327,6 +340,12 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
         return;
     }
 
+#ifdef HAS_FREE_RTOS
+    // inDebugPrint is not recursive: a line logged by the log sinks themselves would wait on its own task forever
+    if (debugPrintOwner != nullptr && debugPrintOwner == xTaskGetCurrentTaskHandle())
+        return;
+#endif
+
     // Append \n here rather than in every call site. A usual-length format is copied on the stack, so logging needs no
     // heap; an out-of-memory report depends on that. Sized small: some tasks run with well under 1 KB of stack free.
     size_t len = strlen(format);
@@ -343,6 +362,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
 
 #ifdef HAS_FREE_RTOS
     if (inDebugPrint != nullptr && xSemaphoreTake(inDebugPrint, portMAX_DELAY) == pdTRUE) {
+        debugPrintOwner = xTaskGetCurrentTaskHandle();
 #else
     if (!inDebugPrint) {
         inDebugPrint = true;
@@ -365,6 +385,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
 
         va_end(arg);
 #ifdef HAS_FREE_RTOS
+        debugPrintOwner = nullptr;
         xSemaphoreGive(inDebugPrint);
 #else
         inDebugPrint = false;

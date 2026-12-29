@@ -1,0 +1,13 @@
+# CLEAN. Display and touch pins left over beside a Virtual panel claim nothing, so a LIS3DH can use
+# them. Expect no findings.
+Lora:
+  Module: sim
+Display:
+  Panel: Virtual
+  CS: 26
+Touchscreen:
+  Module: XPT2046
+  CS: 23
+LIS3DH:
+  INT1: 26
+  INT2: 23

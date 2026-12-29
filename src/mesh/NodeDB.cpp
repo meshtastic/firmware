@@ -43,6 +43,9 @@
 #if HAS_TRAFFIC_MANAGEMENT
 #include "modules/TrafficManagementModule.h"
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+#include "modules/KeyVerificationModule.h"
+#endif
 #include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <algorithm>
@@ -54,6 +57,8 @@
 #ifdef MESHTASTIC_ENCRYPTED_STORAGE
 #include "security/EncryptedStorage.h"
 #include "security/SecureZero.h"
+// Encrypted storage is nRF52-only. main-nrf52.cpp defines this: it reboots, then formats before anything loads.
+extern "C" void lfs_assert(const char *reason);
 #endif
 
 #ifdef ARCH_ESP32
@@ -85,6 +90,14 @@
 #endif
 
 NodeDB *nodeDB = nullptr;
+
+// Node numbers 0-9 are reserved (0 is no sender, 1 NODENUM_BROADCAST_NO_LORA, the rest for future use)
+#define NUM_RESERVED 10
+
+static bool isReservedNodeNum(NodeNum num)
+{
+    return num < NUM_RESERVED || num == NODENUM_BROADCAST;
+}
 
 // we have plenty of ram so statically alloc this tempbuf (for now)
 EXT_RAM_BSS_ATTR meshtastic_DeviceState devicestate;
@@ -597,6 +610,7 @@ NodeDB::NodeDB()
     LOG_INFO("Init NodeDB");
     rebootObserver.observe(&notifyReboot);
     loadFromDisk();
+    settingsLoaded = true;
     cleanupMeshDB();
 
     uint32_t devicestateCRC = crc32Buffer(&devicestate, sizeof(devicestate));
@@ -623,7 +637,15 @@ NodeDB::NodeDB()
 #else
     myNodeInfo.firmware_edition = meshtastic_FirmwareEdition_VANILLA;
 #endif
+    const NodeNum savedNodeNum = myNodeInfo.my_node_num;
     pickNewNodeNum();
+    // Leaving a reserved number strands our saved self row under it; drop it before it becomes a phantom node.
+    const meshtastic_NodeInfoLite *strandedSelf =
+        isReservedNodeNum(savedNodeNum) && savedNodeNum != myNodeInfo.my_node_num ? getMeshNode(savedNodeNum) : nullptr;
+    // Only a row carrying our key is our old one: remote nodes could hold 1-9 before, keyed or not.
+    if (strandedSelf && strandedSelf->public_key.size == 32 && owner.public_key.size == 32 &&
+        memcmp(strandedSelf->public_key.bytes, owner.public_key.bytes, 32) == 0)
+        removeNodeByNum(savedNodeNum);
 
     // Set our board type so we can share it with others
     owner.hw_model = HW_VENDOR;
@@ -654,8 +676,12 @@ NodeDB::NodeDB()
         owner.public_key.size = config.security.public_key.size;
         memcpy(owner.public_key.bytes, config.security.public_key.bytes, config.security.public_key.size);
         crypto->setDHPrivateKey(config.security.private_key.bytes);
-        // Set my node num uint32 value to bytes from the new public key
-        myNodeInfo.my_node_num = crc32Buffer(config.security.public_key.bytes, config.security.public_key.size);
+        // Set my node num uint32 value to bytes from the new public key; this build can't mint a replacement key
+        const NodeNum keyNodeNum = crc32Buffer(config.security.public_key.bytes, config.security.public_key.size);
+        if (isReservedNodeNum(keyNodeNum))
+            LOG_ERROR("Public key maps to reserved node number 0x%08x, keeping 0x%08x", keyNodeNum, myNodeInfo.my_node_num);
+        else
+            myNodeInfo.my_node_num = keyNodeNum;
     }
 #endif
     // Identity is now established, so run the self-care pass on the store
@@ -1035,6 +1061,28 @@ void NodeDB::refreshCommittedLoraSlot()
     committedSlot = currentLoraSlot().fingerprint();
 }
 
+void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp)
+{
+    // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
+    // has_rx_rssi-gated, as SimRadio omits it. Live slot, so a beacon-preset hear fails to match home.
+    if (!info || mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || mp.via_mqtt)
+        return;
+    const uint16_t slot = currentLoraSlot().fingerprint();
+    if (nodeInfoLiteHeardOnSlot(info, slot))
+        return;
+    nodeInfoLiteSetHeardSlot(info, slot);
+    // Anonymous peers are dropped at boot unless they acquire user info.
+    if (nodeInfoLiteHasUser(info))
+        nodeDatabaseDirty = true;
+}
+
+void NodeDB::noteRfHear(const meshtastic_MeshPacket &mp)
+{
+    if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag || !mp.from || mp.from == getNodeNum())
+        return;
+    stampRfHear(getMeshNode(mp.from), mp);
+}
+
 bool NodeDB::factoryReset(bool eraseBleBonds)
 {
     LOG_INFO("Factory reset");
@@ -1092,8 +1140,6 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
 
 #ifdef ARCH_NRF52
         LOG_INFO("Clear bluetooth bonds");
-        bond_print_list(BLE_GAP_ROLE_PERIPH);
-        bond_print_list(BLE_GAP_ROLE_CENTRAL);
         Bluefruit.Periph.clearBonds();
         Bluefruit.Central.clearBonds();
 #endif
@@ -1153,6 +1199,9 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     config.has_lora = true;
     config.has_position = true;
     config.has_power = true;
+#ifdef DEFAULT_BATTERY_INA_ADDRESS
+    config.power.device_battery_ina_address = DEFAULT_BATTERY_INA_ADDRESS;
+#endif
     config.has_network = true;
     config.has_bluetooth = (HAS_BLUETOOTH ? true : false);
     config.has_security = true;
@@ -1164,7 +1213,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     config.lora.override_duty_cycle = false;
     config.lora.config_ok_to_mqtt = false;
 #if HAS_LORA_FEM
-    config.lora.fem_lna_mode = meshtastic_Config_LoRaConfig_FEM_LNA_Mode_ENABLED;
+    config.lora.fem_lna_mode = meshtastic_Config_LoRaConfig_FEM_LNA_Mode_AUTO;
 #else
     config.lora.fem_lna_mode = meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT;
 #endif
@@ -1335,7 +1384,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
 
 #if (defined(T_DECK) || defined(T_WATCH_S3) || defined(UNPHONE) || defined(PICOMPUTER_S3) || defined(SENSECAP_INDICATOR) ||      \
      defined(ELECROW_PANEL) || defined(HELTEC_V4_TFT) || defined(HELTEC_V4_R8_TFT) || defined(RAK_WISMESH_TAP_V2) ||             \
-     defined(ELECROW_ThinkNode_M9) || defined(SEEED_WIO_TRACKER_L2) || defined(T_WATCH_ULTRA)) &&                                \
+     defined(ELECROW_ThinkNode_M9) || defined(SEEED_WIO_TRACKER_L2) || defined(SEEED_MESHPAGER_X2) || defined(T_WATCH_ULTRA)) && \
     HAS_TFT
     // switch BT off by default; use TFT programming mode or hotkey to enable
     config.bluetooth.enabled = false;
@@ -1548,7 +1597,9 @@ void NodeDB::installDefaultModuleConfig()
     LOG_INFO("Install default ModuleConfig");
     memset(&moduleConfig, 0, sizeof(meshtastic_LocalModuleConfig));
 
-    moduleConfig.version = DEVICESTATE_CUR_VER;
+    // Fresh defaults are already opt-in: stamp the opt-in watermark so that migration, which is for
+    // upgrades, can't clear the telemetry a userPrefs build switches on below
+    moduleConfig.version = std::max<uint32_t>(DEVICESTATE_CUR_VER, POSITION_TELEMETRY_OPTIN_VER);
     moduleConfig.has_mqtt = true;
     moduleConfig.has_range_test = true;
     moduleConfig.has_serial = true;
@@ -2000,6 +2051,10 @@ void NodeDB::resetNodes(bool keepFavorites)
 #if WARM_NODE_COUNT > 0
     warmStore.clear(); // warm entries are never favorites; a DB reset clears them too
 #endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    if (keyVerificationModule) // nor may a key verification waiting on the user put back a key just cleared
+        keyVerificationModule->forgetNode(keyVerificationModule->getCurrentRemoteNode());
+#endif
 #if HAS_TRAFFIC_MANAGEMENT
     // A user-initiated DB reset forgets everything; TMM's caches must not resurrect it.
     if (trafficManagementModule)
@@ -2036,6 +2091,11 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
+#endif
+#if !MESHTASTIC_EXCLUDE_PKI
+    // Nor a key verification still waiting on the user's confirmation.
+    if (keyVerificationModule)
+        keyVerificationModule->forgetNode(nodeNum);
 #endif
 #if HAS_TRAFFIC_MANAGEMENT
     // Explicit removal is full removal: the TrafficManagement caches (unified slot +
@@ -2241,15 +2301,9 @@ bool NodeDB::enforceSatelliteCaps()
         const size_t before = map.size();
         // Orphans (key with no hot-table owner) only ever arrive from disk, and the
         // cap paths never reclaim them because they fire above the cap, not at it.
-        size_t orphans = 0;
-        for (auto it = map.begin(); it != map.end();) {
-            if (it->first != self && !std::binary_search(hotNums.begin(), hotNums.end(), it->first)) {
-                it = map.erase(it);
-                orphans++;
-            } else {
-                ++it;
-            }
-        }
+        const size_t orphans = std::erase_if(map, [&hotNums, self](const auto &entry) {
+            return entry.first != self && !std::binary_search(hotNums.begin(), hotNums.end(), entry.first);
+        });
         while (map.size() > MAX_SATELLITE_NODES) {
             if (!evictStalestSatellite(*this, map))
                 break;
@@ -2387,7 +2441,7 @@ void NodeDB::installDefaultDeviceState()
     snprintf(owner.long_name, sizeof(owner.long_name), "Meshtastic %04x", getNodeNum() & 0x0ffff);
 #endif
 
-    clampLongName(owner.long_name); // vendor userprefs may exceed the local cap
+    clampLongName(owner.long_name, sizeof(owner.long_name)); // vendor userprefs may exceed the local cap
 
 #ifdef USERPREFS_CONFIG_OWNER_SHORT_NAME
     snprintf(owner.short_name, sizeof(owner.short_name), (const char *)USERPREFS_CONFIG_OWNER_SHORT_NAME);
@@ -2407,9 +2461,6 @@ void NodeDB::installDefaultDeviceState()
     owner.is_licensed = true;
 #endif
 }
-
-// We reserve a few nodenums for future use
-#define NUM_RESERVED 4
 
 /**
  * get our starting (provisional) nodenum from flash.
@@ -2434,8 +2485,7 @@ void NodeDB::pickNewNodeNum()
     };
 
     meshtastic_NodeInfoLite *found;
-    while (((found = getMeshNode(nodeNum)) && !isOurOwnEntry(found)) ||
-           (nodeNum == NODENUM_BROADCAST || nodeNum < NUM_RESERVED)) {
+    while (((found = getMeshNode(nodeNum)) && !isOurOwnEntry(found)) || isReservedNodeNum(nodeNum)) {
         NodeNum candidate = random(NUM_RESERVED, LONG_MAX); // try a new random choice
         if (found)
             LOG_WARN("NOTE! Desired nodenum 0x%08x invalid or in use, picking 0x%08x", nodeNum, candidate);
@@ -2622,6 +2672,23 @@ void NodeDB::nodeDBSelfCare()
 #if WARM_NODE_COUNT > 0
         warmStore.saveIfDirty();
 #endif
+    }
+}
+
+void NodeDB::clampLoadedLoraConfig()
+{
+    // Coerce LoRa config fields derived from presets while bootstrapping.
+    // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
+    if (config.has_lora && config.lora.use_preset) {
+        // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
+        // empty table would write getByIndex()'s shared dummy channel
+        if (channels.getNumChannels() > 0) {
+            // A table with no PRIMARY would hash whatever slot 0 holds, and the slot it picks is saved
+            channels.ensurePrimary();
+            // Rename a legacy "Default" primary to "" first, or the slot is hashed from "Default" instead of the preset name
+            channels.fixupChannel(channels.getPrimaryIndex());
+        }
+        RadioInterface::clampConfigLora(config.lora);
     }
 }
 
@@ -2860,7 +2927,7 @@ void NodeDB::loadFromDisk()
 
     // Devicestate saved by firmware that allowed 39-byte names gets clamped on
     // first load; from here on owner never carries more than the local cap.
-    clampLongName(owner.long_name);
+    clampLongName(owner.long_name, sizeof(owner.long_name));
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
                       &config);
@@ -2911,12 +2978,6 @@ void NodeDB::loadFromDisk()
         LOG_INFO("Loaded saved config v%d", config.version);
     }
     configLoadComplete = true;
-
-    // Coerce LoRa config fields derived from presets while bootstrapping.
-    // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
-    if (config.has_lora && config.lora.use_preset) {
-        RadioInterface::clampConfigLora(config.lora);
-    }
 
 #if defined(USERPREFS_LORA_TX_DISABLED) && USERPREFS_LORA_TX_DISABLED
     config.lora.tx_enabled = false;
@@ -3020,12 +3081,15 @@ void NodeDB::loadFromDisk()
 
     state = loadProto(moduleConfigFileName, meshtastic_LocalModuleConfig_size, sizeof(meshtastic_LocalModuleConfig),
                       &meshtastic_LocalModuleConfig_msg, &moduleConfig);
+    bool moduleConfigInstalled = false;
     if (state != LoadFileResult::LOAD_SUCCESS) {
         installDefaultModuleConfig(); // Our in RAM copy might now be corrupt
+        moduleConfigInstalled = true;
     } else {
         if (moduleConfig.version < DEVICESTATE_MIN_VER) {
             LOG_WARN("moduleConfig %d is old, discard", moduleConfig.version);
             installDefaultModuleConfig();
+            moduleConfigInstalled = true;
         } else {
             LOG_INFO("Loaded saved moduleConfig v%d", moduleConfig.version);
         }
@@ -3057,6 +3121,8 @@ void NodeDB::loadFromDisk()
             LOG_INFO("Loaded saved channelFile v%d", channelFile.version);
         }
     }
+
+    clampLoadedLoraConfig();
 
     state = loadProto(uiconfigFileName, meshtastic_DeviceUIConfig_size, sizeof(meshtastic_DeviceUIConfig),
                       &meshtastic_DeviceUIConfig_msg, &uiconfig);
@@ -3171,6 +3237,8 @@ void NodeDB::loadFromDisk()
         optInDisableTelemetryBroadcast(moduleConfig);
         moduleConfig.version = POSITION_TELEMETRY_OPTIN_VER;
         saveToDisk(SEGMENT_MODULECONFIG);
+    } else if (moduleConfigInstalled) {
+        saveToDisk(SEGMENT_MODULECONFIG); // fresh defaults skip the migration, which used to persist them
     }
 
     if (channels.ensureLicensedOperation()) {
@@ -3185,6 +3253,11 @@ void NodeDB::loadFromDisk()
     // set any config overrides
     if (portduino_config.has_configDisplayMode) {
         config.display.displaymode = (_meshtastic_Config_DisplayConfig_DisplayMode)portduino_config.configDisplayMode;
+    }
+    // Only BaseUI draws on the Virtual panel; MUI has no driver for it.
+    if (portduino_config.displayPanel == virtual_screen &&
+        config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
+        config.display.displaymode = meshtastic_Config_DisplayConfig_DisplayMode_DEFAULT;
     }
     if (portduino_config.has_statusMessage) {
         moduleConfig.has_statusmessage = true;
@@ -3435,6 +3508,7 @@ bool NodeDB::saveNodeDatabaseToDisk()
 #ifdef FSCom
     if (xModem.isBusy()) {
         LOG_DEBUG("Defer NodeDB save: xmodem in progress");
+        nodeDatabaseDirty = true; // saveNodeDatabaseIfDirty() writes it once the transfer ends
         return true;
     }
 #endif
@@ -3592,6 +3666,10 @@ bool NodeDB::saveToDiskNoRetry(int saveWhat)
 /// resolves means the write failure was transient, not a filesystem that needs formatting.
 static bool filesystemStillReadable()
 {
+    // Reads that avoid the damaged directory still resolve, but every allocation walks all of them
+    if (fsCorruptionReported())
+        return false;
+
     concurrency::LockGuard g(spiLock);
 
     auto dir = FSCom.open("/prefs", FILE_O_READ);
@@ -3656,33 +3734,85 @@ bool NodeDB::saveToDisk(int saveWhat)
             return false;
         }
         LOG_ERROR("Save to disk failed and the filesystem is unreadable, formatting");
-#ifdef MESHTASTIC_ENCRYPTED_STORAGE
-        // The format takes the DEK with it, and without it the resave below would land the keys in plaintext.
-        const bool lockdownWasActive = EncryptedStorage::isLockdownActive();
-#else
-        const bool lockdownWasActive = false;
-#endif
-        spiLock->lock();
-        const bool formatted = fsFormat();
-        spiLock->unlock();
-#ifdef ARCH_RP2040
-        // The five-segment resave below needs a budget of its own.
-        watchdog_update();
-#endif
-
-        // The format took every segment, not just the ones asked for, so all of them must land again.
-        if (!formatted)
-            LOG_ERROR("Filesystem format failed");
-        else if (lockdownWasActive)
-            LOG_ERROR("Lockdown DEK formatted away, not resaving in plaintext");
-        else
-            success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
-                                        SEGMENT_NODEDATABASE);
-
-        RECORD_CRITICALERROR(success ? meshtastic_CriticalErrorCode_FLASH_CORRUPTION_RECOVERABLE
-                                     : meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+        success = formatAndResave();
     }
 
+    return success;
+}
+
+NodeDB::FormatBlock NodeDB::formatBlock() const
+{
+    if (!powerHAL_isPowerLevelSafe())
+        return FormatBlock::LOW_POWER;
+#ifdef FSCom
+    if (xModem.isBusy()) // The transfer holds a file open, and the node save defers until it ends
+        return FormatBlock::FILE_TRANSFER;
+#endif
+    if (!settingsLoaded)
+        return FormatBlock::SETTINGS_LOADING;
+    if (configDecodeFailed) // The format would delete the config file, and the node keypair in it
+        return FormatBlock::CONFIG_UNDECODED;
+    if (fsFormattedRecently())
+        return FormatBlock::RECENT_FORMAT;
+    return FormatBlock::NONE;
+}
+
+bool NodeDB::formatAndResave()
+{
+#ifdef MESHTASTIC_ENCRYPTED_STORAGE
+    // Read before taking spiLock: it stats the DEK file.
+    const bool lockdown = EncryptedStorage::isLockdownActive() || EncryptedStorage::isUnlocked();
+#else
+    const bool lockdown = false;
+#endif
+    // Checked under the lock the format takes, so a second caller sees the first one's format time.
+    spiLock->lock();
+    const FormatBlock block = formatBlock();
+    const bool formatted = block == FormatBlock::NONE && !lockdown && fsFormat();
+    spiLock->unlock();
+
+    if (block != FormatBlock::NONE) {
+        static const char *const reasons[] = {
+            "", "low power", "file transfer active", "settings still loading", "config failed to decode", "formatted recently"};
+        LOG_WARN("Filesystem damaged, not formatting: %s", reasons[static_cast<uint8_t>(block)]);
+        if (block == FormatBlock::CONFIG_UNDECODED || block == FormatBlock::RECENT_FORMAT)
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
+        return false;
+    }
+#ifdef MESHTASTIC_ENCRYPTED_STORAGE
+    // The format takes the DEK, after which saves are plaintext, while the private key and PSKs are still in RAM.
+    // Reboot to format instead, which drops them: the node comes back with defaults.
+    if (lockdown)
+        lfs_assert("filesystem damaged with lockdown active");
+#endif
+#ifdef ARCH_RP2040
+    // The five-segment resave below needs a budget of its own.
+    watchdog_update();
+#endif
+
+#if USERPREFS_EVENT_MODE && defined(FSCom)
+    // Traversing the damaged directory reported the filesystem full at boot, which disabled profile saves
+    if (formatted && eventProfileStorageUnavailable) {
+        spiLock->lock();
+        eventProfileStorageUnavailable = !hasEventProfileStorageSpace(fsTotalBytes(), fsUsedBytes());
+        spiLock->unlock();
+    }
+#endif
+
+    // The format took every segment, not just the ones asked for, so all of them must land again.
+    bool success = false;
+    if (!formatted)
+        LOG_ERROR("Filesystem format failed");
+    else
+        success = saveToDiskNoRetry(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS |
+                                    SEGMENT_NODEDATABASE);
+#if USERPREFS_EVENT_MODE
+    if (eventProfileStorageUnavailable)
+        success = false; // The resave skipped the event config and channels
+#endif
+
+    RECORD_CRITICALERROR(success ? meshtastic_CriticalErrorCode_FLASH_CORRUPTION_RECOVERABLE
+                                 : meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE);
     return success;
 }
 
@@ -3759,8 +3889,6 @@ int8_t getHopsAway(const meshtastic_MeshPacket &p, int8_t defaultIfUnknown)
 
     return p.hop_start - p.hop_limit;
 }
-
-#define NUM_ONLINE_SECS (60 * 60 * 2) // 2 hrs to consider someone offline
 
 size_t NodeDB::getNumOnlineMeshNodes(bool localOnly)
 {
@@ -3903,6 +4031,19 @@ void NodeDB::updateTelemetry(uint32_t nodeId, const meshtastic_Telemetry &t, RxS
     notifyObservers(true);
 }
 
+bool NodeDB::forgetChannelProofs()
+{
+    bool forgot = false;
+    for (int i = 0; i < numMeshNodes; i++) {
+        meshtastic_NodeInfoLite &n = meshNodes->at(i);
+        forgot |= nodeInfoLiteChannelProven(&n);
+        nodeInfoLiteSetBit(&n, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, false);
+    }
+    if (forgot)
+        nodeDatabaseDirty = true;
+    return nodeDatabaseDirty; // also an earlier clear a busy XModem kept off disk
+}
+
 /**
  * Update the node database with a new contact
  */
@@ -4011,7 +4152,7 @@ int NodeDB::onReboot(void *)
 
 /** Update user info and channel for this node based on received user data
  */
-bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned)
+bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned, bool pkiEncrypted)
 {
     // Checked before getOrCreateMeshNode so a refusal cannot evict.
     if (refusesUnsignedIdentity(nodeId, channelIndex, xeddsaSigned)) {
@@ -4069,6 +4210,8 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
     // Always ensure user.id is derived from nodeId, regardless of what was received
     snprintf(p.id, sizeof(p.id), "!%08x", nodeId);
 
+    // Only channel-encrypted traffic proves the channel we reach this node on; never learn our own.
+    const bool learnChannel = nodeId != getNodeNum() && !pkiEncrypted;
     meshtastic_NodeInfoLite before = *info;
     TypeConversions::CopyUserToNodeInfoLite(info, p);
     bool changed =
@@ -4076,13 +4219,16 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
         (memcmp(before.short_name, info->short_name, sizeof(info->short_name)) != 0) || (before.hw_model != info->hw_model) ||
         (before.role != info->role) || (before.public_key.size != info->public_key.size) ||
         (info->public_key.size > 0 && memcmp(before.public_key.bytes, info->public_key.bytes, info->public_key.size) != 0) ||
-        (before.bitfield != info->bitfield) || (info->channel != channelIndex);
+        (before.bitfield != info->bitfield) ||
+        (learnChannel && (info->channel != channelIndex || !nodeInfoLiteChannelProven(info)));
 
     if (info->public_key.size == 32) {
         printBytes("Saved Pubkey: ", info->public_key.bytes, 32);
     }
-    if (nodeId != getNodeNum())
-        info->channel = channelIndex; // Set channel we need to use to reach this node (but don't set our own channel)
+    if (learnChannel) {
+        info->channel = channelIndex; // Set channel we need to use to reach this node
+        nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_CHANNEL_PROVEN_MASK, true);
+    }
     LOG_DEBUG("Update changed=%d user %s/%s, id=0x%08x, channel=%d", changed, info->long_name, info->short_name, nodeId,
               info->channel);
 
@@ -4169,10 +4315,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
             nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_HAS_SNR_MASK, true);
         }
 
-        // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
-        // has_rx_rssi-gated, as SimRadio omits it. Live slot, so a beacon-preset hear fails to match home.
-        if (mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && !mp.via_mqtt)
-            nodeInfoLiteSetHeardSlot(info, currentLoraSlot().fingerprint());
+        stampRfHear(info, mp);
 
         nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_VIA_MQTT_MASK,
                            mp.via_mqtt); // Store if we received this packet via MQTT
@@ -4876,13 +5019,25 @@ bool NodeDB::checkLowEntropyPublicKey(const meshtastic_Config_SecurityConfig_pub
 // a known-weak identity: only a broken entropy source can land here, and retrying would not fix that.
 bool NodeDB::generateBlacklistCheckedKeyPair()
 {
-    crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
-    if (!checkLowEntropyPublicKey(config.security.public_key))
-        return true;
-    LOG_ERROR("PKI keygen produced a known low-entropy key; entropy source is broken");
+    // my_node_num must equal crc32(public_key), so a key landing on a reserved number is redrawn; that one is chance.
+    for (uint8_t attempt = 0; attempt < 4; attempt++) {
+        crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
+        if (checkLowEntropyPublicKey(config.security.public_key)) {
+            LOG_ERROR("PKI keygen produced a known low-entropy key; entropy source is broken");
+            break;
+        }
+        if (!keyYieldsReservedNodeNum(config.security.public_key))
+            return true;
+        LOG_WARN("PKI keygen produced a key for a reserved node number; generating another");
+    }
     config.security.public_key.size = 0;
     config.security.private_key.size = 0;
     return false;
+}
+
+bool NodeDB::keyYieldsReservedNodeNum(const meshtastic_Config_SecurityConfig_public_key_t &key)
+{
+    return isReservedNodeNum(crc32Buffer(key.bytes, key.size));
 }
 
 // Derive the public key from the stored private key and vet it. The entry check cannot see a weak key
@@ -4896,11 +5051,17 @@ bool NodeDB::derivePublicKeyFromPrivate()
         config.security.private_key.size = 0;
         return false;
     }
-    if (!checkLowEntropyPublicKey(config.security.public_key))
-        return true;
-    keyIsLowEntropy = true;
-    LOG_WARN("Private key derives a known low-entropy public key; generating a new keypair");
-    return generateBlacklistCheckedKeyPair();
+    if (checkLowEntropyPublicKey(config.security.public_key)) {
+        keyIsLowEntropy = true;
+        LOG_WARN("Private key derives a known low-entropy public key; generating a new keypair");
+        return generateBlacklistCheckedKeyPair();
+    }
+    // Also how a node already stuck on a reserved number (0 crash-loops on its first send) recovers at boot
+    if (keyYieldsReservedNodeNum(config.security.public_key)) {
+        LOG_WARN("Private key derives a public key for a reserved node number; generating a new keypair");
+        return generateBlacklistCheckedKeyPair();
+    }
+    return true;
 }
 #endif
 
@@ -5006,6 +5167,8 @@ bool NodeDB::createNewIdentity()
     }
 
     myNodeInfo.my_node_num = newNodeNum;
+    // Our last NodeInfo went out under the old number, so it must not hold back the one announcing the new number.
+    TransmitHistory::getInstance()->forget(meshtastic_PortNum_NODEINFO_APP);
 
     // The number has moved, so the caller must persist it whatever happens next. Returning false here
     // would leave the new key saved against the old number, which is the break this exists to prevent.
@@ -5034,6 +5197,12 @@ bool NodeDB::ensurePkiIdentity()
     // A failed or declined keygen leaves the existing key, and so the existing node num, untouched.
     if (!crypto || !crypto->ensurePkiKeys(config.security, owner))
         return false;
+    if (keyYieldsReservedNodeNum(config.security.public_key)) {
+        LOG_WARN("PKI key maps to a reserved node number; generating another");
+        if (!generateBlacklistCheckedKeyPair())
+            return false;
+        memcpy(owner.public_key.bytes, config.security.public_key.bytes, 32);
+    }
 
     // ensurePkiKeys() writes key material only, so my_node_num is still the stale MAC-derived value.
     // createNewIdentity() early-returns when the key, and so the node num, did not actually change.
@@ -5095,8 +5264,9 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
             spiLock->unlock();
         }
         meshtastic_BackupPreferences backup = meshtastic_BackupPreferences_init_zero;
-        success = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
-                            &meshtastic_BackupPreferences_msg, &backup);
+        const auto loadResult = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
+                                          &meshtastic_BackupPreferences_msg, &backup);
+        success = loadResult == LoadFileResult::LOAD_SUCCESS;
         if (success) {
             if (restoreWhat & SEGMENT_CONFIG) {
                 config = backup.config;

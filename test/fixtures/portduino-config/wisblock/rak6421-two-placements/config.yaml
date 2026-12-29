@@ -1,0 +1,10 @@
+# FAULT: a WisBlock placement here and another in config.d. Expect an ERROR naming both files,
+# and exit 1.
+General:
+  AvailableDirectory: ../../../../../bin/config.d/
+  ConfigDirectory: ./config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300

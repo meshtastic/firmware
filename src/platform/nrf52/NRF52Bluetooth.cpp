@@ -1,7 +1,6 @@
 #include "NRF52Bluetooth.h"
 #include "BLEDfuSecure.h"
 #include "BluetoothCommon.h"
-#include "HardwareRNG.h"
 #include "PowerFSM.h"
 #include "SPILock.h"
 #include "configuration.h"
@@ -337,7 +336,6 @@ void setupMeshService(void)
     logRadio.write32(0);
     logRadio.begin();
 }
-static uint32_t configuredPasskey;
 // False if Bluefruit.begin() failed: Bluefruit is then unusable, and Advertising.start() faults on a timer that
 // was never created. nrf52Bluetooth is set all the same, so PowerFSM keeps calling in here.
 static bool bleStarted = false;
@@ -409,15 +407,20 @@ void NRF52Bluetooth::setup()
 #endif
     if (config.bluetooth.mode != meshtastic_Config_BluetoothConfig_PairingMode_NO_PIN) {
         if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN) {
-            configuredPasskey = config.bluetooth.fixed_pin;
+            // The passkey is exactly 6 digits, so a PIN like 012345 needs its leading zero.
+            static char pinString[12];
+            snprintf(pinString, sizeof(pinString), "%06lu", (unsigned long)config.bluetooth.fixed_pin);
+            LOG_INFO("Bluetooth pin set to '%s'", pinString);
+            // Set directly rather than with Bluefruit's setPIN(), which also turns off LE Secure Connections
+            ble_opt_t opt = {};
+            opt.gap_opt.passkey.p_passkey = reinterpret_cast<const uint8_t *>(pinString);
+            if (strlen(pinString) != BLE_GAP_PASSKEY_LEN || sd_ble_opt_set(BLE_GAP_OPT_PASSKEY, &opt) != NRF_SUCCESS)
+                LOG_ERROR("Bluetooth pin '%s' not set; each pairing gets a random passkey", pinString);
         } else {
-            uint32_t hwrand = 0;
-            HardwareRNG::fill(reinterpret_cast<uint8_t *>(&hwrand), sizeof(hwrand));
-            configuredPasskey = hwrand % 900000u + 100000u;
+            // No static passkey: the SoftDevice generates a fresh one for each pairing, which also lets it
+            // negotiate LE Secure Connections.
+            LOG_INFO("Use random passkey per pairing");
         }
-        auto pinString = std::to_string(configuredPasskey);
-        LOG_INFO("Bluetooth pin set to '%i'", configuredPasskey);
-        Bluefruit.Security.setPIN(pinString.c_str());
         Bluefruit.Security.setIOCaps(true, false, false);
         Bluefruit.Security.setPairPasskeyCallback(NRF52Bluetooth::onPairingPasskey);
         Bluefruit.Security.setPairCompleteCallback(NRF52Bluetooth::onPairingCompleted);
@@ -516,8 +519,6 @@ void updateBatteryLevel(uint8_t level)
 void NRF52Bluetooth::clearBonds()
 {
     LOG_INFO("Clear bluetooth bonds");
-    bond_print_list(BLE_GAP_ROLE_PERIPH);
-    bond_print_list(BLE_GAP_ROLE_CENTRAL);
     Bluefruit.Periph.clearBonds();
     Bluefruit.Central.clearBonds();
 }
@@ -544,9 +545,7 @@ bool NRF52Bluetooth::onPairingPasskey(uint16_t conn_handle, uint8_t const passke
 
 #if HAS_SCREEN && !defined(MESHTASTIC_EXCLUDE_SCREEN)
     if (screen) {
-        std::string configuredPasskeyText = std::to_string(configuredPasskey);
-        std::string ble_message =
-            "Bluetooth\nPIN\n[M]" + configuredPasskeyText.substr(0, 3) + " " + configuredPasskeyText.substr(3, 6);
+        std::string ble_message = "Bluetooth\nPIN\n[M]" + textkey.substr(0, 3) + " " + textkey.substr(3, 3);
         // Use the pairing_pin notification type so the lockdown UI short-
         // circuit (Screen.cpp updateUiFrame) allows the overlay through
         // even on a locked device - see H13 audit fix. The banner content
@@ -606,7 +605,10 @@ void NRF52Bluetooth::disconnect()
 void NRF52Bluetooth::onPairingCompleted(uint16_t conn_handle, uint8_t auth_status)
 {
     if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
-        LOG_INFO("BLE pair success");
+        // Level 4 is LE Secure Connections, level 3 legacy pairing with a passkey; 0 if the SoftDevice can't say
+        ble_gap_conn_sec_t sec = {};
+        sd_ble_gap_conn_sec_get(conn_handle, &sec);
+        LOG_INFO("BLE pair success, security level %u", sec.sec_mode.lv);
         meshtastic::BluetoothStatus newConnectedStatus(meshtastic::BluetoothStatus::ConnectionState::CONNECTED);
         bluetoothStatus->updateStatus(&newConnectedStatus);
     } else {

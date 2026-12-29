@@ -1,5 +1,7 @@
 #pragma once
 
+#include "configuration.h"
+
 #ifdef OLED_PL
 #include "graphics/fonts/OLEDDisplayFontsPL.h"
 #endif
@@ -18,6 +20,10 @@
 
 #ifdef OLED_GR
 #include "graphics/fonts/OLEDDisplayFontsGR.h"
+#endif
+
+#ifdef OLED_COMPACT_UI
+#include "graphics/fonts/OLEDDisplayFontsTiny.h"
 #endif
 
 #if (defined(CROWPANEL_ESP32S3_5_EPAPER) || defined(T5_S3_EPAPER_PRO)) && defined(USE_EINK)
@@ -93,12 +99,12 @@
 // 24pt. Drops the ~9.6 KB ArialMT_Plain_24 table from the linked binary.
 // Set MESHTASTIC_LARGE_FONT_24PT=1 in build_flags to opt out per variant
 // (undefined or 0 keeps the optimization on).
-#if defined(ARCH_NRF52) && (!defined(MESHTASTIC_LARGE_FONT_24PT) || MESHTASTIC_LARGE_FONT_24PT == 0)
+#if BASEUI_LARGE_FONT_16PT
 #undef FONT_LARGE_LOCAL
 #define FONT_LARGE_LOCAL FONT_MEDIUM_LOCAL
 #endif
 
-#if (defined(USE_EINK) || defined(HAS_SPI_TFT)) && !defined(DISPLAY_FORCE_SMALL_FONTS)
+#if BASEUI_LARGE_FONTS
 // The screen is bigger so use bigger fonts
 #define FONT_SMALL FONT_MEDIUM_LOCAL // Height: 19
 #define FONT_MEDIUM FONT_LARGE_LOCAL // Height: 28
@@ -120,6 +126,13 @@
 #define FONT_SMALL Monospaced_plain_30
 #define FONT_MEDIUM Monospaced_plain_30
 #define FONT_LARGE Monospaced_plain_30
+#endif
+
+// 3x5 font for compact panels; elsewhere it is just FONT_SMALL.
+#ifdef OLED_COMPACT_UI
+#define FONT_TINY TomThumb_6 // Height: 7
+#else
+#define FONT_TINY FONT_SMALL
 #endif
 
 #define _fontHeight(font) ((font)[1] + 1) // height is position 1
