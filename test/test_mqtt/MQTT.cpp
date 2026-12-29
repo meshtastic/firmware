@@ -1123,6 +1123,30 @@ void test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket(void)
     TEST_ASSERT_EQUAL_STRING("101 102 103", publishedIds().c_str());
 }
 
+// When the main loop is held up for longer than the timeout, several replies can be waiting afterwards. runOnce() reads one
+// per call, and the timeout must not count the others as missing: that costs a needless reconnect, and the newest packet is
+// sent twice.
+void test_sendQueued_lateRepliesAreAllReadBeforeTheTimeout(void)
+{
+    unitTest->pingReplyTimeoutMs = 500;
+    pubsub->holdReplies_ = true;
+    queueWhileDisconnected({101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116});
+    TEST_ASSERT_TRUE(loopUntil([] { return !pubsub->published_.empty(); }));
+    for (PacketId id = 117; id <= 125; id++)
+        sendWithId(id);
+    TEST_ASSERT_TRUE(loopUntil([] { return pubsub->heldReplies_ == 6; })); // 101 to 106 went out
+
+    pubsub->holdReplies_ = false;
+    pubsub->releaseReplies();
+    delay(600); // The main loop is held up while all six replies wait
+
+    TEST_ASSERT_TRUE(loopUntil([] { return unitTest->queueSize() == 0; }));
+    std::string expected = "101";
+    for (PacketId id = 102; id <= 125; id++)
+        expected += " " + std::to_string(id);
+    TEST_ASSERT_EQUAL_STRING(expected.c_str(), publishedIds().c_str());
+}
+
 // A ping reply can arrive in two parts. PubSubClient then waits up to 15 s for the rest, longer than its keepalive, so loop()
 // would send a ping afterwards with the same result as in the test above. Here the rest never arrives.
 void test_sendQueued_splitReplyConfirmsOnlyItsOwnPacket(void)
@@ -2240,6 +2264,7 @@ void setup()
     RUN_TEST(test_sendQueued_resendsWhenReplyIsLost);
     RUN_TEST(test_sendQueued_replyArrivingAfterTheCheckConfirms);
     RUN_TEST(test_sendQueued_lateReplyConfirmsOnlyItsOwnPacket);
+    RUN_TEST(test_sendQueued_lateRepliesAreAllReadBeforeTheTimeout);
     RUN_TEST(test_sendQueued_splitReplyConfirmsOnlyItsOwnPacket);
     RUN_TEST(test_sendQueued_fullProxyPoolKeepsPacket);
     RUN_TEST(test_sendQueued_rejectedPacketDoesNotBlockQueue);

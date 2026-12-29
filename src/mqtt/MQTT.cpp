@@ -766,6 +766,8 @@ void MQTT::publishQueuedMessages()
     if (!proxy && pingRepliesDue) {
         // Without loop(), PubSubClient's keepalive doesn't notice a dead link
         if (Throttle::hasElapsed(pingSentMs, pingReplyTimeoutMs)) {
+            if (brokerClient->available() > 0)
+                return; // The reply may be in there: runOnce() reads one packet per call
             LOG_WARN("MQTT ping not answered, drop link");
             pubSub.disconnect();
             return;
