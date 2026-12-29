@@ -77,6 +77,18 @@
     },
     {
       "customType": "regex",
+      "description": "Match PIO zipped dependencies pinned to the commit of a github tag",
+      "managerFilePatterns": [
+        "/.*\\.ini$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=github-tags-digest(?: depName=(?<depName>.+?))? packageName=(?<packageName>\\S+?) tag=(?<currentValue>\\S+?)\\s+?https://.+?archive/(?<currentDigest>[0-9a-f]{40})\\.zip\\s"
+      ],
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver-coerced"
+    },
+    {
+      "customType": "regex",
       "description": "Match PIO zipped dependencies with git commit ref",
       "managerFilePatterns": [
         "/.*\\.ini$/"
