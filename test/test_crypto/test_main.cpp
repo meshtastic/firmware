@@ -606,6 +606,43 @@ void test_shared_secret_cache_distinguishes_prefix_sharing_keys(void)
     TEST_ASSERT_FALSE(crypto->setCryptoSharedSecret(zeroPub));
 }
 
+// cc310CanEncryptCtr() in src/mesh/CryptoEngine.h, which NRF52CryptoEngine::encryptAESCtr() uses to choose
+// between the CC310 and the software CTR. That file does not build here, so the decision is pinned instead.
+//
+// The CC310 path supports AES-128 payloads of up to 240 bytes, its last whole block below 256. Everything
+// else belongs to the software CTR.
+//
+// Regression guarded: raising or dropping the 240 byte limit, or sending AES-256 to hardware.
+void test_AES_CTR_cc310_takes_aes128_up_to_240_bytes(void)
+{
+    for (size_t n = 0; n <= MAX_BLOCKSIZE; n++)
+        TEST_ASSERT_EQUAL_MESSAGE(n <= 240, cc310CanEncryptCtr(16, n), "the CC310 path takes up to 240 bytes");
+
+    TEST_ASSERT_FALSE_MESSAGE(cc310CanEncryptCtr(32, 16), "the CC310 only does AES-128");
+    TEST_ASSERT_FALSE_MESSAGE(cc310CanEncryptCtr(0, 16), "no key means no encryption");
+}
+
+// The software CTR now carries AES-128 above the CC310's limit, so it must handle those lengths in full.
+// Regression guarded: a scratch or counter bound in CryptoEngine::encryptAESCtr() that truncates a long payload.
+void test_AES_CTR_software_aes128_covers_long_payloads(void)
+{
+    CryptoKey k = {};
+    k.length = 16;
+    memset(k.bytes, 0x5a, 16);
+    for (size_t n : {size_t(240), size_t(241), size_t(255), size_t(256)}) {
+        uint8_t nonce[16] = {1, 2, 3};
+        uint8_t whole[MAX_BLOCKSIZE] = {0}, blocks[MAX_BLOCKSIZE] = {0};
+        crypto->encryptAESCtr(k, nonce, n, whole);
+        // The same keystream one block at a time: the counter is the last four bytes, big-endian.
+        for (size_t off = 0; off < n; off += 16) {
+            uint8_t blockNonce[16] = {1, 2, 3};
+            blockNonce[15] = static_cast<uint8_t>(off / 16);
+            crypto->encryptAESCtr(k, blockNonce, n - off < 16 ? n - off : 16, blocks + off);
+        }
+        TEST_ASSERT_EQUAL_MEMORY(blocks, whole, MAX_BLOCKSIZE);
+    }
+}
+
 void test_AES_CTR(void)
 {
     uint8_t expected[32];
@@ -1108,6 +1145,8 @@ void setup()
     RUN_TEST(test_shared_secret_cache);
     RUN_TEST(test_shared_secret_cache_distinguishes_prefix_sharing_keys);
     RUN_TEST(test_AES_CTR);
+    RUN_TEST(test_AES_CTR_cc310_takes_aes128_up_to_240_bytes);
+    RUN_TEST(test_AES_CTR_software_aes128_covers_long_payloads);
     RUN_TEST(test_AES_CCM_partial_block_bounds);
     RUN_TEST(test_AES_CCM_rfc3610);
     RUN_TEST(test_PKC);
