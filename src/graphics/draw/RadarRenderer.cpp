@@ -11,7 +11,6 @@
 #include "main.h" // global std::unique_ptr<graphics::Screen> screen
 #include <algorithm>
 #include <cmath>
-#include <vector>
 
 namespace graphics
 {
@@ -360,7 +359,10 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
         float bearingRad;
     };
 
-    std::vector<Entry> entries;
+    // Only the nearest entries can appear in the list or radar.
+    constexpr int kMaxEntries = 10;
+    Entry entries[kMaxEntries]{};
+    int entryCount = 0;
 
     const bool favoritesOnly = config.display.radar_favorites_only;
 
@@ -388,11 +390,18 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
         const float dist = GeoCoord::latLongToMeter(myLat, myLon, nodeLat, nodeLon);
         const float brg = GeoCoord::bearing(myLat, myLon, nodeLat, nodeLon);
 
-        entries.push_back({n, dist, brg});
+        int insertAt = 0;
+        while (insertAt < entryCount && !(dist < entries[insertAt].distM))
+            ++insertAt;
+        if (insertAt == kMaxEntries)
+            continue;
+        const int last = std::min(entryCount, kMaxEntries - 1);
+        for (int j = last; j > insertAt; --j)
+            entries[j] = entries[j - 1];
+        entries[insertAt] = {n, dist, brg};
+        if (entryCount < kMaxEntries)
+            ++entryCount;
     }
-
-    // Sort by distance so entries[0] is always the closest node.
-    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.distM < b.distM; });
 
     // Auto-scale from only the nodes we will actually plot, so a single
     // far-away node can't push the scale into a high bucket and squash all
@@ -410,7 +419,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
                             : (minDim > 128) ? 8
                                              : 5;
     float maxDistM = 1.0f;
-    const int plottedCount = std::min((int)entries.size(), kMaxPlotted);
+    const int plottedCount = std::min(entryCount, kMaxPlotted);
     for (int i = 0; i < plottedCount; i++) {
         if (entries[i].distM > maxDistM)
             maxDistM = entries[i].distM;
@@ -602,7 +611,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
     // No active nodes in range - the radar above is intentionally empty (rings
     // only).  Tell the user why, centred in the list-panel column so it doesn't
     // overlap the radar circle on the right.
-    if (entries.empty()) {
+    if (entryCount == 0) {
         display->setFont(FONT_SMALL);
         display->setTextAlignment(TEXT_ALIGN_CENTER);
         const int panelCX = x + (radarCX - radarRadius - x) / 2; // keep x outside the division
