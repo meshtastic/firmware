@@ -373,7 +373,11 @@ int32_t AirQualityTelemetryModule::runOnce()
 
 bool AirQualityTelemetryModule::wantUIFrame()
 {
+#if defined(ENVIRONMENT_DISPLAY_DEMO) && ENVIRONMENT_DISPLAY_DEMO && HAS_SCREEN
+    return true;
+#else
     return moduleConfig.telemetry.air_quality_screen_enabled;
+#endif
 }
 
 namespace
@@ -457,7 +461,7 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     const int selected =
         telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)Metric::PM25, (uint8_t)Metric::CO2});
     const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Air Quality" : "AQ";
-    telemetryscreen::draw(display, state, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
+    telemetryscreen::draw(display, state, x, y, title, packet ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
                           getDisplaySource(), displayPages, packet && getFrom(packet) == nodeDB->getNodeNum());
 }
 #endif

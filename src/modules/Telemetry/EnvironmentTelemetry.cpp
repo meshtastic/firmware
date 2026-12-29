@@ -517,7 +517,11 @@ int32_t EnvironmentTelemetryModule::runOnce()
 
 bool EnvironmentTelemetryModule::wantUIFrame()
 {
+#if defined(ENVIRONMENT_DISPLAY_DEMO) && ENVIRONMENT_DISPLAY_DEMO && HAS_SCREEN
+    return true;
+#else
     return moduleConfig.telemetry.environment_screen_enabled;
+#endif
 }
 
 namespace
@@ -597,7 +601,7 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
 
     const int selected = telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)EnvMetric::Temperature});
     const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Environment" : "Env.";
-    telemetryscreen::draw(display, state, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
+    telemetryscreen::draw(display, state, x, y, title, packet ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
                           getDisplaySource(), displayPages, packet && getFrom(packet) == nodeDB->getNodeNum());
 }
 #endif

@@ -4,6 +4,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "Router.h"
+#include "TelemetryDisplayDemo.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 
@@ -72,10 +73,24 @@ bool Readings::isShowingLocal(Source source) const
 
 bool decode(const meshtastic_MeshPacket *packet, pb_size_t variantTag, meshtastic_Telemetry &telemetry)
 {
-    return packet &&
-           pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size, &meshtastic_Telemetry_msg,
-                                &telemetry) &&
-           telemetry.which_variant == variantTag;
+    const bool decoded = packet &&
+                         pb_decode_from_bytes(packet->decoded.payload.bytes, packet->decoded.payload.size,
+                                              &meshtastic_Telemetry_msg, &telemetry) &&
+                         telemetry.which_variant == variantTag;
+#if defined(ENVIRONMENT_DISPLAY_DEMO) && ENVIRONMENT_DISPLAY_DEMO && HAS_SCREEN
+    if (!decoded)
+        telemetry = meshtastic_Telemetry_init_zero;
+    if (variantTag == meshtastic_Telemetry_environment_metrics_tag)
+        fillDemo(telemetry.variant.environment_metrics);
+    else if (variantTag == meshtastic_Telemetry_air_quality_metrics_tag)
+        fillDemo(telemetry.variant.air_quality_metrics);
+    else
+        return decoded;
+    telemetry.which_variant = variantTag;
+    return true;
+#else
+    return decoded;
+#endif
 }
 
 int selectRow(const std::vector<Row> &rows, uint8_t wantedMetric, std::initializer_list<uint8_t> autoOrder)
@@ -114,6 +129,11 @@ size_t Pages::current(size_t count)
 void draw(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y, const char *title, const char *sender,
           uint32_t atMs, const std::vector<Row> &rows, int selected, Source source, Pages &pages, bool local)
 {
+#if defined(ENVIRONMENT_DISPLAY_DEMO) && ENVIRONMENT_DISPLAY_DEMO
+    sender = "DEMO";
+    local = false;
+    atMs = millis() - 60000;
+#endif
     if (state && state->frameState == IN_TRANSITION)
         pages.reset();
     graphics::TelemetryRenderer::draw(display, x, y, title, sender, (millis() - atMs) / 1000, rows, selected, source, pages,
