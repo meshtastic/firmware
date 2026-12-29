@@ -220,6 +220,14 @@ const uint8_t icon_module[] PROGMEM = {
     0b00011000  // ░░░██░░░
 };
 
+// Environment thermometer (8x8)
+const uint8_t icon_environment[] PROGMEM = {0b00011000, 0b00100100, 0b00101100, 0b00101100,
+                                            0b01001010, 0b01011010, 0b00111100, 0b00011000};
+
+// Air quality waves (8x8)
+const uint8_t icon_air_quality[] PROGMEM = {0b01100110, 0b10011001, 0b00000000, 0b01100110,
+                                            0b10011001, 0b00000000, 0b01100110, 0b10011001};
+
 #define mute_symbol_width 8
 #define mute_symbol_height 8
 const uint8_t mute_symbol[] PROGMEM = {

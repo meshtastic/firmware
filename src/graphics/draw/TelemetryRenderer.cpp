@@ -39,7 +39,6 @@ static const uint8_t humidity[] PROGMEM = {0x08, 0x08, 0x14, 0x14, 0x22, 0x22, 0
 // Pixel adaptation of Those Icons / Flaticon: https://www.flaticon.com/free-icon/barometer_481430
 static const uint8_t pressure[] PROGMEM = {0xf0, 0x00, 0x0c, 0x03, 0x62, 0x04, 0x02, 0x04, 0x01, 0x08, 0x63, 0x0c,
                                            0x61, 0x08, 0x61, 0x08, 0x62, 0x04, 0x92, 0x04, 0x90, 0x00, 0x60, 0x00};
-static const uint8_t airWaves[] PROGMEM = {0x66, 0x99, 0x00, 0x66, 0x99, 0x00, 0x66, 0x99};
 static const uint8_t house[] PROGMEM = {0x08, 0x1c, 0x3e, 0x63, 0x2a, 0x3e};
 static const uint8_t antenna[] PROGMEM = {0x22, 0x14, 0x08, 0x08, 0x08, 0x1c};
 
@@ -82,11 +81,11 @@ struct Glyph {
 
 static Glyph glyphFor(telemetryscreen::Icon icon)
 {
-    static const Glyph glyphs[] = {{nullptr, 0, 0},  {thermometer, 6, 13}, {humidity, 7, 11},  {pressure, 12, 12},
-                                   {airWaves, 8, 8}, {voltage, 10, 12},    {current, 12, 12},  {light, 12, 12},
-                                   {light, 12, 12},  {weight, 12, 12},     {distance, 12, 12}, {radiation, 12, 12},
-                                   {pm1, 12, 12},    {pm25, 12, 12},       {pm10, 12, 12},     {co2, 12, 12},
-                                   {hcho, 12, 12},   {voc, 12, 12},        {nox, 12, 12}};
+    static const Glyph glyphs[] = {
+        {nullptr, 0, 0},    {thermometer, 6, 13}, {humidity, 7, 11}, {pressure, 12, 12}, {icon_air_quality, 8, 8},
+        {voltage, 10, 12},  {current, 12, 12},    {light, 12, 12},   {light, 12, 12},    {weight, 12, 12},
+        {distance, 12, 12}, {radiation, 12, 12},  {pm1, 12, 12},     {pm25, 12, 12},     {pm10, 12, 12},
+        {co2, 12, 12},      {hcho, 12, 12},       {voc, 12, 12},     {nox, 12, 12}};
     const auto index = static_cast<size_t>(icon);
     return index < sizeof(glyphs) / sizeof(glyphs[0]) ? glyphs[index] : glyphs[0];
 }

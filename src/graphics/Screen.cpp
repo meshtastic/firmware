@@ -1639,8 +1639,22 @@ void Screen::setFrames(FrameFocus focus)
             if (m && m == waypointModule)
                 fsi.positions.waypoint = numframes;
 
-            indicatorIcons.push_back(icon_module);
-            PUSH_FRAME_TITLE("Module");
+            const uint8_t *icon = icon_module;
+            [[maybe_unused]] const char *title = "Module";
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+            if (environmentTelemetryModule && environmentTelemetryModule->ownsFrame(m)) {
+                icon = icon_environment;
+                title = "Environment";
+            }
+#endif
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+            if (airQualityTelemetryModule && airQualityTelemetryModule->ownsFrame(m)) {
+                icon = icon_air_quality;
+                title = "Air Quality";
+            }
+#endif
+            indicatorIcons.push_back(icon);
+            PUSH_FRAME_TITLE(title);
             numframes++;
         }
     }
