@@ -47,6 +47,8 @@ static const uint8_t current[] PROGMEM = {0xf8, 0x01, 0x04, 0x02, 0x02, 0x04, 0x
                                           0xf1, 0x08, 0x91, 0x08, 0x91, 0x08, 0x02, 0x04, 0x04, 0x02, 0xf8, 0x01};
 static const uint8_t light[] PROGMEM = {0x20, 0x00, 0x24, 0x01, 0xf8, 0x00, 0x04, 0x01, 0x02, 0x02, 0x03, 0x06,
                                         0x02, 0x02, 0x04, 0x01, 0xf8, 0x00, 0x24, 0x01, 0x20, 0x00, 0x00, 0x00};
+static const uint8_t whiteLight[] PROGMEM = {0x20, 0x00, 0x24, 0x01, 0xf8, 0x00, 0x04, 0x01, 0x02, 0x02, 0x03, 0x06,
+                                             0x02, 0x00, 0x84, 0x08, 0xb8, 0x08, 0xa4, 0x0a, 0xa0, 0x0a, 0x00, 0x05};
 static const uint8_t weight[] PROGMEM = {0xf0, 0x00, 0x08, 0x01, 0x08, 0x01, 0xf0, 0x00, 0xfc, 0x03, 0x04, 0x02,
                                          0x02, 0x04, 0x02, 0x04, 0x01, 0x08, 0x01, 0x08, 0x01, 0x08, 0xff, 0x0f};
 static const uint8_t distance[] PROGMEM = {0x00, 0x00, 0xff, 0x0f, 0x01, 0x08, 0x55, 0x09, 0x55, 0x09, 0x01, 0x08,
@@ -81,12 +83,26 @@ struct Glyph {
 static Glyph glyphFor(telemetryscreen::Icon icon)
 {
     static const Glyph glyphs[] = {
-        {nullptr, 0, 0},    {thermometer, 6, 13}, {humidity, 7, 11}, {pressure, 12, 12}, {icon_air_quality, 8, 8},
-        {voltage, 10, 12},  {current, 12, 12},    {light, 12, 12},   {light, 12, 12},    {weight, 12, 12},
-        {distance, 12, 12}, {radiation, 12, 12},  {pm1, 12, 12},     {pm25, 12, 12},     {pm10, 12, 12},
+        {nullptr, 0, 0},    {thermometer, 6, 13}, {humidity, 7, 11}, {pressure, 12, 12},   {icon_air_quality, 8, 8},
+        {voltage, 10, 12},  {current, 12, 12},    {light, 12, 12},   {whiteLight, 12, 12}, {weight, 12, 12},
+        {distance, 12, 12}, {radiation, 12, 12},  {pm1, 12, 12},     {pm25, 12, 12},       {pm10, 12, 12},
         {co2, 12, 12},      {hcho, 12, 12},       {voc, 12, 12},     {nox, 12, 12}};
     const auto index = static_cast<size_t>(icon);
-    return index < sizeof(glyphs) / sizeof(glyphs[0]) ? glyphs[index] : glyphs[0];
+    Glyph glyph = index < sizeof(glyphs) / sizeof(glyphs[0]) ? glyphs[index] : glyphs[0];
+    const uint8_t stride = (glyph.width + 7) / 8;
+    auto blank = [&](uint8_t row) {
+        for (uint8_t i = 0; i < stride; ++i)
+            if (pgm_read_byte(glyph.bitmap + row * stride + i))
+                return false;
+        return true;
+    };
+    while (glyph.height && blank(glyph.height - 1))
+        --glyph.height;
+    while (glyph.height && blank(0)) {
+        glyph.bitmap += stride;
+        --glyph.height;
+    }
+    return glyph;
 }
 
 struct InkBounds {
@@ -197,11 +213,11 @@ struct TextLayout {
     const uint8_t *badge;
     InkBounds unit, label;
     String suffix;
-    int16_t valueWidth, suffixWidth;
+    int16_t valueWidth, suffixWidth, glyphWidth, glyphHeight;
     bool stacked;
     uint16_t scale;
     InkBounds digits;
-    int16_t offset() const { return glyph.bitmap ? iconColumnWidth + 1 : 0; }
+    int16_t offset() const { return glyph.bitmap ? std::max(iconColumnWidth, glyphWidth) + 1 : 0; }
 };
 
 static String suffix(const Row &row, bool featured)
@@ -232,15 +248,19 @@ static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Fo
     }
     text.digits = text.scale == 100 ? font.digits : InkBounds{0, scaled(font.digits.height, text.scale)};
     text.valueWidth = scaled(textWidth(display, row.value), text.scale);
+    // Match the visible digits, preserving the icon's proportions and minimum native size.
+    text.glyphHeight = text.glyph.bitmap ? std::max<int16_t>(text.glyph.height, text.digits.height) : 0;
+    text.glyphWidth = text.glyph.height ? (text.glyph.width * text.glyphHeight + text.glyph.height - 1) / text.glyph.height : 0;
     const int16_t available = cell.width - text.offset() - rightPadding;
     text.stacked = text.valueWidth + (text.badge ? 16 : text.suffixWidth + (text.suffix.length() ? 1 : 0)) > available;
     const int16_t height = cell.height - (text.label.height ? text.label.height + 1 : 0);
-    if (text.glyph.height > height || (text.badge && height < 14))
+    if (text.glyphHeight > height || (text.badge && height < 14))
         return false;
     if (text.stacked)
         return !text.badge && text.suffix.length() && text.valueWidth <= available && text.suffixWidth <= available &&
-               text.digits.height + text.unit.height <= height;
-    return text.digits.height + std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height) <=
+               std::max(text.digits.height, text.glyphHeight) + text.unit.height <= height;
+    return std::max(text.digits.height, text.glyphHeight) +
+               std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height) <=
            height;
 }
 
@@ -263,19 +283,21 @@ static void drawTextCell(OLEDDisplay *display, const Row &row, const Cell &cell,
                     String(row.label) + ": " + row.value + (unit.length() ? String(" ") + unit : String("")));
 }
 
-static void drawGlyph(OLEDDisplay *display, const Row &row, const Cell &cell, const Glyph &glyph)
+static void drawGlyph(OLEDDisplay *display, int16_t x, int16_t y, const TextLayout &text)
 {
+    const auto &glyph = text.glyph;
     if (!glyph.bitmap)
         return;
-    const int16_t x = cell.x + (iconColumnWidth - glyph.width) / 2;
-    const int16_t y = cell.y + (cell.height - glyph.height) / 2;
-    display->drawXbm(x, y, glyph.width, glyph.height, glyph.bitmap);
-    if (row.icon == Icon::WhiteLight) {
-        static const uint8_t whiteMark[] PROGMEM = {0x11, 0x11, 0x15, 0x15, 0x0a};
-        display->setColor(BLACK);
-        display->fillRect(x + 6, y + 6, 6, 6);
-        display->setColor(WHITE);
-        display->drawXbm(x + 7, y + 7, 5, 5, whiteMark);
+    x += (std::max(iconColumnWidth, text.glyphWidth) - text.glyphWidth) / 2;
+    const int stride = (glyph.width + 7) / 8;
+    auto position = [&](int16_t value) { return (value * text.glyphHeight + glyph.height - 1) / glyph.height; };
+    for (uint8_t row = 0; row < glyph.height; ++row) {
+        for (uint8_t col = 0; col < glyph.width; ++col) {
+            if (pgm_read_byte(glyph.bitmap + row * stride + col / 8) & (1U << (col % 8))) {
+                const int16_t left = position(col), top = position(row);
+                display->fillRect(x + left, y + top, position(col + 1) - left, position(row + 1) - top);
+            }
+        }
     }
 }
 
@@ -284,13 +306,15 @@ static void drawCell(OLEDDisplay *display, const Row &row, const Cell &cell, con
     const int16_t labelHeight = text.label.height ? text.label.height + 1 : 0;
     const int16_t gap = text.stacked && text.digits.height + text.unit.height + labelHeight < cell.height ? 1 : 0;
     const int16_t descent = std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height);
-    const int16_t contentHeight = text.digits.height + (text.stacked ? text.unit.height + gap : descent);
-    const int16_t valueTop = cell.y + labelHeight + (cell.height - labelHeight - contentHeight) / 2;
+    const int16_t lineHeight = std::max(text.digits.height, text.glyphHeight);
+    const int16_t contentHeight = lineHeight + (text.stacked ? text.unit.height + gap : descent);
+    const int16_t lineTop = cell.y + labelHeight + (cell.height - labelHeight - contentHeight) / 2;
+    const int16_t valueTop = lineTop + (lineHeight - text.digits.height) / 2;
     if (labelHeight) {
         display->setFont(small.data);
         clippedLine(display, cell, cell.y, row.label);
     }
-    drawGlyph(display, row, cell, text.glyph);
+    drawGlyph(display, cell.x, lineTop + (lineHeight - text.glyphHeight) / 2, text);
     const int16_t valueX = cell.x + text.offset();
     display->setFont(text.font.data);
     if (text.scale != 100)
@@ -372,7 +396,8 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         drawCommonFooter(display, x, y);
         return;
     }
-    const int16_t top = drawHeader(display, x, y, title, sender, ageSecs, local);
+    // Leave a clear pixel between the header and the featured reading, including its icon.
+    const int16_t top = drawHeader(display, x, y, title, sender, ageSecs, local) + 1;
     const int footer = !isCompactPanel(display) && service && isAPIConnected(service->api_state)
                            ? connection_icon_height * (currentResolution == ScreenResolution::High ? 2 : 1)
                            : 0;
@@ -394,7 +419,8 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     }
     display->setFont(medium.data);
     // Reserve inline units on wide panels; compact panels can stack them below the value.
-    const int16_t cellWidth = iconColumnWidth + 1 + textWidth(display, "0000") + (wide ? unitWidth + 1 : 0) + rightPadding;
+    const int16_t cellWidth = std::max(iconColumnWidth, scaled(medium.digits.height, gridScale)) + 1 +
+                              textWidth(display, wide ? "000" : "0000") + (wide ? unitWidth + 1 : 0) + rightPadding;
     const int16_t digitHeight = scaled(medium.digits.height, gridScale);
     const int16_t cellHeight = std::max<int16_t>(14, digitHeight + (wide ? unitDescent : small.digits.height) + 2);
     const size_t remaining = std::max<size_t>(1, values.size() - 1);
@@ -415,7 +441,8 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     auto fitsGrid = [&](const Font &font, uint16_t scale) {
         for (size_t i = 1; i < values.size(); ++i)
             if (!fit(display, reading(i), layout.cell(1 + (i - 1) % layout.capacity(), values.size()), font, small, false, text,
-                     scale))
+                     scale) ||
+                (wide && text.stacked))
                 return false;
         return true;
     };
