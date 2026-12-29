@@ -85,6 +85,9 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     telemetryscreen::Readings readings;
 
   private:
+#if HAS_SCREEN
+    telemetryscreen::Pages displayPages;
+#endif
     bool firstTime = true;
     int32_t awakeAheadOfTimeMs = 0;
     int32_t startAirQualityTelemetryCycle = 0;

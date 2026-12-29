@@ -189,6 +189,9 @@ void EnvironmentTelemetryModule::setDisplaySource(DisplaySource source)
 {
     gDisplaySource = source;
     if (environmentTelemetryModule != nullptr) {
+#if HAS_SCREEN
+        environmentTelemetryModule->displayPages.reset();
+#endif
         environmentTelemetryModule->lastLocalDisplayRefreshMs = 0;
         environmentTelemetryModule->refreshDisplayedMeasurement();
     }
@@ -202,6 +205,10 @@ EnvironmentTelemetryModule::DisplayMetric EnvironmentTelemetryModule::getDisplay
 void EnvironmentTelemetryModule::setDisplayMetric(DisplayMetric metric)
 {
     gDisplayMetric = metric;
+#if HAS_SCREEN
+    if (environmentTelemetryModule)
+        environmentTelemetryModule->displayPages.reset();
+#endif
 }
 
 void EnvironmentTelemetryModule::refreshDisplayedMeasurement()
@@ -516,10 +523,11 @@ bool EnvironmentTelemetryModule::wantUIFrame()
 namespace
 {
 using EnvMetric = EnvironmentTelemetryModule::DisplayMetric;
+using telemetryscreen::Icon;
 
-telemetryscreen::Row envRow(EnvMetric metric, const char *label, const String &value, const char *unit)
+telemetryscreen::Row envRow(EnvMetric metric, const char *label, const String &value, const char *unit, Icon icon = Icon::None)
 {
-    return {(uint8_t)metric, label, value, unit};
+    return {(uint8_t)metric, label, value, unit, nullptr, icon};
 }
 
 // Every reading the packet carries, in display order
@@ -534,33 +542,35 @@ std::vector<telemetryscreen::Row> environmentRows(meshtastic_EnvironmentMetrics 
     if (e.has_temperature) {
         const bool f = moduleConfig.telemetry.environment_display_fahrenheit;
         rows.push_back(envRow(EnvMetric::Temperature, "Temp",
-                              String(f ? UnitConversions::CelsiusToFahrenheit(e.temperature) : e.temperature, 1),
-                              f ? "°F" : "°C"));
+                              String(f ? UnitConversions::CelsiusToFahrenheit(e.temperature) : e.temperature, 1), f ? "°F" : "°C",
+                              Icon::Temperature));
     }
     if (e.has_relative_humidity)
-        rows.push_back(envRow(EnvMetric::Humidity, "Hum", String(e.relative_humidity, 0), "%"));
+        rows.push_back(envRow(EnvMetric::Humidity, "Hum", String(e.relative_humidity, 0), "%", Icon::Humidity));
     if (e.barometric_pressure != 0)
-        rows.push_back(envRow(EnvMetric::Pressure, "Prss", String(e.barometric_pressure, 0), "hPa"));
+        rows.push_back(envRow(EnvMetric::Pressure, "Prss", String(e.barometric_pressure, 0), "hPa", Icon::Pressure));
     if (e.has_iaq) {
         // UBA/BSEC wording, matching Meshtastic-Apple's Iaq enum: this is a VOC proxy, not a
         // particulate AQI, so EPA's health words belong to the index that actually is one.
-        rows.push_back(envRow(EnvMetric::IAQ, "IAQ", String(e.iaq), ""));
-        rows.back().caption = airquality::iaqBandLabelShort(airquality::iaqBand(e.iaq));
+        rows.push_back(envRow(EnvMetric::IAQ, "IAQ", String(e.iaq), "", Icon::IAQ));
+        const auto band = airquality::iaqBand(e.iaq);
+        rows.back().caption = airquality::iaqBandLabelShort(band);
+        rows.back().iaqBand = static_cast<int8_t>(band);
     }
     if (e.has_voltage)
-        rows.push_back(envRow(EnvMetric::Voltage, "Volt", String(e.voltage, 1), "V"));
+        rows.push_back(envRow(EnvMetric::Voltage, "Volt", String(e.voltage, 1), "V", Icon::Voltage));
     if (e.has_current)
-        rows.push_back(envRow(EnvMetric::Current, "Curr", String(e.current, 0), "mA"));
+        rows.push_back(envRow(EnvMetric::Current, "Curr", String(e.current, 0), "mA", Icon::Current));
     if (e.lux != 0)
-        rows.push_back(envRow(EnvMetric::Light, "Light", String(e.lux, 0), "lx"));
+        rows.push_back(envRow(EnvMetric::Light, "Light", String(e.lux, 0), "lx", Icon::Light));
     if (e.white_lux != 0)
-        rows.push_back(envRow(EnvMetric::WhiteLight, "White", String(e.white_lux, 0), "lx"));
+        rows.push_back(envRow(EnvMetric::WhiteLight, "White", String(e.white_lux, 0), "lx", Icon::WhiteLight));
     if (e.weight != 0)
-        rows.push_back(envRow(EnvMetric::Weight, "Weight", String(e.weight, 1), "kg"));
+        rows.push_back(envRow(EnvMetric::Weight, "Weight", String(e.weight, 1), "kg", Icon::Weight));
     if (e.distance != 0)
-        rows.push_back(envRow(EnvMetric::Level, "Level", String(e.distance, 0), "mm"));
+        rows.push_back(envRow(EnvMetric::Level, "Level", String(e.distance, 0), "mm", Icon::Level));
     if (e.radiation != 0)
-        rows.push_back(envRow(EnvMetric::Radiation, "Rad", String(e.radiation, 2), "µR/h"));
+        rows.push_back(envRow(EnvMetric::Radiation, "Rad", String(e.radiation, 2), "µR/h", Icon::Radiation));
     return rows;
 }
 } // namespace
@@ -587,8 +597,8 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
 
     const int selected = telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)EnvMetric::Temperature});
     const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Environment" : "Env.";
-    telemetryscreen::draw(display, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
-                          getDisplaySource());
+    telemetryscreen::draw(display, state, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
+                          getDisplaySource(), displayPages, packet && getFrom(packet) == nodeDB->getNodeNum());
 }
 #endif
 

@@ -40,6 +40,10 @@ AirQualityTelemetryModule::DisplaySource AirQualityTelemetryModule::getDisplaySo
 void AirQualityTelemetryModule::setDisplaySource(DisplaySource source)
 {
     gAqDisplaySource = source;
+#if HAS_SCREEN
+    if (airQualityTelemetryModule)
+        airQualityTelemetryModule->displayPages.reset();
+#endif
 }
 
 AirQualityTelemetryModule::DisplayMetric AirQualityTelemetryModule::getDisplayMetric()
@@ -50,6 +54,10 @@ AirQualityTelemetryModule::DisplayMetric AirQualityTelemetryModule::getDisplayMe
 void AirQualityTelemetryModule::setDisplayMetric(DisplayMetric metric)
 {
     gAqDisplayMetric = metric;
+#if HAS_SCREEN
+    if (airQualityTelemetryModule)
+        airQualityTelemetryModule->displayPages.reset();
+#endif
 }
 
 // Sensors
@@ -371,10 +379,11 @@ bool AirQualityTelemetryModule::wantUIFrame()
 namespace
 {
 using Metric = AirQualityTelemetryModule::DisplayMetric;
+using telemetryscreen::Icon;
 
-telemetryscreen::Row row(Metric metric, const char *label, const String &value, const char *unit)
+telemetryscreen::Row row(Metric metric, const char *label, const String &value, const char *unit, Icon icon = Icon::None)
 {
-    return {(uint8_t)metric, label, value, unit};
+    return {(uint8_t)metric, label, value, unit, nullptr, icon};
 }
 
 // Every reading the packet carries, in display order
@@ -387,39 +396,39 @@ std::vector<telemetryscreen::Row> airQualityRows(meshtastic_AirQualityMetrics &m
 
     std::vector<telemetryscreen::Row> rows;
     if (m.has_pm10_standard)
-        rows.push_back(row(Metric::PM1, "PM1", String(m.pm10_standard), "ug/m3"));
+        rows.push_back(row(Metric::PM1, "PM1", String(m.pm10_standard), "ug/m3", Icon::PM1));
     if (m.has_pm25_standard) {
-        rows.push_back(row(Metric::PM25, "PM2.5", String(m.pm25_standard), "ug/m3"));
+        rows.push_back(row(Metric::PM25, "PM2.5", String(m.pm25_standard), "ug/m3", Icon::PM25));
         rows.back().caption = airquality::pmBandLabel(airquality::pm25Band(m.pm25_standard));
     }
     if (m.has_pm100_standard) {
-        rows.push_back(row(Metric::PM10, "PM10", String(m.pm100_standard), "ug/m3"));
+        rows.push_back(row(Metric::PM10, "PM10", String(m.pm100_standard), "ug/m3", Icon::PM10));
         rows.back().caption = airquality::pmBandLabel(airquality::pm100Band(m.pm100_standard));
     }
     if (m.has_co2)
-        rows.push_back(row(Metric::CO2, "CO2", String(m.co2), "ppm"));
+        rows.push_back(row(Metric::CO2, "CO2", String(m.co2), "ppm", Icon::CO2));
     if (m.has_form_formaldehyde)
-        rows.push_back(row(Metric::HCHO, "HCHO", String(m.form_formaldehyde, 0), "ppb"));
+        rows.push_back(row(Metric::HCHO, "HCHO", String(m.form_formaldehyde, 0), "ppb", Icon::HCHO));
     // The gas indexes last: relative to the sensor's own history, so they mislead on their own
     if (m.has_pm_voc_idx) {
         const uint16_t voc = airquality::indexFromFloat(m.pm_voc_idx);
-        rows.push_back(row(Metric::VOC, "VOC", String(voc), ""));
+        rows.push_back(row(Metric::VOC, "VOC", String(voc), "", Icon::VOC));
         // VOC has published bands; 100 is the device's own baseline and stays bare
         rows.back().caption = airquality::vocBandLabel(airquality::vocBand(voc));
     }
     if (m.has_pm_nox_idx)
-        rows.push_back(row(Metric::NOx, "NOx", String(airquality::indexFromFloat(m.pm_nox_idx)), ""));
+        rows.push_back(row(Metric::NOx, "NOx", String(airquality::indexFromFloat(m.pm_nox_idx)), "", Icon::NOx));
 
     // One temperature and humidity per node: the particulate sensor's first, then the CO2 or HCHO sensor's
     if (m.has_pm_temperature || m.has_co2_temperature || m.has_form_temperature) {
         const float c = m.has_pm_temperature ? m.pm_temperature : m.has_co2_temperature ? m.co2_temperature : m.form_temperature;
         const bool f = moduleConfig.telemetry.environment_display_fahrenheit;
-        rows.push_back(
-            row(Metric::Temperature, "Temp", String(f ? UnitConversions::CelsiusToFahrenheit(c) : c, 1), f ? "°F" : "°C"));
+        rows.push_back(row(Metric::Temperature, "Temp", String(f ? UnitConversions::CelsiusToFahrenheit(c) : c, 1),
+                           f ? "°F" : "°C", Icon::Temperature));
     }
     if (m.has_pm_humidity || m.has_co2_humidity || m.has_form_humidity) {
         const float rh = m.has_pm_humidity ? m.pm_humidity : m.has_co2_humidity ? m.co2_humidity : m.form_humidity;
-        rows.push_back(row(Metric::Humidity, "Hum", String(rh, 0), "%"));
+        rows.push_back(row(Metric::Humidity, "Hum", String(rh, 0), "%", Icon::Humidity));
     }
     return rows;
 }
@@ -448,8 +457,8 @@ void AirQualityTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSta
     const int selected =
         telemetryscreen::selectRow(rows, (uint8_t)getDisplayMetric(), {(uint8_t)Metric::PM25, (uint8_t)Metric::CO2});
     const char *title = graphics::currentResolution == graphics::ScreenResolution::High ? "Air Quality" : "AQ";
-    telemetryscreen::draw(display, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
-                          getDisplaySource());
+    telemetryscreen::draw(display, state, x, y, title, decoded ? getSenderShortName(*packet) : nullptr, atMs, rows, selected,
+                          getDisplaySource(), displayPages, packet && getFrom(packet) == nodeDB->getNodeNum());
 }
 #endif
 

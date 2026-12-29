@@ -1,0 +1,437 @@
+#include "TelemetryRenderer.h"
+
+#if HAS_SCREEN && HAS_TELEMETRY_SCREEN
+#include "MeshService.h"
+#include "PowerStatus.h"
+#include "graphics/Screen.h"
+#include "graphics/ScreenFonts.h"
+#include "graphics/SharedUIDisplay.h"
+#include "graphics/TFTColorRegions.h"
+#include "graphics/draw/ClockRenderer.h"
+#include "graphics/draw/UIRenderer.h"
+#include "graphics/images.h"
+
+namespace graphics
+{
+namespace TelemetryRenderer
+{
+using telemetryscreen::Icon;
+using telemetryscreen::Row;
+
+static const uint8_t iaqFaces[][28] PROGMEM = {
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x02, 0x10, 0x11, 0x22, 0x29, 0x25, 0x01, 0x20,
+     0x01, 0x20, 0xf9, 0x27, 0x09, 0x24, 0x12, 0x12, 0xe2, 0x11, 0x0c, 0x0c, 0xf0, 0x03},
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x02, 0x10, 0x01, 0x20, 0x11, 0x22, 0x01, 0x20,
+     0x01, 0x20, 0x01, 0x20, 0x11, 0x22, 0xe2, 0x11, 0x02, 0x10, 0x0c, 0x0c, 0xf0, 0x03},
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x02, 0x10, 0x01, 0x20, 0x11, 0x22, 0x01, 0x20,
+     0x01, 0x20, 0x01, 0x20, 0xf1, 0x23, 0x02, 0x10, 0x02, 0x10, 0x0c, 0x0c, 0xf0, 0x03},
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x1a, 0x16, 0x21, 0x21, 0x11, 0x22, 0x01, 0x20,
+     0x01, 0x20, 0x01, 0x20, 0xc1, 0x20, 0x22, 0x11, 0x12, 0x12, 0x0c, 0x0c, 0xf0, 0x03},
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x02, 0x10, 0x09, 0x24, 0x11, 0x22, 0x09, 0x24,
+     0x01, 0x20, 0x01, 0x20, 0x51, 0x25, 0xaa, 0x12, 0x02, 0x10, 0x0c, 0x0c, 0xf0, 0x03},
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x02, 0x10, 0x29, 0x25, 0x11, 0x22, 0x29, 0x25,
+     0x01, 0x20, 0xf9, 0x27, 0x09, 0x24, 0x0a, 0x14, 0xfa, 0x17, 0x0c, 0x0c, 0xf0, 0x03},
+    {0xf0, 0x03, 0x0c, 0x0c, 0x02, 0x10, 0x02, 0x10, 0x29, 0x25, 0x11, 0x22, 0x29, 0x25,
+     0x01, 0x20, 0xc1, 0x20, 0x21, 0x21, 0x22, 0x11, 0x22, 0x11, 0xcc, 0x0c, 0xf0, 0x03}};
+
+static const uint8_t thermometer[] PROGMEM = {0x0c, 0x12, 0x1a, 0x1a, 0x1a, 0x1a, 0x1a, 0x1a, 0x21, 0x2d, 0x2d, 0x12, 0x0c};
+static const uint8_t humidity[] PROGMEM = {0x08, 0x08, 0x14, 0x14, 0x22, 0x22, 0x41, 0x41, 0x41, 0x22, 0x1c};
+// Pixel adaptation of Those Icons / Flaticon: https://www.flaticon.com/free-icon/barometer_481430
+static const uint8_t pressure[] PROGMEM = {0xf0, 0x00, 0x0c, 0x03, 0x62, 0x04, 0x02, 0x04, 0x01, 0x08, 0x63, 0x0c,
+                                           0x61, 0x08, 0x61, 0x08, 0x62, 0x04, 0x92, 0x04, 0x90, 0x00, 0x60, 0x00};
+static const uint8_t airWaves[] PROGMEM = {0x66, 0x99, 0x00, 0x66, 0x99, 0x00, 0x66, 0x99};
+static const uint8_t house[] PROGMEM = {0x08, 0x1c, 0x3e, 0x63, 0x2a, 0x3e};
+static const uint8_t antenna[] PROGMEM = {0x22, 0x14, 0x08, 0x08, 0x08, 0x1c};
+
+static const uint8_t voltage[] PROGMEM = {0x20, 0x00, 0x30, 0x00, 0x18, 0x00, 0x0c, 0x00, 0xfe, 0x00, 0x30, 0x00,
+                                          0x18, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00};
+static const uint8_t current[] PROGMEM = {0xf8, 0x01, 0x04, 0x02, 0x02, 0x04, 0x61, 0x08, 0x91, 0x08, 0x91, 0x08,
+                                          0xf1, 0x08, 0x91, 0x08, 0x91, 0x08, 0x02, 0x04, 0x04, 0x02, 0xf8, 0x01};
+static const uint8_t light[] PROGMEM = {0x20, 0x00, 0x24, 0x01, 0xf8, 0x00, 0x04, 0x01, 0x02, 0x02, 0x03, 0x06,
+                                        0x02, 0x02, 0x04, 0x01, 0xf8, 0x00, 0x24, 0x01, 0x20, 0x00, 0x00, 0x00};
+static const uint8_t weight[] PROGMEM = {0xf0, 0x00, 0x08, 0x01, 0x08, 0x01, 0xf0, 0x00, 0xfc, 0x03, 0x04, 0x02,
+                                         0x02, 0x04, 0x02, 0x04, 0x01, 0x08, 0x01, 0x08, 0x01, 0x08, 0xff, 0x0f};
+static const uint8_t distance[] PROGMEM = {0x00, 0x00, 0xff, 0x0f, 0x01, 0x08, 0x55, 0x09, 0x55, 0x09, 0x01, 0x08,
+                                           0xff, 0x0f, 0x00, 0x00, 0x01, 0x08, 0xff, 0x0f, 0x01, 0x08, 0x00, 0x00};
+static const uint8_t radiation[] PROGMEM = {0x00, 0x00, 0xf0, 0x00, 0xf0, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x60, 0x00,
+                                            0x60, 0x00, 0x0c, 0x03, 0x0e, 0x07, 0x0f, 0x0f, 0x06, 0x06, 0x00, 0x00};
+
+static constexpr int16_t iconColumnWidth = 12;
+
+static constexpr int16_t rightPadding = 1;
+
+static const uint8_t pm1[] PROGMEM = {0x4c, 0x01, 0xd4, 0x01, 0xcc, 0x01, 0x44, 0x01, 0x44, 0x01, 0x00, 0x00,
+                                      0x20, 0x00, 0x30, 0x00, 0x20, 0x00, 0x20, 0x00, 0x70, 0x00, 0x00, 0x00};
+static const uint8_t pm25[] PROGMEM = {0x4c, 0x01, 0xd4, 0x01, 0xcc, 0x01, 0x44, 0x01, 0x44, 0x01, 0x00, 0x00,
+                                       0x03, 0x07, 0x04, 0x01, 0x02, 0x03, 0x01, 0x04, 0x27, 0x03, 0x00, 0x00};
+static const uint8_t pm10[] PROGMEM = {0x4c, 0x01, 0xd4, 0x01, 0xcc, 0x01, 0x44, 0x01, 0x44, 0x01, 0x00, 0x00,
+                                       0xc8, 0x01, 0x4c, 0x01, 0x48, 0x01, 0x48, 0x01, 0xdc, 0x01, 0x00, 0x00};
+static const uint8_t co2[] PROGMEM = {0xdc, 0x01, 0x44, 0x01, 0x44, 0x01, 0x44, 0x01, 0xdc, 0x01, 0x00, 0x00,
+                                      0x30, 0x00, 0x40, 0x00, 0x20, 0x00, 0x10, 0x00, 0x70, 0x00, 0x00, 0x00};
+static const uint8_t hcho[] PROGMEM = {0xd4, 0x01, 0x54, 0x00, 0x5c, 0x00, 0x54, 0x00, 0xd4, 0x01, 0x00, 0x00,
+                                       0xd4, 0x01, 0x54, 0x01, 0x5c, 0x01, 0x54, 0x01, 0xd4, 0x01, 0x00, 0x00};
+static const uint8_t voc[] PROGMEM = {0xd4, 0x01, 0x54, 0x01, 0x54, 0x01, 0x54, 0x01, 0xc8, 0x01, 0x00, 0x00,
+                                      0x70, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x70, 0x00, 0x00, 0x00};
+static const uint8_t nox[] PROGMEM = {0xd4, 0x01, 0x5c, 0x01, 0x5c, 0x01, 0x5c, 0x01, 0xd4, 0x01, 0x00, 0x00,
+                                      0x00, 0x00, 0x50, 0x00, 0x20, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+struct Glyph {
+    const uint8_t *bitmap;
+    uint8_t width, height;
+};
+
+static Glyph glyphFor(telemetryscreen::Icon icon)
+{
+    static const Glyph glyphs[] = {{nullptr, 0, 0},  {thermometer, 6, 13}, {humidity, 7, 11},  {pressure, 12, 12},
+                                   {airWaves, 8, 8}, {voltage, 10, 12},    {current, 12, 12},  {light, 12, 12},
+                                   {light, 12, 12},  {weight, 12, 12},     {distance, 12, 12}, {radiation, 12, 12},
+                                   {pm1, 12, 12},    {pm25, 12, 12},       {pm10, 12, 12},     {co2, 12, 12},
+                                   {hcho, 12, 12},   {voc, 12, 12},        {nox, 12, 12}};
+    const auto index = static_cast<size_t>(icon);
+    return index < sizeof(glyphs) / sizeof(glyphs[0]) ? glyphs[index] : glyphs[0];
+}
+
+struct InkBounds {
+    int16_t top;
+    int16_t height;
+};
+
+static int16_t textWidth(OLEDDisplay *display, const String &text)
+{
+    return display->getStringWidth(text.c_str(), text.length(), true);
+}
+
+// Font height includes padding; use the actual glyph rows for bottom alignment and stacked units.
+static InkBounds inkBounds(const uint8_t *font, const String &text)
+{
+    const uint8_t first = pgm_read_byte(font + 2);
+    const uint8_t count = pgm_read_byte(font + 3);
+    const uint8_t bytesPerColumn = (pgm_read_byte(font + 1) + 7) / 8;
+    int16_t top = pgm_read_byte(font + 1), bottom = -1;
+    for (size_t i = 0; i < text.length(); ++i) {
+        uint16_t c = static_cast<uint8_t>(text.c_str()[i]);
+        if ((c & 0xe0) == 0xc0 && i + 1 < text.length())
+            c = ((c & 0x1f) << 6) | (static_cast<uint8_t>(text.c_str()[++i]) & 0x3f);
+        if (c < first || c >= first + count)
+            continue;
+        const uint8_t *entry = font + 4 + (c - first) * 4;
+        const uint16_t offset = (pgm_read_byte(entry) << 8) | pgm_read_byte(entry + 1);
+        const uint8_t length = pgm_read_byte(entry + 2);
+        for (uint8_t j = 0; j < length; ++j) {
+            const uint8_t bits = pgm_read_byte(font + 4 + count * 4 + offset + j);
+            for (uint8_t bit = 0; bit < 8; ++bit) {
+                if (bits & (1 << bit)) {
+                    const int16_t row = (j % bytesPerColumn) * 8 + bit;
+                    top = std::min(top, row);
+                    bottom = std::max(bottom, row);
+                }
+            }
+        }
+    }
+    return bottom < 0 ? InkBounds{0, 0} : InkBounds{top, static_cast<int16_t>(bottom - top + 1)};
+}
+
+struct Cell {
+    int16_t x, y, width, height;
+};
+
+struct Layout {
+    Cell body;
+    uint8_t columns, rows;
+    size_t firstCapacity() const { return rows == 1 ? 1 : columns + 1; }
+    size_t capacity() const { return columns * rows; }
+    size_t pageCount(size_t count) const
+    {
+        return count <= firstCapacity() ? 1 : 1 + (count - firstCapacity() + capacity() - 1) / capacity();
+    }
+    size_t first(size_t page) const { return page ? firstCapacity() + (page - 1) * capacity() : 0; }
+    Cell cell(size_t position, size_t count) const
+    {
+        const bool featured = position < firstCapacity();
+        const size_t slot = featured ? position : (position - firstCapacity()) % capacity();
+        const size_t row = featured ? (slot == 0 ? 0 : 1) : slot / columns;
+        const bool full =
+            (featured && (slot == 0 || count == 2)) || (position + 1 == count && (featured ? slot == 1 : slot % columns == 0));
+        const int16_t split =
+            featured ? std::max<int16_t>(body.height / 2, std::min<int16_t>(FONT_HEIGHT_LARGE, body.height - FONT_HEIGHT_SMALL))
+                     : body.height / 2;
+        return {static_cast<int16_t>(body.x + (full ? 0 : (featured ? slot - 1 : slot % columns) * (body.width / columns))),
+                static_cast<int16_t>(body.y + (row ? split : 0)), static_cast<int16_t>(full ? body.width : body.width / columns),
+                static_cast<int16_t>(rows == 1 || count == 1 ? body.height
+                                     : row                   ? body.height - split
+                                                             : split)};
+    }
+};
+
+struct Font {
+    const uint8_t *data;
+    InkBounds digits;
+};
+
+struct TextLayout {
+    Font font;
+    Glyph glyph;
+    const uint8_t *badge;
+    InkBounds unit, label;
+    String suffix;
+    int16_t valueWidth, suffixWidth;
+    bool stacked;
+    int16_t offset() const { return glyph.bitmap ? iconColumnWidth + 1 : 0; }
+};
+
+static String suffix(const Row &row, bool featured)
+{
+    String text = row.unit;
+    if (featured && row.caption && row.iaqBand < 0)
+        text += String(" ") + row.caption;
+    return text;
+}
+
+static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Font &font, const Font &small, bool featured,
+                TextLayout &text)
+{
+    text.font = font;
+    text.glyph = glyphFor(row.icon);
+    text.badge = row.iaqBand >= 0 && row.iaqBand < 7 ? iaqFaces[row.iaqBand] : nullptr;
+    text.suffix = suffix(row, featured);
+    text.unit = inkBounds(small.data, text.suffix);
+    text.label = text.glyph.bitmap ? InkBounds{0, 0} : inkBounds(small.data, row.label);
+    display->setFont(small.data);
+    text.suffixWidth = textWidth(display, text.suffix);
+    display->setFont(font.data);
+    text.valueWidth = textWidth(display, row.value);
+    const int16_t available = cell.width - text.offset() - rightPadding;
+    text.stacked = text.valueWidth + (text.badge ? 16 : text.suffixWidth + (text.suffix.length() ? 1 : 0)) > available;
+    const int16_t height = cell.height - (text.label.height ? text.label.height + 1 : 0);
+    if (text.glyph.height > height || (text.badge && height < 14))
+        return false;
+    if (text.stacked)
+        return !text.badge && text.suffix.length() && text.valueWidth <= available && text.suffixWidth <= available &&
+               font.digits.height + text.unit.height <= height;
+    return font.digits.height + std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height) <=
+           height;
+}
+
+static void clippedLine(OLEDDisplay *display, const Cell &cell, int16_t y, const String &text)
+{
+    char line[128];
+    UIRenderer::truncateStringWithEmotes(display, text.c_str(), line, sizeof(line), cell.width - rightPadding);
+    display->drawString(cell.x, y - inkBounds(FONT_SMALL, line).top, line);
+}
+
+static void drawTextCell(OLEDDisplay *display, const Row &row, const Cell &cell, const Font &small, bool featured)
+{
+    display->setFont(small.data);
+    const String unit = suffix(row, featured);
+    if (cell.height >= 2 * small.digits.height + 2) {
+        clippedLine(display, cell, cell.y, String(row.label) + (unit.length() ? String(" ") + unit : String("")));
+        clippedLine(display, cell, cell.y + cell.height - inkBounds(small.data, row.value).height, row.value);
+    } else
+        clippedLine(display, cell, cell.y,
+                    String(row.label) + ": " + row.value + (unit.length() ? String(" ") + unit : String("")));
+}
+
+static void drawGlyph(OLEDDisplay *display, const Row &row, const Cell &cell, const Glyph &glyph)
+{
+    if (!glyph.bitmap)
+        return;
+    const int16_t x = cell.x + (iconColumnWidth - glyph.width) / 2;
+    const int16_t y = cell.y + (cell.height - glyph.height) / 2;
+    display->drawXbm(x, y, glyph.width, glyph.height, glyph.bitmap);
+    if (row.icon == Icon::WhiteLight) {
+        static const uint8_t whiteMark[] PROGMEM = {0x11, 0x11, 0x15, 0x15, 0x0a};
+        display->setColor(BLACK);
+        display->fillRect(x + 6, y + 6, 6, 6);
+        display->setColor(WHITE);
+        display->drawXbm(x + 7, y + 7, 5, 5, whiteMark);
+    }
+}
+
+static void drawCell(OLEDDisplay *display, const Row &row, const Cell &cell, const TextLayout &text, const Font &small)
+{
+    const int16_t labelHeight = text.label.height ? text.label.height + 1 : 0;
+    const int16_t gap = text.stacked && text.font.digits.height + text.unit.height + labelHeight < cell.height ? 1 : 0;
+    const int16_t descent = std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height);
+    const int16_t contentHeight = text.font.digits.height + (text.stacked ? text.unit.height + gap : descent);
+    const int16_t valueTop = cell.y + labelHeight + (cell.height - labelHeight - contentHeight) / 2;
+    if (labelHeight) {
+        display->setFont(small.data);
+        clippedLine(display, cell, cell.y, row.label);
+    }
+    drawGlyph(display, row, cell, text.glyph);
+    const int16_t valueX = cell.x + text.offset();
+    display->setFont(text.font.data);
+    display->drawString(valueX, valueTop - text.font.digits.top, row.value);
+    if (text.badge)
+        display->drawXbm(valueX + text.valueWidth + 2, cell.y + (cell.height - 14) / 2, 14, 14, text.badge);
+    display->setFont(small.data);
+    const int16_t unitY = text.stacked ? valueTop + text.font.digits.height + gap - text.unit.top
+                                       : valueTop + text.font.digits.height - small.digits.top - small.digits.height;
+    const int16_t unitX = text.stacked ? cell.x + cell.width - rightPadding - text.suffixWidth
+                                       : valueX + text.valueWidth + (text.suffix.length() ? 1 : 0);
+    display->drawString(unitX, unitY, text.suffix);
+}
+
+static int segmentHeight(float scale)
+{
+    return (int)(SEGMENT_WIDTH * scale) * 2 + (int)(SEGMENT_HEIGHT * scale) * 3 + 8;
+}
+
+static int segmentWidth(char c, float scale)
+{
+    const int h = SEGMENT_HEIGHT * scale, w = SEGMENT_WIDTH * scale;
+    return c == '.' ? h + 4 : c == '-' ? w + 6 : h * 2 + w + 6;
+}
+
+// Keep the prerequisite PR's scalable clock digits on panels large enough to benefit from them.
+static bool drawSegments(OLEDDisplay *display, const Row &row, const Cell &cell, const Font &small)
+{
+    for (size_t i = 0; i < row.value.length(); ++i)
+        if (!isDigit(row.value[i]) && row.value[i] != '.' && row.value[i] != '-')
+            return false;
+    for (float scale = 2.0f; scale >= 0.6f; scale -= 0.05f) {
+        int width = 0;
+        for (size_t i = 0; i < row.value.length(); ++i)
+            width += segmentWidth(row.value[i], scale);
+        const auto glyph = glyphFor(row.icon);
+        const int offset = glyph.bitmap ? iconColumnWidth + 1 : 0;
+        const bool badge = row.iaqBand >= 0 && row.iaqBand < 7;
+        if (width + offset + (badge ? 16 : 0) > cell.width - rightPadding ||
+            segmentHeight(scale) + 2 * FONT_HEIGHT_SMALL > cell.height)
+            continue;
+        display->setFont(small.data);
+        clippedLine(display, cell, cell.y, row.label);
+        const int16_t y = cell.y + FONT_HEIGHT_SMALL;
+        int16_t x = cell.x + offset;
+        for (size_t i = 0; i < row.value.length(); ++i) {
+            const char c = row.value[i];
+            if (c == '.')
+                display->fillRect(x, y + segmentHeight(scale) - (int)(SEGMENT_HEIGHT * scale), SEGMENT_HEIGHT * scale,
+                                  SEGMENT_HEIGHT * scale);
+            else if (c == '-')
+                display->fillRect(x + 2, y + (segmentHeight(scale) - (int)(SEGMENT_HEIGHT * scale)) / 2, SEGMENT_WIDTH * scale,
+                                  SEGMENT_HEIGHT * scale);
+            else
+                ClockRenderer::drawSegmentedDisplayCharacter(display, x, y, c - '0', scale);
+            x += segmentWidth(c, scale);
+        }
+        drawGlyph(display, row, cell, glyph);
+        if (badge)
+            display->drawXbm(x + 2, y + (segmentHeight(scale) - 14) / 2, 14, 14, iaqFaces[row.iaqBand]);
+        clippedLine(display, cell, cell.y + cell.height - inkBounds(small.data, suffix(row, true)).height, suffix(row, true));
+        return true;
+    }
+    return false;
+}
+
+static int16_t drawHeader(OLEDDisplay *display, int16_t x, int16_t y, const char *screenTitle, const char *sender,
+                          uint32_t ageSecs, bool local)
+{
+    const bool compact = isCompactPanel(display);
+    const bool oled = !compact && !isTFTColoringEnabled() && !BASEUI_EINK_LAYOUT && currentResolution == ScreenResolution::Low &&
+                      BASEUI_HEADER_LR_MARGIN == 0;
+    display->setFont(FONT_SMALL);
+    String title = local ? String("Local ") + screenTitle : String(sender ? sender : screenTitle);
+    if (!local) {
+        title += " - ";
+        title += ageSecs < 60     ? String(ageSecs) + "s"
+                 : ageSecs < 3600 ? String(ageSecs / 60) + "m"
+                                  : String(ageSecs / 3600) + "h";
+    }
+    const bool separate = compact || (!oled && textWidth(display, title) + 9 + 6 * FONT_HEIGHT_SMALL >
+                                                   display->getWidth() - 2 * BASEUI_HEADER_LR_MARGIN);
+    const int16_t sourceTop =
+        compact ? 0 : std::max<int16_t>(getTextPositions(display)[1], FONT_HEIGHT_SMALL + BASEUI_HEADER_MARGIN + 1);
+    drawCommonHeader(display, x, y, oled || separate ? "" : title.c_str(), oled, false, oled);
+    if (oled || separate) {
+        const int charge = powerStatus->getBatteryChargePercent();
+        const int16_t sourceX =
+            oled ? 16 + (charge == 101 ? 0 : textWidth(display, String(charge) + "%")) + config.display.heading_bold
+                 : BASEUI_BODY_LR_MARGIN;
+        const int16_t sourceY = separate ? sourceTop : 0;
+        if (oled) {
+            display->setColor(BLACK);
+            display->fillRect(x + sourceX - 2, y, display->getWidth() - sourceX + 2, sourceTop);
+            display->setColor(WHITE);
+        }
+        char clipped[64];
+        UIRenderer::truncateStringWithEmotes(display, title.c_str(), clipped, sizeof(clipped),
+                                             display->getWidth() - BASEUI_BODY_LR_MARGIN - sourceX - 9);
+        display->drawXbm(x + sourceX, y + sourceY + (FONT_HEIGHT_SMALL - 6) / 2, 7, 6, local ? house : antenna);
+        UIRenderer::drawStringWithEmotes(display, x + sourceX + 9, y + sourceY, clipped, FONT_HEIGHT_SMALL, 1, false);
+    }
+    return sourceTop + (separate ? FONT_HEIGHT_SMALL + 1 : 0) + BASEUI_BELOW_HEADER_MARGIN;
+}
+
+void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const char *sender, uint32_t ageSecs,
+          const std::vector<Row> &values, int selected, telemetryscreen::Source source, telemetryscreen::Pages &pages, bool local)
+{
+    display->clear();
+    display->setColor(WHITE);
+    display->setTextAlignment(TEXT_ALIGN_LEFT);
+#if GRAPHICS_TFT_COLORING_ENABLED
+    resetTFTColorRegions(display->getWidth(), display->getHeight());
+#endif
+    const int16_t top = drawHeader(display, x, y, title, sender, ageSecs, local);
+    const Font small{FONT_SMALL, inkBounds(FONT_SMALL, "0123456789")};
+    const Font medium{FONT_MEDIUM, inkBounds(FONT_MEDIUM, "0123456789")};
+    const Font large{FONT_LARGE, inkBounds(FONT_LARGE, "0123456789")};
+    if (values.empty()) {
+        static const char *const empty[] = {"No local reading", "No Telemetry", "No favorite reading"};
+        pages.reset();
+        display->setFont(small.data);
+        display->drawString(x + BASEUI_BODY_LR_MARGIN, y + top, empty[static_cast<uint8_t>(source)]);
+        drawCommonFooter(display, x, y);
+        return;
+    }
+    const int footer = !isCompactPanel(display) && service && isAPIConnected(service->api_state)
+                           ? connection_icon_height * (currentResolution == ScreenResolution::High ? 2 : 1)
+                           : 0;
+    const int bottom = ROUNDED_SCREEN ? BASEUI_HEADER_MARGIN + BASEUI_BELOW_HEADER_MARGIN : 0;
+    const int16_t height = display->getHeight() - top - std::max(footer, bottom);
+    if (height < small.digits.height || display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN < 20)
+        return;
+    Layout layout{{static_cast<int16_t>(x + BASEUI_BODY_LR_MARGIN), static_cast<int16_t>(y + top),
+                   static_cast<int16_t>(display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN - 3), height},
+                  static_cast<uint8_t>(isCompactPanel(display) ? 1 : 2),
+                  static_cast<uint8_t>(height >= 2 * (FONT_HEIGHT_SMALL + 6) ? 2 : 1)};
+    selected = std::max(0, std::min(selected, static_cast<int>(values.size()) - 1));
+    auto reading = [&](size_t position) -> const Row & {
+        return values[position == 0 ? selected : position <= static_cast<size_t>(selected) ? position - 1 : position];
+    };
+    display->setFont(small.data);
+    for (const auto &row : values)
+        if (textWidth(display, row.value) > layout.body.width / layout.columns - rightPadding)
+            layout.columns = 1;
+    const Font *grid = &medium;
+    TextLayout text;
+    for (size_t i = 1; i < values.size(); ++i)
+        if (!fit(display, reading(i), layout.cell(i, values.size()), medium, small, false, text)) {
+            grid = &small;
+            break;
+        }
+    const size_t count = layout.pageCount(values.size());
+    const size_t page = pages.current(count);
+    const size_t first = layout.first(page);
+    const size_t end = std::min(values.size(), first + (page ? layout.capacity() : layout.firstCapacity()));
+    for (size_t i = first; i < end; ++i) {
+        const auto cell = layout.cell(i, values.size());
+        const auto &row = reading(i);
+        if (i == 0 && currentResolution == ScreenResolution::High && drawSegments(display, row, cell, small))
+            continue;
+        if (fit(display, row, cell, i == 0 ? large : *grid, small, i == 0, text) ||
+            (i == 0 && (fit(display, row, cell, medium, small, true, text) || fit(display, row, cell, small, small, true, text))))
+            drawCell(display, row, cell, text, small);
+        else
+            drawTextCell(display, row, cell, small, i == 0);
+    }
+    if (count > 1) {
+        const int16_t thumb = std::max<size_t>(1, height / count);
+        display->drawVerticalLine(x + display->getWidth() - BASEUI_BODY_LR_MARGIN - 2, y + top + page * height / count, thumb);
+    }
+    drawCommonFooter(display, x, y, false);
+}
+
+} // namespace TelemetryRenderer
+} // namespace graphics
+#endif

@@ -17,6 +17,9 @@
 // Local refresh eligibility must follow the displayed source: Mesh without a remote reading needs the local
 // fallback, but refreshing a local alert must not replace a currently selected remote reading.
 //
+// Pages in TelemetryScreen.cpp must start at zero on entry or after a metric change, retain a full four-second
+// dwell even at late uptime, and handle clock rollover and changed reading counts without invalid indexes.
+//
 // Every Telemetry here is zeroed with memset, padding included, as ProtobufModule::handleReceived() zeroes its scratch
 // struct before decoding: the modules recognize an empty request by comparing the variant with init_zero.
 
@@ -26,6 +29,7 @@
 #include <unity.h>
 
 #include "FSCommon.h"
+#include "UptimeClock.h"
 #include "configuration.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
@@ -172,6 +176,7 @@ void setUp(void)
 
 void tearDown(void)
 {
+    Time::useRealClock();
     delete airQualityProbe;
     airQualityProbe = nullptr;
     powerProbe->clearStoredPacket();
@@ -384,10 +389,43 @@ void test_local_refresh_keeps_the_selected_remote_source()
     TEST_ASSERT_TRUE(readings.isShowingLocal(Source::Mesh));
 }
 
+void test_pages_start_at_zero_and_reset_immediately()
+{
+    Time::setTestMillis(8000);
+    telemetryscreen::Pages pages;
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+    Time::advanceTestMillis(3999);
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+    Time::advanceTestMillis(1);
+    TEST_ASSERT_EQUAL(1, pages.current(3));
+    pages.reset();
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+    Time::advanceTestMillis(3999);
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+}
+
+void test_pages_wrap_and_keep_modules_independent()
+{
+    Time::setTestMillis(UINT32_MAX - 1000);
+    telemetryscreen::Pages environment, airQuality;
+    TEST_ASSERT_EQUAL(0, environment.current(3));
+    Time::advanceTestMillis(4000);
+    TEST_ASSERT_EQUAL(1, environment.current(3));
+    TEST_ASSERT_EQUAL(0, airQuality.current(3));
+    Time::advanceTestMillis(4000);
+    TEST_ASSERT_EQUAL(2, environment.current(3));
+    TEST_ASSERT_EQUAL(1, airQuality.current(3));
+    TEST_ASSERT_EQUAL(0, environment.current(1));
+    TEST_ASSERT_EQUAL(0, environment.current(0));
+    TEST_ASSERT_EQUAL(0, environment.current(3));
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_pages_start_at_zero_and_reset_immediately);
+    RUN_TEST(test_pages_wrap_and_keep_modules_independent);
     RUN_TEST(test_local_refresh_keeps_the_selected_remote_source);
     RUN_TEST(test_new_favorite_reuses_cached_mesh_reading);
     RUN_TEST(test_removed_favorite_falls_back_to_cached_favorite);

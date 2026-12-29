@@ -107,6 +107,9 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     void refreshDisplayedMeasurement();
     void alertOnLocalIaq(const meshtastic_EnvironmentMetrics &m);
 
+#if HAS_SCREEN
+    telemetryscreen::Pages displayPages;
+#endif
     bool firstTime = 1;
     // IAQ banner state. Members rather than a function-local static so the cooldown is
     // reachable from a test and the band can gate escalation.

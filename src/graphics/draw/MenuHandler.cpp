@@ -1745,13 +1745,13 @@ void menuHandler::radarBearingsMenu()
 #if HAS_TELEMETRY_SCREEN
 namespace
 {
-// The telemetry screens share their menus: Source and Show Metric. Only one is open at a time,
+// The telemetry screens share their menus: Source and Large metric. Only one is open at a time,
 // so the option arrays are shared too.
 enum TelemetryMenuOption { TelemetryBack, TelemetrySource, TelemetryShowMetric };
 
 [[maybe_unused]] void telemetryMenuOptions(BannerOverlayOptions &options, const char *title)
 {
-    static const char *optionsArray[] = {"Back", "Source", "Show Metric"};
+    static const char *optionsArray[] = {"Back", "Source", "Large metric"};
     static int optionsEnumArray[] = {TelemetryBack, TelemetrySource, TelemetryShowMetric};
     options.message = title;
     options.optionsArrayPtr = optionsArray;
@@ -1791,7 +1791,7 @@ enum TelemetryMenuOption { TelemetryBack, TelemetrySource, TelemetryShowMetric }
         if (row.metric == current)
             options.InitialSelected = labels.size() - 1;
     }
-    options.message = "Show Metric";
+    options.message = "Large metric";
     options.optionsArrayPtr = labels.data();
     options.optionsEnumPtr = ids.data();
     options.optionsCount = labels.size();
