@@ -62,6 +62,12 @@ const meshtastic_MeshPacket *Readings::shown(Source source, uint32_t &atMs) cons
     return slot->packet;
 }
 
+bool Readings::isShowingLocal(Source source) const
+{
+    uint32_t atMs;
+    return source != Source::FavoriteNodesOnly && shown(source, atMs) == local.packet;
+}
+
 bool decode(const meshtastic_MeshPacket *packet, pb_size_t variantTag, meshtastic_Telemetry &telemetry)
 {
     return packet &&

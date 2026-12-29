@@ -46,6 +46,7 @@ class Readings
     void storeRemote(const meshtastic_MeshPacket &mp);
     // Mesh shows whichever arrived last, ours or another node's
     const meshtastic_MeshPacket *shown(Source source, uint32_t &atMs) const;
+    bool isShowingLocal(Source source) const;
 
   private:
     struct Slot {
