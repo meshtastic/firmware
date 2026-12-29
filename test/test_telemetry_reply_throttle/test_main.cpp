@@ -10,8 +10,8 @@
 //    which costs the airtime the limit is there to save.
 //  - Each kind of metrics has its own limit, so reading the battery does not hide the weather.
 //  - The limit counts answers, not requests: polling a node must not keep it silent for good.
-//  - A SENSOR always answers, since its readings are what it is there for. A ROUTER does not: it is the node the limit
-//    is meant to protect.
+//  - A SENSOR always answers, on any channel, since its readings are what it is there for. A ROUTER does not: it is the
+//    node the limit is meant to protect.
 //  - A node's own client is always answered and does not use up the mesh's turn: that answer never goes on air.
 //  - A failed sensor read sends no metrics, so it does not start the limit.
 //
@@ -30,6 +30,7 @@
 #include "airtime.h"
 #include "configuration.h"
 #include "detect/ScanI2C.h"
+#include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
 #include "mesh/Router.h"
 #include "mesh/mesh-pb-constants.h"
@@ -48,6 +49,7 @@ namespace
 constexpr NodeNum LOCAL_NODE = 0x11111111;
 constexpr NodeNum REQUESTER = 0x22222222;
 constexpr NodeNum OTHER_REQUESTER = 0x33333333;
+constexpr ChannelIndex PRIVATE_CHANNEL = 1;
 constexpr uint32_t LIMIT_MS = 3 * 60 * 1000;
 constexpr uint32_t CLOCK_BASE_MS = 10 * 60 * 1000;
 
@@ -65,7 +67,7 @@ template <typename Module> class Probe : public Module
   public:
     using Module::lastReplyMs;
 
-    Outcome ask(pb_size_t variant, NodeNum from = REQUESTER)
+    Outcome ask(pb_size_t variant, NodeNum from = REQUESTER, ChannelIndex channel = 0)
     {
         meshtastic_Telemetry request = meshtastic_Telemetry_init_zero;
         request.which_variant = variant;
@@ -74,6 +76,7 @@ template <typename Module> class Probe : public Module
         p.from = from;
         p.to = LOCAL_NODE;
         p.id = 0x0BADF00D;
+        p.channel = channel;
         p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
         p.decoded.portnum = meshtastic_PortNum_TELEMETRY_APP;
         p.decoded.want_response = true;
@@ -130,6 +133,19 @@ template <typename P> void assertLimited(P *probe, pb_size_t variant)
     ASSERT_OUTCOME(Outcome::Answered, probe->ask(variant));
 }
 
+void addPrivateChannel()
+{
+    meshtastic_Channel channel = meshtastic_Channel_init_zero;
+    channel.index = PRIVATE_CHANNEL;
+    channel.role = meshtastic_Channel_Role_SECONDARY;
+    channel.has_settings = true;
+    strcpy(channel.settings.name, "private");
+    channel.settings.psk.size = 32;
+    memset(channel.settings.psk.bytes, 0x5A, channel.settings.psk.size);
+    channels.setChannel(channel);
+    channels.onConfigChanged();
+}
+
 #if ARCH_PORTDUINO
 // Sensors are kept in per-module lists that outlive the module, so they are set up once for the whole suite. A
 // CommandSensor reads on its own thread: ask as the node's own client, which the limit does not touch, until it has.
@@ -164,6 +180,7 @@ void setUp(void)
     testNodeDB = new NodeDB();
     nodeDB = testNodeDB;
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    channels.initDefaults(); // drops the private channel a test may have added
     // Without these the modules skip the sensor scan that addCommandSensor() runs.
     moduleConfig.telemetry.environment_measurement_enabled = true;
     moduleConfig.telemetry.air_quality_enabled = true;
@@ -239,6 +256,20 @@ void test_sensor_role_always_answers()
     config.device.role = meshtastic_Config_DeviceConfig_Role_SENSOR;
     ASSERT_OUTCOME(Outcome::Answered, device->ask(DEVICE));
     ASSERT_OUTCOME(Outcome::Answered, device->ask(DEVICE));
+}
+
+// The exemption is for the role alone, so it must hold on a channel other than the default one too.
+void test_sensor_role_always_answers_on_a_private_channel()
+{
+    addPrivateChannel();
+    TEST_ASSERT_TRUE(channels.isDefaultChannel(0));
+    TEST_ASSERT_FALSE(channels.isDefaultChannel(PRIVATE_CHANNEL));
+    config.device.role = meshtastic_Config_DeviceConfig_Role_SENSOR;
+    for (pb_size_t variant : {DEVICE, STATS}) {
+        ASSERT_OUTCOME(Outcome::Answered, device->ask(variant, REQUESTER, PRIVATE_CHANNEL));
+        ASSERT_OUTCOME(Outcome::Answered, device->ask(variant, REQUESTER, PRIVATE_CHANNEL));
+        ASSERT_OUTCOME(Outcome::Answered, device->ask(variant, OTHER_REQUESTER, PRIVATE_CHANNEL));
+    }
 }
 
 void test_router_role_is_limited()
@@ -320,6 +351,7 @@ void setup()
     RUN_TEST(test_device_metrics_and_local_stats_have_separate_limits);
     RUN_TEST(test_ignored_requests_do_not_extend_the_limit);
     RUN_TEST(test_sensor_role_always_answers);
+    RUN_TEST(test_sensor_role_always_answers_on_a_private_channel);
     RUN_TEST(test_router_role_is_limited);
     RUN_TEST(test_own_client_is_always_answered);
     RUN_TEST(test_own_client_does_not_use_up_the_mesh_answer);
