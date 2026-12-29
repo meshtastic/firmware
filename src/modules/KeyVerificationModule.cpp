@@ -218,8 +218,8 @@ bool KeyVerificationModule::sendReveal()
     p->pki_encrypted = true;
     p->want_ack = true; // without it the initiator never reaches its final prompt
     p->priority = meshtastic_MeshPacket_Priority_HIGH;
-    service->sendToMesh(p, RX_SRC_LOCAL, true);
-    return true;
+    const ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, true);
+    return res == ERRNO_OK || res == ERRNO_SHOULD_RELEASE; // anything else was released unsent
 }
 
 bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)

@@ -51,6 +51,12 @@ class CaptureRouter : public Router
   public:
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
+        // As the real router does: a rejected packet is released here, SHOULD_RELEASE leaves it to the caller.
+        if (sendResult != ERRNO_OK) {
+            if (sendResult != ERRNO_SHOULD_RELEASE)
+                packetPool.release(p);
+            return sendResult;
+        }
         packets.push_back(*p);
         held.push_back(p);
         return ERRNO_OK;
@@ -63,6 +69,7 @@ class CaptureRouter : public Router
     }
     std::vector<meshtastic_MeshPacket> packets;
     std::vector<meshtastic_MeshPacket *> held;
+    ErrorCode sendResult = ERRNO_OK;
 };
 
 class CaptureService : public MockMeshService
@@ -650,6 +657,38 @@ void test_first_contact_failed_reveal_ends_the_session(void)
     TEST_ASSERT_FALSE(verified(NODE_A));
 }
 
+// Deliver the matching hash1 to the responder while its router answers every send with `result`.
+static void deliverHash1WithSendResult(ErrorCode result)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    const meshtastic_MeshPacket m3 = enterNumber(nonce, number);
+
+    switchTo(NODE_B, ownerB);
+    crypto->setPendingPublicKey(NODE_A, ownerA.public_key.bytes);
+    testRouter->sendResult = result;
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+}
+
+// A salt the router refused was released unsent, so it ends the session like a failed allocation.
+// Regression guarded: sendReveal() dropping sendToMesh()'s result.
+void test_first_contact_rejected_reveal_ends_the_session(void)
+{
+    deliverHash1WithSendResult(ERRNO_DISABLED);
+    TEST_ASSERT_EQUAL_MESSAGE(0, finalPrompts(), "no final prompt when the router refused the salt");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, moduleB->getCurrentRemoteNode(), "the session must end");
+}
+
+// ERRNO_SHOULD_RELEASE means accepted (MeshService.h), so the session goes on.
+// Regression guarded: accepting only ERRNO_OK.
+void test_first_contact_should_release_counts_as_sent(void)
+{
+    deliverHash1WithSendResult(ERRNO_SHOULD_RELEASE);
+    TEST_ASSERT_EQUAL_MESSAGE(1, finalPrompts(), "an accepted send must reach the final prompt");
+    TEST_ASSERT_EQUAL_UINT32(NODE_A, moduleB->getCurrentRemoteNode());
+}
+
 // The initiator refuses a salt that does not match the commitment from the reply.
 void test_first_contact_mismatched_salt_is_refused(void)
 {
@@ -717,6 +756,8 @@ void setup()
     RUN_TEST(test_first_contact_wrong_number_ends_the_session);
     RUN_TEST(test_first_contact_mismatched_salt_is_refused);
     RUN_TEST(test_first_contact_failed_reveal_ends_the_session);
+    RUN_TEST(test_first_contact_rejected_reveal_ends_the_session);
+    RUN_TEST(test_first_contact_should_release_counts_as_sent);
     RUN_TEST(test_first_contact_cannot_be_confirmed_before_the_reveal);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());

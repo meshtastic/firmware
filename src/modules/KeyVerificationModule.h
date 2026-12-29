@@ -88,7 +88,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
      */
     bool sendMetrics();
     virtual meshtastic_MeshPacket *allocReply() override;
-    virtual bool sendReveal(); // step 5; false if no packet could be allocated. Virtual so tests can fail it
+    virtual bool sendReveal(); // step 5; false if it was not sent. Virtual so tests can fail it
 
   private:
     uint64_t currentNonce = 0;
