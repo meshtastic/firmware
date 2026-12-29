@@ -497,8 +497,8 @@ int32_t NextHopRouter::doRetransmissions()
     for (auto it = pending.begin(), nextIt = it; it != pending.end(); it = nextIt) {
         ++nextIt; // we use this odd pattern because we might be deleting it...
 
-        // Every send below can loop an ACK/NAK back inline and erase this record, so keep a copy of
-        // the key and stop trusting `p` afterwards. See the commit message for the reentrancy path.
+        // sendAckNak() and Router::send() aborts loop a NAK back through deliverLocal() inline and erase this
+        // record (only this one, so nextIt survives): keep the key and stop trusting `p` after any send.
         const GlobalPacketId key = it->first;
         auto &p = it->second;
 

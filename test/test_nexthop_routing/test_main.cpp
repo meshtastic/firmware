@@ -1556,7 +1556,7 @@ void test_retransmission_survives_loopback_erasing_its_own_record(void)
 }
 
 // Retry branch: with no PKI key the resend fails to encode, and the abort NAK loops back and erases the
-// record mid-pass. Requeueing through the stale reference crashes here even without ASAN.
+// record mid-pass. Requeueing through the stale reference is a use-after-free that ASAN catches.
 void test_retry_send_survives_abort_nak_erasing_its_own_record(void)
 {
     LoopbackRoutingModule loopback;
