@@ -1,4 +1,4 @@
-// The KeyVerificationModule three-message handshake, both roles in one process.
+// The KeyVerificationModule handshake, both roles in one process.
 //
 // Under test: sendInitialRequest(), allocReply(), handleReceivedProtobuf(), the admin
 // PROVIDE_SECURITY_NUMBER/DO_VERIFY path and updateState() in src/modules/KeyVerificationModule.cpp.
@@ -26,6 +26,7 @@
 #include "mesh/Router.h"
 #include "modules/KeyVerificationModule.h"
 #include "support/MockMeshService.h"
+#include <SHA256.h>
 
 namespace
 {
@@ -90,6 +91,7 @@ NodeDB *testNodeDB;
 TestKeyVerification *moduleA;
 TestKeyVerification *moduleB;
 meshtastic_User ownerA, ownerB;
+meshtastic_KeyVerification lastReply; // NODE_B's answer in the latest exchangeToNumberPicker()
 
 void switchTo(NodeNum node, const meshtastic_User &own)
 {
@@ -148,6 +150,7 @@ uint64_t exchangeToNumberPicker(uint32_t &securityNumber)
     switchTo(NODE_A, ownerA);
     serviceMock->notes.clear();
     meshtastic_KeyVerification kv2 = decode(m2);
+    lastReply = kv2;
     TEST_ASSERT_TRUE(moduleA->handleReceivedProtobuf(m2, &kv2));
 
     uint64_t nonce = 0;
@@ -480,6 +483,183 @@ void test_handshake_screen_confirmation_ends_the_session(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, moduleB->getCurrentRemoteNode(), "the confirmed session was left open");
 }
 
+// First contact: neither node holds the other's key. allocReply() then sends a 16-byte salted commitment in
+// the hash2 field, handleReceivedProtobuf() sends the salt once the initiator's hash1 matches, and the
+// initiator shows its final prompt once the salt matches the commitment. The steps are in
+// KeyVerificationModule.h.
+//
+// Why: both users must reach the final prompt only after each node has confirmed the same number, in this order.
+//
+// Regressions guarded: the plain hash2 form in a first-contact reply; the salt sent without a matching hash1;
+// the initiator prompting without a matching salt; a session that continues after a mismatch.
+//
+// crypto holds one pending key and both roles share it here, so a test hands it over when it switches role.
+uint64_t firstContactToNumberPicker(uint32_t &securityNumber)
+{
+    testNodeDB->getMeshNode(NODE_A)->public_key.size = 0;
+    testNodeDB->getMeshNode(NODE_B)->public_key.size = 0;
+    return exchangeToNumberPicker(securityNumber);
+}
+
+// The initiator's user enters `number`; returns the hash1 packet that goes to NODE_B.
+meshtastic_MeshPacket enterNumber(uint64_t nonce, uint32_t number)
+{
+    switchTo(NODE_A, ownerA);
+    testRouter->packets.clear();
+    serviceMock->notes.clear();
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_PROVIDE_SECURITY_NUMBER, nonce, number);
+    TEST_ASSERT_EQUAL(1, testRouter->packets.size());
+    meshtastic_MeshPacket m3 = testRouter->packets.back();
+    testRouter->packets.clear();
+    m3.from = NODE_A;
+    m3.to = NODE_B;
+    TEST_ASSERT_TRUE(m3.pki_encrypted);
+    return m3;
+}
+
+size_t finalPrompts()
+{
+    size_t n = 0;
+    for (const auto &note : serviceMock->notes)
+        n += note.which_payload_variant == meshtastic_ClientNotification_key_verification_final_tag;
+    return n;
+}
+
+// hash1 as both nodes compute it for a given number.
+void hash1For(uint32_t number, uint64_t nonce, uint8_t *out)
+{
+    const NodeNum a = NODE_A, b = NODE_B;
+    SHA256 h;
+    h.update(&number, sizeof(number));
+    h.update(&nonce, sizeof(nonce));
+    h.update(&a, sizeof(a));
+    h.update(&b, sizeof(b));
+    h.update(ownerA.public_key.bytes, 32);
+    h.update(ownerB.public_key.bytes, 32);
+    h.finalize(out, 32);
+}
+
+void test_first_contact_reply_uses_the_salted_form(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    TEST_ASSERT_EQUAL_MESSAGE(16, lastReply.hash2.size, "a first-contact reply carries the 16-byte form");
+
+    // None of the unsalted forms.
+    uint8_t h1[32], h2[32];
+    hash1For(number, nonce, h1);
+    SHA256 h;
+    h.update(&nonce, sizeof(nonce));
+    h.update(h1, 32);
+    h.finalize(h2, 32);
+    TEST_ASSERT_TRUE(memcmp(h2, lastReply.hash2.bytes, 16) != 0);
+    TEST_ASSERT_TRUE(memcmp(h1, lastReply.hash2.bytes, 16) != 0);
+    const uint8_t noSalt[16] = {0};
+    h.reset();
+    h.update(&nonce, sizeof(nonce));
+    h.update(noSalt, 16);
+    h.update(h1, 32);
+    h.finalize(h2, 32);
+    TEST_ASSERT_TRUE_MESSAGE(memcmp(h2, lastReply.hash2.bytes, 16) != 0, "the commitment must be salted");
+}
+
+// Released firmware understands only hash2, so a node whose key is already held must still get it.
+void test_known_peer_still_gets_hash2(void)
+{
+    uint32_t number = 0;
+    exchangeToNumberPicker(number);
+    TEST_ASSERT_EQUAL(32, lastReply.hash2.size);
+}
+
+void test_first_contact_right_number_marks_both_sides_verified(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    const meshtastic_MeshPacket m3 = enterNumber(nonce, number);
+    TEST_ASSERT_EQUAL_MESSAGE(0, finalPrompts(), "the initiator must not prompt before the reveal");
+
+    switchTo(NODE_B, ownerB);
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+    TEST_ASSERT_EQUAL_MESSAGE(1, finalPrompts(), "the responder prompts once hash1 matches");
+    TEST_ASSERT_EQUAL_MESSAGE(1, testRouter->packets.size(), "the responder must reveal its salt");
+    meshtastic_MeshPacket m4 = testRouter->packets.back();
+    TEST_ASSERT_TRUE_MESSAGE(m4.pki_encrypted, "the salt is sent over PKI");
+    TEST_ASSERT_EQUAL(NODE_A, m4.to);
+    m4.from = NODE_B;
+
+    switchTo(NODE_A, ownerA);
+    meshtastic_KeyVerification kv4 = decode(m4);
+    TEST_ASSERT_TRUE(moduleA->handleReceivedProtobuf(m4, &kv4));
+    TEST_ASSERT_EQUAL_MESSAGE(2, finalPrompts(), "the initiator prompts once the commitment opens");
+    const auto &toB = serviceMock->notes[0].payload_variant.key_verification_final;
+    const auto &toA = serviceMock->notes[1].payload_variant.key_verification_final;
+    TEST_ASSERT_EQUAL_STRING(toB.verification_characters, toA.verification_characters);
+
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_TRUE(verified(NODE_B));
+    TEST_ASSERT_EQUAL_MEMORY(ownerB.public_key.bytes, testNodeDB->getMeshNode(NODE_B)->public_key.bytes, 32);
+
+    switchTo(NODE_B, ownerB);
+    crypto->setPendingPublicKey(NODE_A, ownerA.public_key.bytes);
+    admin(moduleB, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_TRUE(verified(NODE_A));
+    TEST_ASSERT_EQUAL_MEMORY(ownerA.public_key.bytes, testNodeDB->getMeshNode(NODE_A)->public_key.bytes, 32);
+}
+
+// A mismatch ends the session: nothing later in it is answered or confirmed.
+void test_first_contact_wrong_number_ends_the_session(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    const meshtastic_MeshPacket m3 = enterNumber(nonce, number == 1 ? 2 : number - 1);
+
+    switchTo(NODE_B, ownerB);
+    meshtastic_KeyVerification kv3 = decode(m3);
+    moduleB->handleReceivedProtobuf(m3, &kv3);
+    TEST_ASSERT_EQUAL_MESSAGE(0, testRouter->packets.size(), "no salt for a hash1 that does not match");
+
+    hash1For(number, nonce, kv3.hash1.bytes); // the matching hash1, after the session ended
+    moduleB->handleReceivedProtobuf(m3, &kv3);
+    TEST_ASSERT_EQUAL_MESSAGE(0, finalPrompts(), "the ended session must not continue");
+    TEST_ASSERT_EQUAL(0, testRouter->packets.size());
+    crypto->setPendingPublicKey(NODE_A, ownerA.public_key.bytes);
+    admin(moduleB, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE(verified(NODE_A));
+}
+
+// The initiator refuses a salt that does not match the commitment from the reply.
+void test_first_contact_mismatched_salt_is_refused(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    enterNumber(nonce, number);
+
+    meshtastic_MeshPacket m4 = meshtastic_MeshPacket_init_zero;
+    m4.from = NODE_B;
+    m4.to = NODE_A;
+    m4.pki_encrypted = true;
+    meshtastic_KeyVerification kv4 = meshtastic_KeyVerification_init_zero;
+    kv4.nonce = nonce;
+    kv4.hash2.size = 16;
+    memset(kv4.hash2.bytes, 0x5a, 16);
+    moduleA->handleReceivedProtobuf(m4, &kv4);
+    TEST_ASSERT_EQUAL_MESSAGE(0, finalPrompts(), "no final prompt for a mismatched salt");
+    crypto->setPendingPublicKey(NODE_B, ownerB.public_key.bytes);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE(verified(NODE_B));
+}
+
+// While the initiator still waits for the reveal, a client's DO_VERIFY has nothing to confirm.
+void test_first_contact_cannot_be_confirmed_before_the_reveal(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    enterNumber(nonce, number);
+    admin(moduleA, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE(verified(NODE_B));
+}
+
 void test_handshake_timeout_returns_to_idle(void)
 {
     Time::setTestMillis(100000); // sessionStartedMs and the timeout check both read this clock
@@ -509,6 +689,12 @@ void setup()
     RUN_TEST(test_handshake_confirmation_does_not_fill_a_row_that_lost_its_key);
     RUN_TEST(test_handshake_does_not_verify_over_a_warm_row_with_another_key);
     RUN_TEST(test_handshake_screen_confirmation_ends_the_session);
+    RUN_TEST(test_first_contact_reply_uses_the_salted_form);
+    RUN_TEST(test_known_peer_still_gets_hash2);
+    RUN_TEST(test_first_contact_right_number_marks_both_sides_verified);
+    RUN_TEST(test_first_contact_wrong_number_ends_the_session);
+    RUN_TEST(test_first_contact_mismatched_salt_is_refused);
+    RUN_TEST(test_first_contact_cannot_be_confirmed_before_the_reveal);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());
 }

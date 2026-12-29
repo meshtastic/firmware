@@ -93,9 +93,13 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
         return false; // if we're idle, the only acceptable message is an init, which should be handled by allocReply()
     }
 
-    if (currentState == KEY_VERIFICATION_SENDER_HAS_INITIATED && r->nonce == currentNonce && r->hash2.size == 32 &&
-        r->hash1.size == 32) {
-        memcpy(hash2, r->hash2.bytes, 32);
+    if (currentState == KEY_VERIFICATION_SENDER_HAS_INITIATED && r->nonce == currentNonce &&
+        (r->hash2.size == 32 || r->hash2.size == COMMITMENT_SIZE) && r->hash1.size == 32) {
+        hasCommitment = r->hash2.size == COMMITMENT_SIZE;
+        if (hasCommitment)
+            memcpy(commitment, r->hash2.bytes, COMMITMENT_SIZE);
+        else
+            memcpy(hash2, r->hash2.bytes, 32);
         // The response carries the responder's public key in hash1. If we don't already hold it, stash it
         // as a pending key so the Router can PKI-encrypt our follow-on packet (committed to NodeDB on accept).
         auto *responderNode = nodeDB->getMeshNode(currentRemoteNode);
@@ -160,10 +164,57 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
 
             currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
             currentState = KEY_VERIFICATION_RECEIVER_AWAITING_USER;
+            if (hasCommitment)
+                sendReveal();
             return true;
         }
+        // A mismatch ends the session; trying again starts a new one.
+        LOG_WARN("Hash1 did not match, ending key verification");
+        resetToIdle();
+        return true;
+
+    } else if (currentState == KEY_VERIFICATION_SENDER_AWAITING_REVEAL && mp.pki_encrypted && r->hash2.size == COMMITMENT_SIZE &&
+               r->nonce == currentNonce) {
+        uint8_t opened[COMMITMENT_SIZE];
+        computeCommitment(r->hash2.bytes, opened);
+        if (memcmp(opened, commitment, COMMITMENT_SIZE) != 0) {
+            LOG_WARN("Commitment did not match, ending key verification");
+            resetToIdle();
+            return true;
+        }
+        currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
+        currentState = KEY_VERIFICATION_SENDER_AWAITING_USER;
+        promptInitiatorFinal();
+        return true;
     }
     return false;
+}
+
+void KeyVerificationModule::computeCommitment(const uint8_t *saltBytes, uint8_t *out)
+{
+    SHA256 hash;
+    hash.reset();
+    hash.update(&currentNonce, sizeof(currentNonce));
+    hash.update(saltBytes, COMMITMENT_SIZE);
+    hash.update(hash1, 32);
+    hash.finalize(out, COMMITMENT_SIZE);
+}
+
+void KeyVerificationModule::sendReveal()
+{
+    meshtastic_KeyVerification reveal = meshtastic_KeyVerification_init_zero;
+    reveal.nonce = currentNonce;
+    reveal.hash2.size = COMMITMENT_SIZE;
+    memcpy(reveal.hash2.bytes, salt, COMMITMENT_SIZE);
+    meshtastic_MeshPacket *p = allocDataProtobuf(reveal);
+    if (!p)
+        return;
+    p->to = currentRemoteNode;
+    p->channel = 0;
+    p->pki_encrypted = true;
+    p->want_ack = true; // without it the initiator never reaches its final prompt
+    p->priority = meshtastic_MeshPacket_Priority_HIGH;
+    service->sendToMesh(p, RX_SRC_LOCAL, true);
 }
 
 bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)
@@ -248,7 +299,7 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
     auto req = *currentRequest;
     const auto &p = req.decoded;
     meshtastic_KeyVerification scratch;
-    meshtastic_KeyVerification response;
+    meshtastic_KeyVerification response = meshtastic_KeyVerification_init_zero;
     meshtastic_MeshPacket *responsePacket = nullptr;
     pb_decode_from_bytes(p.payload.bytes, p.payload.size, &meshtastic_KeyVerification_msg, &scratch);
 
@@ -265,6 +316,8 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
         concurrency::LockGuard g(cryptLock);
         if (!HardwareRNG::fill((uint8_t *)&securityEntropy, sizeof(securityEntropy)))
             CryptRNG.rand((uint8_t *)&securityEntropy, sizeof(securityEntropy));
+        if (!HardwareRNG::fill(salt, sizeof(salt)))
+            CryptRNG.rand(salt, sizeof(salt));
     }
     currentSecurityNumber = (securityEntropy % 999999) + 1;
 
@@ -306,8 +359,16 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
     // Carry our public key in hash1 of the response so the requester can bootstrap our key as well.
     response.hash1.size = 32;
     memcpy(response.hash1.bytes, owner.public_key.bytes, 32);
-    response.hash2.size = 32;
-    memcpy(response.hash2.bytes, hash2, 32);
+    // A reply to a held key carries hash2. A bootstrap reply always carries the salted form, confirmed in step 5
+    // of the handshake described in the header.
+    hasCommitment = !senderKeyInNodeDB;
+    if (hasCommitment) {
+        response.hash2.size = COMMITMENT_SIZE;
+        computeCommitment(salt, response.hash2.bytes);
+    } else {
+        response.hash2.size = 32;
+        memcpy(response.hash2.bytes, hash2, 32);
+    }
 
     responsePacket = allocDataProtobuf(response);
     if (!responsePacket) {
@@ -342,6 +403,8 @@ meshtastic_MeshPacket *KeyVerificationModule::allocReply()
 
 void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
 {
+    if (currentState != KEY_VERIFICATION_SENDER_AWAITING_NUMBER)
+        return; // the on-screen picker can outlive the step that opened it
     SHA256 hash;
     NodeNum ourNodeNum = nodeDB->getNodeNum();
     uint8_t scratch_hash[32] = {0};
@@ -375,7 +438,8 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
     hash.update(hash1, 32);
     hash.finalize(scratch_hash, 32);
 
-    if (memcmp(scratch_hash, hash2, 32) != 0) {
+    // A commitment is checked later, when the peer's salt arrives.
+    if (!hasCommitment && memcmp(scratch_hash, hash2, 32) != 0) {
         LOG_WARN("Hash2 did not match");
         return; // should probably throw an error of some sort
     }
@@ -394,8 +458,20 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
     p->pki_encrypted = true;
     p->decoded.want_response = true;
     p->priority = meshtastic_MeshPacket_Priority_HIGH;
+    if (hasCommitment) {
+        p->want_ack = true;
+        currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
+        currentState = KEY_VERIFICATION_SENDER_AWAITING_REVEAL;
+        service->sendToMesh(p, RX_SRC_LOCAL, true);
+        return;
+    }
     service->sendToMesh(p, RX_SRC_LOCAL, true);
     currentState = KEY_VERIFICATION_SENDER_AWAITING_USER;
+    promptInitiatorFinal();
+}
+
+void KeyVerificationModule::promptInitiatorFinal()
+{
     // The menu builds its own copy; a node driven from a client has only this notification to show it.
     memset(message, 0, sizeof(message));
     snprintf(message, sizeof(message), "Verification: \n");
@@ -417,8 +493,6 @@ void KeyVerificationModule::processSecurityNumber(uint32_t incomingNumber)
         service->sendClientNotification(cn);
     }
     LOG_INFO("%s", message);
-
-    return;
 }
 
 void KeyVerificationModule::updateState(bool resetTimer)
@@ -442,6 +516,9 @@ void KeyVerificationModule::resetToIdle()
     memset(hash2, 0, 32);
     memset(comparedKey, 0, 32);
     hasComparedKey = false;
+    memset(salt, 0, sizeof(salt));
+    memset(commitment, 0, sizeof(commitment));
+    hasCommitment = false;
     memset(message, 0, sizeof(message)); // so a later session never shows this one's code
     if (sessionFromRemote)
         lastRemoteSessionMs = Time::skipZero(Time::getMillis()); // start the cooldown when the session ends, not when it opened
