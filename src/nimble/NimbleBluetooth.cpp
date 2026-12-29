@@ -37,6 +37,12 @@ constexpr uint16_t kPreferredBleMtu = 517;
 constexpr uint16_t kPreferredBleTxOctets = 251;
 constexpr uint16_t kPreferredBleTxTimeUs = (kPreferredBleTxOctets + 14) * 8;
 constexpr int32_t kBleAdvertisingRetryMs = 2000;
+std::atomic<int> lastBleAuthenticationStatus{0};
+std::atomic<int> lastBleDisconnectReason{0};
+std::atomic<bool> bleLinkEncrypted{false};
+std::atomic<bool> bleLinkAuthenticated{false};
+std::atomic<uint32_t> idleAdvertisingRecoveries{0};
+std::atomic<uint32_t> advertisingStartFailures{0};
 
 void logBleSecuritySettings(const char *phase)
 {
@@ -52,6 +58,7 @@ int logBleGapEvent(ble_gap_event *event, void *)
             LOG_WARN("BLE GAP connection failed: status=%d (0x%x)", event->connect.status, event->connect.status);
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        lastBleDisconnectReason = event->disconnect.reason;
         LOG_INFO("BLE GAP disconnect: handle=%u reason=%d (0x%x)", event->disconnect.conn.conn_handle, event->disconnect.reason,
                  event->disconnect.reason);
         break;
@@ -257,19 +264,23 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
   protected:
     virtual int32_t runOnce() override
     {
-        // Service a deferred advertising restart from onDisconnect, gated on ble_hs_synced() so we
-        // never re-enter the GAP API while the host is still mid-reset.
-        if (pendingStartAdvertising) {
-            if (!nimbleBluetooth || nimbleBluetooth->isDeInit || !bleServer || bleServer->getConnectedCount() > 0) {
-                pendingStartAdvertising = false; // teardown or a new physical connection beat the retry
-            } else if (!ble_hs_synced()) {
+        const bool monitorAdvertising =
+            config.bluetooth.enabled && nimbleBluetooth && !nimbleBluetooth->isDeInit && !bleDraining && bleServer;
+        if (monitorAdvertising && bleServer->getConnectedCount() == 0) {
+            if (!ble_hs_synced()) {
                 return 200; // host still re-syncing after a reset; retry shortly
-            } else if (!nimbleBluetooth->startAdvertising()) {
-                return kBleAdvertisingRetryMs;
-            } else {
-                pendingStartAdvertising = false;
+            }
+            if (!ble_gap_adv_active()) {
+                if (!pendingStartAdvertising) {
+                    idleAdvertisingRecoveries++;
+                    LOG_WARN("BLE advertising stopped while idle; restarting");
+                }
+                pendingStartAdvertising = true;
+                if (!nimbleBluetooth->startAdvertising())
+                    return kBleAdvertisingRetryMs;
             }
         }
+        pendingStartAdvertising = false;
 
         while (runOnceHasWorkToDo()) {
             /*
@@ -295,8 +306,8 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
             runOnceHandleToPhoneQueue(); // push data from getFromRadio to onRead
         }
 
-        // the run is triggered via NimbleBluetoothToRadioCallback and NimbleBluetoothFromRadioCallback
-        return INT32_MAX;
+        // An advertising stop need not produce a disconnect callback to wake this worker.
+        return monitorAdvertising ? kBleAdvertisingRetryMs : INT32_MAX;
     }
 
     virtual void onConfigStart() override
@@ -742,6 +753,8 @@ class NimbleBluetoothSecurityCallback : public BLESecurityCallbacks
     }
     void onAuthenticationComplete(ble_gap_conn_desc *desc) override
     {
+        bleLinkEncrypted = desc && desc->sec_state.encrypted;
+        bleLinkAuthenticated = desc && desc->sec_state.authenticated;
         if (desc == nullptr || !desc->sec_state.encrypted) {
             LOG_WARN("BLE encryption change without encrypted link; ignoring");
             return;
@@ -758,8 +771,11 @@ class NimbleBluetoothSecurityCallback : public BLESecurityCallbacks
 
     void onAuthenticationComplete(ble_gap_conn_desc *desc, int status) override
     {
+        lastBleAuthenticationStatus = status;
         const uint16_t handle = desc ? desc->conn_handle : BLE_HS_CONN_HANDLE_NONE;
         if (status != 0) {
+            bleLinkEncrypted = false;
+            bleLinkAuthenticated = false;
             const char *origin = "host";
             const char *reason = BLEUtils::returnCodeToString(status);
             if (status >= BLE_HS_ERR_SM_PEER_BASE && status < BLE_HS_ERR_HW_BASE) {
@@ -810,6 +826,8 @@ static void resetBleSessionState()
     memset(lastToRadio, 0, sizeof(lastToRadio));
 
     nimbleBluetoothConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bleLinkEncrypted = false;
+    bleLinkAuthenticated = false;
 }
 
 class NimbleBluetoothServerCallback : public BLEServerCallbacks
@@ -822,6 +840,8 @@ class NimbleBluetoothServerCallback : public BLEServerCallbacks
 
     void onConnect(BLEServer *pServer, struct ble_gap_conn_desc *desc)
     {
+        bleLinkEncrypted = false;
+        bleLinkAuthenticated = false;
         BLEAddress peer_addr(desc->peer_id_addr);
         LOG_INFO("BLE incoming connection %s", peer_addr.toString().c_str());
 
@@ -900,6 +920,7 @@ bool NimbleBluetooth::startAdvertising()
     pAdvertising->setMaxPreferred(0x12);
 
     if (!pAdvertising->start(0)) {
+        advertisingStartFailures++;
         LOG_ERROR("BLE advertising start failed");
         return false;
     } else {
@@ -1069,8 +1090,9 @@ void NimbleBluetooth::setup()
     setupService();
     if (!startAdvertising()) {
         pendingStartAdvertising = true;
-        bluetoothPhoneAPI->setIntervalFromNow(kBleAdvertisingRetryMs);
     }
+    // Re-arm the monitor when setup reuses a PhoneAPI left idle by deinit().
+    bluetoothPhoneAPI->setIntervalFromNow(kBleAdvertisingRetryMs);
 }
 
 void NimbleBluetooth::setupService()
@@ -1145,15 +1167,22 @@ void NimbleBluetooth::setupService()
 /// Given a level between 0-100, update the BLE attribute
 void updateBatteryLevel(uint8_t level)
 {
-    if (!config.bluetooth.enabled || !BatteryCharacteristic)
-        return;
-
     static uint32_t lastBleStatusMs = 0;
     if (Throttle::hasElapsed(lastBleStatusMs, 30000)) {
         lastBleStatusMs = Time::getMillis();
-        LOG_INFO("BLE status: synced=%u advertising=%u connected=%u cpu_mhz=%u heap=%u", ble_hs_synced(), ble_gap_adv_active(),
-                 bleServer ? bleServer->getConnectedCount() : 0, getCpuFrequencyMhz(), ESP.getFreeHeap());
+        const bool active = nimbleBluetooth && !nimbleBluetooth->isDeInit && !bleDraining && bleServer;
+        const bool synced = active && ble_hs_synced();
+        LOG_INFO("BLE status: enabled=%u active=%u synced=%u advertising=%u connected=%u enc=%u secure=%u retry=%u "
+                 "auth=%d reason=%d recover=%u fail=%u heap=%u",
+                 config.bluetooth.enabled, active, synced, synced && ble_gap_adv_active(),
+                 active ? bleServer->getConnectedCount() : 0, active && bleLinkEncrypted.load(),
+                 active && bleLinkAuthenticated.load(), pendingStartAdvertising.load(), lastBleAuthenticationStatus.load(),
+                 lastBleDisconnectReason.load(), idleAdvertisingRecoveries.load(), advertisingStartFailures.load(),
+                 ESP.getFreeHeap());
     }
+
+    if (!config.bluetooth.enabled || !BatteryCharacteristic)
+        return;
 
     if (level > 100) // 0x2A19 must stay within the BAS 0-100 range
         level = 100;
