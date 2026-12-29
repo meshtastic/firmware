@@ -682,6 +682,25 @@ template <typename T> bool LR11x0Interface<T>::resumeRunningReceive()
     return true;
 }
 
+template <typename T> bool LR11x0Interface<T>::restartReceiveFromTask()
+{
+    if (!rxArmedContinuous || chipSetupIncomplete)
+        return false;
+    // RX's interrupt stays attached, and startReceive() clears the flags
+    int16_t err = lora.standby();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setPreambleLength(preambleLength);
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            lora.startReceive(RADIOLIB_LR11X0_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS, RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+    if (err != RADIOLIB_ERR_NONE) {
+        rxArmedContinuous = false; // may be in standby: nothing to resume
+        return false;
+    }
+    activeReceiveStart = 0; // whatever it timed ended with the restart
+    return true;
+}
+
 #ifdef MESHTASTIC_RX_READOUT_TASK
 template <typename T> bool INTERRUPT_ATTR LR11x0Interface<T>::rearmReceiveFromIsr()
 {
@@ -729,6 +748,10 @@ template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
         LOG_WARN("LR11x0 RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
     if (state != REARM_ARMED)
         return false;
+    if (rxRestartPending) { // asked for by a frame that ended before this thread got here
+        rxRestartPending = false;
+        return false;
+    }
     RadioLibInterface::startReceive();
     rxArmedContinuous = true; // the task armed a continuous RX
     enableInterrupt(isrRxLevel0);

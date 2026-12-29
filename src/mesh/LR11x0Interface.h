@@ -139,6 +139,12 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     bool resyncRxBuffer() override;
     uint32_t lastRxResyncMs = 0; // 0: never
 
+    /** The RX buffer pointer cannot be trusted after such a frame (Lora-net/SWDR001#9); restarting RX, about 1 ms, puts it
+     *  right. The flag can also be left over from an earlier damaged header, when the restart was not needed. */
+    bool rxBufferCanSlip() override { return true; }
+    bool rxDoneWithHeaderError() override { return lora.getIrqFlags() & RADIOLIB_LR11X0_IRQ_HEADER_ERR; }
+    bool restartReceiveFromTask() override;
+
     /// The TCXO Vref that init() settled on, so reinitChip() can begin() with the same oscillator setup
     float resolvedTcxoVoltage = 0;
 };

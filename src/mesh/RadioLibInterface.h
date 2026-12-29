@@ -565,13 +565,29 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     virtual void discardUnreadRxFrame() {}
 
     /** Reset a chip whose RX buffer pointer may have slipped, so the next frame is read from where the chip wrote it.
-     *  Asked by rearmReceive() after a frame shorter than a header or one addressed to node 0. True when the chip was
+     *  Asked by rearmReceive() after two frames in a row addressed to node 0. True when the chip was
      *  reset, which the re-arm then follows with a full startReceive() - unless the driver set rxOffline because the
      *  reset left setup undone, for periodicRadioMaintenance() to retry. A chip without the fault answers false. */
     virtual bool resyncRxBuffer() { return false; }
 
     /// Set by handleReceiveInterrupt() for a frame that suggests a slipped RX buffer; rearmReceive() acts on it
     bool rxBufferSuspect = false;
+
+    /// The last frame that passed its checks was addressed to node 0; a second in a row asks for the chip reset
+    bool lastFrameToNodeZero = false;
+
+    /** Whether this chip's RX buffer pointer can slip, so that a frame addressed to node 0 calls for restarting RX */
+    virtual bool rxBufferCanSlip() { return false; }
+
+    /** Whether this RX_DONE came with a header error, after which the LR11x0's RX buffer pointer cannot be trusted. Asked
+     *  before readData(), which clears the flags. A chip without the fault answers false. */
+    virtual bool rxDoneWithHeaderError() { return false; }
+
+    /** Stop and restart a running continuous RX, from the readout task and inside its radio sequence */
+    virtual bool restartReceiveFromTask() { return false; }
+
+    /// RX must go through standby at the next re-arm, not be resumed: the readout task could not restart it itself
+    volatile bool rxRestartPending = false;
 
     /** False when the chip's RX FIFO holds fewer than len bytes, which readData() would pad out with filler and pass as a
      *  clean frame. Asked just before readData(); a chip without a FIFO, or one that cannot tell, answers true. */
@@ -770,6 +786,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     static void rxReadoutTaskMain(void *arg);
     /** One readout, from the task, with the RadioLib calls handleReceiveInterrupt() makes */
     void readOutFromTask();
+    void restartReceiveAfterHeaderError();
     /** Move the oldest captured frame into radioBuffer; false if there is none */
     bool takeCapturedFrame(CapturedRxInfo &info);
 
