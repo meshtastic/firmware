@@ -371,18 +371,24 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
 #if GRAPHICS_TFT_COLORING_ENABLED
     resetTFTColorRegions(display->getWidth(), display->getHeight());
 #endif
-    const int16_t top = drawHeader(display, x, y, title, sender, ageSecs, local);
     const Font small{FONT_SMALL, inkBounds(FONT_SMALL, "0123456789")};
     const Font medium{FONT_MEDIUM, inkBounds(FONT_MEDIUM, "0123456789")};
     const Font large{FONT_LARGE, inkBounds(FONT_LARGE, "0123456789")};
     if (values.empty()) {
         static const char *const empty[] = {"No local reading", "No Telemetry", "No favorite reading"};
         pages.reset();
+        drawCommonHeader(display, x, y, title);
         display->setFont(small.data);
-        display->drawString(x + BASEUI_BODY_LR_MARGIN, y + top, empty[static_cast<uint8_t>(source)]);
+        const int16_t textY = y + getTextPositions(display)[1] + BASEUI_BELOW_HEADER_MARGIN;
+        const Cell message{static_cast<int16_t>(x + BASEUI_BODY_LR_MARGIN), textY,
+                           static_cast<int16_t>(display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN),
+                           static_cast<int16_t>(display->getHeight() - textY)};
+        if (message.height >= inkBounds(small.data, empty[static_cast<uint8_t>(source)]).height)
+            clippedLine(display, message, textY, empty[static_cast<uint8_t>(source)]);
         drawCommonFooter(display, x, y);
         return;
     }
+    const int16_t top = drawHeader(display, x, y, title, sender, ageSecs, local);
     const int footer = !isCompactPanel(display) && service && isAPIConnected(service->api_state)
                            ? connection_icon_height * (currentResolution == ScreenResolution::High ? 2 : 1)
                            : 0;
