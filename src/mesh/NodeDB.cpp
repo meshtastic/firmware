@@ -834,40 +834,28 @@ NodeDB::NodeDB()
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
         config.position.gps_enabled = 0;
     }
-#ifdef USERPREFS_FIXED_GPS
-    if (myNodeInfo.reboot_count == 1) { // Check if First boot ever or after Factory Reset.
+#if defined(USERPREFS_FIXED_GPS) && defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON) &&                      \
+    !MESHTASTIC_EXCLUDE_POSITIONDB
+    // Restore runs first. A stored position or an explicit removal wins even if the ESP32 reboot counter was reset.
+    if (configLoadComplete && !configDecodeFailed && config.position.fixed_position && !hasLocalPositionSinceBoot()) {
         meshtastic_Position fixedGPS = meshtastic_Position_init_default;
-#ifdef USERPREFS_FIXED_GPS_LAT
         fixedGPS.latitude_i = (int32_t)(USERPREFS_FIXED_GPS_LAT * 1e7);
         fixedGPS.has_latitude_i = true;
-#endif
-#ifdef USERPREFS_FIXED_GPS_LON
         fixedGPS.longitude_i = (int32_t)(USERPREFS_FIXED_GPS_LON * 1e7);
         fixedGPS.has_longitude_i = true;
-#endif
 #ifdef USERPREFS_FIXED_GPS_ALT
         fixedGPS.altitude = USERPREFS_FIXED_GPS_ALT;
         fixedGPS.has_altitude = true;
 #endif
-#if defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON)
         fixedGPS.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
         config.has_position = true;
-#if !MESHTASTIC_EXCLUDE_POSITIONDB
         {
             concurrency::LockGuard guard(&satelliteMutex);
             nodePositions[getNodeNum()] = TypeConversions::ConvertToPositionLite(fixedGPS);
         }
-        // nodePositions is a member map, so the nodeDatabase CRC compare above cannot see this write -
-        // and it has already run. Flag the segment or the fixed position is only persisted by chance.
-        saveWhat |= SEGMENT_NODEDATABASE;
-#endif
         setLocalPosition(fixedGPS);
-        config.position.fixed_position = true;
-        // Same for config, whose CRC compare also ran before this block. Keep that compare's
-        // degraded-boot guard so an unreadable config is never overwritten with UNSET defaults.
-        if (!configDecodeFailed)
-            saveWhat |= SEGMENT_CONFIG;
-#endif
+        // The CRC checks above miss the satellite map and ran before the seed.
+        saveWhat |= SEGMENT_NODEDATABASE | SEGMENT_CONFIG;
     }
 #endif
     sortMeshDB();
@@ -1364,6 +1352,12 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
 #else
     config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+#endif
+
+#if defined(USERPREFS_FIXED_GPS) && defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON) &&                      \
+    !MESHTASTIC_EXCLUDE_POSITIONDB
+    // Without a position store a reboot cannot distinguish a missing row from an app override.
+    config.position.fixed_position = true;
 #endif
 
 #ifdef USERPREFS_CONFIG_SMART_POSITION_ENABLED
