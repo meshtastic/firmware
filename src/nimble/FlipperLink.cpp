@@ -357,7 +357,7 @@ void FlipperLink::rememberPeer()
         LOG_ERROR("FlipperLink: cannot store the paired Flipper, it is forgotten at reboot");
     prefs.end();
     LOG_INFO("FlipperLink: paired");
-    showBanner("Flipper paired", 3000);
+    showBanner("Client paired", 3000);
 }
 
 /// Show what pairing needs from the user. Not done in the menu callback: its caller clears the banner afterwards.
@@ -367,13 +367,13 @@ void FlipperLink::updateScreen()
         pairingSinceMs = 0; // or the window would open again when millis() wraps
 
     if (showInstructions && isPairing())
-        showBanner("Open ZeroMesh\non the Flipper", PAIRING_WINDOW_MS);
+        showBanner("Open the client\nto pair", PAIRING_WINDOW_MS);
     else if (showInstructions && isRunning())
         showBanner("Disconnect\nthe phone first", 3000);
     showInstructions = false;
 
     if (pairingFailed.exchange(false))
-        showBanner("Flipper not paired", 3000);
+        showBanner("Client not paired", 3000);
 
     const uint32_t code = pendingCode;
     if (code && code != shownCode)
@@ -385,7 +385,7 @@ void FlipperLink::askUser(uint32_t code)
 {
     static const char *options[] = {"No", "Yes"};
     char message[32];
-    snprintf(message, sizeof(message), "Flipper shows\n%03u %03u ?", (unsigned)(code / 1000), (unsigned)(code % 1000));
+    snprintf(message, sizeof(message), "Client shows\n%03u %03u ?", (unsigned)(code / 1000), (unsigned)(code % 1000));
 
     graphics::BannerOverlayOptions banner;
     banner.message = message;
