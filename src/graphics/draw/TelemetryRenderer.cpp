@@ -136,19 +136,20 @@ struct Cell {
 
 struct Layout {
     Cell body;
-    uint8_t columns;
-    size_t capacity() const { return columns; }
+    uint8_t columns, rows;
+    int16_t featuredHeight;
+    size_t capacity() const { return columns * rows; }
     size_t pageCount(size_t count) const { return count <= 1 ? 1 : (count - 1 + capacity() - 1) / capacity(); }
     Cell cell(size_t slot, size_t count) const
     {
-        const bool full = slot == 0 || count == 2 || columns == 1;
-        const int16_t split =
-            std::max<int16_t>(body.height / 2, std::min<int16_t>(FONT_HEIGHT_LARGE, body.height - FONT_HEIGHT_SMALL));
-        return {static_cast<int16_t>(body.x + (full ? 0 : (slot - 1) * (body.width / columns))),
-                static_cast<int16_t>(body.y + (slot ? split : 0)), static_cast<int16_t>(full ? body.width : body.width / columns),
-                static_cast<int16_t>(count == 1 ? body.height
-                                     : slot     ? body.height - split
-                                                : split)};
+        if (!slot)
+            return {body.x, body.y, body.width, count == 1 ? body.height : featuredHeight};
+        const size_t row = (slot - 1) / columns;
+        const size_t rowColumns = std::min<size_t>(columns, count - 1 - row * columns);
+        const int16_t width = body.width / rowColumns;
+        const int16_t height = (body.height - featuredHeight) / rows;
+        return {static_cast<int16_t>(body.x + (slot - 1) % columns * width),
+                static_cast<int16_t>(body.y + featuredHeight + row * height), width, height};
     }
 };
 
@@ -386,17 +387,25 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     const int16_t height = display->getHeight() - top - std::max(footer, bottom);
     if (height < small.digits.height || display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN < 20)
         return;
-    Layout layout{{static_cast<int16_t>(x + BASEUI_BODY_LR_MARGIN), static_cast<int16_t>(y + top),
-                   static_cast<int16_t>(display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN - 3), height},
-                  static_cast<uint8_t>(isCompactPanel(display) ? 1 : 2)};
+    const int16_t width = display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN - 3;
+    display->setFont(medium.data);
+    // Size the grid from fonts, not live values, so changing measurements cannot move the tiles.
+    const int16_t cellWidth = iconColumnWidth + 1 + textWidth(display, "0000") + rightPadding;
+    const int16_t cellHeight = std::max<int16_t>(14, medium.digits.height + small.digits.height + 2);
+    const size_t remaining = std::max<size_t>(1, values.size() - 1);
+    const uint8_t columns = std::min<size_t>(remaining, std::max<int16_t>(1, width / cellWidth));
+    const int16_t featuredHeight =
+        std::min<int16_t>(std::max<int16_t>(FONT_HEIGHT_LARGE, height / 3), std::max<int16_t>(height / 2, height - cellHeight));
+    const uint8_t rows =
+        std::min<size_t>((remaining + columns - 1) / columns, std::max<int16_t>(1, (height - featuredHeight) / cellHeight));
+    Layout layout{{static_cast<int16_t>(x + BASEUI_BODY_LR_MARGIN), static_cast<int16_t>(y + top), width, height},
+                  columns,
+                  rows,
+                  featuredHeight};
     selected = std::max(0, std::min(selected, static_cast<int>(values.size()) - 1));
     auto reading = [&](size_t position) -> const Row & {
         return values[position == 0 ? selected : position <= static_cast<size_t>(selected) ? position - 1 : position];
     };
-    display->setFont(small.data);
-    for (const auto &row : values)
-        if (textWidth(display, row.value) > layout.body.width / layout.columns - rightPadding)
-            layout.columns = 1;
     const Font *grid = &medium;
     TextLayout text;
     for (size_t i = 1; i < values.size(); ++i)
