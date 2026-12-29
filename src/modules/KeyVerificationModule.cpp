@@ -129,6 +129,12 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
     } else if (currentState == KEY_VERIFICATION_RECEIVER_AWAITING_HASH1 && mp.pki_encrypted && r->hash1.size == 32 &&
                r->nonce == currentNonce) {
         if (memcmp(hash1, r->hash1.bytes, 32) == 0) {
+            // Before the prompt: the initiator can't finish without it, so this side must not either.
+            if (hasCommitment && !sendReveal()) {
+                LOG_WARN("Could not send the confirmation, ending key verification");
+                resetToIdle();
+                return true;
+            }
             memset(message, 0, sizeof(message));
             sprintf(message, "Verification: \n");
             generateVerificationCode(message + 15);
@@ -164,8 +170,6 @@ bool KeyVerificationModule::handleReceivedProtobuf(const meshtastic_MeshPacket &
 
             currentNonceTimestamp = getTime(); // the protocol advanced, so extend the deadline
             currentState = KEY_VERIFICATION_RECEIVER_AWAITING_USER;
-            if (hasCommitment)
-                sendReveal();
             return true;
         }
         // A mismatch ends the session; trying again starts a new one.
@@ -200,7 +204,7 @@ void KeyVerificationModule::computeCommitment(const uint8_t *saltBytes, uint8_t 
     hash.finalize(out, COMMITMENT_SIZE);
 }
 
-void KeyVerificationModule::sendReveal()
+bool KeyVerificationModule::sendReveal()
 {
     meshtastic_KeyVerification reveal = meshtastic_KeyVerification_init_zero;
     reveal.nonce = currentNonce;
@@ -208,13 +212,14 @@ void KeyVerificationModule::sendReveal()
     memcpy(reveal.hash2.bytes, salt, COMMITMENT_SIZE);
     meshtastic_MeshPacket *p = allocDataProtobuf(reveal);
     if (!p)
-        return;
+        return false;
     p->to = currentRemoteNode;
     p->channel = 0;
     p->pki_encrypted = true;
     p->want_ack = true; // without it the initiator never reaches its final prompt
     p->priority = meshtastic_MeshPacket_Priority_HIGH;
     service->sendToMesh(p, RX_SRC_LOCAL, true);
+    return true;
 }
 
 bool KeyVerificationModule::sendInitialRequest(NodeNum remoteNode)

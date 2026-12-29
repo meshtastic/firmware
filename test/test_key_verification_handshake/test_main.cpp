@@ -83,6 +83,8 @@ class TestKeyVerification : public KeyVerificationModule
     using KeyVerificationModule::handleAdminMessageForModule;
     using KeyVerificationModule::handleReceivedProtobuf;
     using MeshModule::currentRequest;
+    bool failReveal = false;
+    bool sendReveal() override { return !failReveal && KeyVerificationModule::sendReveal(); }
 };
 
 CaptureRouter *testRouter;
@@ -628,6 +630,26 @@ void test_first_contact_wrong_number_ends_the_session(void)
     TEST_ASSERT_FALSE(verified(NODE_A));
 }
 
+// If the responder cannot send its salt, the initiator can never finish, so the responder must not either.
+// Regression guarded: prompting or confirming on the responder after sendReveal() failed.
+void test_first_contact_failed_reveal_ends_the_session(void)
+{
+    uint32_t number = 0;
+    const uint64_t nonce = firstContactToNumberPicker(number);
+    const meshtastic_MeshPacket m3 = enterNumber(nonce, number);
+
+    switchTo(NODE_B, ownerB);
+    crypto->setPendingPublicKey(NODE_A, ownerA.public_key.bytes);
+    moduleB->failReveal = true;
+    meshtastic_KeyVerification kv3 = decode(m3);
+    TEST_ASSERT_TRUE(moduleB->handleReceivedProtobuf(m3, &kv3));
+    TEST_ASSERT_EQUAL_MESSAGE(0, finalPrompts(), "no final prompt when the salt was not sent");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, moduleB->getCurrentRemoteNode(), "the session must end");
+    crypto->setPendingPublicKey(NODE_A, ownerA.public_key.bytes);
+    admin(moduleB, meshtastic_KeyVerificationAdmin_MessageType_DO_VERIFY, nonce);
+    TEST_ASSERT_FALSE(verified(NODE_A));
+}
+
 // The initiator refuses a salt that does not match the commitment from the reply.
 void test_first_contact_mismatched_salt_is_refused(void)
 {
@@ -694,6 +716,7 @@ void setup()
     RUN_TEST(test_first_contact_right_number_marks_both_sides_verified);
     RUN_TEST(test_first_contact_wrong_number_ends_the_session);
     RUN_TEST(test_first_contact_mismatched_salt_is_refused);
+    RUN_TEST(test_first_contact_failed_reveal_ends_the_session);
     RUN_TEST(test_first_contact_cannot_be_confirmed_before_the_reveal);
     RUN_TEST(test_handshake_timeout_returns_to_idle);
     exit(UNITY_END());

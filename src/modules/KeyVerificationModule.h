@@ -88,6 +88,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
      */
     bool sendMetrics();
     virtual meshtastic_MeshPacket *allocReply() override;
+    virtual bool sendReveal(); // step 5; false if no packet could be allocated. Virtual so tests can fail it
 
   private:
     uint64_t currentNonce = 0;
@@ -114,10 +115,9 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
 
     void processSecurityNumber(uint32_t);
     void computeCommitment(const uint8_t *saltBytes, uint8_t *out); // over the current nonce and hash1
-    void sendReveal();
-    void promptInitiatorFinal();              // show the initiator's user the code to compare
-    void updateState(bool resetTimer = true); // check the timeouts and maybe reset the state to idle
-    void resetToIdle();                       // Zero out module state
+    void promptInitiatorFinal();                                    // show the initiator's user the code to compare
+    void updateState(bool resetTimer = true);                       // check the timeouts and maybe reset the state to idle
+    void resetToIdle();                                             // Zero out module state
 };
 
 extern KeyVerificationModule *keyVerificationModule;
