@@ -536,7 +536,6 @@ const char *TraceRouteModule::getNodeName(NodeNum node)
 bool TraceRouteModule::startTraceRoute(NodeNum node)
 {
     LOG_INFO("TraceRoute startTraceRoute: node=0x%08x", node);
-    unsigned long now = Time::stampMillis();
 
     if (node == 0 || node == NODENUM_BROADCAST) {
         LOG_ERROR("Invalid trace route node: 0x%08x", node);
@@ -572,6 +571,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
         LOG_INFO("TraceRoute first init");
     }
 
+    unsigned long now = Time::stampMillis();
     if (runState == TRACEROUTE_STATE_TRACKING) {
         //Gives an error message if you try to traceroute while a traceroute is in progress and blocks the attempt to traceroute.
         unsigned long wait = clamp((trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
@@ -589,7 +589,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
 
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
         // Cooldown
-        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(cooldownMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
@@ -725,7 +725,7 @@ void TraceRouteModule::launch(NodeNum node)
 
     unsigned long now = Time::stampMillis();
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
-        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(cooldownMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
