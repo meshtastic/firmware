@@ -2467,7 +2467,7 @@ void menuHandler::bluetoothToggleMenu()
         "Back",
         "Enabled",
         "Disabled",
-#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32)
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
         "Pair Flipper",
 #endif
     };
@@ -2478,14 +2478,14 @@ void menuHandler::bluetoothToggleMenu()
     }
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsCount = 3;
-#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32)
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
     if (flipperLink && flipperLink->isRunning())
         bannerOptions.optionsCount = 4;
 #endif
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == 0)
             return;
-#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32)
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
         if (selected == 3) {
             flipperLink->startPairing();
             return;

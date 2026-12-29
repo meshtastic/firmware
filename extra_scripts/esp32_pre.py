@@ -80,7 +80,7 @@ env.AddPreAction("mtjson", mtjson_esp32_part)
 def add_flipper_link_sdkconfig(env):
     defines = env.ParseFlagsExtended(env.get("BUILD_FLAGS", [])).get("CPPDEFINES", [])
     flags = dict(d if isinstance(d, (list, tuple)) else (d, 1) for d in defines)
-    if str(flags.get("MESHTASTIC_ENABLE_FLIPPER_LINK", 0)) == "0":
+    if str(flags.get("MESHTASTIC_ENABLE_FLIPPER_LINK", 0)) != "1":
         return
     config = env.GetProjectConfig()
     extra = config.get("flipper_link", "custom_sdkconfig").strip()

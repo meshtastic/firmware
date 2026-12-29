@@ -3,7 +3,7 @@
 #if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 
 #if !CONFIG_BT_NIMBLE_ROLE_CENTRAL || !CONFIG_BT_NIMBLE_ROLE_OBSERVER || CONFIG_BT_NIMBLE_MAX_CONNECTIONS < 2
-#error "Set MESHTASTIC_ENABLE_FLIPPER_LINK in build_flags, or extra_scripts/esp32_pre.py cannot add the sdkconfig it needs"
+#error "Set MESHTASTIC_ENABLE_FLIPPER_LINK=1 in build_flags, or extra_scripts/esp32_pre.py cannot add the sdkconfig it needs"
 #endif
 
 #if !HAS_SCREEN
@@ -325,6 +325,8 @@ void FlipperLink::updateAdvertising()
             ble_gap_adv_stop();
     } else if (!nimbleBluetooth->isConnected()) {
         nimbleBluetooth->startAdvertising();
+        if (!ble_gap_adv_active())
+            advertisingPaused = true; // it failed, try again on the next poll
     }
 }
 
