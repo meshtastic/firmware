@@ -7,7 +7,6 @@
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
 #include "graphics/TFTColorRegions.h"
-#include "graphics/draw/ClockRenderer.h"
 #include "graphics/draw/UIRenderer.h"
 #include "graphics/images.h"
 
@@ -158,15 +157,38 @@ struct Font {
     InkBounds digits;
 };
 
-static int segmentHeight(float scale)
+static int16_t scaled(int16_t value, uint16_t scale)
 {
-    return (int)(SEGMENT_WIDTH * scale) * 2 + (int)(SEGMENT_HEIGHT * scale) * 3 + 8;
+    return (static_cast<int32_t>(value) * scale + 99) / 100;
 }
 
-static int segmentWidth(char c, float scale)
+// Enlarge the existing font bitmaps, as other BaseUI graphic pages do.
+static void drawScaledText(OLEDDisplay *display, int16_t x, int16_t y, const String &text, const Font &font, uint16_t scale)
 {
-    const int h = SEGMENT_HEIGHT * scale, w = SEGMENT_WIDTH * scale;
-    return c == '.' ? h + 4 : c == '-' ? w + 6 : h * 2 + w + 6;
+    const uint8_t first = pgm_read_byte(font.data + 2), count = pgm_read_byte(font.data + 3);
+    const uint8_t rasterHeight = (pgm_read_byte(font.data + 1) + 7) / 8;
+    int16_t advance = 0;
+    for (size_t c = 0; c < text.length(); ++c) {
+        const uint8_t code = text.c_str()[c];
+        if (code < first || code >= first + count)
+            continue;
+        const uint8_t *entry = font.data + 4 + (code - first) * 4;
+        const uint16_t offset = (pgm_read_byte(entry) << 8) | pgm_read_byte(entry + 1);
+        if (offset != 0xffff) {
+            for (uint16_t i = 0; i < pgm_read_byte(entry + 2); ++i) {
+                const uint8_t bits = pgm_read_byte(font.data + 4 + count * 4 + offset + i);
+                for (uint8_t bit = 0; bit < 8; ++bit) {
+                    const int16_t row = (i % rasterHeight) * 8 + bit - font.digits.top;
+                    if (row >= 0 && row < font.digits.height && (bits & (1U << bit))) {
+                        const int16_t column = advance + i / rasterHeight;
+                        const int16_t left = scaled(column, scale), top = scaled(row, scale);
+                        display->fillRect(x + left, y + top, scaled(column + 1, scale) - left, scaled(row + 1, scale) - top);
+                    }
+                }
+            }
+        }
+        advance += pgm_read_byte(entry + 3);
+    }
 }
 
 struct TextLayout {
@@ -177,7 +199,8 @@ struct TextLayout {
     String suffix;
     int16_t valueWidth, suffixWidth;
     bool stacked;
-    float scale;
+    uint16_t scale;
+    InkBounds digits;
     int16_t offset() const { return glyph.bitmap ? iconColumnWidth + 1 : 0; }
 };
 
@@ -190,7 +213,7 @@ static String suffix(const Row &row, bool featured)
 }
 
 static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Font &font, const Font &small, bool featured,
-                TextLayout &text, float scale = 0)
+                TextLayout &text, uint16_t scale = 100)
 {
     text.font = font;
     text.glyph = glyphFor(row.icon);
@@ -202,18 +225,13 @@ static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Fo
     text.suffixWidth = textWidth(display, text.suffix);
     display->setFont(font.data);
     text.scale = scale;
-    text.valueWidth = 0;
-    for (size_t i = 0; text.scale && i < row.value.length(); ++i) {
+    for (size_t i = 0; text.scale != 100 && i < row.value.length(); ++i) {
         const char c = row.value[i];
-        if (!isDigit(c) && c != '.' && c != '-')
-            text.scale = 0;
-        else
-            text.valueWidth += segmentWidth(c, text.scale);
+        if (!isDigit(c) && c != '.' && c != '-' && c != '+')
+            text.scale = 100;
     }
-    if (text.scale)
-        text.font.digits = {0, static_cast<int16_t>(segmentHeight(text.scale))};
-    else
-        text.valueWidth = textWidth(display, row.value);
+    text.digits = text.scale == 100 ? font.digits : InkBounds{0, scaled(font.digits.height, text.scale)};
+    text.valueWidth = scaled(textWidth(display, row.value), text.scale);
     const int16_t available = cell.width - text.offset() - rightPadding;
     text.stacked = text.valueWidth + (text.badge ? 16 : text.suffixWidth + (text.suffix.length() ? 1 : 0)) > available;
     const int16_t height = cell.height - (text.label.height ? text.label.height + 1 : 0);
@@ -221,9 +239,8 @@ static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Fo
         return false;
     if (text.stacked)
         return !text.badge && text.suffix.length() && text.valueWidth <= available && text.suffixWidth <= available &&
-               text.font.digits.height + text.unit.height <= height;
-    return text.font.digits.height +
-               std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height) <=
+               text.digits.height + text.unit.height <= height;
+    return text.digits.height + std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height) <=
            height;
 }
 
@@ -265,9 +282,9 @@ static void drawGlyph(OLEDDisplay *display, const Row &row, const Cell &cell, co
 static void drawCell(OLEDDisplay *display, const Row &row, const Cell &cell, const TextLayout &text, const Font &small)
 {
     const int16_t labelHeight = text.label.height ? text.label.height + 1 : 0;
-    const int16_t gap = text.stacked && text.font.digits.height + text.unit.height + labelHeight < cell.height ? 1 : 0;
+    const int16_t gap = text.stacked && text.digits.height + text.unit.height + labelHeight < cell.height ? 1 : 0;
     const int16_t descent = std::max<int16_t>(0, text.unit.top + text.unit.height - small.digits.top - small.digits.height);
-    const int16_t contentHeight = text.font.digits.height + (text.stacked ? text.unit.height + gap : descent);
+    const int16_t contentHeight = text.digits.height + (text.stacked ? text.unit.height + gap : descent);
     const int16_t valueTop = cell.y + labelHeight + (cell.height - labelHeight - contentHeight) / 2;
     if (labelHeight) {
         display->setFont(small.data);
@@ -276,27 +293,15 @@ static void drawCell(OLEDDisplay *display, const Row &row, const Cell &cell, con
     drawGlyph(display, row, cell, text.glyph);
     const int16_t valueX = cell.x + text.offset();
     display->setFont(text.font.data);
-    if (text.scale) {
-        int16_t digitX = valueX;
-        const int h = SEGMENT_HEIGHT * text.scale, w = SEGMENT_WIDTH * text.scale;
-        for (size_t i = 0; i < row.value.length(); ++i) {
-            const char c = row.value[i];
-            if (c == '.')
-                display->fillRect(digitX, valueTop + text.font.digits.height - h, h, h);
-            else if (c == '-')
-                display->fillRect(digitX + 2, valueTop + (text.font.digits.height - h) / 2, w, h);
-            else
-                ClockRenderer::drawSegmentedDisplayCharacter(display, digitX, valueTop, c - '0', text.scale);
-            digitX += segmentWidth(c, text.scale);
-        }
-    } else {
-        display->drawString(valueX, valueTop - text.font.digits.top, row.value);
-    }
+    if (text.scale != 100)
+        drawScaledText(display, valueX, valueTop, row.value, text.font, text.scale);
+    else
+        display->drawString(valueX, valueTop - text.digits.top, row.value);
     if (text.badge)
         display->drawXbm(valueX + text.valueWidth + 2, cell.y + (cell.height - 14) / 2, 14, 14, text.badge);
     display->setFont(small.data);
-    const int16_t unitY = text.stacked ? valueTop + text.font.digits.height + gap - text.unit.top
-                                       : valueTop + text.font.digits.height - small.digits.top - small.digits.height;
+    const int16_t unitY = text.stacked ? valueTop + text.digits.height + gap - text.unit.top
+                                       : valueTop + text.digits.height - small.digits.top - small.digits.height;
     const int16_t unitX = text.stacked ? cell.x + cell.width - rightPadding - text.suffixWidth
                                        : valueX + text.valueWidth + (text.suffix.length() ? 1 : 0);
     display->drawString(unitX, unitY, text.suffix);
@@ -377,7 +382,7 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         return;
     const int16_t width = display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN - 3;
     const bool wide = currentResolution == ScreenResolution::High;
-    float gridScale = wide ? static_cast<float>(medium.digits.height) / (2 * SEGMENT_WIDTH + 3 * SEGMENT_HEIGHT) : 0;
+    uint16_t gridScale = wide ? 115 : 100;
     int16_t unitWidth = 0, unitDescent = 0;
     display->setFont(small.data);
     if (wide) {
@@ -389,9 +394,8 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     }
     display->setFont(medium.data);
     // Reserve inline units on wide panels; compact panels can stack them below the value.
-    const int16_t cellWidth = iconColumnWidth + 1 + (gridScale ? 4 * segmentWidth('0', gridScale) : textWidth(display, "0000")) +
-                              (wide ? unitWidth + 1 : 0) + rightPadding;
-    const int16_t digitHeight = gridScale ? segmentHeight(gridScale) : medium.digits.height;
+    const int16_t cellWidth = iconColumnWidth + 1 + textWidth(display, "0000") + (wide ? unitWidth + 1 : 0) + rightPadding;
+    const int16_t digitHeight = scaled(medium.digits.height, gridScale);
     const int16_t cellHeight = std::max<int16_t>(14, digitHeight + (wide ? unitDescent : small.digits.height) + 2);
     const size_t remaining = std::max<size_t>(1, values.size() - 1);
     const uint8_t columns = std::min<size_t>(remaining, std::max<int16_t>(1, width / cellWidth));
@@ -408,16 +412,16 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         return values[position == 0 ? selected : position <= static_cast<size_t>(selected) ? position - 1 : position];
     };
     TextLayout text;
-    auto fitsGrid = [&](const Font &font, float scale) {
+    auto fitsGrid = [&](const Font &font, uint16_t scale) {
         for (size_t i = 1; i < values.size(); ++i)
             if (!fit(display, reading(i), layout.cell(1 + (i - 1) % layout.capacity(), values.size()), font, small, false, text,
                      scale))
                 return false;
         return true;
     };
-    if (gridScale && !fitsGrid(medium, gridScale))
-        gridScale = 0;
-    const Font *grid = !gridScale && !fitsGrid(medium, 0) ? &small : &medium;
+    if (gridScale != 100 && !fitsGrid(medium, gridScale))
+        gridScale = 100;
+    const Font *grid = gridScale == 100 && !fitsGrid(medium, 100) ? &small : &medium;
     const size_t count = layout.pageCount(values.size());
     const size_t page = pages.current(count);
     const size_t first = 1 + page * layout.capacity();
@@ -426,16 +430,16 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         const size_t i = slot ? first + slot - 1 : 0;
         const auto cell = layout.cell(slot, end - first + 1);
         const auto &row = reading(i);
-        bool segmented = false;
+        bool enlarged = false;
         if (i == 0 && wide) {
-            for (float scale = 2.0f; scale >= 0.25f; scale -= 0.05f) {
-                if (fit(display, row, cell, large, small, true, text, scale) && text.scale) {
-                    segmented = true;
+            for (uint16_t scale = 400; scale > 100; scale -= 5) {
+                if (fit(display, row, cell, large, small, true, text, scale) && text.scale > 100) {
+                    enlarged = true;
                     break;
                 }
             }
         }
-        if (segmented || fit(display, row, cell, i == 0 ? large : *grid, small, i == 0, text, i == 0 ? 0 : gridScale) ||
+        if (enlarged || fit(display, row, cell, i == 0 ? large : *grid, small, i == 0, text, i == 0 ? 100 : gridScale) ||
             (i == 0 && (fit(display, row, cell, medium, small, true, text) || fit(display, row, cell, small, small, true, text))))
             drawCell(display, row, cell, text, small);
         else
