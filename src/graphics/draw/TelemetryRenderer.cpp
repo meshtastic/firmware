@@ -136,29 +136,19 @@ struct Cell {
 
 struct Layout {
     Cell body;
-    uint8_t columns, rows;
-    size_t firstCapacity() const { return rows == 1 ? 1 : columns + 1; }
-    size_t capacity() const { return columns * rows; }
-    size_t pageCount(size_t count) const
+    uint8_t columns;
+    size_t capacity() const { return columns; }
+    size_t pageCount(size_t count) const { return count <= 1 ? 1 : (count - 1 + capacity() - 1) / capacity(); }
+    Cell cell(size_t slot, size_t count) const
     {
-        return count <= firstCapacity() ? 1 : 1 + (count - firstCapacity() + capacity() - 1) / capacity();
-    }
-    size_t first(size_t page) const { return page ? firstCapacity() + (page - 1) * capacity() : 0; }
-    Cell cell(size_t position, size_t count) const
-    {
-        const bool featured = position < firstCapacity();
-        const size_t slot = featured ? position : (position - firstCapacity()) % capacity();
-        const size_t row = featured ? (slot == 0 ? 0 : 1) : slot / columns;
-        const bool full =
-            (featured && (slot == 0 || count == 2)) || (position + 1 == count && (featured ? slot == 1 : slot % columns == 0));
+        const bool full = slot == 0 || count == 2 || columns == 1;
         const int16_t split =
-            featured ? std::max<int16_t>(body.height / 2, std::min<int16_t>(FONT_HEIGHT_LARGE, body.height - FONT_HEIGHT_SMALL))
-                     : body.height / 2;
-        return {static_cast<int16_t>(body.x + (full ? 0 : (featured ? slot - 1 : slot % columns) * (body.width / columns))),
-                static_cast<int16_t>(body.y + (row ? split : 0)), static_cast<int16_t>(full ? body.width : body.width / columns),
-                static_cast<int16_t>(rows == 1 || count == 1 ? body.height
-                                     : row                   ? body.height - split
-                                                             : split)};
+            std::max<int16_t>(body.height / 2, std::min<int16_t>(FONT_HEIGHT_LARGE, body.height - FONT_HEIGHT_SMALL));
+        return {static_cast<int16_t>(body.x + (full ? 0 : (slot - 1) * (body.width / columns))),
+                static_cast<int16_t>(body.y + (slot ? split : 0)), static_cast<int16_t>(full ? body.width : body.width / columns),
+                static_cast<int16_t>(count == 1 ? body.height
+                                     : slot     ? body.height - split
+                                                : split)};
     }
 };
 
@@ -398,8 +388,7 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
         return;
     Layout layout{{static_cast<int16_t>(x + BASEUI_BODY_LR_MARGIN), static_cast<int16_t>(y + top),
                    static_cast<int16_t>(display->getWidth() - 2 * BASEUI_BODY_LR_MARGIN - 3), height},
-                  static_cast<uint8_t>(isCompactPanel(display) ? 1 : 2),
-                  static_cast<uint8_t>(height >= 2 * (FONT_HEIGHT_SMALL + 6) ? 2 : 1)};
+                  static_cast<uint8_t>(isCompactPanel(display) ? 1 : 2)};
     selected = std::max(0, std::min(selected, static_cast<int>(values.size()) - 1));
     auto reading = [&](size_t position) -> const Row & {
         return values[position == 0 ? selected : position <= static_cast<size_t>(selected) ? position - 1 : position];
@@ -411,16 +400,17 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     const Font *grid = &medium;
     TextLayout text;
     for (size_t i = 1; i < values.size(); ++i)
-        if (!fit(display, reading(i), layout.cell(i, values.size()), medium, small, false, text)) {
+        if (!fit(display, reading(i), layout.cell(1 + (i - 1) % layout.capacity(), values.size()), medium, small, false, text)) {
             grid = &small;
             break;
         }
     const size_t count = layout.pageCount(values.size());
     const size_t page = pages.current(count);
-    const size_t first = layout.first(page);
-    const size_t end = std::min(values.size(), first + (page ? layout.capacity() : layout.firstCapacity()));
-    for (size_t i = first; i < end; ++i) {
-        const auto cell = layout.cell(i, values.size());
+    const size_t first = 1 + page * layout.capacity();
+    const size_t end = std::min(values.size(), first + layout.capacity());
+    for (size_t slot = 0; slot <= end - first; ++slot) {
+        const size_t i = slot ? first + slot - 1 : 0;
+        const auto cell = layout.cell(slot, end - first + 1);
         const auto &row = reading(i);
         if (i == 0 && currentResolution == ScreenResolution::High && drawSegments(display, row, cell, small))
             continue;
