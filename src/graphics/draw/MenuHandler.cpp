@@ -1771,32 +1771,30 @@ enum TelemetryMenuOption { TelemetryBack, TelemetrySource, TelemetryShowMetric }
     options.InitialSelected = (int)current + 1;
 }
 
-// Back, Auto, then only what the shown reading carries, so a metric this node has no sensor for is
-// never offered. An option's value is its metric id + 1; 0 is Back. names[] is indexed by metric id.
-template <typename Metric>
-[[maybe_unused]] void telemetryMetricOptions(BannerOverlayOptions &options, const char *const *names,
-                                             const std::vector<Metric> &available, Metric current)
+// Use the same reading labels and ids as the screen, including custom metrics.
+[[maybe_unused]] void telemetryMetricOptions(BannerOverlayOptions &options, const std::vector<telemetryscreen::Row> &rows,
+                                             uint8_t current)
 {
-    static const char *optionsArray[16];
-    static int optionsEnumArray[16];
-    int count = 0;
-    optionsArray[count] = "Back";
-    optionsEnumArray[count++] = 0;
-    optionsArray[count] = names[0];
-    optionsEnumArray[count++] = 1;
-    for (Metric metric : available)
-        if (count < 16) {
-            optionsArray[count] = names[(int)metric];
-            optionsEnumArray[count++] = (int)metric + 1;
-        }
+    static std::vector<const char *> labels;
+    static std::vector<int> ids;
+    labels = {"Back", "Auto"};
+    ids = {0, 1};
+    options.InitialSelected = 1;
+    for (const auto &row : rows) {
+        // Banner navigation uses a signed 8-bit selection index.
+        if (labels.size() == INT8_MAX)
+            break;
+        if (!row.metric)
+            continue;
+        labels.push_back(row.label);
+        ids.push_back(row.metric + 1);
+        if (row.metric == current)
+            options.InitialSelected = labels.size() - 1;
+    }
     options.message = "Show Metric";
-    options.optionsArrayPtr = optionsArray;
-    options.optionsEnumPtr = optionsEnumArray;
-    options.optionsCount = count;
-    options.InitialSelected = 1; // Auto, unless the current choice is listed
-    for (int i = 2; i < count; i++)
-        if (optionsEnumArray[i] == (int)current + 1)
-            options.InitialSelected = i;
+    options.optionsArrayPtr = labels.data();
+    options.optionsEnumPtr = ids.data();
+    options.optionsCount = labels.size();
 }
 
 // The environment and air quality menus differ only in their module and menu ids
@@ -1831,13 +1829,12 @@ template <typename Module, menuHandler::screenMenus BackMenu> [[maybe_unused]] v
     screen->showOverlayBanner(bannerOptions);
 }
 
-template <typename Module, menuHandler::screenMenus BackMenu>
-[[maybe_unused]] void showTelemetryMetricMenu(const char *const *names, const Module *module)
+template <typename Module, menuHandler::screenMenus BackMenu> [[maybe_unused]] void showTelemetryMetricMenu(const Module *module)
 {
     using Metric = typename Module::DisplayMetric;
     BannerOverlayOptions bannerOptions;
-    telemetryMetricOptions(bannerOptions, names, module ? module->availableMetrics() : std::vector<Metric>(),
-                           Module::getDisplayMetric());
+    telemetryMetricOptions(bannerOptions, module ? module->availableReadings() : std::vector<telemetryscreen::Row>(),
+                           (uint8_t)Module::getDisplayMetric());
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == 0)
             menuHandler::menuQueue = BackMenu;
@@ -1867,9 +1864,7 @@ void menuHandler::environmentTelemetrySourceMenu()
 void menuHandler::environmentTelemetryMetricMenu()
 {
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
-    static const char *const names[] = {"Auto",    "Temperature", "Humidity",    "Pressure", "IAQ",   "Voltage",
-                                        "Current", "Light",       "White Light", "Weight",   "Level", "Radiation"};
-    showTelemetryMetricMenu<EnvironmentTelemetryModule, EnvironmentTelemetryMenu>(names, environmentTelemetryModule);
+    showTelemetryMetricMenu<EnvironmentTelemetryModule, EnvironmentTelemetryMenu>(environmentTelemetryModule);
 #endif
 }
 
@@ -1890,8 +1885,7 @@ void menuHandler::airQualityTelemetrySourceMenu()
 void menuHandler::airQualityTelemetryMetricMenu()
 {
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
-    static const char *const names[] = {"Auto", "PM2.5", "PM10", "PM1", "CO2", "VOC", "NOx", "HCHO", "Temperature", "Humidity"};
-    showTelemetryMetricMenu<AirQualityTelemetryModule, AirQualityTelemetryMenu>(names, airQualityTelemetryModule);
+    showTelemetryMetricMenu<AirQualityTelemetryModule, AirQualityTelemetryMenu>(airQualityTelemetryModule);
 #endif
 }
 

@@ -425,16 +425,14 @@ std::vector<telemetryscreen::Row> airQualityRows(meshtastic_AirQualityMetrics &m
 }
 } // namespace
 
-std::vector<AirQualityTelemetryModule::DisplayMetric> AirQualityTelemetryModule::availableMetrics() const
+std::vector<telemetryscreen::Row> AirQualityTelemetryModule::availableReadings() const
 {
-    std::vector<DisplayMetric> metrics;
     uint32_t atMs;
     meshtastic_Telemetry telemetry;
-    if (telemetryscreen::decode(readings.shown(getDisplaySource(), atMs), meshtastic_Telemetry_air_quality_metrics_tag,
-                                telemetry))
-        for (const telemetryscreen::Row &r : airQualityRows(telemetry.variant.air_quality_metrics))
-            metrics.push_back((DisplayMetric)r.metric);
-    return metrics;
+    if (!telemetryscreen::decode(readings.shown(getDisplaySource(), atMs), meshtastic_Telemetry_air_quality_metrics_tag,
+                                 telemetry))
+        return {};
+    return airQualityRows(telemetry.variant.air_quality_metrics);
 }
 
 #if HAS_SCREEN

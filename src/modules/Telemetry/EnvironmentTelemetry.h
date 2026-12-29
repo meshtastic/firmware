@@ -63,7 +63,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     static DisplayMetric getDisplayMetric();
     static void setDisplayMetric(DisplayMetric metric);
     // Metrics present in the reading the frame shows now, in list order
-    std::vector<DisplayMetric> availableMetrics() const;
+    std::vector<telemetryscreen::Row> availableReadings() const;
     bool ownsFrame(const MeshModule *module) const { return module == this; }
 #if !HAS_SCREEN
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);

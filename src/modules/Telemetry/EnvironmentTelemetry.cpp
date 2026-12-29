@@ -565,16 +565,14 @@ std::vector<telemetryscreen::Row> environmentRows(meshtastic_EnvironmentMetrics 
 }
 } // namespace
 
-std::vector<EnvironmentTelemetryModule::DisplayMetric> EnvironmentTelemetryModule::availableMetrics() const
+std::vector<telemetryscreen::Row> EnvironmentTelemetryModule::availableReadings() const
 {
-    std::vector<DisplayMetric> metrics;
     uint32_t atMs;
     meshtastic_Telemetry telemetry;
-    if (telemetryscreen::decode(readings.shown(getDisplaySource(), atMs), meshtastic_Telemetry_environment_metrics_tag,
-                                telemetry))
-        for (const telemetryscreen::Row &r : environmentRows(telemetry.variant.environment_metrics))
-            metrics.push_back((DisplayMetric)r.metric);
-    return metrics;
+    if (!telemetryscreen::decode(readings.shown(getDisplaySource(), atMs), meshtastic_Telemetry_environment_metrics_tag,
+                                 telemetry))
+        return {};
+    return environmentRows(telemetry.variant.environment_metrics);
 }
 
 #if HAS_SCREEN

@@ -51,7 +51,7 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     static void setDisplayMetric(DisplayMetric metric);
     bool ownsFrame(const MeshModule *module) const { return module == this; }
     // Metrics present in the reading the frame shows now, in list order
-    std::vector<DisplayMetric> availableMetrics() const;
+    std::vector<telemetryscreen::Row> availableReadings() const;
     virtual bool wantUIFrame() override;
 #if !HAS_SCREEN
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
