@@ -1258,6 +1258,57 @@ static void test_rearmReceive_resyncsAfterTwoNodeZeroFrames()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, radioIf.rxResyncs, "and two are");
 }
 
+// handleReceiveInterrupt() in src/mesh/RadioLibInterface.cpp: the readout task can hand over several frames before
+// rearmReceive() restarts RX, so two frames to node 0 in one batch say nothing about whether the restart helped.
+//
+// Pinned: such a batch restarts RX once without a reset, and the next frame to node 0 after that restart asks for the
+// resync. Regression guarded: a chip reset before the restart was tried.
+static void test_rearmReceive_nodeZeroFramesInOneBatchRestartRxFirst()
+{
+    RxDeliveryRig rig;
+    TestableRadioLibInterface radioIf;
+    radioIf.rxResumes = true;
+    memset(rig.frame + offsetof(PacketHeader, to), 0, sizeof(PacketHeader::to));
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf.rxResyncs, "no reset before the restart was tried");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxStarts, "the batch restarts RX once");
+
+    radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxResyncs, "a frame to node 0 after the restart must ask for a resync");
+}
+
+// handleReceiveInterrupt() in src/mesh/RadioLibInterface.cpp, where the radio thread reads the frame itself: a header error
+// on that same frame asks for a restart too, before the frame is seen to be addressed to node 0.
+//
+// Pinned: a frame to node 0 after the restart asks for the resync, header error or not. Regression guarded: taking the
+// frame's own request for a restart that is still waiting, and never resetting a chip the restart does not help.
+static void test_rearmReceive_nodeZeroFrameWithHeaderErrorStillResyncs()
+{
+    RxDeliveryRig rig;
+    FakeIrqRadio phy;
+    TestableRadioLibInterface radioIf(&phy);
+    memset(rig.frame + offsetof(PacketHeader, to), 0, sizeof(PacketHeader::to));
+    memcpy(phy.rxFrame, rig.frame, sizeof(rig.frame));
+    phy.rxFrameLen = sizeof(rig.frame);
+    radioIf.rxResumes = true;
+    radioIf.headerErrorAtRxDone = true;
+
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf.rxResyncs, "the first frame restarts RX only");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxStarts);
+
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    radioIf.rearmReceivePublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxResyncs, "the restart did not help, so the second must ask for a resync");
+}
+
 // Pinned: standby spends a waiting RX restart, and a chip whose RX buffer cannot slip never asks for one. Regression guarded:
 // restarting over the RX a CAD handoff has just started, or over a healthy RX on every other radio.
 static void test_rearmReceive_doesNotRestartRxAfterStandbyOrOnOtherChips()
@@ -1271,6 +1322,8 @@ static void test_rearmReceive_doesNotRestartRxAfterStandbyOrOnOtherChips()
     memcpy(rig.frame, &h, sizeof(h));
 
     radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.rearmReceivePublic();
+    radioIf.rxStarts = 0;
     radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
     radioIf.setStandbyPublic();
     radioIf.rearmReceivePublic();
@@ -1337,11 +1390,12 @@ static void test_rearmReceive_failedResyncLeavesRxOffline()
     h.to = 0;
     memcpy(rig.frame, &h, sizeof(h));
     radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
+    radioIf.rearmReceivePublic();
     radioIf.receiveCaptured(rig.frame, sizeof(rig.frame), true, true);
     radioIf.rearmReceivePublic();
     TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxResyncs);
     TEST_ASSERT_TRUE_MESSAGE(radioIf.rxOfflinePublic(), "a reset that left setup undone must stay offline");
-    TEST_ASSERT_FALSE_MESSAGE(radioIf.isReceivingPublic(), "RX must not be armed on a chip whose setup failed");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf.rxStarts, "RX must not be armed on a chip whose setup failed");
 }
 
 // RadioInterface::shouldRebroadcastEarlyLikeRouter() in src/mesh/RadioInterface.cpp:
@@ -2055,6 +2109,8 @@ void setup()
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_frameToNodeZeroIsDropped);
     RUN_TEST(test_rearmReceive_resyncsAfterTwoNodeZeroFrames);
+    RUN_TEST(test_rearmReceive_nodeZeroFramesInOneBatchRestartRxFirst);
+    RUN_TEST(test_rearmReceive_nodeZeroFrameWithHeaderErrorStillResyncs);
     RUN_TEST(test_rearmReceive_doesNotRestartRxAfterStandbyOrOnOtherChips);
     RUN_TEST(test_rearmReceive_restartsRxAfterHeaderErrorAtRxDone);
     RUN_TEST(test_rearmReceive_failedResyncLeavesRxOffline);

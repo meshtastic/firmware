@@ -896,8 +896,9 @@ static bool readDataLeftIrqFlags(int16_t state)
 void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 {
     const bool wasCadHandoff = cadHandoffRxStart != 0;
-    cadHandoffRxStart = 0; // this RX ends the wait either way; the outcome is logged below
-    preambleHoldStart = 0; // likewise the reception a held preamble announced
+    const bool restartWasPending = rxRestartPending; // by an earlier frame: this one may ask for a restart itself, below
+    cadHandoffRxStart = 0;                           // this RX ends the wait either way; the outcome is logged below
+    preambleHoldStart = 0;                           // likewise the reception a held preamble announced
     preambleHoldHeaderSeen = false;
 
     size_t length;
@@ -1041,10 +1042,11 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             rxBad++;
             airTime->logAirtime(RX_ALL_LOG, rxMsec);
             // One such frame is often just a frame whose start was wiped in the buffer, and restarting RX is enough for a slip
-            // too. Two in a row mean the restart did not help.
+            // too. A second after that restart means it did not help; one in the same batch comes before it.
             if (rxBufferCanSlip()) {
+                if (lastFrameToNodeZero && !restartWasPending)
+                    rxBufferSuspect = true;
                 rxRestartPending = true;
-                rxBufferSuspect = lastFrameToNodeZero;
                 lastFrameToNodeZero = true;
             }
         } else {
