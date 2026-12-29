@@ -361,7 +361,7 @@ void drawRadarOverlay(OLEDDisplay *display, int16_t x, int16_t y)
 
     // Only the nearest entries can appear in the list or radar.
     constexpr int kMaxEntries = 10;
-    Entry entries[kMaxEntries];
+    Entry entries[kMaxEntries]{};
     int entryCount = 0;
 
     const bool favoritesOnly = config.display.radar_favorites_only;
