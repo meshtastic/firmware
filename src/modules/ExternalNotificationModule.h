@@ -110,15 +110,18 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
 
     virtual bool wantPacket(const meshtastic_MeshPacket *p) override;
 
-    // Drive the configured buzzer output (I2S, PWM ringtone, or plain GPIO).
     void triggerBuzzerOutput();
     void triggerVibraOutput();
-    void armNagCycle();
+    void armNagCycle(bool hasOtherOutputs);
 
     bool isNagging = false;
 
     bool isSilenced = false;
     bool buzzerShouldAlert = false;
+#ifdef HAS_I2S
+    bool i2sRingtone = false;
+    bool hasNonAudioAlert = false;
+#endif
 
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
                                                                  meshtastic_AdminMessage *request,

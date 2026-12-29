@@ -3446,6 +3446,16 @@ bool NodeDB::saveProto(const char *filename, size_t protoSize, const pb_msgdesc_
     return okay;
 }
 
+bool NodeDB::saveUIConfig(const meshtastic_DeviceUIConfig &candidate)
+{
+    if (!saveProto(uiconfigFileName, meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &candidate))
+        return false;
+
+    // Subsequent volume-only edits must start from the full config that was persisted.
+    uiconfig = candidate;
+    return true;
+}
+
 bool NodeDB::saveChannelsToDisk()
 {
 

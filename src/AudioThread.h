@@ -10,6 +10,8 @@
 #include <memory>
 
 #ifdef HAS_I2S
+#include "NodeDB.h"
+#include "buzz/SpeakerVolume.h"
 #include <AudioFileSourcePROGMEM.h>
 #include <AudioGeneratorRTTTL.h>
 #include <AudioOutputI2S.h>
@@ -38,8 +40,16 @@ class AudioThread : public concurrency::OSThread
   public:
     AudioThread() : OSThread("Audio") { initOutput(); }
 
-    void beginRttl(const void *data, uint32_t len)
+    static bool isSpeakerMuted() { return uiconfig.speaker_volume == meshtastic_DeviceUIConfig_SpeakerVolume_VOLUME_MUTE; }
+
+    void applySpeakerVolume() { audioOut->SetGain(AUDIO_OUTPUT_GAIN * speakerVolume::scale(uiconfig.speaker_volume)); }
+
+    bool beginRttl(const void *data, uint32_t len)
     {
+        // Enabling the amp can take I2S away from an independent feedback tone.
+        if (isSpeakerMuted())
+            return false;
+        applySpeakerVolume();
         ampEnable(true);
         setCPUFast(true);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
@@ -47,14 +57,19 @@ class AudioThread : public concurrency::OSThread
 #ifdef AUDIO_RTTTL_SAMPLE_RATE
         i2sRtttl->SetRate(AUDIO_RTTTL_SAMPLE_RATE);
 #endif
-        if (i2sRtttl->begin(rtttlFile.get(), audioOut.get()))
-            playLeadIn();
+        if (!i2sRtttl->begin(rtttlFile.get(), audioOut.get())) {
+            stop();
+            return false;
+        }
+        playLeadIn();
+        return true;
     }
 
     // Also handles actually playing the RTTTL, needs to be called in loop
     bool isPlaying()
     {
         if (i2sRtttl != nullptr) {
+            applySpeakerVolume();
             return i2sRtttl->isRunning() && i2sRtttl->loop();
         }
         return false;
@@ -75,6 +90,9 @@ class AudioThread : public concurrency::OSThread
 
     void readAloud(const char *text)
     {
+        if (isSpeakerMuted())
+            return;
+        applySpeakerVolume();
         if (i2sRtttl != nullptr) {
             i2sRtttl->stop();
             i2sRtttl = nullptr;
@@ -137,7 +155,7 @@ class AudioThread : public concurrency::OSThread
     {
         audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S));
         audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
-        audioOut->SetGain(AUDIO_OUTPUT_GAIN);
+        applySpeakerVolume();
     };
 
     std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl = nullptr;

@@ -94,8 +94,14 @@ int32_t ExternalNotificationModule::runOnce()
         uint32_t delay = EXT_NOTIFICATION_MODULE_OUTPUT_MS;
         bool isRtttlPlaying = rtttl::isPlaying();
 #ifdef HAS_I2S
-        // audioThread->isPlaying() also handles actually playing the RTTTL, needs to be called in loop
-        isRtttlPlaying = isRtttlPlaying || audioThread->isPlaying();
+        if (i2sRingtone && (!moduleConfig.external_notification.use_i2s_as_buzzer || AudioThread::isSpeakerMuted())) {
+            audioThread->stop();
+            i2sRingtone = false;
+            if (!hasNonAudioAlert)
+                isNagging = false;
+        }
+        // isPlaying() advances the decoder. Only service audio started by this module.
+        isRtttlPlaying = isRtttlPlaying || (i2sRingtone && audioThread->isPlaying());
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52)
         isRtttlPlaying = isRtttlPlaying || nrf52RtttlPlayer.isPlaying();
@@ -164,12 +170,10 @@ int32_t ExternalNotificationModule::runOnce()
 
         // Play RTTTL over i2s audio interface if enabled as buzzer
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
-        if (moduleConfig.external_notification.use_i2s_as_buzzer) {
-            if (audioThread->isPlaying()) {
-                // Continue playing
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
-                audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
-            }
+        if (i2sRingtone) {
+            // Each decoder loop handles at most one note or rest. Keep the second poll for short notes.
+            if (!audioThread->isPlaying() && isNagging && !Throttle::deadlinePassed(nagCycleCutoff))
+                triggerBuzzerOutput();
             // we need fast updates to play the RTTTL
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
         }
@@ -208,6 +212,10 @@ int32_t ExternalNotificationModule::runOnce()
  */
 bool ExternalNotificationModule::canBuzz()
 {
+#ifdef HAS_I2S
+    if (moduleConfig.external_notification.use_i2s_as_buzzer && AudioThread::isSpeakerMuted())
+        return false;
+#endif
     if (config.device.buzzer_mode != meshtastic_Config_DeviceConfig_BuzzerMode_DISABLED &&
         config.device.buzzer_mode != meshtastic_Config_DeviceConfig_BuzzerMode_SYSTEM_ONLY) {
         return true;
@@ -309,8 +317,10 @@ void ExternalNotificationModule::stopNow()
     LOG_INFO("Stop RTTTL playback");
     rtttl::stop();
 #ifdef HAS_I2S
-    LOG_INFO("Stop audioThread playback");
-    audioThread->stop();
+    if (i2sRingtone) {
+        audioThread->stop();
+        i2sRingtone = false;
+    }
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52)
     nrf52RtttlPlayer.stop();
@@ -469,14 +479,13 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
 
             // Alert GPIO Buzzer when receiving a bell = alertBellBuzzer: true
             // Alert GPIO Buzzer when receiving a message = alertMessageBuzzer: true
-            // If you are already buzzing, keep going
-            buzzerShouldAlert =
-                buzzerShouldAlert || (canBuzz() && ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
-                                                    (moduleConfig.external_notification.alert_message_buzzer && !is_muted)));
-
-            if (genericShouldAlert || vibraShouldAlert || buzzerShouldAlert) {
-                armNagCycle();
-            }
+            const bool requested = canBuzz() && ((moduleConfig.external_notification.alert_bell_buzzer && containsBell) ||
+                                                 (moduleConfig.external_notification.alert_message_buzzer && !is_muted));
+            const bool suppressed = buzzerModeIsDirectOnly && !isDmToUs && !containsBell;
+            const bool i2s = moduleConfig.external_notification.use_i2s_as_buzzer;
+            const bool buzzer = i2s ? requested && !suppressed : buzzerShouldAlert || requested;
+            if (genericShouldAlert || vibraShouldAlert || buzzer)
+                armNagCycle(genericShouldAlert || vibraShouldAlert);
 
             if (genericShouldAlert) {
                 LOG_INFO("externalNotificationModule - Generic alert");
@@ -491,9 +500,11 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
                 triggerVibraOutput();
             }
 
-            if (buzzerShouldAlert) {
+            if (buzzer) {
+                if (!i2s)
+                    buzzerShouldAlert = true;
                 LOG_INFO("externalNotificationModule - Buzzer alert");
-                if (buzzerModeIsDirectOnly && !isDmToUs && !containsBell) {
+                if (suppressed) {
                     LOG_INFO("Buzzer suppressed: mode DIRECT_MSG_ONLY");
                 } else {
                     // Buzz if buzzer mode is not in DIRECT_MSG_ONLY or is DM to us
@@ -513,8 +524,14 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
 void ExternalNotificationModule::triggerBuzzerOutput()
 {
     if (moduleConfig.external_notification.use_i2s_as_buzzer) {
-#if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
-        audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+#ifdef HAS_I2S
+#if !MESHTASTIC_EXCLUDE_RTTTL
+        i2sRingtone = audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+#endif
+        if (!i2sRingtone && !hasNonAudioAlert)
+            isNagging = false;
+#else
+        buzzerShouldAlert = true;
 #endif
     } else if (moduleConfig.external_notification.use_pwm) {
 #if !MESHTASTIC_EXCLUDE_RTTTL
@@ -541,8 +558,11 @@ void ExternalNotificationModule::triggerVibraOutput()
     setExternalState(1, true);
 }
 
-void ExternalNotificationModule::armNagCycle()
+void ExternalNotificationModule::armNagCycle([[maybe_unused]] bool hasOtherOutputs)
 {
+#ifdef HAS_I2S
+    hasNonAudioAlert = hasOtherOutputs || (isNagging && hasNonAudioAlert);
+#endif
     const uint32_t durationMs = moduleConfig.external_notification.nag_timeout
                                     ? moduleConfig.external_notification.nag_timeout * 1000UL
                                     : moduleConfig.external_notification.output_ms;
@@ -567,9 +587,7 @@ void ExternalNotificationModule::startNotification()
     if (!generic && !vibra && !buzzer)
         return;
 
-    buzzerShouldAlert |= buzzer;
-
-    armNagCycle();
+    armNagCycle(generic || vibra);
 
     if (generic) {
         LOG_INFO("externalNotificationModule - Generic alert");
@@ -580,6 +598,8 @@ void ExternalNotificationModule::startNotification()
         triggerVibraOutput();
     }
     if (buzzer) {
+        if (!moduleConfig.external_notification.use_i2s_as_buzzer)
+            buzzerShouldAlert = true;
         LOG_INFO("externalNotificationModule - Buzzer alert");
         triggerBuzzerOutput();
     }

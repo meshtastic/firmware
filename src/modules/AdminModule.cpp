@@ -497,7 +497,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
     case meshtastic_AdminMessage_store_ui_config_tag: {
         LOG_INFO("Storing device-ui config");
-        handleStoreDeviceUIConfig(r->store_ui_config);
+        if (!handleStoreDeviceUIConfig(r->store_ui_config))
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
         handled = true;
         break;
     }
@@ -1926,10 +1927,18 @@ void AdminModule::saveChanges(int saveWhat, bool shouldReboot)
     }
 }
 
-void AdminModule::handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uicfg)
+bool AdminModule::handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uicfg)
 {
 #if HAS_SCREEN
-    nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uicfg);
+    auto candidate = uicfg;
+    // Older clients send the entire UI config without a speaker level.
+    if (candidate.speaker_volume == meshtastic_DeviceUIConfig_SpeakerVolume_VOLUME_UNSPECIFIED)
+        candidate.speaker_volume = uiconfig.speaker_volume;
+    else if (candidate.speaker_volume > meshtastic_DeviceUIConfig_SpeakerVolume_VOLUME_MAX)
+        return false;
+    return nodeDB->saveUIConfig(candidate);
+#else
+    return true;
 #endif
 }
 
