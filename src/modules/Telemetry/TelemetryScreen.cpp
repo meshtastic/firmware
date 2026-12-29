@@ -9,12 +9,8 @@
 #include "UptimeClock.h"
 
 #if HAS_SCREEN
-#include "graphics/Screen.h"
-#include "graphics/ScreenFonts.h"
-#include "graphics/SharedUIDisplay.h"
 #include "graphics/draw/TelemetryRenderer.h"
-#include "graphics/images.h"
-#include <OLEDDisplay.h>
+#include <OLEDDisplayUi.h>
 #endif
 
 namespace telemetryscreen
