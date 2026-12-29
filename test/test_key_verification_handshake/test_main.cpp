@@ -704,7 +704,8 @@ void test_handshake_unsent_request_leaves_the_slot_free(void)
 void test_known_peer_number_sends_no_waiting_notification(void)
 {
     uint32_t number = 0;
-    enterNumber(exchangeToNumberPicker(number), number);
+    const uint64_t nonce = exchangeToNumberPicker(number);
+    enterNumber(nonce, number);
     TEST_ASSERT_EQUAL(1, serviceMock->notes.size());
     TEST_ASSERT_EQUAL_MESSAGE(1, finalPrompts(), "only the final prompt");
 }
