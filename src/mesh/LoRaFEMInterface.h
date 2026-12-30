@@ -5,7 +5,7 @@
 #include "mesh/generated/meshtastic/config.pb.h"
 #include <stdint.h>
 
-typedef enum { GC1109_PA, KCT8103L_PA, OTHER_FEM_TYPES } LoRaFEMType;
+typedef enum { GC1109_PA, KCT8103L_PA, STATION_G3_FEM, OTHER_FEM_TYPES } LoRaFEMType;
 
 class LoRaFEMInterface
 {
@@ -31,7 +31,8 @@ class LoRaFEMInterface
     void saveLnaAutoDecision(void);
     /** Gain ahead of the radio that its RSSI includes; subtract it to refer a reading to the antenna */
     int16_t getRxLnaGainDb(void) { return (lna_can_control && lna_enabled) ? lna_gain_db : 0; }
-    int8_t powerConversion(int8_t loraOutputPower);
+    /** int, not int8_t: subtracting PA gain from a very low request would wrap to a high drive */
+    int powerConversion(int loraOutputPower);
     bool isLnaCanControl(void) { return lna_can_control; }
 
   private:

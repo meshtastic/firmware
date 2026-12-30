@@ -174,6 +174,7 @@ if ($buildMsi) {
         -d ProductCode=$productCode `
         -d BinaryPath=$BinaryPath `
         -d ConfigPath=$SampleConfigPath `
+        -d PresetDir=$(Join-Path $RepoRoot 'bin/config.d') `
         -o $msiPath
     if ($LASTEXITCODE -ne 0) {
         throw "wix build failed with exit code $LASTEXITCODE. If the Util extension is missing: wix extension add -g WixToolset.Util.wixext/5.0.2"
@@ -236,8 +237,8 @@ Description: |-
   meshtasticd is the native build of the Meshtastic firmware. It drives a LoRa radio attached
   over SPI or a CH341 USB bridge and exposes the same TCP API as a Meshtastic device, so any
   Meshtastic client can connect to it. Installs as an auto-starting Windows service reading
-  %ProgramData%\Meshtastic\config.yaml; without a radio configured there it runs in
-  simulated-radio mode.
+  %ProgramData%\Meshtastic\config.yaml. Supported CH341 USB radios are detected automatically once
+  the WCH CH341PAR driver is installed.
 Moniker: meshtasticd
 Tags:
   - daemon

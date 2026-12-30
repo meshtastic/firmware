@@ -116,12 +116,12 @@ namespace
 {
 constexpr uint8_t FILES_MANIFEST_LEVELS = 3;
 constexpr size_t FILES_MANIFEST_MAX_COUNT = 64;
+} // namespace
 
 void releaseFilesManifest(std::vector<meshtastic_FileInfo> &filesManifest)
 {
     std::vector<meshtastic_FileInfo>().swap(filesManifest);
 }
-} // namespace
 
 // Flag to indicate a heartbeat was received and we should send queue status
 bool heartbeatReceived = false;
@@ -567,6 +567,12 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             break;
 #if !MESHTASTIC_EXCLUDE_MQTT
         case meshtastic_ToRadio_mqttClientProxyMessage_tag:
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            if (!getAdminAuthorized()) {
+                LOG_INFO("Lockdown: drop MQTT proxy msg");
+                break;
+            }
+#endif
             LOG_TRACE("Got MqttClientProxy message");
             if (state != STATE_SEND_PACKETS) {
                 LOG_WARN("Ignore MqttClientProxy msg during config handshake");
@@ -590,6 +596,12 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             // Default nonce (0) remains a plain keepalive that triggers
             // a queue-status reply.
             if (toRadioScratch.heartbeat.nonce == 1) {
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+                if (!getAdminAuthorized()) {
+                    LOG_INFO("Lockdown: drop heartbeat");
+                    break;
+                }
+#endif
                 if (nodeInfoModule) {
                     LOG_INFO("Broadcast nodeinfo ping (serial)");
                     nodeInfoModule->sendOurNodeInfo(NODENUM_BROADCAST, true, 0, true);
@@ -2110,6 +2122,7 @@ bool PhoneAPI::handleToRadioPacket(meshtastic_MeshPacket &p)
                          meshtastic_ClientNotification_NotificationType_TRACEROUTE_RATE_LIMITED);
         meshtastic_QueueStatus qs = router->getQueueStatus();
         service->sendQueueStatusToPhone(qs, 0, p.id);
+        service->sendRoutingErrorResponse(meshtastic_Routing_Error_RATE_LIMIT_EXCEEDED, &p);
         return false;
     } else if (p.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP && isBroadcast(p.to) && p.hop_limit > 0) {
         sendNotification(meshtastic_LogRecord_Level_WARNING, p.id, "Multi-hop traceroute to broadcast address is not allowed",
@@ -2125,6 +2138,7 @@ bool PhoneAPI::handleToRadioPacket(meshtastic_MeshPacket &p)
         LOG_WARN("Rate limit portnum %d", p.decoded.portnum);
         meshtastic_QueueStatus qs = router->getQueueStatus();
         service->sendQueueStatusToPhone(qs, 0, p.id);
+        service->sendRoutingErrorResponse(meshtastic_Routing_Error_RATE_LIMIT_EXCEEDED, &p);
         // FIXME: Figure out why this continues to happen
         // sendNotification(meshtastic_LogRecord_Level_WARNING, p.id, "Position can only be sent once every 5 seconds");
         return false;

@@ -22,6 +22,9 @@ class RoutingModule : public ProtobufModule<meshtastic_Routing>
     // Given the hopStart and hopLimit upon reception of a request, return the hop limit to use for the response
     uint8_t getHopLimitForResponse(const meshtastic_MeshPacket &mp);
 
+    /// Licensed (ham) mode only: a packet to or from a node known to be unlicensed, which we neither relay nor pass to the client
+    static bool isUnlicensedTraffic(const meshtastic_MeshPacket &mp);
+
   protected:
     friend class Router;
 

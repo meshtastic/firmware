@@ -90,9 +90,9 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 
 #define HAS_SCREEN 1
 
-#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 100
-#define SCREEN_BRIGHTNESS_LEVEL_HIGH 160
-#define SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH 255
+#define SCREEN_BRIGHTNESS_LEVEL_LOW 100
+#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 160
+#define SCREEN_BRIGHTNESS_LEVEL_HIGH 255
 
 // SPI Configuration (SX1262)
 #define SPI_INTERFACES_COUNT 1
@@ -114,8 +114,8 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 // SX1262 drives a 1 W external PA; use the fixed PA config, not RadioLib's table.
 #define SX126X_NO_POWER_OPTIMIZATION_TABLE
 
-// Chip-side drive ceiling; limitPower() already subtracted the PA gain. TODO: verify on bench.
-#define SX126X_MAX_POWER 22
+// Seeed's Wio-SX1262-1W datasheet allows 12 dBm drive at most; above 15 risks PA damage.
+#define SX126X_MAX_POWER 12
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Power Management
@@ -147,8 +147,8 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #define GPS_L76K
 #ifdef GPS_L76K
-#define GPS_TX_PIN D6 // P0.26 - This is data from the MCU
-#define GPS_RX_PIN D7 // P0.27 - This is data from the GNSS
+#define GPS_TX_PIN D6 // P0.27 - This is data from the MCU
+#define GPS_RX_PIN D7 // P0.26 - This is data from the GNSS
 #define HAS_GPS 1
 #define GPS_BAUDRATE 9600
 #define GPS_THREAD_INTERVAL 50

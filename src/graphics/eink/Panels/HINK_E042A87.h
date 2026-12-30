@@ -14,9 +14,9 @@ class HINK_E042A87 : public PanelProfile
     {
         prePowerOn();
         SPIClass *spi = beginSpi();
-        auto *drv = new NicheGraphics::Drivers::HINK_E042A87();
-        drv->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
-        return drv;
+        auto *driver = new NicheGraphics::Drivers::HINK_E042A87();
+        driver->begin(spi, pinDC(), pinCS(), pinBusy(), pinReset());
+        return driver;
     }
 };
 } // namespace NicheGraphics::Panels

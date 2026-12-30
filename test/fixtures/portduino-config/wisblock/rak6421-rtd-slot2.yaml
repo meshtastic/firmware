@@ -1,0 +1,12 @@
+# CLEAN. A RAK13300 in IO extension slot 1, a RAK12022 in IO extension slot 2 and a RAK1901 in
+# sensor slot A. Expect the radio on spidev0.0, the MAX31865 on spidev0.1 with 3 wires and DRDY
+# on GPIO18, and /dev/i2c-1, with no findings.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13300
+    IOExtSlot2: RAK12022
+    SensorSlotA: RAK1901

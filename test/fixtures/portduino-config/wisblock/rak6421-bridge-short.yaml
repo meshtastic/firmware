@@ -1,0 +1,11 @@
+# FAULT: SB18 closed with the factory SB17, joining GPIO24 and GPIO19 on IOExtSlot1 IO5. Expect one
+# ERROR naming both bridges, no extra not-connected WARN, and exit 1.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  SolderBridges:
+    SB18: closed
+  Slots:
+    IOExtSlot1: RAK13300

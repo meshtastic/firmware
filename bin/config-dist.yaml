@@ -10,6 +10,10 @@ Lora:
   # This will be overridden by configs from config.d
   Module: auto
 
+  # Testing only: drop received LoRa frames transmitted by these nodes, matched by the packet's relay
+  # byte (the last byte of a node number). Full node numbers: 0xea618fb4, !a28e145b, or decimal.
+  # IgnoreRelayNodes: [!a28e145b, 0xea618fb4]
+
 #  # Uncomment to enable Simulation mode, or use --sim
 #  Module: sim
 
@@ -121,6 +125,13 @@ GPS:
 #  ExtraPins:
 #    - 22
 
+### Serial module: the host tty it reads and writes, in place of rxd/txd pins.
+### pty:<link> creates a virtual port and links it at <link> for another program to open.
+
+#SerialModule:
+#  Path: /dev/ttyUSB1
+#  Path: pty:/tmp/meshserial
+
 ### Specify I2C device, or leave blank for none
 
 I2C:
@@ -163,6 +174,13 @@ Display:
 
 ### You can also specify the spi device for the display to use
 # spidev: spidev0.0
+
+### Virtual panel: no hardware, seen only through the screen mirror (capture_display, the app's mirror).
+### BaseUI draws as it would on a device of this size; the native-baseui-* envs pick the device class.
+### How to use it: variants/native/portduino/VIRTUAL_DISPLAY.md
+#  Panel: Virtual
+#  Width: 128
+#  Height: 64
 
 ### HUB75 RGB LED matrix panel (Raspberry Pi only, via hzeller/rpi-rgb-led-matrix).
 ### Requires the librgbmatrix library to be installed (so `pkg-config rgbmatrix` resolves) and
@@ -258,6 +276,9 @@ Logging:
 
 Webserver:
 #  Port: 9443 # Port for Webserver & Webservices
+#  HTTPPort: 9080 # Also serve them without TLS on this port, plain HTTP and WebSocket. Off unless set; needs Port
+#  HTTPBindAll: false # HTTPPort listens on loopback only; true opens it, unencrypted, to every interface
+#  Hostname: mesh.example.org # Answer browsers that use this name too (e.g. behind a reverse proxy); IPs and this host's own name always work
 #  RootPath: /usr/share/meshtasticd/web # Root Dir of WebServer
 #  SSLKey: /etc/meshtasticd/ssl/private_key.pem # Path to SSL Key, generated if not present
 #  SSLCert: /etc/meshtasticd/ssl/certificate.pem # Path to SSL Certificate, generated if not present
