@@ -22,6 +22,8 @@
 //   - host: webHostAllowed() is what stops DNS rebinding, where a page on a name the attacker controls is
 //     pointed at the node's address and then counts as the node's own origin. Without it any web page could
 //     drive the API that way; too strict, and browsing to the node by IP or by its own name breaks.
+//   - configured host: a node reached by the name its router's DNS gives it (http://meshtastic-ab12.lan) answers 403
+//     with no setting to allow it, or a setting that is not an http(s) origin, or a look-alike name, lets a host in.
 //   - length: a full IPv6 origin with a port (the longest a user is likely to set) cut short by the field's
 //     max_size and never matching again.
 #include "TestUtil.h"
@@ -201,6 +203,38 @@ void test_host_other_names_are_refused()
         TEST_ASSERT_FALSE_MESSAGE(hostOk(host), host);
 }
 
+void test_host_of_the_configured_origin_is_allowed()
+{
+    TEST_ASSERT_FALSE_MESSAGE(webHostAllowed("meshtastic-ab12.lan"), "refused until it is configured");
+
+    setAllowedOrigin("http://Meshtastic-ab12.lan/");
+    TEST_ASSERT_TRUE(webHostAllowed("meshtastic-ab12.lan"));
+    TEST_ASSERT_TRUE(webHostAllowed("meshtastic-ab12.lan:80"));
+    TEST_ASSERT_TRUE(webOriginAllowed("http://meshtastic-ab12.lan", "meshtastic-ab12.lan"));
+
+    setAllowedOrigin("https://node.example.org:8443");
+    TEST_ASSERT_TRUE_MESSAGE(webHostAllowed("node.example.org:8443"), "the port is not part of the name");
+}
+
+void test_only_the_configured_host_name_is_added()
+{
+    setAllowedOrigin("http://meshtastic-ab12.lan");
+    const char *const refused[] = {
+        "evil.example",
+        "meshtastic-ab12.lan.evil.example", // configured name as a prefix
+        "evilmeshtastic-ab12.lan",          // configured name as a suffix
+        "meshtastic-ab12.la",               // minus its last character
+    };
+    for (const char *host : refused)
+        TEST_ASSERT_FALSE_MESSAGE(webHostAllowed(host), host);
+
+    const char *const notOrigins[] = {"node.lan", "ftp://node.lan", "http://", "null"};
+    for (const char *setting : notOrigins) {
+        setAllowedOrigin(setting);
+        TEST_ASSERT_FALSE_MESSAGE(webHostAllowed("node.lan"), setting);
+    }
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -219,6 +253,8 @@ void setup()
     RUN_TEST(test_host_addresses_and_localhost_are_allowed);
     RUN_TEST(test_host_own_names_are_allowed);
     RUN_TEST(test_host_other_names_are_refused);
+    RUN_TEST(test_host_of_the_configured_origin_is_allowed);
+    RUN_TEST(test_only_the_configured_host_name_is_added);
     exit(UNITY_END());
 }
 
