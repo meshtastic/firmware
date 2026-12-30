@@ -1,4 +1,5 @@
 #include "WebOrigin.h"
+#include "FSCommon.h"
 #include "NodeDB.h"
 #include <cctype>
 #include <cstdio>
@@ -187,4 +188,42 @@ bool webHostAllowed(const char *host)
     const char *names[] = {configuredName};
     return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #endif
+}
+
+bool webStaticNameAllowed(const char *name)
+{
+    return isValidFilename(name);
+}
+
+bool webStaticDeleteAllowed(const char *name)
+{
+    return name && strncmp(name, "static/", 7) == 0 && webStaticNameAllowed(name + 7);
+}
+
+std::string htmlEscape(const std::string &text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        switch (c) {
+        case '&':
+            out += "&amp;";
+            break;
+        case '<':
+            out += "&lt;";
+            break;
+        case '>':
+            out += "&gt;";
+            break;
+        case '"':
+            out += "&quot;";
+            break;
+        case '\'':
+            out += "&#39;";
+            break;
+        default:
+            out += c;
+        }
+    }
+    return out;
 }
