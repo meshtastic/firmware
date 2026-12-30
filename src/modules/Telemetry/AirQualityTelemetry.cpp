@@ -519,6 +519,8 @@ bool AirQualityTelemetryModule::getAirQualityTelemetry(meshtastic_Telemetry *m)
         hasSensor = true;
     }
 
+    if (!valid || !hasSensor)
+        readings.clearLocal();
     return valid && hasSensor;
 }
 

@@ -73,7 +73,9 @@ class PowerProbe : public PowerTelemetryModule
 class AirQualityProbe : public AirQualityTelemetryModule
 {
   public:
+    using AirQualityTelemetryModule::getAirQualityTelemetry;
     using AirQualityTelemetryModule::handleReceivedProtobuf;
+    telemetryscreen::Readings &cachedReadings() { return readings; }
     const meshtastic_MeshPacket *storedPacket() const
     {
         uint32_t atMs;
@@ -469,10 +471,50 @@ void test_eink_pages_use_long_dwell_and_report_changes()
     TEST_ASSERT_FALSE(changed);
 }
 
+void test_local_refresh_recovers_without_overriding_new_remote()
+{
+    using telemetryscreen::Source;
+    telemetryscreen::Readings readings;
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    readings.clearLocal();
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::Mesh));
+    readings.storeLocal(packet);
+    uint32_t atMs;
+    TEST_ASSERT_EQUAL_UINT32(LOCAL_NODE, readings.shown(Source::Mesh, atMs)->from);
+    readings.clearLocal();
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    TEST_ASSERT_FALSE(readings.isShowingLocal(Source::Mesh));
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::LocalSensor));
+    TEST_ASSERT_FALSE(readings.isShowingLocal(Source::FavoriteNodesOnly));
+}
+
+void test_air_quality_sampling_failure_clears_only_local()
+{
+    auto &readings = airQualityProbe->cachedReadings();
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    meshtastic_Telemetry sample = meshtastic_Telemetry_init_zero;
+    // No initialized sensors can provide a valid sample in this test fixture.
+    TEST_ASSERT_FALSE(airQualityProbe->getAirQualityTelemetry(&sample));
+    uint32_t atMs;
+    TEST_ASSERT_NULL(readings.shown(telemetryscreen::Source::LocalSensor, atMs));
+    TEST_ASSERT_EQUAL_UINT32(REQUESTER, readings.shown(telemetryscreen::Source::Mesh, atMs)->from);
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_local_refresh_recovers_without_overriding_new_remote);
+    RUN_TEST(test_air_quality_sampling_failure_clears_only_local);
     RUN_TEST(test_clearing_local_keeps_remote_readings);
     RUN_TEST(test_eink_pages_use_long_dwell_and_report_changes);
     RUN_TEST(test_pages_start_at_zero_and_reset_immediately);
