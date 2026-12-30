@@ -785,21 +785,16 @@ void RadioLibInterface::startRelayBackoff(const meshtastic_MeshPacket *p, uint32
 
 void RadioLibInterface::resumeTransmitDelay()
 {
-    const uint32_t busyMs = rxBusyMs;
-    rxBusyMs = 0;
-
     const meshtastic_MeshPacket *p = txQueue.getFront();
     if (p && !p->tx_after && p->from == relayBackoff.from && p->id == relayBackoff.id) {
         const uint32_t elapsed = Time::getMillis() - relayBackoff.startMs;
-        const uint32_t waited = elapsed > busyMs ? elapsed - busyMs : 0;
+        const uint32_t waited = elapsed > relayBackoff.rxMs ? elapsed - relayBackoff.rxMs : 0;
         // With less than a slot left, this frame took our turn. Others can be at the same point, so draw again.
         if (waited + slotTimeMsec <= relayBackoff.delayMs) {
             startRelayBackoff(p, relayBackoff.delayMs - waited);
             return;
         }
     }
-    // Forget a relay's delay while another packet is first: it would miss the frames received until its turn
-    relayBackoff = {};
     setTransmitDelay();
 }
 
@@ -814,14 +809,16 @@ bool RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay, bool allo
 {
     // Where the driver wants it, fire at once so the radio thread writes the payload while RX runs, then wait out the
     // rest of the backoff
-    txStageDueMs = 0;
+    uint32_t stageDueMs = 0;
     if (delay >= TX_STAGE_EARLY_MIN_MS && wantsEarlyTxStage()) {
-        txStageDueMs = Time::timerEndsAtMillis(delay);
+        stageDueMs = Time::timerEndsAtMillis(delay);
         delay = 1;
     }
-    if (allowShorten)
-        return notifyLaterOrShorten(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
-    return notifyLater(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+    const bool scheduled = allowShorten ? notifyLaterOrShorten(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite)
+                                        : notifyLater(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+    if (scheduled)
+        txStageDueMs = stageDueMs;
+    return scheduled;
 }
 
 /**
@@ -987,7 +984,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     rxCapturedHeader = captured; // null on the thread path, where the chip still holds this frame's status
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
-    rxBusyMs += rxMsec;
+    relayBackoff.rxMs += rxMsec;
 
     // The chip checks a payload CRC only when the header says there is one, and every Meshtastic sender sets it
     bool headerOmitsCrc;
@@ -1540,6 +1537,7 @@ bool RadioLibInterface::takeCapturedFrame(CapturedRxInfo &info)
     if (rxReadoutDropped != loggedDropped || rxReadoutBadLength != loggedBadLength) {
         loggedDropped = rxReadoutDropped;
         loggedBadLength = rxReadoutBadLength;
+        relayBackoff = {}; // the lost frame's airtime is unknown, so a relay has to draw again
         LOG_WARN("RX readout task: %u frames read, %u dropped (ring full), %u bad length", (unsigned)rxReadoutFrames,
                  (unsigned)loggedDropped, (unsigned)loggedBadLength);
     }

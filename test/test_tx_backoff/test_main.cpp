@@ -70,8 +70,10 @@ struct PhyHolder {
 class TestRadio : private PhyHolder, public RadioLibInterface
 {
   public:
-    bool hearing = false;     // a frame this node can decode is arriving
-    bool channelBusy = false; // what a CAD finds
+    bool hearing = false;        // a frame this node can decode is arriving
+    bool channelBusy = false;    // what a CAD finds
+    bool notifyDuringRx = false; // another ISR_RX is raised while a frame is handled
+    bool stagesEarly = false;
     using RadioLibInterface::clampToLateRebroadcastWindow;
 
     TestRadio() : RadioLibInterface(nullptr, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, &phy)
@@ -118,7 +120,13 @@ class TestRadio : private PhyHolder, public RadioLibInterface
     int16_t getCurrentRSSI() override { return -120; }
     bool isChannelActive() override { return channelBusy; }
     bool isActivelyReceiving() override { return hearing; }
-    void addReceiveMetadata(meshtastic_MeshPacket *) override {}
+    void addReceiveMetadata(meshtastic_MeshPacket *) override
+    {
+        if (notifyDuringRx)
+            notify(ISR_RX, false);
+        notifyDuringRx = false;
+    }
+    bool wantsEarlyTxStage() const override { return stagesEarly; }
     void setRadioIsr(void (*)()) override {}
     void clearRadioIsr() override {}
 };
@@ -185,6 +193,16 @@ void test_relay_severalFramesTakeOffOnlyTheTimeBetweenThem()
     TEST_ASSERT_EQUAL_UINT32(delay - 2000, radio->timerDelay());
 }
 
+// The pending notification keeps the first frame from re-arming the timer, so the second has to account for both
+void test_relay_frameHandledWithAnotherPendingIsNotTimeWaited()
+{
+    const uint32_t delay = queuePacket(1, STRONG_SNR, 6000);
+    radio->notifyDuringRx = true;
+    radio->receive(T0 + 1000);
+    radio->receive(Time::getMillis() + 700);
+    TEST_ASSERT_EQUAL_UINT32(delay - 1700, radio->timerDelay());
+}
+
 void test_relay_queuedDuringAFrameKeepsItsWholeDelay()
 {
     const uint32_t delay = queuePacket(1, STRONG_SNR, 5000);
@@ -248,16 +266,31 @@ void test_relay_doesNotTakeOverAnotherPacketsDelay()
                                              "a weakly heard relay's window ends at slot 24");
 }
 
-// While an own packet was first in the queue, a frame arrived that the relay's delay does not account for
-void test_relay_behindACancelledPacketDrawsAgain()
+// A radio that writes the payload early keeps its deadline apart from the timer
+void test_stagedRelay_packetQueuedBehindDoesNotDelayIt()
+{
+    radio->stagesEarly = true;
+    queuePacket(1, STRONG_SNR);
+    radio->runTimer();
+    Time::advanceTestMillis(radio->timerDelay() - 1);
+    queuePacket(2, STRONG_SNR);
+    Time::advanceTestMillis(1);
+    radio->runTimer();
+    TEST_ASSERT_TRUE(radio->isSendingNow());
+    radio->finishSending();
+}
+
+// The frame that arrives while an own packet is first in the queue is not time the relay waited either
+void test_relay_behindACancelledPacketStillResumes()
 {
     const uint32_t delay = queuePacket(1, STRONG_SNR, 5000);
     Time::advanceTestMillis(100);
     queuePacket(2, 0, 0, meshtastic_MeshPacket_Priority_ACK);
     radio->receive(T0 + 200);
+    const uint32_t frameMs = Time::getMillis() - (T0 + 200);
     radio->cancelSending(ORIGIN, 2);
-    radio->receive(T0 + delay - 10 * radio->slotMs());
-    TEST_ASSERT_GREATER_OR_EQUAL_UINT32_MESSAGE(16 * radio->slotMs(), radio->timerDelay(), "a relay's window starts at slot 16");
+    radio->receive(T0 + delay - 400);
+    TEST_ASSERT_EQUAL_UINT32(400 + frameMs, radio->timerDelay());
 }
 
 void test_ownPacket_drawsAgain()
@@ -316,13 +349,15 @@ void setup()
     RUN_TEST(test_relay_resumesAfterReceivedFrame);
     RUN_TEST(test_relay_resumesAfterDamagedFrame);
     RUN_TEST(test_relay_severalFramesTakeOffOnlyTheTimeBetweenThem);
+    RUN_TEST(test_relay_frameHandledWithAnotherPendingIsNotTimeWaited);
     RUN_TEST(test_relay_queuedDuringAFrameKeepsItsWholeDelay);
     RUN_TEST(test_relay_timerEndingDuringAFrameStillResumes);
     RUN_TEST(test_relay_busyChannelScanStillResumes);
     RUN_TEST(test_relay_withLessThanASlotLeftDrawsAgain);
     RUN_TEST(test_relay_signalThatNeverCompletesDoesNotBlockIt);
     RUN_TEST(test_relay_doesNotTakeOverAnotherPacketsDelay);
-    RUN_TEST(test_relay_behindACancelledPacketDrawsAgain);
+    RUN_TEST(test_stagedRelay_packetQueuedBehindDoesNotDelayIt);
+    RUN_TEST(test_relay_behindACancelledPacketStillResumes);
     RUN_TEST(test_ownPacket_drawsAgain);
     RUN_TEST(test_lateWindowPacket_keepsItsDeadline);
     delete router;

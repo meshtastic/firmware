@@ -456,10 +456,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         PacketId id = 0;
         uint32_t startMs = 0;
         uint32_t delayMs = 0;
+        uint32_t rxMs = 0; // airtime of the frames received since startMs
     } relayBackoff;
-
-    /** Airtime of the frames received since resumeTransmitDelay() last ran */
-    uint32_t rxBusyMs = 0;
 
     /** Schedule a relay's delay and, if that took effect, remember it */
     void startRelayBackoff(const meshtastic_MeshPacket *p, uint32_t delay, bool allowShorten = false);
