@@ -944,10 +944,12 @@ void test_hoplimit_decrement_when_resolved_not_favorite(void)
     TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p)); // unique but not a favorite -> decrement
 }
 
-// shouldDecrementHopLimit() in src/mesh/Router.cpp resolves relay_node among fresh direct neighbors before it widens to
-// favorites and routers further out. The relay was heard over the air, so a node two hops away cannot have sent this
-// copy, and must not cost a favorite router's free hop just by sharing its last byte. Before the direct-neighbor pass,
-// any such collision made the wide resolution ambiguous and every packet the favorite relayed was charged a hop.
+// shouldDecrementHopLimit() in src/mesh/Router.cpp keeps the hop when relay_node matches exactly one favorite router,
+// and counts nothing else. The free hop is only ever given to a favorite router, so a node that is not one can add
+// nothing but a collision, and a collision charged every packet the favorite relayed for as long as the other node
+// stayed in NodeDB. The cases below are the kinds of node that used to collide: a router nobody favorited, whether a
+// neighbor or further out, a CLIENT_MUTE, which never relays at all, and a plain CLIENT. The price is that a relay
+// by the colliding node rides free too.
 void test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
@@ -957,26 +959,87 @@ void test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte(voi
     TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
 }
 
-// The other side of the direct-neighbor pass: when the one neighbor with the byte is not a favorite router, that
-// neighbor is taken as the relay and the hop is charged, even though a favorite router further out shares the byte.
-// Preferring the favorite here would hand a free hop to any neighbor that collides with one.
-void test_hoplimit_decrement_when_neighbor_with_byte_is_not_favorite(void)
+void test_hoplimit_preserve_favorite_router_colliding_with_router_neighbor(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER); // direct neighbor, not a favorite
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+// The muted node is a favorite here, so it is the role and not the missing favorite flag that keeps it out.
+void test_hoplimit_preserve_favorite_router_colliding_with_favorite_mute(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE, /*favorite=*/true);
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+// This case was charged before, on the grounds that the neighbor is the likelier sender of the copy we heard.
+void test_hoplimit_preserve_favorite_router_colliding_with_client_neighbor(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
     mockNodeDB->addNode(0x000007AB, 0, false, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
     mockNodeDB->addNode(0x000005AB, 0, true, 60); // direct neighbor, plain CLIENT
     meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
-    TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p));
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
 }
 
-// A favorite router whose hop distance is unknown is no direct neighbor as far as NodeDB knows, so the direct pass
-// finds nothing. The wide pass must still run and keep its free hop, as it did before the direct pass was added.
+// What NodeDB records about a favorite router's distance and age does not decide its free hop. hops_away is
+// overwritten by every packet processed from a node, so a router's own packet arriving first through another relay
+// makes a real neighbor read as one hop out, and a router favorited before it was heard has no distance at all.
+// last_heard moves only on a node's own packets, which a router sends 12 hours apart by default, never on what it
+// relays. A gate on either would charge a correctly configured favorite router for hours at a time.
 void test_hoplimit_preserve_favorite_router_of_unknown_distance(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
     mockNodeDB->addNode(0x000007AB, 0, false, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
     meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
     TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+void test_hoplimit_preserve_favorite_router_recorded_one_hop_away_and_long_unheard(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 1, true, 13 * 60 * 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+// The free hop is for every infrastructure role, not ROUTER alone: a ROUTER_LATE or CLIENT_BASE favorite relays for
+// the same reason and must keep it. isZeroCostHopRole() in src/mesh/Router.cpp is the only place that list lives, so
+// a role dropped from it would silently charge that role's relays a hop.
+void test_hoplimit_preserve_favorite_router_late_and_client_base(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE, /*favorite=*/true);
+    mockNodeDB->addNode(0x000007CD, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, /*favorite=*/true);
+    meshtastic_MeshPacket late = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&late));
+    meshtastic_MeshPacket base = makeRelayedPacket(0xCD, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&base));
+}
+
+// A favorite is not enough on its own: favoriting a client marks a contact, not a zero-cost peer, and a hop kept for
+// every favorite would let ordinary traffic between friends cross the mesh without ever running out of hops.
+void test_hoplimit_decrement_when_only_a_favorite_client_has_the_byte(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000005AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p));
+}
+
+// An ignored node is one the operator has shut out, and that outranks the favorite flag if both are set.
+void test_hoplimit_decrement_when_favorite_router_is_ignored(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true, /*ignored=*/true);
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p));
 }
 
 // ===========================================================================
@@ -1980,8 +2043,14 @@ void setup()
     RUN_TEST(test_hoplimit_decrement_on_colliding_favorites);
     RUN_TEST(test_hoplimit_decrement_when_resolved_not_favorite);
     RUN_TEST(test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte);
-    RUN_TEST(test_hoplimit_decrement_when_neighbor_with_byte_is_not_favorite);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_colliding_with_router_neighbor);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_colliding_with_favorite_mute);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_colliding_with_client_neighbor);
     RUN_TEST(test_hoplimit_preserve_favorite_router_of_unknown_distance);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_recorded_one_hop_away_and_long_unheard);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_late_and_client_base);
+    RUN_TEST(test_hoplimit_decrement_when_only_a_favorite_client_has_the_byte);
+    RUN_TEST(test_hoplimit_decrement_when_favorite_router_is_ignored);
 
     printf("\n=== event-coordinate routing behavior ===\n");
     RUN_TEST(test_eventPolicy_reliableOriginSendSuppressesTxAndPending);

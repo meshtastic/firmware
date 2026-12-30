@@ -256,6 +256,13 @@ Router::Router() : concurrency::OSThread("Router"), fromRadioQueue(MAX_RX_FROMRA
     routingAuthCache.policy = meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_BALANCED;
 }
 
+// Roles that relay for each other at no hop cost
+static bool isZeroCostHopRole(meshtastic_Config_DeviceConfig_Role role)
+{
+    return IS_ONE_OF(role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
+                     meshtastic_Config_DeviceConfig_Role_CLIENT_BASE);
+}
+
 bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
 {
     // First hop MUST always decrement to prevent retry issues
@@ -263,13 +270,8 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
         return true; // Always decrement on first hop
     }
 
-    // Check if both local device and previous relay are routers (including CLIENT_BASE)
-    bool localIsRouter =
-        IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
-                  meshtastic_Config_DeviceConfig_Role_CLIENT_BASE);
-
     // If local device isn't a router, always decrement
-    if (!localIsRouter) {
+    if (!isZeroCostHopRole(config.device.role)) {
         return true;
     }
 
@@ -280,26 +282,24 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
     //         moduleConfig.traffic_management.router_preserve_hops && ...) { ... }
     // #endif
 
-    // For subsequent hops, preserve hop_limit only when the previous relay is UNAMBIGUOUSLY a favorite
-    // router. The relay_node byte is just the last byte of a 32-bit node number, so on a dense mesh it
-    // collides; the old "first matching node wins" scan could preserve hops for the wrong node
-    // (non-deterministic, depends on NodeDB order). resolveLastByte() reports a collision instead, and
-    // we re-check the favorite/router predicate on the single resolved node. On ambiguity/none we
-    // decrement (the safe default).
-    // The relay was heard over the air, so a fresh direct neighbor with the byte is the likeliest sender; only when there
-    // is none do favorites and routers further out count, so a far node sharing the byte no longer costs the hop
-    ResolvedNode relay = nodeDB->resolveLastByte(p->relay_node, /*requireDirectNeighbor=*/true);
-    if (relay.status == LastByteResolution::None)
-        relay = nodeDB->resolveLastByte(p->relay_node, /*requireDirectNeighbor=*/false);
-    if (relay.status == LastByteResolution::Unique) {
-        const NodeNum resolved = relay.num;
-        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(resolved);
-        if (node && nodeInfoLiteIsFavorite(node) && nodeInfoLiteHasUser(node) &&
-            IS_ONE_OF(node->role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
-                      meshtastic_Config_DeviceConfig_Role_CLIENT_BASE)) {
-            LOG_DEBUG("Unique favorite relay router 0x%08x from last byte 0x%x", resolved, p->relay_node);
-            return false; // Don't decrement hop_limit
-        }
+    // Preserve hop_limit only when relay_node, a last byte, names exactly one favorite router. No other node is a
+    // candidate, so only a second favorite router sharing the byte makes it ambiguous, and then we decrement.
+    const NodeNum self = nodeDB->getNodeNum();
+    NodeNum favoriteRouter = 0;
+    for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
+        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNodeByIndex(i);
+        if (!node || node->num == self || nodeDB->getLastByteOfNodeNum(node->num) != p->relay_node)
+            continue;
+        if (!nodeInfoLiteIsFavorite(node) || nodeInfoLiteIsIgnored(node) || !nodeInfoLiteHasUser(node) ||
+            !isZeroCostHopRole(node->role))
+            continue;
+        if (favoriteRouter)
+            return true;
+        favoriteRouter = node->num;
+    }
+    if (favoriteRouter) {
+        LOG_DEBUG("Unique favorite relay router 0x%08x from last byte 0x%x", favoriteRouter, p->relay_node);
+        return false; // Don't decrement hop_limit
     }
 
     // No unambiguous favorite router match found, decrement hop_limit
