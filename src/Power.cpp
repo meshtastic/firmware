@@ -611,6 +611,8 @@ class AnalogBatteryLevel : public HasBatteryLevel
 // VBUS was not properly connected and detected by the CPU
 #elif defined(MUZI_BASE) || defined(PROMICRO_DIY_TCXO) || defined(ELECROW_ThinkNode_M8) || defined(M5STACK_SOLAR_NODE)
         return powerHAL_isVBUSConnected();
+#elif defined(EXT_PWR_DETECT_FN)
+        return EXT_PWR_DETECT_FN(); // VBUS sense behind an IO expander rather than on a GPIO
 #elif defined(USB_HOST_PWR_DETECT)
         // No VBUS sense pin, so ask the native USB port instead. This watches for start-of-frame
         // packets, which means it sees a USB *host*: a wall charger or power bank supplies VBUS but
@@ -658,6 +660,8 @@ class AnalogBatteryLevel : public HasBatteryLevel
         return digitalRead(EXT_CHRG_DETECT) == EXT_CHRG_DETECT_VALUE || isVbusIn();
 #elif defined(EXT_CHRG_DETECT)
         return digitalRead(EXT_CHRG_DETECT) == EXT_CHRG_DETECT_VALUE;
+#elif defined(EXT_CHRG_DETECT_FN)
+        return EXT_CHRG_DETECT_FN(); // charge status behind an IO expander rather than on a GPIO
 #elif defined(BATTERY_CHARGING_INV)
         return !digitalRead(BATTERY_CHARGING_INV);
 #else

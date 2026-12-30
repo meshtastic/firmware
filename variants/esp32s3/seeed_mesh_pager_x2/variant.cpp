@@ -375,6 +375,29 @@ bool directionalPadReadPort(uint8_t port, uint8_t &value)
     return expanderInitialized && ioExpander.readInputPort(port, value);
 }
 
+#ifdef X2_POWER_KEY_UI
+// USB_IN sits behind a diode without a pull-down and can stay HIGH after unplugging: discharge it, then trust the level.
+bool x2IsUsbIn()
+{
+    auto readsHigh = [] {
+        uint8_t port = 0;
+        return directionalPadReadPort(EXP_PIN_USB_IN / 8, port) && (port & (1U << (EXP_PIN_USB_IN % 8)));
+    };
+    // Reassert the input first, in case releasing the pin failed last time.
+    if (!expanderInitialized || !configureInput(EXP_PIN_USB_IN) || !readsHigh())
+        return false;
+    configureOutput(EXP_PIN_USB_IN, false);
+    return configureInput(EXP_PIN_USB_IN) && readsHigh();
+}
+
+// STAT is open-drain with a pull-up: LOW while charging, HIGH when full or without USB.
+bool x2IsCharging()
+{
+    uint8_t port = 0;
+    return directionalPadReadPort(EXP_PIN_CHARGER_STAT / 8, port) && !(port & (1U << (EXP_PIN_CHARGER_STAT % 8)));
+}
+#endif
+
 bool readKeypadState(uint8_t &pressedKeys)
 {
     uint8_t portState = 0;

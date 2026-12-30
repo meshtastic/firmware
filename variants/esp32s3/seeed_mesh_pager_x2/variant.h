@@ -50,6 +50,8 @@ int32_t x2ServiceFeedback(AudioOutputI2S &out);
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
+bool x2IsUsbIn();
+bool x2IsCharging();
 #endif
 #endif
 
@@ -87,7 +89,13 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BATTERY_PIN 1              // GPIO 1, ADC for VBAT with 2:1 divider
 #define ADC_CHANNEL ADC_CHANNEL_0  // ADC1_GPIO1_CHANNEL
 #define ADC_MULTIPLIER 2.0 * 1.045 // 2.0 divider + 4.5% correction
+#ifdef X2_POWER_KEY_UI
+// USB_IN and the charger's STAT output sit on the IO expander.
+#define EXT_PWR_DETECT_FN x2IsUsbIn
+#define EXT_CHRG_DETECT_FN x2IsCharging
+#else
 #define USB_HOST_PWR_DETECT
+#endif
 
 // The last point sets the low-battery threshold.
 #define OCV_ARRAY 4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300
