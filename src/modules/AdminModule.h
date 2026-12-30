@@ -52,7 +52,7 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
 #endif
 
     uint8_t session_passkey[8] = {0};
-    uint32_t session_time = 0;        // millis() when the current session passkey was issued
+    uint64_t session_time = 0;        // Time::getMillisMonotonic() when the passkey was issued; 32-bit millis wraps
     bool sessionPasskeyValid = false; // separate flag: millis() 0 at boot is a valid issue time
 
     void saveChanges(int saveWhat, bool shouldReboot = true);
@@ -114,15 +114,16 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
         uint32_t requestId;         // our request's packet id; the response must echo it as request_id
         uint32_t sentAtMs;          // millis() when this request went out
         pb_size_t expectedResponse; // the one response variant this request authorizes
-        uint8_t moduleConfigType;   // for get_module_config_request: which ModuleConfigType we asked
+        uint8_t configType;         // for get_config_request / get_module_config_request: the type we asked for
         uint8_t key[32];            // pinned destination key when the request goes out over PKC
         bool keyValid;
+        ChannelIndex channel; // without a pinned key, the channel the request went out on, which the response must use
     };
     OutstandingAdminRequest outstandingAdminRequests[kOutstandingAdminRequests] = {};
 
-    /// Whether a response (variant responseVariant, module-config subtype moduleConfigTag or 0)
-    /// from mp.from answers a request we sent; consumes the matched request so it can't be replayed.
-    bool responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t moduleConfigTag);
+    /// Whether a response (variant responseVariant, and for a config or module config response the payload
+    /// tag configTag, else 0) from mp.from answers a request we sent; consumes the matched request so it can't be replayed.
+    bool responseIsSolicited(const meshtastic_MeshPacket &mp, pb_size_t responseVariant, pb_size_t configTag);
 
     /// Offer an admin message we have no case for to the module API, and let observers (e.g. the UI)
     /// see every admin message. Both build a response on the stack, so like the getters above they
@@ -136,11 +137,14 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
 
     void setPassKey(meshtastic_AdminMessage *res);
     bool checkPassKey(meshtastic_AdminMessage *res);
+    bool sessionPasskeyYoungerThan(uint32_t ms) const;
 
     bool messageIsResponse(const meshtastic_AdminMessage *r);
     bool messageIsRequest(const meshtastic_AdminMessage *r);
-    void sendWarning(const char *format, ...) __attribute__((format(printf, 2, 3)));
-    void sendWarningAndLog(const char *format, ...) __attribute__((format(printf, 2, 3)));
+    void sendWarning(meshtastic_ClientNotification_NotificationType type, const char *format, ...)
+        __attribute__((format(printf, 3, 4)));
+    void sendWarningAndLog(meshtastic_ClientNotification_NotificationType type, const char *format, ...)
+        __attribute__((format(printf, 3, 4)));
     void warnOnLoraPresetChange(const meshtastic_Config_LoRaConfig &oldLora, const meshtastic_Config_LoRaConfig &newLora);
     void warnOnChannelSet(const meshtastic_Channel &cc);
 
@@ -149,8 +153,9 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
     // is open (begin/commit_edit_settings) the warnings accumulate and flushChannelWarnings()
     // emits one combined message at commit. Outside a transaction the caller flushes
     // immediately, so a single channel/preset edit still produces a single message.
-    void queueChannelWarning(uint8_t channelIndex, bool nameIssue, bool pskIssue, const char *format, ...)
-        __attribute__((format(printf, 5, 6)));
+    void queueChannelWarning(uint8_t channelIndex, bool nameIssue, bool pskIssue,
+                             meshtastic_ClientNotification_NotificationType type, const char *format, ...)
+        __attribute__((format(printf, 6, 7)));
     // Emit the "licensed mode activated" notice, deferring to commit during an edit transaction
     // so repeated triggers (e.g. owner + several channels) produce a single message.
     void warnLicensedMode();
@@ -162,6 +167,8 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
     bool pendingWarningNameIssue = false; // any queued warning was about a channel name
     bool pendingWarningPskIssue = false;  // any queued warning was about a PSK
     bool pendingLicenseWarning = false;   // a licensed-mode notice is queued for this transaction
+    // Notification type of the lone queued message.
+    meshtastic_ClientNotification_NotificationType pendingWarningType = meshtastic_ClientNotification_NotificationType_UNSET;
 };
 
 static constexpr const char *licensedModeMessage =

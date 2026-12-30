@@ -1,0 +1,10 @@
+# FAULT: a MAX31865 on spidev0.0, the radio's SPI device. Expect an ERROR that the two share one
+# chip select, and exit 1.
+Lora:
+  Module: sx1262
+  spidev: spidev0.0
+  IRQ: 16
+  Busy: 20
+  Reset: 18
+MAX31865:
+  spidev: spidev0.0

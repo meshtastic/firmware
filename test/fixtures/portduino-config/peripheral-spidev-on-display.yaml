@@ -1,0 +1,9 @@
+# FAULT: a MAX31865 on spidev1.0, the display's SPI device. Expect an ERROR that the two share one
+# chip select, and exit 1.
+Lora:
+  Module: sim
+Display:
+  Panel: ILI9488
+  spidev: spidev1.0
+MAX31865:
+  spidev: spidev1.0

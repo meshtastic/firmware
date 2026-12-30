@@ -141,8 +141,7 @@ void ackProofAttach(meshtastic_MeshPacket *p)
     if (!nodeDB->copyPublicKeyAuthoritative(p->to, peerKey) || peerKey.size != 32)
         return;
 
-    if (ackProofAttachWithKey(p, peerKey.bytes))
-        LOG_DEBUG("Attached ACK proof for 0x%08x to 0x%08x", p->decoded.request_id, p->to);
+    ackProofAttachWithKey(p, peerKey.bytes);
 }
 
 AckProofResult ackProofVerify(const meshtastic_MeshPacket *p, uint32_t requestId)

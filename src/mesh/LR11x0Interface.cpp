@@ -1,6 +1,7 @@
 #if RADIOLIB_EXCLUDE_LR11X0 != 1
 #include "LR11x0Interface.h"
 #include "Throttle.h"
+#include "UptimeClock.h"
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
@@ -20,7 +21,52 @@
 // Note: RadioLib ships lr1110_transceiver_0308.h but has no selector for it in LR11x0_firmware.h.
 #error "LR11X0_UPDATE_FIRMWARE_TO must be one of 0x0307, 0x0401, 0x0402"
 #endif
+#include <algorithm>
 #include <modules/LR11x0/LR11x0_firmware.h>
+
+namespace
+{
+// RadioLib keeps the bootloader commands protected; naming them through a derived type is the standard way to reach them.
+template <class R> struct LR11x0BootCmds : R {
+    static int16_t eraseFlash(R &r) { return (r.*&LR11x0BootCmds::bootEraseFlash)(); }
+    static int16_t writeFlash(R &r, uint32_t offset, const uint32_t *data, size_t len)
+    {
+        return (r.*&LR11x0BootCmds::bootWriteFlashEncrypted)(offset, data, len, true);
+    }
+};
+
+// LR11x0::updateFirmware() minus its opening normal-mode REBOOT, which a radio already in its bootloader rejects (-706).
+template <class R> int16_t lr11x0FlashFromBootloader(R &lora, Module &module)
+{
+    int16_t state = LR11x0BootCmds<R>::eraseFlash(lora);
+    if (state != RADIOLIB_ERR_NONE)
+        return state;
+    const uint32_t start = millis();
+    while (module.hal->digitalRead(module.getGpio())) {
+        if (Throttle::hasElapsed(start, 3000))
+            return RADIOLIB_ERR_SPI_CMD_TIMEOUT;
+        delay(1);
+    }
+    constexpr size_t chunkWords = 64;
+    const size_t imageWords = LR11XX_FIRMWARE_IMAGE_SIZE;
+    for (size_t off = 0; off < imageWords; off += chunkWords) {
+        // Status errors are ignored, as in RadioLib; the version check after reset decides success.
+        state = LR11x0BootCmds<R>::writeFlash(lora, off * sizeof(uint32_t), &lr11xx_firmware_image[off],
+                                              std::min(chunkWords, imageWords - off));
+        // A stuck BUSY would otherwise cost the full SPI timeout (1 s before boundBusyWait()) on every chunk.
+        if (state == RADIOLIB_ERR_SPI_CMD_TIMEOUT)
+            return state;
+    }
+    state = lora.reset();
+    if (state != RADIOLIB_ERR_NONE)
+        return state;
+    LR11x0VersionInfo_t info = {};
+    state = lora.getVersionInfo(&info);
+    if (state == RADIOLIB_ERR_NONE && info.device == RADIOLIB_LR11X0_DEVICE_BOOT)
+        return RADIOLIB_ERR_CHIP_NOT_FOUND;
+    return state;
+}
+} // namespace
 #endif
 
 #ifdef LR11X0_DIO_AS_RF_SWITCH
@@ -184,31 +230,49 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     resolvedTcxoVoltage = attemptVoltage;
 
+    if (res == RADIOLIB_ERR_NONE && resolvedTcxoVoltage > 0) {
+        // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
+        // to avoid the TCXO startup time on each TX/RX transition.
+        const int16_t xoscRes = lora.setStandbyXOSC(true);
+        LOG_DEBUG("Keep TCXO on in standby, result: %d", xoscRes);
+    }
+
     // \todo Display actual typename of the adapter, not just `LR11x0`
     LOG_INFO("LR11x0 init result %d", res);
 
-    if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || lr11x0SpiFailed(res)) {
 #ifdef LR11X0_UPDATE_FIRMWARE_TO
-        // An interrupted update leaves the radio sitting in bootloader mode, where begin() fails. Retry the
-        // flash from here rather than giving up, otherwise the device could never recover on its own.
-        LOG_WARN("LR11x0 did not start; firmware recovery in case update was interrupted");
-        if (lora.updateFirmware(lr11xx_firmware_image, LR11XX_FIRMWARE_IMAGE_SIZE, true) == RADIOLIB_ERR_NONE) {
-            LOG_INFO("LR1110 firmware recovery OK, re-init radio");
-            res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
-            if (res == RADIOLIB_ERR_NONE)
-                resolvedTcxoVoltage = tcxoVoltage;
+    if (res != RADIOLIB_ERR_NONE) {
+        // An interrupted update leaves the radio in its bootloader, where begin() fails; re-flash only then, so running
+        // firmware is never replaced. Read twice: the first read can fail on the status of begin()'s rejected command.
+        LR11x0VersionInfo_t boot = {};
+        for (int i = 0; i < 2 && boot.device == 0; i++)
+            lora.getVersionInfo(&boot);
+        if (boot.device == RADIOLIB_LR11X0_DEVICE_BOOT) {
+            LOG_WARN("LR11x0 in bootloader mode (init result %d); retrying the interrupted firmware update", res);
+            const int16_t upd = lr11x0FlashFromBootloader(lora, module);
+            if (upd == RADIOLIB_ERR_NONE) {
+                LOG_INFO("LR1110 firmware recovery OK, re-init radio");
+                res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+                if (res == RADIOLIB_ERR_NONE)
+                    resolvedTcxoVoltage = tcxoVoltage;
+            } else {
+                LOG_ERROR("LR1110 firmware recovery FAILED %s%d - reboot to retry", radioLibErr, upd);
+            }
+            if (res != RADIOLIB_ERR_NONE)
+                return false;
         }
-#endif
-        if (res != RADIOLIB_ERR_NONE)
-            return false;
     }
+#endif
+
+    if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || lr11x0SpiFailed(res))
+        return false;
 
     LR11x0VersionInfo_t version;
     res = lora.getVersionInfo(&version);
     if (res == RADIOLIB_ERR_NONE) {
-        LOG_DEBUG_RADIO("LR11x0 Device %d, HW %d, FW %d.%d, WiFi %d.%d, GNSS %d.%d", version.device, version.hardware,
-                        version.fwMajor, version.fwMinor, version.fwMajorWiFi, version.fwMinorWiFi, version.fwGNSS,
-                        version.almanacGNSS);
+        // INFO, not radio debug: a transceiver firmware too old for a preset is otherwise invisible in a normal log
+        LOG_INFO("LR11x0 Device %d, HW %d, FW %d.%d, WiFi %d.%d, GNSS %d.%d", version.device, version.hardware, version.fwMajor,
+                 version.fwMinor, version.fwMajorWiFi, version.fwMinorWiFi, version.fwGNSS, version.almanacGNSS);
         transceiverFw = ((uint16_t)version.fwMajor << 8) | version.fwMinor;
         transceiverDevice = version.device;
     }
@@ -452,6 +516,26 @@ template <typename T> void LR11x0Interface<T>::clearRadioIsr()
     lora.clearIrqAction();
 }
 
+template <typename T> bool LR11x0Interface<T>::resyncRxBuffer()
+{
+    // A damaged frame can move the RX buffer base 8 bytes while GetRxBufferStatus moves its offset 4, after which every
+    // frame is read 4 bytes early until the chip is reset or transmits. A reset puts the two back in step.
+    if (lastRxResyncMs && Throttle::isWithinTimespanMs(lastRxResyncMs, 60 * 1000UL))
+        return false;
+    lastRxResyncMs = Time::skipZero(Time::getMillis());
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rearmState = REARM_NONE; // the reset below ends any RX the task armed; the caller arms it again
+#endif
+    LOG_WARN("LR11x0 RX buffer may have slipped, resetting the chip");
+    if (!recoverChipStateLoss()) {
+        // Its setup (RF switch table, CRC, regulator) may be missing: leave RX off for the recovery ladder to retry,
+        // rather than arm an RX that may hear nothing and clear the offline state that would retry it
+        LOG_ERROR("LR11x0 reset after an RX buffer slip failed, RX offline");
+        rxOffline = true;
+    }
+    return true; // the chip left RX either way
+}
+
 template <typename T> int16_t LR11x0Interface<T>::trySetStandby()
 {
     // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
@@ -511,6 +595,13 @@ template <typename T> void LR11x0Interface<T>::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
+    // clear the rxOffline that retries the recovery
+    if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {
+        LOG_ERROR("LR11x0 RX offline: chip setup still incomplete");
+        rxOffline = true;
+        return;
+    }
 
     int16_t err = trySetStandby();
 
@@ -591,10 +682,31 @@ template <typename T> bool LR11x0Interface<T>::resumeRunningReceive()
     return true;
 }
 
+template <typename T> bool LR11x0Interface<T>::restartReceiveFromTask()
+{
+    if (!rxArmedContinuous || chipSetupIncomplete)
+        return false;
+    // RX's interrupt stays attached, and startReceive() clears the flags
+    int16_t err = lora.standby();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setPreambleLength(preambleLength);
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            lora.startReceive(RADIOLIB_LR11X0_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS, RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+    if (err != RADIOLIB_ERR_NONE) {
+        rxArmedContinuous = false; // may be in standby: nothing to resume
+        return false;
+    }
+    activeReceiveStart = 0; // whatever it timed ended with the restart
+    return true;
+}
+
 #ifdef MESHTASTIC_RX_READOUT_TASK
 template <typename T> bool INTERRUPT_ATTR LR11x0Interface<T>::rearmReceiveFromIsr()
 {
     // The interrupt cannot call RadioLib, so the readout task, above the main loop, re-arms as soon as it returns.
+    if (chipSetupIncomplete)
+        return false; // startReceive() on the radio thread retries the recovery first
     rearmState = REARM_PENDING;
     if (requestRearmFromIsr())
         return true;
@@ -636,6 +748,10 @@ template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
         LOG_WARN("LR11x0 RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
     if (state != REARM_ARMED)
         return false;
+    if (rxRestartPending) { // asked for by a frame that ended before this thread got here
+        rxRestartPending = false;
+        return false;
+    }
     RadioLibInterface::startReceive();
     rxArmedContinuous = true; // the task armed a continuous RX
     enableInterrupt(isrRxLevel0);

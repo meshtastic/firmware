@@ -172,6 +172,12 @@ std::string MeshPacketSerializer::JsonSerialize(const meshtastic_MeshPacket *mp,
                     if (decoded->variant.air_quality_metrics.has_form_humidity) {
                         msgPayload["form_humidity"] = decoded->variant.air_quality_metrics.form_humidity;
                     }
+                    if (decoded->variant.air_quality_metrics.has_pm_voc_idx) {
+                        msgPayload["pm_voc_idx"] = decoded->variant.air_quality_metrics.pm_voc_idx;
+                    }
+                    if (decoded->variant.air_quality_metrics.has_pm_nox_idx) {
+                        msgPayload["pm_nox_idx"] = decoded->variant.air_quality_metrics.pm_nox_idx;
+                    }
                 } else if (decoded->which_variant == meshtastic_Telemetry_power_metrics_tag) {
                     if (decoded->variant.power_metrics.has_ch1_voltage) {
                         msgPayload["voltage_ch1"] = decoded->variant.power_metrics.ch1_voltage;
