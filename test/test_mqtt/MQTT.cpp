@@ -1316,6 +1316,122 @@ void test_receiveDropsCaseMismatchedChannelName(void)
     TEST_ASSERT_TRUE(mockRouter->packets_.empty());
 }
 
+// Downlink channel confusion. The topic gate in onReceiveProto() checks downlink_enabled on the
+// channel the MQTT topic names, but perhapsDecode() files an encrypted packet under whichever local
+// channel's key decrypts it. passesRoutingAuthGate() must therefore check the channel the packet
+// decoded on. Without that check, a broker client holding the default key could publish under a
+// bridged channel's name (or the PKI topic) and land packets on a channel whose owner turned
+// downlink off.
+//
+// Channel 0 "guarded" uses the well-known default key with downlink off; channel 1 "bridged" has
+// its own key with downlink on.
+static void configureGuardedAndBridgedChannels()
+{
+    channelFile.channels[0] = meshtastic_Channel{
+        .index = 0,
+        .has_settings = true,
+        .settings = {.psk = {1, {1}}, .name = "guarded", .downlink_enabled = false},
+        .role = meshtastic_Channel_Role_PRIMARY,
+    };
+    channelFile.channels[1] = meshtastic_Channel{
+        .index = 1,
+        .has_settings = true,
+        .settings = {.psk = {32, {0xcd}}, .name = "bridged", .downlink_enabled = true},
+        .role = meshtastic_Channel_Role_SECONDARY,
+    };
+    channelFile.channels_count = 2;
+    channels.onConfigChanged();
+}
+
+// A broadcast text packet encrypted with channel `ch`'s key and carrying its hash, as a broker
+// client holding that key would build it. badSignature attaches 64 bytes that verify against no key.
+static meshtastic_MeshPacket encryptOnChannel(ChannelIndex ch, bool badSignature = false)
+{
+    meshtastic_Data d = meshtastic_Data_init_zero;
+    d.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    d.payload.size = 5;
+    memcpy(d.payload.bytes, "hello", 5);
+    if (badSignature) {
+        d.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+        memset(d.xeddsa_signature.bytes, 0x5a, XEDDSA_SIGNATURE_SIZE);
+    }
+
+    meshtastic_MeshPacket e = meshtastic_MeshPacket_init_zero;
+    e.from = 0x0badcafe;
+    e.to = NODENUM_BROADCAST;
+    e.id = 0x1234;
+    e.hop_limit = e.hop_start = 3;
+    e.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    e.encrypted.size = pb_encode_to_bytes(e.encrypted.bytes, sizeof(e.encrypted.bytes), &meshtastic_Data_msg, &d);
+    e.channel = channels.setActiveByIndex(ch);
+    crypto->encryptPacket(e.from, e.id, e.encrypted.size, e.encrypted.bytes);
+    return e;
+}
+
+// Control: a packet on the bridged channel's own topic, under its own key, is still delivered.
+void test_receiveAcceptsEncryptedPacketOnItsOwnChannelTopic(void)
+{
+    configureGuardedAndBridgedChannels();
+    const meshtastic_MeshPacket e = encryptOnChannel(1);
+
+    unitTest->publish(&e, "!87654321", "bridged");
+
+    TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
+}
+
+// Published under the bridged channel's name but encrypted with the guarded channel's key: the
+// topic gate passes, then decryption files it under "guarded". It must not be delivered.
+void test_receiveDropsPacketDecodingOnDownlinkDisabledChannel(void)
+{
+    configureGuardedAndBridgedChannels();
+    const meshtastic_MeshPacket e = encryptOnChannel(0);
+
+    unitTest->publish(&e, "!87654321", "bridged");
+
+    TEST_ASSERT_TRUE(mockRouter->packets_.empty());
+}
+
+// The PKI topic names no channel and admits encrypted traffic between known nodes as soon as any
+// channel has downlink on. The router's auth gate in handleReceived() is the only check left, and it
+// must refuse a packet that decodes on the guarded channel, while still passing one on the bridged channel.
+void test_routingGateRejectsPkiTopicPacketDecodingOnDownlinkDisabledChannel(void)
+{
+    configureGuardedAndBridgedChannels();
+    mockNodeDB->emptyNode.bitfield |= NODEINFO_BITFIELD_HAS_USER_MASK; // both endpoints known
+    const meshtastic_MeshPacket guarded = encryptOnChannel(0);
+    const meshtastic_MeshPacket bridged = encryptOnChannel(1);
+
+    unitTest->publish(&guarded, "!87654321", "PKI");
+    unitTest->publish(&bridged, "!87654321", "PKI");
+
+    TEST_ASSERT_EQUAL(2, mockRouter->packets_.size());
+    meshtastic_MeshPacket got = mockRouter->packets_.front();
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, passesRoutingAuthGate(&got));
+    got = mockRouter->packets_.back();
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::ACCEPT, passesRoutingAuthGate(&got));
+}
+
+// A bad signature from a sender whose key we hold normally makes the gate relay the packet as opaque
+// (SIGNATURE_MISMATCH_RELAY_ONLY), so nodes holding the right key still get it. For a packet from
+// the broker that decodes on the guarded channel, that relay would carry it onto the air: it must be
+// rejected outright.
+void test_routingGateRejectsBadlySignedPkiTopicPacketOnDownlinkDisabledChannel(void)
+{
+    configureGuardedAndBridgedChannels();
+    mockNodeDB->emptyNode.bitfield |= NODEINFO_BITFIELD_HAS_USER_MASK; // both endpoints known
+    uint8_t pub[32], priv[32];
+    crypto->generateKeyPair(pub, priv);
+    mockNodeDB->emptyNode.public_key.size = 32;
+    memcpy(mockNodeDB->emptyNode.public_key.bytes, pub, 32);
+    const meshtastic_MeshPacket e = encryptOnChannel(0, true);
+
+    unitTest->publish(&e, "!87654321", "PKI");
+
+    TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
+    meshtastic_MeshPacket got = mockRouter->packets_.front();
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, passesRoutingAuthGate(&got));
+}
+
 // A validly-decoding envelope missing channel_id is rejected before any gate runs.
 void test_receiveRejectsEnvelopeWithoutChannelId(void)
 {
@@ -1768,6 +1884,10 @@ void setup()
     RUN_TEST(test_receiveAcceptsDecodedToUsOnPkiTopic);
     RUN_TEST(test_receiveDropsUnknownChannelName);
     RUN_TEST(test_receiveDropsCaseMismatchedChannelName);
+    RUN_TEST(test_receiveAcceptsEncryptedPacketOnItsOwnChannelTopic);
+    RUN_TEST(test_receiveDropsPacketDecodingOnDownlinkDisabledChannel);
+    RUN_TEST(test_routingGateRejectsPkiTopicPacketDecodingOnDownlinkDisabledChannel);
+    RUN_TEST(test_routingGateRejectsBadlySignedPkiTopicPacketOnDownlinkDisabledChannel);
     RUN_TEST(test_receiveRejectsEnvelopeWithoutChannelId);
     RUN_TEST(test_receiveRejectsTruncatedEnvelope);
     RUN_TEST(test_receiveDropsPublishWithTopicLengthPastPacket);
