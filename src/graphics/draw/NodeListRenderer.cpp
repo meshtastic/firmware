@@ -671,22 +671,15 @@ void drawNodeListScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t
     int numskipped = 0;
     int visibleNodeRows = totalRowsAvailable;
 
-    // Build filtered + ordered list
-    std::vector<int> drawList;
-    drawList.reserve(totalEntries);
-    for (int i = 0; i < totalEntries; i++) {
-        auto *n = nodeDB->getMeshNodeByIndex(i);
-
-        if (!n)
-            continue;
-        if (n->num == nodeDB->getNodeNum())
-            continue;
-        if (locationScreen && !nodeDB->hasNodePosition(n->num))
-            continue;
-
-        drawList.push_back(n->num);
+    const auto includeNode = [locationScreen](const meshtastic_NodeInfoLite *node) {
+        return node && node->num != nodeDB->getNodeNum() && (!locationScreen || nodeDB->hasNodePosition(node->num));
+    };
+    const int nodeCount = totalEntries;
+    totalEntries = 0;
+    for (int i = 0; i < nodeCount; ++i) {
+        if (includeNode(nodeDB->getMeshNodeByIndex(i)))
+            ++totalEntries;
     }
-    totalEntries = drawList.size();
     int perPage = visibleNodeRows * totalColumns;
 
     int maxScroll = 0;
@@ -705,9 +698,13 @@ void drawNodeListScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t
     int shownCount = 0;
     int rowCount = 0;
 
-    for (int idx = startIndex; idx < endIndex; idx++) {
-        uint32_t nodeNum = drawList[idx];
-        auto *node = nodeDB->getMeshNode(nodeNum);
+    int filteredIndex = 0;
+    for (int i = 0; i < nodeCount && filteredIndex < endIndex; ++i) {
+        auto *node = nodeDB->getMeshNodeByIndex(i);
+        if (!includeNode(node))
+            continue;
+        if (filteredIndex++ < startIndex)
+            continue;
         int xPos = x + (col * columnWidth);
         int yPos = y + yOffset;
         int effectiveColumnWidth = columnWidth;
