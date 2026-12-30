@@ -30,6 +30,10 @@ bool webHostAllowed(const char *host);
 /// not empty and no ".." component. The server prefixes it with "/static/".
 bool webStaticNameAllowed(const char *name);
 
+/// Whether a resolved path is the web root or inside it. A plain prefix match would let in a sibling such as
+/// <root>-old. A trailing '/' on root is allowed.
+bool webPathInsideRoot(const char *root, const char *path);
+
 /// Whether a delete request may remove this file: "static/<name>", as the file listing gives it.
 bool webStaticDeleteAllowed(const char *name);
 

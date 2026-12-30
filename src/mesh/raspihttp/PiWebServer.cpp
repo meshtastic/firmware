@@ -192,7 +192,7 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
 
         file_path = msprintf("%s/%s", configWeb.files_path, file_requested);
         real_path = realpath(file_path, NULL);
-        if (0 == o_strncmp(configWeb.files_path, real_path, o_strlen(configWeb.files_path))) {
+        if (webPathInsideRoot(configWeb.files_path, real_path)) {
             if (access(file_path, F_OK) != -1) {
                 f = fopen(file_path, "rb");
                 if (f) {

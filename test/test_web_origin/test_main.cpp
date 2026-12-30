@@ -37,6 +37,8 @@
 //     arrives as '/') out of /static again; too strict, and the web client's own files stop loading.
 //   - delete: the file listing names files "static/<name>", and the client sends that back. Without the
 //     prefix check a delete reaches any file on the filesystem, /prefs included.
+//   - web root: meshtasticd resolves the requested file with realpath() and serves it only inside its web
+//     root. A bare prefix match let "../web-old/x" out to a sibling directory named like the root.
 //   - escape: a node named "<script>" runs in the page again if any of the five characters is dropped.
 #include "TestUtil.h"
 #include "mesh/NodeDB.h"
@@ -285,6 +287,23 @@ void test_static_delete_only_under_static()
     TEST_ASSERT_FALSE(webStaticDeleteAllowed(nullptr));
 }
 
+void test_resolved_path_must_be_inside_web_root()
+{
+    const char *root = "/usr/share/meshtasticd/web";
+    TEST_ASSERT_TRUE(webPathInsideRoot(root, "/usr/share/meshtasticd/web/index.html"));
+    TEST_ASSERT_TRUE(webPathInsideRoot(root, "/usr/share/meshtasticd/web/assets/app.js"));
+    TEST_ASSERT_TRUE(webPathInsideRoot(root, "/usr/share/meshtasticd/web"));
+    TEST_ASSERT_TRUE(webPathInsideRoot("/usr/share/meshtasticd/web/", "/usr/share/meshtasticd/web/index.html"));
+    TEST_ASSERT_TRUE(webPathInsideRoot("/", "/index.html"));
+
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, "/usr/share/meshtasticd/web-old/secret")); // a sibling, not inside
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, "/usr/share/meshtasticd/webx"));
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, "/etc/meshtasticd/config.yaml"));
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, nullptr)); // realpath() fails for a file that does not exist
+    TEST_ASSERT_FALSE(webPathInsideRoot(nullptr, "/index.html"));
+    TEST_ASSERT_FALSE(webPathInsideRoot("", "/index.html"));
+}
+
 void test_html_escape_neutralises_markup()
 {
     TEST_ASSERT_EQUAL_STRING("&lt;svg onload=&quot;x()&quot;&gt;", htmlEscape("<svg onload=\"x()\">").c_str());
@@ -315,6 +334,7 @@ void setup()
     RUN_TEST(test_only_the_configured_host_name_is_added);
     RUN_TEST(test_static_names_stay_inside_static);
     RUN_TEST(test_static_delete_only_under_static);
+    RUN_TEST(test_resolved_path_must_be_inside_web_root);
     RUN_TEST(test_html_escape_neutralises_markup);
     exit(UNITY_END());
 }
