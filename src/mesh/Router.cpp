@@ -927,6 +927,16 @@ RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p)
         return RoutingAuthVerdict::ACCEPT;
     }
     const DecodeState state = perhapsDecode(&authCandidate);
+#if !MESHTASTIC_EXCLUDE_MQTT
+    // The MQTT topic gate checks the channel the topic names, but decryption picks any channel whose key fits.
+    // Check the channel this packet actually decoded on, before a signature mismatch could relay it as opaque.
+    if ((state == DecodeState::DECODE_SUCCESS || state == DecodeState::DECODE_SIGNATURE_MISMATCH) &&
+        p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT && !authCandidate.pki_encrypted &&
+        !channels.getByIndex(authCandidate.channel).settings.downlink_enabled) {
+        LOG_WARN("MQTT packet decodes on ch %u, which has downlink disabled, drop", (unsigned)authCandidate.channel);
+        return RoutingAuthVerdict::REJECT;
+    }
+#endif
     if (state == DecodeState::DECODE_POLICY_REJECT) {
         LOG_WARN("Packet rejected by signature policy");
         return RoutingAuthVerdict::REJECT;
