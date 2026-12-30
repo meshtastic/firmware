@@ -1142,10 +1142,16 @@ void menuHandler::messageViewModeMenu()
     labels.push_back("View All Chats");
     ids.push_back(-2);
 
+    const auto &liveMessages = messageStore.getLiveMessages();
+    const auto hasChannelMessages = [&](int channel) {
+        return std::any_of(liveMessages.begin(), liveMessages.end(), [&](const StoredMessage &m) {
+            return messageStore.isMessageVisible(m) && m.type == MessageType::BROADCAST && m.channelIndex == channel;
+        });
+    };
+
     // Channels with messages
     for (int ch = 0; ch < 8; ++ch) {
-        auto msgs = messageStore.getChannelMessages((uint8_t)ch);
-        if (!msgs.empty()) {
+        if (hasChannelMessages(ch)) {
             char buf[40];
             const char *cname = channels.getName(ch);
             snprintf(buf, sizeof(buf), cname && cname[0] ? "#%s" : "#Ch%d", cname ? cname : "", ch);
@@ -1159,8 +1165,7 @@ void menuHandler::messageViewModeMenu()
     for (int ch : graphics::MessageRenderer::getSeenChannels()) {
         if (ch < 0 || ch >= 8)
             continue;
-        auto msgs = messageStore.getChannelMessages((uint8_t)ch);
-        if (msgs.empty())
+        if (!hasChannelMessages(ch))
             continue;
         int enc = encodeChannelId(ch);
         if (std::find(ids.begin(), ids.end(), enc) == ids.end()) {
@@ -1174,9 +1179,10 @@ void menuHandler::messageViewModeMenu()
     }
 
     // Gather unique peers
-    auto dms = messageStore.getDirectMessages();
     std::vector<uint32_t> uniquePeers;
-    for (const auto &m : dms) {
+    for (const auto &m : liveMessages) {
+        if (!messageStore.isMessageVisible(m) || m.type != MessageType::DM_TO_US)
+            continue;
         uint32_t peer = (m.sender == nodeDB->getNodeNum()) ? m.dest : m.sender;
         if (peer != nodeDB->getNodeNum() && std::find(uniquePeers.begin(), uniquePeers.end(), peer) == uniquePeers.end())
             uniquePeers.push_back(peer);

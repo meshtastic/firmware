@@ -896,8 +896,9 @@ static bool readDataLeftIrqFlags(int16_t state)
 void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 {
     const bool wasCadHandoff = cadHandoffRxStart != 0;
-    cadHandoffRxStart = 0; // this RX ends the wait either way; the outcome is logged below
-    preambleHoldStart = 0; // likewise the reception a held preamble announced
+    const bool restartWasPending = rxRestartPending; // by an earlier frame: this one may ask for a restart itself, below
+    cadHandoffRxStart = 0;                           // this RX ends the wait either way; the outcome is logged below
+    preambleHoldStart = 0;                           // likewise the reception a held preamble announced
     preambleHoldHeaderSeen = false;
 
     size_t length;
@@ -941,6 +942,8 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
         // read the number of actually received bytes
         length = iface->getPacketLength();
+        if (rxDoneWithHeaderError())
+            rxRestartPending = true;
     }
 
     if (wasCadHandoff)
@@ -1032,7 +1035,22 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             LOG_WARN("Ignore received packet too short");
             rxBad++;
             airTime->logAirtime(RX_ALL_LOG, rxMsec);
+        } else if (radioBuffer.header.to == 0) {
+            // No sender addresses node 0. An LR11x0 whose RX buffer pointer slipped reads each frame 4 bytes early, which
+            // puts 4 zero bytes in `to`; relayed, such a frame would put garbage on the mesh.
+            LOG_WARN("Ignore received packet to node 0 (fr=0x%08x id=0x%08x)", radioBuffer.header.from, radioBuffer.header.id);
+            rxBad++;
+            airTime->logAirtime(RX_ALL_LOG, rxMsec);
+            // One such frame is often just a frame whose start was wiped in the buffer, and restarting RX is enough for a slip
+            // too. A second after that restart means it did not help; one in the same batch comes before it.
+            if (rxBufferCanSlip()) {
+                if (lastFrameToNodeZero && !restartWasPending)
+                    rxBufferSuspect = true;
+                rxRestartPending = true;
+                lastFrameToNodeZero = true;
+            }
         } else {
+            lastFrameToNodeZero = false;
             rxGood++;
             lastRxGoodMs = millis();
             // altered packet with "from == 0" can do Remote Node Administration without permission
@@ -1152,6 +1170,24 @@ bool RadioLibInterface::irqPolledOverUsb() const
 
 void RadioLibInterface::rearmReceive()
 {
+    if (rxBufferSuspect) {
+        rxBufferSuspect = false;
+        lastFrameToNodeZero = false; // the next reset takes two frames again
+        if (resyncRxBuffer()) {
+            rxRestartPending = false;
+            cadHandedToRx = false; // the chip was reset: no RX is running to pick back up
+            // A reset that left setup undone is periodicRadioMaintenance()'s to retry, through the recovery ladder
+            if (!rxOffline)
+                startReceive();
+            return;
+        }
+    }
+    if (rxRestartPending) {
+        rxRestartPending = false;
+        cadHandedToRx = false;
+        startReceive(); // through standby, which puts the RX buffer pointer back; resuming would keep the slip
+        return;
+    }
     // The flag is spent here, so every later call takes the full path - including RX_DONE after a
     // handoff, whose bounded RX has already dropped the chip to standby.
     if (!cadHandedToRx) {
@@ -1445,6 +1481,19 @@ void RadioLibInterface::rxReadoutTaskMain(void *arg)
     }
 }
 
+/// Restart RX on the readout task rather than on the radio thread: the main loop can be seconds behind, and until RX restarts
+/// every frame is misread. Only a plain running RX; a scan's handoff, or a radio that moved on, is left to rearmReceive().
+void RadioLibInterface::restartReceiveAfterHeaderError()
+{
+    rxRestartPending = !(isReceiving && !cadHandoffRxStart && !cadHandedToRx && restartReceiveFromTask());
+    if (!rxRestartPending) {
+        // The flags these timed went with the restart; the radio thread reads them inside its own sequence
+        rxFlagsSeenMs = 0;
+        rxFlagsSeenHeader = false;
+        rxFlagsSeenValidHeader = false;
+    }
+}
+
 /// The RadioLib calls handleReceiveInterrupt() and addReceiveMetadata() make, as soon as RX_DONE rises. Each takes the SPI
 /// lock for itself; the radio-sequence lock below is what keeps the whole readout out of the radio thread's sequences.
 void RadioLibInterface::readOutFromTask()
@@ -1466,6 +1515,7 @@ void RadioLibInterface::readOutFromTask()
         return; // otherwise an edge for a frame already taken
     }
     const size_t len = iface->getPacketLength();
+    const bool headerError = rxDoneWithHeaderError();
     const uint8_t head = rxRingHead;
     const uint8_t next = (uint8_t)((head + 1) % rxRingSize);
     if (len > sizeof(rxRing[0].data) || next == rxRingTail) {
@@ -1476,6 +1526,8 @@ void RadioLibInterface::readOutFromTask()
             rxReadoutBadLength = rxReadoutBadLength + 1;
         else
             rxReadoutDropped = rxReadoutDropped + 1;
+        if (headerError)
+            restartReceiveAfterHeaderError();
         notify(ISR_RX, !rxArmedBeforeTxDone); // for the counter line, and the re-arm
         return;
     }
@@ -1497,6 +1549,8 @@ void RadioLibInterface::readOutFromTask()
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a
     // resume it never left it - and its packet status describes the frame it is receiving now, not this one.
     f.info.headerInfoValid = readRxHeaderInfo(f.info.rxCR, f.info.hasCRC);
+    if (headerError)
+        restartReceiveAfterHeaderError();
     rxReadoutFrames = rxReadoutFrames + 1;
     __asm__ __volatile__("" ::: "memory"); // the entry is written before the head that publishes it
     rxRingHead = next;
@@ -1569,6 +1623,9 @@ void RadioLibInterface::setStandby()
         LOG_WARN("CAD>RX void");
     cadHandedToRx = false;
     cadHandoffRxStart = 0;
+    // Standby is what these ask for; left set, they would restart an RX that a CAD handoff started
+    rxRestartPending = false;
+    rxBufferSuspect = false;
 
     // neither sending nor receiving
     powerMon->clearState(meshtastic_PowerMon_State_Lora_RXOn);
