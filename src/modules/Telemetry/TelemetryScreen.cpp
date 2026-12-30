@@ -37,6 +37,14 @@ void Readings::storeLocal(const meshtastic_MeshPacket &mp)
     meshIsNewest = false;
 }
 
+void Readings::clearLocal()
+{
+    if (local.packet != nullptr)
+        packetPool.release(local.packet);
+    local.packet = nullptr;
+    local.atMs = 0;
+}
+
 void Readings::storeRemote(const meshtastic_MeshPacket &mp)
 {
     if (getFrom(&mp) == nodeDB->getNodeNum())
@@ -104,8 +112,10 @@ int selectRow(const std::vector<Row> &rows, uint8_t wantedMetric, std::initializ
     return selected < 0 ? 0 : selected;
 }
 
-size_t Pages::current(size_t count)
+size_t Pages::current(size_t count, uint32_t intervalMs, bool *changed)
 {
+    if (changed)
+        *changed = false;
     if (!count) {
         reset();
         return 0;
@@ -114,9 +124,13 @@ size_t Pages::current(size_t count)
         index = 0;
         started = true;
         lastPageMs = Time::getMillis();
-    } else if (Throttle::hasElapsed(lastPageMs, 4000)) {
+        if (changed)
+            *changed = true;
+    } else if (count > 1 && Throttle::hasElapsed(lastPageMs, intervalMs)) {
         index = (index + 1) % count;
         lastPageMs = Time::getMillis();
+        if (changed)
+            *changed = true;
     }
     return index;
 }

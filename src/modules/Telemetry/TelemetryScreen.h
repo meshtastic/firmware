@@ -67,6 +67,7 @@ class Readings
     Readings &operator=(const Readings &) = delete;
     ~Readings();
     void storeLocal(const meshtastic_MeshPacket &mp);
+    void clearLocal();
     // Ignores packets attributed to this node: a client's telemetry is not our sensor's reading
     void storeRemote(const meshtastic_MeshPacket &mp);
     // Mesh shows whichever arrived last, ours or another node's
@@ -93,7 +94,7 @@ class Pages
 {
   public:
     void reset() { started = false; }
-    size_t current(size_t count);
+    size_t current(size_t count, uint32_t intervalMs = 4000, bool *changed = nullptr);
 
   private:
     size_t index = 0;

@@ -498,7 +498,15 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     const Font *grid = gridScale == 100 && !fitsGrid(medium, 100) ? &small : &medium;
     const int16_t gridIconWidth = std::max(iconColumnWidth, scaled(grid->digits.height, gridScale));
     const size_t count = layout.pageCount(values.size());
+#ifdef USE_EINK
+    bool pageChanged;
+    const size_t page = pages.current(count, 30000, &pageChanged);
+    // Queue the page through the existing responsive refresh path, including busy-panel retries.
+    if (pageChanged)
+        EINK_ADD_FRAMEFLAG(display, RESPONSIVE);
+#else
     const size_t page = pages.current(count);
+#endif
     const size_t first = 1 + page * layout.capacity();
     const size_t end = std::min(values.size(), first + layout.capacity());
     int16_t rowTop = 1;

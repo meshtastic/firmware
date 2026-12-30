@@ -420,10 +420,61 @@ void test_pages_wrap_and_keep_modules_independent()
     TEST_ASSERT_EQUAL(0, environment.current(3));
 }
 
+void test_clearing_local_keeps_remote_readings()
+{
+    using telemetryscreen::Source;
+    telemetryscreen::Readings readings;
+    auto *node = nodeDB->getOrCreateMeshNode(REQUESTER);
+    nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    packet.id = 0x4001;
+    readings.storeRemote(packet);
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    readings.clearLocal();
+    uint32_t atMs;
+    TEST_ASSERT_NULL(readings.shown(Source::LocalSensor, atMs));
+    TEST_ASSERT_EQUAL(0, atMs);
+    TEST_ASSERT_EQUAL_UINT32(0x4001, readings.shown(Source::Mesh, atMs)->id);
+    TEST_ASSERT_EQUAL_UINT32(0x4001, readings.shown(Source::FavoriteNodesOnly, atMs)->id);
+    readings.clearLocal(); // Repeated failed samples must be safe.
+    readings.storeLocal(packet);
+    TEST_ASSERT_NOT_NULL(readings.shown(Source::LocalSensor, atMs));
+}
+
+void test_eink_pages_use_long_dwell_and_report_changes()
+{
+    Time::setTestMillis(UINT32_MAX - 1000);
+    telemetryscreen::Pages pages;
+    bool changed;
+    TEST_ASSERT_EQUAL(0, pages.current(3, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    Time::advanceTestMillis(29999);
+    TEST_ASSERT_EQUAL(0, pages.current(3, 30000, &changed));
+    TEST_ASSERT_FALSE(changed);
+    Time::advanceTestMillis(1);
+    TEST_ASSERT_EQUAL(1, pages.current(3, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    Time::advanceTestMillis(90000);
+    TEST_ASSERT_EQUAL(2, pages.current(3, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    TEST_ASSERT_EQUAL(2, pages.current(3, 30000, &changed));
+    TEST_ASSERT_FALSE(changed);
+    pages.reset();
+    TEST_ASSERT_EQUAL(0, pages.current(1, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    Time::advanceTestMillis(30000);
+    TEST_ASSERT_EQUAL(0, pages.current(1, 30000, &changed));
+    TEST_ASSERT_FALSE(changed);
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_clearing_local_keeps_remote_readings);
+    RUN_TEST(test_eink_pages_use_long_dwell_and_report_changes);
     RUN_TEST(test_pages_start_at_zero_and_reset_immediately);
     RUN_TEST(test_pages_wrap_and_keep_modules_independent);
     RUN_TEST(test_local_refresh_keeps_the_selected_remote_source);

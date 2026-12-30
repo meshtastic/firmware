@@ -219,8 +219,10 @@ void EnvironmentTelemetryModule::refreshDisplayedMeasurement()
     lastLocalDisplayRefreshMs = Time::skipZero(millis());
 
     meshtastic_Telemetry local = meshtastic_Telemetry_init_zero;
-    if (!getEnvironmentTelemetry(&local))
+    if (!getEnvironmentTelemetry(&local)) {
+        readings.clearLocal();
         return;
+    }
     alertOnLocalIaq(local.variant.environment_metrics);
     // Keep local alerts independent, without replacing a selected remote reading on every refresh.
     if (!readings.isShowingLocal(getDisplaySource()))
