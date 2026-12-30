@@ -584,7 +584,15 @@ PiWebServerThread::PiWebServerThread()
         u_map_put(&configWeb.mime_types, ".ico", "image/x-icon");
         u_map_put(&configWeb.mime_types, ".svg", "image/svg+xml");
 
-        webrootpath = portduino_config.webserver_root_path;
+        // Resolved once, so a root that is a symlink still contains the realpath() of each file it serves.
+        char *resolvedRoot = realpath(portduino_config.webserver_root_path.c_str(), NULL);
+        if (resolvedRoot) {
+            webrootpath = resolvedRoot;
+            free(resolvedRoot);
+        } else {
+            webrootpath = portduino_config.webserver_root_path;
+            LOG_WARN("Web Server root %s could not be resolved", webrootpath.c_str());
+        }
 
         configWeb.files_path = (char *)webrootpath.c_str();
         configWeb.url_prefix = "";
