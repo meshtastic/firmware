@@ -75,6 +75,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define ADC_MULTIPLIER 2.0 * 1.045 // 2.0 divider + 4.5% correction
 #define USB_HOST_PWR_DETECT
 
+// The last point sets the low-battery threshold.
+#define OCV_ARRAY 4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300
+
 #define USE_POWERSAVE
 #define SLEEP_TIME 120
 
