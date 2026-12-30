@@ -213,7 +213,8 @@ struct TextLayout {
     const uint8_t *badge;
     InkBounds unit, label;
     String suffix;
-    int16_t valueWidth, suffixWidth, glyphWidth, glyphHeight, iconWidth;
+    int16_t valueWidth, suffixWidth, glyphWidth, glyphHeight, iconWidth, baseValueWidth;
+    bool numeric;
     bool stacked;
     uint16_t scale;
     InkBounds digits;
@@ -238,8 +239,7 @@ static String suffix(const Row &row, bool featured)
     return text;
 }
 
-static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Font &font, const Font &small, bool featured,
-                TextLayout &text, uint16_t scale = 100, int16_t columnWidth = 0)
+static void prepare(OLEDDisplay *display, const Row &row, const Font &font, const Font &small, bool featured, TextLayout &text)
 {
     text.font = font;
     text.glyph = glyphFor(row.icon);
@@ -250,14 +250,24 @@ static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Fo
     display->setFont(small.data);
     text.suffixWidth = textWidth(display, text.suffix);
     display->setFont(font.data);
-    text.scale = scale;
-    for (size_t i = 0; text.scale != 100 && i < row.value.length(); ++i) {
+    text.baseValueWidth = textWidth(display, row.value);
+    text.numeric = true;
+    for (size_t i = 0; i < row.value.length(); ++i) {
         const char c = row.value[i];
-        if (!isDigit(c) && c != '.' && c != '-' && c != '+')
-            text.scale = 100;
+        if (!isDigit(c) && c != '.' && c != '-' && c != '+') {
+            text.numeric = false;
+            break;
+        }
     }
+}
+
+static bool fitPrepared(const Cell &cell, const Font &small, bool featured, TextLayout &text, uint16_t scale,
+                        int16_t columnWidth = 0)
+{
+    const auto &font = text.font;
+    text.scale = text.numeric ? scale : 100;
     text.digits = text.scale == 100 ? font.digits : InkBounds{0, scaled(font.digits.height, text.scale)};
-    text.valueWidth = scaled(textWidth(display, row.value), text.scale);
+    text.valueWidth = scaled(text.baseValueWidth, text.scale);
     // Whole multiples preserve the bitmap's pixel pattern; grid icons stay within their shared column.
     int16_t iconScale = text.glyph.height ? std::max<int16_t>(1, text.digits.height / text.glyph.height) : 1;
     if (columnWidth && text.glyph.width)
@@ -274,6 +284,13 @@ static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Fo
         return !text.badge && text.suffix.length() && text.valueWidth <= available && text.suffixWidth <= available &&
                text.lineHeight() + text.unit.height <= height;
     return text.lineHeight() + unitDescent(small, text.unit, featured) <= height;
+}
+
+static bool fit(OLEDDisplay *display, const Row &row, const Cell &cell, const Font &font, const Font &small, bool featured,
+                TextLayout &text, uint16_t scale = 100, int16_t columnWidth = 0)
+{
+    prepare(display, row, font, small, featured, text);
+    return fitPrepared(cell, small, featured, text, scale, columnWidth);
 }
 
 static void clippedLine(OLEDDisplay *display, const Cell &cell, int16_t y, const String &text)
@@ -406,9 +423,9 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
 #if GRAPHICS_TFT_COLORING_ENABLED
     resetTFTColorRegions(display->getWidth(), display->getHeight());
 #endif
-    const Font small{FONT_SMALL, inkBounds(FONT_SMALL, "0123456789")};
-    const Font medium{FONT_MEDIUM, inkBounds(FONT_MEDIUM, "0123456789")};
-    const Font large{FONT_LARGE, inkBounds(FONT_LARGE, "0123456789")};
+    static const Font small{FONT_SMALL, inkBounds(FONT_SMALL, "0123456789")};
+    static const Font medium{FONT_MEDIUM, inkBounds(FONT_MEDIUM, "0123456789")};
+    static const Font large{FONT_LARGE, inkBounds(FONT_LARGE, "0123456789")};
     if (values.empty()) {
         static const char *const empty[] = {"No local reading", "No Telemetry", "No favorite reading"};
         pages.reset();
@@ -484,16 +501,30 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
     const size_t page = pages.current(count);
     const size_t first = 1 + page * layout.capacity();
     const size_t end = std::min(values.size(), first + layout.capacity());
+    int16_t rowTop = 1;
     for (size_t slot = 0; slot <= end - first; ++slot) {
         const size_t i = slot ? first + slot - 1 : 0;
         auto cell = layout.cell(slot, end - first + 1);
         if (!slot && values.size() > 1)
             cell.height = std::max<int16_t>(0, cell.height - (wide ? 6 : 1));
         const auto &row = reading(i);
+        // Every value in a row shares its top, even when only some units wrap.
+        if (slot && (slot - 1) % columns == 0) {
+            rowTop = 1;
+            const size_t rowFirst = first + (slot - 1) / columns * columns;
+            for (size_t j = rowFirst; j < std::min(end, rowFirst + columns); ++j) {
+                TextLayout peer;
+                if (fit(display, reading(j), cell, *grid, small, false, peer, gridScale, gridIconWidth)) {
+                    const int16_t h = peer.lineHeight() + (peer.stacked ? peer.unit.height + 1 : 0);
+                    rowTop = std::min<int16_t>(rowTop, std::max<int16_t>(0, cell.height - h));
+                }
+            }
+        }
         bool enlarged = false;
         if (i == 0 && wide) {
+            prepare(display, row, large, small, true, text);
             for (uint16_t scale = 400; scale > 100; scale -= 5) {
-                if (fit(display, row, cell, large, small, true, text, scale) && text.scale > 100) {
+                if (fitPrepared(cell, small, true, text, scale) && text.scale > 100) {
                     enlarged = true;
                     break;
                 }
@@ -504,18 +535,6 @@ void draw(OLEDDisplay *display, int16_t x, int16_t y, const char *title, const c
                 i == 0 ? 0 : gridIconWidth) ||
             (i == 0 &&
              (fit(display, row, cell, medium, small, true, text) || fit(display, row, cell, small, small, true, text)))) {
-            // Every value in a row shares its top, even when only some units wrap.
-            int16_t rowTop = 1;
-            if (slot) {
-                const size_t rowFirst = first + (slot - 1) / columns * columns;
-                for (size_t j = rowFirst; j < std::min(end, rowFirst + columns); ++j) {
-                    TextLayout peer;
-                    if (fit(display, reading(j), cell, *grid, small, false, peer, gridScale, gridIconWidth)) {
-                        const int16_t h = peer.lineHeight() + (peer.stacked ? peer.unit.height + 1 : 0);
-                        rowTop = std::min<int16_t>(rowTop, std::max<int16_t>(0, cell.height - h));
-                    }
-                }
-            }
             drawCell(display, row, cell, text, small, !slot, rowTop);
         } else
             drawTextCell(display, row, cell, small, i == 0);
