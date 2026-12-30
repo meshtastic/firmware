@@ -1,6 +1,7 @@
 #if RADIOLIB_EXCLUDE_LR11X0 != 1
 #include "LR11x0Interface.h"
 #include "Throttle.h"
+#include "UptimeClock.h"
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
@@ -515,6 +516,26 @@ template <typename T> void LR11x0Interface<T>::clearRadioIsr()
     lora.clearIrqAction();
 }
 
+template <typename T> bool LR11x0Interface<T>::resyncRxBuffer()
+{
+    // A damaged frame can move the RX buffer base 8 bytes while GetRxBufferStatus moves its offset 4, after which every
+    // frame is read 4 bytes early until the chip is reset or transmits. A reset puts the two back in step.
+    if (lastRxResyncMs && Throttle::isWithinTimespanMs(lastRxResyncMs, 60 * 1000UL))
+        return false;
+    lastRxResyncMs = Time::skipZero(Time::getMillis());
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rearmState = REARM_NONE; // the reset below ends any RX the task armed; the caller arms it again
+#endif
+    LOG_WARN("LR11x0 RX buffer may have slipped, resetting the chip");
+    if (!recoverChipStateLoss()) {
+        // Its setup (RF switch table, CRC, regulator) may be missing: leave RX off for the recovery ladder to retry,
+        // rather than arm an RX that may hear nothing and clear the offline state that would retry it
+        LOG_ERROR("LR11x0 reset after an RX buffer slip failed, RX offline");
+        rxOffline = true;
+    }
+    return true; // the chip left RX either way
+}
+
 template <typename T> int16_t LR11x0Interface<T>::trySetStandby()
 {
     // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
@@ -574,6 +595,13 @@ template <typename T> void LR11x0Interface<T>::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
+    // clear the rxOffline that retries the recovery
+    if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {
+        LOG_ERROR("LR11x0 RX offline: chip setup still incomplete");
+        rxOffline = true;
+        return;
+    }
 
     int16_t err = trySetStandby();
 
@@ -654,10 +682,31 @@ template <typename T> bool LR11x0Interface<T>::resumeRunningReceive()
     return true;
 }
 
+template <typename T> bool LR11x0Interface<T>::restartReceiveFromTask()
+{
+    if (!rxArmedContinuous || chipSetupIncomplete)
+        return false;
+    // RX's interrupt stays attached, and startReceive() clears the flags
+    int16_t err = lora.standby();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setPreambleLength(preambleLength);
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            lora.startReceive(RADIOLIB_LR11X0_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS, RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+    if (err != RADIOLIB_ERR_NONE) {
+        rxArmedContinuous = false; // may be in standby: nothing to resume
+        return false;
+    }
+    activeReceiveStart = 0; // whatever it timed ended with the restart
+    return true;
+}
+
 #ifdef MESHTASTIC_RX_READOUT_TASK
 template <typename T> bool INTERRUPT_ATTR LR11x0Interface<T>::rearmReceiveFromIsr()
 {
     // The interrupt cannot call RadioLib, so the readout task, above the main loop, re-arms as soon as it returns.
+    if (chipSetupIncomplete)
+        return false; // startReceive() on the radio thread retries the recovery first
     rearmState = REARM_PENDING;
     if (requestRearmFromIsr())
         return true;
@@ -699,6 +748,10 @@ template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
         LOG_WARN("LR11x0 RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
     if (state != REARM_ARMED)
         return false;
+    if (rxRestartPending) { // asked for by a frame that ended before this thread got here
+        rxRestartPending = false;
+        return false;
+    }
     RadioLibInterface::startReceive();
     rxArmedContinuous = true; // the task armed a continuous RX
     enableInterrupt(isrRxLevel0);
