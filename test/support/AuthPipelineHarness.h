@@ -40,6 +40,13 @@ static constexpr NodeNum REMOTE_NODE = 0x0B0B0B0B;
 static constexpr size_t SMALL_PAYLOAD = 16;
 static constexpr size_t OVERSIZED_PAYLOAD = 180;
 
+// A deadline 60 s ahead. UINT32_MAX is 1 ms before time 0 under wrap-aware deadlinePassedAt(),
+// so it counts as already due and doRetransmissions() would resend before the test frame is handled.
+static uint32_t pendingDeadlineInFuture()
+{
+    return Time::getMillis() + 60000;
+}
+
 // ---------------------------------------------------------------------------
 // MockNodeDB - inject nodes with controlled public keys / signer bits.
 // Mirrors the pattern in test/test_hop_scaling. meshNodes/numMeshNodes are public on NodeDB.
