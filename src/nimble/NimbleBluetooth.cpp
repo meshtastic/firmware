@@ -716,7 +716,7 @@ class NimbleBluetoothSecurityCallback : public BLESecurityCallbacks
         // fresh one.
         if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_RANDOM_PIN)
             installRandomPasskey();
-        LOG_INFO("BLE pairing: enter the code shown on the device");
+        LOG_INFO("*** Enter passkey %06u on the peer side ***", passkey);
         powerFSM.trigger(EVENT_BLUETOOTH_PAIR);
         meshtastic::BluetoothStatus newStatus(std::to_string(passkey));
         bluetoothStatus->updateStatus(&newStatus);
