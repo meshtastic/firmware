@@ -688,6 +688,8 @@ Screen::~Screen()
  */
 void Screen::doDeepSleep()
 {
+    if (!useDisplay)
+        return; // display never initialized (e.g. suppressed for a sleepy tracker)
 #ifdef USE_EINK
     setOn(false, graphics::UIRenderer::drawDeepSleepFrame);
 #else
@@ -848,6 +850,13 @@ void Screen::handleSetOn(bool on, FrameCallback einkScreensaver)
 
 void Screen::setup()
 {
+    // Sleepy trackers (TRACKER/TAK_TRACKER/SENSOR + power.is_power_saving) never initialize
+    // the display: no init current, no backlight, no UI flash on each wake-fix-send-sleep
+    // cycle. Mirrors the start-melody skip in main.cpp; management stays on USB/BLE.
+    if (config.power.is_power_saving &&
+        IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
+                  meshtastic_Config_DeviceConfig_Role_TAK_TRACKER, meshtastic_Config_DeviceConfig_Role_SENSOR))
+        return;
 
     // Enable display rendering
     useDisplay = true;
