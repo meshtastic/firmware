@@ -6,7 +6,7 @@
  * The two modules share D1..D3 with different roles, so they are separate build environments.
  *
  * This header shadows the framework's variants/xiao_nrf54l15/variant.h, so it carries the core
- * pin table definitions as well. Arduino pins 0..10 are the XIAO header D0..D10, 11..23 are
+ * pin table definitions as well. Arduino pins 0..10 are the XIAO header D0..D10, 11..24 are
  * internal signals (see variant.cpp for the physical GPIO of each index).
  */
 
@@ -19,8 +19,8 @@
 extern "C" {
 #endif
 
-#define PINS_COUNT (24)
-#define NUM_DIGITAL_PINS (24)
+#define PINS_COUNT (25)
+#define NUM_DIGITAL_PINS (25)
 #define NUM_ANALOG_INPUTS (8)
 #define NUM_ANALOG_OUTPUTS (0)
 #define ADC_RESOLUTION 14
@@ -62,6 +62,13 @@ static const uint8_t A5 = PIN_A5;
 // K1 on the LoRa Plus expansion board, D14 (P2.09)
 #define PIN_BUTTON2 14
 #endif
+
+// Battery sense: two equal resistors on P1.14 (AIN7), fed from VBAT by a load switch while P1.15 is high
+#define BATTERY_PIN 24
+#define ADC_CTRL 23
+#define ADC_CTRL_ENABLED HIGH
+#define ADC_MULTIPLIER 2.0
+#define BATTERY_SENSE_RESOLUTION_BITS 12
 
 // Serial1: the SAMD11 USB-CDC bridge (UARTE20): nRF TX P1.09, nRF RX P1.08
 #define PIN_SERIAL1_TX 18
