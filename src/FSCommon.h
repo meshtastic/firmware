@@ -57,6 +57,7 @@ size_t fsUsedBytes();
 void fsInit();
 bool renameFile(const char *pathFrom, const char *pathTo);
 bool fsFormat();
+bool isValidFilename(const char *name);
 // Damage the filesystem cannot repair itself, such as a corrupt LittleFS directory pair on nRF52. It is reported
 // from inside the filesystem, which holds its own lock there, so the repair runs later. fsFormat() clears it.
 void fsReportCorruption();

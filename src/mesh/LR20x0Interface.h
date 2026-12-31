@@ -94,12 +94,15 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     /** Empty the RX FIFO of a frame nothing read out: RadioLib empties it only at the end of readData() */
     void discardUnreadRxFrame() override;
 
+    /** The RX FIFO's fill level against the frame length the chip reports; true where the level cannot be read */
+    bool rxFifoHoldsFrame(size_t len) override;
+
     /** DC-DC regulator after every begin(), LDO if the variant defines LR2021_REGULATOR_LDO. Warn-only. */
     void applyRegulator();
 
   private:
-    /** The chip's TX FIFO fill level in bytes; false on SPI failure */
-    bool readTxFifoLevel(uint16_t &level);
+    /** A FIFO's fill level in bytes, from GET_TX_FIFO_LEVEL or GET_RX_FIFO_LEVEL; false on SPI failure */
+    bool readFifoLevel(uint16_t cmd, uint16_t &level);
 
     /** Chip-side re-init shared by the band-hop and recovery paths: front-end GPIOs, begin(), CRC, RF switch, RX gain */
     bool fullBegin(float freq);

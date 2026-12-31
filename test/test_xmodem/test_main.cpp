@@ -1,9 +1,10 @@
 // Tests for the XModem file-transfer adapter (src/xmodem.cpp).
 //
-// Group 1: XModemAdapter::isValidFilename - the path-traversal guard on the XModem file-transfer
-// handler. The filename in a SOH/STX control frame is attacker-controlled and drives FSCom
-// open/remove; on the Portduino daemon FSCom is the host filesystem, so a ".." component could
-// escape the mountpoint. Absolute/subdirectory paths must still be accepted.
+// Group 1: isValidFilename() in src/FSCommon.cpp - the path-traversal guard on the XModem
+// file-transfer handler, shared with the Portduino autoconf config lookup. The filename in a SOH/STX
+// control frame is attacker-controlled and drives FSCom open/remove; on the Portduino daemon FSCom is
+// the host filesystem, so a ".." component could escape the mountpoint. Absolute/subdirectory paths
+// must still be accepted.
 //
 // Group 2 onward: the handlePacket() state machine itself - session start, per-packet seq + CRC
 // validation, NAK/retransmit, CAN cleanup, EOT close, and the getForPhone()/resetForPhone()
@@ -25,48 +26,48 @@
 
 void test_xmodem_rejects_dotdot_traversal(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(".."));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("../secret"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/prefs/../../etc/passwd"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("a/../b"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir/.."));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/.."));
+    TEST_ASSERT_FALSE(isValidFilename(".."));
+    TEST_ASSERT_FALSE(isValidFilename("../secret"));
+    TEST_ASSERT_FALSE(isValidFilename("/prefs/../../etc/passwd"));
+    TEST_ASSERT_FALSE(isValidFilename("a/../b"));
+    TEST_ASSERT_FALSE(isValidFilename("dir/.."));
+    TEST_ASSERT_FALSE(isValidFilename("/.."));
 }
 
 void test_xmodem_rejects_backslash_traversal(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("..\\secret"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("..\\..\\Windows\\System32\\drivers\\etc\\hosts"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir\\..\\..\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir/..\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir\\.."));
+    TEST_ASSERT_FALSE(isValidFilename("..\\secret"));
+    TEST_ASSERT_FALSE(isValidFilename("..\\..\\Windows\\System32\\drivers\\etc\\hosts"));
+    TEST_ASSERT_FALSE(isValidFilename("dir\\..\\..\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("dir/..\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("dir\\.."));
 }
 
 void test_xmodem_rejects_drive_qualified(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("C:\\Windows\\System32\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("C:/Windows/System32/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("c:relative.txt"));
+    TEST_ASSERT_FALSE(isValidFilename("C:\\Windows\\System32\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("C:/Windows/System32/x"));
+    TEST_ASSERT_FALSE(isValidFilename("c:relative.txt"));
 }
 
 void test_xmodem_rejects_empty(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(""));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(nullptr));
+    TEST_ASSERT_FALSE(isValidFilename(""));
+    TEST_ASSERT_FALSE(isValidFilename(nullptr));
 }
 
 void test_xmodem_allows_legit_paths(void)
 {
     // The file manager transfers absolute, subdirectoried paths from the manifest.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/config.proto"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("firmware.bin"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("dir/sub/file.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/config.proto"));
+    TEST_ASSERT_TRUE(isValidFilename("firmware.bin"));
+    TEST_ASSERT_TRUE(isValidFilename("dir/sub/file.txt"));
     // ".." only inside a name (not a whole component) is a valid filename, not traversal.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("my..file"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("..."));
+    TEST_ASSERT_TRUE(isValidFilename("my..file"));
+    TEST_ASSERT_TRUE(isValidFilename("..."));
     // A colon that cannot form a drive qualifier is a legal filename on the POSIX daemon.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("1:30pm.txt"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("dir/1:30pm.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("1:30pm.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("dir/1:30pm.txt"));
 }
 
 // --- handlePacket state-machine fixture ---
