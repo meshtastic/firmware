@@ -3,6 +3,7 @@
 #include "../freertosinc.h"
 #include "Print.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
+#include <atomic>
 #include <stdarg.h>
 #include <string>
 
@@ -20,7 +21,7 @@ class RedirectablePrint : public Print
     StaticSemaphore_t _MutexStorageSpace;
     volatile TaskHandle_t debugPrintOwner = nullptr; // Task holding inDebugPrint
 #else
-    volatile bool inDebugPrint = false;
+    std::atomic_flag inDebugPrint = ATOMIC_FLAG_INIT; // other threads log too, such as the Linux Bluetooth one
 #endif
   public:
     explicit RedirectablePrint(Print *_dest) : dest(_dest) {}

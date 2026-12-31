@@ -364,8 +364,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
     if (inDebugPrint != nullptr && xSemaphoreTake(inDebugPrint, portMAX_DELAY) == pdTRUE) {
         debugPrintOwner = xTaskGetCurrentTaskHandle();
 #else
-    if (!inDebugPrint) {
-        inDebugPrint = true;
+    if (!inDebugPrint.test_and_set(std::memory_order_acquire)) {
 #endif
 
         va_list arg;
@@ -388,7 +387,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
         debugPrintOwner = nullptr;
         xSemaphoreGive(inDebugPrint);
 #else
-        inDebugPrint = false;
+        inDebugPrint.clear(std::memory_order_release);
 #endif
     }
 
