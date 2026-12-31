@@ -214,17 +214,17 @@ static inline uint16_t clampBandwidthCode(uint16_t bwCode)
     return bwCode;
 }
 
-/// FLRC/GFSK presets: a local extension (64..75), not part of meshtastic/protobufs
+/// FLRC/GFSK presets: a local extension (64..79), not part of meshtastic/protobufs
 static inline bool isFastModemPreset(meshtastic_Config_LoRaConfig_ModemPreset preset)
 {
-    return preset >= PRESET(FLRC_TURBO) && preset <= PRESET(GFSK_LONG);
+    return preset >= PRESET(FLRC_TURBO) && preset <= PRESET(NFSK_LONG);
 }
 
 static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, FastModemParams &p)
 {
     p = FastModemParams();
     if (!wideLora) {
-        // Sub-GHz (SX126x): GFSK only, every preset in one 250 kHz channel (EU_868's 869.4-869.65 MHz band), with the
+        // Sub-GHz (SX126x): GFSK only. GFSK_* fit one 250 kHz channel (EU_868's 869.4-869.65 MHz band), with the
         // smallest receiver filter that holds Carson's bandwidth (br + 2 * deviation) plus crystal offset.
         switch (preset) {
         case PRESET(GFSK_TURBO): // modulation index 0.5: 225 kHz occupied
@@ -238,6 +238,22 @@ static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset pres
             break;
         case PRESET(GFSK_LONG):
             p = {MODULATION_GFSK, 25, 250.0f, 1, 1, -111, 12.5f, 58.6f};
+            break;
+        // Narrow GFSK for a 12.5 kHz channel. The parameters suit FM handheld transceiver chips with a built-in FSK modem
+        // (BK4819), which top out near 5 kb/s: 2.5 kHz deviation, a filter with room for a peer at 5 kHz deviation plus
+        // crystal offset, and a 16-byte preamble. bwKHz is NARROW_*'s, so these tune the region's usual slot.
+        // Slot: preamble and sync word on air, plus 20 ms. Gap: how long such a radio takes to listen again after sending.
+        case PRESET(NFSK_TURBO):
+            p = {MODULATION_GFSK, 4.8f, 62.5f, 1, 1, -118, 2.5f, 19.5f, 128, 54, 320};
+            break;
+        case PRESET(NFSK_FAST):
+            p = {MODULATION_GFSK, 2.4f, 62.5f, 1, 1, -120, 2.5f, 19.5f, 128, 87, 320};
+            break;
+        case PRESET(NFSK_MEDIUM):
+            p = {MODULATION_GFSK, 1.2f, 62.5f, 1, 1, -123, 2.5f, 19.5f, 128, 154, 320};
+            break;
+        case PRESET(NFSK_LONG): // close to the SX126x's 0.6 kb/s minimum
+            p = {MODULATION_GFSK, 0.7f, 62.5f, 1, 1, -124, 2.5f, 19.5f, 128, 249, 320};
             break;
         default:
             return false; // FLRC is 2.4 GHz only

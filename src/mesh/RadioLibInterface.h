@@ -561,15 +561,11 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** How much of getRadioTiming().minDelayMsec is still to run since our last transmission ended */
     uint32_t minTxGapRemainingMsec(uint32_t now) const;
 
-    // FLRC/GFSK frames last ~1 ms, so slots are bounded by MCU latency, not by a LoRa CAD
-    static constexpr uint32_t FAST_SLOT_TIME_MSEC = 1;
-    // A receiver must read each frame out before the next one overwrites the chip buffer
-    static constexpr uint32_t FAST_MIN_TX_GAP_MSEC = 10;
     static constexpr uint32_t FAST_PROCESSING_TIME_MSEC = 1000;
 
     RadioTiming getRadioTiming() const override
     {
-        return isFastModem() ? RadioTiming{FAST_SLOT_TIME_MSEC, FAST_PROCESSING_TIME_MSEC, FAST_MIN_TX_GAP_MSEC}
+        return isFastModem() ? RadioTiming{fastModem.slotMsec, FAST_PROCESSING_TIME_MSEC, fastModem.minTxGapMsec}
                              : RadioInterface::getRadioTiming();
     }
 

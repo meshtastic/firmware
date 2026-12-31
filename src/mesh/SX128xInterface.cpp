@@ -174,7 +174,7 @@ template <typename T> int16_t SX128xInterface<T>::beginModem()
     if (res == RADIOLIB_ERR_NONE)
         res = lora.variablePacketLengthMode(maxFrameLen());
     activeModulation = res == RADIOLIB_ERR_NONE ? fastModem.modulation : MODULATION_LORA;
-    LOG_INFO("SX128x %s %u kb/s, result %d", fastModem.modulation == MODULATION_FLRC ? "FLRC" : "GFSK", fastModem.bitrateKbps,
+    LOG_INFO("SX128x %s %.0f kb/s, result %d", fastModem.modulation == MODULATION_FLRC ? "FLRC" : "GFSK", fastModem.bitrateKbps,
              res);
     return res;
 }

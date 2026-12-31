@@ -50,10 +50,8 @@ class SX126xInterface : public RadioLibInterface
     /** lora.begin() with the current settings. SX126x::begin() is not virtual: each chip type has its own */
     virtual int16_t beginChip(bool useRegulatorLDO) = 0;
 
-    // GFSK presets: the SX128x ones' sync word (2D 4B D4 93), 2-byte CRC and variable length, but a 32-bit preamble
-    // (24 there) and an 8-bit length field (9 there), so the airtime formulas differ
-    static const uint8_t GFSK_PREAMBLE_BITS = 32;
-
+    // GFSK presets: the SX128x ones' sync word (2D 4B D4 93), 2-byte CRC and variable length, but the preset's own
+    // preamble (24 bits there) and an 8-bit length field (9 there), so the airtime formulas differ
     /** lora.beginFSK() with the current GFSK preset, the same way: each chip type has its own */
     virtual int16_t beginChipFsk(bool useRegulatorLDO) = 0;
 

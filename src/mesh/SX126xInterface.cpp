@@ -276,7 +276,7 @@ int16_t SX126xInterface::beginModem(bool useRegulatorLDO)
 int16_t SX126xInterface::setGfskFrame()
 {
     // Not LoRa-compatible on air. The same sync word, CRC and length field as the SX128x GFSK presets, but the
-    // preamble is longer here (GFSK_PREAMBLE_BITS) and the length field is 8 bits, not 9.
+    // preamble is longer here (fastModem.preambleBits) and the length field is 8 bits, not 9.
     // Not const: setSyncWord() takes a mutable buffer.
     uint8_t gfskSyncWord[4] = {0x2D, 0x4B, 0xD4, 0x93};
     int16_t err = lora.setSyncWord(gfskSyncWord, sizeof(gfskSyncWord));
@@ -296,7 +296,7 @@ int16_t SX126xInterface::programGfsk()
     // GFSK parameters are set by beginFSK(), which resets the chip, so this is a full reinitChip() on the GFSK path
     if (!reinitChip())
         return RADIOLIB_ERR_CHIP_NOT_FOUND;
-    LOG_INFO("SX126x GFSK %u kb/s, dev %.1f kHz, rx bw %.1f kHz, freq %.3f", fastModem.bitrateKbps, fastModem.freqDevKHz,
+    LOG_INFO("SX126x GFSK %.1f kb/s, dev %.1f kHz, rx bw %.1f kHz, freq %.3f", fastModem.bitrateKbps, fastModem.freqDevKHz,
              fastModem.rxBwKHz, getFreq());
     return RADIOLIB_ERR_NONE;
 }
@@ -1147,7 +1147,7 @@ bool SX126xInterface::resetAGC()
 /// GFSK time on air: preamble, 4-byte sync word, 8-bit length field, payload, 2-byte CRC
 uint32_t SX126xInterface::gfskPacketTimeMsec(uint32_t pl)
 {
-    return max((uint32_t)1, (gfskPacketTimeUs(pl, fastModem.bitrateKbps, GFSK_PREAMBLE_BITS, 8) + 999) / 1000);
+    return max((uint32_t)1, (gfskPacketTimeUs(pl, fastModem.bitrateKbps, fastModem.preambleBits, 8) + 999) / 1000);
 }
 
 /** Control PA mode for GC1109 FEM - CPS pin selects full PA (txon=true) or bypass mode (txon=false) */

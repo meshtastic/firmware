@@ -775,7 +775,8 @@ bool RadioLibInterface::isFastChannelActive()
     // idle channel; hence the margin over the larger of the preset's sensitivity and the measured noise floor.
     if (!isReceiving) {
         startReceive();
-        delayMicroseconds(100);
+        // RSSI needs some 20 cycles of the receiver filter to settle: ~1 ms on the narrow presets
+        delayMicroseconds(fastModem.rxBwKHz > 0 ? max(100.0f, 20000.0f / fastModem.rxBwKHz) : 100);
     }
     if (isActivelyReceiving() || awaitingFrames())
         return true;

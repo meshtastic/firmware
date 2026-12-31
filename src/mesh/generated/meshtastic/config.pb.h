@@ -391,7 +391,12 @@ typedef enum _meshtastic_Config_LoRaConfig_ModemPreset {
     meshtastic_Config_LoRaConfig_ModemPreset_GFSK_TURBO = 72,
     meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST = 73,
     meshtastic_Config_LoRaConfig_ModemPreset_GFSK_MEDIUM = 74,
-    meshtastic_Config_LoRaConfig_ModemPreset_GFSK_LONG = 75
+    meshtastic_Config_LoRaConfig_ModemPreset_GFSK_LONG = 75,
+    /* SX126x narrow GFSK, licensed 100 kHz regions only: 4.8 kb/s, 2.4 kb/s, 1.2 kb/s, 0.7 kb/s */
+    meshtastic_Config_LoRaConfig_ModemPreset_NFSK_TURBO = 76,
+    meshtastic_Config_LoRaConfig_ModemPreset_NFSK_FAST = 77,
+    meshtastic_Config_LoRaConfig_ModemPreset_NFSK_MEDIUM = 78,
+    meshtastic_Config_LoRaConfig_ModemPreset_NFSK_LONG = 79
 } meshtastic_Config_LoRaConfig_ModemPreset;
 
 typedef enum _meshtastic_Config_LoRaConfig_FEM_LNA_Mode {
@@ -858,8 +863,8 @@ extern "C" {
 #define _meshtastic_Config_LoRaConfig_RegionCode_ARRAYSIZE ((meshtastic_Config_LoRaConfig_RegionCode)(meshtastic_Config_LoRaConfig_RegionCode_ITU2_125CM+1))
 
 #define _meshtastic_Config_LoRaConfig_ModemPreset_MIN meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST
-#define _meshtastic_Config_LoRaConfig_ModemPreset_MAX meshtastic_Config_LoRaConfig_ModemPreset_GFSK_LONG
-#define _meshtastic_Config_LoRaConfig_ModemPreset_ARRAYSIZE ((meshtastic_Config_LoRaConfig_ModemPreset)(meshtastic_Config_LoRaConfig_ModemPreset_GFSK_LONG+1))
+#define _meshtastic_Config_LoRaConfig_ModemPreset_MAX meshtastic_Config_LoRaConfig_ModemPreset_NFSK_LONG
+#define _meshtastic_Config_LoRaConfig_ModemPreset_ARRAYSIZE ((meshtastic_Config_LoRaConfig_ModemPreset)(meshtastic_Config_LoRaConfig_ModemPreset_NFSK_LONG+1))
 
 #define _meshtastic_Config_LoRaConfig_FEM_LNA_Mode_MIN meshtastic_Config_LoRaConfig_FEM_LNA_Mode_DISABLED
 #define _meshtastic_Config_LoRaConfig_FEM_LNA_Mode_MAX meshtastic_Config_LoRaConfig_FEM_LNA_Mode_AUTO

@@ -58,6 +58,11 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_LITE[] = {PRESET(L
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_NARROW[] = {PRESET(NARROW_FAST), PRESET(NARROW_SLOW),
                                                                           MODEM_PRESET_END};
 
+// The NFSK presets need an SX126x (applyModemConfig() refuses them on other chips)
+static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_HAM_100KHZ[] = {
+    PRESET(NARROW_FAST), PRESET(NARROW_SLOW), PRESET(NFSK_TURBO), PRESET(NFSK_FAST),
+    PRESET(NFSK_MEDIUM), PRESET(NFSK_LONG),   MODEM_PRESET_END};
+
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_TINY[] = {PRESET(TINY_FAST), PRESET(TINY_SLOW), MODEM_PRESET_END};
 
 // LORA_24: the standard LoRa presets plus the SX128x FLRC/GFSK ones (applyModemConfig() refuses those on other chips)
@@ -106,7 +111,7 @@ const RegionProfile PROFILE_NARROW = {PRESETS_NARROW, 0, 0.0104f, true, false, 0
 // Ham '20kHz' profile. 15.6kHz bandwidth coerced to 20kHz via padding.
 const RegionProfile PROFILE_HAM_20KHZ = {PRESETS_TINY, 0, 0.0022f, false, true, 0, 2, 2};
 // Ham '100kHz' profile. 62.5kHz bandwidth coerced to 100kHz via padding.
-const RegionProfile PROFILE_HAM_100KHZ = {PRESETS_NARROW, 0, 0.01875f, false, true, 0, 1, 1};
+const RegionProfile PROFILE_HAM_100KHZ = {PRESETS_HAM_100KHZ, 0, 0.01875f, false, true, 0, 1, 1};
 
 Observable<uint32_t> RadioInterface::loraRxPacketObservable;
 
@@ -740,7 +745,7 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
     // regions belong to the same group when they share the same RegionProfile
     // (which owns the preset list + licensing) AND the same default preset.
     // Keyed by profile pointer, not the preset-array pointer: PROFILE_NARROW and
-    // PROFILE_HAM_100KHZ share PRESETS_NARROW but differ in licensedOnly.
+    // PROFILE_HAM_100KHZ advertise the same presets but differ in licensedOnly.
     const RegionProfile *groupProfile[sizeof(map.groups) / sizeof(map.groups[0])] = {};
 
     for (const RegionInfo *r = regions; r->code != meshtastic_Config_LoRaConfig_RegionCode_UNSET; r++) {
@@ -1596,7 +1601,8 @@ void RadioInterface::applyModemConfig()
     }
 
     slotTimeMsec = computeSlotTimeMsec();
-    preambleTimeMsec = isFastModem() ? 1 : preambleLength * (pow_of_2(sf) / bw);
+    preambleTimeMsec =
+        isFastModem() ? max(1.0f, fastModem.preambleBits / fastModem.bitrateKbps) : preambleLength * (pow_of_2(sf) / bw);
 
     LOG_INFO("Radio freq=%.3f, config.lora.frequency_offset=%.3f", freq, loraConfig.frequency_offset);
     LOG_INFO("Set radio: region=%s, name=%s, config=%u, ch=%d, power=%d", newRegion->name, channelName, loraConfig.modem_preset,

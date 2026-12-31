@@ -24,8 +24,8 @@ class SX1268Interface : public SX126xInterface
 
     int16_t beginChipFsk(bool useRegulatorLDO) override
     {
-        return chip.beginFSK(getFreq(), fastModem.bitrateKbps, fastModem.freqDevKHz, fastModem.rxBwKHz, power, GFSK_PREAMBLE_BITS,
-                             tcxoVoltage, useRegulatorLDO);
+        return chip.beginFSK(getFreq(), fastModem.bitrateKbps, fastModem.freqDevKHz, fastModem.rxBwKHz, power,
+                             fastModem.preambleBits, tcxoVoltage, useRegulatorLDO);
     }
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE

@@ -185,6 +185,9 @@ static void test_gfskAirtime_perChip()
     TEST_ASSERT_EQUAL_UINT32(17760, gfskPacketTimeUs(100, 50, 32, 8));
     // SX128x GFSK_LONG: 24-bit preamble, 9-bit length field, 250 kb/s: 881 bits -> 3.524 ms
     TEST_ASSERT_EQUAL_UINT32(3524, gfskPacketTimeUs(100, 250, 24, 9));
+    // SX126x NFSK: 128-bit preamble. 100 bytes: 984 bits; the whole 255-byte frame: 2224 bits
+    TEST_ASSERT_UINT32_WITHIN(1, 205000, gfskPacketTimeUs(100, 4.8f, 128, 8));
+    TEST_ASSERT_UINT32_WITHIN(1, 3177143, gfskPacketTimeUs(255, 0.7f, 128, 8));
     // Rounded up, never down
     TEST_ASSERT_EQUAL_UINT32(1, gfskPacketTimeUs(0, 1000000, 24, 9));
 }

@@ -1593,6 +1593,7 @@ class ModulationTestRadio : public TestableRadioInterface
     bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || (gfsk && m == MODULATION_GFSK); }
     bool fast() const { return isFastModem(); }
     RadioModulation modulation() const { return fastModem.modulation; }
+    const FastModemParams &params() const { return fastModem; }
     bool gfsk;
 };
 
@@ -1623,6 +1624,49 @@ static void test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt()
     TEST_ASSERT_TRUE(subGhz.reconfigure());
     TEST_ASSERT_FALSE(subGhz.fast());
     TEST_ASSERT_FALSE(isFastModemPreset(config.lora.modem_preset));
+
+    config.lora = saved;
+    initRegion();
+}
+
+// The narrow GFSK presets exist only in the licensed 100 kHz regions, tune the same slot as NARROW_* there, and carry
+// their own preamble and scheduling times (src/mesh/MeshRadio.h, fastModemParams()).
+static void test_narrowFskPresets_onlyInHamRegionsOnTheUsualSlot()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    ModulationTestRadio sx126x(true);
+    const struct {
+        meshtastic_Config_LoRaConfig_ModemPreset preset;
+        float kbps;
+    } narrow[] = {{meshtastic_Config_LoRaConfig_ModemPreset_NFSK_TURBO, 4.8f},
+                  {meshtastic_Config_LoRaConfig_ModemPreset_NFSK_FAST, 2.4f},
+                  {meshtastic_Config_LoRaConfig_ModemPreset_NFSK_MEDIUM, 1.2f},
+                  {meshtastic_Config_LoRaConfig_ModemPreset_NFSK_LONG, 0.7f}};
+
+    for (const auto &n : narrow) {
+        presetConfig(meshtastic_Config_LoRaConfig_RegionCode_ITU1_70CM, n.preset, 0);
+        TEST_ASSERT_TRUE(sx126x.reconfigure());
+        TEST_ASSERT_EQUAL(n.preset, config.lora.modem_preset);
+        TEST_ASSERT_EQUAL(MODULATION_GFSK, sx126x.modulation());
+        const FastModemParams &p = sx126x.params();
+        TEST_ASSERT_EQUAL_FLOAT(n.kbps, p.bitrateKbps);
+        TEST_ASSERT_EQUAL_UINT8(128, p.preambleBits);
+        TEST_ASSERT_TRUE(p.bitrateKbps + 2 * p.freqDevKHz < 12.5f);            // Carson: fits a 12.5 kHz channel
+        TEST_ASSERT_TRUE(p.slotMsec >= (p.preambleBits + 32) / p.bitrateKbps); // a slot outlasts preamble and sync word
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, 433.65f, sx126x.getFreq());
+
+        presetConfig(meshtastic_Config_LoRaConfig_RegionCode_EU_868, n.preset, 0);
+        TEST_ASSERT_TRUE(sx126x.reconfigure());
+        TEST_ASSERT_FALSE(sx126x.fast());
+        TEST_ASSERT_FALSE(isFastModemPreset(config.lora.modem_preset));
+    }
+
+    // The fast presets keep their short preamble, slot and gap
+    presetConfig(meshtastic_Config_LoRaConfig_RegionCode_EU_868, meshtastic_Config_LoRaConfig_ModemPreset_GFSK_LONG, 0);
+    TEST_ASSERT_TRUE(sx126x.reconfigure());
+    TEST_ASSERT_EQUAL_UINT8(32, sx126x.params().preambleBits);
+    TEST_ASSERT_EQUAL_UINT16(1, sx126x.params().slotMsec);
+    TEST_ASSERT_EQUAL_UINT16(10, sx126x.params().minTxGapMsec);
 
     config.lora = saved;
     initRegion();
@@ -2144,6 +2188,7 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_radio_backend_timing_and_configuration);
     RUN_TEST(test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt);
+    RUN_TEST(test_narrowFskPresets_onlyInHamRegionsOnTheUsualSlot);
     RUN_TEST(test_limitPower_curveVeryLowRequestStaysLow);
     RUN_TEST(test_limitPower_singleGainVeryLowRequestStaysLow);
     RUN_TEST(test_limitPower_curveNormalRequestsUnchanged);
