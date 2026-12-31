@@ -426,6 +426,28 @@ void test_local_network_config_keeps_wifi_psk(void)
     admin->drainReply();
 }
 
+void test_enterprise_password_is_write_only_and_account_is_local(void)
+{
+    config.has_wifi_enterprise = true;
+    config.wifi_enterprise.method = meshtastic_Config_WifiEnterpriseConfig_Method_PEAP_MSCHAPV2;
+    strcpy(config.wifi_enterprise.username, "student");
+    strcpy(config.wifi_enterprise.password, "fixture");
+    for (NodeNum from : {ADMIN_NODE, NodeNum(0)}) {
+        admin->handleGetConfig(makeGetConfigRequest(from), meshtastic_AdminMessage_ConfigType_WIFI_ENTERPRISE_CONFIG);
+        auto *reply = admin->reply();
+        TEST_ASSERT_NOT_NULL(reply);
+        meshtastic_AdminMessage am{};
+        TEST_ASSERT_TRUE(
+            pb_decode_from_bytes(reply->decoded.payload.bytes, reply->decoded.payload.size, &meshtastic_AdminMessage_msg, &am));
+        TEST_ASSERT_EQUAL(meshtastic_Config_wifi_enterprise_tag, am.get_config_response.which_payload_variant);
+        const auto &p = am.get_config_response.payload_variant.wifi_enterprise;
+        TEST_ASSERT_EQUAL_STRING("", p.password);
+        TEST_ASSERT_EQUAL_STRING(from ? "" : "student", p.username);
+        admin->drainReply();
+    }
+    TEST_ASSERT_EQUAL_STRING("fixture", config.wifi_enterprise.password);
+}
+
 void test_remote_mqtt_config_omits_password(void)
 {
     strcpy(moduleConfig.mqtt.password, "brokerpass");
@@ -862,6 +884,38 @@ static meshtastic_MeshPacket makeFrom0SetSsid(const char *ssid, meshtastic_Admin
     return mp;
 }
 
+void test_enterprise_network_edits_do_not_retarget_credentials(void)
+{
+    admin->deferSaves();
+    config.has_wifi_enterprise = true;
+    config.network.wifi_enabled = true;
+    strcpy(config.network.wifi_ssid, "campus");
+    config.wifi_enterprise.method = meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_MSCHAPV2;
+    strcpy(config.wifi_enterprise.password, "fixture");
+
+    meshtastic_AdminMessage m{};
+    auto mp = makeFrom0SetSsid("different", m);
+    admin->handleReceivedProtobuf(mp, &m);
+    TEST_ASSERT_NOT_NULL(admin->reply());
+    admin->drainReply();
+    TEST_ASSERT_EQUAL_STRING("campus", config.network.wifi_ssid);
+
+    mp = makeFrom0SetSsid("campus", m);
+    m.set_config.payload_variant.network.ipv6_enabled = true;
+    admin->handleReceivedProtobuf(mp, &m);
+    admin->drainReply();
+    TEST_ASSERT_TRUE(config.network.ipv6_enabled);
+    TEST_ASSERT_EQUAL_STRING("fixture", config.wifi_enterprise.password);
+
+    m.set_config = meshtastic_Config_init_zero;
+    m.set_config.which_payload_variant = meshtastic_Config_wifi_enterprise_tag;
+    admin->handleReceivedProtobuf(mp, &m);
+    admin->drainReply();
+    TEST_ASSERT_FALSE(config.has_wifi_enterprise);
+    TEST_ASSERT_FALSE(config.network.wifi_enabled);
+    TEST_ASSERT_EQUAL_STRING("", config.wifi_enterprise.password);
+}
+
 // Control: a phone/serial client (RX_SRC_USER) keeps full local admin. Without this, the
 // rejections below could pass because the setter never applies in this fixture at all.
 void test_from0_admin_from_phone_client_is_applied(void)
@@ -949,6 +1003,8 @@ void setup()
     RUN_TEST(test_local_security_config_applies_packet_signature_policy);
     RUN_TEST(test_remote_network_config_omits_wifi_psk);
     RUN_TEST(test_local_network_config_keeps_wifi_psk);
+    RUN_TEST(test_enterprise_password_is_write_only_and_account_is_local);
+    RUN_TEST(test_enterprise_network_edits_do_not_retarget_credentials);
     RUN_TEST(test_remote_mqtt_config_omits_password);
     RUN_TEST(test_local_mqtt_config_keeps_password);
     RUN_TEST(test_set_config_sentinel_psk_preserves_stored_value);

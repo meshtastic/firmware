@@ -2,9 +2,13 @@
 #include "configuration.h"
 #if HAS_WIFI
 #include "NodeDB.h"
+#include "Throttle.h"
 #include "concurrency/Periodic.h"
 #include "gps/RTC.h"
 #include "mesh/wifi/WiFiAPClient.h"
+#include "mesh/wifi/WiFiEnterprise.h"
+#include "mesh/wifi/WiFiEnterpriseCa.h"
+#include "mesh/wifi/WiFiEnterpriseEsp32.h"
 
 #include "main.h"
 #include "mesh/api/WiFiServerAPI.h"
@@ -39,7 +43,6 @@ static void WiFiEvent(WiFiEvent_t event);
 #endif
 
 #ifndef DISABLE_NTP
-#include "Throttle.h"
 #include <NTPClient.h>
 #endif
 
@@ -58,7 +61,7 @@ uint8_t wifiDisconnectReason = 0;
 char ourHost[16];
 
 // To replace blocking wifi connect delay with a non-blocking sleep
-static unsigned long wifiReconnectStartMillis = 0;
+static uint32_t wifiReconnectStartMillis = 0;
 static bool wifiReconnectPending = false;
 
 bool APStartupComplete = 0;
@@ -256,16 +259,62 @@ static void onNetworkConnected()
 #endif
 }
 
+#if defined(ARCH_ESP32) && defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT) && CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+// ESP-IDF borrows the CA buffer for the entire EAP session.
+static std::unique_ptr<char[]> enterpriseCa;
+static bool enterpriseStarted = false;
+
+static bool stopEnterprise()
+{
+    if (enterpriseStarted && !wifiEnterprise::stop())
+        return false;
+    enterpriseStarted = false;
+    enterpriseCa.reset();
+    return true;
+}
+#endif
+
+static bool startStation()
+{
+    const auto &net = config.network;
+#if defined(ARCH_ESP32) && defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT) && CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+    if (!stopEnterprise())
+        return false;
+#endif
+    if (!config.has_wifi_enterprise) {
+        WiFi.begin(net.wifi_ssid, net.wifi_psk[0] ? net.wifi_psk : nullptr);
+        return true;
+    }
+#if defined(ARCH_ESP32) && defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT) && CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+    const auto &profile = config.wifi_enterprise;
+    if (!wifiEnterprise::valid(profile) || getRTCQuality() == RTCQualityNone) {
+        LOG_WARN("Enterprise WiFi requires a valid profile and clock");
+        return false;
+    }
+    if (profile.use_custom_ca) {
+        enterpriseCa = wifiEnterprise::loadCa();
+        if (!enterpriseCa) {
+            LOG_WARN("Enterprise WiFi CA missing or invalid");
+            return false;
+        }
+    }
+    enterpriseStarted = true;
+    return wifiEnterprise::connect(net.wifi_ssid, profile, enterpriseCa.get());
+#else
+    LOG_WARN("Enterprise WiFi is unavailable on this build");
+    return false;
+#endif
+}
+
 static int32_t reconnectWiFi()
 {
     const char *wifiName = config.network.wifi_ssid;
-    const char *wifiPsw = config.network.wifi_psk;
+    if (!config.network.wifi_enabled || !*wifiName) {
+        wifiReconnectPending = isReconnecting = false;
+        return 1000;
+    }
 
-    if (config.network.wifi_enabled && needReconnect) {
-
-        if (!*wifiPsw) // Treat empty password as no password
-            wifiPsw = NULL;
-
+    if (needReconnect) {
         needReconnect = false;
         isReconnecting = true;
 
@@ -278,7 +327,7 @@ static int32_t reconnectWiFi()
         LOG_INFO("Reconnecting to WiFi access point %s", wifiName);
 
         // Start the non-blocking wait for 5 seconds
-        wifiReconnectStartMillis = millis();
+        wifiReconnectStartMillis = Time::getMillis();
         wifiReconnectPending = true;
         // Do not attempt to connect yet, wait for the next invocation
         return 5000; // Schedule next check soon
@@ -286,14 +335,22 @@ static int32_t reconnectWiFi()
 
     // Check if we are ready to proceed with the WiFi connection after the 5s wait
     if (wifiReconnectPending) {
-        if (millis() - wifiReconnectStartMillis >= 5000) {
+        if (Throttle::hasElapsed(wifiReconnectStartMillis, 5000)) {
             if (!WiFi.isConnected()) {
 #ifdef CONFIG_IDF_TARGET_ESP32C3
+#if defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT) && CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+                if (!stopEnterprise())
+                    return 5000;
+#endif
                 WiFi.mode(WIFI_MODE_NULL);
                 WiFi.useStaticBuffers(true);
                 WiFi.mode(WIFI_STA);
 #endif
-                WiFi.begin(wifiName, wifiPsw);
+                if (!startStation()) {
+                    needReconnect = true;
+                    wifiReconnectPending = isReconnecting = false;
+                    return 5000;
+                }
             }
             isReconnecting = false;
             wifiReconnectPending = false;
@@ -362,7 +419,13 @@ void deinitWifi()
 
     if (isWifiAvailable()) {
 #ifdef ARCH_ESP32
-        WiFi.disconnect(true, false);
+#if defined(CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT) && CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+        if (enterpriseStarted) {
+            WiFi.disconnect(false, true);
+            stopEnterprise();
+        } else
+#endif
+            WiFi.disconnect(true, false);
 #elif defined(ARCH_RP2040)
         WiFi.disconnect(true);
 #endif
@@ -378,13 +441,10 @@ bool initWifi()
     if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
 
         const char *wifiName = config.network.wifi_ssid;
-        const char *wifiPsw = config.network.wifi_psk;
 
 #ifndef ARCH_RP2040
         WiFi.persistent(false); // Disable flash storage for WiFi credentials
 #endif
-        if (!*wifiPsw) // Treat empty password as no password
-            wifiPsw = NULL;
 
         if (*wifiName) {
             uint8_t dmac[6];
@@ -409,7 +469,7 @@ bool initWifi()
             // Without this, WiFi can auto-reconnect during cert generation and fire GOT_IP
             // before the handler is registered, causing onNetworkConnected() to never run.
             WiFi.onEvent(WiFiEvent);
-            WiFi.setAutoReconnect(true);
+            WiFi.setAutoReconnect(!config.has_wifi_enterprise);
             WiFi.setSleep(false);
 
             // This is needed to improve performance.
@@ -515,7 +575,7 @@ static void WiFiEvent(WiFiEvent_t event)
             udpHandler->stop();
         }
 #endif
-        if (!isReconnecting) {
+        if (!isReconnecting && wifiReconnect && config.network.wifi_enabled) {
             WiFi.disconnect(false, true);
             syslog.disable();
             needReconnect = true;
@@ -545,7 +605,7 @@ static void WiFiEvent(WiFiEvent_t event)
             udpHandler->stop();
         }
 #endif
-        if (!isReconnecting) {
+        if (!isReconnecting && wifiReconnect && config.network.wifi_enabled) {
             WiFi.disconnect(false, true);
             syslog.disable();
             needReconnect = true;

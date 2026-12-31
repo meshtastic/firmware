@@ -36,10 +36,10 @@ constexpr unsigned NUM_MODULE_CONFIG_MESSAGES = _meshtastic_AdminMessage_ModuleC
 // Config oneof tags: a proto bump that grows one without the other makes a config message
 // carry inner variant 0. The static_asserts turn that drift into a compile error here.
 const pb_size_t kExpectedConfigVariants[] = {
-    meshtastic_Config_device_tag,    meshtastic_Config_position_tag, meshtastic_Config_power_tag,
-    meshtastic_Config_network_tag,   meshtastic_Config_display_tag,  meshtastic_Config_lora_tag,
-    meshtastic_Config_bluetooth_tag, meshtastic_Config_security_tag, meshtastic_Config_sessionkey_tag,
-    meshtastic_Config_device_ui_tag,
+    meshtastic_Config_device_tag,    meshtastic_Config_position_tag,        meshtastic_Config_power_tag,
+    meshtastic_Config_network_tag,   meshtastic_Config_display_tag,         meshtastic_Config_lora_tag,
+    meshtastic_Config_bluetooth_tag, meshtastic_Config_security_tag,        meshtastic_Config_sessionkey_tag,
+    meshtastic_Config_device_ui_tag, meshtastic_Config_wifi_enterprise_tag,
 };
 static_assert(sizeof(kExpectedConfigVariants) / sizeof(kExpectedConfigVariants[0]) == NUM_CONFIG_MESSAGES,
               "AdminMessage ConfigType enum and Config oneof diverged - update PhoneAPI's STATE_SEND_CONFIG and this list");
@@ -342,6 +342,26 @@ void test_config_section_inner_variants_match_config_type_enum()
                                       "config with inner variant 0: ConfigType enum drifted from the Config oneof");
         TEST_ASSERT_EQUAL_UINT(kExpectedConfigVariants[i], t.configVariants[i]);
     }
+}
+
+void test_wifi_enterprise_password_is_never_sent_during_sync()
+{
+    config.has_wifi_enterprise = true;
+    config.wifi_enterprise.method = meshtastic_Config_WifiEnterpriseConfig_Method_TTLS_PAP;
+    strcpy(config.wifi_enterprise.password, "fixture");
+    startHandshake(FULL_DUMP_NONCE);
+    meshtastic_FromRadio msg;
+    while (readOneFromRadio(msg)) {
+        if (msg.which_payload_variant == meshtastic_FromRadio_config_tag &&
+            msg.config.which_payload_variant == meshtastic_Config_wifi_enterprise_tag) {
+            const auto &profile = msg.config.payload_variant.wifi_enterprise;
+            TEST_ASSERT_EQUAL(config.wifi_enterprise.method, profile.method);
+            TEST_ASSERT_EQUAL_STRING("", profile.password);
+            TEST_ASSERT_EQUAL_STRING("fixture", config.wifi_enterprise.password);
+            return;
+        }
+    }
+    TEST_FAIL_MESSAGE("Missing Enterprise configuration");
 }
 
 // Same closed-set guard for the module config section (the drift class already happened once,
@@ -693,6 +713,7 @@ void setup()
     printf("\n=== want_config dump sequence ===\n");
     RUN_TEST(test_full_want_config_dump_emits_documented_sequence);
     RUN_TEST(test_config_section_inner_variants_match_config_type_enum);
+    RUN_TEST(test_wifi_enterprise_password_is_never_sent_during_sync);
     RUN_TEST(test_module_config_section_inner_variants_match_module_config_type_enum);
 
     printf("\n=== special nonces ===\n");

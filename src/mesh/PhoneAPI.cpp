@@ -26,6 +26,7 @@
 #include "concurrency/LockGuard.h"
 #include "graphics/ScreenMirror.h"
 #include "main.h"
+#include "mesh/wifi/WiFiEnterprise.h"
 #include "modules/NodeInfoModule.h"
 #include "modules/RoutingModule.h"
 #include "xmodem.h"
@@ -899,6 +900,14 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             break;
         case meshtastic_Config_device_ui_tag: // NOOP!
             fromRadioScratch.config.which_payload_variant = meshtastic_Config_device_ui_tag;
+            break;
+        case meshtastic_Config_wifi_enterprise_tag:
+            fromRadioScratch.config.which_payload_variant = meshtastic_Config_wifi_enterprise_tag;
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            if (!getAdminAuthorized())
+                break;
+#endif
+            fromRadioScratch.config.payload_variant.wifi_enterprise = wifiEnterprise::publicProfile(config);
             break;
         default:
             LOG_ERROR("Unknown config type %d", config_state);
