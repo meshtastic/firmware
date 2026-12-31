@@ -128,7 +128,7 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
     /// Offer an admin message we have no case for to the module API, and let observers (e.g. the UI)
     /// see every admin message. Both build a response on the stack, so like the getters above they
     /// stay out of line to keep handleReceivedProtobuf()'s frame small.
-    NOINLINE void handleViaModuleApi(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r);
+    NOINLINE AdminMessageHandleResult handleViaModuleApi(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r);
     NOINLINE void handleViaObservers(const meshtastic_AdminMessage *r);
 
     void handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uicfg);

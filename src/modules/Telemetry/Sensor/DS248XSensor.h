@@ -87,7 +87,7 @@ class DS248XSensor : public TelemetrySensor
     bool isValidROM(const uint8_t *rom);
     float readTemperatureROM(const uint8_t *rom);
     bool readTemperatureChannel(uint8_t channel);
-    void setMainTemperature(uint8_t channel);
+    bool setMainTemperature(uint8_t channel);
 
   public:
     DS248XSensor();

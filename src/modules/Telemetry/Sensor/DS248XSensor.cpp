@@ -339,16 +339,16 @@ bool DS248XSensor::getMetrics(meshtastic_Telemetry *measurement)
     return false;
 }
 
-void DS248XSensor::setMainTemperature(uint8_t channel)
+bool DS248XSensor::setMainTemperature(uint8_t channel)
 {
     if (channel > 7) {
         LOG_ERROR("%s: Requested channel (%u) not available", sensorName, channel);
-        return;
+        return false;
     }
 
     LOG_INFO("%s: Setting requested channel (%u) as main temperature", sensorName, channel);
     mainTemperatureChannel = channel;
-    return;
+    return true;
 }
 
 AdminMessageHandleResult DS248XSensor::handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,
@@ -365,8 +365,9 @@ AdminMessageHandleResult DS248XSensor::handleAdminMessage(const meshtastic_MeshP
         }
 
         // Check for main temperature channel request
-        if (request->sensor_config.ds248x_config.has_main_temperature_channel) {
-            this->setMainTemperature(request->sensor_config.ds248x_config.main_temperature_channel);
+        if (request->sensor_config.ds248x_config.has_main_temperature_channel &&
+            !this->setMainTemperature(request->sensor_config.ds248x_config.main_temperature_channel)) {
+            break;
         }
 
         result = AdminMessageHandleResult::HANDLED;

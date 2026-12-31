@@ -389,64 +389,48 @@ int32_t SCD30Sensor::pendingForReadyMs()
 AdminMessageHandleResult SCD30Sensor::handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,
                                                          meshtastic_AdminMessage *response)
 {
-    AdminMessageHandleResult result;
+    // Another sensor's command, or another admin message: leave the bus clock alone
+    if (request->which_payload_variant != meshtastic_AdminMessage_sensor_config_tag || !request->sensor_config.has_scd30_config)
+        return AdminMessageHandleResult::NOT_HANDLED;
 
 #ifdef SCD30_I2C_CLOCK_SPEED
     LOG_INFO("%s: reclock speed %uHz", sensorName, SCD30_I2C_CLOCK_SPEED);
     ReClockI2CGuard clockGuard(reClockI2C, SCD30_I2C_CLOCK_SPEED);
 #endif /* SCD30_I2C_CLOCK_SPEED */
 
-    switch (request->which_payload_variant) {
-    case meshtastic_AdminMessage_sensor_config_tag:
-        // Check for ASC-FRC request first
-        if (!request->sensor_config.has_scd30_config) {
-            result = AdminMessageHandleResult::NOT_HANDLED;
-            break;
+    const auto &cfg = request->sensor_config.scd30_config;
+    bool ok = true;
+
+    if (cfg.has_soft_reset) {
+        LOG_DEBUG("%s: Requested soft reset", sensorName);
+        ok = this->softReset();
+    } else {
+        // ASC/FRC/altitude calibration branching is shared with SCD4XSensor and the
+        // CO2-capable SEN6X variants via CO2CalibrationSensor.
+        if (cfg.has_set_asc || cfg.has_set_altitude) {
+            Co2AdminRequest co2req;
+            co2req.hasSetAsc = cfg.has_set_asc;
+            co2req.setAsc = cfg.set_asc;
+            co2req.hasTargetCo2 = cfg.has_set_target_co2_conc;
+            co2req.targetCo2 = cfg.set_target_co2_conc;
+            co2req.hasSetAltitude = cfg.has_set_altitude;
+            co2req.setAltitude = cfg.set_altitude;
+            ok &= this->handleCo2AdminRequest(co2req, sensorName);
         }
 
-        if (request->sensor_config.scd30_config.has_soft_reset) {
-            LOG_DEBUG("%s: Requested soft reset", sensorName);
-            this->softReset();
-        } else {
-            const auto &cfg = request->sensor_config.scd30_config;
-
-            // ASC/FRC/altitude calibration branching is shared with SCD4XSensor and the
-            // CO2-capable SEN6X variants via CO2CalibrationSensor.
-            if (cfg.has_set_asc || cfg.has_set_altitude) {
-                Co2AdminRequest co2req;
-                co2req.hasSetAsc = cfg.has_set_asc;
-                co2req.setAsc = cfg.set_asc;
-                co2req.hasTargetCo2 = cfg.has_set_target_co2_conc;
-                co2req.targetCo2 = cfg.set_target_co2_conc;
-                co2req.hasSetAltitude = cfg.has_set_altitude;
-                co2req.setAltitude = cfg.set_altitude;
-                if (!this->handleCo2AdminRequest(co2req, sensorName)) {
-                    result = AdminMessageHandleResult::NOT_HANDLED;
-                    break;
-                }
-            }
-
-            // Check for temperature offset
-            // NOTE: this requires to have a sensor working on stable environment
-            // And to make it between readings
-            if (cfg.has_set_temperature) {
-                this->setTemperature(cfg.set_temperature);
-            }
-
-            // Check for set measuremen interval
-            if (cfg.has_set_measurement_interval) {
-                this->setMeasurementInterval(cfg.set_measurement_interval);
-            }
+        // Check for temperature offset
+        // NOTE: this requires to have a sensor working on stable environment
+        // And to make it between readings
+        if (ok && cfg.has_set_temperature) {
+            ok &= this->setTemperature(cfg.set_temperature);
         }
 
-        result = AdminMessageHandleResult::HANDLED;
-        break;
-
-    default:
-        result = AdminMessageHandleResult::NOT_HANDLED;
+        if (ok && cfg.has_set_measurement_interval) {
+            ok &= this->setMeasurementInterval(cfg.set_measurement_interval);
+        }
     }
 
-    return result;
+    return ok ? AdminMessageHandleResult::HANDLED : AdminMessageHandleResult::NOT_HANDLED;
 }
 
 #endif

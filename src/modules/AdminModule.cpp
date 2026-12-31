@@ -737,7 +737,10 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
 #endif
 
     default:
-        handleViaModuleApi(mp, r);
+        // A sensor command no sensor took, or that failed, gets an error instead of the default ACK
+        if (handleViaModuleApi(mp, r) == AdminMessageHandleResult::NOT_HANDLED &&
+            r->which_payload_variant == meshtastic_AdminMessage_sensor_config_tag)
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
         break;
     }
 
@@ -755,7 +758,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     return handled;
 }
 
-void AdminModule::handleViaModuleApi(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r)
+AdminMessageHandleResult AdminModule::handleViaModuleApi(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r)
 {
     meshtastic_AdminMessage res = meshtastic_AdminMessage_init_default;
     AdminMessageHandleResult handleResult = MeshModule::handleAdminMessageForAllModules(mp, r, &res);
@@ -769,6 +772,7 @@ void AdminModule::handleViaModuleApi(const meshtastic_MeshPacket &mp, meshtastic
         // Probably a message sent by us or sent to our local node.  FIXME, we should avoid scanning these messages
         LOG_DEBUG("Module API didn't handle admin msg %d", r->which_payload_variant);
     }
+    return handleResult;
 }
 
 void AdminModule::handleViaObservers(const meshtastic_AdminMessage *r)

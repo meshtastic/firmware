@@ -1514,8 +1514,12 @@ AdminMessageHandleResult SENXXSensor::handleAdminMessage(const meshtastic_MeshPa
                     ok &= this->setTemperatureOffset(cfg.set_temperature);
                 }
 
-                if (hasCO2 &&
-                    (cfg.has_set_asc || cfg.has_set_altitude || cfg.has_set_ambient_pressure || cfg.has_factory_reset)) {
+                const bool co2Requested =
+                    cfg.has_set_asc || cfg.has_set_altitude || cfg.has_set_ambient_pressure || cfg.has_factory_reset;
+                if (co2Requested && !hasCO2) {
+                    LOG_WARN("%s: No CO2 sensor on this model", sensorName);
+                    ok = false;
+                } else if (co2Requested) {
                     Co2AdminRequest co2req;
                     // Matches SCD4X_config's own convention: presence of the field (not its
                     // value) is what requests a factory reset.
@@ -1550,6 +1554,10 @@ AdminMessageHandleResult SENXXSensor::handleAdminMessage(const meshtastic_MeshPa
 
             if (cfg.has_start_fan_cleaning && cfg.start_fan_cleaning) {
                 ok &= this->startCleaning();
+            }
+
+            if (cfg.has_set_temperature) {
+                ok &= this->setTemperatureOffset(cfg.set_temperature);
             }
         }
 

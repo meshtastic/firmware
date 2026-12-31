@@ -154,8 +154,11 @@ AdminMessageHandleResult AS3935Sensor::handleAdminMessage(const meshtastic_MeshP
             uint32_t pf = request->sensor_config.as3935_config.set_tuning_cap_pf;
             if (!setTuningCap(pf)) {
                 LOG_ERROR("%s: bad cap %upF", sensorName, pf);
-            } else if (!saveCalibrationData()) {
+                break;
+            }
+            if (!saveCalibrationData()) {
                 LOG_WARN("%s: save failed", sensorName);
+                break;
             }
         }
 
