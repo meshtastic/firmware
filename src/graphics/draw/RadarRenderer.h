@@ -18,7 +18,7 @@ class Screen;
  *
  * When the BMX160 (RAK12034) is connected the radar is heading-up (the
  * direction the device faces is at the top).  A "N" label rotates to show
- * true north.  Without IMU the display is north-up.
+ * true north.  Without IMU it is course-up while moving, else north-up.
  *
  * Heading mode and zoom level are toggled via the long-press radar menu.
  */
