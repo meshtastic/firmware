@@ -720,15 +720,14 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
     currentY += rowHeight;
 
     // === Draw remaining entries in 2-column format (left and right) ===
-    for (size_t i = 0; i < entries.size(); i += 2) {
+    const int rightX = SCREEN_WIDTH / 2;
+    for (size_t i = 0; i < entries.size(); i++) {
         // Left column
         display->drawString(x, currentY, entries[i]);
 
-        // Right column if it exists
-        if (i + 1 < entries.size()) {
-            int rightX = SCREEN_WIDTH / 2;
-            display->drawString(rightX, currentY, entries[i + 1]);
-        }
+        // Right column if it exists and the left entry leaves it free
+        if (i + 1 < entries.size() && display->getStringWidth(entries[i]) < rightX)
+            display->drawString(rightX, currentY, entries[++i]);
 
         currentY += rowHeight;
     }
