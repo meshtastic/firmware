@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <sys/time.h>
 
+#ifdef STM32WLxx
+#include "platform/stm32wl/idle-stm32wl.h"
+#endif
+
 #ifndef HAS_FREE_RTOS
 
 namespace concurrency
@@ -90,13 +94,27 @@ BinarySemaphorePosix::~BinarySemaphorePosix() {}
  */
 bool BinarySemaphorePosix::take(uint32_t msec)
 {
+#ifdef STM32WLxx
+    return stm32wlIdleWait(msec, signaled);
+#else
     delay(msec); // FIXME
     return false;
+#endif
 }
 
-void BinarySemaphorePosix::give() {}
+void BinarySemaphorePosix::give()
+{
+#ifdef STM32WLxx
+    signaled = true;
+#endif
+}
 
-IRAM_ATTR void BinarySemaphorePosix::giveFromISR(BaseType_t *pxHigherPriorityTaskWoken) {}
+IRAM_ATTR void BinarySemaphorePosix::giveFromISR(BaseType_t *pxHigherPriorityTaskWoken)
+{
+#ifdef STM32WLxx
+    signaled = true;
+#endif
+}
 #endif
 
 } // namespace concurrency
