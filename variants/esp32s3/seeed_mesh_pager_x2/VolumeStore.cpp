@@ -3,6 +3,7 @@
 #ifdef SEEED_MESHPAGER_X2
 
 #include "FSCommon.h"
+#include "NodeDB.h"
 #include "SPILock.h"
 
 // variant.cpp; kept apart because firmware headers and AudioBoard.h both define GpioPin.
@@ -14,6 +15,9 @@ constexpr const char *VOLUME_FILE = "/prefs/x2volume"; // one byte, 0-100; /pref
 // Returns false (leaving volume untouched) when nothing valid is stored.
 bool x2LoadVolume(int &volume)
 {
+    // Only BaseUI has the volume menu. A colour UI must not inherit a quiet setting it cannot change.
+    if (config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR)
+        return false;
     concurrency::LockGuard guard(spiLock);
     if (!FSCom.exists(VOLUME_FILE))
         return false;

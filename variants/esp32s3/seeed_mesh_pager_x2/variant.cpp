@@ -150,9 +150,10 @@ constexpr uint32_t CODEC_IDLE_MS = 30000;       // awake idle time before the ES
 constexpr uint32_t CODEC_BOOT_SETTLE_MS = 2000; // the first frames after a codec init are swallowed
 constexpr uint32_t CODEC_WAKE_SETTLE_MS = 500;
 constexpr uint32_t AUDIO_POWER_POLL_MS = 100;
+constexpr uint32_t AUDIO_AMP_PENDING_MS = 100; // longest wait for a caller that never takes the lead-in
 
 bool audioAmpOn = false;
-bool audioAmpPending = false; // amp is switched on once the I2S clocks run, see x2TakeCodecLeadInMs()
+uint32_t audioAmpOnBy = 0; // amp waits for the I2S clocks (x2TakeCodecLeadInMs()), at most until this deadline
 int audioVolume = AUDIO_VOLUME_DEFAULT;
 bool audioPlaying = false;
 bool audioPlayedOnce = false;
@@ -210,6 +211,15 @@ bool codecWriteVolume(int volume)
     return Wire1.endTransmission() == 0;
 }
 
+bool audioAmpSwitchOn()
+{
+    audioAmpOnBy = 0;
+    audioAmpOn = writeExpanderPin(EXP_PIN_PA_PWR_EN, true);
+    if (!audioAmpOn)
+        LOG_WARN("Speaker amp enable failed");
+    return audioAmpOn;
+}
+
 void audioAmpForceOff()
 {
     audioAmpOffAt = 0;
@@ -262,11 +272,13 @@ class AudioPowerThread : public concurrency::OSThread
   protected:
     int32_t runOnce() override
     {
+        if (audioAmpOnBy && Throttle::deadlinePassed(audioAmpOnBy))
+            audioAmpSwitchOn();
         if (audioAmpOffAt && Throttle::deadlinePassed(audioAmpOffAt))
             audioAmpForceOff();
         if (codecIdleAt && Throttle::deadlinePassed(codecIdleAt))
             codecPowerDown();
-        return (audioAmpOffAt || codecIdleAt) ? AUDIO_POWER_POLL_MS : INT32_MAX;
+        return (audioAmpOnBy || audioAmpOffAt || codecIdleAt) ? AUDIO_POWER_POLL_MS : INT32_MAX;
     }
 
   private:
@@ -356,7 +368,7 @@ void x2SetPlaybackPower(bool on)
 
     audioPlaying = on;
     if (!on) {
-        audioAmpPending = false;
+        audioAmpOnBy = 0;
         audioAmpOffAt = Time::timerEndsAtMillis(AUDIO_AMP_GRACE_MS);
         codecIdleAt = Time::timerEndsAtMillis(CODEC_IDLE_MS);
         if (audioPowerThread)
@@ -369,7 +381,12 @@ void x2SetPlaybackPower(bool on)
     codecIdleAt = 0;
     codecResume();
     // The amp must not come up before the I2S clocks: the codec starts its DAC when they appear, which pops through the amp.
-    audioAmpPending = !audioAmpOn;
+    // A caller whose I2S already runs only repeats this call, so don't wait for its lead-in forever.
+    if (!audioAmpOn && !audioAmpOnBy) {
+        audioAmpOnBy = Time::timerEndsAtMillis(AUDIO_AMP_PENDING_MS);
+        if (audioPowerThread)
+            audioPowerThread->setIntervalFromNow(AUDIO_AMP_PENDING_MS);
+    }
 }
 
 int x2GetVolume()
@@ -392,17 +409,9 @@ bool x2SetVolume(int volume)
 // Called by AudioThread once I2S is running, before any sample is played.
 uint32_t x2TakeCodecLeadInMs()
 {
-    if (audioAmpPending) {
-        audioAmpPending = false;
-        audioAmpOn = writeExpanderPin(EXP_PIN_PA_PWR_EN, true);
-        if (audioAmpOn) {
-            // Streamed as silence by AudioThread, so the codec stays clocked while the amp comes up.
-            if (codecLeadInMs < AUDIO_AMP_POWER_UP_MS)
-                codecLeadInMs = AUDIO_AMP_POWER_UP_MS;
-        } else {
-            LOG_WARN("Speaker amp enable failed");
-        }
-    }
+    // Streamed as silence by AudioThread, so the codec stays clocked while the amp comes up.
+    if (audioAmpOnBy && audioAmpSwitchOn() && codecLeadInMs < AUDIO_AMP_POWER_UP_MS)
+        codecLeadInMs = AUDIO_AMP_POWER_UP_MS;
     const uint32_t ms = codecLeadInMs;
     codecLeadInMs = 0;
     return ms;
