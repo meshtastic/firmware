@@ -53,6 +53,8 @@ class menuHandler
         BluetoothToggleMenu,
         ScreenOptionsMenu,
         PowerMenu,
+        BatteryCalibrationMenu,
+        BatteryCalibrationConfirmMenu,
         SystemBaseMenu,
         KeyVerificationInit,
         KeyVerificationFinalPrompt,
@@ -141,6 +143,8 @@ class menuHandler
     static void wifiToggleMenu();
     static void screenOptionsMenu();
     static void powerMenu();
+    static void batteryCalibrationMenu();
+    static void batteryCalibrationConfirmMenu();
     static void nodeNameLengthMenu();
     static void frameTogglesMenu();
     static void displayUnitsMenu();
