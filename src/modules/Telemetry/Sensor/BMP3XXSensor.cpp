@@ -43,11 +43,9 @@ bool BMP3XXSensor::getMetrics(meshtastic_Telemetry *measurement)
 
         measurement->variant.environment_metrics.has_temperature = true;
         measurement->variant.environment_metrics.has_barometric_pressure = true;
-        measurement->variant.environment_metrics.has_relative_humidity = false;
 
         measurement->variant.environment_metrics.temperature = static_cast<float>(bmp3xx->temperature);
         measurement->variant.environment_metrics.barometric_pressure = static_cast<float>(bmp3xx->pressure) / 100.0F;
-        measurement->variant.environment_metrics.relative_humidity = 0.0f;
 
         LOG_DEBUG("BMP3XX getMetrics id: %i temp: %.1f press %.1f", measurement->which_variant,
                   measurement->variant.environment_metrics.temperature,
