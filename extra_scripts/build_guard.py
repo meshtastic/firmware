@@ -86,21 +86,27 @@ def save_record(libs, local):
         shutil.copy2(local, libs / RECORD)
 
 
-def warn_if_sources_changed(project, started):
+def source_mtimes(project):
+    mtimes = {}
     for top in ("src", "variants"):
         for folder, _, names in os.walk(project / top):
             for name in names:
                 path = os.path.join(folder, name)
                 try:
-                    changed = os.path.getmtime(path) > started
+                    mtimes[path] = os.path.getmtime(path)
                 except OSError:
-                    continue
-                if changed:
-                    sys.stderr.write(
-                        "\nWARNING: %s changed during this build. "
-                        "Do not trust the result, build again.\n" % path
-                    )
-                    return
+                    pass  # deleted while walking
+    return mtimes
+
+
+def warn_if_sources_changed(project, before):
+    # Comparing both ways also catches files that were added or deleted.
+    changed = set(before.items()) ^ set(source_mtimes(project).items())
+    if changed:
+        sys.stderr.write(
+            "\nWARNING: %s changed during this build. "
+            "Do not trust the result, build again.\n" % min(changed)[0]
+        )
 
 
 in_ci = os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")
@@ -112,7 +118,8 @@ if not in_ci and not os.environ.get(NESTED):
     guard_locks = [lock(workspace / ("build-%s.lock" % env["PIOENV"]))]
 
     if env.PioPlatform().name == "espressif32":
-        packages = Path(config.get("platformio", "packages_dir"))
+        # Resolved, so that checkouts reaching it through different links share the lock.
+        packages = Path(config.get("platformio", "packages_dir")).resolve()
         guard_locks.append(lock(packages.with_name(packages.name + ".esp32.lock")))
         # The package list was read before the lock was taken, possibly while another
         # build was reinstalling the framework.
@@ -122,6 +129,6 @@ if not in_ci and not os.environ.get(NESTED):
         restore_record(libs, local)
         atexit.register(save_record, libs, local)
 
-    atexit.register(warn_if_sources_changed, project, time.time())
+    atexit.register(warn_if_sources_changed, project, source_mtimes(project))
     os.environ[NESTED] = "1"
     env["ENV"][NESTED] = "1"
