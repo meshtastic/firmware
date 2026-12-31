@@ -10,6 +10,7 @@
 #include "mesh/api/WiFiServerAPI.h"
 #include "target_specific.h"
 #include <WiFi.h>
+#include <atomic>
 
 #if HAS_ETHERNET && defined(ARCH_ESP32)
 #include <ETH.h>
@@ -184,6 +185,42 @@ bool initEthernet()
 }
 #endif
 
+// Point the syslog client at the configured server and turn it on, if it is off. Runs on every connection, not only the
+// first: a Wi-Fi disconnect turns the client off, and the server setting may have changed since boot. Returns true if it
+// set up the client.
+static bool startSyslog()
+{
+    // onNetworkConnected() runs from the Wi-Fi event task (GOT_IP) and from reconnectWiFi() on the main loop, so two
+    // callers can get here at once after a reconnect. Let one in; the other returns. The setup only runs while the client
+    // is off, when sends return early.
+    static std::atomic<uint32_t> busy{0};
+    if (busy.exchange(1))
+        return false;
+    if (syslog.isEnabled()) {
+        busy = 0;
+        return false;
+    }
+    // Defaults
+    int serverPort = 514;
+    // Syslog keeps a pointer to the host name for every later send, so the copy lives in a fixed buffer that is never
+    // freed: a send still running when a reconnect rewrites it can read a half-written name, but not freed memory.
+    static char serverAddr[sizeof(config.network.rsyslog_server)];
+    strncpy(serverAddr, config.network.rsyslog_server, sizeof(serverAddr) - 1);
+    serverAddr[sizeof(serverAddr) - 1] = '\0';
+    char *delim = strchr(serverAddr, ':');
+    if (delim && delim != serverAddr) {
+        *delim = '\0';
+        serverPort = atoi(delim + 1);
+    }
+    syslog.server(serverAddr, serverPort);
+    syslog.deviceHostname(getDeviceName());
+    syslog.appName("Meshtastic");
+    syslog.defaultPriority(LOGLEVEL_USER);
+    syslog.enable();
+    busy = 0;
+    return true;
+}
+
 static void onNetworkConnected()
 {
     if (!APStartupComplete) {
@@ -218,22 +255,7 @@ static void onNetworkConnected()
 
         if (config.network.rsyslog_server[0]) {
             LOG_INFO("Start Syslog client");
-            // Defaults
-            int serverPort = 514;
-            const char *serverAddr = config.network.rsyslog_server;
-            String server = String(serverAddr);
-            int delimIndex = server.indexOf(':');
-            if (delimIndex > 0) {
-                String port = server.substring(delimIndex + 1, server.length());
-                server[delimIndex] = 0;
-                serverPort = port.toInt();
-                serverAddr = server.c_str();
-            }
-            syslog.server(serverAddr, serverPort);
-            syslog.deviceHostname(getDeviceName());
-            syslog.appName("Meshtastic");
-            syslog.defaultPriority(LOGLEVEL_USER);
-            syslog.enable();
+            startSyslog();
         }
 
 #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WEBSERVER
@@ -247,6 +269,10 @@ static void onNetworkConnected()
         }
 #endif
         APStartupComplete = true;
+    } else if (config.network.rsyslog_server[0] && !syslog.isEnabled()) {
+        // A Wi-Fi disconnect calls syslog.disable(), but the block above only runs on the first connection after boot.
+        if (startSyslog())
+            LOG_INFO("Syslog client re-enabled after reconnect");
     }
 
 #if HAS_UDP_MULTICAST
