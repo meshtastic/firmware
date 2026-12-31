@@ -178,8 +178,11 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
-#define HAS_SHT4X   // Temperature/Humidity on I2C
+#define HAS_SPA06 1 // SPA06-003 barometer on Wire1
 #define HAS_LSM6DSO // IMU (Accel/Gyro) on I2C
+
+// The BMM350 positive Y axis points toward the bottom edge of the display.
+#define BMM350_HEADING_INVERT_Y
 
 // RTC
 #define YSN8900E_RTC 0x32

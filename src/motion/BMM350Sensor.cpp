@@ -149,6 +149,9 @@ int32_t BMM350Sensor::runOnce()
     publishCompassMagSample(magX, magY, magZ);
 
 #if !defined(MESHTASTIC_EXCLUDE_SCREEN) && HAS_SCREEN
+#ifdef BMM350_HEADING_INVERT_Y
+    magY = -magY;
+#endif
     float heading = atan2(double(magX), double(magY)) * RAD_TO_DEG;
     if (heading < 0.0f)
         heading += 360.0f;
