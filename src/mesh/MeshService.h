@@ -265,6 +265,7 @@ class MeshService
     /// Transparent mode: queue a client frame on the radio verbatim and report the result to the client.
     void handleTransparentToRadio(const meshtastic_MeshPacket &p);
     friend class RoutingModule;
+    friend class AdminModule; // delivers remote admin to the client in RoutingModule's place
 #ifdef PIO_UNIT_TESTING
     friend class MeshServicePhoneDeliveryTest;
 #endif

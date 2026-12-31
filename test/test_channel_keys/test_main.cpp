@@ -387,6 +387,27 @@ void test_onconfigchanged_restores_default_when_all_disabled()
 #endif
 }
 
+// Licensed twin of the test above, pinning Channels::initDefaultChannel() on a licensed owner. AdminModule's
+// handleSetChannel() runs ensureLicensedOperation() before onConfigChanged(), so a set_channel that disables the
+// primary reaches this restore after the keys were stripped. Licensed (ham) operation may not encrypt, and a keyless
+// secondary borrows the primary's key in getKey(), so a restored default PSK would encrypt every channel until the
+// next boot's loadFromDisk() strips it again. Without the licensed check in initDefaultChannel(), slot 0 comes back
+// with PSK index 1 and both slots resolve to the 16-byte default key.
+void test_onconfigchanged_licensed_restores_keyless_primary()
+{
+    owner.is_licensed = true;
+    setSlot(0, meshtastic_Channel_Role_DISABLED, "", nullptr, 0);
+    setSlot(1, meshtastic_Channel_Role_SECONDARY, "ops", nullptr, 0);
+    channels.onConfigChanged();
+
+    meshtastic_Channel &ch = channels.getByIndex(0);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_PRIMARY, ch.role, "the restore must have run");
+    TEST_ASSERT_EQUAL_UINT8(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL_UINT16(0, ch.settings.psk.size);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, channels.getKey(0).length, "a licensed primary must not encrypt");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, channels.getKey(1).length, "a keyless secondary must not borrow a key");
+}
+
 void test_setchannel_demotes_old_primary()
 {
     static const uint8_t psk[1] = {0x02};
@@ -621,6 +642,7 @@ CK_TEST_ENTRY void setup()
     printf("\n=== onConfigChanged restore and setChannel ===\n");
     RUN_TEST(test_onconfigchanged_promotes_demoted_primary_slot_keeping_key);
     RUN_TEST(test_onconfigchanged_restores_default_when_all_disabled);
+    RUN_TEST(test_onconfigchanged_licensed_restores_keyless_primary);
     RUN_TEST(test_setchannel_demotes_old_primary);
 
     printf("\n=== decryptForHash bounds (#11046) ===\n");

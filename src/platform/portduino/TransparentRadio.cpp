@@ -127,6 +127,15 @@ bool TransparentRadio::cancelSending(NodeNum from, PacketId id)
     return true;
 }
 
+bool TransparentRadio::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, 0, to);
+    if (!p)
+        return false;
+    releaseFrame(p);
+    return true;
+}
+
 bool TransparentRadio::findInTxQueue(NodeNum from, PacketId id)
 {
     return txQueue.find(from, id);

@@ -19,15 +19,14 @@
 class ChirpyRunnerGame
 {
   public:
-    // Playfield, in pixels (a standard 128x64 OLED in landscape).
+    // Playfield, in pixels. BOARD_H is the default and minimum height (a 128x64 OLED).
     static constexpr int16_t BOARD_W = 128;
     static constexpr int16_t BOARD_H = 64;
 
-    // Chirpy sprite box and fixed horizontal position; GROUND_Y is where his feet rest.
+    // Chirpy sprite box and fixed horizontal position.
     static constexpr int16_t CHIRPY_W = 12;
     static constexpr int16_t CHIRPY_H = 16;
     static constexpr int16_t CHIRPY_X = 14;
-    static constexpr int16_t GROUND_Y = BOARD_H - 2; // 62
 
     static constexpr uint8_t MAX_OBSTACLES = 4;
     static constexpr int16_t OBST_W = 6;
@@ -37,6 +36,10 @@ class ChirpyRunnerGame
     /** (Re)start a run: Chirpy on the ground, no obstacles yet, score 0. `seed` drives the
      * xorshift32 RNG used for obstacle heights and spacing. */
     void reset(uint32_t seed);
+
+    /// Board height in pixels for the next reset(), at least BOARD_H. Call only before reset().
+    void setHeight(int16_t h) { height = h < BOARD_H ? BOARD_H : h; }
+    int16_t groundY() const { return height - 2; } // where Chirpy's feet rest
 
     /** Advance one tick (gravity + scroll + spawn + collision). Returns true while the run is in
      * progress, false once Chirpy hits an obstacle. No-op returning false once dead. */
@@ -104,15 +107,17 @@ class ChirpyRunnerGame
         int16_t y;    // top, pixels
     };
 
-    int32_t groundedTopSub() const { return static_cast<int32_t>(GROUND_Y - CHIRPY_H) * SUBPX; }
+    int32_t groundedTopSub() const { return static_cast<int32_t>(groundY() - CHIRPY_H) * SUBPX; }
     // Jump scale factor k for the current scroll speed, in Q8 fixed point (256 == 1.0 == base speed).
     int32_t jumpScaleQ8() const;
     uint32_t nextRandom();
     void spawnObstacle();
     int16_t pickGapSteps();
+    int16_t pickCloudY();
     void resetClouds();
     void scrollClouds();
 
+    int16_t height = BOARD_H;
     int32_t chirpyTop = 0;         // sprite-top y, sub-pixels
     int32_t vy = 0;                // vertical velocity, sub-pixels/step
     int32_t jumpGravity = GRAVITY; // gravity for the current hop (latched at launch, scaled by k*k)
@@ -148,7 +153,7 @@ class ChirpyRunner : public Game
 
     const char *name() const override { return "Chirpy Dash"; }
 
-    void start(uint32_t seed) override { game.reset(seed); }
+    void start(uint32_t seed) override;
     bool tick() override { return game.step(); }
     bool isPlaying() const override { return game.isPlaying(); }
     uint32_t score() const override { return game.score(); }

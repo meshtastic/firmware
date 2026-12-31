@@ -1140,7 +1140,7 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
                 // Re-enters this module: updateUser's write-through hook calls back into
                 // onNodeIdentityCommitted, which takes cacheLock - safe here because this
                 // call site never holds cacheLock.
-                nodeDB->updateUser(getFrom(&mp), requester, mp.channel, mp.xeddsa_signed);
+                nodeDB->updateUser(getFrom(&mp), requester, mp.channel, mp.xeddsa_signed, mp.pki_encrypted);
             }
             logAction("respond", &mp, "nodeinfo-cache");
             incrementStat(&stats.nodeinfo_cache_hits);

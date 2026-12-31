@@ -147,6 +147,47 @@ jobs:
         run: |
           .pio/build/native-windows/meshtasticd.exe --version
 
+      # The MSI relies on this check to keep a standard user's files away from the LocalSystem service.
+      - name: Verify the data directory check
+        shell: pwsh
+        run: |
+          $exe = '.pio/build/native-windows/meshtasticd.exe'
+          function New-DataDir([string]$Name) {
+            $dir = Join-Path $env:RUNNER_TEMP $Name
+            New-Item -ItemType Directory -Path "$dir/data" -Force | Out-Null
+            Set-Content -LiteralPath "$dir/config.yaml" -Value 'General:'
+            # The ACL a directory inherits from ProgramData, owned by Administrators.
+            icacls $dir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-5-32-545:(CI)(WD,AD,WEA,WA)' | Out-Null
+            icacls $dir /setowner '*S-1-5-32-544' /T | Out-Null
+            $dir
+          }
+          function Assert-Check([string]$Dir, [int]$Expected, [string]$Case) {
+            & $exe --secure-data-dir $Dir
+            if ($LASTEXITCODE -ne $Expected) { throw "${Case}: exit $LASTEXITCODE, expected $Expected" }
+          }
+
+          $dir = New-DataDir 'datadir-trusted'
+          Assert-Check $dir 0 'trusted tree'
+          foreach ($path in $dir, "$dir/data", "$dir/config.yaml") {
+            $acl = Get-Acl -LiteralPath $path
+            $sids = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]).IdentityReference.Value | Sort-Object -Unique
+            if (($sids -join ' ') -ne 'S-1-5-18 S-1-5-32-544') { throw "$path still grants: $sids" }
+          }
+
+          $dir = New-DataDir 'datadir-owner'
+          icacls "$dir/config.yaml" /setowner '*S-1-5-32-545' | Out-Null
+          Assert-Check $dir 1 'config owned by Users'
+
+          $dir = New-DataDir 'datadir-writable'
+          icacls "$dir/config.yaml" /grant '*S-1-5-32-545:M' | Out-Null
+          Assert-Check $dir 1 'config writable by Users'
+
+          $dir = New-DataDir 'datadir-junction'
+          New-Item -ItemType Junction -Path "$dir/link" -Target $env:RUNNER_TEMP | Out-Null
+          icacls "$dir/link" /setowner '*S-1-5-32-544' /L | Out-Null
+          Assert-Check $dir 1 'junction in the tree'
+          exit 0
+
       - name: Store binaries as an artifact
         uses: actions/upload-artifact@v7
         with:

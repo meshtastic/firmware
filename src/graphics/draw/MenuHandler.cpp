@@ -1142,10 +1142,16 @@ void menuHandler::messageViewModeMenu()
     labels.push_back("View All Chats");
     ids.push_back(-2);
 
+    const auto &liveMessages = messageStore.getLiveMessages();
+    const auto hasChannelMessages = [&](int channel) {
+        return std::any_of(liveMessages.begin(), liveMessages.end(), [&](const StoredMessage &m) {
+            return messageStore.isMessageVisible(m) && m.type == MessageType::BROADCAST && m.channelIndex == channel;
+        });
+    };
+
     // Channels with messages
     for (int ch = 0; ch < 8; ++ch) {
-        auto msgs = messageStore.getChannelMessages((uint8_t)ch);
-        if (!msgs.empty()) {
+        if (hasChannelMessages(ch)) {
             char buf[40];
             const char *cname = channels.getName(ch);
             snprintf(buf, sizeof(buf), cname && cname[0] ? "#%s" : "#Ch%d", cname ? cname : "", ch);
@@ -1159,8 +1165,7 @@ void menuHandler::messageViewModeMenu()
     for (int ch : graphics::MessageRenderer::getSeenChannels()) {
         if (ch < 0 || ch >= 8)
             continue;
-        auto msgs = messageStore.getChannelMessages((uint8_t)ch);
-        if (msgs.empty())
+        if (!hasChannelMessages(ch))
             continue;
         int enc = encodeChannelId(ch);
         if (std::find(ids.begin(), ids.end(), enc) == ids.end()) {
@@ -1174,9 +1179,10 @@ void menuHandler::messageViewModeMenu()
     }
 
     // Gather unique peers
-    auto dms = messageStore.getDirectMessages();
     std::vector<uint32_t> uniquePeers;
-    for (const auto &m : dms) {
+    for (const auto &m : liveMessages) {
+        if (!messageStore.isMessageVisible(m) || m.type != MessageType::DM_TO_US)
+            continue;
         uint32_t peer = (m.sender == nodeDB->getNodeNum()) ? m.dest : m.sender;
         if (peer != nodeDB->getNodeNum() && std::find(uniquePeers.begin(), uniquePeers.end(), peer) == uniquePeers.end())
             uniquePeers.push_back(peer);
@@ -2602,14 +2608,14 @@ void menuHandler::BuzzerModeMenu()
 }
 
 // Variants may override these in variant.h.
+#ifndef SCREEN_BRIGHTNESS_LEVEL_LOW
+#define SCREEN_BRIGHTNESS_LEVEL_LOW 64
+#endif
 #ifndef SCREEN_BRIGHTNESS_LEVEL_MEDIUM
-#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 64
+#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 128
 #endif
 #ifndef SCREEN_BRIGHTNESS_LEVEL_HIGH
-#define SCREEN_BRIGHTNESS_LEVEL_HIGH 128
-#endif
-#ifndef SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH
-#define SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH 255
+#define SCREEN_BRIGHTNESS_LEVEL_HIGH 255
 #endif
 
 void menuHandler::BrightnessPickerMenu()
@@ -2617,13 +2623,13 @@ void menuHandler::BrightnessPickerMenu()
     static const char *optionsArray[] = {"Back", "Low", "Medium", "High"};
 
     // Get current brightness level to set initial selection
-    int currentSelection = 1; // Default to Medium
-    if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH) {
-        currentSelection = 3; // Very High
-    } else if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_HIGH) {
-        currentSelection = 2; // High
+    int currentSelection = 1; // Default to Low
+    if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_HIGH) {
+        currentSelection = 3; // High
+    } else if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_MEDIUM) {
+        currentSelection = 2; // Medium
     } else {
-        currentSelection = 1; // Medium
+        currentSelection = 1; // Low
     }
 
     BannerOverlayOptions bannerOptions;
@@ -2631,12 +2637,12 @@ void menuHandler::BrightnessPickerMenu()
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsCount = 4;
     bannerOptions.bannerCallback = [](int selected) -> void {
-        if (selected == 1) { // Medium
+        if (selected == 1) { // Low
+            uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_LOW;
+        } else if (selected == 2) { // Medium
             uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_MEDIUM;
-        } else if (selected == 2) { // High
+        } else if (selected == 3) { // High
             uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_HIGH;
-        } else if (selected == 3) { // Very High
-            uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH;
         }
 
         if (selected != 0) { // Not "Back"
@@ -3302,7 +3308,7 @@ void menuHandler::frameTogglesMenu()
     static int lastSelectedIndex = 0;
     static int optionCount = 0;
 
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     optionsArray[options] = screen->isFrameHidden("nodelist_nodes") ? "Show Node Lists" : "Hide Node Lists";
     optionsEnumArray[options++] = nodelist_nodes;
 #else
@@ -3313,7 +3319,7 @@ void menuHandler::frameTogglesMenu()
 #endif
 
 #if HAS_GPS
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     optionsArray[options] = screen->isFrameHidden("nodelist_location") ? "Show Position Lists" : "Hide Position Lists";
     optionsEnumArray[options++] = nodelist_location;
 #else

@@ -362,6 +362,8 @@ typedef enum _meshtastic_HardwareModel {
     meshtastic_HardwareModel_MESHNOLOGY_W15 = 153,
     /* M5Stack SolarNode */
     meshtastic_HardwareModel_M5STACK_SOLAR_NODE = 154,
+    /* RAK11722, Ambiq Apollo 3 */
+    meshtastic_HardwareModel_RAK11722 = 155,
     /* A virtual node: a phone or desktop app acting as a mesh node of its own, with no radio hardware of its own */
     meshtastic_HardwareModel_VIRTUAL_NODE = 254,
     /* ------------------------------------------------------------------------------------------------------------------------------------------
@@ -461,7 +463,8 @@ typedef enum _meshtastic_ExcludedModules {
     meshtastic_ExcludedModules_EXTNOTIF_CONFIG = 4,
     /* Store and Forward module */
     meshtastic_ExcludedModules_STOREFORWARD_CONFIG = 8,
-    /* Range Test module */
+    /* Range Test module
+ Always set by firmware 2.8 and later, where the module is compiled out of every target; clients hide the config when it is set. */
     meshtastic_ExcludedModules_RANGETEST_CONFIG = 16,
     /* Telemetry module */
     meshtastic_ExcludedModules_TELEMETRY_CONFIG = 32,

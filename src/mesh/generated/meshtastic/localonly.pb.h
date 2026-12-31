@@ -5,6 +5,7 @@
 #define PB_MESHTASTIC_MESHTASTIC_LOCALONLY_PB_H_INCLUDED
 #include <pb.h>
 #include "meshtastic/config.pb.h"
+#include "meshtastic/field_metadata.pb.h"
 #include "meshtastic/module_config.pb.h"
 
 #if PB_PROTO_HEADER_VERSION != 40
@@ -56,7 +57,8 @@ typedef struct _meshtastic_LocalModuleConfig {
     /* The part of the config that is specific to the Store & Forward module */
     bool has_store_forward;
     meshtastic_ModuleConfig_StoreForwardConfig store_forward;
-    /* The part of the config that is specific to the RangeTest module */
+    /* The part of the config that is specific to the RangeTest module
+ Deprecated in 2.8: the Range Test module is compiled out of every firmware target. */
     bool has_range_test;
     meshtastic_ModuleConfig_RangeTestConfig range_test;
     /* The part of the config that is specific to the Telemetry module */
@@ -211,7 +213,7 @@ extern const pb_msgdesc_t meshtastic_LocalModuleConfig_msg;
 
 /* Maximum encoded size of messages (where known) */
 #define MESHTASTIC_MESHTASTIC_LOCALONLY_PB_H_MAX_SIZE meshtastic_LocalModuleConfig_size
-#define meshtastic_LocalConfig_size              811
+#define meshtastic_LocalConfig_size              877
 #define meshtastic_LocalModuleConfig_size        1034
 
 #ifdef __cplusplus

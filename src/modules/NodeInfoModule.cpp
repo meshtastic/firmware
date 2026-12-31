@@ -58,7 +58,7 @@ bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
 
     // Outside Compatible, updateUser() refuses the identity write for a known signer sending unsigned,
     // so an unsigned unicast exchange still proceeds but cannot spoof the stored name.
-    bool hasChanged = nodeDB->updateUser(getFrom(&mp), p, mp.channel, mp.xeddsa_signed);
+    bool hasChanged = nodeDB->updateUser(getFrom(&mp), p, mp.channel, mp.xeddsa_signed, mp.pki_encrypted);
 
     bool wasBroadcast = isBroadcast(mp.to);
 

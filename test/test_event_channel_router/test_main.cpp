@@ -433,6 +433,51 @@ static void test_tx_local_coordinate_on_event_channel_is_moved_to_position_chann
 }
 #endif
 
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL && !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
+// The packet as it arrives over LoRa: signed by the engine's current key, then encrypted on `channel`.
+static meshtastic_MeshPacket signAndEncrypt(meshtastic_MeshPacket p)
+{
+    TEST_ASSERT_TRUE(crypto->xeddsa_sign(p.from, p.id, p.to, &p.decoded, p.decoded.xeddsa_signature.bytes));
+    p.decoded.xeddsa_signature.size = XEDDSA_SIGNATURE_SIZE;
+    uint8_t encoded[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t encodedSize = pb_encode_to_bytes(encoded, sizeof(encoded), &meshtastic_Data_msg, &p.decoded);
+    TEST_ASSERT_GREATER_THAN(0, encodedSize);
+    const int16_t hash = channels.setActiveByIndex(p.channel);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, hash);
+    crypto->encryptPacket(p.from, p.id, encodedSize, encoded);
+    memcpy(p.encrypted.bytes, encoded, encodedSize);
+    p.encrypted.size = encodedSize;
+    p.channel = hash;
+    p.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    return p;
+}
+
+// A transit packet whose signature fails against the key we hold is relayed as opaque ciphertext
+// (passesRoutingAuthGate in Router.cpp, SIGNATURE_MISMATCH_RELAY_ONLY), and the opaque relay never applies
+// the coordinate check the decoded relay path does. So the gate checks the decoded candidate itself: an
+// event-channel coordinate is rejected, anything else on the channel still relays. Deleting these
+// assertions lets any coordinate packet past the event policy by carrying a signature we cannot verify.
+static void test_signature_mismatch_relays_opaquely_unless_it_is_an_event_coordinate()
+{
+    uint8_t plantedPublic[32], plantedPrivate[32], realPublic[32], realPrivate[32];
+    crypto->generateKeyPair(plantedPublic, plantedPrivate);
+    crypto->generateKeyPair(realPublic, realPrivate); // generated last, so the engine signs as the real sender
+    testNodeDB->addNode(kRemoteNode, kEventChannel, plantedPublic);
+
+    for (meshtastic_PortNum port : kCoordinatePorts) {
+        meshtastic_MeshPacket wire = signAndEncrypt(makeDecodedPacket(port, kRemoteNode, NODENUM_BROADCAST, kEventChannel));
+        TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::REJECT), static_cast<int>(passesRoutingAuthGate(&wire)),
+                                  "an event coordinate with a bad signature must not relay");
+    }
+
+    meshtastic_MeshPacket text =
+        signAndEncrypt(makeDecodedPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, kEventChannel));
+    TEST_ASSERT_EQUAL_MESSAGE(static_cast<int>(RoutingAuthVerdict::SIGNATURE_MISMATCH_RELAY_ONLY),
+                              static_cast<int>(passesRoutingAuthGate(&text)),
+                              "a non-coordinate packet with a bad signature still relays opaquely");
+}
+#endif
+
 static void test_capture_endpoints_release_packet_pool_ownership()
 {
     constexpr size_t iterations = 64;
@@ -542,6 +587,9 @@ EVENT_ROUTER_TEST_ENTRY void setup()
     RUN_TEST(test_rx_event_channel_position_broadcast_with_want_response_is_not_answered);
     RUN_TEST(test_loopback_position_from_us_to_us_on_event_channel_is_not_blocked);
     RUN_TEST(test_tx_local_coordinate_on_event_channel_is_moved_to_position_channel);
+#endif
+#if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL && !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
+    RUN_TEST(test_signature_mismatch_relays_opaquely_unless_it_is_an_event_coordinate);
 #endif
     RUN_TEST(test_capture_endpoints_release_packet_pool_ownership);
 
