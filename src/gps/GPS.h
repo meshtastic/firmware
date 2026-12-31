@@ -274,7 +274,7 @@ class GPS : private concurrency::OSThread
     bool hasGPS = false; // Do we have a GPS we are talking to
 
     bool GPSInitFinished = false; // Init thread finished?
-    bool GPSInitStarted = false;  // Init thread finished?
+    bool GPSInitStarted = false;  // Init thread started?
 
     GPSPowerState powerState = GPS_OFF; // GPS_ACTIVE if we want a location right now
 #ifdef HAS_AIROHA_SLEEP
