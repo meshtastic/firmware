@@ -9,6 +9,7 @@
 #include "../concurrency/OSThread.h"
 #include "BMM150Sensor.h"
 #include "BMM350Sensor.h"
+#include "IIS2MDCTRSensor.h"
 #include "MMC5983MASensor.h"
 #include "MotionSensor.h"
 #include "QMC6309Sensor.h"
@@ -90,6 +91,11 @@ class MagnetometerThread : public concurrency::OSThread
 #if __has_include(<DFRobot_BMM150.h>) && !MESHTASTIC_EXCLUDE_ACCELEROMETER // keeps the driver out of plain ESP32 builds
         case ScanI2C::DeviceType::BMM150:
             sensor.reset(new BMM150Sensor(device));
+            break;
+#endif
+#if !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_I2C
+        case ScanI2C::DeviceType::IIS2MDCTR:
+            sensor.reset(new IIS2MDCTRSensor(device));
             break;
 #endif
         default:
