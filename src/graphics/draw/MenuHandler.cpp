@@ -183,8 +183,7 @@ constexpr float TEMPERATURE_OFFSET_DELTA_F_PER_C = 1.8f;
 
 bool useImperialTemperatureOffsetUnits()
 {
-    return config.display.units == meshtastic_Config_DisplayConfig_DisplayUnits_IMPERIAL ||
-           moduleConfig.telemetry.environment_display_fahrenheit;
+    return moduleConfig.telemetry.environment_display_fahrenheit;
 }
 
 float clampTemperatureOffsetC(float offsetC)

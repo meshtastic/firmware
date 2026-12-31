@@ -438,6 +438,15 @@ void numberPicker(OLEDDisplay *display, OLEDDisplayUiState *state, const char *l
         boxTop = 0;
         boxWidth = display->width();
     }
+#if defined(OLED_TINY)
+    else {
+        // Match drawNotificationBox's positioning on non-compact tiny displays.
+        if (visibleTotalLines == 1)
+            boxTop += 25;
+        if (NotificationRenderer::alertBannerOptions < 3)
+            boxTop = std::max<int16_t>(0, boxTop - (3 - NotificationRenderer::alertBannerOptions) * (effectiveLineHeight / 2));
+    }
+#endif
 
     const int selectedSlotClamped = std::max<int>(0, std::min<int>(selectedSlot, static_cast<int>(slotCount) - 1));
     const int selectedCharIndex = slotCharIndexBySlot[selectedSlotClamped];
