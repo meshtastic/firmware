@@ -6,6 +6,7 @@
 // I2C0: INA3221 (0x40), IP2315 USB-C charger (0x75), SHT30, SPA06
 #define I2C_SDA 17
 #define I2C_SCL 18
+#define HAS_SPA06 1 // enables the barometer's telemetry driver
 // I2C1: M5IOE1 (0x4F), BMI270 (0x68), IP2315 5VIN charger (0x75)
 #define I2C_SDA1 15
 #define I2C_SCL1 16
