@@ -3,6 +3,13 @@
 #include <math.h>
 #include <stdint.h>
 
+// Build flag for images with no room for FLRC/GFSK (STM32WL): with this false the compiler drops the code behind it
+#if MESHTASTIC_EXCLUDE_FAST_MODEM
+static constexpr bool HAS_FAST_MODEM = false;
+#else
+static constexpr bool HAS_FAST_MODEM = true;
+#endif
+
 enum RadioModulation : uint8_t { MODULATION_LORA = 0, MODULATION_GFSK, MODULATION_FLRC };
 
 /// Physical parameters of the FLRC / GFSK presets: SX128x at 2.4 GHz (FLRC and GFSK), SX126x sub-GHz (GFSK).

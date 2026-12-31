@@ -305,7 +305,8 @@ int16_t SX126xInterface::programModemParams()
 {
     if (isFastModem())
         return programGfsk();
-    if (activeModulation != MODULATION_LORA && !reinitChip()) // back from GFSK: the packet type takes a full begin()
+    if (HAS_FAST_MODEM && activeModulation != MODULATION_LORA &&
+        !reinitChip()) // back from GFSK: the packet type takes a full begin()
         return RADIOLIB_ERR_CHIP_NOT_FOUND;
 
     // configure publicly accessible settings

@@ -223,6 +223,8 @@ static inline bool isFastModemPreset(meshtastic_Config_LoRaConfig_ModemPreset pr
 static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, FastModemParams &p)
 {
     p = FastModemParams();
+    if (!HAS_FAST_MODEM)
+        return false;
     if (!wideLora) {
         // Sub-GHz (SX126x): GFSK only. GFSK_* fit one 250 kHz channel (EU_868's 869.4-869.65 MHz band), with the
         // smallest receiver filter that holds Carson's bandwidth (br + 2 * deviation) plus crystal offset.
