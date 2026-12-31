@@ -21,5 +21,6 @@ bool webOriginAllowed(const char *origin, const char *host, bool overTls = false
 bool webHostAllowed(const char *host, const char *const *ownNames, size_t ownNameCount);
 
 /// webHostAllowed() with this node's names: its mDNS and DHCP names, or on meshtasticd the machine's hostname and
-/// the configured Webserver Hostname.
+/// the configured Webserver Hostname. The host in config.network.web_allowed_origin counts too, so a name the router's
+/// DNS gives the node (http://meshtastic-ab12.lan) works once it is set there.
 bool webHostAllowed(const char *host);
