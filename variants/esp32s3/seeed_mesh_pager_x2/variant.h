@@ -197,6 +197,8 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 // when unused.
 #define AUDIO_AMP_ENABLE(on) x2AudioAmpSet(on)
 #define AUDIO_TAKE_LEAD_IN_MS() x2TakeCodecLeadInMs()
+#define AUDIO_GET_VOLUME() x2GetVolume()
+#define AUDIO_SET_VOLUME(volume) x2SetVolume(volume)
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
