@@ -589,9 +589,28 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
 
     const auto &m = telemetry.variant.environment_metrics;
 
+    // One-wire probes, one per channel (DS248X, MAX31865)
+    const struct {
+        bool present;
+        float celsius;
+    } probes[] = {
+        {m.has_one_wire_temperature_ch0, m.one_wire_temperature_ch0},
+        {m.has_one_wire_temperature_ch1, m.one_wire_temperature_ch1},
+        {m.has_one_wire_temperature_ch2, m.one_wire_temperature_ch2},
+        {m.has_one_wire_temperature_ch3, m.one_wire_temperature_ch3},
+        {m.has_one_wire_temperature_ch4, m.one_wire_temperature_ch4},
+        {m.has_one_wire_temperature_ch5, m.one_wire_temperature_ch5},
+        {m.has_one_wire_temperature_ch6, m.one_wire_temperature_ch6},
+        {m.has_one_wire_temperature_ch7, m.one_wire_temperature_ch7},
+    };
+    bool hasProbe = false;
+    for (const auto &probe : probes)
+        hasProbe |= probe.present;
+
     // Check if any telemetry field has valid data
-    bool hasAny = m.has_temperature || m.has_relative_humidity || m.barometric_pressure != 0 || m.has_iaq || m.voltage != 0 ||
-                  m.current != 0 || m.lux != 0 || m.white_lux != 0 || m.weight != 0 || m.distance != 0 || m.radiation != 0;
+    bool hasAny = hasProbe || m.has_temperature || m.has_relative_humidity || m.barometric_pressure != 0 || m.has_iaq ||
+                  m.voltage != 0 || m.current != 0 || m.lux != 0 || m.white_lux != 0 || m.weight != 0 || m.distance != 0 ||
+                  m.radiation != 0;
 
     if (!hasAny) {
         display->drawString(x, currentY, "No Telemetry");
@@ -615,12 +634,13 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
     // === Collect sensor readings as label strings (no icons) ===
     std::vector<String> entries;
 
-    if (m.has_temperature) {
-        String tempStr = moduleConfig.telemetry.environment_display_fahrenheit
-                             ? "Tmp: " + String(UnitConversions::CelsiusToFahrenheit(m.temperature), 1) + "°F"
-                             : "Tmp: " + String(m.temperature, 1) + "°C";
-        entries.push_back(tempStr);
-    }
+    const auto tempString = [](float celsius) {
+        return moduleConfig.telemetry.environment_display_fahrenheit
+                   ? String(UnitConversions::CelsiusToFahrenheit(celsius), 1) + "°F"
+                   : String(celsius, 1) + "°C";
+    };
+    if (m.has_temperature)
+        entries.push_back("Tmp: " + tempString(m.temperature));
     if (m.has_relative_humidity)
         entries.push_back("Hum: " + String(m.relative_humidity, 0) + "%");
     if (m.barometric_pressure != 0)
@@ -682,6 +702,11 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
         entries.push_back("Level: " + String(m.distance, 0) + "mm");
     if (m.radiation != 0)
         entries.push_back("Rad: " + String(m.radiation, 2) + " µR/h");
+    // Last, so up to eight probes never push another metric off a small screen
+    for (size_t ch = 0; ch < sizeof(probes) / sizeof(probes[0]); ch++) {
+        if (probes[ch].present)
+            entries.push_back("T" + String((int)ch) + ": " + tempString(UnitConversions::displaySafeFloat(probes[ch].celsius)));
+    }
 
     // === Show first available metric on top-right of first line ===
     if (!entries.empty()) {
