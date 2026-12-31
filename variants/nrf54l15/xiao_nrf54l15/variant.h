@@ -55,6 +55,10 @@ static const uint8_t A5 = PIN_A5;
 #define LED_BUILTIN PIN_LED1
 #define LED_STATE_ON 0
 
+// 2.4 GHz antenna switch: P2.03 powers it, P2.05 selects the ceramic antenna (low) or the U.FL connector (high)
+#define PIN_RF_SW 21
+#define PIN_RF_SW_CTL 22
+
 // User button P0.00 (active low)
 #define PIN_BUTTON1 17
 #define BUTTON_NEED_PULLUP
