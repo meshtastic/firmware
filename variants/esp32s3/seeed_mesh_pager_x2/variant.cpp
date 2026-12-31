@@ -145,7 +145,6 @@ bool writeExpanderPin(uint8_t pin, bool level)
 
 constexpr uint32_t AUDIO_AMP_GRACE_MS = 2000;   // keeps the amp warm between back-to-back tones
 constexpr uint32_t AUDIO_AMP_POWER_UP_MS = 600; // silence streamed after the amp rail comes up, NS4150B start-up from cold
-constexpr int AUDIO_VOLUME_DEFAULT = 87; // slider 0-100, see codecWriteVolume()
 constexpr uint32_t CODEC_IDLE_MS = 30000;       // awake idle time before the ES8311 powers down
 constexpr uint32_t CODEC_BOOT_SETTLE_MS = 2000; // the first frames after a codec init are swallowed
 constexpr uint32_t CODEC_WAKE_SETTLE_MS = 500;
@@ -154,7 +153,7 @@ constexpr uint32_t AUDIO_AMP_PENDING_MS = 100; // longest wait for a caller that
 
 bool audioAmpOn = false;
 uint32_t audioAmpOnBy = 0; // amp waits for the I2S clocks (x2TakeCodecLeadInMs()), at most until this deadline
-int audioVolume = AUDIO_VOLUME_DEFAULT;
+int audioVolume = X2_VOLUME_DEFAULT;
 bool audioPlaying = false;
 bool audioPlayedOnce = false;
 bool codecActive = false;
@@ -204,7 +203,7 @@ void es7243ePowerDown()
 // -12 dBFS at AUDIO_OUTPUT_GAIN 1.0, so +12 dB is full scale).
 bool codecWriteVolume(int volume)
 {
-    const uint8_t reg = volume <= 0 ? 0 : 215 - (3 * (100 - volume)) / 2;
+    const uint8_t reg = x2VolumeToDacReg(volume);
     Wire1.beginTransmission(ES8311_I2C_ADDR);
     Wire1.write(0x32);
     Wire1.write(reg);

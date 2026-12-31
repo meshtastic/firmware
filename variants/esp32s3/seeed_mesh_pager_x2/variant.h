@@ -34,6 +34,13 @@ bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
 int x2GetVolume();
 bool x2SetVolume(int volume); // 0-100 (about 0.75 dB/step), applied immediately and persisted to /prefs
+constexpr int X2_VOLUME_DEFAULT = 87;
+// ES8311 DAC_VOLUME for a 0-100 volume: 0.5 dB/step, 191 = 0 dB. 100 is +12 dB, full scale for the RTTTL square wave.
+constexpr uint8_t x2VolumeToDacReg(int volume)
+{
+    return volume <= 0 ? 0 : 215 - (3 * (100 - volume)) / 2;
+}
+static_assert(x2VolumeToDacReg(X2_VOLUME_DEFAULT) == 196, "the colour UI scales its tones to this level");
 uint32_t x2TakeCodecLeadInMs();
 
 void x2SetPlaybackPower(bool on);
