@@ -412,6 +412,41 @@ class MockRoutingModule : public RoutingModule
     std::list<std::tuple<meshtastic_Routing_Error, NodeNum, PacketId, ChannelIndex, uint8_t, bool>> ackNaks;
 };
 
+// MockRoutingModule records sendAckNak() and stops, but the real one loops a self-addressed NAK back
+// into sniffReceived() inline. Reproduce that so the lifetime bug is reachable from a native test.
+class LoopbackRoutingModule : public RoutingModule
+{
+  public:
+    ReliableRouterTestShim *target = nullptr;
+    bool enabled = false;
+    size_t loopbacks = 0;
+    meshtastic_Routing_Error lastError = meshtastic_Routing_Error_NONE;
+
+    void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+    {
+        (void)relaySource;
+        if (!enabled || target == nullptr)
+            return;
+
+        loopbacks++;
+        lastError = err;
+        meshtastic_MeshPacket nak = meshtastic_MeshPacket_init_zero;
+        nak.from = to; // a self-addressed NAK, exactly what abortSendAndNak()/MAX_RETRANSMIT produce
+        nak.to = to;
+        nak.id = idFrom ^ 0x5A5A5A5A; // any id distinct from the packet being NAKed
+        nak.channel = chIndex;
+        nak.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        nak.decoded.portnum = meshtastic_PortNum_ROUTING_APP;
+        nak.decoded.request_id = idFrom;
+
+        meshtastic_Routing routing = meshtastic_Routing_init_zero;
+        routing.error_reason = err;
+
+        target->sniffForTest(&nak, &routing);
+    }
+};
+
 class ScopedAirTimeFixture
 {
   public:
@@ -567,7 +602,11 @@ void setUp(void)
     configureBehaviorChannels();
 }
 
-void tearDown(void) {}
+// A test that swaps in a stack-local routing module may abort on an assertion before restoring it.
+void tearDown(void)
+{
+    routingModule = mockRoutingModule;
+}
 
 // ===========================================================================
 // Group 1 - resolveLastByte (M1)
@@ -1493,6 +1532,53 @@ void test_early_flood_preserves_fresh_verified_route(void)
     TEST_ASSERT_TRUE(shim->stopForTest(p.from, p.id));
 }
 
+// Seeded with one attempt, the first due pass NAKs and the loopback deletes the entry before control
+// returns, so anything doRetransmissions() reads afterwards is a use-after-free. ASAN catches it.
+void test_retransmission_survives_loopback_erasing_its_own_record(void)
+{
+    LoopbackRoutingModule loopback;
+    loopback.target = reliableShim;
+    loopback.enabled = true;
+
+    routingModule = &loopback;
+
+    auto original = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 1, /*wantAck=*/true);
+    reliableShim->seedRetry(original, /*attempts=*/1);
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    reliableShim->runDueRetries();
+
+    TEST_ASSERT_EQUAL_MESSAGE(1, loopback.loopbacks, "the NAK must have re-entered the router");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_MAX_RETRANSMIT, loopback.lastError,
+                              "the NAK must be the MAX_RETRANSMIT one");
+    TEST_ASSERT_EQUAL_MESSAGE(0, reliableShim->pendingCount(), "the record must be gone exactly once");
+}
+
+// Retry branch: with no PKI key the resend fails to encode, and the abort NAK loops back and erases the
+// record mid-pass. Requeueing through the stale reference is a use-after-free that ASAN catches.
+void test_retry_send_survives_abort_nak_erasing_its_own_record(void)
+{
+    LoopbackRoutingModule loopback;
+    loopback.target = reliableShim;
+    loopback.enabled = true;
+
+    routingModule = &loopback;
+
+    auto original = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kLocalNode, kRemoteNode, 0, /*wantAck=*/true);
+    original.pki_encrypted = true;
+    reliableShim->seedRetry(original, /*attempts=*/3);
+    reliableShim->makeRetryDue(kLocalNode, original.id);
+    TEST_ASSERT_EQUAL_UINT32(1, reliableShim->pendingCount());
+
+    reliableShim->runDueRetries();
+
+    TEST_ASSERT_EQUAL_MESSAGE(1, loopback.loopbacks, "the abort NAK must have re-entered the router");
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_PKI_FAILED, loopback.lastError,
+                              "the NAK must come from the failed encode, not an early MAX_RETRANSMIT");
+    TEST_ASSERT_EQUAL_MESSAGE(0, reliableShim->pendingCount(), "the record must be gone");
+}
+
 // When the radio TX queue is backed up (e.g. behind a ROUTER_LATE window) and a tracked packet's
 // retry timer expires before the previous copy has actually been transmitted over LoRa,
 // doRetransmissions() must defer the retry rather than enqueuing a duplicate copy or burning a retry.
@@ -1990,6 +2076,8 @@ void setup()
     RUN_TEST(test_eventPolicy_nextHopDuplicateSuppressesEventButRelaysPrivateCoordinate);
     RUN_TEST(test_eventPolicy_repeatedLocalPacketSuppressesCoordinateAckButKeepsTextAck);
     RUN_TEST(test_eventPolicy_seededRetrySuppressesTxUntilGateOff);
+    RUN_TEST(test_retransmission_survives_loopback_erasing_its_own_record);
+    RUN_TEST(test_retry_send_survives_abort_nak_erasing_its_own_record);
 
     printf("\n=== pending retransmission bookkeeping ===\n");
     RUN_TEST(test_implicit_ack_for_opaque_own_packet);

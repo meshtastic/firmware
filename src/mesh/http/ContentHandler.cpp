@@ -418,6 +418,11 @@ void handleFsDeleteStatic(HTTPRequest *req, HTTPResponse *res)
     setCorsHeaders(req, res, "DELETE");
 
     if (params->getQueryParameter("delete", paramValDelete)) {
+        if (!webStaticDeleteAllowed(paramValDelete.c_str())) {
+            res->setStatusCode(400);
+            writeAll(res, "{\"status\":\"Error\"}");
+            return;
+        }
         std::string pathDelete = "/" + paramValDelete;
         bool removed;
         {
@@ -444,6 +449,12 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
     std::string parameter1;
     // Print the first parameter value
     if (params->getPathParameter(0, parameter1)) {
+        if (!parameter1.empty() && !webStaticNameAllowed(parameter1.c_str())) {
+            res->setStatusCode(404);
+            res->setHeader("Content-Type", "text/plain");
+            res->print("not found");
+            return;
+        }
 
         std::string filename = "/static/" + parameter1;
         std::string filenameGzip = "/static/" + parameter1 + ".gz";
@@ -609,8 +620,11 @@ void handleFormUpload(HTTPRequest *req, HTTPResponse *res)
             return;
         }
 
-        // You should check file name validity and all that, but we skip that to make the core
-        // concepts of the body parser functionality easier to understand.
+        if (!webStaticNameAllowed(filename.c_str())) {
+            LOG_WARN("Web upload: refused file name");
+            res->println("<p>Invalid file name.</p>");
+            return;
+        }
         std::string pathname = "/static/" + filename;
 
         // spiLock covers filesystem calls only: the body is read from a socket, and on a shared-bus Ethernet board
@@ -660,7 +674,7 @@ void handleFormUpload(HTTPRequest *req, HTTPResponse *res)
             file.close();
         }
 
-        res->printf("<p>Saved %d bytes to %s</p>", (int)fileLength, pathname.c_str());
+        res->printf("<p>Saved %d bytes to %s</p>", (int)fileLength, htmlEscape(pathname).c_str());
     }
     if (!didwrite) {
         res->println("<p>Did not write any file</p>");
@@ -808,13 +822,16 @@ void handleNodes(HTTPRequest *req, HTTPResponse *res)
         content = "json";
     }
 
-    if (content == "json") {
+    const bool asHtml = content != "json";
+    if (!asHtml) {
         res->setHeader("Content-Type", "application/json");
         setCorsHeaders(req, res, "GET");
     } else {
         res->setHeader("Content-Type", "text/html");
         res->println("<pre>");
     }
+    // Node names come off the mesh, so the HTML view escapes them.
+    auto flush = [&](const std::string &chunk) { return asHtml ? writeAll(res, htmlEscape(chunk)) : writeAll(res, chunk); };
 
     // A couple of kB at a time: the whole body at once asked for a 64 kB block, one write per node
     // asks mbedTLS for a record per node.
@@ -874,7 +891,7 @@ void handleNodes(HTTPRequest *req, HTTPResponse *res)
             out += jsonEscape(BoolToString(nodeInfoLiteViaMqtt(tempNodeInfo)));
             out += "}";
             if (out.size() >= NODES_FLUSH_BYTES) {
-                if (!writeAll(res, out))
+                if (!flush(out))
                     return;
                 out.clear(); // keeps the capacity, so the buffer never grows past the mark
             }
@@ -883,7 +900,7 @@ void handleNodes(HTTPRequest *req, HTTPResponse *res)
     }
 
     out += "]},\"status\":\"ok\"}";
-    writeAll(res, out);
+    flush(out);
 }
 
 void handleAdmin(HTTPRequest *req, HTTPResponse *res)
