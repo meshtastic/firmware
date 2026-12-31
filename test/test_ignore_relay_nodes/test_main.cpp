@@ -91,6 +91,8 @@ void test_packet_relayed_by_unlisted_node_is_delivered(void)
 void test_non_lora_transport_is_not_affected(void)
 {
     setIgnoreRelayNodes({LISTED_RELAYER});
+    // MQTT ingress only reaches the router on a channel with downlink enabled; the auth gate drops the rest.
+    channels.getByIndex(0).settings.downlink_enabled = true;
     meshtastic_MeshPacket p = makeRelayedLoraFrame(REMOTE_NODE, LOCAL_NODE, MQTT_ID, LISTED_BYTE);
     p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
     runPipelineIngress(p);
