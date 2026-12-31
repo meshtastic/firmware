@@ -49,6 +49,7 @@ class EnvironmentTelemetryModule : private concurrency::OSThread,
     virtual bool wantUIFrame() override;
     static DisplaySource getDisplaySource();
     static void setDisplaySource(DisplaySource source);
+    static void refreshDisplaySource();
     bool ownsFrame(const MeshModule *module) const { return module == this; }
 #if !HAS_SCREEN
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
