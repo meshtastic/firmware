@@ -477,9 +477,40 @@ static bool loraWakeIrqAsserted()
     return false;
 }
 
+// The armed LoRa wake and the lock that keeps a radio IRQ attach/detach from dropping it (#12100).
+// detachInterrupt()/attachInterrupt() clear the pin's wake enable and level type, and the radio
+// thread or readout task can run either between enableLoraInterrupt() and esp_light_sleep_start().
+// So attach/detach brackets itself with loraWakeGuardBegin/End, which re-arms the wake afterwards,
+// and doLightSleep() holds the lock from its final re-arm + pending check until after the sleep and
+// pin restore: a teardown either finishes (and re-arms) before that, or waits until the sleep is over.
+static StaticSemaphore_t loraWakeMutexStorage;
+static SemaphoreHandle_t loraWakeMutex = xSemaphoreCreateRecursiveMutexStatic(&loraWakeMutexStorage);
+static volatile bool loraWakeArmed = false;
+static volatile int loraWakeArmedPin = -1;
+
+bool loraWakeGuardBegin()
+{
+    if (xPortInIsrContext() == pdTRUE)
+        return false;
+    xSemaphoreTakeRecursive(loraWakeMutex, portMAX_DELAY);
+    return true;
+}
+
+void loraWakeGuardEnd(bool held)
+{
+    if (!held)
+        return;
+    if (loraWakeArmed && loraWakeArmedPin >= 0) {
+        gpio_intr_disable((gpio_num_t)loraWakeArmedPin);
+        gpio_wakeup_enable((gpio_num_t)loraWakeArmedPin, GPIO_INTR_HIGH_LEVEL);
+    }
+    xSemaphoreGiveRecursive(loraWakeMutex);
+}
+
 // Drop the wake enable on every LoRa line enableLoraInterrupt() may have armed, without touching the edge ISR.
 static void disarmLoraWake()
 {
+    loraWakeArmed = false;
     const int dio1 = loraWakeDio1Pin();
     if (dio1 >= 0)
         gpio_wakeup_disable((gpio_num_t)dio1);
@@ -493,18 +524,24 @@ static void disarmLoraWake()
 // nonstop, starving the readout task that clears the IRQ, so mask it while armed and restore the edge type after.
 static void armLoraWakePin(gpio_num_t pin)
 {
+    // Record before arming, so a teardown racing this still re-arms the right pin in loraWakeGuardEnd().
+    loraWakeArmedPin = (int)pin;
+    loraWakeArmed = true;
     gpio_intr_disable(pin);
     gpio_wakeup_enable(pin, GPIO_INTR_HIGH_LEVEL);
 }
 
-static void restoreLoraIrqPin(gpio_num_t pin)
+// Returns whether an IRQ is already pending on the restored pin. The caller polls for it only after
+// dropping the wake lock: pollMissedIrqs() takes the radio-sequence lock, and a radio sequence that
+// reaches disableInterrupt() takes the wake lock, so polling under the wake lock would invert them.
+static bool restoreLoraIrqPin(gpio_num_t pin)
 {
+    loraWakeArmed = false;
     gpio_wakeup_disable(pin); // leaves the level type in place
     gpio_set_intr_type(pin, GPIO_INTR_POSEDGE);
     gpio_intr_enable(pin);
-    // The edge that woke us was consumed by the sleep; deliver an IRQ that is already pending.
-    if (gpio_get_level(pin) == 1 && RadioLibInterface::instance)
-        RadioLibInterface::instance->pollMissedIrqs();
+    // The edge that woke us was consumed by the sleep; an IRQ already pending needs delivering.
+    return gpio_get_level(pin) == 1;
 }
 
 // Consecutive sleeps skipped because the LoRa IRQ was already asserted. A line stuck high would
@@ -635,6 +672,14 @@ esp_sleep_wakeup_cause_t doLightSleep(uint64_t sleepMsec) // FIXME, use a more r
     assert(res == ESP_OK);
 
     console->flush();
+    // Hold the wake lock across the final re-arm, pending check, sleep and pin restore below, so no
+    // radio IRQ attach/detach can drop the wake enable in between (#12100). The re-arm undoes any
+    // teardown that already ran since enableLoraInterrupt(); one that starts now waits for the unlock.
+    const bool loraWakeHeld = loraWakeGuardBegin();
+    if (loraWakeArmed && loraWakeArmedPin >= 0) {
+        gpio_intr_disable((gpio_num_t)loraWakeArmedPin);
+        gpio_wakeup_enable((gpio_num_t)loraWakeArmedPin, GPIO_INTR_HIGH_LEVEL);
+    }
     const bool loraIrqAsserted = loraWakeIrqAsserted();
     const bool loraIrqPending = loraIrqAsserted && loraIrqSkippedSleeps < LORA_IRQ_SKIP_SLEEP_MAX;
     if (loraIrqPending) {
@@ -709,17 +754,23 @@ esp_sleep_wakeup_cause_t doLightSleep(uint64_t sleepMsec) // FIXME, use a more r
     // Unconditional: the config can have changed while we were asleep.
     gpio_wakeup_disable((gpio_num_t)MOTION_WAKE_INT_PIN);
 #endif
+    bool loraIrqRestoredPending = false;
 #if defined(LORA_DIO1) || defined(SX128X_DIO1)
     const int wokeDio1 = loraWakeDio1Pin(); // must match what enableLoraInterrupt() armed
     if (wokeDio1 >= 0 && radioType != RF95_RADIO) {
-        restoreLoraIrqPin((gpio_num_t)wokeDio1);
+        loraIrqRestoredPending = restoreLoraIrqPin((gpio_num_t)wokeDio1);
     }
 #endif
 #if defined(RF95_IRQ) && (RF95_IRQ != RADIOLIB_NC)
     if (radioType == RF95_RADIO) {
-        restoreLoraIrqPin((gpio_num_t)RF95_IRQ);
+        loraIrqRestoredPending = restoreLoraIrqPin((gpio_num_t)RF95_IRQ);
     }
 #endif
+    // Wake restored (or never armed): a waiting radio teardown may run again. GuardEnd would re-arm
+    // a still-armed wake, but restoreLoraIrqPin() above has already cleared it.
+    loraWakeGuardEnd(loraWakeHeld);
+    if (loraIrqRestoredPending && RadioLibInterface::instance)
+        RadioLibInterface::instance->pollMissedIrqs();
 
     // When we skipped the sleep because a LoRa IRQ was already pending, esp_sleep_get_wakeup_cause()
     // would report the previous real sleep's cause (e.g. TIMER); synthesize a GPIO cause so the
