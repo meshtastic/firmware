@@ -605,12 +605,10 @@ void NRF52Bluetooth::disconnect()
 void NRF52Bluetooth::onPairingCompleted(uint16_t conn_handle, uint8_t auth_status)
 {
     if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
-        // Level 4 is LE Secure Connections, level 3 legacy pairing with a passkey
+        // Level 4 is LE Secure Connections, level 3 legacy pairing with a passkey; 0 if the SoftDevice can't say
         ble_gap_conn_sec_t sec = {};
-        if (sd_ble_gap_conn_sec_get(conn_handle, &sec) == NRF_SUCCESS)
-            LOG_INFO("BLE pair success, security level %u", sec.sec_mode.lv);
-        else
-            LOG_INFO("BLE pair success");
+        sd_ble_gap_conn_sec_get(conn_handle, &sec);
+        LOG_INFO("BLE pair success, security level %u", sec.sec_mode.lv);
         meshtastic::BluetoothStatus newConnectedStatus(meshtastic::BluetoothStatus::ConnectionState::CONNECTED);
         bluetoothStatus->updateStatus(&newConnectedStatus);
     } else {

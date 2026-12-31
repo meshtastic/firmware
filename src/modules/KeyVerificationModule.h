@@ -10,6 +10,7 @@ enum KeyVerificationState {
     KEY_VERIFICATION_SENDER_AWAITING_USER,
     KEY_VERIFICATION_RECEIVER_AWAITING_USER,
     KEY_VERIFICATION_RECEIVER_AWAITING_HASH1,
+    KEY_VERIFICATION_SENDER_AWAITING_REVEAL,
 };
 
 // KeyVerification Module overview
@@ -29,6 +30,8 @@ enum KeyVerificationState {
 //    the nodeDB). It computes hash1 = SHA256(securityNumber, nonce, NodeA_num, NodeB_num, PK_A, PK_B),
 //    then hash2 = SHA256(nonce, hash1). The reply is PKI-encrypted only if NodeB already held NodeA's
 //    key; in the bootstrap case it is channel-encrypted so NodeA can read NodeB's key from hash1.
+//    In the bootstrap case the hash2 field instead holds a 16-byte salted commitment,
+//    SHA256(nonce, salt, hash1) truncated. The size tells the two forms apart.
 //
 // 3. NodeA receives the reply (handleReceivedProtobuf()), checks the nonce, stashes NodeB's public key,
 //    and prompts the user to enter the security number. The security number is never sent over the mesh
@@ -39,6 +42,12 @@ enum KeyVerificationState {
 //
 // 4. NodeB receives NodeA's hash1 (handleReceivedProtobuf(); required to be PKI-encrypted), checks it
 //    matches the hash1 NodeB generated, and shows the same 8-character code for final confirmation.
+//    A hash1 that does not match ends the session.
+//    In the bootstrap case NodeA cannot check the number itself, so it tells its clients it is waiting: a
+//    ClientNotification whose reply_id is the PROVIDE_SECURITY_NUMBER packet, sent ahead of that packet's ack.
+//
+// 5. Bootstrap only: NodeB then sends the salt (hash2 field, 16 bytes) PKI-encrypted. NodeA shows its
+//    final prompt only once the salt matches the commitment from step 2.
 //
 // The final on-screen code comparison is the actual manual verification: the user confirms the codes
 // match on both devices, proving the two nodes agree on the same public keys (no MitM substitution).
@@ -81,6 +90,7 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
      */
     bool sendMetrics();
     virtual meshtastic_MeshPacket *allocReply() override;
+    virtual bool sendReveal(); // step 5; false if it was not sent. Virtual so tests can fail it
 
   private:
     uint64_t currentNonce = 0;
@@ -99,9 +109,17 @@ class KeyVerificationModule : public ProtobufModule<meshtastic_KeyVerification> 
     // The peer key that went into hash1, the only key the user's confirmation can vouch for.
     uint8_t comparedKey[32] = {0};
     bool hasComparedKey = false;
+    static constexpr size_t COMMITMENT_SIZE = 16;
+    uint8_t salt[COMMITMENT_SIZE] = {0}; // responder: revealed once the initiator's hash1 matches
+    bool hasCommitment = false;          // this session's reply carried a commitment, not hash2
     char message[40] = {0};
 
-    void processSecurityNumber(uint32_t);
+    void processSecurityNumber(uint32_t number, uint32_t requestId = 0);       // requestId: the client packet that carried it
+    void computeHash1(uint32_t number, const uint8_t *peerKey, bool isSender); // sets hash1 and comparedKey
+    // Over the current nonce and hash1. With a salt it gives the salted form a bootstrap reply carries.
+    void computeHash2(const uint8_t *saltBytes, uint8_t *out, size_t outSize);
+    meshtastic_MeshPacket *allocForPeer(const meshtastic_KeyVerification &kv, bool pkiEncrypted);
+    void promptFinal(bool isSender);          // show our user the code to compare
     void updateState(bool resetTimer = true); // check the timeouts and maybe reset the state to idle
     void resetToIdle();                       // Zero out module state
 };

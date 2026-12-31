@@ -706,6 +706,10 @@ assert "a zero-padded spidev name is the same chip select" 1 peripheral-spidev-z
 	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
 assert "a peripheral on a display's default spidev is refused" 1 peripheral-spidev-on-implicit-display.yaml check \
 	"MAX31865.spidev /dev/spidev0.0 is also used by Display"
+assert "a Virtual panel leaves the default display spidev free" 0 peripheral-virtual-panel-spidev.yaml check \
+	"Result: 0 errors, 0 warnings" "!Display spidev"
+assert "a Virtual panel leaves its display and touch pins free" 0 peripheral-virtual-panel-pins.yaml check \
+	"Result: 0 errors, 0 warnings"
 assert "a peripheral conflict is refused on a normal boot" 1 peripheral-pin-on-radio.yaml normal \
 	"LIS3DH.INT1 is GPIO 16"
 

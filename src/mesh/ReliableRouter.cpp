@@ -287,21 +287,19 @@ bool ReliableRouter::ackProofPermitsAction(const meshtastic_MeshPacket *p, Packe
     lastAckProof = {getFrom(p), p->id, toAckProofStatus(verdict)};
     switch (verdict) {
     case AckProofResult::VALID:
-        LOG_DEBUG("ACK proof OK for 0x%08x", originalId);
         return true;
     case AckProofResult::INVALID:
         // Somebody produced an ack for our packet without holding the shared secret.
-        LOG_WARN("ACK proof MISMATCH for 0x%08x from 0x%08x%s", originalId, getFrom(p),
-                 ACK_PROOF_ENFORCE ? ", ignoring ack" : " (advisory)");
+        LOG_WARN("Bad ACK proof for 0x%08x from 0x%08x", originalId, getFrom(p));
         return !ACK_PROOF_ENFORCE;
     case AckProofResult::NO_KEY:
-        LOG_DEBUG("ACK proof present for 0x%08x but no authoritative key for 0x%08x", originalId, getFrom(p));
+        LOG_DEBUG("ACK proof for 0x%08x: no key for 0x%08x", originalId, getFrom(p));
         return true;
     case AckProofResult::ABSENT:
         // What every current firmware sends, and what every non-PKI peer will always send, so this
         // can only ever be reported - never enforced. See ACK_PROOF_ENFORCE in AckProof.h.
         if (expected)
-            LOG_INFO("Unproven ack for PKI packet 0x%08x from 0x%08x", originalId, getFrom(p));
+            LOG_INFO("Unproven ACK for 0x%08x from 0x%08x", originalId, getFrom(p));
         return true;
     }
 #else

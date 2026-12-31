@@ -48,6 +48,13 @@ struct CachedSharedSecret {
 #define MAX_BLOCKSIZE 256
 #define TEST_CURVE25519_FIELD_OPS // Exposes Curve25519::isWeakPoint() for testing keys
 #define XEDDSA_SIGNATURE_SIZE 64
+// Longest AES-CTR payload given to the nRF52's CC310; longer ones use the software CTR.
+static constexpr size_t CC310_CTR_MAX_BYTES = 240;
+// Whether the CC310 runs this AES-CTR call: AES-128 only, up to CC310_CTR_MAX_BYTES.
+constexpr bool cc310CanEncryptCtr(int keyLength, size_t numBytes)
+{
+    return keyLength > 0 && keyLength <= 16 && numBytes <= CC310_CTR_MAX_BYTES;
+}
 // Length of Routing.ack_proof, taken from the generated field so the protocol owns the number.
 static constexpr size_t ACK_PROOF_SIZE = sizeof(meshtastic_Routing_ack_proof_t::bytes);
 
