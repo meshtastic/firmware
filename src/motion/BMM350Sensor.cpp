@@ -4,6 +4,9 @@
 
 #include "detect/ScanI2CTwoWire.h"
 #include <cmath>
+#ifdef BMM350_FUSION_MAG
+#include "Fusion/Fusion.h"
+#endif
 
 #if !defined(MESHTASTIC_EXCLUDE_SCREEN)
 extern std::unique_ptr<graphics::Screen> screen;
@@ -11,6 +14,9 @@ extern std::unique_ptr<graphics::Screen> screen;
 
 static constexpr float BMM350_MIN_AXIS_RADIUS = 1.0f;
 static constexpr int32_t BMM350_POLL_INTERVAL_MS = 200;
+#ifdef BMM350_FUSION_MAG
+static constexpr uint32_t BMM350_ACCEL_STALE_MS = 300;
+#endif
 
 TwoWire *BMM350Sensor::Sensor::bus = nullptr;
 bool BMM350Sensor::Sensor::transferFailed = false;
@@ -149,10 +155,23 @@ int32_t BMM350Sensor::runOnce()
     publishCompassMagSample(magX, magY, magZ);
 
 #if !defined(MESHTASTIC_EXCLUDE_SCREEN) && HAS_SCREEN
-#ifdef BMM350_HEADING_INVERT_Y
-    magY = -magY;
+    float heading;
+#ifdef BMM350_FUSION_MAG
+    // A variant maps both sensors to (top, left, up) of the display with BMM350_FUSION_MAG/BMM350_FUSION_ACCEL.
+    float accelX = 0, accelY = 0, accelZ = 0;
+    uint32_t accelAgeMs = 0;
+    if (getLatestCompassAccelSample(accelX, accelY, accelZ, accelAgeMs) && accelAgeMs <= BMM350_ACCEL_STALE_MS) {
+        const FusionVector ga = {.axis = {BMM350_FUSION_ACCEL(accelX, accelY, accelZ)}};
+        const FusionVector ma = {.axis = {BMM350_FUSION_MAG(magX, magY, magZ)}};
+        heading = -FusionCompass(ga, ma, FusionConventionNwu); // NWU counts counter-clockwise
+    } else
 #endif
-    float heading = atan2(double(magX), double(magY)) * RAD_TO_DEG;
+    {
+#ifdef BMM350_HEADING_INVERT_Y
+        magY = -magY;
+#endif
+        heading = atan2(double(magX), double(magY)) * RAD_TO_DEG;
+    }
     if (heading < 0.0f)
         heading += 360.0f;
     if (config.display.compass_orientation > meshtastic_Config_DisplayConfig_CompassOrientation_DEGREES_270)

@@ -199,6 +199,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 
 // The BMM350 positive Y axis points toward the bottom edge of the display.
 #define BMM350_HEADING_INVERT_Y
+// Tilt compensation as (top, left, up): mag reads (left, bottom, up), the LSM6DSO (right, bottom, into the back).
+#define BMM350_FUSION_MAG(x, y, z) -(y), (x), (z)
+#define BMM350_FUSION_ACCEL(x, y, z) -(y), -(x), -(z)
 
 // RTC
 #define YSN8900E_RTC 0x32
