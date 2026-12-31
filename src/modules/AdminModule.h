@@ -131,7 +131,7 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
     NOINLINE void handleViaModuleApi(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *r);
     NOINLINE void handleViaObservers(const meshtastic_AdminMessage *r);
 
-    void handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uicfg);
+    bool handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uicfg);
     void handleSendInputEvent(const meshtastic_AdminMessage_InputEvent &inputEvent);
     void reboot(int32_t seconds);
 

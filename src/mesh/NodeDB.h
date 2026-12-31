@@ -506,6 +506,7 @@ class NodeDB
                              void *dest_struct);
     bool saveProto(const char *filename, size_t protoSize, const pb_msgdesc_t *fields, const void *dest_struct,
                    bool fullAtomic = true);
+    bool saveUIConfig(const meshtastic_DeviceUIConfig &candidate);
 
     void installRoleDefaults(meshtastic_Config_DeviceConfig_Role role);
 

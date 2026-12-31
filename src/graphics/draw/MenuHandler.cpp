@@ -14,6 +14,9 @@
 #include "NodeDB.h"
 #include "UptimeClock.h"
 #include "buzz.h"
+#ifdef HAS_I2S
+#include "buzz/SpeakerVolume.h"
+#endif
 #include "graphics/Backlight.h"
 #include "graphics/Screen.h"
 #include "graphics/SharedUIDisplay.h"
@@ -2499,13 +2502,18 @@ static bool hasVibrationMotor()
 
 void menuHandler::notificationsMenu()
 {
-    enum optionsNumbers { Back, Sounds, Vibration, enumEnd };
+    enum optionsNumbers { Back, Sounds, Volume, Vibration, enumEnd };
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
 
     optionsArray[options] = "Sounds";
     optionsEnumArray[options++] = Sounds;
+
+#ifdef HAS_I2S
+    optionsArray[options] = "Speaker Volume";
+    optionsEnumArray[options++] = Volume;
+#endif
 
     if (hasVibrationMotor()) {
         optionsArray[options] = "Vibration";
@@ -2521,6 +2529,11 @@ void menuHandler::notificationsMenu()
         if (selected == Sounds) {
             menuQueue = BuzzerModeMenuPicker;
             screen->runNow();
+#ifdef HAS_I2S
+        } else if (selected == Volume) {
+            menuQueue = SpeakerVolumePicker;
+            screen->runNow();
+#endif
         } else if (selected == Vibration) {
             menuQueue = VibrationMenu;
             screen->runNow();
@@ -2606,6 +2619,34 @@ void menuHandler::BuzzerModeMenu()
     bannerOptions.InitialSelected = config.device.buzzer_mode;
     screen->showOverlayBanner(bannerOptions);
 }
+
+#ifdef HAS_I2S
+void menuHandler::speakerVolumeMenu()
+{
+    // Menu indices match SpeakerVolume values.
+    static const char *options[] = {"Back", "Mute", "Low", "Medium", "High", "Max"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Speaker Volume";
+    bannerOptions.optionsArrayPtr = options;
+    bannerOptions.optionsCount = sizeof(options) / sizeof(options[0]);
+    bannerOptions.InitialSelected = speakerVolume::effective(uiconfig.speaker_volume);
+    bannerOptions.bannerCallback = [](int selected) {
+        if (selected == 0) {
+            menuQueue = NotificationsMenu;
+            screen->runNow();
+            return;
+        }
+        if (selected < 1 || selected > meshtastic_DeviceUIConfig_SpeakerVolume_VOLUME_MAX ||
+            selected == speakerVolume::effective(uiconfig.speaker_volume))
+            return;
+        auto candidate = uiconfig;
+        candidate.speaker_volume = static_cast<speakerVolume::Level>(selected);
+        if (!nodeDB->saveUIConfig(candidate))
+            screen->showSimpleBanner("Could not save volume", 3000);
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+#endif
 
 // Variants may override these in variant.h.
 #ifndef SCREEN_BRIGHTNESS_LEVEL_LOW
@@ -3662,6 +3703,11 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case BuzzerModeMenuPicker:
         BuzzerModeMenu();
         break;
+#ifdef HAS_I2S
+    case SpeakerVolumePicker:
+        speakerVolumeMenu();
+        break;
+#endif
     case NotificationsMenu:
         notificationsMenu();
         break;
@@ -3810,7 +3856,7 @@ void menuHandler::toggleNodeMuted(uint32_t nodeNum)
 
 void menuHandler::saveUIConfig()
 {
-    nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uiconfig);
+    nodeDB->saveUIConfig(uiconfig);
 }
 
 } // namespace graphics

@@ -31,6 +31,9 @@ class menuHandler
         CompassPointNorthMenu,
         ResetNodeDbMenu,
         BuzzerModeMenuPicker,
+#ifdef HAS_I2S
+        SpeakerVolumePicker,
+#endif
         NotificationsMenu,
         VibrationMenu,
         MuiPicker,
@@ -114,6 +117,9 @@ class menuHandler
     static void GPSUpdateIntervalMenu();
     static void GPSPositionBroadcastMenu();
     static void BuzzerModeMenu();
+#ifdef HAS_I2S
+    static void speakerVolumeMenu();
+#endif
     static void notificationsMenu();
     static void vibrationMenu();
     static void switchToMUIMenu();
