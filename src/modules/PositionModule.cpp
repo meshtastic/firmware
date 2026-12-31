@@ -455,7 +455,8 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
 
     // Rejected (full TX queue, duty cycle abort) means released unsent: never stamp the cadence.
     ErrorCode res = service->sendToMesh(p, RX_SRC_LOCAL, true);
-    if (res != ERRNO_OK && res != ERRNO_SHOULD_RELEASE) {
+    // A disabled radio counts as sent: MQTT and UDP already got their copy, and a retry would publish it again.
+    if (res != ERRNO_OK && res != ERRNO_SHOULD_RELEASE && res != ERRNO_DISABLED) {
         LOG_WARN("Position send rejected by router: 0x%x", res);
         return false;
     }
