@@ -1,5 +1,6 @@
 #include "UptimeClock.h"
 #include "configuration.h"
+#include <cmath>
 
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 
@@ -172,6 +173,31 @@ static TelemetrySensor *commandSensor = nullptr;
 
 namespace
 {
+constexpr float TEMPERATURE_OFFSET_MIN_C = -20.0f;
+constexpr float TEMPERATURE_OFFSET_MAX_C = 20.0f;
+
+float clampTemperatureOffsetC(float offsetC)
+{
+    if (!std::isfinite(offsetC))
+        return 0.0f;
+    if (offsetC < TEMPERATURE_OFFSET_MIN_C)
+        return TEMPERATURE_OFFSET_MIN_C;
+    if (offsetC > TEMPERATURE_OFFSET_MAX_C)
+        return TEMPERATURE_OFFSET_MAX_C;
+    return offsetC;
+}
+
+void applyTemperatureOffset(meshtastic_EnvironmentMetrics *metrics)
+{
+    const float offsetC = clampTemperatureOffsetC(moduleConfig.telemetry.environment_temperature_offset_c);
+    if (offsetC == 0.0f)
+        return;
+
+    if (metrics->has_temperature)
+        metrics->temperature += offsetC;
+    if (metrics->has_soil_temperature)
+        metrics->soil_temperature += offsetC;
+}
 EnvironmentTelemetryModule::DisplaySource gDisplaySource = EnvironmentTelemetryModule::DisplaySource::Mesh;
 } // namespace
 
@@ -820,6 +846,8 @@ bool EnvironmentTelemetryModule::getEnvironmentTelemetry(meshtastic_Telemetry *m
         hasSensor = true;
     }
 #endif
+    if (valid && hasSensor)
+        applyTemperatureOffset(&m->variant.environment_metrics);
     return valid && hasSensor;
 }
 

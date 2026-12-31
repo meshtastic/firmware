@@ -27,6 +27,10 @@ class NotificationRenderer
     static uint32_t numDigits;
     static uint32_t currentNumber;
     static char alphanumericValue[16]; // working buffer for the alphanumeric_picker
+    static int16_t signedDecimalValueTenths;
+    static int16_t signedDecimalMinTenths;
+    static int16_t signedDecimalMaxTenths;
+    static bool signedDecimalIsNegative;
     static VirtualKeyboard *virtualKeyboard;
     static std::function<void(const std::string &)> textInputCallback;
 
@@ -46,6 +50,7 @@ class NotificationRenderer
     static void drawBannercallback(OLEDDisplay *display, OLEDDisplayUiState *state);
     static void drawAlertBannerOverlay(OLEDDisplay *display, OLEDDisplayUiState *state);
     static void drawCharPicker(OLEDDisplay *display, OLEDDisplayUiState *state); // number, hex and alphanumeric pickers
+    static void drawSignedDecimalPicker(OLEDDisplay *display, OLEDDisplayUiState *state);
     static void drawNodePicker(OLEDDisplay *display, OLEDDisplayUiState *state);
     static void drawTextInput(OLEDDisplay *display, OLEDDisplayUiState *state);
     static void drawNotificationBox(OLEDDisplay *display, OLEDDisplayUiState *state, const char *lines[MAX_LINES + 1],

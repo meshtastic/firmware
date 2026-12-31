@@ -47,6 +47,7 @@ class menuHandler
         TestMenu,
         HostPowerOffMenu,
         NumberTest,
+        EnvironmentTempOffsetPicker,
         EnvironmentTelemetryMenu,
         EnvironmentTelemetrySourceMenu,
         WifiToggleMenu,
@@ -135,6 +136,7 @@ class menuHandler
     static void testMenu();
     static void hostPowerOffMenu();
     static void numberTest();
+    static void environmentTemperatureOffsetPicker();
     static void environmentTelemetryMenu();
     static void environmentTelemetrySourceMenu();
     static void wifiBaseMenu();
