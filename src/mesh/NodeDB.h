@@ -322,6 +322,13 @@ struct PackedEnvironmentMetrics {
     bool unpack(meshtastic_EnvironmentMetrics &out) const;
 };
 
+/// Value for lastNodeDbSave after a save attempt at `now`. One that did not land may have left no nodes.proto,
+/// so the next attempt comes after a minute instead of a full interval.
+constexpr uint32_t nodeDbSaveStamp(uint32_t now, uint32_t intervalMs, bool landed)
+{
+    return landed ? now : now - (intervalMs - 60 * 1000);
+}
+
 class NodeDB
 {
     // NodeNum provisionalNodeNum; // if we are trying to find a node num this is our current attempt

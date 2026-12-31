@@ -4146,11 +4146,11 @@ static bool isStorageLocked()
 
 void NodeDB::saveNodeDatabaseIfDirty()
 {
-    // Shares updateUser()'s budget, so the write rate is unchanged.
     if (!nodeDatabaseDirty || isStorageLocked() || Throttle::isWithinTimespanMs(lastNodeDbSave, NODEDB_SAVE_INTERVAL_MS))
         return;
-    lastNodeDbSave = Time::getMillis();
+    const uint32_t now = Time::getMillis();
     saveToDisk(SEGMENT_NODEDATABASE); // retries: a failed save has already deleted the old file
+    lastNodeDbSave = nodeDbSaveStamp(now, NODEDB_SAVE_INTERVAL_MS, !nodeDatabaseDirty);
 }
 
 int NodeDB::onReboot(void *)
@@ -4248,14 +4248,9 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
         notifyObservers(true); // Force an update whether or not our node counts have changed
 
         // We just changed something about a User. Store our DB unless we did so within the save interval;
-        // a deferred save stays pending and saveNodeDatabaseIfDirty() retries it.
+        // a deferred save stays pending for a later saveNodeDatabaseIfDirty().
         nodeDatabaseDirty = true;
-        if (!Throttle::isWithinTimespanMs(lastNodeDbSave, NODEDB_SAVE_INTERVAL_MS)) {
-            saveToDisk(SEGMENT_NODEDATABASE);
-            lastNodeDbSave = millis();
-        } else {
-            LOG_DEBUG("Defer NodeDB saveToDisk");
-        }
+        saveNodeDatabaseIfDirty();
     }
 
 #if HAS_TRAFFIC_MANAGEMENT

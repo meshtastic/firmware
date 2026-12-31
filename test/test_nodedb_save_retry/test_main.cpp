@@ -28,6 +28,9 @@
 // Both of those saves must also survive one failed write. nodes.proto is not written atomically: the old
 // file is deleted first, so a single failed attempt before a restart leaves no node database, and a
 // fixed position is stored in it. The regression guarded: either path calling the no-retry save again.
+// When every attempt fails, the next one must come after a minute even where the save interval is an hour
+// (nRF52), and not sooner: each attempt erases flash. The regression guarded: a failed save counted as a
+// landed one, which leaves no nodes.proto for a whole interval.
 // NodeDB::updateFrom() in src/mesh/NodeDB.cpp must also schedule a save when a known peer's RF slot
 // changes. Otherwise a restart can restore stale LoRa evidence even though the radio heard that peer.
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
@@ -330,7 +333,36 @@ static void test_saveNodeDatabaseIfDirty_failedWrite_isRetried(void)
 
     TEST_ASSERT_FALSE(NodeDBTestShim::dirty(nodeDB));
 }
+
+static void test_saveNodeDatabaseIfDirty_allAttemptsFail_triesAgainAfterAMinute(void)
+{
+    TEST_MESSAGE("=== saveNodeDatabaseIfDirty: a save that never landed is tried again in a minute ===");
+    Time::setTestMillis(26 * 60 * 1000);
+    NodeDBTestShim::markDirty(nodeDB, Time::getMillis() - 2 * 60 * 1000);
+    scriptRail({true, false, false}); // the write and the retry gate both see a bad rail
+
+    nodeDB->saveNodeDatabaseIfDirty();
+    TEST_ASSERT_TRUE(NodeDBTestShim::dirty(nodeDB));
+
+    Time::advanceTestMillis(59 * 1000);
+    nodeDB->saveNodeDatabaseIfDirty();
+    TEST_ASSERT_TRUE(NodeDBTestShim::dirty(nodeDB)); // the rail is fine again, but not on every loop pass
+
+    Time::advanceTestMillis(1000);
+    nodeDB->saveNodeDatabaseIfDirty();
+    TEST_ASSERT_FALSE(NodeDBTestShim::dirty(nodeDB));
+}
 #endif
+
+// The native interval is a minute, so the hourly nRF52 one is checked on the stamp itself.
+static void test_nodeDbSaveStamp_hourlyInterval_failedSaveWaitsAMinute(void)
+{
+    constexpr uint32_t kHour = 60 * 60 * 1000;
+    for (uint32_t now : {uint32_t(5 * kHour), uint32_t(1000)}) { // the second one wraps
+        TEST_ASSERT_EQUAL_UINT32(kHour, now + kHour - nodeDbSaveStamp(now, kHour, true));
+        TEST_ASSERT_EQUAL_UINT32(kHour, now + 60 * 1000 - nodeDbSaveStamp(now, kHour, false));
+    }
+}
 
 // The same contract driven from a real peer: a NodeInfo arriving inside the throttle window must reach
 // nodes.proto once the window passes, not just clear the dirty flag.
@@ -461,7 +493,9 @@ NSR_TEST_ENTRY void setup()
 #if !defined(_WIN32)
     RUN_TEST(test_rebootObserver_failedWrite_isRetried);
     RUN_TEST(test_saveNodeDatabaseIfDirty_failedWrite_isRetried);
+    RUN_TEST(test_saveNodeDatabaseIfDirty_allAttemptsFail_triesAgainAfterAMinute);
 #endif
+    RUN_TEST(test_nodeDbSaveStamp_hourlyInterval_failedSaveWaitsAMinute);
     RUN_TEST(test_updateUser_deferredPeer_isPersistedAfterThrottle);
     RUN_TEST(test_updateUser_deferredPeer_isPersistedOnReboot);
     RUN_TEST(test_updateFrom_rfSlotChanges_arePersisted);
