@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <string>
 
 /// The hosted web clients are always allowed: https://<name>.meshtastic.org on the default port.
 #define WEB_HOSTED_ORIGIN_DOMAIN ".meshtastic.org"
@@ -24,3 +25,17 @@ bool webHostAllowed(const char *host, const char *const *ownNames, size_t ownNam
 /// the configured Webserver Hostname. The host in config.network.web_allowed_origin counts too, so a name the router's
 /// DNS gives the node (http://meshtastic-ab12.lan) works once it is set there.
 bool webHostAllowed(const char *host);
+
+/// Whether a file name from a web request (the path after "/", or an upload's file name) stays inside /static:
+/// not empty and no ".." component. The server prefixes it with "/static/".
+bool webStaticNameAllowed(const char *name);
+
+/// Whether a resolved path is the web root or inside it. A plain prefix match would let in a sibling such as
+/// <root>-old. A trailing '/' on root is allowed.
+bool webPathInsideRoot(const char *root, const char *path);
+
+/// Whether a delete request may remove this file: "static/<name>", as the file listing gives it.
+bool webStaticDeleteAllowed(const char *name);
+
+/// The text with & < > " ' replaced by HTML entities, for strings placed in an HTML response.
+std::string htmlEscape(const std::string &text);
