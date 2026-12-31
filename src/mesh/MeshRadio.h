@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FastModem.h"
 #include "MemoryPool.h"
 #include "MeshTypes.h"
 #include "PointerQueue.h"
@@ -213,9 +214,98 @@ static inline uint16_t clampBandwidthCode(uint16_t bwCode)
     return bwCode;
 }
 
+/// FLRC/GFSK presets: a local extension (64..79), not part of meshtastic/protobufs
+static inline bool isFastModemPreset(meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    return preset >= PRESET(FLRC_TURBO) && preset <= PRESET(NFSK_LONG);
+}
+
+static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, FastModemParams &p)
+{
+    p = FastModemParams();
+    if (!HAS_FAST_MODEM)
+        return false;
+    if (!wideLora) {
+        // Sub-GHz (SX126x): GFSK only. GFSK_* fit one 250 kHz channel (EU_868's 869.4-869.65 MHz band), with the
+        // smallest receiver filter that holds Carson's bandwidth (br + 2 * deviation) plus crystal offset.
+        switch (preset) {
+        case PRESET(GFSK_TURBO): // modulation index 0.5: 225 kHz occupied
+            p = {MODULATION_GFSK, 150, 250.0f, 1, 1, -105, 37.5f, 234.3f};
+            break;
+        case PRESET(GFSK_FAST): // index 1 from here down
+            p = {MODULATION_GFSK, 100, 250.0f, 1, 1, -106, 50.0f, 234.3f};
+            break;
+        case PRESET(GFSK_MEDIUM):
+            p = {MODULATION_GFSK, 50, 250.0f, 1, 1, -108, 25.0f, 117.3f};
+            break;
+        case PRESET(GFSK_LONG):
+            p = {MODULATION_GFSK, 25, 250.0f, 1, 1, -111, 12.5f, 58.6f};
+            break;
+        // Narrow GFSK for a 12.5 kHz channel. The parameters suit FM handheld transceiver chips with a built-in FSK modem
+        // (BK4819), which top out near 5 kb/s: 2.5 kHz deviation, a filter with room for a peer at 5 kHz deviation plus
+        // crystal offset, and a 16-byte preamble. bwKHz is NARROW_*'s, so these tune the region's usual slot.
+        // Slot: preamble and sync word on air, plus 20 ms. Gap: how long such a radio takes to listen again after sending.
+        case PRESET(NFSK_TURBO):
+            p = {MODULATION_GFSK, 4.8f, 62.5f, 1, 1, -118, 2.5f, 19.5f, 128, 54, 320};
+            break;
+        case PRESET(NFSK_FAST):
+            p = {MODULATION_GFSK, 2.4f, 62.5f, 1, 1, -120, 2.5f, 19.5f, 128, 87, 320};
+            break;
+        case PRESET(NFSK_MEDIUM):
+            p = {MODULATION_GFSK, 1.2f, 62.5f, 1, 1, -123, 2.5f, 19.5f, 128, 154, 320};
+            break;
+        case PRESET(NFSK_LONG): // close to the SX126x's 0.6 kb/s minimum
+            p = {MODULATION_GFSK, 0.7f, 62.5f, 1, 1, -124, 2.5f, 19.5f, 128, 249, 320};
+            break;
+        default:
+            return false; // FLRC is 2.4 GHz only
+        }
+        return true;
+    }
+    switch (preset) {
+    case PRESET(FLRC_TURBO):
+        p = {MODULATION_FLRC, 1300, 1200.0f, 1, 1, -96};
+        break;
+    case PRESET(FLRC_FAST):
+        p = {MODULATION_FLRC, 1300, 1200.0f, 1, 2, -99};
+        break;
+    case PRESET(FLRC_MEDIUM):
+        p = {MODULATION_FLRC, 650, 600.0f, 1, 2, -104};
+        break;
+    case PRESET(FLRC_LONG):
+        p = {MODULATION_FLRC, 260, 300.0f, 1, 2, -106};
+        break;
+    case PRESET(GFSK_TURBO):
+        p = {MODULATION_GFSK, 2000, 2400.0f, 1, 1, -83};
+        break;
+    // RadioLib fixes the GFSK receiver bandwidth per bit rate: 1000 kb/s -> 2.4 MHz, 500 -> 1.2, 250 -> 0.6
+    case PRESET(GFSK_FAST):
+        p = {MODULATION_GFSK, 1000, 2400.0f, 1, 1, -87};
+        break;
+    case PRESET(GFSK_MEDIUM):
+        p = {MODULATION_GFSK, 500, 1200.0f, 1, 1, -90};
+        break;
+    case PRESET(GFSK_LONG):
+        p = {MODULATION_GFSK, 250, 600.0f, 1, 1, -92};
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
 static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, float &bwKHz, uint8_t &sf,
                                        uint8_t &cr)
 {
+    FastModemParams fast;
+    if (fastModemParams(preset, wideLora, fast)) {
+        // sf/cr are unused by these modems; keep LoRa-valid values for code that still reads them
+        bwKHz = fast.bwKHz;
+        sf = 7;
+        cr = 5;
+        return;
+    }
+
     switch (preset) {
     case PRESET(SHORT_TURBO):
         bwKHz = wideLora ? 1625.0f : 500.0f;

@@ -23,6 +23,10 @@ class STM32WLE5JCInterface : public SX126xInterface
         return chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useRegulatorLDO);
     }
 
+    // GFSK doesn't fit the STM32WL images: unsupported, so the preset falls back to the region default
+    bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA; }
+    int16_t beginChipFsk(bool) override { return RADIOLIB_ERR_UNSUPPORTED; }
+
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     int16_t setOutputPowerFixedPa(int8_t txPower) override { return chip.setOutputPower(txPower, false); }
 #endif
