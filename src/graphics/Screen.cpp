@@ -437,6 +437,42 @@ void Screen::showAlphanumericPicker(const char *message, const char *initialText
     updateUiFrame(ui);
 }
 
+void Screen::showSignedDecimalPicker(const char *message, uint32_t durationMs, int initialValueTenths, int minValueTenths,
+                                     int maxValueTenths, std::function<void(int)> bannerCallback)
+{
+#ifdef USE_EINK
+    EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST); // Skip full refresh for all overlay menus
+#endif
+    if (minValueTenths > maxValueTenths) {
+        int temp = minValueTenths;
+        minValueTenths = maxValueTenths;
+        maxValueTenths = temp;
+    }
+
+    if (initialValueTenths < minValueTenths) {
+        initialValueTenths = minValueTenths;
+    } else if (initialValueTenths > maxValueTenths) {
+        initialValueTenths = maxValueTenths;
+    }
+
+    strncpy(NotificationRenderer::alertBannerMessage, message, 255);
+    NotificationRenderer::alertBannerMessage[255] = '\0'; // Ensure null termination
+    NotificationRenderer::alertBannerUntil = (durationMs == 0) ? 0 : Time::timerEndsAtMillis(durationMs);
+    NotificationRenderer::alertBannerCallback = bannerCallback;
+    NotificationRenderer::pauseBanner = false;
+    NotificationRenderer::curSelected = 0;
+    NotificationRenderer::current_notification_type = notificationTypeEnum::signed_decimal_picker;
+    NotificationRenderer::signedDecimalValueTenths = static_cast<int16_t>(initialValueTenths);
+    NotificationRenderer::signedDecimalMinTenths = static_cast<int16_t>(minValueTenths);
+    NotificationRenderer::signedDecimalMaxTenths = static_cast<int16_t>(maxValueTenths);
+    NotificationRenderer::signedDecimalIsNegative = (initialValueTenths < 0);
+
+    static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
+    ui->setOverlays(overlays, 2);
+    ui->setTargetFPS(60);
+    updateUiFrame(ui);
+}
+
 void Screen::showTextInput(const char *header, const char *initialText, uint32_t durationMs,
                            std::function<void(const std::string &)> textCallback)
 {

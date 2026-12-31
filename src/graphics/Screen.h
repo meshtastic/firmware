@@ -21,6 +21,7 @@ enum notificationTypeEnum {
     node_picker,
     number_picker,
     hex_picker,
+    signed_decimal_picker,
     text_input,
     // BLE pairing PIN banner. Treated specially by the lockdown short-circuit
     // in Screen.cpp: the PIN is ephemeral (regenerated per pair attempt) and
@@ -394,6 +395,8 @@ class Screen : public concurrency::OSThread
     // `initialText` pre-seeds the positions (uppercased & filtered), defaulting to 'A'.
     void showAlphanumericPicker(const char *message, const char *initialText, uint32_t durationMs, uint8_t length,
                                 std::function<void(const std::string &)> bannerCallback);
+    void showSignedDecimalPicker(const char *message, uint32_t durationMs, int initialValueTenths, int minValueTenths,
+                                 int maxValueTenths, std::function<void(int)> bannerCallback);
     void showTextInput(const char *header, const char *initialText, uint32_t durationMs,
                        std::function<void(const std::string &)> textCallback);
 

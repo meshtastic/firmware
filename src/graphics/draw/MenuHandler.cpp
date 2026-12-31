@@ -177,6 +177,33 @@ void launchReplyForMessage(const StoredMessage &message, bool freetext)
     }
 }
 
+constexpr float TEMPERATURE_OFFSET_MIN_C = -20.0f;
+constexpr float TEMPERATURE_OFFSET_MAX_C = 20.0f;
+constexpr float TEMPERATURE_OFFSET_DELTA_F_PER_C = 1.8f;
+
+bool useImperialTemperatureOffsetUnits()
+{
+    return moduleConfig.telemetry.environment_display_fahrenheit;
+}
+
+float clampTemperatureOffsetC(float offsetC)
+{
+    if (!std::isfinite(offsetC))
+        return 0.0f;
+    if (offsetC < TEMPERATURE_OFFSET_MIN_C) {
+        return TEMPERATURE_OFFSET_MIN_C;
+    }
+    if (offsetC > TEMPERATURE_OFFSET_MAX_C) {
+        return TEMPERATURE_OFFSET_MAX_C;
+    }
+    return offsetC;
+}
+
+int toTenthsRounded(float value)
+{
+    return (value >= 0.0f) ? static_cast<int>(value * 10.0f + 0.5f) : static_cast<int>(value * 10.0f - 0.5f);
+}
+
 } // namespace
 
 menuHandler::screenMenus menuHandler::menuQueue = MenuNone;
@@ -1744,13 +1771,41 @@ void menuHandler::radarBearingsMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
+void menuHandler::environmentTemperatureOffsetPicker()
+{
+    static char pickerTitle[40];
+
+    const bool useImperial = useImperialTemperatureOffsetUnits();
+    const char displayUnit = useImperial ? 'F' : 'C';
+    const float currentOffsetC = clampTemperatureOffsetC(moduleConfig.telemetry.environment_temperature_offset_c);
+    const float displayOffset = useImperial ? (currentOffsetC * TEMPERATURE_OFFSET_DELTA_F_PER_C) : currentOffsetC;
+    const float minDisplay =
+        useImperial ? (TEMPERATURE_OFFSET_MIN_C * TEMPERATURE_OFFSET_DELTA_F_PER_C) : TEMPERATURE_OFFSET_MIN_C;
+    const float maxDisplay =
+        useImperial ? (TEMPERATURE_OFFSET_MAX_C * TEMPERATURE_OFFSET_DELTA_F_PER_C) : TEMPERATURE_OFFSET_MAX_C;
+
+    snprintf(pickerTitle, sizeof(pickerTitle),
+             graphics::isCompactPanel(screen->getDisplayDevice()) ? "Offset (%c)" : "Set Temp Offset (%c)", displayUnit);
+    screen->showSignedDecimalPicker(pickerTitle, 60000, toTenthsRounded(displayOffset), toTenthsRounded(minDisplay),
+                                    toTenthsRounded(maxDisplay), [useImperial](int pickedTenths) -> void {
+                                        float selectedOffset = static_cast<float>(pickedTenths) / 10.0f;
+                                        if (useImperial) {
+                                            selectedOffset /= TEMPERATURE_OFFSET_DELTA_F_PER_C;
+                                        }
+
+                                        moduleConfig.telemetry.environment_temperature_offset_c =
+                                            clampTemperatureOffsetC(selectedOffset);
+                                        nodeDB->saveToDisk(SEGMENT_MODULECONFIG);
+                                    });
+}
+
 void menuHandler::environmentTelemetryMenu()
 {
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
-    enum optionsNumbers { Back, Source, enumEnd };
+    enum optionsNumbers { Back, Source, SetTempOffset, enumEnd };
 
-    static const char *optionsArray[] = {"Back", "Source"};
-    static int optionsEnumArray[] = {Back, Source};
+    static const char *optionsArray[] = {"Back", "Source", "Set Temp Offset"};
+    static int optionsEnumArray[] = {Back, Source, SetTempOffset};
 
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Environment";
@@ -1758,7 +1813,10 @@ void menuHandler::environmentTelemetryMenu()
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.optionsCount = enumEnd;
     bannerOptions.bannerCallback = [](int selected) -> void {
-        if (selected == Source) {
+        if (selected == SetTempOffset) {
+            menuQueue = EnvironmentTempOffsetPicker;
+            screen->runNow();
+        } else if (selected == Source) {
             menuQueue = EnvironmentTelemetrySourceMenu;
             screen->runNow();
         }
@@ -3715,6 +3773,9 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case NumberTest:
         numberTest();
+        break;
+    case EnvironmentTempOffsetPicker:
+        environmentTemperatureOffsetPicker();
         break;
     case EnvironmentTelemetryMenu:
         environmentTelemetryMenu();
