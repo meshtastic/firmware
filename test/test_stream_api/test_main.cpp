@@ -15,11 +15,14 @@
 #include "mesh/StreamAPI.h"
 #include "mesh/StreamFrameWriter.h"
 #include "mesh/api/ServerAPI.cpp"
+#include "platform/portduino/PortduinoGlue.h"
 #include <algorithm>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <fstream>
 #include <limits>
 #include <unity.h>
 #include <vector>
@@ -233,10 +236,11 @@ class LogHookStreamAPI : public StreamAPI
     {
         va_list args;
         va_start(args, format);
-        emitLogRecord(meshtastic_LogRecord_Level_INFO, "test", format, args);
+        emitLogRecord(logLevel, "test", format, args);
         va_end(args);
     }
 
+    meshtastic_LogRecord_Level logLevel = meshtastic_LogRecord_Level_INFO;
     bool allowLogEncoding = false;
     unsigned frameWriteCalls = 0;
     bool lastBestEffort = false;
@@ -484,6 +488,108 @@ void test_stream_api_encodes_log_with_invalid_utf8()
     decoded = meshtastic_FromRadio_init_zero;
     TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
     TEST_ASSERT_EQUAL_STRING("caf\xc3\xa9", decoded.log_record.message);
+}
+
+/// StreamAPI::emitLogRecord() must leave the rest of the record alone when a message is longer than its buffer.
+///
+/// Why: vsnprintf() returns the length the whole message would have had. Used as an index to strip the ending newline, it
+/// lands past the message, on the fields behind it. DEBUG is stored as 10, the same byte as a newline.
+/// Regression guarded: without the length check, a DEBUG line of exactly this length arrives with its level cleared.
+/// The second half holds the check's other side: the longest line that fits still loses its newline.
+void test_stream_api_long_log_keeps_its_level()
+{
+    ScopedMeshService scopedService;
+    ScriptedStream stream;
+    LogHookStreamAPI api(&stream);
+    api.allowLogEncoding = true;
+    api.logLevel = meshtastic_LogRecord_Level_DEBUG;
+    static meshtastic_FromRadio decoded; // Too large for the stack
+    const size_t messageSize = sizeof(decoded.log_record.message);
+
+    // The last character of the uncut message would fall on the first byte of the level, which holds DEBUG's 10 on
+    // a little-endian machine, as every target is
+    const std::string longText(offsetof(meshtastic_LogRecord, level) + 1, 'x');
+    api.emitTestLog("%s", longText.c_str());
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_INT(meshtastic_LogRecord_Level_DEBUG, decoded.log_record.level);
+    TEST_ASSERT_EQUAL_UINT(messageSize - 2, strlen(decoded.log_record.message));
+
+    const std::string fits(messageSize - 3, 'y');
+    api.emitTestLog("%s\n", fits.c_str());
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_STRING(fits.c_str(), decoded.log_record.message);
+}
+
+/// Formats through RedirectablePrint::vprintf(), the console's route.
+static std::string printedByConsole(const char *format, ...)
+{
+    RecordingPrint sink;
+    RedirectablePrint printer(&sink);
+    va_list args;
+    va_start(args, format);
+    printer.vprintf(nullptr, format, args); // no level, so no colour codes
+    va_end(args);
+    return std::string(sink.output.begin(), sink.output.end());
+}
+
+/// keepLogOnOneLine() (src/meshUtils.cpp), on the console and the serial API record.
+///
+/// Why: anyone on the mesh can send a text that holds a line break. Logged as it came, the rest of the text is a line of
+/// its own and can be written to look like any log line.
+/// Regression guarded: without the call on a route, that route prints the break. The format's own line breaks must stay,
+/// so replacing every one is wrong too. The Bluetooth and syslog routes make the same call but are not covered here.
+/// The Portduino trace file has a case of its own below.
+void test_log_line_break_in_value_stays_on_one_line()
+{
+    const char *const text = "hi\r\nERROR | forged\n";
+    TEST_ASSERT_EQUAL_STRING("msg=hi##ERROR | forged#\n", printedByConsole("msg=%s\n", text).c_str());
+    TEST_ASSERT_EQUAL_STRING("first\nsecond x\n", printedByConsole("first\nsecond %s\n", "x").c_str());
+    TEST_ASSERT_EQUAL_STRING("own end x\n\n", printedByConsole("own end %s\n\n", "x").c_str());
+    // The console ends a line it cuts with a line break of its own, also when the format has none
+    const std::string tooLong(600, 'x');
+    TEST_ASSERT_EQUAL_STRING((std::string(510, 'x') + "\n").c_str(), printedByConsole("%s", tooLong.c_str()).c_str());
+
+    ScopedMeshService scopedService;
+    ScriptedStream stream;
+    LogHookStreamAPI api(&stream);
+    api.allowLogEncoding = true;
+    static meshtastic_FromRadio decoded; // Too large for the stack
+    api.emitTestLog("msg=%s\n", text);
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_STRING("msg=hi##ERROR | forged#", decoded.log_record.message);
+
+    // Cut right after a line break: the format's own was lost with the rest, so this one is the value's
+    const std::string cut = std::string(sizeof(decoded.log_record.message) - 3, 'x') + "\n";
+    api.emitTestLog("%s\n", (cut + "forged").c_str());
+    decoded = meshtastic_FromRadio_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(api.lastPayload.data(), api.lastPayload.size(), &meshtastic_FromRadio_msg, &decoded));
+    TEST_ASSERT_EQUAL_STRING((cut.substr(0, cut.size() - 1) + "#").c_str(), decoded.log_record.message);
+}
+
+/// RedirectablePrint::log() writes TRACE lines to Portduino's trace file before any other route sees them.
+///
+/// Regression guarded: without its own keepLogOnOneLine() call, a line break in a value starts a new line in the file.
+void test_log_line_break_in_value_stays_on_one_line_in_trace_file()
+{
+    char path[] = "/tmp/meshtastic_trace_XXXXXX";
+    const int fd = mkstemp(path);
+    TEST_ASSERT_TRUE(fd >= 0);
+    close(fd);
+    const std::string oldName = portduino_config.traceFilename;
+    portduino_config.traceFilename = path;
+    traceFile.open(path);
+    console->log(MESHTASTIC_LOG_LEVEL_TRACE, "msg=%s", "hi\nforged");
+    traceFile.close();
+    portduino_config.traceFilename = oldName;
+
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    unlink(path);
+    TEST_ASSERT_EQUAL_STRING("msg=hi#forged", line.c_str());
 }
 
 /// Verify the real SerialConsole emits no unframed bytes in protobuf mode.
@@ -923,6 +1029,9 @@ void setup()
     RUN_TEST(test_stream_api_finishes_pending_before_advancing_phone_api);
     RUN_TEST(test_stream_api_gates_logs_and_marks_them_best_effort);
     RUN_TEST(test_stream_api_encodes_log_with_invalid_utf8);
+    RUN_TEST(test_stream_api_long_log_keeps_its_level);
+    RUN_TEST(test_log_line_break_in_value_stays_on_one_line);
+    RUN_TEST(test_log_line_break_in_value_stays_on_one_line_in_trace_file);
     RUN_TEST(test_server_api_short_write_retains_tail_and_keeps_link);
     RUN_TEST(test_lockdown_admin_gate_ignores_wire_from);
     RUN_TEST(test_lockdown_admin_gate_rejects_undecodable_admin);

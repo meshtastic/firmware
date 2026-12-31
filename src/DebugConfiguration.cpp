@@ -25,6 +25,7 @@ SOFTWARE.*/
 #include "configuration.h"
 
 #include "DebugConfiguration.h"
+#include "meshUtils.h"
 
 #include <memory>
 
@@ -135,6 +136,7 @@ bool Syslog::vlogf(uint16_t pri, const char *appName, const char *fmt, va_list a
     int written = vsnprintf(message.get(), static_cast<size_t>(needed) + 1, fmt, args);
     if (written < 0)
         return false;
+    keepLogOnOneLine(fmt, message.get(), written);
 
     return this->_sendLog(pri, appName, message.get());
 }
