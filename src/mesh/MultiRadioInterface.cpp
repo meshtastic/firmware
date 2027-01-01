@@ -15,6 +15,42 @@ MultiRadioInterface::MultiRadioInterface(std::unique_ptr<RadioInterface> radio0,
             states[i] = State::Failed;
 }
 
+MultiRadioInterface::MultiRadioInterface(std::unique_ptr<RadioInterface> runningRadio0, Radio1Maker makeRadio1)
+    : makeRadio1(makeRadio1)
+{
+    radios[0] = std::move(runningRadio0);
+    states[0] = State::Running;
+}
+
+void MultiRadioInterface::findRadio1()
+{
+    bool tried = false;
+    for (uint8_t attempt = 0; (radios[1] = makeRadio1(attempt)); attempt++) {
+        radios[1]->setRadioIndex(1);
+        place(); // what it may listen on depends on what it is
+        const PathRef home = radioPathService.homePath(1);
+        if (home.valid()) {
+            tried = true;
+            radioPathService.noteReceivePlacedPaths(&home, 1, 1);
+            if (startOrProgram(1)) {
+                makeRadio1 = nullptr;
+                break;
+            }
+            radioPathService.noteReceivePlacedPaths(nullptr, 0, 1);
+        }
+        radios[1].reset();
+    }
+    active = this; // each driver tried took it
+    if (radios[1])
+        return;
+    if (tried) {
+        LOG_ERROR("Radio 1 not found, its paths move to radio 0");
+        states[1] = State::Failed;
+        makeRadio1 = nullptr;
+    }
+    place();
+}
+
 void MultiRadioInterface::dropFailedRadios()
 {
     if (disabled)
@@ -43,7 +79,7 @@ void MultiRadioInterface::place()
             transmitOnly |= (uint8_t)(1u << i);
     RadioCapability capability[MESHTASTIC_MAX_RADIOS];
     for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++)
-        if (states[i] != State::Failed)
+        if (radios[i] && states[i] != State::Failed)
             capability[i] = {radios[i]->wideLora(), radios[i]->supportsSubGhz(), radios[i]->receiveDetectors(), true};
     meshtastic_Config_LoRaConfig_RegionCode pin = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
 #ifdef REGULATORY_LORA_REGIONCODE
@@ -73,6 +109,10 @@ void MultiRadioInterface::programOthers()
     for (uint8_t i = 1; i < MESHTASTIC_MAX_RADIOS; i++) {
         if (states[i] == State::Failed)
             continue;
+        if (!radios[i]) {
+            findRadio1();
+            continue;
+        }
         const PathRef home = radioPathService.homePath(i);
         if (!home.valid()) {
             if (states[i] == State::Running) {
@@ -106,6 +146,12 @@ bool MultiRadioInterface::init()
     states[0] = State::Running;
     programOthers();
     return true;
+}
+
+void MultiRadioInterface::startOthers()
+{
+    place();
+    programOthers();
 }
 
 bool MultiRadioInterface::reconfigure()

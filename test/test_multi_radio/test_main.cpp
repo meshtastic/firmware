@@ -438,6 +438,86 @@ void test_multiRadio_radioThatGaveUpLosesItsPaths(void)
     TEST_ASSERT_FALSE(radioPathService.pathReceives(radioPathService.refFor(1)));
 }
 
+// ---------------------------------------------------------------- a board whose second chip may be of any type
+
+static std::vector<FakeRadio *> made;
+static size_t fittedChip;
+
+// Three drivers, as a board would try them: sub-GHz only, 2.4 GHz only, and both. Only the fitted chip's starts.
+static std::unique_ptr<RadioInterface> makeFakeRadio1(uint8_t attempt)
+{
+    static const bool wide[] = {false, true, true}, sub[] = {true, false, true};
+    if (attempt >= 3)
+        return nullptr;
+    auto *radio = new FakeRadio(wide[attempt], sub[attempt]);
+    radio->failInit = attempt != fittedChip;
+    made.push_back(radio);
+    return std::unique_ptr<RadioInterface>(radio);
+}
+
+struct ProbedNode {
+    FakeRadio *radio0 = new FakeRadio(false, true);
+    MultiRadioInterface radio;
+    explicit ProbedNode(size_t fitted) : radio((fittedChip = fitted, made.clear(), prepared(radio0)), makeFakeRadio1) {}
+    static std::unique_ptr<RadioInterface> prepared(FakeRadio *radio0)
+    {
+        TEST_ASSERT_TRUE(radio0->init());
+        return std::unique_ptr<RadioInterface>(radio0);
+    }
+};
+
+void test_multiRadio_findsTheChipFittedAsRadio1(void)
+{
+    configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    for (size_t fitted : {1, 2}) {
+        ProbedNode node(fitted);
+        node.radio.startOthers();
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, node.radio0->inits, "radio 0 was running already");
+        TEST_ASSERT_NOT_NULL(node.radio.getRadio(1));
+        TEST_ASSERT_EQUAL_PTR(made[fitted], node.radio.getRadio(1));
+        TEST_ASSERT_EQUAL_UINT8(1, node.radio.getRadio(1)->getRadioIndex());
+        TEST_ASSERT_TRUE(made[fitted]->appliedRef() == radioPathService.refFor(1));
+        TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(1)));
+        TEST_ASSERT_EQUAL_PTR_MESSAGE(&node.radio, RadioInterface::active, "pin checks must ask about both radios");
+    }
+}
+
+// No chip fitted, or none that answers.
+void test_multiRadio_radio1NothingAnswersLeavesRadio0Visiting(void)
+{
+    configureNode(EU868, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    ProbedNode node(99);
+    node.radio.startOthers();
+    TEST_ASSERT_NULL(node.radio.getRadio(1));
+    const PathRef side = radioPathService.refFor(1);
+    TEST_ASSERT_EQUAL_UINT8(0, radioPathService.radioForPath(side));
+    TEST_ASSERT_FALSE(radioPathService.pathReceives(side));
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(side, 0x18)));
+    TEST_ASSERT_EQUAL_UINT32(1, node.radio0->sent.size());
+    const size_t before = made.size();
+    TEST_ASSERT_TRUE(node.radio.reconfigure());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before, made.size(), "looked for once, not on every settings change");
+}
+
+// Nothing can be started without a path, so the search waits for one.
+void test_multiRadio_radio1IsLookedForWhenAPathAppears(void)
+{
+    configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    moduleConfig.mesh_beacon.broadcast_targets_count = 0;
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    ProbedNode node(1);
+    node.radio.startOthers();
+    TEST_ASSERT_NULL(node.radio.getRadio(1));
+
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    node.radio.dropPathWork();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    TEST_ASSERT_TRUE(node.radio.reconfigure());
+    node.radio.resumePathWork();
+    TEST_ASSERT_NOT_NULL(node.radio.getRadio(1));
+    TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(1)));
+}
+
 // A settings change may be the first to notice. Standby on a chip that is asleep or dead can assert.
 void test_multiRadio_settingsChangeLeavesAFailedRadio1Alone(void)
 {
@@ -695,6 +775,20 @@ void test_airShare_sameBandPeerIsDeafOnlyWhileWeTransmit(void)
     TEST_ASSERT_TRUE_MESSAGE(air.b.listening(), "the peer must listen again when we are done");
 }
 
+// Radio 1 is built after radio 0 has started. Taking its instance pointer would send radio 0's interrupts to the new one.
+void test_radioLib_buildingRadio1LeavesRadio0ItsInterrupts(void)
+{
+    FakeChip chip0, chip1;
+    AirRadio radio0(&chip0);
+    RadioLibInterface::buildingRadio1 = true;
+    AirRadio radio1(&chip1);
+    RadioLibInterface::buildingRadio1 = false;
+    TEST_ASSERT_EQUAL_PTR(&radio0, RadioLibInterface::getInstance(0));
+    radio1.setRadioIndex(1);
+    TEST_ASSERT_EQUAL_PTR(&radio0, RadioLibInterface::getInstance(0));
+    TEST_ASSERT_EQUAL_PTR(&radio1, RadioLibInterface::getInstance(1));
+}
+
 void test_airShare_waitsForAFrameThePeerIsReceiving(void)
 {
     Air air(leadPath(), mediumPath());
@@ -901,6 +995,9 @@ void setup()
     RUN_TEST(test_multiRadio_worksWithoutARadio1);
     RUN_TEST(test_multiRadio_radio1FailingLaterIsDisabled);
     RUN_TEST(test_multiRadio_radioThatGaveUpLosesItsPaths);
+    RUN_TEST(test_multiRadio_findsTheChipFittedAsRadio1);
+    RUN_TEST(test_multiRadio_radio1NothingAnswersLeavesRadio0Visiting);
+    RUN_TEST(test_multiRadio_radio1IsLookedForWhenAPathAppears);
     RUN_TEST(test_multiRadio_settingsChangeLeavesAFailedRadio1Alone);
     RUN_TEST(test_multiRadio_radio0FailureFailsTheWhole);
     RUN_TEST(test_multiRadio_radio1FollowsTheSettings);
@@ -909,6 +1006,7 @@ void setup()
     RUN_TEST(test_pathService_receiveMapsAreKeptPerRadio);
     RUN_TEST(test_pathService_receptionNamesItsRadio);
     RUN_TEST(test_airShare_sameBandPeerIsDeafOnlyWhileWeTransmit);
+    RUN_TEST(test_radioLib_buildingRadio1LeavesRadio0ItsInterrupts);
     RUN_TEST(test_airShare_waitsForAFrameThePeerIsReceiving);
     RUN_TEST(test_airShare_waitsForAFrameThePeerHasNotReadOut);
     RUN_TEST(test_airShare_peerThatNeverStopsReceivingIsNotWaitedForForever);

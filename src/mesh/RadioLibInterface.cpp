@@ -63,7 +63,11 @@ RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE c
                                      RADIOLIB_PIN_TYPE busy, PhysicalLayer *_iface)
     : NotifiedWorkerThread("RadioIf"), csPin(cs), module(hal, cs, irq, rst, busy), iface(_iface)
 {
+#if MESHTASTIC_MAX_RADIOS > 1
+    (buildingRadio1 ? secondInstance : instance) = this;
+#else
     instance = this;
+#endif
 
 #if RADIO_SPI_BULK && !ARCH_PORTDUINO
     LOG_INFO("RADIO_SPI_BULK: one SPI transfer per radio command");
@@ -152,6 +156,7 @@ void INTERRUPT_ATTR RadioLibInterface::isrTxLevel1()
 }
 
 RadioLibInterface *RadioLibInterface::secondInstance;
+bool RadioLibInterface::buildingRadio1;
 
 void RadioLibInterface::setRadioIndex(uint8_t index)
 {

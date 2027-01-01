@@ -8,6 +8,7 @@
 #include "LR2021Interface.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
+#include "MultiRadioInterface.h"
 #include "NodeDB.h"
 #include "RF95Interface.h"
 #include "RadioPath.h"
@@ -498,6 +499,86 @@ bool applyFreshSidebandChannelsAfterDetection()
     return true;
 }
 
+#if MESHTASTIC_MAX_RADIOS > 1 && defined(LORA1_CS)
+/// Radio 1's drivers, in the order initLoRa() tries them on radio 0. The region doesn't matter here: a path decides.
+static std::unique_ptr<RadioInterface> makeRadio1(uint8_t attempt)
+{
+    RadioLibInterface *const radio0 = RadioLibInterface::instance;
+    LockingArduinoHal *const hal = static_cast<LockingArduinoHal *>(RadioLibHAL);
+    if (!radio0 || !hal)
+        return nullptr;
+    // The last driver may have left these as outputs, and the next module may drive them itself
+    for (uint32_t pin : {(uint32_t)LORA1_RXEN, (uint32_t)LORA1_TXEN})
+        if (pin != RADIOLIB_NC)
+            pinMode(pin, INPUT);
+
+    std::unique_ptr<RadioLibInterface> radio;
+    const char *name = "";
+    uint8_t n = 0;
+    RadioLibInterface::buildingRadio1 = true;
+#if defined(USE_SX1262) && RADIOLIB_EXCLUDE_SX126X != 1
+#ifdef SX126X_DIO3_TCXO_VOLTAGE
+    if (attempt == n++) {
+        auto sx = std::unique_ptr<SX1262Interface>(new SX1262Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        sx->setTCXOVoltage(SX126X_DIO3_TCXO_VOLTAGE);
+        radio = std::move(sx);
+        name = "SX1262 with TCXO";
+    }
+#endif
+    if (attempt == n++) {
+        radio.reset(new SX1262Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "SX1262";
+    }
+#endif
+#if defined(USE_SX1268) && RADIOLIB_EXCLUDE_SX126X != 1
+#ifdef SX126X_DIO3_TCXO_VOLTAGE
+    if (attempt == n++) {
+        auto sx = std::unique_ptr<SX1268Interface>(new SX1268Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        sx->setTCXOVoltage(SX126X_DIO3_TCXO_VOLTAGE);
+        radio = std::move(sx);
+        name = "SX1268 with TCXO";
+    }
+#endif
+    if (attempt == n++) {
+        radio.reset(new SX1268Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "SX1268";
+    }
+#endif
+#if defined(USE_LLCC68) && RADIOLIB_EXCLUDE_SX126X != 1
+    if (attempt == n++) {
+        radio.reset(new LLCC68Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "LLCC68";
+    }
+#endif
+#if defined(USE_LR1121) && RADIOLIB_EXCLUDE_LR11X0 != 1
+    if (attempt == n++) {
+        radio.reset(new LR1121Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "LR1121";
+    }
+#endif
+#if defined(USE_LR2021) && RADIOLIB_EXCLUDE_LR2021 != 1
+    if (attempt == n++) {
+        radio.reset(new LR2021Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "LR2021";
+    }
+#endif
+#if defined(USE_SX1280) && RADIOLIB_EXCLUDE_SX128X != 1
+    if (attempt == n++) {
+        radio.reset(new SX1280Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "SX1280";
+    }
+#endif
+    RadioLibInterface::buildingRadio1 = false;
+    if (!radio)
+        return nullptr;
+    LOG_INFO("Radio 1: try %s", name);
+    // They only take turns while both are on one band. Cleared again if this driver is dropped.
+    radio->setTransmitPeer(radio0, false);
+    radio0->setTransmitPeer(radio.get(), false);
+    return radio;
+}
+#endif
+
 std::unique_ptr<RadioInterface> initLoRa()
 {
     std::unique_ptr<RadioInterface> rIf = nullptr;
@@ -839,6 +920,13 @@ std::unique_ptr<RadioInterface> initLoRa()
     }
     if (freshSidebands && correctionOk && nodeDB)
         nodeDB->saveToDisk(SEGMENT_CHANNELS);
+#endif
+#if MESHTASTIC_MAX_RADIOS > 1 && defined(LORA1_CS)
+    if (rIf && !rIf->isDisabled()) {
+        auto both = std::unique_ptr<MultiRadioInterface>(new MultiRadioInterface(std::move(rIf), makeRadio1));
+        both->startOthers();
+        return both;
+    }
 #endif
     return rIf;
 }

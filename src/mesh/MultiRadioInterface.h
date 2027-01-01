@@ -28,6 +28,13 @@ class MultiRadioInterface final : public RadioInterface
     /// Radio 1 may be null. One that isn't a RadioLibInterface must implement abandonWork(), or its queue outlives a failure.
     MultiRadioInterface(std::unique_ptr<RadioInterface> radio0, std::unique_ptr<RadioInterface> radio1);
 
+    /// Builds the driver to try next on radio 1's pins, not initialised, or null when there are no more.
+    using Radio1Maker = std::unique_ptr<RadioInterface> (*)(uint8_t attempt);
+    /// For a board whose second chip may be of any type. Radio 0 is already running. Follow with startOthers().
+    MultiRadioInterface(std::unique_ptr<RadioInterface> runningRadio0, Radio1Maker makeRadio1);
+    /// Place the paths and start radio 1, if a path needs it. Radio 0 must be running.
+    void startOthers();
+
     RadioInterface *getRadio(uint8_t index) const { return index < MESHTASTIC_MAX_RADIOS ? radios[index].get() : nullptr; }
 
     bool init() override;
@@ -74,9 +81,12 @@ class MultiRadioInterface final : public RadioInterface
     std::unique_ptr<RadioInterface> radios[MESHTASTIC_MAX_RADIOS];
     State states[MESHTASTIC_MAX_RADIOS] = {};
     bool pathWorkPaused = false;
+    Radio1Maker makeRadio1 = nullptr; // set while radio 1's chip is unknown
 
     void place();
     bool startOrProgram(uint8_t index);
+    /// Try each driver on radio 1's pins. Only those with a path they can listen on are started, as a radio needs one to start.
+    void findRadio1();
     /// Put every radio but radio 0 on its home path, placing the paths again each time one fails.
     void programOthers();
     /// Notice a radio that disabled itself, as the path service does to one that can't get back to its home path.

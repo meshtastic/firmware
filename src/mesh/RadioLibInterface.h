@@ -24,6 +24,14 @@
 #define MESHTASTIC_RX_READOUT_TASK
 #endif
 
+// RF switch pins of a board's second radio, for the modules that need them
+#ifndef LORA1_RXEN
+#define LORA1_RXEN RADIOLIB_NC
+#endif
+#ifndef LORA1_TXEN
+#define LORA1_TXEN RADIOLIB_NC
+#endif
+
 // In addition to the default Rx flags, we need the PREAMBLE_DETECTED flag to detect whether we are actively receiving
 #define MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS (RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1 << RADIOLIB_IRQ_PREAMBLE_DETECTED))
 
@@ -171,6 +179,19 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     // RadioLib has no CS getter, and keeps the RF switch pins private, so usesPin() reads these copies
     RADIOLIB_PIN_TYPE csPin, rfSwitchRxPin = RADIOLIB_NC, rfSwitchTxPin = RADIOLIB_NC;
 
+    /** Radio 1's RF switch pin where the variant gives it one, else the pin the driver was built with */
+    RADIOLIB_PIN_TYPE rxenPin(RADIOLIB_PIN_TYPE radio0Pin) const { return ownPin(radio0Pin, LORA1_RXEN); }
+    RADIOLIB_PIN_TYPE txenPin(RADIOLIB_PIN_TYPE radio0Pin) const { return ownPin(radio0Pin, LORA1_TXEN); }
+    RADIOLIB_PIN_TYPE ownPin(RADIOLIB_PIN_TYPE radio0Pin, RADIOLIB_PIN_TYPE radio1Pin) const
+    {
+#if MESHTASTIC_MAX_RADIOS > 1
+        if (radioIndex == 1)
+            return radio1Pin;
+#endif
+        (void)radio1Pin;
+        return radio0Pin;
+    }
+
     void noteRfSwitchPins(RADIOLIB_PIN_TYPE rx, RADIOLIB_PIN_TYPE tx)
     {
         rfSwitchRxPin = rx;
@@ -245,6 +266,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 #if MESHTASTIC_MAX_RADIOS > 1
     /** The constructor claims index 0, so build every radio and give each its index before the first init() arms one */
     void setRadioIndex(uint8_t index) override;
+    /** Set while radio 1 is built with radio 0 already running, whose interrupts would otherwise reach the new one */
+    static bool buildingRadio1;
     /** Never transmit while the peer receives, or the reverse, when both are on one band or share a PA */
     void setTransmitPeer(RadioLibInterface *peer, bool sharedPa);
 #endif

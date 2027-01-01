@@ -224,9 +224,9 @@ bool SX126xInterface::reinitChip()
     LOG_DEBUG_RADIO("SX126X_TXEN not defined, default RADIOLIB_NC");
 #endif
     if (res == RADIOLIB_ERR_NONE) {
-        LOG_DEBUG_RADIO("Use MCU pin %i as RXEN, pin %i as TXEN for RF switching", SX126X_RXEN, SX126X_TXEN);
-        lora.setRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
-        noteRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
+        LOG_DEBUG_RADIO("Use MCU pin %i as RXEN, pin %i as TXEN for RF switching", rxenPin(SX126X_RXEN), txenPin(SX126X_TXEN));
+        lora.setRfSwitchPins(rxenPin(SX126X_RXEN), txenPin(SX126X_TXEN));
+        noteRfSwitchPins(rxenPin(SX126X_RXEN), txenPin(SX126X_TXEN));
     }
 #endif
     if (getResolvedPath().rxGain) {

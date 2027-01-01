@@ -56,12 +56,12 @@ template <typename T> bool SX128xInterface<T>::init()
     }
 #else
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // set not rx or tx mode
-    pinMode(SX128X_RXEN, OUTPUT);
-    digitalWrite(SX128X_RXEN, LOW); // Set low before becoming an output
+    pinMode(rxenPin(SX128X_RXEN), OUTPUT);
+    digitalWrite(rxenPin(SX128X_RXEN), LOW); // Set low before becoming an output
 #endif
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    pinMode(SX128X_TXEN, OUTPUT);
-    digitalWrite(SX128X_TXEN, LOW);
+    pinMode(txenPin(SX128X_TXEN), OUTPUT);
+    digitalWrite(txenPin(SX128X_TXEN), LOW);
 #endif
 #endif
 
@@ -111,8 +111,8 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC) && defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
     if (res == RADIOLIB_ERR_NONE) {
-        lora.setRfSwitchPins(SX128X_RXEN, SX128X_TXEN);
-        noteRfSwitchPins(SX128X_RXEN, SX128X_TXEN);
+        lora.setRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
+        noteRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
     }
 #elif ARCH_PORTDUINO
     if (res == RADIOLIB_ERR_NONE && portduino_config.lora_rxen_pin.pin != RADIOLIB_NC &&
@@ -276,10 +276,10 @@ template <typename T> int16_t SX128xInterface<T>::trySetStandby()
     }
 #else
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn off RX and TX power
-    digitalWrite(SX128X_RXEN, LOW);
+    digitalWrite(rxenPin(SX128X_RXEN), LOW);
 #endif
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_TXEN, LOW);
+    digitalWrite(txenPin(SX128X_TXEN), LOW);
 #endif
 #endif
     isReceiving = false; // If we were receiving, not any more
@@ -322,10 +322,10 @@ template <typename T> void SX128xInterface<T>::configHardwareForSend()
 
 #else
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn on TX power / off RX power
-    digitalWrite(SX128X_TXEN, HIGH);
+    digitalWrite(txenPin(SX128X_TXEN), HIGH);
 #endif
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_RXEN, LOW);
+    digitalWrite(rxenPin(SX128X_RXEN), LOW);
 #endif
 #endif
 
@@ -353,10 +353,10 @@ template <typename T> void SX128xInterface<T>::startReceive()
 
 #else
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn on RX power / off TX power
-    digitalWrite(SX128X_RXEN, HIGH);
+    digitalWrite(rxenPin(SX128X_RXEN), HIGH);
 #endif
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_TXEN, LOW);
+    digitalWrite(txenPin(SX128X_TXEN), LOW);
 #endif
 #endif
 
