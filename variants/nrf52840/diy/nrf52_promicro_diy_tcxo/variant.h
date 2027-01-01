@@ -204,8 +204,9 @@ https://github.com/brad112358/easy_E22
 #define RF95_TXEN RADIOLIB_NC // Assuming that DIO2 is connected to TXEN pin. If not, TXEN must be connected.
 
 #ifdef PROMICRO_DUAL_RADIO
-#if defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS) || defined(USE_EINK) || defined(PROMICRO_SX126X_TXEN)
-#error "PROMICRO_DUAL_RADIO uses the e-ink panel's pins, and P1.06"
+#if defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS) || defined(USE_EINK) || defined(PROMICRO_SX126X_TXEN) || defined(EASYPROMICRO) || \
+    (defined(MESHTASTIC_USE_EINK_UI) && MESHTASTIC_USE_EINK_UI)
+#error "PROMICRO_DUAL_RADIO uses the e-ink panel's pins, P1.06, and pins EASYPROMICRO moves"
 #endif
 #define LORA1_CS (0 + 6)     // P0.06
 #define LORA1_IRQ (0 + 8)    // P0.08
