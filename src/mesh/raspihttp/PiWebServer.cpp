@@ -583,6 +583,7 @@ PiWebServerThread::PiWebServerThread()
         u_map_put(&configWeb.mime_types, ".woff", "font/woff");
         u_map_put(&configWeb.mime_types, ".ico", "image/x-icon");
         u_map_put(&configWeb.mime_types, ".svg", "image/svg+xml");
+        u_map_put(&configWeb.mime_types, ".wasm", "application/wasm");
 
         // Resolved once, so a root that is a symlink still contains the realpath() of each file it serves.
         char *resolvedRoot = realpath(portduino_config.webserver_root_path.c_str(), NULL);
