@@ -345,7 +345,9 @@ void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_option
     NotificationRenderer::alertBannerCallback = banner_overlay_options.bannerCallback;
     NotificationRenderer::curSelected = banner_overlay_options.InitialSelected;
     NotificationRenderer::pauseBanner = false;
+    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = banner_overlay_options.notificationType;
+    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
@@ -366,7 +368,9 @@ void Screen::showNodePicker(const char *message, uint32_t durationMs, std::funct
     NotificationRenderer::alertBannerCallback = bannerCallback;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::curSelected = 0;
+    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = notificationTypeEnum::node_picker;
+    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
 
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
@@ -388,10 +392,12 @@ void Screen::showNumberPicker(const char *message, uint32_t durationMs, uint8_t 
     NotificationRenderer::alertBannerCallback = bannerCallback;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::curSelected = 0;
+    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     if (useBase16)
         NotificationRenderer::current_notification_type = notificationTypeEnum::hex_picker;
     else
         NotificationRenderer::current_notification_type = notificationTypeEnum::number_picker;
+    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
     NotificationRenderer::numDigits = digits;
     NotificationRenderer::currentNumber = 0;
 
@@ -417,7 +423,9 @@ void Screen::showAlphanumericPicker(const char *message, const char *initialText
     NotificationRenderer::textInputCallback = bannerCallback;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::curSelected = 0;
+    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = notificationTypeEnum::alphanumeric_picker;
+    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
     NotificationRenderer::numDigits = length;
 
     // Seed each position from initialText (uppercased & filtered to A-Z/0-9), defaulting to 'A'.
@@ -455,7 +463,9 @@ void Screen::showTextInput(const char *header, const char *initialText, uint32_t
     NotificationRenderer::alertBannerMessage[255] = '\0';
     NotificationRenderer::alertBannerUntil = (durationMs == 0) ? 0 : Time::timerEndsAtMillis(durationMs);
     NotificationRenderer::pauseBanner = false;
+    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = notificationTypeEnum::text_input;
+    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
 
     // Set the overlay using the same pattern as other notification types
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
@@ -505,6 +515,13 @@ void Screen::showContactQR(uint32_t targetNodeNum)
         return;
     }
 
+    const ContactQR::Layout layout = ContactQR::computeLayout(
+        dispdev ? dispdev->getWidth() : 0, dispdev ? dispdev->getHeight() : 0, static_cast<int16_t>(qrSize), FONT_HEIGHT_SMALL);
+    if (!layout.fits) {
+        showSimpleBanner("Contact QR unavailable", 3000);
+        return;
+    }
+
 #ifdef USE_EINK
     EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST);
 #endif
@@ -537,6 +554,7 @@ void Screen::showContactQR(uint32_t targetNodeNum)
     ui->setTargetFPS(60);
     updateUiFrame(ui);
     powerFSM.trigger(EVENT_INPUT);
+    runNow();
 #endif
 }
 
@@ -544,6 +562,26 @@ static inline bool isModalOverlayActive()
 {
     const notificationTypeEnum nt = NotificationRenderer::current_notification_type;
     return nt == notificationTypeEnum::text_input || nt == notificationTypeEnum::contact_qr;
+}
+
+void Screen::flushDeferredFrameRebuild()
+{
+    if (pendingFrameRebuild && !isModalOverlayActive()) {
+        const FrameFocus focus = pendingFrameFocus;
+        pendingFrameRebuild = false;
+        pendingFrameFocus = FOCUS_PRESERVE;
+        setFrames(focus);
+    }
+}
+
+void Screen::onOverlayTypeChanged(notificationTypeEnum previousType, notificationTypeEnum nextType)
+{
+    if (previousType == notificationTypeEnum::contact_qr && nextType != notificationTypeEnum::contact_qr) {
+        NotificationRenderer::clearContactQR();
+    }
+    if (!isModalOverlayActive()) {
+        flushDeferredFrameRebuild();
+    }
 }
 
 static void drawModuleFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
@@ -1348,15 +1386,13 @@ int32_t Screen::runOnce()
             if (hasModalModule())
                 break; // only the owning module may take the screen back off its own frame
             // Return from one-off alert mode back to regular frames.
-            if (!showingNormalScreen && !isModalOverlayActive()) {
+            if (!showingNormalScreen) {
                 setFrames();
             }
             break;
         case Cmd::STOP_BOOT_SCREEN:
             EINK_ADD_FRAMEFLAG(dispdev, COSMETIC); // E-Ink: Explicitly use full-refresh for next frame
-            if (!isModalOverlayActive()) {
-                setFrames();
-            }
+            setFrames();
             break;
         case Cmd::NOOP:
             break;
@@ -1406,12 +1442,22 @@ int32_t Screen::runOnce()
         forceDisplay();
     }
 
-    static uint32_t lastContactQrKeepAwakeMs = 0;
+    uint32_t nextDelayMs = 1000 / targetFramerate;
+#if HAS_CONTACT_QR
     if (NotificationRenderer::current_notification_type == notificationTypeEnum::contact_qr &&
-        NotificationRenderer::isOverlayBannerShowing() && Throttle::hasElapsed(lastContactQrKeepAwakeMs, 2000)) {
-        lastContactQrKeepAwakeMs = Time::getMillis();
-        powerFSM.trigger(EVENT_INPUT);
+        NotificationRenderer::isOverlayBannerShowing()) {
+        const uint32_t screenOnMs = Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs);
+        const uint32_t keepAwakeIntervalMs = std::min<uint32_t>(2000, std::max<uint32_t>(200, screenOnMs / 3));
+        static uint32_t lastContactQrKeepAwakeMs = 0;
+        if (Throttle::hasElapsed(lastContactQrKeepAwakeMs, keepAwakeIntervalMs)) {
+            lastContactQrKeepAwakeMs = Time::getMillis();
+            powerFSM.trigger(EVENT_INPUT);
+        }
+        if (keepAwakeIntervalMs < nextDelayMs) {
+            nextDelayMs = keepAwakeIntervalMs;
+        }
     }
+#endif
 
     // While showing the bootscreen or Bluetooth pair screen all of our
     // standard screen switching is stopped.
@@ -1440,7 +1486,7 @@ int32_t Screen::runOnce()
     // soon, otherwise just 1 fps (to save CPU) We also ask to be called twice
     // as fast as we really need so that any rounding errors still result with
     // the correct framerate
-    return (1000 / targetFramerate);
+    return nextDelayMs;
 }
 
 /* show a message that the SSL cert is being built
@@ -1530,10 +1576,16 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
 
 void Screen::setFrames(FrameFocus focus)
 {
-    // Block setFrames calls when a modal overlay is active to prevent interference
+    // Defer setFrames calls while a modal overlay is active so changes replay on dismissal.
     if (isModalOverlayActive()) {
+        if (!pendingFrameRebuild || focus != FOCUS_PRESERVE) {
+            pendingFrameFocus = focus;
+        }
+        pendingFrameRebuild = true;
         return;
     }
+    pendingFrameRebuild = false;
+    pendingFrameFocus = FOCUS_PRESERVE;
 
     const FramesetInfo previousFramesetInfo = framesetInfo;
     uint8_t originalPosition = ui->getUiState()->currentFrame;
@@ -2275,8 +2327,15 @@ int Screen::handleStatusUpdate(const meshtastic::Status *arg)
 // Triggered by MeshModules
 int Screen::handleUIFrameEvent(const UIFrameEvent *event)
 {
-    // Block UI frame events when a modal overlay is active
+    // Defer frame rebuilds while a modal overlay is active; drop other UI frame events.
     if (isModalOverlayActive()) {
+        if (showingNormalScreen) {
+            if (event->action == UIFrameEvent::Action::REGENERATE_FRAMESET) {
+                setFrames(FOCUS_MODULE);
+            } else if (event->action == UIFrameEvent::Action::REGENERATE_FRAMESET_BACKGROUND) {
+                setFrames(FOCUS_PRESERVE);
+            }
+        }
         return 0;
     }
 

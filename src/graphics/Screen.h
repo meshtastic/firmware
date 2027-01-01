@@ -295,6 +295,7 @@ class Screen : public concurrency::OSThread
     OLEDDISPLAY_GEOMETRY geometry;
 
     bool isOverlayBannerShowing();
+    void flushDeferredFrameRebuild();
 
     // Thread-safe snapshot of whether the text-message frame is currently shown.
     bool isTextMessageFrameShown() const;
@@ -916,6 +917,10 @@ class Screen : public concurrency::OSThread
     // True if any module frame -- or the games frame, which is not a moduleFrame -- is currently
     // holding the D-pad. Shared by the input router and isInteractionBusy().
     bool anyModuleInterceptingInput();
+    void onOverlayTypeChanged(notificationTypeEnum previousType, notificationTypeEnum nextType);
+
+    bool pendingFrameRebuild = false;
+    FrameFocus pendingFrameFocus = FOCUS_PRESERVE;
 
     OLEDDisplayUi *ui;
 };

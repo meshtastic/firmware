@@ -19,8 +19,9 @@
 //     App/Universal Links while keeping long names up to 22 bytes in QR V6
 //     (41x41), 23-24 bytes in V7 (45x45), and 39-byte legacy names in V8
 //     (49x49).
-//   - computeLayout() keeps >= 4 px quiet zone on 128x64 and scales up on
-//   larger displays while rejecting 64x32.
+//   - computeLayout() enforces a full 4-module quiet zone on all sides,
+//   scales up on larger displays, and rejects symbols that cannot fit on
+//   compact displays (such as V6+ on 64x48 or any contact QR on 64x32).
 //
 // Regressions guarded:
 //   - Missing user.id or public_key breaking iOS/Android contact import.
@@ -312,11 +313,26 @@ void test_layout_across_display_geometries()
         TEST_ASSERT_EQUAL_INT(static_cast<int>(TextLayout::Side), static_cast<int>(l.textMode));
     }
 
-    // 64x48 compact panel: fits without text.
+    // 64x48 compact panel: fits V5 (37 + 8 = 45) without text, rejects V6-V8.
     {
-        const Layout l = computeLayout(64, 48, 41, fontH);
+        const Layout l = computeLayout(64, 48, 37, fontH);
         TEST_ASSERT_TRUE(l.fits);
         TEST_ASSERT_EQUAL_UINT8(1, l.scale);
+        TEST_ASSERT_EQUAL_UINT8(4, l.quietZone);
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(TextLayout::None), static_cast<int>(l.textMode));
+        TEST_ASSERT_LESS_OR_EQUAL_INT16(48, l.boxSize);
+    }
+    for (int16_t qrModules : {41, 45, 49}) {
+        const Layout l = computeLayout(64, 48, qrModules, fontH);
+        TEST_ASSERT_FALSE(l.fits);
+    }
+
+    // 64x49 panel: exact fit for V6 (41 + 8 = 49) with full 4-module quiet zone.
+    {
+        const Layout l = computeLayout(64, 49, 41, fontH);
+        TEST_ASSERT_TRUE(l.fits);
+        TEST_ASSERT_EQUAL_UINT8(1, l.scale);
+        TEST_ASSERT_EQUAL_UINT8(4, l.quietZone);
         TEST_ASSERT_EQUAL_INT(static_cast<int>(TextLayout::None), static_cast<int>(l.textMode));
     }
 

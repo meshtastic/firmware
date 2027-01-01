@@ -198,14 +198,14 @@ bool encodeContactQr(uint32_t nodeNum, const meshtastic_User &user, uint8_t *qrM
 Layout computeLayout(int16_t screenW, int16_t screenH, int16_t qrModules, int16_t smallFontHeight)
 {
     Layout layout;
-    if (qrModules <= 0 || screenW < qrModules || screenH < qrModules) {
+    const int16_t minModuleWithQuiet = static_cast<int16_t>(qrModules + 8);
+    if (qrModules <= 0 || screenW < minModuleWithQuiet || screenH < minModuleWithQuiet) {
         return layout;
     }
 
     const bool preferSide = (screenW >= screenH + 48);
     const int16_t minTextW = std::max<int16_t>(64, static_cast<int16_t>(smallFontHeight * 5));
     const int16_t minTextH = static_cast<int16_t>(smallFontHeight + 2);
-    const int16_t minModuleWithQuiet = static_cast<int16_t>(qrModules + 8);
 
     int16_t scale = 0;
     TextLayout mode = TextLayout::None;
@@ -227,20 +227,17 @@ Layout computeLayout(int16_t screenW, int16_t screenH, int16_t qrModules, int16_
         }
     }
 
-    int16_t quietZone = 0;
-    if (scale == 0) {
-        scale = 1;
-        quietZone = static_cast<int16_t>((std::min<int16_t>(screenW, screenH) - qrModules) / 2);
-        mode = TextLayout::None;
-    } else {
-        quietZone = std::max<int16_t>(4, static_cast<int16_t>(4 * scale));
-        if (scale == 1 && mode == TextLayout::Side) {
-            for (int16_t q = 6; q > quietZone; q--) {
-                const int16_t candidate = static_cast<int16_t>(qrModules + 2 * q);
-                if (candidate <= screenH && (screenW - candidate - 4) >= 64) {
-                    quietZone = q;
-                    break;
-                }
+    if (scale < 1) {
+        return layout;
+    }
+
+    int16_t quietZone = static_cast<int16_t>(4 * scale);
+    if (scale == 1 && mode == TextLayout::Side) {
+        for (int16_t q = 6; q > quietZone; q--) {
+            const int16_t candidate = static_cast<int16_t>(qrModules + 2 * q);
+            if (candidate <= screenH && (screenW - candidate - 4) >= 64) {
+                quietZone = q;
+                break;
             }
         }
     }

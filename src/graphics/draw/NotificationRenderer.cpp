@@ -211,6 +211,17 @@ void NotificationRenderer::drawSSLScreen(OLEDDisplay *display, OLEDDisplayUiStat
     }
 }
 
+void NotificationRenderer::clearContactQR()
+{
+#if HAS_CONTACT_QR
+    contactQrModules.reset();
+    contactQrSize = 0;
+    contactQrShortName[0] = '\0';
+    contactQrLongName[0] = '\0';
+    contactQrNodeId[0] = '\0';
+#endif
+}
+
 void NotificationRenderer::resetBanner()
 {
     notificationTypeEnum previousType = current_notification_type;
@@ -228,13 +239,7 @@ void NotificationRenderer::resetBanner()
     pauseBanner = false;
     numDigits = 0;
     currentNumber = 0;
-#if HAS_CONTACT_QR
-    contactQrModules.reset();
-    contactQrSize = 0;
-    contactQrShortName[0] = '\0';
-    contactQrLongName[0] = '\0';
-    contactQrNodeId[0] = '\0';
-#endif
+    clearContactQR();
 
     nodeDB->pause_sort(false);
 
@@ -243,6 +248,8 @@ void NotificationRenderer::resetBanner()
     if (previousType == notificationTypeEnum::text_input && screen) {
         OnScreenKeyboardModule::instance().stop(false);
         screen->setFrames(graphics::Screen::FOCUS_PRESERVE);
+    } else if (previousType == notificationTypeEnum::contact_qr && screen) {
+        screen->flushDeferredFrameRebuild();
     }
 }
 

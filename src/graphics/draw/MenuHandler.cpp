@@ -1565,6 +1565,8 @@ void menuHandler::favoriteBaseMenu()
         optionsEnumArray[options++] = TraceRoute;
     }
 #if HAS_CONTACT_QR
+    static uint32_t contactQrTargetPeer = 0;
+    contactQrTargetPeer = peer;
     const auto *peerNode = nodeDB ? nodeDB->getMeshNode(peer) : nullptr;
     if (peerNode && ContactQR::isKeyAvailable(peerNode->num, peerNode->public_key.bytes, peerNode->public_key.size,
                                               nodeInfoLiteIsLicensed(peerNode), screen ? screen->getHeight() : 0)) {
@@ -1608,7 +1610,7 @@ void menuHandler::favoriteBaseMenu()
             }
 #if HAS_CONTACT_QR
         } else if (selected == ContactQR) {
-            menuHandler::contactQrNodeNum = graphics::UIRenderer::currentFavoriteNodeNum;
+            menuHandler::contactQrNodeNum = contactQrTargetPeer;
             menuHandler::menuQueue = menuHandler::ContactQRScreen;
             screen->runNow();
 #endif
