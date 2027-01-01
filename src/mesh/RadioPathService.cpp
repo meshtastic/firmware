@@ -816,8 +816,9 @@ void RadioPathService::restoreListen(RadioInterface &iface)
     *attempt = TxAttempt{};
     if (restore && !iface.reconfigure()) {
         LOG_ERROR("Restore listen path failed; radio offline");
-        if (!iface.retriesListening())
-            iface.disable();
+        if (iface.retriesListening())
+            return;
+        iface.disable();
         if (iface.getRadioIndex() != 0)
             noteReceivePlacedPaths(nullptr, 0, iface.getRadioIndex()); // nobody hears its paths now
     }

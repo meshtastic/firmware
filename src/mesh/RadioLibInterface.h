@@ -91,6 +91,9 @@ class LockingArduinoHal : public ArduinoHal
     static constexpr uint32_t BUSY_WAIT_LIMIT_MS = 1000; // RadioLib's own limit for a command
     /// Static, as a CH341 adapter's HAL is passed around as one of these without being one
     static void watchBusyPin(uint32_t pin);
+#ifdef PIO_UNIT_TESTING
+    static void *testTask; // the task that is running, as far as the BUSY waits know
+#endif
 
   protected:
     static uint32_t limitBusyWait(uint32_t pin, uint32_t level);
@@ -223,6 +226,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     int16_t scanChannelBounded(const ChannelScanConfig_t &cfg);
     /** Wait for the scan just started to raise the IRQ pin; false if it has not within several times a scan's length */
     bool waitForScanIrq();
+    uint32_t scanLimitMsec() const;
 
     /** From a driver's setStandby(). Without radio 0 there is no node, but radio 1 is left to periodicRadioMaintenance(). */
     void standbyFailed();
@@ -238,6 +242,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     bool chipLostItsModem();
     /** Settings failed part-way, so the chip may accept a start and listen or send on the wrong ones. Only a re-init ends it. */
     bool setupLost = false;
+    void loseSetup();
     /** At the top of every RX start: false, with rxOffline set, while setupLost lasts */
     bool readyToListen();
 #else

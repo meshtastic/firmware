@@ -5,13 +5,14 @@
 // One run takes a pair of radios through the stages in kStages: start, listen, a frame, its own packet, a packet on a path it
 // only visits, waiting for radio 0's packet, upkeep, a settings change, and sleep and wake. The healthy run records every SPI
 // transaction radio 1's driver makes. Each later run breaks radio 1's chip at one of them, in one of the ways in Fault, and
-// then gives the firmware five minutes to sort itself out.
+// then gives the firmware five minutes to sort itself out. Half of the runs stop after the stage that broke.
 //
 // What must hold after every run:
 // - The node goes on: no reboot asked for, no assertion, no wait that never ends.
 // - Radio 0 listens on the lead path and can send.
 // - Radio 1 is honest: either it has been given up and its path moved, or its chip really is receiving.
 // - A chip that stays dead is given up. One that only stumbled is not, unless it was starting.
+// - Each radio that works reads the next frame, and nothing is sent before its channel scan has ended.
 // - Radio 1 listens on the settings a healthy run ends with, and never sends without them, except for one packet if it
 // resets in the middle of sending.
 // - No single call takes longer than STALL_LIMIT_MS: the whole node waits for it.
@@ -57,9 +58,11 @@ enum class Fault : uint8_t {
     Blip,     // gone for 20 transactions, then back with its settings lost
     Garbled,  // a loose wire: 3 transactions don't get through, so the chip may keep half of its settings
     Forgets,  // resets by itself once: answers, but has lost its settings
+    IrqHigh,  // works, but its interrupt pin is stuck high, so it never rises
     Count
 };
-static const char *const kFaultNames[] = {"floating", "grounded", "BUSY high", "refuses", "no IRQ", "blip", "garbled", "forgets"};
+static const char *const kFaultNames[] = {"floating", "grounded", "BUSY high", "refuses",  "no IRQ",
+                                          "blip",     "garbled",  "forgets",   "IRQ stuck"};
 static bool faultIsForGood(Fault f)
 {
     return f == Fault::Floating || f == Fault::Grounded || f == Fault::Busy || f == Fault::Refuses;
@@ -86,6 +89,8 @@ class ModelChip : public LockingArduinoHal
     bool lora = false;
     uint32_t irq = 0;
     uint8_t rxLen = 0;
+    uint32_t scanEndsMs = 0;
+    int unscannedTransmissions = 0;                    // sent while the scan before it was still running
     int transmissions = 0, blindTransmissions = 0;     // blind: without a frequency, modulation or sync word set
     std::map<uint32_t, std::vector<uint8_t>> settings; // those three, as last accepted
     void (*handler)() = nullptr;
@@ -104,12 +109,28 @@ class ModelChip : public LockingArduinoHal
             return transactionCount < faultAt + (fault == Fault::Blip ? 20 : 3);
         return faultIsForGood(fault);
     }
-    bool irqHigh() const { return irq && !broken() && !(fault == Fault::NoIrq && transactionCount >= faultAt); }
+    bool irqHigh()
+    {
+        finishScan();
+        if (fault == Fault::IrqHigh && transactionCount >= faultAt)
+            return true;
+        return irq && !broken() && !(fault == Fault::NoIrq && transactionCount >= faultAt);
+    }
+    bool irqRises() { return irqHigh() && !(fault == Fault::IrqHigh && transactionCount >= faultAt); }
+    bool holdsFrame() const { return irq & irqRxDone(); }
+    void finishScan()
+    {
+        if (scanEndsMs && Time::getMillis() >= scanEndsMs) {
+            scanEndsMs = 0;
+            irq |= irqCadDone();
+        }
+    }
     void loseState()
     {
         mode = Mode::Standby;
         lora = false;
         irq = 0;
+        scanEndsMs = 0;
         settings.clear();
     }
     void frameArrives(uint8_t len)
@@ -158,6 +179,7 @@ class ModelChip : public LockingArduinoHal
         const uint16_t op = wide ? (len > 1 ? (uint16_t)(out[0] << 8 | out[1]) : 0) : out[0];
         log.push_back({stage, op});
         transactionCount++;
+        finishScan();
         if (transactionCount == faultAt && (fault == Fault::Forgets || fault == Fault::Blip))
             loseState();
         if (broken()) {
@@ -202,6 +224,9 @@ class ModelChip : public LockingArduinoHal
         transmissions++;
         if (settings.size() < 3)
             blindTransmissions++;
+        if (scanEndsMs)
+            unscannedTransmissions++;
+        scanEndsMs = 0;
         irq |= irqTxDone();
     }
     void fallAsleep(bool keepsSettings)
@@ -213,7 +238,7 @@ class ModelChip : public LockingArduinoHal
     void setCad()
     {
         mode = Mode::Standby;
-        irq |= irqCadDone();
+        scanEndsMs = Time::getMillis() + 3;
     }
 
     static void put(uint8_t *in, size_t len, size_t at, uint8_t value)
@@ -384,7 +409,7 @@ struct LifeRun {
     {
         for (int i = 0; i < 6; i++) {
             for (ModelChip *chip : {&chip0, &chip1})
-                if (chip->irqHigh() && chip->handler)
+                if (chip->irqRises() && chip->handler)
                     chip->handler();
             step([&] { life0->runThread(); });
             if (has1())
@@ -563,6 +588,16 @@ static std::string checkLife(LifeRun &run, bool wide, unsigned stage, const Mode
     const bool sending = stage == 4 || stage == 5; // "send" and "visit", counted from 1
     if (run.chip1.blindTransmissions > (sending && run.chip1.fault == Fault::Forgets ? 1 : 0))
         return "radio 1 sent without its settings";
+    if (run.chip1.unscannedTransmissions || run.chip0.unscannedTransmissions)
+        return "a packet was sent before the channel scan had ended";
+    for (ModelChip *chip : {&run.chip0, givenUp ? nullptr : &run.chip1})
+        if (chip) {
+            chip->frameArrives(8);
+            run.poll();
+            run.threads();
+            if (chip->holdsFrame())
+                return chip == &run.chip0 ? "radio 0 did not read a frame" : "radio 1 works, but did not read a frame";
+        }
     if (!givenUp && !(run.chip1.mode == ModelChip::Mode::Rx && run.chip1.lora))
         return "radio 1 counts as working, but its chip is not receiving";
     if (!givenUp && !radioPathService.pathReceives(radioPathService.refFor(1)))
@@ -593,7 +628,8 @@ template <class Driver> struct Lifecycle {
     uint32_t longestStall = 0, allStalls = 0;
     bool givenUp = false;
 
-    std::string live(Fault fault, size_t at, const ModelChip *healthy = nullptr, uint32_t healthyAirtime = 0)
+    std::string live(Fault fault, size_t at, const ModelChip *healthy = nullptr, uint32_t healthyAirtime = 0,
+                     bool stopEarly = false)
     {
         Time::setTestMillis(100000);
         rebootAtMsec = 0;
@@ -609,6 +645,8 @@ template <class Driver> struct Lifecycle {
         for (size_t s = 0; s < STAGE_COUNT; s++) {
             run->chip1.stage = (uint8_t)s;
             kStages[s].run(*run);
+            if (stopEarly && at && run->chip1.transactionCount >= at)
+                break; // so that a later settings change can't put right what the fault left wrong
         }
         log = run->chip1.log;
         run->idle(5);
@@ -672,7 +710,7 @@ template <class Driver> static void breakAtEveryStep(const char *name, Family fa
                      (unsigned)log.size(), kStages[log[i].stage].name, log[i].op);
             snprintf(lifeLabel, sizeof(lifeLabel), "\nABORTED: %s\n", where);
             Lifecycle<Driver> life{name, family};
-            std::string wrong = life.live((Fault)f, i + 1, &healthyChip, healthyAirtime);
+            std::string wrong = life.live((Fault)f, i + 1, &healthyChip, healthyAirtime, (i + f) & 1);
             runs++;
             Cell &cell = cells[log[i].stage][f];
             life.givenUp ? cell.givenUp++ : cell.working++;
@@ -716,6 +754,39 @@ template <class Driver> static void breakAtEveryStep(const char *name, Family fa
     TEST_ASSERT_TRUE_MESSAGE(failures == 0, (summary + firstFailures).c_str());
 }
 
+// Each radio's readout task runs commands in the middle of the other's wait for BUSY. Were the two waits kept as one, a hung
+// chip would hold up the node for as long as the other radio has traffic. RadioLib's own timed waits must keep their own limit.
+static void test_radioLib_busyWaitsOfTwoTasksEndApart()
+{
+    struct Waits : LockingArduinoHal {
+        using LockingArduinoHal::limitBusyWait;
+        using LockingArduinoHal::noteTimedWait;
+    };
+    const uint32_t pinA = 100 + ModelChip::BUSY, pinB = 200 + ModelChip::BUSY; // the two that the tests above have watched
+    int taskA, taskB;
+    Time::setTestMillis(100000);
+    LockingArduinoHal::testTask = &taskA;
+    TEST_ASSERT_EQUAL_UINT32(1, Waits::limitBusyWait(pinA, 1));
+    Time::advanceTestMillis(600);
+    LockingArduinoHal::testTask = &taskB;
+    Waits::noteTimedWait();
+    TEST_ASSERT_EQUAL_UINT32(1, Waits::limitBusyWait(pinB, 1));
+    Time::advanceTestMillis(500);
+    LockingArduinoHal::testTask = &taskA;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, Waits::limitBusyWait(pinA, 1), "1.1 s after it began");
+    Time::advanceTestMillis(600);
+    LockingArduinoHal::testTask = &taskB;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, Waits::limitBusyWait(pinB, 1), "1.1 s after it began");
+
+    TEST_ASSERT_EQUAL_UINT32(1, Waits::limitBusyWait(pinB, 1));
+    Time::advanceTestMillis(1100);
+    Waits::noteTimedWait();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, Waits::limitBusyWait(pinB, 1), "RadioLib is timing this one itself");
+    (void)Waits::limitBusyWait(pinB, 0);
+    LockingArduinoHal::testTask = nullptr;
+    Time::useTestClock = false;
+}
+
 static void test_lifecycle_sx1262_brokenAtEveryStep()
 {
     breakAtEveryStep<SX1262Interface>("SX1262", Family::Sx126x);
@@ -741,5 +812,6 @@ static void runRadio1LifecycleTests()
     RUN_TEST(test_lifecycle_sx1280_brokenAtEveryStep);
     RUN_TEST(test_lifecycle_lr1121_brokenAtEveryStep);
     RUN_TEST(test_lifecycle_lr2021_brokenAtEveryStep);
+    RUN_TEST(test_radioLib_busyWaitsOfTwoTasksEndApart);
 #endif
 }

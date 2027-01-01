@@ -59,18 +59,36 @@ void LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
 }
 #endif
 
-static constexpr uint8_t MAX_BUSY_PINS = 2;
-static uint32_t busyPins[MAX_BUSY_PINS] = {RADIOLIB_NC, RADIOLIB_NC};
-static uint32_t waitingOnBusy = RADIOLIB_NC; // the pin an untimed wait has found high since busyWaitStart
-static uint32_t busyWaitStart;
+/// An untimed wait for one radio's BUSY. Per pin and task: the other radio's readout task runs commands in the middle of it.
+struct BusyWait {
+    uint32_t pin = RADIOLIB_NC;
+    bool high = false; // found high since `since`, by `task`
+    uint32_t since = 0;
+    void *task = nullptr;
+};
+static BusyWait busyWaits[2];
+
+#ifdef PIO_UNIT_TESTING
+void *LockingArduinoHal::testTask;
+#endif
+static void *currentTask()
+{
+#if defined(PIO_UNIT_TESTING)
+    return LockingArduinoHal::testTask;
+#elif defined(HAS_FREE_RTOS)
+    return xTaskGetCurrentTaskHandle();
+#else
+    return nullptr;
+#endif
+}
 
 void LockingArduinoHal::watchBusyPin(uint32_t pin)
 {
     if (pin == RADIOLIB_NC)
         return;
-    for (uint32_t &slot : busyPins) {
-        if (slot == RADIOLIB_NC || slot == pin) {
-            slot = pin;
+    for (BusyWait &wait : busyWaits) {
+        if (wait.pin == RADIOLIB_NC || wait.pin == pin) {
+            wait.pin = pin;
             return;
         }
     }
@@ -78,25 +96,30 @@ void LockingArduinoHal::watchBusyPin(uint32_t pin)
 
 uint32_t LockingArduinoHal::limitBusyWait(uint32_t pin, uint32_t level)
 {
-    if (pin != busyPins[0] && pin != busyPins[1])
-        return level;
-    if (!level) {
-        if (waitingOnBusy == pin)
-            waitingOnBusy = RADIOLIB_NC;
-    } else if (waitingOnBusy != pin) {
-        busyWaitStart = Time::getMillis();
-        waitingOnBusy = pin;
-    } else if (Throttle::hasElapsed(busyWaitStart, BUSY_WAIT_LIMIT_MS)) {
-        LOG_ERROR("Radio BUSY (pin %u) stuck high", (unsigned)pin);
-        waitingOnBusy = RADIOLIB_NC;
-        return 0;
+    for (BusyWait &wait : busyWaits) {
+        if (wait.pin != pin)
+            continue;
+        if (!level) {
+            wait.high = false;
+        } else if (!wait.high || wait.task != currentTask()) {
+            wait.since = Time::getMillis();
+            wait.task = currentTask();
+            wait.high = true;
+        } else if (Throttle::hasElapsed(wait.since, BUSY_WAIT_LIMIT_MS)) {
+            LOG_ERROR("Radio BUSY (pin %u) stuck high", (unsigned)pin);
+            wait.high = false;
+            return 0;
+        }
+        break;
     }
     return level;
 }
 
 void LockingArduinoHal::noteTimedWait()
 {
-    waitingOnBusy = RADIOLIB_NC;
+    for (BusyWait &wait : busyWaits)
+        if (wait.high && wait.task == currentTask())
+            wait.high = false;
 }
 
 RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
@@ -1648,6 +1671,13 @@ void RadioLibInterface::startReceive()
     if (!rxReadoutTaskTried)
         startRxReadoutTask();
 #endif
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (setupLost && !chipRecoveryActive) { // a start that did not go through readyToListen()
+        isReceiving = false;
+        rxOffline = true;
+        return;
+    }
+#endif
     isReceiving = true;
     // Drivers only reach here once the chip actually accepted the RX start, so the radio is alive again.
     // This is the sole place the recovery ladder is cleared - nothing short of an armed RX counts as fixed.
@@ -1925,10 +1955,17 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     LOG_ERROR("Radio chip state lost mid-operation, re-init");
     RadioSequence seq(this); // begin() and the chip setup behind it must not be split by a readout
+#if MESHTASTIC_MAX_RADIOS > 1
+    const PathRef home = setupLost ? radioPathService.homePath(radioIndex) : PathRef{};
+    if (home.valid())
+        radioPathService.noteReceivePlacedPaths(&home, 1, radioIndex); // first, as an LR2021 reports its whole set over this
+#endif
     chipRecoveryActive = true;
     bool recovered = recoverChipStateLoss();
     chipRecoveryActive = false;
 #if MESHTASTIC_MAX_RADIOS > 1
+    if (setupLost && !recovered)
+        loseSetup();
     setupLost = setupLost && !recovered;
 #endif
     LOG_INFO("Radio re-init %s", recovered ? "succeeded" : "failed");
@@ -2200,9 +2237,14 @@ bool RadioLibInterface::checkTxDoneIrqFlag()
     return true;
 }
 
+uint32_t RadioLibInterface::scanLimitMsec() const
+{
+    return 50 + (uint32_t)(40.0f * (float)(1UL << sf) / bw); // no scan is longer than 16 symbols
+}
+
 bool RadioLibInterface::waitForScanIrq()
 {
-    const uint32_t limitMs = 50 + (uint32_t)(40.0f * (float)(1UL << sf) / bw); // no scan is longer than 16 symbols
+    const uint32_t limitMs = scanLimitMsec();
     const uint32_t start = Time::getMillis();
     while (!module.hal->digitalRead(module.getIrq())) {
         if (Throttle::hasElapsed(start, limitMs)) {
@@ -2219,8 +2261,15 @@ int16_t RadioLibInterface::scanChannelBounded(const ChannelScanConfig_t &cfg)
     const int16_t state = iface->startChannelScan(cfg);
     if (state != RADIOLIB_ERR_NONE)
         return state;
+    const uint32_t start = Time::getMillis();
     (void)waitForScanIrq();
-    return iface->getChannelScanResult();
+    int16_t result = iface->getChannelScanResult();
+    // An IRQ line that is stuck high ends the wait above at once, and a scan that hasn't ended would pass for a free channel
+    while (result == RADIOLIB_ERR_UNKNOWN && !Throttle::hasElapsed(start, scanLimitMsec())) {
+        module.hal->yield();
+        result = iface->getChannelScanResult();
+    }
+    return result;
 }
 
 void RadioLibInterface::standbyFailed()
@@ -2234,7 +2283,9 @@ void RadioLibInterface::standbyFailed()
 bool RadioLibInterface::chipAnswers()
 {
     RadioSequence seq(this);
-    const bool started = module.spiConfig.parseStatusCb; // begin() has run, so RadioLib can talk to it
+    if (!isrEverArmed)
+        module.init();                                   // its pins are not set up yet
+    const bool started = module.spiConfig.parseStatusCb; // RadioLib can talk to it. On an LR chip that is so before begin().
     if (started && iface->standby() == RADIOLIB_ERR_NONE)
         return true;
 
@@ -2286,9 +2337,14 @@ bool RadioLibInterface::retriesListening()
     if (radioIndex == 0)
         return false;
     isReceiving = false;
-    rxOffline = true;
-    setupLost = true;
+    loseSetup();
     return true;
+}
+
+void RadioLibInterface::loseSetup()
+{
+    rxOffline = setupLost = true;
+    radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex); // nobody hears its paths now
 }
 
 bool RadioLibInterface::readyToListen()
@@ -2307,7 +2363,7 @@ bool RadioLibInterface::chipLostItsModem()
     if (res == RADIOLIB_ERR_UNSUPPORTED || (res == RADIOLIB_ERR_NONE && modem == RADIOLIB_MODEM_LORA))
         return false;
     LOG_WARN("Radio %u lost its settings", (unsigned)radioIndex);
-    rxOffline = setupLost = true;
+    loseSetup();
     return true;
 }
 #endif

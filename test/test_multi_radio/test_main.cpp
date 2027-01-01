@@ -1013,6 +1013,7 @@ void test_airShare_radio1ThatNeverFinishesSendingIsGivenUp(void)
         air.b.pollMissedIrqs();
     }
     TEST_ASSERT_TRUE(air.b.isDisabled());
+    TEST_ASSERT_FALSE_MESSAGE(air.b.inFlight(), "the last packet must be let go of");
     sendAndRun(air.a, 0x41);
     TEST_ASSERT_EQUAL_INT(1, air.a.launches);
     air.a.finishSend();
