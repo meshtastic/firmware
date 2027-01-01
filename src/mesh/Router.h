@@ -213,6 +213,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     bool shouldDecrementHopLimit(const meshtastic_MeshPacket *p);
 
+    enum class UdpForwardPolicy : uint8_t { ALLOW_ALL, ALLOW_RELAYABLE_ONLY, SUPPRESS_ALL };
+
     /**
      * Makes a packet as it arrived over the air (still encrypted) the frame a relay forwards from, for this
      * object's lifetime. Pass copy when the caller is about to decode that packet in place.
@@ -220,14 +222,23 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     class ReceivedFrameScope
     {
       public:
-        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false);
+        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false,
+                           UdpForwardPolicy udpPolicy = UdpForwardPolicy::ALLOW_ALL);
         ~ReceivedFrameScope();
         ReceivedFrameScope(const ReceivedFrameScope &) = delete;
         ReceivedFrameScope &operator=(const ReceivedFrameScope &) = delete;
 
+        bool wasEmittedToUdp() const { return scopedRouter.receivedFrameEmittedToUdp; }
+        bool emittedUdpHadHops() const { return scopedRouter.receivedFrameEmittedUdpHadHops; }
+        bool wasUdpSuppressed() const { return scopedRouter.receivedFrameUdpSuppressed; }
+
       private:
         Router &scopedRouter;
         const meshtastic_MeshPacket *previous;
+        bool previousUdpEmitted;
+        bool previousUdpHadHops;
+        bool previousUdpSuppressed;
+        UdpForwardPolicy previousUdpPolicy;
         meshtastic_MeshPacket *owned = nullptr;
     };
 
@@ -238,8 +249,22 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     void useReceivedPayload(meshtastic_MeshPacket *relay) const;
 
+    /**
+     * Forward an encoded packet to UDP multicast if enabled. Returns true when the UDP handler
+     * accepted the packet. Virtual as a test seam for native routing suites.
+     */
+    virtual bool sendToUdp(const meshtastic_MeshPacket *p);
+
     /// The received frame set by ReceivedFrameScope, or nullptr outside one.
     const meshtastic_MeshPacket *receivedFrame = nullptr;
+    /// Set by Router::send() when the active receivedFrame was already emitted via sendToUdp().
+    bool receivedFrameEmittedToUdp = false;
+    /// True when the emitted copy of receivedFrame still had hop_limit > 0 (relayable by UDP peers).
+    bool receivedFrameEmittedUdpHadHops = false;
+    /// Set by Router::send() when the active receivedFrame was suppressed by receivedFrameUdpPolicy.
+    bool receivedFrameUdpSuppressed = false;
+    /// Dedup policy applied by Router::send() for the active receivedFrame.
+    UdpForwardPolicy receivedFrameUdpPolicy = UdpForwardPolicy::ALLOW_ALL;
 
     /**
      * Every (non duplicate) packet this node receives will be passed through this method.  This allows subclasses to
@@ -295,6 +320,28 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     static constexpr uint8_t opaqueUplinkCapacity = 8;
     OpaqueUplink opaqueUplinkSeen[opaqueUplinkCapacity] = {};
     uint8_t opaqueUplinkNext = 0;
+
+#if HAS_UDP_MULTICAST
+    struct OpaqueUdpSeen {
+        NodeNum from;
+        PacketId id;
+        bool hadHops;
+    };
+
+    /// Return the UDP egress policy for an opaque LoRa (from, id), allowing one upgrade from a 0-hop emit.
+    UdpForwardPolicy opaqueUdpForwardPolicy(NodeNum from, PacketId id) const;
+
+    /// Record an opaque LoRa (from, id) emitted to UDP and whether it still had hops remaining.
+    void noteOpaqueUdpForwarded(NodeNum from, PacketId id, bool hadHops);
+
+    /// Forward an un-relayed opaque LoRa packet (e.g., hop_limit == 0, CLIENT_MUTE, or
+    /// next_hop mismatch) to UDP according to opaqueUdpForwardPolicy().
+    void perhapsForwardOpaqueToUdp(const meshtastic_MeshPacket *p);
+
+    static constexpr uint8_t opaqueUdpCapacity = 16;
+    OpaqueUdpSeen opaqueUdpSeen[opaqueUdpCapacity] = {};
+    uint8_t opaqueUdpNext = 0;
+#endif
 
     /// (from, id) of the undecodable frames the gate answered, so that a later copy of one is not answered again.
     /// The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop that copy.
@@ -360,6 +407,18 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     uint32_t deferredLocalDropped = 0;
     /// Number of deferred local packets currently queued.
     uint8_t deferredLocalPending() const { return deferredLocalCount; }
+#if HAS_UDP_MULTICAST
+    /// Reset the opaque UDP receive-path dedup ring between tests.
+    void clearOpaqueUdpSeen()
+    {
+        for (auto &slot : opaqueUdpSeen) {
+            slot.from = 0;
+            slot.id = 0;
+            slot.hadHops = false;
+        }
+        opaqueUdpNext = 0;
+    }
+#endif
 #endif
 };
 
