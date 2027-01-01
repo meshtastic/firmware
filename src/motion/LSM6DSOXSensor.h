@@ -23,6 +23,9 @@ class LSM6DSOXSensor : public MotionSensor
     explicit LSM6DSOXSensor(ScanI2C::FoundDevice foundDevice);
     bool init() override;
     int32_t runOnce() override;
+#ifdef BMM350_FUSION_ACCEL
+    bool providesHeading() const override { return true; } // the BMM350 compass takes its tilt from here
+#endif
 };
 
 #endif
