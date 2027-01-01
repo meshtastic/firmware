@@ -196,7 +196,7 @@ template <typename T> bool LR11x0Interface<T>::init()
         LOG_WARN("LR11x0 XTAL init failed (err %d), retry with TCXO Vref %f V", res, tcxoVolts);
         attemptVoltage = tcxoVoltage;
         res = tryBegin(2, attemptVoltage);
-        if (res == RADIOLIB_ERR_NONE)
+        if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone)
             LOG_INFO("LR11x0 init success with TCXO Vref %f V", tcxoVolts);
     }
 
@@ -208,7 +208,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         res = tryBegin(3, attemptVoltage);
     }
 
-    resolvedTcxoVoltage = attemptVoltage;
+    // RadioLib 8.0 falls back to the XTAL inside begin() when the TCXO does not start, and clears its Vref to say so
+    resolvedTcxoVoltage = res == RADIOLIB_ERR_NONE ? lora.tcxoVoltage : attemptVoltage;
 
     if (res == RADIOLIB_ERR_NONE && resolvedTcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
@@ -237,7 +238,7 @@ template <typename T> bool LR11x0Interface<T>::init()
                 lora.tcxoVoltage = tcxoVoltage;
                 res = lora.begin(loraBeginConfig());
                 if (res == RADIOLIB_ERR_NONE)
-                    resolvedTcxoVoltage = tcxoVoltage;
+                    resolvedTcxoVoltage = lora.tcxoVoltage;
             } else {
                 LOG_ERROR("LR1110 firmware recovery FAILED %s%d - reboot to retry", radioLibErr, upd);
             }
@@ -283,7 +284,7 @@ template <typename T> bool LR11x0Interface<T>::init()
             LOG_ERROR("LR11x0 re-init after firmware update failed %s%d", radioLibErr, res);
             return false;
         }
-        resolvedTcxoVoltage = tcxoVoltage;
+        resolvedTcxoVoltage = lora.tcxoVoltage;
 
         if (lora.getVersionInfo(&version) == RADIOLIB_ERR_NONE) {
             transceiverFw = ((uint16_t)version.fwMajor << 8) | version.fwMinor;
@@ -417,8 +418,8 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
     lora.tcxoVoltage = resolvedTcxoVoltage;
     int res = lora.begin(loraBeginConfig());
     if (res == RADIOLIB_ERR_NONE) {
-        // begin() reset the delay to RadioLib's default
-        applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
+        // begin() reset the delay to RadioLib's default. Its own Vref, not ours: it may have fallen back to the XTAL
+        applyTcxoStartupDelay(lora, lora.tcxoVoltage);
         res = lora.setCRC(2);
     }
     if (res == RADIOLIB_ERR_NONE)
