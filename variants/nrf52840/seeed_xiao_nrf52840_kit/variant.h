@@ -208,6 +208,11 @@ static const uint8_t SCK = PIN_SPI_SCK;
 
 #define BATTERY_SENSE_RESOLUTION_BITS (10)
 
+// Wake from System OFF when the battery recharges. The divided battery voltage is on P0.31 = AIN7.
+// VDD=3.3V AIN7=3/8*VDD=1.24V VBAT=2.96*AIN7=3.66V
+#define BATTERY_LPCOMP_INPUT NRF_LPCOMP_INPUT_7
+#define BATTERY_LPCOMP_THRESHOLD NRF_LPCOMP_REF_SUPPLY_3_8
+
 /*
  * Wire Interfaces
  * Keep this section after potentially conflicting pin definitions
