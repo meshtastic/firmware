@@ -13,6 +13,9 @@
 #endif
 
 #include <AsyncUDP.h>
+#ifdef PIO_UNIT_TESTING
+#include <optional>
+#endif
 
 #if HAS_ETHERNET && defined(ARCH_ESP32)
 #include <ETH.h>
@@ -62,7 +65,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
             LOG_DEBUG("UDP multicast already running");
             return;
         }
-        if (udp.listenMulticast(udpIpAddress, UDP_MULTICAST_DEFAUL_PORT, 64)) {
+        if (getUdp().listenMulticast(udpIpAddress, UDP_MULTICAST_DEFAUL_PORT, 64)) {
 #if defined(ARCH_NRF52) || defined(ARCH_PORTDUINO)
             LOG_DEBUG("UDP Listening on IP: %u.%u.%u.%u:%u", udpIpAddress[0], udpIpAddress[1], udpIpAddress[2], udpIpAddress[3],
                       UDP_MULTICAST_DEFAUL_PORT);
@@ -73,7 +76,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
 #else
             LOG_DEBUG("UDP Listening on IP: %s", WiFi.localIP().toString().c_str());
 #endif
-            udp.onPacket([this](AsyncUDPPacket packet) { onReceive(packet); });
+            getUdp().onPacket([this](AsyncUDPPacket packet) { onReceive(packet); });
             isRunning = true;
         } else {
             LOG_DEBUG("Failed to listen on UDP");
@@ -87,7 +90,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
         }
         LOG_DEBUG("Stopping UDP multicast");
 #if defined(ARCH_ESP32) || defined(ARCH_NRF52)
-        udp.close();
+        getUdp().close();
 #endif
         isRunning = false;
     }
@@ -181,7 +184,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
 #else
         constexpr bool useTestWriter = false;
 #endif
-        if (!useTestWriter && !udp) {
+        if (!useTestWriter && !isUdpReady()) {
             return false;
         }
 #if defined(ARCH_NRF52)
@@ -209,12 +212,28 @@ class UdpMulticastHandler final : private concurrency::OSThread
             return testWriteHook(buffer, encodedLength, udpIpAddress, UDP_MULTICAST_DEFAUL_PORT, testWriteCtx);
         }
 #endif
-        return udp.writeTo(buffer, encodedLength, udpIpAddress, UDP_MULTICAST_DEFAUL_PORT);
+        return getUdp().writeTo(buffer, encodedLength, udpIpAddress, UDP_MULTICAST_DEFAUL_PORT);
     }
 
   private:
     IPAddress udpIpAddress;
+#ifdef PIO_UNIT_TESTING
+    // Portduino's AsyncUDP::~AsyncUDP() joins _ioThread unconditionally; defer construction
+    // under unit tests so handlers that never call start() destroy cleanly.
+    AsyncUDP &getUdp()
+    {
+        if (!udp) {
+            udp.emplace();
+        }
+        return *udp;
+    }
+    bool isUdpReady() { return udp && static_cast<bool>(*udp); }
+    std::optional<AsyncUDP> udp;
+#else
+    AsyncUDP &getUdp() { return udp; }
+    bool isUdpReady() { return static_cast<bool>(udp); }
     AsyncUDP udp;
+#endif
     bool isRunning;
     UdpRxQueue<UDP_RX_SLOTS, meshtastic_MeshPacket_size> rxQueue;
 #ifdef PIO_UNIT_TESTING
