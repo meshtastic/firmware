@@ -27,6 +27,7 @@ enum GamesUiState : uint8_t {
     GAMES_IDLE,     // attract screen of the selected game; OSThread idle (unless a game broadcasts)
     GAMES_PLAYING,  // active game running; tick thread ticking
     GAMES_PAUSED,   // paused mid-game
+    GAMES_CRASHED,  // just ended: final board stays up briefly before the game-over screen
     GAMES_GAMEOVER, // final score / new-high notice
     GAMES_HISCORES, // top-5 table of the active/selected game
 };
@@ -51,7 +52,12 @@ class GamesModule : public SinglePortModule, public Observable<const UIFrameEven
     // these are public. While a game is active we own the D-pad; on the attract screen the D-pad
     // cycles games (UP/DOWN) and otherwise navigates between frames as usual.
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
-    virtual bool interceptingKeyboardInput() override { return uiState != GAMES_IDLE; }
+    // Only while the games frame is current: a game displaced by another frame is paused, and the
+    // player needs the D-pad to navigate back to it.
+    virtual bool interceptingKeyboardInput() override;
+
+    /// True while a running game is on screen and taking input.
+    bool isPlayingOnScreen() const;
 
     /// Mesh passthrough for hosted games (a Game is not itself a MeshModule).
     meshtastic_MeshPacket *gameAllocDataPacket() { return allocDataPacket(); }
@@ -70,9 +76,11 @@ class GamesModule : public SinglePortModule, public Observable<const UIFrameEven
     // After this long with no input while the games frame is up, bounce back to the home frame so a
     // walked-away device clearly reads as a Meshtastic node rather than sitting on a game screen.
     static constexpr uint32_t INACTIVITY_TIMEOUT_MS = 15000;
+    static constexpr uint32_t CRASH_HOLD_MS = 1200; // how long the final board stays up
 
     // === State transitions ===
     void startPlaying();
+    void enterCrashed();
     void enterGameOver();
     void exitToIdle();
     void requestRedraw();
@@ -100,6 +108,7 @@ class GamesModule : public SinglePortModule, public Observable<const UIFrameEven
     int lastRank = -1;            // rank achieved last game (-1 == didn't place)
     bool lastWasNewTop = false;   // last game set a new all-time #1
     uint32_t lastAwakeKickMs = 0; // throttles the power-FSM wake nudge during long runs
+    uint32_t crashedAtMs = 0;     // when the game ended (GAMES_CRASHED)
     uint32_t lastActivityMs = 0;  // millis() of the last input / becoming-visible (inactivity timer)
 };
 

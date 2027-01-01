@@ -53,7 +53,7 @@ class PiWebServerThread
     HttpAPI webAPI;
     bool plainInstanceReady = false;
 
-    void addEndpoints(struct _u_instance *instance);
+    void addEndpoints(struct _u_instance *instance, const char *scheme);
 
   public:
     PiWebServerThread();

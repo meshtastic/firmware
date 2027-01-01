@@ -35,6 +35,11 @@
 //    acknowledgement latency rather than a derived one. Either half alone left a lossless bulk
 //    transfer with a third of its frames arriving twice.
 //
+// 6. DMShellModule::openSession() in src/modules/DMShell.cpp writes the session to the ledger file before
+//    it starts a shell, and refuses the OPEN when that write fails; saveSessionLedger() never lets a short
+//    write replace the previous file. Either way round, a restart would forget a session whose recorded
+//    OPEN and INPUT frames are still valid, and they could be replayed into a new shell.
+//
 // The regression guarded: if these assertions are deleted or relaxed, the storm comes back, and it
 // comes back invisibly - the failing session looks like a flaky radio link rather than a protocol
 // bug, which is exactly how it was originally misdiagnosed.
@@ -45,9 +50,16 @@
 // with C linkage, and nothing else this suite includes reaches a platform header, so without it
 // the definitions below are mangled and the test program does not link.
 #include "Arduino.h"
+#include "FSCommon.h"
 #include "TestUtil.h"
+#include "modules/DMShell.h"
 #include "modules/DMShellRecovery.h"
+#include <csignal>
 #include <cstdint>
+#include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unity.h>
 
 namespace
@@ -686,6 +698,223 @@ void test_dmshell_open_with_session_id_zero_never_matches()
     TEST_ASSERT_EQUAL(DMShellOpenAction::Open, classifyOpen(true, 0, kPeer, 0, kPeer, 0));
 }
 
+// DMShellSessionLedger and isReplayedOpen(): the sessions a host has opened, kept across restarts, so a
+// recorded OPEN cannot open a shell again. DMShell frames are authenticated only by the admin's PKI key, so a
+// replayed OPEN and its INPUT frames are valid ciphertext; PacketHistory's duplicate check stopped them until a
+// restart or enough traffic made it forget, and then the recorded input ran again in a new shell. Clients
+// choose a new session id per session, so a repeat that is not a retry of the running session is refused.
+// Deleting these assertions lets a replay through again (the first two), breaks a client retrying its OPEN
+// (the third), lets the ledger forget too early, never forget, or trust a damaged file, or leaves a record
+// that could not be saved in RAM, where it refuses the retry and has pushed out the oldest entry (the rest).
+
+void test_dmshell_ledger_refuses_a_replayed_open()
+{
+    DMShellSessionLedger ledger;
+    ledger.record(kPeer, kSession);
+    TEST_ASSERT_TRUE(isReplayedOpen(ledger, false, 0, 0, kSession, kPeer));
+    // A newer session from the same admin is running; the recorded OPEN still must not preempt it.
+    TEST_ASSERT_TRUE(isReplayedOpen(ledger, true, kSession + 1, kPeer, kSession, kPeer));
+}
+
+void test_dmshell_ledger_survives_a_restart()
+{
+    DMShellSessionLedger before;
+    before.record(kPeer, kSession);
+    DMShellSessionLedger after; // a fresh process, fed what the first one wrote
+    TEST_ASSERT_TRUE(after.restore(before.snapshot()));
+    TEST_ASSERT_TRUE_MESSAGE(isReplayedOpen(after, false, 0, 0, kSession, kPeer), "a restart must not forget a used session");
+}
+
+void test_dmshell_ledger_answers_a_retry_of_the_running_session()
+{
+    DMShellSessionLedger ledger;
+    ledger.record(kPeer, kSession);
+    TEST_ASSERT_FALSE_MESSAGE(isReplayedOpen(ledger, true, kSession, kPeer, kSession, kPeer),
+                              "a client that lost OPEN_OK retries with the same id; classifyOpen() answers it");
+}
+
+void test_dmshell_ledger_allows_new_sessions()
+{
+    DMShellSessionLedger ledger;
+    ledger.record(kPeer, kSession);
+    ledger.record(kPeer, 0);
+    TEST_ASSERT_FALSE(isReplayedOpen(ledger, false, 0, 0, kSession + 1, kPeer));
+    TEST_ASSERT_FALSE_MESSAGE(isReplayedOpen(ledger, false, 0, 0, kSession, kPeer + 1), "ids are per peer");
+    TEST_ASSERT_FALSE_MESSAGE(isReplayedOpen(ledger, false, 0, 0, 0, kPeer), "id 0 gets a random id, so it never repeats");
+}
+
+void test_dmshell_ledger_forgets_the_oldest_past_capacity()
+{
+    DMShellSessionLedger ledger;
+    for (uint32_t i = 0; i < DMShellSessionLedger::CAPACITY; i++)
+        ledger.record(kPeer, kSession + i);
+    TEST_ASSERT_TRUE_MESSAGE(ledger.seen(kPeer, kSession), "a full ledger still holds its oldest session");
+    ledger.record(kPeer, kSession + DMShellSessionLedger::CAPACITY);
+    TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer, kSession), "one past capacity forgets the oldest");
+    TEST_ASSERT_TRUE(ledger.seen(kPeer, kSession + 1));
+    TEST_ASSERT_TRUE(ledger.seen(kPeer, kSession + DMShellSessionLedger::CAPACITY));
+}
+
+void test_dmshell_ledger_refuses_a_damaged_file()
+{
+    DMShellSessionLedger good;
+    good.record(kPeer, kSession);
+    DMShellSessionLedger::State state = good.snapshot();
+
+    DMShellSessionLedger::State wrongMagic = state;
+    wrongMagic.magic ^= 1;
+    DMShellSessionLedger::State tooMany = state;
+    tooMany.count = DMShellSessionLedger::CAPACITY + 1;
+    DMShellSessionLedger::State badSlot = state;
+    badSlot.next = DMShellSessionLedger::CAPACITY;
+    // In range, but past the filled part of a partial ring: the next record() would land in a slot seen()
+    // never scans, so that session could be replayed.
+    DMShellSessionLedger::State skippedSlot = state;
+    skippedSlot.next = state.count + 1;
+    for (const auto *bad : {&wrongMagic, &tooMany, &badSlot, &skippedSlot}) {
+        DMShellSessionLedger ledger;
+        TEST_ASSERT_FALSE(ledger.restore(*bad));
+        TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer, kSession), "a refused file leaves the ledger empty");
+    }
+}
+
+void test_dmshell_ledger_full_ring_restores_with_any_slot()
+{
+    // Once the ring has wrapped, next is wherever the oldest entry sits, so any in-range slot is valid.
+    DMShellSessionLedger full;
+    for (uint32_t i = 0; i < DMShellSessionLedger::CAPACITY + DMShellSessionLedger::CAPACITY / 2; i++)
+        full.record(kPeer, kSession + i);
+    TEST_ASSERT_NOT_EQUAL(0, full.snapshot().next);
+    DMShellSessionLedger after;
+    TEST_ASSERT_TRUE(after.restore(full.snapshot()));
+    TEST_ASSERT_TRUE(after.seen(kPeer, kSession + DMShellSessionLedger::CAPACITY));
+}
+
+void test_dmshell_ledger_unrecord_restores_a_full_ring()
+{
+    DMShellSessionLedger ledger;
+    for (uint32_t i = 0; i < DMShellSessionLedger::CAPACITY; i++)
+        ledger.record(kPeer, kSession + i);
+    const DMShellSessionLedger::State before = ledger.snapshot();
+
+    const DMShellSessionLedger::Undo undo = ledger.record(kPeer + 1, kSession); // the one the save lost
+    ledger.unrecord(undo);
+
+    TEST_ASSERT_FALSE_MESSAGE(ledger.seen(kPeer + 1, kSession), "a record taken back must not refuse a retry");
+    TEST_ASSERT_TRUE_MESSAGE(ledger.seen(kPeer, kSession), "taking a record back must restore the entry it pushed out");
+    TEST_ASSERT_EQUAL(before.count, ledger.snapshot().count);
+    TEST_ASSERT_EQUAL(before.next, ledger.snapshot().next);
+}
+
+#if defined(MESHTASTIC_HAS_DMSHELL) && defined(FSCom)
+// The module's own use of the ledger file. Point 6 of the header.
+class DMShellModuleTestShim : public DMShellModule
+{
+  public:
+    bool open(const meshtastic_MeshPacket &mp, const meshtastic_RemoteShell &frame) { return openSession(mp, frame); }
+    bool sessionActive() const { return session.active; }
+    DMShellSessionLedger &ledger() { return sessionLedger; }
+    bool save() const { return saveSessionLedger(); }
+    void load() { loadSessionLedger(); }
+};
+
+namespace
+{
+constexpr const char *kLedgerFile = "/prefs/dmshellSessions.bin";
+constexpr const char *kLedgerTmp = "/prefs/dmshellSessions.bin.tmp";
+
+void removeLedgerFiles()
+{
+    if (FSCom.exists(kLedgerTmp))
+        FSCom.remove(kLedgerTmp);
+    if (FSCom.exists(kLedgerFile) && !FSCom.remove(kLedgerFile)) {
+        // The save-failure case leaves a directory there. Portduino's FS::rmdir() calls unlink(), which cannot
+        // remove one, so remove it by its host path.
+        const std::string hostPath = std::string(portduinoVFS->mountpoint()) + kLedgerFile;
+        ::rmdir(hostPath.c_str());
+    }
+}
+
+DMShellModuleTestShim &shellModule()
+{
+    static DMShellModuleTestShim shim; // static: OSThread-derived (Unity longjmp skips dtors on a failed assert)
+    return shim;
+}
+} // namespace
+
+void test_dmshell_open_refused_when_the_ledger_cannot_be_saved()
+{
+    removeLedgerFiles();
+    DMShellModuleTestShim &shim = shellModule();
+    shim.ledger().clear();
+    FSCom.mkdir("/prefs");
+    FSCom.mkdir(kLedgerFile); // the rename over it fails, so the save does
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = kPeer;
+    meshtastic_RemoteShell frame = meshtastic_RemoteShell_init_zero;
+    frame.op = meshtastic_RemoteShell_OpCode_OPEN;
+    frame.session_id = kSession;
+    frame.seq = kOpenSeq;
+
+    // In a child: were the failed save ignored, openSession() would fork a real shell and send OPEN_OK
+    // through a mesh this suite does not build, and the crash would not name this test.
+    int fds[2];
+    TEST_ASSERT_EQUAL(0, pipe(fds));
+    const pid_t child = fork();
+    TEST_ASSERT_NOT_EQUAL(-1, child);
+    if (child == 0) {
+        close(fds[0]);
+        const bool opened = shim.open(mp, frame);
+        const uint8_t result[3] = {opened, shim.sessionActive(), shim.ledger().seen(kPeer, kSession)};
+        const ssize_t n = write(fds[1], result, sizeof(result));
+        _exit(n == sizeof(result) ? 0 : 1);
+    }
+    close(fds[1]);
+    uint8_t result[3] = {1, 1, 1};
+    const ssize_t n = read(fds[0], result, sizeof(result));
+    close(fds[0]);
+    int status = 0;
+    waitpid(child, &status, 0);
+    removeLedgerFiles();
+
+    TEST_ASSERT_EQUAL_MESSAGE(sizeof(result), n, "openSession() went on past a failed ledger save");
+    TEST_ASSERT_FALSE_MESSAGE(result[0], "an OPEN whose session could not be persisted must fail");
+    TEST_ASSERT_FALSE_MESSAGE(result[1], "a refused OPEN must leave no session running");
+    TEST_ASSERT_FALSE_MESSAGE(result[2], "an OPEN refused for a failed save must not stay recorded, or its retry is a replay");
+}
+
+void test_dmshell_ledger_short_write_keeps_the_previous_file()
+{
+    removeLedgerFiles();
+    DMShellModuleTestShim &shim = shellModule();
+    shim.ledger().clear();
+    shim.ledger().record(kPeer, kSession);
+    TEST_ASSERT_TRUE(shim.save());
+
+    // A file size limit cuts the next save short. Its unwritten tail is the zeroed part of the ring, which
+    // the 8-bit readback in SafeFile::close() cannot tell from a complete file.
+    shim.ledger().record(kPeer, kSession + 1);
+    struct rlimit saved = {};
+    TEST_ASSERT_EQUAL(0, getrlimit(RLIMIT_FSIZE, &saved));
+    struct rlimit small = saved;
+    small.rlim_cur = 1024;
+    void (*savedHandler)(int) = signal(SIGXFSZ, SIG_IGN);
+    TEST_ASSERT_EQUAL(0, setrlimit(RLIMIT_FSIZE, &small));
+    const bool cutShortSaved = shim.save();
+    setrlimit(RLIMIT_FSIZE, &saved);
+    signal(SIGXFSZ, savedHandler);
+
+    shim.ledger().clear();
+    shim.load(); // what the next boot reads
+    const bool keptFirst = shim.ledger().seen(kPeer, kSession);
+    removeLedgerFiles();
+
+    TEST_ASSERT_FALSE_MESSAGE(cutShortSaved, "a short write is a failed save");
+    TEST_ASSERT_TRUE_MESSAGE(keptFirst, "a short write must not replace the previous ledger");
+}
+#endif
+
 // The server's window-shut retransmission, timed the way the client's has been since 0246db2. Round 10
 // on hardware: a bulk transfer with zero loss had 34% of its arriving frames be copies, because the
 // retransmission fired on the poll after every cursor advance, and its interval was one derived round
@@ -804,6 +1033,18 @@ void setup()
     RUN_TEST(test_dmshell_open_with_a_new_session_id_still_preempts);
     RUN_TEST(test_dmshell_open_from_another_peer_still_preempts);
     RUN_TEST(test_dmshell_open_with_session_id_zero_never_matches);
+    RUN_TEST(test_dmshell_ledger_refuses_a_replayed_open);
+    RUN_TEST(test_dmshell_ledger_survives_a_restart);
+    RUN_TEST(test_dmshell_ledger_answers_a_retry_of_the_running_session);
+    RUN_TEST(test_dmshell_ledger_allows_new_sessions);
+    RUN_TEST(test_dmshell_ledger_forgets_the_oldest_past_capacity);
+    RUN_TEST(test_dmshell_ledger_refuses_a_damaged_file);
+    RUN_TEST(test_dmshell_ledger_full_ring_restores_with_any_slot);
+    RUN_TEST(test_dmshell_ledger_unrecord_restores_a_full_ring);
+#if defined(MESHTASTIC_HAS_DMSHELL) && defined(FSCom)
+    RUN_TEST(test_dmshell_open_refused_when_the_ledger_cannot_be_saved);
+    RUN_TEST(test_dmshell_ledger_short_write_keeps_the_previous_file);
+#endif
     RUN_TEST(test_dmshell_ack_latency_first_sample_is_the_estimate);
     RUN_TEST(test_dmshell_ack_latency_smooths_by_a_quarter);
     RUN_TEST(test_dmshell_ack_latency_ignores_a_zero_sample);

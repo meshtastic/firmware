@@ -223,6 +223,95 @@ void test_release_files_manifest_frees_capacity(void)
     TEST_ASSERT_EQUAL_size_t(0, manifest.capacity());
 }
 
+// getFiles() used to reserve room for maxCount entries before the walk (64 x 232 B, ~15 KB), and PhoneAPI
+// keeps the result from want_config until STATE_SEND_FILEMANIFEST, after the whole NodeDB. A Station G1
+// (no PSRAM) rebooted mid-handshake with MQTT on while holding that reservation for 19 files (#12753), so
+// the result must carry no unused capacity. Fails if getFiles() reserves maxCount instead of the count.
+void test_getfiles_returns_no_unused_capacity(void)
+{
+    for (int i = 0; i < 5; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "%s/trim%d.txt", kRoot, i);
+        makeFile(p, 4);
+    }
+
+    auto files = getFiles(kRoot, 1, 64, nullptr);
+    TEST_ASSERT_EQUAL_size_t(5, files.size());
+    TEST_ASSERT_EQUAL_size_t(5, files.capacity());
+
+    // An empty walk holds nothing at all.
+    auto none = getFiles("/test_getfiles_does_not_exist", 3, 64, nullptr);
+    TEST_ASSERT_EQUAL_size_t(0, none.capacity());
+}
+
+// True when listing dir returns some entry after its last matching file: the order the old cap check needed.
+static bool entryFollowsLastMatch(const char *dir)
+{
+    File d = FSCom.open(dir, FILE_O_READ);
+    if (!d)
+        return false;
+    bool matchSeen = false, follows = false;
+    for (File f = d.openNextFile(); f && f.name()[0]; f = d.openNextFile()) {
+        const char *n = f.name();
+        const size_t len = strlen(n);
+        if (!f.isDirectory() && len && n[len - 1] != '.') {
+            matchSeen = true;
+            follows = false;
+        } else if (matchSeen) {
+            follows = true;
+        }
+        f.close();
+    }
+    d.close();
+    return follows;
+}
+
+// Exactly maxCount matching files, alongside entries that match nothing: empty directories and names
+// ending in '.'. The walk used to report truncation as soon as the count reached maxCount and another
+// entry of any kind followed, and PhoneAPI then warns the client of a truncated manifest that is complete.
+// The case needs a non-matching entry listed after the last file, and listing order depends on the backend.
+// So it is built in several directories: file names sort before the others (sorted backends), non-matching
+// entries are created before and after the files (creation order or newest first), and the names differ in
+// each directory (hash order). The test also lists each directory itself and fails if none returns an entry
+// after its last file, so a backend whose order would hide the regression fails rather than passing silently.
+// Each walk starts at a directory of its own: rmDir() leaves earlier tests' nested trees under kRoot, and the
+// depth test's tree would set wasLimited by itself.
+// Fails if collectFiles() reports the limit on reaching the cap rather than on a matching file past it.
+void test_getfiles_cap_reached_exactly_is_not_truncation(void)
+{
+    bool regressionReachable = false;
+    for (int r = 0; r < 6; r++) {
+        char root[64];
+        snprintf(root, sizeof(root), "%s/exact%d", kRoot, r);
+        FSCom.mkdir(root);
+        char p[96];
+        auto addNonMatching = [&](int i) {
+            snprintf(p, sizeof(p), "%s/zz_empty%d_%d", root, r, i);
+            FSCom.mkdir(p);
+#ifndef _WIN32 // Windows drops a trailing dot from a file name, which would make this a matching file
+            snprintf(p, sizeof(p), "%s/zz_dot%d_%d.", root, r, i);
+            makeFile(p, 4);
+#endif
+        };
+        for (int i = 0; i < 3; i++)
+            addNonMatching(i);
+        for (int i = 0; i < 3; i++) {
+            snprintf(p, sizeof(p), "%s/f%d_%d.txt", root, r, i);
+            makeFile(p, 4);
+        }
+        for (int i = 3; i < 6; i++)
+            addNonMatching(i);
+        regressionReachable |= entryFollowsLastMatch(root);
+
+        bool limited = true;
+        auto files = getFiles(root, 1, 3, &limited);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(3, files.size(), root);
+        TEST_ASSERT_FALSE_MESSAGE(limited, "a complete listing of exactly maxCount files was reported as truncated");
+    }
+    TEST_ASSERT_TRUE_MESSAGE(regressionReachable,
+                             "no directory lists an entry after its last file; this order hides the regression");
+}
+
 #endif // FSCom
 
 void setup()
@@ -240,6 +329,8 @@ void setup()
     RUN_TEST(test_getfiles_skips_dot_entries);
     RUN_TEST(test_getfiles_reports_sizes);
     RUN_TEST(test_getfiles_missing_dir_is_empty);
+    RUN_TEST(test_getfiles_returns_no_unused_capacity);
+    RUN_TEST(test_getfiles_cap_reached_exactly_is_not_truncation);
 #endif
     exit(UNITY_END());
 }

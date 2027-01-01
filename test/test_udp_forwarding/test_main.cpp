@@ -31,8 +31,7 @@ static meshtastic_MeshPacket makePacketWithTransport(meshtastic_MeshPacket_Trans
     return p;
 }
 
-struct TestUdpCapture
-{
+struct TestUdpCapture {
     int count = 0;
     IPAddress lastIp;
     uint16_t lastPort = 0;

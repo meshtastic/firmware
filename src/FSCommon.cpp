@@ -10,7 +10,9 @@
  */
 #include "FSCommon.h"
 #include "SPILock.h"
+#include "UptimeClock.h"
 #include "configuration.h"
+#include "mesh/Throttle.h"
 
 #if defined(ARCH_PORTDUINO)
 #include <filesystem>
@@ -139,6 +141,34 @@ bool renameFile(const char *pathFrom, const char *pathTo)
 #include <vector>
 
 /**
+ * Checks an untrusted filename for a ".." path component or a drive letter that could escape its root.
+ *
+ * @param name The filename to check.
+ *
+ * @return True if the filename is safe to use, false otherwise.
+ */
+bool isValidFilename(const char *name)
+{
+    if (!name || name[0] == '\0')
+        return false;
+    const bool driveLetter = (name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z');
+    if (driveLetter && name[1] == ':')
+        return false;
+    // Reject any ".." path component. Absolute paths and subdirectories are fine; they stay within
+    // the filesystem root, so only traversal out of it needs blocking.
+    for (const char *seg = name; *seg;) {
+        const char *slash = strpbrk(seg, "/\\");
+        const size_t len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if (len == 2 && seg[0] == '.' && seg[1] == '.')
+            return false;
+        if (!slash)
+            break;
+        seg = slash + 1;
+    }
+    return true;
+}
+
+/**
  * @brief Platform-agnostic filesystem format / wipe.
  *
  * On embedded targets (ESP32, NRF52, STM32WL, RP2040) this calls the
@@ -153,15 +183,51 @@ bool renameFile(const char *pathFrom, const char *pathTo)
  *
  * @return true on success, false on failure or if no filesystem is configured.
  */
+static volatile bool corruptionReported = false;
+static bool formattedThisBoot = false;
+// unset-sentinel-ok: formattedThisBoot carries the armed state, so 0 is a legal stamp
+static uint32_t lastFormatMs = 0;
+
+void fsReportCorruption()
+{
+    corruptionReported = true;
+}
+
+bool fsCorruptionReported()
+{
+    return corruptionReported;
+}
+
+void fsNoteFormat()
+{
+    lastFormatMs = Time::getMillis();
+    formattedThisBoot = true;
+}
+
+bool fsFormattedRecently()
+{
+    // Test the armed flag first, since elapsed-since-0 is inside the backoff after each wrap.
+    return formattedThisBoot && Throttle::isWithinTimespanMs(lastFormatMs, FS_FORMAT_BACKOFF_MS);
+}
+
+uint32_t fsLastFormatMs()
+{
+    return lastFormatMs;
+}
+
 bool fsFormat()
 {
 #ifdef FSCom
+    fsNoteFormat(); // On the attempt: a format that fails should not be retried without backoff either
 #if defined(ARCH_PORTDUINO)
     rmDir("/prefs");
-    return FSBegin();
+    const bool formatted = FSBegin();
 #else
-    return FSCom.format();
+    const bool formatted = FSCom.format();
 #endif
+    if (formatted)
+        corruptionReported = false;
+    return formatted;
 #else
     return false;
 #endif
@@ -196,29 +262,26 @@ bool copyFilePath(char *dest, size_t destSize, const char *path, bool *wasLimite
     return true;
 }
 
-void collectFiles(const char *dirname, uint8_t levels, size_t maxCount, std::vector<meshtastic_FileInfo> &filenames,
-                  bool *wasLimited)
+// With filenames null the walk only counts, so getFiles() can size its reservation before it collects.
+// Returns true when it stopped at a matching file that maxCount left out.
+bool collectFiles(const char *dirname, uint8_t levels, size_t maxCount, std::vector<meshtastic_FileInfo> *filenames,
+                  size_t &count, bool *wasLimited)
 {
     if (!dirname)
-        return;
+        return false;
 
     File root = FSCom.open(dirname, FILE_O_READ);
     if (!root)
-        return;
+        return false;
     if (!root.isDirectory()) {
         root.close();
-        return;
+        return false;
     }
 
+    bool full = false;
     File file = root.openNextFile();
     // file.name()[0] check is a workaround for a bug in the Adafruit LittleFS nrf52 glue (see issue 4395)
     while (file && file.name()[0]) {
-        if (filenames.size() >= maxCount) {
-            if (wasLimited)
-                *wasLimited = true;
-            file.close();
-            break;
-        }
         const char *fileName = file.name();
         if (file.isDirectory() && !pathEndsWithDot(fileName)) {
             char pathBuffer[sizeof(((meshtastic_FileInfo *)nullptr)->file_name)] = {};
@@ -231,7 +294,10 @@ void collectFiles(const char *dirname, uint8_t levels, size_t maxCount, std::vec
             file.close();
 
             if (levels && hasSubDirPath) {
-                collectFiles(pathBuffer, levels - 1, maxCount, filenames, wasLimited);
+                if (collectFiles(pathBuffer, levels - 1, maxCount, filenames, count, wasLimited)) {
+                    full = true;
+                    break;
+                }
             } else if (wasLimited) {
                 *wasLimited = true;
             }
@@ -243,13 +309,24 @@ void collectFiles(const char *dirname, uint8_t levels, size_t maxCount, std::vec
             bool hasFilePath = copyFilePath(fileInfo.file_name, sizeof(fileInfo.file_name), file.name(), wasLimited);
 #endif
             if (hasFilePath && !pathEndsWithDot(fileInfo.file_name)) {
-                filenames.push_back(fileInfo);
+                // Only a matching file past the cap is a truncation; reaching the cap is not.
+                if (count >= maxCount) {
+                    if (wasLimited)
+                        *wasLimited = true;
+                    file.close();
+                    full = true;
+                    break;
+                }
+                if (filenames)
+                    filenames->push_back(fileInfo);
+                count++;
             }
             file.close();
         }
         file = root.openNextFile();
     }
     root.close();
+    return full;
 }
 } // namespace
 #endif
@@ -280,7 +357,13 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
     // exactly when this runs. So: never let reserve() be the thing that discovers there is no room.
     // Cap at what a vector of FileInfo can hold at all: it keeps the probe's byte count from wrapping
     // for a huge maxCount, and it is also the bound reserve() would otherwise reject with a throw.
-    size_t reservedCount = std::min(maxCount, filenames.max_size());
+    maxCount = std::min(maxCount, filenames.max_size());
+    // PhoneAPI holds the result for the whole handshake, so reserve only what is there: count first (#12753).
+    size_t reservedCount = 0;
+    collectFiles(dirname, levels, maxCount, nullptr, reservedCount, wasLimited);
+    if (reservedCount == 0)
+        return filenames;
+    const size_t found = reservedCount;
     // Probe with malloc() - the allocation that returns nullptr on failure under every build (new(std::nothrow)
     // is not that: libstdc++ implements it as a try/catch around the throwing form) - free the probe, and
     // reserve the size that fit. Not airtight against a concurrent allocator, but the SPI lock the caller holds
@@ -304,13 +387,12 @@ std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, s
             *wasLimited = true;
         return filenames;
     }
-    if (reservedCount < maxCount) {
-        if (wasLimited)
-            *wasLimited = true;
-        maxCount = reservedCount;
-    }
+    if (reservedCount < found && wasLimited)
+        *wasLimited = true;
     filenames.reserve(reservedCount);
-    collectFiles(dirname, levels, maxCount, filenames, wasLimited);
+    // The count walk already reported every limit; reaching the reservation here is not a truncation.
+    size_t collected = 0;
+    collectFiles(dirname, levels, reservedCount, &filenames, collected, nullptr);
 #endif
     return filenames;
 }
