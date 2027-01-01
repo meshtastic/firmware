@@ -628,6 +628,18 @@ void RadioLibInterface::abandonWork()
 #endif
 }
 
+void RadioLibInterface::undoStart()
+{
+    disableInterrupt();
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    RadioSequence seq(this); // so the task is waiting, not part way through a readout
+    if (rxReadoutTask)
+        vTaskDelete(rxReadoutTask);
+    rxReadoutTask = nullptr;
+    rxReadoutTaskTried = false;
+#endif
+}
+
 void RadioLibInterface::dropPathWork()
 {
     RadioSequence seq(this);

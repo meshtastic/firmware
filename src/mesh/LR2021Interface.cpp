@@ -63,7 +63,10 @@ bool LR2021Interface::init()
 #endif
         return true;
     }
-    return reconfigure();
+    if (reconfigure())
+        return true;
+    undoStart(); // the base init() has started receiving, and a radio whose init() fails is destroyed
+    return false;
 }
 
 int16_t LR2021Interface::clearSideDetectors()

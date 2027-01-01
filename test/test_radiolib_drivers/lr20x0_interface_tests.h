@@ -272,17 +272,9 @@ static void test_lr20x0_applyRegulator_keeps_a_refused_SetRegMode_to_itself()
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.setCrc());
 }
 
-// Boot with a saved mesh_beacon target (MEDIUM_FAST, slot 1). Pin the whole boot-time call chain: NodeDB settings ->
-// RadioPathService rebuild -> LR2021Interface::init -> LR20x0Interface::init -> LR2021Interface::reconfigure -> buildListenSet
-// -> applySideDetectors. A saved target that shares the home RF with a faster SF makes the target
-// the main detector and the lead path a side detector. RecordingHal advances millis, so a
-// wait loop here cannot spin forever; an init that refuses or misses the side detector fails below.
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
-static void test_lr20x0_interface_boots_with_saved_beacon_target()
+static void configureEu868WithBeaconTarget()
 {
-    RecordingHal &hal = freshHal();
-    auto &iface = lr20x0Interface(hal); // constructs the shared interface once
-
     radioPathService.reset();
     moduleConfig = meshtastic_LocalModuleConfig_init_zero;
     memset(&channelFile, 0, sizeof(channelFile));
@@ -314,6 +306,21 @@ static void test_lr20x0_interface_boots_with_saved_beacon_target()
     initRegion();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, radioPathService.publishedPathCount(), "home plus saved beacon target");
+}
+#endif
+
+// Boot with a saved mesh_beacon target (MEDIUM_FAST, slot 1). Pin the whole boot-time call chain: NodeDB settings ->
+// RadioPathService rebuild -> LR2021Interface::init -> LR20x0Interface::init -> LR2021Interface::reconfigure -> buildListenSet
+// -> applySideDetectors. A saved target that shares the home RF with a faster SF makes the target
+// the main detector and the lead path a side detector. RecordingHal advances millis, so a
+// wait loop here cannot spin forever; an init that refuses or misses the side detector fails below.
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void test_lr20x0_interface_boots_with_saved_beacon_target()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal); // constructs the shared interface once
+
+    configureEu868WithBeaconTarget();
     RadioPath lead;
     TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.refFor(0), lead));
 
@@ -586,6 +593,47 @@ static void test_lr20x0_interface_reconfigure_ldroCommandCount()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, hal.count(op16(RADIOLIB_LR2021_CMD_SET_LORA_MODULATION_PARAMS)),
                                      "SF, BW and CR only; no forceLDRO write");
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// With more than one path, init() programs the detectors after the base init() is already receiving. A radio whose init()
+// fails is destroyed, so an interrupt left attached would call into freed memory.
+static void test_lr20x0_failedStartLeavesNoInterrupt()
+{
+    class CannotListen : public LR2021Interface
+    {
+      public:
+        bool *attachedBefore;
+        const RecordingHal &rec;
+        CannotListen(LockingArduinoHal *hal, const RecordingHal &rec, bool *attachedBefore)
+            : LR2021Interface(hal, 1, LR20X0_TEST_IRQ_PIN, RADIOLIB_NC, RADIOLIB_NC), attachedBefore(attachedBefore), rec(rec)
+        {
+        }
+        bool reconfigure() override
+        {
+            *attachedBefore = rec.interruptAttached;
+            return false;
+        }
+    };
+    RadioLibInterface *const savedInstance = RadioLibInterface::instance;
+    lr20x0Interface(freshHal());
+    configureEu868WithBeaconTarget();
+    RecordingHal &hal = freshHal();
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x00, 0x01, 0x18}, 1);
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, 0x00, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+    lr2021ScriptNoPendingIrq(hal);
+    RecordingLockingHal lockingHal(hal);
+    bool attachedBefore = false;
+    bool ok;
+    {
+        CannotListen radio(&lockingHal, hal, &attachedBefore);
+        ok = radio.init();
+    }
+    RadioLibInterface::instance = savedInstance;
+    TEST_ASSERT_FALSE(ok);
+    TEST_ASSERT_TRUE_MESSAGE(attachedBefore, "the base init() must have started receiving");
+    TEST_ASSERT_FALSE(hal.interruptAttached);
+}
+#endif
 
 // Only a hop between sub-GHz and 2.4 GHz needs a full begin(), which resets the chip. Each radio must judge that by its own
 // last frequency: with one on each band and a shared value, every retune looks like a hop, or a real one doesn't.
@@ -1335,6 +1383,9 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_interface_skips_reload_of_running_pram_patch);
 #endif
     RUN_TEST(test_lr20x0_interface_reconfigure_ldroCommandCount);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_lr20x0_failedStartLeavesNoInterrupt);
+#endif
     RUN_TEST(test_lr20x0_bandHopIsJudgedPerRadio);
     RUN_TEST(test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)

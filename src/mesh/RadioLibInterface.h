@@ -179,7 +179,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     // RadioLib has no CS getter, and keeps the RF switch pins private, so usesPin() reads these copies
     RADIOLIB_PIN_TYPE csPin, rfSwitchRxPin = RADIOLIB_NC, rfSwitchTxPin = RADIOLIB_NC;
 
-    /** Radio 1's RF switch pin where the variant gives it one, else the pin the driver was built with */
+    /** Radio 0's RF switch pin is the driver's own. Radio 1's is the variant's, or none. */
     RADIOLIB_PIN_TYPE rxenPin(RADIOLIB_PIN_TYPE radio0Pin) const { return ownPin(radio0Pin, LORA1_RXEN); }
     RADIOLIB_PIN_TYPE txenPin(RADIOLIB_PIN_TYPE radio0Pin) const { return ownPin(radio0Pin, LORA1_TXEN); }
     RADIOLIB_PIN_TYPE ownPin(RADIOLIB_PIN_TYPE radio0Pin, RADIOLIB_PIN_TYPE radio1Pin) const
@@ -191,6 +191,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         (void)radio1Pin;
         return radio0Pin;
     }
+
+    /** For an init() that fails once the radio is receiving: nothing may reach this object after it is destroyed */
+    void undoStart();
 
     void noteRfSwitchPins(RADIOLIB_PIN_TYPE rx, RADIOLIB_PIN_TYPE tx)
     {

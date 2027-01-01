@@ -95,8 +95,9 @@ class RecordingHal : public RadioLibHal
     void pinMode(uint32_t, uint32_t) override {}
     void digitalWrite(uint32_t, uint32_t) override {}
     uint32_t digitalRead(uint32_t pin) override { return irqPin != RADIOLIB_NC && pin == irqPin; } // BUSY low, irqPin high
-    void attachInterrupt(uint32_t, void (*)(void), uint32_t) override {}
-    void detachInterrupt(uint32_t) override {}
+    bool interruptAttached = false;
+    void attachInterrupt(uint32_t, void (*)(void), uint32_t) override { interruptAttached = true; }
+    void detachInterrupt(uint32_t) override { interruptAttached = false; }
     void delay(RadioLibTime_t ms) override { nowUs += ms * 1000; }
     void delayMicroseconds(RadioLibTime_t us) override { nowUs += us; }
     // Advances on every read, so a RadioLib wait loop always reaches its timeout instead of spinning.
