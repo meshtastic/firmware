@@ -100,6 +100,40 @@ bool serialConfigIsValid(const meshtastic_ModuleConfig_SerialConfig &config)
     return true;
 }
 
+size_t sanitizeTextMessagePayload(char *buf, size_t size)
+{
+    if (!buf)
+        return 0;
+
+    size_t out = 0;
+    for (size_t i = 0; i < size;) {
+        const size_t seqLen = utf8SequenceLength(buf + i, size - i);
+        const uint8_t b = (uint8_t)buf[i];
+        // C2 80..C2 9F is valid UTF-8 but encodes the C1 controls U+0080-U+009F
+        const bool isControl =
+            ((b < 0x20 || b == 0x7F) && b != '\n' && b != '\t') || (seqLen == 2 && b == 0xC2 && (uint8_t)buf[i + 1] < 0xA0);
+        if (seqLen == 0 || isControl) {
+            i += seqLen ? seqLen : 1; // line noise or a control character - drop it
+            continue;
+        }
+        for (size_t j = 0; j < seqLen; j++)
+            buf[out++] = buf[i + j];
+        i += seqLen;
+    }
+
+    // Trim the whitespace a terminal wraps a line in; whitespace alone is not worth a packet
+    size_t start = 0;
+    while (start < out && (buf[start] == ' ' || buf[start] == '\t' || buf[start] == '\n'))
+        start++;
+    while (out > start && (buf[out - 1] == ' ' || buf[out - 1] == '\t' || buf[out - 1] == '\n'))
+        out--;
+
+    if (start > 0)
+        memmove(buf, buf + start, out - start);
+
+    return out - start;
+}
+
 #if HAS_SERIAL_MODULE
 
 #ifdef ARCH_PORTDUINO
@@ -454,6 +488,11 @@ void SerialModule::sendTelemetry(meshtastic_Telemetry m)
  */
 void SerialModuleRadio::sendPayload(NodeNum dest, bool wantReplies)
 {
+    if (moduleConfig.serial.mode == meshtastic_ModuleConfig_SerialConfig_Serial_Mode_TEXTMSG)
+        serialPayloadSize = sanitizeTextMessagePayload(serialBytes, serialPayloadSize);
+    if (serialPayloadSize == 0)
+        return;
+
     const meshtastic_Channel *ch = (boundChannel != NULL) ? &channels.getByName(boundChannel) : NULL;
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
