@@ -771,6 +771,8 @@ class TestableRadioLibInterface : public RadioLibInterface
     {
     }
 
+    void setGfsk() { fastModem.modulation = MODULATION_GFSK; }
+
     // What getPacketTime() answers, so checkStaleRxFlags() has a max-packet window to time against
     uint32_t packetTimeMs = 0;
 
@@ -1157,6 +1159,41 @@ static void test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped()
     radioIf.receiveOnThread();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame whose header carries the CRC is delivered");
     TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+}
+
+// A GFSK frame has no LoRa header, but the SX126x still answers getLoRaRxHeaderInfo() from its LoRa registers, and
+// whatever they hold usually reads as "no CRC". GFSK CRC errors come from readData(), so the header must not be asked.
+// Regression guarded: the header-CRC check above applied to GFSK, which drops every frame received and leaves the
+// node transmitting normally but deaf.
+static void test_handleReceiveInterrupt_gfskFrameIgnoresLoRaHeaderCrc()
+{
+    RxDeliveryRig rig;
+    FakeIrqRadio phy;
+    TestableRadioLibInterface radioIf(&phy);
+    memcpy(phy.rxFrame, rig.frame, sizeof(rig.frame));
+    phy.rxFrameLen = sizeof(rig.frame);
+    radioIf.headerInfoValid = true;
+    radioIf.headerHasCrc = false;
+    radioIf.setGfsk();
+
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a GFSK frame must not be judged by a LoRa header");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf.rxBad);
+}
+
+// maxRxFrameMsec() bounds how long a detected frame may hold TX. Regression guarded: timing it as LoRa while the
+// radio runs GFSK, which holds the channel many times longer than the longest GFSK frame.
+static void test_maxRxFrameMsec_gfskUsesItsOwnAirtime()
+{
+    FakeIrqRadio phy;
+    phy.timeOnAirUsec = 200000; // the LoRa answer
+    TestableRadioLibInterface radioIf(&phy);
+    radioIf.packetTimeMs = 15;
+    TEST_ASSERT_EQUAL_UINT32(200, radioIf.maxRxFrameMsecPublic());
+    radioIf.setGfsk();
+    TEST_ASSERT_EQUAL_UINT32(15, radioIf.maxRxFrameMsecPublic());
 }
 
 // The LR2021 has been caught latching RX_DONE, with a valid header, no CRC error and a 104-byte length in its packet
@@ -2216,6 +2253,8 @@ void setup()
     RUN_TEST(test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble);
     RUN_TEST(test_handleReceiveInterrupt_capturedFrameWithoutHeaderCrcIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped);
+    RUN_TEST(test_handleReceiveInterrupt_gfskFrameIgnoresLoRaHeaderCrc);
+    RUN_TEST(test_maxRxFrameMsec_gfskUsesItsOwnAirtime);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_frameToNodeZeroIsDropped);
     RUN_TEST(test_rearmReceive_resyncsAfterTwoNodeZeroFrames);

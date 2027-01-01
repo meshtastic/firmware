@@ -196,6 +196,9 @@ bool RadioLibInterface::canSendImmediately()
 
 uint32_t RadioLibInterface::maxRxFrameMsec()
 {
+    if (isFastModem())
+        return getPacketTime(MAX_LORA_PAYLOAD_LEN); // one fixed rate: none of the LoRa coding rates below apply
+
     // A sender's header can carry any CR up to 4/8, and a hold starts before that header can be read.
     DataRate_t dr = getDataRate();
     const uint8_t ourCR = dr.lora.codingRate;
@@ -1009,7 +1012,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         uint8_t headerCR;
         bool headerHasCRC = true;
         RadioSequence seq(this);
-        headerOmitsCrc = readRxHeaderInfo(headerCR, headerHasCRC) && !headerHasCRC;
+        headerOmitsCrc = readLoRaRxHeader(headerCR, headerHasCRC) && !headerHasCRC;
     }
 
     // Asked before readData(), which empties the FIFO; the readout task asked it for a captured frame
@@ -1587,7 +1590,7 @@ void RadioLibInterface::readOutFromTask()
     f.info.len = (uint16_t)len;
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a
     // resume it never left it - and its packet status describes the frame it is receiving now, not this one.
-    f.info.headerInfoValid = readRxHeaderInfo(f.info.rxCR, f.info.hasCRC);
+    f.info.headerInfoValid = readLoRaRxHeader(f.info.rxCR, f.info.hasCRC);
     if (headerError)
         restartReceiveAfterHeaderError();
     rxReadoutFrames = rxReadoutFrames + 1;

@@ -517,6 +517,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Put radioBuffer's first numbytes on air; a subclass may launch a payload it staged during the scan */
     virtual int16_t launchTransmit(size_t numbytes);
 
+    /** readRxHeaderInfo(), or false outside LoRa: a GFSK frame has no such header, and the chip's LoRa registers would
+     *  answer with a stale one, whose missing CRC flag drops the frame */
+    bool readLoRaRxHeader(uint8_t &rxCR, bool &hasCRC) { return !isFastModem() && readRxHeaderInfo(rxCR, hasCRC); }
+
     /** SNR to report for the frame just read. GFSK measures none, so their packets carry 0, as any packet without
      *  a measured SNR does; their relay weighting uses getRelaySnr() instead. */
     float getRxSNR() { return isFastModem() ? 0 : iface->getSNR(); }

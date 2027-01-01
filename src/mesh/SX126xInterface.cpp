@@ -965,7 +965,8 @@ bool SX126xInterface::rxFrameOverlapsTxStage(size_t length)
 
 bool SX126xInterface::wantsEarlyTxStage() const
 {
-    return txStagedByRadioLib && irqPolledOverUsb();
+    // Staging watches for an arriving frame by its LoRa header, which GFSK does not raise
+    return !isFastModem() && txStagedByRadioLib && irqPolledOverUsb();
 }
 
 void SX126xInterface::stageTxEarly(meshtastic_MeshPacket *p)
