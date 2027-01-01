@@ -11,6 +11,15 @@
 // reading; the empty entry then reached clients, which showed battery 0% and airtime 0%. 2.8 stores environment
 // metrics per node too, so an empty environment request wiped the requester's sensor readings the same way.
 //
+// Readings source selection is also exercised here: a sender favorited after reception must use its cached
+// Mesh packet, while removing a favorite must still hide it without waiting for another packet.
+//
+// Local refresh eligibility must follow the displayed source: Mesh without a remote reading needs the local
+// fallback, but refreshing a local alert must not replace a currently selected remote reading.
+//
+// Pages in TelemetryScreen.cpp must start at zero on entry or after a metric change, retain a full four-second
+// dwell even at late uptime, and handle clock rollover and changed reading counts without invalid indexes.
+//
 // Every Telemetry here is zeroed with memset, padding included, as ProtobufModule::handleReceived() zeroes its scratch
 // struct before decoding: the modules recognize an empty request by comparing the variant with init_zero.
 
@@ -20,6 +29,7 @@
 #include <unity.h>
 
 #include "FSCommon.h"
+#include "UptimeClock.h"
 #include "configuration.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
@@ -63,14 +73,13 @@ class PowerProbe : public PowerTelemetryModule
 class AirQualityProbe : public AirQualityTelemetryModule
 {
   public:
+    using AirQualityTelemetryModule::getAirQualityTelemetry;
     using AirQualityTelemetryModule::handleReceivedProtobuf;
-    const meshtastic_MeshPacket *storedPacket() const { return lastMeasurementPacket; }
-    void clearStoredPacket()
+    telemetryscreen::Readings &cachedReadings() { return readings; }
+    const meshtastic_MeshPacket *storedPacket() const
     {
-        if (lastMeasurementPacket != nullptr) {
-            packetPool.release(lastMeasurementPacket);
-            lastMeasurementPacket = nullptr;
-        }
+        uint32_t atMs;
+        return readings.shown(DisplaySource::Mesh, atMs);
     }
 };
 
@@ -165,13 +174,11 @@ void setUp(void)
     environmentProbe = new EnvironmentProbe();
     powerProbe = new PowerProbe();
     airQualityProbe = new AirQualityProbe();
-    // The requester is no favorite, so the sensor screen keeps no copy of its packet: the module never frees one.
-    EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
 }
 
 void tearDown(void)
 {
-    airQualityProbe->clearStoredPacket();
+    Time::useRealClock();
     delete airQualityProbe;
     airQualityProbe = nullptr;
     powerProbe->clearStoredPacket();
@@ -326,10 +333,195 @@ void test_air_quality_reading_is_stored()
     TEST_ASSERT_EQUAL_UINT32(0x2003, airQualityProbe->storedPacket()->id);
 }
 
+void test_new_favorite_reuses_cached_mesh_reading()
+{
+    auto *node = nodeDB->getOrCreateMeshNode(REQUESTER);
+    telemetryscreen::Readings readings;
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    packet.id = 0x3001;
+    readings.storeRemote(packet);
+    uint32_t atMs;
+    TEST_ASSERT_NULL(readings.shown(telemetryscreen::Source::FavoriteNodesOnly, atMs));
+    nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    TEST_ASSERT_EQUAL_UINT32(0x3001, readings.shown(telemetryscreen::Source::FavoriteNodesOnly, atMs)->id);
+}
+
+void test_removed_favorite_falls_back_to_cached_favorite()
+{
+    constexpr NodeNum OTHER = 0x33333333;
+    auto *first = nodeDB->getOrCreateMeshNode(REQUESTER);
+    nodeInfoLiteSetBit(first, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    nodeDB->getOrCreateMeshNode(OTHER);
+    telemetryscreen::Readings readings;
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    packet.id = 0x3001;
+    readings.storeRemote(packet);
+    packet.from = OTHER;
+    packet.id = 0x3002;
+    readings.storeRemote(packet);
+    auto *second = nodeDB->getMeshNode(OTHER);
+    nodeInfoLiteSetBit(second, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    uint32_t atMs;
+    TEST_ASSERT_EQUAL_UINT32(0x3002, readings.shown(telemetryscreen::Source::FavoriteNodesOnly, atMs)->id);
+    nodeInfoLiteSetBit(second, NODEINFO_BITFIELD_IS_FAVORITE_MASK, false);
+    TEST_ASSERT_EQUAL_UINT32(0x3001, readings.shown(telemetryscreen::Source::FavoriteNodesOnly, atMs)->id);
+    nodeInfoLiteSetBit(nodeDB->getMeshNode(REQUESTER), NODEINFO_BITFIELD_IS_FAVORITE_MASK, false);
+    TEST_ASSERT_NULL(readings.shown(telemetryscreen::Source::FavoriteNodesOnly, atMs));
+}
+
+void test_local_refresh_keeps_the_selected_remote_source()
+{
+    using telemetryscreen::Source;
+    telemetryscreen::Readings readings;
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::LocalSensor));
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::Mesh));
+    TEST_ASSERT_FALSE(readings.isShowingLocal(Source::FavoriteNodesOnly));
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::Mesh));
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    TEST_ASSERT_FALSE(readings.isShowingLocal(Source::Mesh));
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::LocalSensor));
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::Mesh));
+}
+
+void test_pages_start_at_zero_and_reset_immediately()
+{
+    Time::setTestMillis(8000);
+    telemetryscreen::Pages pages;
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+    Time::advanceTestMillis(3999);
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+    Time::advanceTestMillis(1);
+    TEST_ASSERT_EQUAL(1, pages.current(3));
+    pages.reset();
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+    Time::advanceTestMillis(3999);
+    TEST_ASSERT_EQUAL(0, pages.current(3));
+}
+
+void test_pages_wrap_and_keep_modules_independent()
+{
+    Time::setTestMillis(UINT32_MAX - 1000);
+    telemetryscreen::Pages environment, airQuality;
+    TEST_ASSERT_EQUAL(0, environment.current(3));
+    Time::advanceTestMillis(4000);
+    TEST_ASSERT_EQUAL(1, environment.current(3));
+    TEST_ASSERT_EQUAL(0, airQuality.current(3));
+    Time::advanceTestMillis(4000);
+    TEST_ASSERT_EQUAL(2, environment.current(3));
+    TEST_ASSERT_EQUAL(1, airQuality.current(3));
+    TEST_ASSERT_EQUAL(0, environment.current(1));
+    TEST_ASSERT_EQUAL(0, environment.current(0));
+    TEST_ASSERT_EQUAL(0, environment.current(3));
+}
+
+void test_clearing_local_keeps_remote_readings()
+{
+    using telemetryscreen::Source;
+    telemetryscreen::Readings readings;
+    auto *node = nodeDB->getOrCreateMeshNode(REQUESTER);
+    nodeInfoLiteSetBit(node, NODEINFO_BITFIELD_IS_FAVORITE_MASK, true);
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    packet.id = 0x4001;
+    readings.storeRemote(packet);
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    readings.clearLocal();
+    uint32_t atMs;
+    TEST_ASSERT_NULL(readings.shown(Source::LocalSensor, atMs));
+    TEST_ASSERT_EQUAL(0, atMs);
+    TEST_ASSERT_EQUAL_UINT32(0x4001, readings.shown(Source::Mesh, atMs)->id);
+    TEST_ASSERT_EQUAL_UINT32(0x4001, readings.shown(Source::FavoriteNodesOnly, atMs)->id);
+    readings.clearLocal(); // Repeated failed samples must be safe.
+    readings.storeLocal(packet);
+    TEST_ASSERT_NOT_NULL(readings.shown(Source::LocalSensor, atMs));
+}
+
+void test_eink_pages_use_long_dwell_and_report_changes()
+{
+    Time::setTestMillis(UINT32_MAX - 1000);
+    telemetryscreen::Pages pages;
+    bool changed;
+    TEST_ASSERT_EQUAL(0, pages.current(3, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    Time::advanceTestMillis(29999);
+    TEST_ASSERT_EQUAL(0, pages.current(3, 30000, &changed));
+    TEST_ASSERT_FALSE(changed);
+    Time::advanceTestMillis(1);
+    TEST_ASSERT_EQUAL(1, pages.current(3, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    Time::advanceTestMillis(90000);
+    TEST_ASSERT_EQUAL(2, pages.current(3, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    TEST_ASSERT_EQUAL(2, pages.current(3, 30000, &changed));
+    TEST_ASSERT_FALSE(changed);
+    pages.reset();
+    TEST_ASSERT_EQUAL(0, pages.current(1, 30000, &changed));
+    TEST_ASSERT_TRUE(changed);
+    Time::advanceTestMillis(30000);
+    TEST_ASSERT_EQUAL(0, pages.current(1, 30000, &changed));
+    TEST_ASSERT_FALSE(changed);
+}
+
+void test_local_refresh_recovers_without_overriding_new_remote()
+{
+    using telemetryscreen::Source;
+    telemetryscreen::Readings readings;
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    readings.clearLocal();
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::Mesh));
+    readings.storeLocal(packet);
+    uint32_t atMs;
+    TEST_ASSERT_EQUAL_UINT32(LOCAL_NODE, readings.shown(Source::Mesh, atMs)->from);
+    readings.clearLocal();
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    TEST_ASSERT_FALSE(readings.isShowingLocal(Source::Mesh));
+    TEST_ASSERT_TRUE(readings.isShowingLocal(Source::LocalSensor));
+    TEST_ASSERT_FALSE(readings.isShowingLocal(Source::FavoriteNodesOnly));
+}
+
+void test_air_quality_sampling_failure_clears_only_local()
+{
+    auto &readings = airQualityProbe->cachedReadings();
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.from = REQUESTER;
+    readings.storeRemote(packet);
+    packet.from = LOCAL_NODE;
+    readings.storeLocal(packet);
+    meshtastic_Telemetry sample = meshtastic_Telemetry_init_zero;
+    // No initialized sensors can provide a valid sample in this test fixture.
+    TEST_ASSERT_FALSE(airQualityProbe->getAirQualityTelemetry(&sample));
+    uint32_t atMs;
+    TEST_ASSERT_NULL(readings.shown(telemetryscreen::Source::LocalSensor, atMs));
+    TEST_ASSERT_EQUAL_UINT32(REQUESTER, readings.shown(telemetryscreen::Source::Mesh, atMs)->from);
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_local_refresh_recovers_without_overriding_new_remote);
+    RUN_TEST(test_air_quality_sampling_failure_clears_only_local);
+    RUN_TEST(test_clearing_local_keeps_remote_readings);
+    RUN_TEST(test_eink_pages_use_long_dwell_and_report_changes);
+    RUN_TEST(test_pages_start_at_zero_and_reset_immediately);
+    RUN_TEST(test_pages_wrap_and_keep_modules_independent);
+    RUN_TEST(test_local_refresh_keeps_the_selected_remote_source);
+    RUN_TEST(test_new_favorite_reuses_cached_mesh_reading);
+    RUN_TEST(test_removed_favorite_falls_back_to_cached_favorite);
     RUN_TEST(test_empty_request_keeps_stored_metrics);
     RUN_TEST(test_request_with_reading_is_stored);
     RUN_TEST(test_reading_with_only_voltage_is_stored);

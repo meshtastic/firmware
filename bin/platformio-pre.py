@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 # trunk-ignore-all(ruff/F821)
 # trunk-ignore-all(flake8/F821): For SConstruct imports
+import os
+
 Import("env")
+
+# Opt-in display samples: ENVIRONMENT_DISPLAY_DEMO=1 pio run -e <board>
+if os.environ.get("ENVIRONMENT_DISPLAY_DEMO") == "1":
+    env.Append(CPPDEFINES=[("ENVIRONMENT_DISPLAY_DEMO", 1)])
+
 platform = env.PioPlatform()
 
 if platform.name == "native":

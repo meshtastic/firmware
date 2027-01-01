@@ -81,6 +81,36 @@ const char *vocBandLabel(VocBand b)
     }
 }
 
+namespace
+{
+// Limits in tenths of ug/m3, since IT3 for PM2.5 is 37.5
+PmBand pmBand(uint32_t ugm3, const uint16_t (&limitsTenths)[5])
+{
+    for (uint8_t i = 0; i < 5; i++)
+        if ((uint64_t)ugm3 * 10 <= limitsTenths[i])
+            return (PmBand)i;
+    return PmBand::Extreme;
+}
+} // namespace
+
+PmBand pm25Band(uint32_t ugm3)
+{
+    static const uint16_t limits[5] = {150, 250, 375, 500, 750};
+    return pmBand(ugm3, limits);
+}
+
+PmBand pm100Band(uint32_t ugm3)
+{
+    static const uint16_t limits[5] = {450, 500, 750, 1000, 1500};
+    return pmBand(ugm3, limits);
+}
+
+const char *pmBandLabel(PmBand b)
+{
+    static const char *const labels[] = {"Good", "Fair", "Moderate", "Poor", "Very poor", "Extreme"};
+    return labels[(uint8_t)b];
+}
+
 uint16_t indexFromFloat(float idx)
 {
     if (!(idx > 0.0f)) // also catches NaN
