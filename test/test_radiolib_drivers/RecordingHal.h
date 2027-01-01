@@ -38,6 +38,9 @@ class RecordingHal : public RadioLibHal
         pending.clear();
         checks.clear();
         irqPin = RADIOLIB_NC;
+        resetPin = RADIOLIB_NC;
+        resetAt = 0;
+        limited.clear();
         nowUs = 0;
     }
 
@@ -54,6 +57,17 @@ class RecordingHal : public RadioLibHal
         replies.push_back({std::move(prefix), after, std::move(head), fill});
     }
 
+    // The next `times` commands matching `prefix` are answered with `head` in the following transaction, ahead of any
+    // reply() for the same prefix: a read that fails for a while and then works.
+    void replyTimes(int times, std::vector<uint8_t> prefix, std::vector<uint8_t> head)
+    {
+        if (times > 0)
+            limited.push_back({Reply{std::move(prefix), 1, std::move(head), defaultFill}, times});
+    }
+
+    // End every replyTimes() now, whatever its count has left.
+    void endReplyTimes() { limited.clear(); }
+
     // Chip model: a command matching `prefix` whose bytes `accepts` refuses gets `status` in the first
     // byte of the next transaction, where an LRxxxx reports it: paranoid SPI's status read, or else the
     // next command's own status byte (see SENT_AFTER_REFUSAL).
@@ -65,6 +79,18 @@ class RecordingHal : public RadioLibHal
 
     // Reads high, so RadioLib's blocking scanChannel() sees its IRQ and returns; every other pin is low.
     uint32_t irqPin = RADIOLIB_NC;
+
+    // A hardware reset drops everything the chip was told: resetAt is the first transaction after the last one.
+    uint32_t resetPin = RADIOLIB_NC;
+    size_t resetAt = 0;
+
+    const std::vector<uint8_t> *lastSinceReset(const std::vector<uint8_t> &prefix) const
+    {
+        for (size_t i = transactions.size(); i-- > resetAt;)
+            if (startsWith(transactions[i].data(), transactions[i].size(), prefix))
+                return &transactions[i];
+        return nullptr;
+    }
 
     // Transactions whose leading bytes are `prefix`.
     size_t count(const std::vector<uint8_t> &prefix) const
@@ -92,7 +118,11 @@ class RecordingHal : public RadioLibHal
     }
 
     void pinMode(uint32_t, uint32_t) override {}
-    void digitalWrite(uint32_t, uint32_t) override {}
+    void digitalWrite(uint32_t pin, uint32_t value) override
+    {
+        if (resetPin != RADIOLIB_NC && pin == resetPin && value == GpioLevelLow)
+            resetAt = transactions.size();
+    }
     uint32_t digitalRead(uint32_t pin) override { return irqPin != RADIOLIB_NC && pin == irqPin; } // BUSY low, irqPin high
     void attachInterrupt(uint32_t, void (*)(void), uint32_t) override {}
     void detachInterrupt(uint32_t) override {}
@@ -129,7 +159,17 @@ class RecordingHal : public RadioLibHal
                 ++it;
             }
         }
+        bool answered = false;
+        for (auto &l : limited) {
+            if (!answered && l.second > 0 && startsWith(out, len, l.first.prefix)) {
+                l.second--;
+                pending.emplace_back(l.first, l.first.after);
+                answered = true;
+            }
+        }
         for (const auto &c : replies) {
+            if (answered && c.after)
+                continue;
             if (!startsWith(out, len, c.prefix))
                 continue;
             if (c.after)
@@ -147,6 +187,7 @@ class RecordingHal : public RadioLibHal
 
   private:
     uint8_t defaultFill;
+    std::vector<std::pair<Reply, int>> limited;     // replyTimes(), uses left
     std::vector<std::pair<Reply, uint8_t>> pending; // deferred replies, transactions still to wait
     struct Check {
         std::vector<uint8_t> prefix;
