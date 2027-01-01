@@ -27,6 +27,11 @@ class MultiRadioInterface final : public RadioInterface
   public:
     /// Radio 1 may be null. One that isn't a RadioLibInterface must implement abandonWork(), or its queue outlives a failure.
     MultiRadioInterface(std::unique_ptr<RadioInterface> radio0, std::unique_ptr<RadioInterface> radio1);
+    // A bare nullptr would otherwise pick the Radio1Maker constructor
+    MultiRadioInterface(std::unique_ptr<RadioInterface> radio0, std::nullptr_t)
+        : MultiRadioInterface(std::move(radio0), std::unique_ptr<RadioInterface>())
+    {
+    }
 
     /// Builds the driver to try next on radio 1's pins, not initialised, or null when there are no more.
     using Radio1Maker = std::unique_ptr<RadioInterface> (*)(uint8_t attempt);

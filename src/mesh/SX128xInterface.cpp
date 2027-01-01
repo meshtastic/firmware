@@ -114,6 +114,8 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
         lora.setRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
         noteRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
     }
+#elif defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
+    noteRfSwitchPins(rxenPin(SX128X_RXEN), RADIOLIB_NC); // this driver sets it, RadioLib doesn't
 #elif ARCH_PORTDUINO
     if (res == RADIOLIB_ERR_NONE && portduino_config.lora_rxen_pin.pin != RADIOLIB_NC &&
         portduino_config.lora_txen_pin.pin != RADIOLIB_NC) {

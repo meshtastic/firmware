@@ -203,6 +203,8 @@ void test_placement_pathTheRadio0AlreadyHearsNeedsNoRadio1(void)
 
 // ---------------------------------------------------------------- fakes and fixture
 
+static int chipsStarted; // by init(), whether or not they answered
+
 class FakeRadio : public RadioInterface
 {
   public:
@@ -219,6 +221,7 @@ class FakeRadio : public RadioInterface
     bool init() override
     {
         inits++;
+        chipsStarted++;
         return !failInit && applyForTest();
     }
     bool reconfigure() override
@@ -458,7 +461,10 @@ static std::unique_ptr<RadioInterface> makeFakeRadio1(uint8_t attempt)
 struct ProbedNode {
     FakeRadio *radio0 = new FakeRadio(false, true);
     MultiRadioInterface radio;
-    explicit ProbedNode(size_t fitted) : radio((fittedChip = fitted, made.clear(), prepared(radio0)), makeFakeRadio1) {}
+    explicit ProbedNode(size_t fitted)
+        : radio((fittedChip = fitted, chipsStarted = 0, made.clear(), prepared(radio0)), makeFakeRadio1)
+    {
+    }
     static std::unique_ptr<RadioInterface> prepared(FakeRadio *radio0)
     {
         TEST_ASSERT_TRUE(radio0->init());
@@ -473,6 +479,8 @@ void test_multiRadio_findsTheChipFittedAsRadio1(void)
         ProbedNode node(fitted);
         node.radio.startOthers();
         TEST_ASSERT_EQUAL_INT_MESSAGE(1, node.radio0->inits, "radio 0 was running already");
+        // Radio 0, then the 2.4 GHz chips up to the fitted one: the sub-GHz chip has no path to start on
+        TEST_ASSERT_EQUAL_INT(1 + (int)fitted, chipsStarted);
         TEST_ASSERT_NOT_NULL(node.radio.getRadio(1));
         TEST_ASSERT_EQUAL_PTR(made[fitted], node.radio.getRadio(1));
         TEST_ASSERT_EQUAL_UINT8(1, node.radio.getRadio(1)->getRadioIndex());
@@ -508,11 +516,13 @@ void test_multiRadio_radio1IsLookedForWhenAPathAppears(void)
     ProbedNode node(1);
     node.radio.startOthers();
     TEST_ASSERT_NULL(node.radio.getRadio(1));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, chipsStarted, "no chip may be started without a path");
 
     moduleConfig.mesh_beacon.broadcast_targets_count = 1;
     node.radio.dropPathWork();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     TEST_ASSERT_TRUE(node.radio.reconfigure());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, made[made.size() - 1]->resumes, "the settings change is still going on");
     node.radio.resumePathWork();
     TEST_ASSERT_NOT_NULL(node.radio.getRadio(1));
     TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(1)));
