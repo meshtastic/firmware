@@ -765,7 +765,8 @@ void RadioLibInterface::startTransmitTimer(bool withDelay, bool allowShorten)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
     if (!txQueue.empty()) {
-        uint32_t delay = !withDelay ? 1 : getTxDelayMsec();
+        meshtastic_MeshPacket *p = txQueue.getFront();  //Gets p for getTxDelayMsec
+        uint32_t delay = !withDelay ? 1 : getTxDelayMsec(p);
         scheduleTransmitDelayCompleted(delay, allowShorten); // This will implicitly enable
     }
 }

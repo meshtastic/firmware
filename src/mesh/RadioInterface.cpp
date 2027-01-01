@@ -862,22 +862,35 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
     // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
     float channelUtil = airTime->channelUtilizationPercent();
-    uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotTimeMsec +
-           PROCESSING_TIME_MSEC;
+    //uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
+    // Assuming we pick max. of CWsize and there will be a client with SNR at half the range.
+    //Delay for retransmission of own messages longer for future changes.
+    return 2 * packetAirtime + ((channelUtil < 30 ? ROUTER_BRACKET : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET : CWmax/3 )) + (ROUTER_BRACKET + REBROADCAST_BRACKET + 10 + 3 * CWmax)) * slotTimeMsec + PROCESSING_TIME_MSEC;
 }
 
 /** The delay to use when we want to send something */
-uint32_t RadioInterface::getTxDelayMsec()
+uint32_t RadioInterface::getTxDelayMsec(meshtastic_MeshPacket *p)
 {
     /** We wait a random multiple of 'slotTimes' (see definition in header file) in order to avoid collisions.
     The pool to take a random multiple from is the contention window (CW), which size depends on the
     current channel utilization. */
+    /*Routers always have 16 slots to reduce collision and to get priority.
+    Clients have 16 slots to avoid collision or 30 if there is crowding.
+    Back off is capped at 30 as that leads to cascading problems.
+    Slot times that allow 46 use 46 instead.
+    Less then 5 second reboot timer for some devices on LongSlow
+    */
     float channelUtil = airTime->channelUtilizationPercent();
-    uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
-    // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, pow_of_2(CWsize)) * slotTimeMsec;
+    //uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
+    if (SHORT_REBOOT_TIME/slotTimeMsec < TIMESLOTS_MAX) {
+        if ((config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER || config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) && config.power.is_power_saving) return random(0, LONG_TIMESLOT_TRACKER_BRACKET) * slotTimeMsec; //4 timeslots allows long timeslot trackers like LongSlow trackers to always be able to finish broadcasting before 5 second sleep.
+        else if (shouldRebroadcastEarlyLikeRouter(p)) return random(LONG_TIMESLOT_TRACKER_BRACKET, ROUTER_BRACKET + LONG_TIMESLOT_TRACKER_BRACKET) * slotTimeMsec;  //Routers get the 16 slots after tracker bracket for backoff delay.  Keeps the small tracker bracket empty.
+        else return random(LONG_TIMESLOT_TRACKER_BRACKET, (channelUtil < 30 ? ROUTER_BRACKET + LONG_TIMESLOT_TRACKER_BRACKET : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET + LONG_TIMESLOT_TRACKER_BRACKET : CWmax/3 + LONG_TIMESLOT_TRACKER_BRACKET ))) * slotTimeMsec; //Clients start with Router backoff and expand as channel utilization increases so that Routers have priority over Clients.
+    } else if (shouldRebroadcastEarlyLikeRouter(p) || ((config.device.role == meshtastic_Config_DeviceConfig_Role_TRACKER || config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) && config.power.is_power_saving)) return random(0, ROUTER_BRACKET) * slotTimeMsec;
+    else {
+        // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
+        return random(0, (channelUtil < 30 ? ROUTER_BRACKET : (channelUtil > 40 ? CWmax/3 + ROUTER_BRACKET : CWmax/3 ))) * slotTimeMsec;
+    }
 }
 
 /** The CW size to use when calculating SNR_based delays */
@@ -889,15 +902,17 @@ uint8_t RadioInterface::getCWsize(float snr)
     // The maximum value for a LoRa SNR
     const int32_t SNR_MAX = 10;
 
-    return map(snr, SNR_MIN, SNR_MAX, CWmin, CWmax);
+    return map(clamp(snr, (float)SNR_MIN, (float)SNR_MAX), SNR_MIN, SNR_MAX, CWmin, CWmax);
+    // This will make High quality signals have a high value in the 0-90 CW range.
 }
 
 /** The worst-case SNR_based packet delay */
 uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
 {
     uint8_t CWsize = getCWsize(snr);
-    // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax * slotTimeMsec) + pow_of_2(CWsize) * slotTimeMsec;
+    // offset the maximum delay for routers: (4 * CWmax * slotTimeMsec)
+    return (ROUTER_BRACKET + CWsize + REBROADCAST_BRACKET) * slotTimeMsec;
+    // Worst weight changed with change to rebroadcast delay slot
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -929,18 +944,20 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 /** The delay to use when we want to flood a message */
 uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
-    //  high SNR = large CW size (Long Delay)
-    //  low SNR = small CW size (Short Delay)
+    //  high SNR = large CW size whose time slots are near the end
+    //  low SNR = small CW size whose time slots are near the beginning
     float snr = p->rx_snr;
     uint32_t delay = 0;
     uint8_t CWsize = getCWsize(snr);
     // LOG_DEBUG("rx_snr of %f so setting CWsize to:%d", snr, CWsize);
     if (shouldRebroadcastEarlyLikeRouter(p)) {
-        delay = random(0, 2 * CWsize) * slotTimeMsec;
+        //Rebroadcast time slots from 0-5/0-15 to 0-6/0-15.
+        delay = random(0 , (CWsize * 0.1) + 7 ) * slotTimeMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
     } else {
         // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(0, pow_of_2(CWsize)) * slotTimeMsec;
+        delay = (ROUTER_BRACKET + random(CWsize , CWsize + REBROADCAST_BRACKET)) * slotTimeMsec;
+        //40 time slots bracket that can shift 90 ways based on dB
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 

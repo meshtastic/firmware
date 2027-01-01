@@ -536,7 +536,6 @@ const char *TraceRouteModule::getNodeName(NodeNum node)
 bool TraceRouteModule::startTraceRoute(NodeNum node)
 {
     LOG_INFO("TraceRoute startTraceRoute: node=0x%08x", node);
-    unsigned long now = Time::stampMillis();
 
     if (node == 0 || node == NODENUM_BROADCAST) {
         LOG_ERROR("Invalid trace route node: 0x%08x", node);
@@ -572,14 +571,25 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
         LOG_INFO("TraceRoute first init");
     }
 
+    unsigned long now = Time::stampMillis();
     if (runState == TRACEROUTE_STATE_TRACKING) {
-        LOG_INFO("TraceRoute already in progress");
+        //Gives an error message if you try to traceroute while a traceroute is in progress and blocks the attempt to traceroute.
+        unsigned long wait = clamp((trackingTimeoutMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
+        bannerText = String("Wait for ") + String(wait) + String("s");
+        resultText = "";
+        clearResultLines();
+
+        requestFocus();
+        UIFrameEvent e;
+        e.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
+        notifyObservers(&e);
+        LOG_INFO("TraceRoute has %lu seconds left", wait);
         return false;
     }
 
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
         // Cooldown
-        unsigned long wait = (cooldownMs - (now - lastTraceRouteTime)) / 1000;
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(cooldownMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
@@ -593,6 +603,39 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
         return false;
     }
 
+    if(!service) {
+        LOG_ERROR("MeshService is NULL");
+        runState = TRACEROUTE_STATE_RESULT;
+        setResultText("Service unavailable");
+        resultShowTime = millis();
+        tracingNode = 0;
+
+        requestFocus();
+        UIFrameEvent e2;
+        e2.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
+        notifyObservers(&e2);
+        return false;
+    }
+
+
+
+    // Allocate a packet directly from router like the reference code
+    meshtastic_MeshPacket *p = router->allocForSending();
+    if(!p) {
+        LOG_ERROR("TraceRoute packet alloc from router failed");
+        runState = TRACEROUTE_STATE_RESULT;
+        setResultText("Failed to send");
+        resultShowTime = millis();
+        tracingNode = 0;
+
+        requestFocus();
+        UIFrameEvent e2;
+        e2.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
+        notifyObservers(&e2);
+        return false;
+    }
+    
+   
     tracingNode = node;
     lastTraceRouteTime = now;
     runState = TRACEROUTE_STATE_TRACKING;
@@ -614,55 +657,28 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
     meshtastic_RouteDiscovery req = meshtastic_RouteDiscovery_init_zero;
     LOG_INFO("Creating RouteDiscovery protobuf");
 
-    // Allocate a packet directly from router like the reference code
-    meshtastic_MeshPacket *p = router->allocForSending();
-    if (p) {
-        // Set destination and port
-        p->to = node;
-        p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
-        p->decoded.want_response = true;
 
-        // Use reliable delivery for traceroute requests (which will be copied to traceroute responses by setReplyTo)
-        p->want_ack = true;
+    // Set destination and port
+    p->to = node;
+    p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
+    p->decoded.want_response = true;
 
-        // Manually encode the RouteDiscovery payload
-        p->decoded.payload.size =
-            pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_RouteDiscovery_msg, &req);
+    // Use reliable delivery for traceroute requests (which will be copied to traceroute responses by setReplyTo)
+    p->want_ack = true;
 
-        LOG_INFO("Packet allocated: to=0x%08x, portnum=%d, want_response=%d, payload_size=%d", p->to, p->decoded.portnum,
-                 p->decoded.want_response, p->decoded.payload.size);
-        LOG_INFO("Calling service->sendToMesh");
+    // Manually encode the RouteDiscovery payload
+    p->decoded.payload.size =
+        pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_RouteDiscovery_msg, &req);
 
-        if (service) {
-            LOG_INFO("MeshService is available, sending packet");
-            service->sendToMesh(p, RX_SRC_USER);
-            LOG_INFO("sendToMesh called for trace route to node 0x%08x", node);
-        } else {
-            LOG_ERROR("MeshService is NULL");
-            runState = TRACEROUTE_STATE_RESULT;
-            setResultText("Service unavailable");
-            resultShowTime = millis();
-            tracingNode = 0;
+    LOG_INFO("Packet allocated: to=0x%08x, portnum=%d, want_response=%d, payload_size=%d", p->to, p->decoded.portnum,
+            p->decoded.want_response, p->decoded.payload.size);
+    LOG_INFO("Calling service->sendToMesh");
 
-            requestFocus();
-            UIFrameEvent e2;
-            e2.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
-            notifyObservers(&e2);
-            return false;
-        }
-    } else {
-        LOG_ERROR("TraceRoute packet alloc from router failed");
-        runState = TRACEROUTE_STATE_RESULT;
-        setResultText("Failed to send");
-        resultShowTime = millis();
-        tracingNode = 0;
-
-        requestFocus();
-        UIFrameEvent e2;
-        e2.action = UIFrameEvent::Action::REGENERATE_FRAMESET;
-        notifyObservers(&e2);
-        return false;
-    }
+        
+    LOG_INFO("MeshService is available, sending packet");
+    service->sendToMesh(p, RX_SRC_USER);
+    LOG_INFO("sendToMesh called for trace route to node 0x%08x", node);
+    
     return true;
 }
 
@@ -702,9 +718,14 @@ void TraceRouteModule::launch(NodeNum node)
         LOG_INFO("TraceRoute first init");
     }
 
+    if (runState == TRACEROUTE_STATE_TRACKING) {
+        LOG_INFO("TraceRoute already in progress");
+        return;
+    }
+
     unsigned long now = Time::stampMillis();
     if (initialized && lastTraceRouteTime > 0 && now - lastTraceRouteTime < cooldownMs) {
-        unsigned long wait = (cooldownMs - (now - lastTraceRouteTime)) / 1000;
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(cooldownMs/1000));
         bannerText = String("Wait for ") + String(wait) + String("s");
         runState = TRACEROUTE_STATE_COOLDOWN;
         resultText = "";
@@ -717,6 +738,26 @@ void TraceRouteModule::launch(NodeNum node)
         LOG_INFO("Cooldown active, wait %lu sec before new trace route", wait);
         return;
     }
+
+    if(!service) {
+        LOG_ERROR("MeshService is NULL");
+        runState = TRACEROUTE_STATE_RESULT;
+        setResultText("Service unavailable");
+        resultShowTime = millis();
+        tracingNode = 0;
+        return;
+    }
+
+    meshtastic_MeshPacket *p = router->allocForSending();
+    if(!p) {
+        LOG_ERROR("TraceRoute packet alloc from router failed");
+        runState = TRACEROUTE_STATE_RESULT;
+        setResultText("Failed to send");
+        resultShowTime = millis();
+        tracingNode = 0;
+        return;
+    }
+    
 
     runState = TRACEROUTE_STATE_TRACKING;
     tracingNode = node;
@@ -733,41 +774,28 @@ void TraceRouteModule::launch(NodeNum node)
 
     setIntervalFromNow(1000);
 
+    
     meshtastic_RouteDiscovery req = meshtastic_RouteDiscovery_init_zero;
     LOG_INFO("Creating RouteDiscovery protobuf");
 
-    meshtastic_MeshPacket *p = router->allocForSending();
-    if (p) {
-        p->to = node;
-        p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
-        p->decoded.want_response = true;
+    
+    p->to = node;
+    p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
+    p->decoded.want_response = true;
 
-        // Use reliable delivery for traceroute requests (which will be copied to traceroute responses by setReplyTo)
-        p->want_ack = true;
+    // Use reliable delivery for traceroute requests (which will be copied to traceroute responses by setReplyTo)
+    p->want_ack = true;
 
-        p->decoded.payload.size =
-            pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_RouteDiscovery_msg, &req);
+    p->decoded.payload.size =
+        pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_RouteDiscovery_msg, &req);
 
-        LOG_INFO("Packet allocated: to=0x%08x, portnum=%d, want_response=%d, payload_size=%d", p->to, p->decoded.portnum,
-                 p->decoded.want_response, p->decoded.payload.size);
+    LOG_INFO("Packet allocated: to=0x%08x, portnum=%d, want_response=%d, payload_size=%d", p->to, p->decoded.portnum,
+             p->decoded.want_response, p->decoded.payload.size);
 
-        if (service) {
-            service->sendToMesh(p, RX_SRC_USER);
-            LOG_INFO("sendToMesh called for trace route to node 0x%08x", node);
-        } else {
-            LOG_ERROR("MeshService is NULL");
-            runState = TRACEROUTE_STATE_RESULT;
-            setResultText("Service unavailable");
-            resultShowTime = millis();
-            tracingNode = 0;
-        }
-    } else {
-        LOG_ERROR("TraceRoute packet alloc from router failed");
-        runState = TRACEROUTE_STATE_RESULT;
-        setResultText("Failed to send");
-        resultShowTime = millis();
-        tracingNode = 0;
-    }
+        
+    service->sendToMesh(p, RX_SRC_USER);
+    LOG_INFO("sendToMesh called for trace route to node 0x%08x", node);
+
 }
 
 void TraceRouteModule::handleTraceRouteResult(const String &result)
@@ -869,7 +897,7 @@ int32_t TraceRouteModule::runOnce()
 
     // Update cooldown display every second
     if (runState == TRACEROUTE_STATE_COOLDOWN) {
-        unsigned long wait = (cooldownMs - (now - lastTraceRouteTime)) / 1000;
+        unsigned long wait = clamp((cooldownMs - (now - lastTraceRouteTime)) / 1000,<unsigned long>(0),<unsigned long>(trackingTimeoutMs/1000));
         if (wait > 0) {
             String newBannerText = String("Wait for ") + String(wait) + String("s");
             bannerText = newBannerText;

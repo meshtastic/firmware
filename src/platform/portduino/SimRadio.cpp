@@ -56,7 +56,8 @@ void SimRadio::startTransmitTimer(bool withDelay)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
     if (!txQueue.empty()) {
-        uint32_t delayMsec = !withDelay ? 1 : getTxDelayMsec();
+        meshtastic_MeshPacket *p = txQueue.getFront();  //Gets p for getTxDelayMsec
+        uint32_t delayMsec = !withDelay ? 1 : getTxDelayMsec(p);
         // LOG_DEBUG("xmit timer %d", delay);
         notifyLater(delayMsec, TRANSMIT_DELAY_COMPLETED, false);
     }
