@@ -63,9 +63,6 @@ static const Module::RfSwitchMode_t lr20x0_rfswitch_table[] = {
 #define LR2021_MAX_POWER_HF 12
 #endif
 
-// Last programmed carrier; LF/HF hops use full begin() (live setOutputPower returns -706).
-static float lr20x0LastFreqMHz = 0;
-
 // Boards whose NRESET is not a GPIO (e.g. behind an IO expander) pulse it here; RadioLib's reset() is a no-op then.
 // A weak default rather than a weak reference: Mach-O ld rejects undefined weak symbols.
 extern "C" __attribute__((weak, noinline)) bool variant_pre_radio_reset(void)
@@ -255,7 +252,7 @@ template <typename T> bool LR20x0Interface<T>::init()
         startReceive(); // start receiving; if that fails, periodicRadioMaintenance() tries again
     }
 
-    lr20x0LastFreqMHz = getFreq();
+    lastFreqMHz = getFreq();
     return res == RADIOLIB_ERR_NONE;
 }
 
@@ -284,11 +281,11 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
     }
 
     const float freq = getFreq();
-    const bool bandHop = lr20x0ReconfigurePath(lr20x0LastFreqMHz, freq) == Lr20x0ReconfigurePath::FullBegin;
+    const bool bandHop = lr20x0ReconfigurePath(lastFreqMHz, freq) == Lr20x0ReconfigurePath::FullBegin;
 
     if (bandHop || patchLostInSleep) {
         if (bandHop)
-            LOG_INFO("LR20x0 LF/HF band hop %.1f -> %.1f MHz, full begin()", lr20x0LastFreqMHz, freq);
+            LOG_INFO("LR20x0 LF/HF band hop %.1f -> %.1f MHz, full begin()", lastFreqMHz, freq);
         else
             LOG_INFO("LR20x0 woke from sleep without retention, full begin() to reload the PRAM");
         // fullBegin() hardware-resets the chip, so a standby failure is survivable here
@@ -381,7 +378,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
 
     if (!deferStartReceive)
         startReceive();
-    lr20x0LastFreqMHz = freq;
+    lastFreqMHz = freq;
     return reconfigureSuccess;
 }
 
@@ -463,7 +460,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
         applyRegulator();
         applyCustomLfPaTable(freq);
 
-        lr20x0LastFreqMHz = freq;
+        lastFreqMHz = freq;
 
         res = lora.setCRC(2);
         if (res != RADIOLIB_ERR_NONE) {

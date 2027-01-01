@@ -32,8 +32,8 @@
  *   STM32WL                   -      -     none: too little flash, so MESHTASTIC_EXCLUDE_RADIO_PATHS=1
  *
  * With two radios, each path is served by one of them: RadioPlacement.h says which, MultiRadioInterface.h how to build the
- * pair. The table does not grow. Radio 0 always listens on the lead path. Radio 1 listens on a target if it can, so that
- * target stops being a visit.
+ * pair. The table does not grow. Radio 0 always listens on the lead path. Radio 1 listens on the first target it can, and on
+ * an LR2021 those that fit beside it, so they stop being visits.
  *
  * With one listen row, routing behaves as it does without the feature.
  */

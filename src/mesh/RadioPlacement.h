@@ -10,7 +10,8 @@
  *   Visit       A path no detector receives on. Its radio retunes, runs CAD there, sends and goes home.
  *
  * In id order, a path goes to radio 0 if radio 0 can hear it beside the lead path, or becomes radio 1's home if radio 1 has
- * none and can carry it. What is left is a visit, made by radio 1 where it can, so the lead path stays heard.
+ * none and can listen on it. What is left is a visit. Radio 1 makes it if it can carry the path and has a home to return to,
+ * so the lead path stays heard; otherwise radio 0 does.
  */
 
 struct RadioCapability {

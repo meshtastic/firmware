@@ -8,7 +8,7 @@
 /**
  * Two radios behind the one interface the Router knows.
  *
- * Radio 0 and radio 1 are hardware: the first and second in the Lora: list, or as the variant says. The numbers never move.
+ * Radio 0 and radio 1 are hardware, and the numbers never move. Whoever builds the pair decides which is which.
  *
  * To build a pair:
  *   1. Construct both radios. Don't call init() on either.

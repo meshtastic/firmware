@@ -118,6 +118,9 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     /** Set by sleep(): the chip slept without retention and lost its PRAM, so the next reconfigure() runs begin() */
     bool patchLostInSleep = false;
 
+    /** Last programmed carrier; LF/HF hops use full begin() (live setOutputPower returns -706). Per radio: two may differ. */
+    float lastFreqMHz = 0;
+
     /** Board LF PA table after begin(); HF keeps RadioLib default. Warn-only on setOutputPower miss. */
     void applyCustomLfPaTable(float freq);
 

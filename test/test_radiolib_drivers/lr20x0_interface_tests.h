@@ -587,6 +587,35 @@ static void test_lr20x0_interface_reconfigure_ldroCommandCount()
                                      "SF, BW and CR only; no forceLDRO write");
 }
 
+// Only a hop between sub-GHz and 2.4 GHz needs a full begin(), which resets the chip. Each radio must judge that by its own
+// last frequency: with one on each band and a shared value, every retune looks like a hop, or a real one doesn't.
+static void test_lr20x0_bandHopIsJudgedPerRadio()
+{
+    RecordingHal &hal = freshHal();
+    auto &subGhz = lr20x0Interface(hal);
+    RadioLibInterface *const savedInstance = RadioLibInterface::instance;
+    configureSinglePathEu868();
+    bootSinglePathLr2021(subGhz);
+
+    static RecordingLockingHal wideHal(hal);
+    static TestLr2021Interface *const wide = new TestLr2021Interface(&wideHal); // never destroyed, as the shared one
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_LORA_24;
+    initRegion();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+#endif
+    bootSinglePathLr2021(*wide);
+    const float wideFreq = wide->getFreq();
+    RadioLibInterface::instance = savedInstance;
+
+    configureSinglePathEu868();
+    hal.transactions.clear();
+    const bool ok = subGhz.reconfigure();
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_TRUE_MESSAGE(wideFreq > 2000.0f, "the other radio must be on 2.4 GHz");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_GET_VERSION)), "this radio never left its band");
+}
+
 // Re-arming a running RX clears the FIFO between the standby that stops it and the SetRx that restarts it.
 static void test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo()
 {
@@ -1306,6 +1335,7 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_interface_skips_reload_of_running_pram_patch);
 #endif
     RUN_TEST(test_lr20x0_interface_reconfigure_ldroCommandCount);
+    RUN_TEST(test_lr20x0_bandHopIsJudgedPerRadio);
     RUN_TEST(test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo);
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
     RUN_TEST(test_lr2021_preparationConditionRejectsFailedCorrectionAndReboot);
