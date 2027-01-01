@@ -1,6 +1,7 @@
 #if RADIOLIB_EXCLUDE_SX127X != 1
 #include "RF95Interface.h"
 #include "MeshRadio.h" // kinda yucky, but we need to know which region we are in
+#include "RF95Power.h"
 #include "RadioLibRF95.h"
 #include "configuration.h"
 #include "error.h"
@@ -14,6 +15,13 @@
 #endif
 #ifndef RF95_MAX_POWER
 #define RF95_MAX_POWER 20
+#endif
+#ifndef RF95_MIN_POWER
+#ifdef USE_RF95_RFO
+#define RF95_MIN_POWER rf95MinPower(true)
+#else
+#define RF95_MIN_POWER rf95MinPower(false)
+#endif
 #endif
 
 // if we use 20 we are limited to 1% duty cycle or hw might overheat.  For continuous operation set a limit of 17
@@ -199,6 +207,8 @@ bool RF95Interface::reinitChip()
     // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
     // config value, and the recovery path reaches begin() without passing through the params clamp
     limitPower(RF95_MAX_POWER);
+    if (power < RF95_MIN_POWER)
+        power = RF95_MIN_POWER;
 #ifndef USE_RF95_RFO
     // PA_BOOST takes 2-17 dBm or exactly 20 dBm: RadioLib rejects 18 and 19 (CN's limit is 19)
     if (power > 17 && power < 20)
@@ -273,6 +283,8 @@ int16_t RF95Interface::programModemParams()
     }
 
     limitPower(RF95_MAX_POWER);
+    if (power < RF95_MIN_POWER)
+        power = RF95_MIN_POWER;
 #ifndef USE_RF95_RFO
     // PA_BOOST takes 2-17 dBm or exactly 20 dBm: RadioLib rejects 18 and 19 (CN's limit is 19)
     if (power > 17 && power < 20)

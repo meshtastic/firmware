@@ -22,6 +22,8 @@
 #define SX128X_MAX_POWER 13
 #endif
 
+#define SX128X_MIN_POWER -18 // RadioLib rejects anything lower
+
 template <typename T>
 SX128xInterface<T>::SX128xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
                                     RADIOLIB_PIN_TYPE busy)
@@ -84,6 +86,8 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
     // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
     // config value, and the recovery path reaches begin() without passing through the params clamp
     limitPower(SX128X_MAX_POWER);
+    if (power < SX128X_MIN_POWER)
+        power = SX128X_MIN_POWER;
 
     preambleLength = 12; // 12 is the default for this chip, 32 does not RX at all
 
@@ -185,6 +189,8 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
     }
 
     limitPower(SX128X_MAX_POWER);
+    if (power < SX128X_MIN_POWER)
+        power = SX128X_MIN_POWER;
 
     err = lora.setOutputPower(power);
     if (err != RADIOLIB_ERR_NONE) {

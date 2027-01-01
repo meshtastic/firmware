@@ -40,6 +40,14 @@ static void test_lr20x0BandClassification()
     TEST_ASSERT_TRUE(isLr20x0HighBand(2420.71875f));
 }
 
+// RadioLib takes -19 dBm on the 2.4 GHz PA and -9 below 1.5 GHz. One value for both would fail init() or raise valid requests.
+static void test_lr20x0MinPower_follows_the_band()
+{
+    TEST_ASSERT_EQUAL_INT(-9, lr20x0MinPower(433.175f));
+    TEST_ASSERT_EQUAL_INT(-9, lr20x0MinPower(1500.0f));
+    TEST_ASSERT_EQUAL_INT(-19, lr20x0MinPower(2400.0f));
+}
+
 static void test_lr20x0CustomLfPaBandCoversOnly500To1000MHz()
 {
     // The board LF PA table is the datasheet's 915 MHz design; 433 MHz and anything above 1 GHz keep RadioLib's.
@@ -2055,6 +2063,7 @@ void setup()
     RUN_TEST(test_limitPower_singleGainVeryLowRequestStaysLow);
     RUN_TEST(test_limitPower_curveNormalRequestsUnchanged);
     RUN_TEST(test_lr20x0BandClassification);
+    RUN_TEST(test_lr20x0MinPower_follows_the_band);
     RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaFavoriteRouterIsLate);

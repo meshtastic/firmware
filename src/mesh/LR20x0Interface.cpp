@@ -152,6 +152,8 @@ template <typename T> bool LR20x0Interface<T>::init()
     } else {
         limitPower(LR2021_MAX_POWER); // default clamp for non-wide freq range
     }
+    if (power < lr20x0MinPower(getFreq()))
+        power = lr20x0MinPower(getFreq());
 
 #ifdef LR2021_RF_SWITCH_SUBGHZ
     pinMode(LR2021_RF_SWITCH_SUBGHZ, OUTPUT);
@@ -282,6 +284,8 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
     }
 
     const float freq = getFreq();
+    if (power < lr20x0MinPower(freq))
+        power = lr20x0MinPower(freq);
     const bool bandHop = lr20x0ReconfigurePath(lr20x0LastFreqMHz, freq) == Lr20x0ReconfigurePath::FullBegin;
 
     if (bandHop) {

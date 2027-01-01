@@ -56,6 +56,8 @@
 // Output values: 0, 34, 35, 36, 36, 37, 37, 38, 38, 38
 #define NUM_PA_POINTS 10
 #define TX_GAIN_LORA 0, 32, 32, 32, 31, 31, 30, 30, 29, 28
+// Below the PA_BOOST minimum of 2, which already puts out 34 dBm: a low request must not become 2.5 W
+#define RF95_MIN_POWER -3
 
 // Display - SH1106 OLED (128x64)
 #define USE_SH1106

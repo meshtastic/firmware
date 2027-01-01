@@ -7,6 +7,12 @@ constexpr bool isLr20x0HighBand(float frequencyMHz)
     return frequencyMHz > 1500.0f;
 }
 
+// Least power in dBm RadioLib accepts; it picks the PA by frequency, whatever the region.
+constexpr int8_t lr20x0MinPower(float frequencyMHz)
+{
+    return isLr20x0HighBand(frequencyMHz) ? -19 : -9;
+}
+
 // Band the board LF PA table (LR2021_CUSTOM_PA_TABLE) is calibrated for; elsewhere RadioLib's default table applies.
 constexpr bool isLr20x0CustomLfPaBand(float frequencyMHz)
 {
