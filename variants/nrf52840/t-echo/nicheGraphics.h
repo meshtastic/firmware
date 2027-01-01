@@ -2,7 +2,7 @@
 
 #include "configuration.h"
 
-#ifdef MESHTASTIC_INCLUDE_NICHE_GRAPHICS
+#ifdef MESHTASTIC_INCLUDE_INKHUD
 
 // InkHUD-specific components
 // ---------------------------
@@ -125,6 +125,28 @@ void setupNicheGraphics()
 
     // Begin handling button events
     buttons->start();
+}
+
+#elif defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS)
+
+#include "graphics/BaseUIEInkDisplay.h"
+#include "graphics/eink/Panels/GDEY0154D67.h"
+
+class TEchoPanel : public NicheGraphics::Panels::GDEY0154D67
+{
+  public:
+    uint8_t rotation() const override { return 3; }
+};
+
+void setupNicheGraphics() {}
+
+NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI()
+{
+    TEchoPanel panel; // SPI1 and the PIN_EINK_* pins from variant.h
+    auto *display = new NicheGraphics::BaseUIEInkDisplay(panel.create(), panel.rotation());
+    // The same limit as InkHUD on this board
+    display->setDisplayResilience(20);
+    return display;
 }
 
 #endif
