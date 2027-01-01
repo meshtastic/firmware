@@ -217,7 +217,7 @@ static inline uint16_t clampBandwidthCode(uint16_t bwCode)
 /// GFSK presets: a local extension (72..75), not part of meshtastic/protobufs
 static inline bool isFastModemPreset(meshtastic_Config_LoRaConfig_ModemPreset preset)
 {
-    return preset >= PRESET(GFSK_TURBO) && preset <= PRESET(GFSK_LONG);
+    return HAS_FAST_MODEM && preset >= PRESET(GFSK_TURBO) && preset <= PRESET(GFSK_LONG);
 }
 
 static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, FastModemParams &p)
@@ -250,7 +250,7 @@ static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset 
                                        uint8_t &cr)
 {
     FastModemParams fast;
-    if (fastModemParams(preset, wideLora, fast)) {
+    if (HAS_FAST_MODEM && fastModemParams(preset, wideLora, fast)) {
         // sf/cr are unused by these modems; keep LoRa-valid values for code that still reads them
         bwKHz = fast.bwKHz;
         sf = 7;

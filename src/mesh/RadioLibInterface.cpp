@@ -608,7 +608,8 @@ void RadioLibInterface::onNotify(uint32_t notification)
             if (!adoptReceiveArmedFromIsr())
                 startReceive();
         }
-        noteTxEnd();
+        if (HAS_FAST_MODEM)
+            noteTxEnd();
         setTransmitDelay();
         finishSentPacket(sent); // outside the lock: it only logs airtime and prints
         break;
@@ -684,7 +685,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
                 if (txp->tx_after && !Throttle::deadlinePassedAt(now, txp->tx_after)) {
                     // There's still some delay pending on this packet, so resume waiting for it to elapse
                     notifyLater(txp->tx_after - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
-                } else if (const uint32_t gap = minTxGapRemainingMsec(now)) {
+                } else if (const uint32_t gap = HAS_FAST_MODEM ? minTxGapRemainingMsec(now) : 0) {
                     // The backoff already holds the radio's minimum delay, but a packet whose tx_after was set long
                     // ago would otherwise leave right behind our last frame: keep the gap a receiver needs
                     notifyLater(gap, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);

@@ -253,7 +253,8 @@ bool SX126xInterface::reinitChip()
 
     if (res == RADIOLIB_ERR_NONE)
         res = isFastModem() ? setGfskFrame() : lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
-    activeModulation = isFastModem() ? MODULATION_GFSK : MODULATION_LORA;
+    if (HAS_FAST_MODEM)
+        activeModulation = isFastModem() ? MODULATION_GFSK : MODULATION_LORA;
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     // begin() applied the optimization table; re-apply the fixed PA config.
@@ -270,7 +271,11 @@ int16_t SX126xInterface::beginModem(bool useRegulatorLDO)
 {
     // The chip type's own begin()/beginFSK(): each sets the frequency, power and TCXO, and applies the PA clamping fix
     // (datasheet 15.2) on the chips that need it
-    return isFastModem() ? beginChipFsk(useRegulatorLDO) : beginChip(useRegulatorLDO);
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    if (isFastModem())
+        return beginChipFsk(useRegulatorLDO);
+#endif
+    return beginChip(useRegulatorLDO);
 }
 
 int16_t SX126xInterface::setGfskFrame()

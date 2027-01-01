@@ -52,8 +52,10 @@ class SX126xInterface : public RadioLibInterface
 
     static const uint8_t GFSK_PREAMBLE_BITS = 32;
 
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     /** lora.beginFSK() with the current GFSK preset, the same way: each chip type has its own */
     virtual int16_t beginChipFsk(bool useRegulatorLDO) = 0;
+#endif
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     /** setOutputPower(power, false): the overload that skips the optimization table exists only per chip type */
@@ -104,7 +106,9 @@ class SX126xInterface : public RadioLibInterface
         return isFastModem() ? gfskPacketTimeMsec(pl) : computePacketTime(lora, pl, received);
     }
 
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || m == MODULATION_GFSK; }
+#endif
 
     bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
     {

@@ -134,7 +134,11 @@ class RadioInterface
     };
 
     // Read per decision so a modem change takes effect without caching a second set of timings.
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     virtual RadioTiming getRadioTiming() const { return {slotTimeMsec, PROCESSING_TIME_MSEC, 0}; }
+#else
+    RadioTiming getRadioTiming() const { return {slotTimeMsec, PROCESSING_TIME_MSEC, 0}; }
+#endif
 
     uint32_t computeSlotTimeMsec();
 
@@ -202,8 +206,10 @@ class RadioInterface
     /// multiband chips like the LR1121 keep the default.
     virtual bool supportsSubGhz() { return true; }
 
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     /// Whether the chip can run the presets of this modulation
     virtual bool supportsModulation(RadioModulation m) { return m == MODULATION_LORA; }
+#endif
 
     /// Prepare hardware for sleep.  Call this _only_ for deep sleep, not needed for light sleep.
     virtual bool sleep() { return true; }
@@ -264,7 +270,11 @@ class RadioInterface
     [[nodiscard]] uint32_t getTxDelayMsecWeightedWorst(float snr);
 
     /** SNR that weights a rebroadcast of p: its rx_snr, or an estimate where the modem measures none */
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     [[nodiscard]] virtual float getRelaySnr(const meshtastic_MeshPacket *p) const { return p->rx_snr; }
+#else
+    [[nodiscard]] float getRelaySnr(const meshtastic_MeshPacket *p) const { return p->rx_snr; }
+#endif
 
     /** Returns true if we should rebroadcast early like a ROUTER */
     [[nodiscard]] bool shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p);
@@ -386,7 +396,11 @@ class RadioInterface
      *
      * These parameters will be pull from the channelSettings global
      */
-    virtual void applyModemConfig();
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    virtual void applyModemConfig(); // virtual for the test radios
+#else
+    void applyModemConfig();
+#endif
 
     /// Return 0 if sleep is okay. A non-NULL argument means the radio is about to be powered
     /// down (deep sleep / shutdown), see doPreflightSleep()

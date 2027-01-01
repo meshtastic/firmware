@@ -541,6 +541,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     static constexpr uint32_t FAST_MIN_TX_GAP_MSEC = 10;
     static constexpr uint32_t FAST_PROCESSING_TIME_MSEC = 1000;
 
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     RadioTiming getRadioTiming() const override
     {
         return isFastModem() ? RadioTiming{FAST_SLOT_TIME_MSEC, FAST_PROCESSING_TIME_MSEC, FAST_MIN_TX_GAP_MSEC}
@@ -555,6 +556,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
             return RadioInterface::getRelaySnr(p);
         return constrain((float)p->rx_rssi - fastModem.sensitivityDbm - 20.0f, -20.0f, 10.0f);
     }
+#endif
 
     /** The packet the running channel scan is clearing the way for, so the scan can stage it; null otherwise */
     meshtastic_MeshPacket *scanForTx = nullptr;

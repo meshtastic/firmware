@@ -48,8 +48,12 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_STD[] = {
 
 // The GFSK presets need an SX126x (applyModemConfig() refuses them on other chips)
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_EU_868[] = {
-    PRESET(LONG_FAST),     PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST), PRESET(SHORT_SLOW), PRESET(SHORT_FAST),
-    PRESET(LONG_MODERATE), PRESET(GFSK_TURBO), PRESET(GFSK_FAST),   PRESET(GFSK_MEDIUM), PRESET(GFSK_LONG),  MODEM_PRESET_END};
+    PRESET(LONG_FAST),  PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW),   PRESET(MEDIUM_FAST),
+    PRESET(SHORT_SLOW), PRESET(SHORT_FAST), PRESET(LONG_MODERATE),
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    PRESET(GFSK_TURBO), PRESET(GFSK_FAST),  PRESET(GFSK_MEDIUM),   PRESET(GFSK_LONG),
+#endif
+    MODEM_PRESET_END};
 
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_UNDEF[] = {PRESET(LONG_FAST), MODEM_PRESET_END};
 
@@ -1502,6 +1506,8 @@ void RadioInterface::applyModemConfig()
             clampConfigLora(loraConfig);
             newRegion = myRegion = getRegion(loraConfig.region);
         }
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+        // Without these presets no region lists them, so the clamp above has already replaced one
         if (isFastModemPreset(loraConfig.modem_preset) &&
             (!fastModemParams(loraConfig.modem_preset, newRegion->wideLora, fastModem) ||
              !supportsModulation(fastModem.modulation))) {
@@ -1513,6 +1519,7 @@ void RadioInterface::applyModemConfig()
             channels.onConfigChanged(); // the default channel is named after the preset, so rehash it
         }
         fastModemParams(loraConfig.modem_preset, newRegion->wideLora, fastModem);
+#endif
         uint8_t newcr;
         modemPresetToParams(loraConfig.modem_preset, newRegion->wideLora, bw, sf, newcr);
         // If custom CR is being used already, check if the new preset is higher
@@ -1529,7 +1536,8 @@ void RadioInterface::applyModemConfig()
         }
 
     } else { // if not using preset, then just use the custom settings
-        fastModem = FastModemParams();
+        if (HAS_FAST_MODEM)
+            fastModem = FastModemParams();
         if (validateConfigLora(loraConfig)) {
         } else {
             LOG_WARN("Invalid LoRa config, can't apply modem config - fall back to %s defaults", newRegion->name);

@@ -2,7 +2,8 @@
 
 #include <stdint.h>
 
-// Build flag for images with no room for GFSK (STM32WL): with this false the compiler drops the code behind it
+// Build flag for images with no room for GFSK (STM32WL). Code behind HAS_FAST_MODEM or isFastModem() is then dropped by the
+// compiler; virtual functions, which it would keep for their vtable slot, are left out with #if.
 #if MESHTASTIC_EXCLUDE_FAST_MODEM
 static constexpr bool HAS_FAST_MODEM = false;
 #else
