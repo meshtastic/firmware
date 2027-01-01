@@ -13,10 +13,10 @@ template <class T> class LR20x0FrameRead : public T
     {
         const bool headerValid = this->getIrqStatus() & RADIOLIB_LR2021_IRQ_LORA_HEADER_VALID; // T::readData() clears it
         const int16_t state = T::readData(data, len);
-        if (state != RADIOLIB_ERR_NONE && state != RADIOLIB_ERR_CRC_MISMATCH && state != RADIOLIB_ERR_LORA_HEADER_DAMAGED)
-            return state; // nothing was read
-        // clearRxFifo() is private in RadioLib
+        // Whatever readData() returned: it can fail after it has read the frame. clearRxFifo() is private in RadioLib.
         const int16_t cleared = module->SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO, NULL, 0, true, true);
+        if (state != RADIOLIB_ERR_NONE && state != RADIOLIB_ERR_CRC_MISMATCH && state != RADIOLIB_ERR_LORA_HEADER_DAMAGED)
+            return state;
         RADIOLIB_ASSERT(cleared);
         return headerValid ? state : RADIOLIB_ERR_LORA_HEADER_DAMAGED; // we only ever use explicit headers
     }
