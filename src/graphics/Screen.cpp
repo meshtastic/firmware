@@ -345,9 +345,7 @@ void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_option
     NotificationRenderer::alertBannerCallback = banner_overlay_options.bannerCallback;
     NotificationRenderer::curSelected = banner_overlay_options.InitialSelected;
     NotificationRenderer::pauseBanner = false;
-    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = banner_overlay_options.notificationType;
-    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
@@ -368,9 +366,7 @@ void Screen::showNodePicker(const char *message, uint32_t durationMs, std::funct
     NotificationRenderer::alertBannerCallback = bannerCallback;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::curSelected = 0;
-    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = notificationTypeEnum::node_picker;
-    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
 
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
@@ -392,12 +388,10 @@ void Screen::showNumberPicker(const char *message, uint32_t durationMs, uint8_t 
     NotificationRenderer::alertBannerCallback = bannerCallback;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::curSelected = 0;
-    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     if (useBase16)
         NotificationRenderer::current_notification_type = notificationTypeEnum::hex_picker;
     else
         NotificationRenderer::current_notification_type = notificationTypeEnum::number_picker;
-    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
     NotificationRenderer::numDigits = digits;
     NotificationRenderer::currentNumber = 0;
 
@@ -423,9 +417,7 @@ void Screen::showAlphanumericPicker(const char *message, const char *initialText
     NotificationRenderer::textInputCallback = bannerCallback;
     NotificationRenderer::pauseBanner = false;
     NotificationRenderer::curSelected = 0;
-    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = notificationTypeEnum::alphanumeric_picker;
-    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
     NotificationRenderer::numDigits = length;
 
     // Seed each position from initialText (uppercased & filtered to A-Z/0-9), defaulting to 'A'.
@@ -463,9 +455,7 @@ void Screen::showTextInput(const char *header, const char *initialText, uint32_t
     NotificationRenderer::alertBannerMessage[255] = '\0';
     NotificationRenderer::alertBannerUntil = (durationMs == 0) ? 0 : Time::timerEndsAtMillis(durationMs);
     NotificationRenderer::pauseBanner = false;
-    const notificationTypeEnum previousType = NotificationRenderer::current_notification_type;
     NotificationRenderer::current_notification_type = notificationTypeEnum::text_input;
-    onOverlayTypeChanged(previousType, NotificationRenderer::current_notification_type);
 
     // Set the overlay using the same pattern as other notification types
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
@@ -540,7 +530,9 @@ void Screen::showContactQR(uint32_t targetNodeNum)
 
     strncpy(NotificationRenderer::alertBannerMessage, "Contact QR", sizeof(NotificationRenderer::alertBannerMessage) - 1);
     NotificationRenderer::alertBannerMessage[sizeof(NotificationRenderer::alertBannerMessage) - 1] = '\0';
-    NotificationRenderer::alertBannerUntil = 0;
+    static constexpr uint32_t kContactQrTimeoutMs = 60000;
+    // Auto-dismiss after 60 s to prevent OLED burn-in and indefinite battery drain while keeping it awake to scan.
+    NotificationRenderer::alertBannerUntil = Time::timerEndsAtMillis(kContactQrTimeoutMs);
     NotificationRenderer::alertBannerOptions = 0;
     NotificationRenderer::optionsArrayPtr = nullptr;
     NotificationRenderer::optionsEnumPtr = nullptr;
@@ -571,16 +563,6 @@ void Screen::flushDeferredFrameRebuild()
         pendingFrameRebuild = false;
         pendingFrameFocus = FOCUS_PRESERVE;
         setFrames(focus);
-    }
-}
-
-void Screen::onOverlayTypeChanged(notificationTypeEnum previousType, notificationTypeEnum nextType)
-{
-    if (previousType == notificationTypeEnum::contact_qr && nextType != notificationTypeEnum::contact_qr) {
-        NotificationRenderer::clearContactQR();
-    }
-    if (!isModalOverlayActive()) {
-        flushDeferredFrameRebuild();
     }
 }
 
@@ -1413,6 +1395,14 @@ int32_t Screen::runOnce()
         return 0;
     }
 
+#if HAS_CONTACT_QR
+    if (NotificationRenderer::current_notification_type != notificationTypeEnum::contact_qr &&
+        NotificationRenderer::contactQrModules) {
+        NotificationRenderer::clearContactQR();
+    }
+#endif
+    flushDeferredFrameRebuild();
+
     // this must be before the frameState == FIXED check, because we always
     // want to draw at least one FIXED frame before doing forceDisplay
     updateUiFrame(ui);
@@ -1442,19 +1432,16 @@ int32_t Screen::runOnce()
         forceDisplay();
     }
 
-    uint32_t nextDelayMs = 1000 / targetFramerate;
 #if HAS_CONTACT_QR
+    uint32_t contactQrKeepAwakeMs = 0;
     if (NotificationRenderer::current_notification_type == notificationTypeEnum::contact_qr &&
         NotificationRenderer::isOverlayBannerShowing()) {
         const uint32_t screenOnMs = Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs);
-        const uint32_t keepAwakeIntervalMs = std::min<uint32_t>(2000, std::max<uint32_t>(200, screenOnMs / 3));
+        contactQrKeepAwakeMs = std::min<uint32_t>(2000, std::max<uint32_t>(200, screenOnMs / 3));
         static uint32_t lastContactQrKeepAwakeMs = 0;
-        if (Throttle::hasElapsed(lastContactQrKeepAwakeMs, keepAwakeIntervalMs)) {
+        if (Throttle::hasElapsed(lastContactQrKeepAwakeMs, contactQrKeepAwakeMs)) {
             lastContactQrKeepAwakeMs = Time::getMillis();
             powerFSM.trigger(EVENT_INPUT);
-        }
-        if (keepAwakeIntervalMs < nextDelayMs) {
-            nextDelayMs = keepAwakeIntervalMs;
         }
     }
 #endif
@@ -1486,6 +1473,12 @@ int32_t Screen::runOnce()
     // soon, otherwise just 1 fps (to save CPU) We also ask to be called twice
     // as fast as we really need so that any rounding errors still result with
     // the correct framerate
+    uint32_t nextDelayMs = 1000 / targetFramerate;
+#if HAS_CONTACT_QR
+    if (contactQrKeepAwakeMs > 0 && contactQrKeepAwakeMs < nextDelayMs) {
+        nextDelayMs = contactQrKeepAwakeMs;
+    }
+#endif
     return nextDelayMs;
 }
 
