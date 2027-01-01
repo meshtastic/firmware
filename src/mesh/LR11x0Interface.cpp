@@ -789,7 +789,7 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
                                        .detMin = RADIOLIB_LR11X0_CAD_PARAM_DEFAULT,
                                        .exitMode = RADIOLIB_LR11X0_CAD_EXIT_MODE_RX,
                                        .rxTimeout = cadRxTimeoutUsec,
-                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
+                                       .rxSymbols = 0, // 0 is no sync timeout; RadioLib sends it with every scan
                                        .irqFlags = cadIrqFlags,
                                        .irqMask = cadIrqFlags}}; // ignored: startChannelScan() sends irqFlags twice
     int16_t result = trySetStandby();

@@ -676,7 +676,7 @@ bool SX126xInterface::isChannelActive()
                                        .detMin = RADIOLIB_SX126X_CAD_PARAM_DEFAULT,
                                        .exitMode = RADIOLIB_SX126X_CAD_GOTO_RX,
                                        .rxTimeout = cadRxTimeoutUsec,
-                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
+                                       .rxSymbols = 0, // 0 is no sync timeout
                                        .irqFlags = cadIrqFlags,
                                        .irqMask = cadIrqMask}};
 #ifdef ARCH_PORTDUINO

@@ -809,7 +809,7 @@ template <typename T> bool LR20x0Interface<T>::isChannelActive()
                                        .detMin = RADIOLIB_LR2021_CAD_PARAM_DEFAULT,
                                        .exitMode = CAD_EXIT_MODE_RX,
                                        .rxTimeout = cadRxTimeoutUsec,
-                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
+                                       .rxSymbols = 0, // 0 is no sync timeout; RadioLib sends it with every scan
                                        // DS rev 2.2 6.8.3: only routes IRQs to a pin, so keep
                                        // preamble/header off it - they would fire the ISR mid-frame
                                        .irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_RX_DONE) |
