@@ -17,7 +17,7 @@
 static void test_lr11x0_setFrequency_sends_hertz()
 {
     LR11X0_RADIO(hal);
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(915.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(RADIOLIB_UNIT_MEGA(915)));
     const auto *t = hal.first(op16(RADIOLIB_LR11X0_CMD_SET_RF_FREQUENCY));
     TEST_ASSERT_NOT_NULL(t);
     TEST_ASSERT_EQUAL_UINT32(6, t->size());
@@ -29,7 +29,7 @@ static void test_lr11x0_lora_modulation_setters_send_modulation_params()
 {
     LR11X0_RADIO(hal);
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(9));
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(250.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250)));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5, true));
     TEST_ASSERT_EQUAL_UINT32(3, hal.count(op16(RADIOLIB_LR11X0_CMD_SET_MODULATION_PARAMS)));
 }
@@ -83,7 +83,7 @@ static ChannelScanConfig_t lr11x0CadConfig(uint8_t exitMode = RADIOLIB_LR11X0_CA
                     .detPeak = RADIOLIB_LR11X0_CAD_PARAM_DEFAULT,
                     .detMin = RADIOLIB_LR11X0_CAD_PARAM_DEFAULT,
                     .exitMode = exitMode,
-                    .timeout = 0,
+                    .rxTimeout = 0,
                     .irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS,
                     .irqMask = RADIOLIB_IRQ_CAD_DEFAULT_MASK}};
 }

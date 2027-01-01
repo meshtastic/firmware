@@ -76,7 +76,7 @@ class TestLr2021Interface : public LR2021Interface
     void setSpreadingFactor(uint8_t sf) { TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, lora.setSpreadingFactor(sf)); }
 
     // begin() also tunes before it writes the SF, and that ordering is load-bearing: the SF write ends
-    // in the DC-DC workaround's closing setFrequency(freqMHz), so without a frequency it fails with
+    // in the DC-DC workaround's closing setFrequency(freqHz), so without a frequency it fails with
     // INVALID_FREQUENCY (see lr2021Tune).
     void tune(RecordingHal &hal) { lr2021Tune(hal, lora); }
 };

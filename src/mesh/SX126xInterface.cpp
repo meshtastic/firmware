@@ -135,7 +135,7 @@ bool SX126xInterface::reinitChip()
     int res = beginChip(useRegulatorLDO);
     // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
     // follow it so logs and later begin() calls reflect the oscillator actually in use.
-    if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage == 0)
+    if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage == RadioLibTCXOVoltage_t::VoltageNone)
         tcxoVoltage = 0;
 
     // Chip answered but would not start on the TCXO: retry on the XTAL. CHIP_NOT_FOUND is a
@@ -156,7 +156,7 @@ bool SX126xInterface::reinitChip()
     }
 #endif
     if (res == RADIOLIB_ERR_NONE) {
-        applyTcxoStartupDelay(lora, tcxoVoltage);
+        applyTcxoStartupDelay(lora, radioLibTcxoVoltage(tcxoVoltage));
 #ifdef SX126X_PA_RAMP_US
         // Set custom PA ramp time for boards requiring longer stabilization (e.g., T-Beam 1W needs >800us)
         lora.setPaRampTime(SX126X_PA_RAMP_US);
@@ -273,7 +273,7 @@ int16_t SX126xInterface::programModemParams()
         return err;
     }
 
-    err = lora.setBandwidth(bw);
+    err = lora.setBandwidth(radioLibBwHz(bw));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX126X setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
         return err;
@@ -303,7 +303,7 @@ int16_t SX126xInterface::programModemParams()
         return err;
     }
 
-    err = lora.setFrequency(getFreq());
+    err = lora.setFrequency(radioLibFreqHz(getFreq()));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX126X setFrequency(%.3f) %s%d", getFreq(), radioLibErr, err);
         return err;
@@ -493,7 +493,7 @@ void SX126xInterface::addReceiveMetadata(meshtastic_MeshPacket *mp)
     mp->rx_rssi -= loraFEMInterface.getRxLnaGainDb();
 #endif
     mp->has_rx_rssi = true; // rx_rssi has explicit presence - a genuine reading must be marked present to survive encoding
-    LOG_TRACE("Corrected frequency offset: %f", lora.getFrequencyError());
+    LOG_TRACE("Corrected frequency offset: %d Hz", (int)lora.getFrequencyError());
 }
 
 /** We override to turn on transmitter power as needed.
@@ -675,7 +675,8 @@ bool SX126xInterface::isChannelActive()
                                        .detPeak = RADIOLIB_SX126X_CAD_PARAM_DEFAULT,
                                        .detMin = RADIOLIB_SX126X_CAD_PARAM_DEFAULT,
                                        .exitMode = RADIOLIB_SX126X_CAD_GOTO_RX,
-                                       .timeout = cadRxTimeoutUsec,
+                                       .rxTimeout = cadRxTimeoutUsec,
+                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
                                        .irqFlags = cadIrqFlags,
                                        .irqMask = cadIrqMask}};
 #ifdef ARCH_PORTDUINO
@@ -734,7 +735,7 @@ int16_t SX126xInterface::scanChannelForTx(const ChannelScanConfig_t &cfg)
     if (res == RADIOLIB_ERR_NONE)
         res = lora.clearIrqFlags(RADIOLIB_SX126X_IRQ_ALL);
     // As RadioLib's setCad(): a default detection peak is SF + 13, and the timeout counts 15.625 us steps
-    const uint32_t timeoutRaw = (uint32_t)((float)cfg.cad.timeout / 15.625f);
+    const uint32_t timeoutRaw = (uint32_t)((float)cfg.cad.rxTimeout / 15.625f);
     const uint8_t cadParams[7] = {
         cfg.cad.symNum,
         cfg.cad.detPeak != RADIOLIB_SX126X_CAD_PARAM_DEFAULT ? cfg.cad.detPeak : (uint8_t)(sf + 13),
@@ -1060,7 +1061,7 @@ bool SX126xInterface::resetAGC()
 
     // 5. Re-calibrate image rejection for actual operating frequency
     //    Calibrate(0x7F) defaults to 902-928 MHz which is wrong for other regions.
-    lora.calibrateImage(getFreq());
+    lora.calibrateImage(radioLibFreqHz(getFreq()));
     // 6. CalibrateImage keeps working internally after it returns, and BUSY does not
     //    stay asserted for it; a register write in that window fails write-verify
     //    (RADIOLIB_ERR_SPI_WRITE_FAILED) and stalls the chip.

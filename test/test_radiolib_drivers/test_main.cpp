@@ -25,7 +25,7 @@
 // models that refusal; lr20x0_interface_tests.h runs LR20x0Interface::isChannelActive() against it,
 // so a firmware change that sends a refused exit byte fails here.
 //
-// The RadioLib pin (master commit 5878f99, after the 7.8.1 tag) has these changes, and the suite pins
+// The RadioLib pin (master commit 34459e8, after the 8.0.0 tag) has these changes, and the suite pins
 // them: the LR2021 LoRa CAD exit defines (#1882, after 7.8.1), the status of payload-less commands
 // (f1af229, 7.8.0), the SX128x first-byte status (#1872, 7.8.0), and the DC-DC workaround's retune
 // and error path (#1864, #1880).

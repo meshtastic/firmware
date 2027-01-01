@@ -17,7 +17,7 @@
 static void test_sx127x_setFrequency_writes_the_frf_registers()
 {
     SX127X_RADIO(hal);
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(915.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(RADIOLIB_UNIT_MEGA(915)));
     // frf = 915 MHz * 2^19 / 32 MHz = 0xE4C000
     TEST_ASSERT_EQUAL_HEX8(0xE4, hal.registers[RADIOLIB_SX127X_REG_FRF_MSB]);
     TEST_ASSERT_EQUAL_HEX8(0xC0, hal.registers[RADIOLIB_SX127X_REG_FRF_MID]);
@@ -49,7 +49,7 @@ static void test_sx127x_setPreambleLength_writes_both_bytes()
 static void test_sx127x_other_setters_and_modes_succeed()
 {
     SX127X_RADIO(hal);
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(250.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250)));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setOutputPower(17));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.standby());

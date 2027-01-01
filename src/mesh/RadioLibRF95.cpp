@@ -7,17 +7,16 @@
 
 RadioLibRF95::RadioLibRF95(Module *mod) : SX1278(mod) {}
 
-int16_t RadioLibRF95::begin(float freq, float bw, uint8_t sf, uint8_t cr, uint8_t syncWord, int8_t power, uint16_t preambleLength,
-                            uint8_t gain)
+int16_t RadioLibRF95::begin(const ConfigLoRa_t &config, uint8_t gain)
 {
     // execute common part
     uint8_t rf95versions[2] = {0x12, 0x11};
-    int16_t state = SX127x::begin(rf95versions, sizeof(rf95versions), syncWord, preambleLength);
+    int16_t state = SX127x::begin(rf95versions, sizeof(rf95versions), config.syncWord, config.preambleLength);
     RADIOLIB_ASSERT(state);
 
     // current limit was removed from module' ctor
     // override default value (60 mA)
-    state = setCurrentLimit(currentLimit);
+    state = setCurrentLimit((uint8_t)currentLimit);
     LOG_DEBUG("Current limit set to %f", currentLimit);
     LOG_DEBUG("Current limit set result %d", state);
 
@@ -31,22 +30,22 @@ int16_t RadioLibRF95::begin(float freq, float bw, uint8_t sf, uint8_t cr, uint8_
 #endif
 
     // configure publicly accessible settings
-    state = setFrequency(freq);
+    state = setFrequency(config.frequency);
     RADIOLIB_ASSERT(state);
 
-    state = setBandwidth(bw);
+    state = setBandwidth(config.bandwidth);
     RADIOLIB_ASSERT(state);
 
-    state = setSpreadingFactor(sf);
+    state = setSpreadingFactor(config.spreadingFactor);
     RADIOLIB_ASSERT(state);
 
-    state = setCodingRate(cr);
+    state = setCodingRate(config.codingRate);
     RADIOLIB_ASSERT(state);
 
 #ifdef USE_RF95_RFO
-    state = setOutputPower(power, true);
+    state = setOutputPower(config.power, true);
 #else
-    state = setOutputPower(power);
+    state = setOutputPower(config.power);
 #endif
     RADIOLIB_ASSERT(state);
 
@@ -55,7 +54,7 @@ int16_t RadioLibRF95::begin(float freq, float bw, uint8_t sf, uint8_t cr, uint8_
     return (state);
 }
 
-int16_t RadioLibRF95::setFrequency(float freq)
+int16_t RadioLibRF95::setFrequency(uint32_t freq)
 {
     // RADIOLIB_CHECK_RANGE(freq, 862.0, 1020.0, ERR_INVALID_FREQUENCY);
 

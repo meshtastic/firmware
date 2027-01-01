@@ -33,7 +33,7 @@ static void sx128xFraming(Module &mod)
 static void test_sx128x_setFrequency_sends_rf_frequency()
 {
     SX128X_RADIO(hal);
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(2440.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(RADIOLIB_UNIT_MEGA(2440)));
     const auto *t = hal.first({RADIOLIB_SX128X_CMD_SET_RF_FREQUENCY});
     TEST_ASSERT_NOT_NULL(t);
     TEST_ASSERT_EQUAL_UINT32(4, t->size()); // opcode + 24-bit frf
@@ -43,7 +43,7 @@ static void test_sx128x_lora_modulation_setters_send_modulation_params()
 {
     SX128X_RADIO(hal);
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(9));
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(812.5));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(812500));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5, true));
     TEST_ASSERT_EQUAL_UINT32(3, hal.count({RADIOLIB_SX128X_CMD_SET_MODULATION_PARAMS}));
 }

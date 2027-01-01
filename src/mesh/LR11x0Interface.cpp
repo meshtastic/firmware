@@ -21,52 +21,7 @@
 // Note: RadioLib ships lr1110_transceiver_0308.h but has no selector for it in LR11x0_firmware.h.
 #error "LR11X0_UPDATE_FIRMWARE_TO must be one of 0x0307, 0x0401, 0x0402"
 #endif
-#include <algorithm>
 #include <modules/LR11x0/LR11x0_firmware.h>
-
-namespace
-{
-// RadioLib keeps the bootloader commands protected; naming them through a derived type is the standard way to reach them.
-template <class R> struct LR11x0BootCmds : R {
-    static int16_t eraseFlash(R &r) { return (r.*&LR11x0BootCmds::bootEraseFlash)(); }
-    static int16_t writeFlash(R &r, uint32_t offset, const uint32_t *data, size_t len)
-    {
-        return (r.*&LR11x0BootCmds::bootWriteFlashEncrypted)(offset, data, len, true);
-    }
-};
-
-// LR11x0::updateFirmware() minus its opening normal-mode REBOOT, which a radio already in its bootloader rejects (-706).
-template <class R> int16_t lr11x0FlashFromBootloader(R &lora, Module &module)
-{
-    int16_t state = LR11x0BootCmds<R>::eraseFlash(lora);
-    if (state != RADIOLIB_ERR_NONE)
-        return state;
-    const uint32_t start = millis();
-    while (module.hal->digitalRead(module.getGpio())) {
-        if (Throttle::hasElapsed(start, 3000))
-            return RADIOLIB_ERR_SPI_CMD_TIMEOUT;
-        delay(1);
-    }
-    constexpr size_t chunkWords = 64;
-    const size_t imageWords = LR11XX_FIRMWARE_IMAGE_SIZE;
-    for (size_t off = 0; off < imageWords; off += chunkWords) {
-        // Status errors are ignored, as in RadioLib; the version check after reset decides success.
-        state = LR11x0BootCmds<R>::writeFlash(lora, off * sizeof(uint32_t), &lr11xx_firmware_image[off],
-                                              std::min(chunkWords, imageWords - off));
-        // A stuck BUSY would otherwise cost the full SPI timeout (1 s before boundBusyWait()) on every chunk.
-        if (state == RADIOLIB_ERR_SPI_CMD_TIMEOUT)
-            return state;
-    }
-    state = lora.reset();
-    if (state != RADIOLIB_ERR_NONE)
-        return state;
-    LR11x0VersionInfo_t info = {};
-    state = lora.getVersionInfo(&info);
-    if (state == RADIOLIB_ERR_NONE && info.device == RADIOLIB_LR11X0_DEVICE_BOOT)
-        return RADIOLIB_ERR_CHIP_NOT_FOUND;
-    return state;
-}
-} // namespace
 #endif
 
 #ifdef LR11X0_DIO_AS_RF_SWITCH
@@ -156,17 +111,21 @@ template <typename T> bool LR11x0Interface<T>::init()
 #if ARCH_PORTDUINO
     // Portduino leaves dio3_tcxo_voltage at 0 whenever the YAML omits DIO3_TCXO_VOLTAGE, which is the
     // "no explicit Vref" case, so the TCXO_OPTIONAL default still has to apply there
-    float tcxoVoltage =
+    const float tcxoVolts =
         portduino_config.dio3_tcxo_voltage > 0 ? (float)portduino_config.dio3_tcxo_voltage / 1000 : lr11x0TcxoDefaultVoltage();
 #elif defined(LR11X0_DIO3_TCXO_VOLTAGE)
-    float tcxoVoltage = LR11X0_DIO3_TCXO_VOLTAGE;
+    const float tcxoVolts = LR11X0_DIO3_TCXO_VOLTAGE;
 #else
-    float tcxoVoltage = lr11x0TcxoDefaultVoltage();
+    const float tcxoVolts = lr11x0TcxoDefaultVoltage();
 #endif
 
+    // RadioLib 8.0 takes the Vref as one of the levels the chip supports, not a float. The float is kept
+    // beside it for the logs, which is how a board's declared Vref is read back on the bench.
+    const RadioLibTCXOVoltage_t tcxoVoltage = radioLibTcxoVoltage(tcxoVolts);
+
     // DIO3 is free to be used as an IRQ only while no TCXO Vref is driven on it
-    if (tcxoVoltage > 0)
-        LOG_DEBUG_RADIO("LR11x0 TCXO Vref %f V on DIO3 (DIO3 unavailable as IRQ)", tcxoVoltage);
+    if (tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone)
+        LOG_DEBUG_RADIO("LR11x0 TCXO Vref %f V on DIO3 (DIO3 unavailable as IRQ)", tcxoVolts);
     else
         LOG_DEBUG_RADIO("LR11x0 no TCXO Vref, XTAL only (DIO3 free as IRQ)");
     if (TCXO_OPTIONAL_ENABLED)
@@ -196,28 +155,31 @@ template <typename T> bool LR11x0Interface<T>::init()
     delay(10);
 
     // Timestamped brackets so a hang inside RadioLib leaves a dangling "attempt" line in the boot log
-    auto tryBegin = [&](int attempt, float vref) {
+    auto tryBegin = [&](int attempt, RadioLibTCXOVoltage_t vref) {
         uint32_t attemptStart = millis();
-        LOG_INFO("LR11x0 begin() attempt %d: tcxoVoltage=%.3fV at t=%ums", attempt, vref, attemptStart);
-        int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, vref);
+        LOG_INFO("LR11x0 begin() attempt %d: TCXO Vref level %d at t=%ums", attempt, (int)vref, attemptStart);
+        // RadioLib 8.0 takes the TCXO Vref off begin()'s argument list: it is a member that begin() reads.
+        lora.tcxoVoltage = vref;
+        int res = lora.begin(loraBeginConfig());
         LOG_INFO("LR11x0 begin() attempt %d returned %d after %ums", attempt, res, millis() - attemptStart);
         return res;
     };
 
     // 1. XTAL first when probing (see TCXO_OPTIONAL_ENABLED), else the configured Vref. Not a
     // ternary: cppcheck sees both branches as 0 when tcxoVoltage above already folded to it.
-    float attemptVoltage = tcxoVoltage;
+    RadioLibTCXOVoltage_t attemptVoltage = tcxoVoltage;
     if (TCXO_OPTIONAL_ENABLED)
-        attemptVoltage = 0;
+        attemptVoltage = RadioLibTCXOVoltage_t::VoltageNone;
     int res = tryBegin(1, attemptVoltage);
 
     // 2. XTAL failed with the chip present, so fall back to the TCXO if one was configured
-    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
-        LOG_WARN("LR11x0 XTAL init failed (err %d), retry with TCXO Vref %f V", res, tcxoVoltage);
+    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND &&
+        tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
+        LOG_WARN("LR11x0 XTAL init failed (err %d), retry with TCXO Vref %f V", res, tcxoVolts);
         attemptVoltage = tcxoVoltage;
         res = tryBegin(2, attemptVoltage);
         if (res == RADIOLIB_ERR_NONE)
-            LOG_INFO("LR11x0 init success with TCXO Vref %f V", tcxoVoltage);
+            LOG_INFO("LR11x0 init success with TCXO Vref %f V", tcxoVolts);
     }
 
     // 3. Some units need extra settling time, so give whichever oscillator we settled on one retry.
@@ -230,7 +192,7 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     resolvedTcxoVoltage = attemptVoltage;
 
-    if (res == RADIOLIB_ERR_NONE && resolvedTcxoVoltage > 0) {
+    if (res == RADIOLIB_ERR_NONE && resolvedTcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
         // to avoid the TCXO startup time on each TX/RX transition.
         const int16_t xoscRes = lora.setStandbyXOSC(true);
@@ -249,10 +211,13 @@ template <typename T> bool LR11x0Interface<T>::init()
             lora.getVersionInfo(&boot);
         if (boot.device == RADIOLIB_LR11X0_DEVICE_BOOT) {
             LOG_WARN("LR11x0 in bootloader mode (init result %d); retrying the interrupted firmware update", res);
-            const int16_t upd = lr11x0FlashFromBootloader(lora, module);
+            // RadioLib's updateFirmware() finds bootloader mode itself and skips the normal-mode REBOOT
+            // a bootloaded radio rejects (RadioLib 7b3a796f, jgromes/RadioLib#1944).
+            const int16_t upd = lora.updateFirmware(lr11xx_firmware_image, LR11XX_FIRMWARE_IMAGE_SIZE, true);
             if (upd == RADIOLIB_ERR_NONE) {
                 LOG_INFO("LR1110 firmware recovery OK, re-init radio");
-                res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+                lora.tcxoVoltage = tcxoVoltage;
+                res = lora.begin(loraBeginConfig());
                 if (res == RADIOLIB_ERR_NONE)
                     resolvedTcxoVoltage = tcxoVoltage;
             } else {
@@ -294,7 +259,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         }
 
         LOG_INFO("LR1110 firmware update complete, re-init radio");
-        res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+        lora.tcxoVoltage = tcxoVoltage;
+        res = lora.begin(loraBeginConfig());
         if (res != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR11x0 re-init after firmware update failed %s%d", radioLibErr, res);
             return false;
@@ -384,7 +350,9 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setBandwidth(bw, wideLora() && (getFreq() > 1000.0f));
+    // RadioLib 8.0 dropped setBandwidth()'s `high` argument: one table covers the LF and the HF band now,
+    // and the driver picks from the frequency already set (RadioLib d5e88c35).
+    err = lora.setBandwidth(radioLibBwHz(bw));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
         return err;
@@ -414,7 +382,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setFrequency(getFreq());
+    err = lora.setFrequency(radioLibFreqHz(getFreq()));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setFrequency(%.3f) %s%d", getFreq(), radioLibErr, err);
         return err;
@@ -445,7 +413,8 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
     }
 
     rxArmedContinuous = false; // begin() resets the chip
-    int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, resolvedTcxoVoltage);
+    lora.tcxoVoltage = resolvedTcxoVoltage;
+    int res = lora.begin(loraBeginConfig());
     if (res == RADIOLIB_ERR_NONE) {
         // begin() reset the delay to RadioLib's default
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
@@ -572,7 +541,7 @@ template <typename T> void LR11x0Interface<T>::addReceiveMetadata(meshtastic_Mes
     mp->rx_snr = lora.getSNR();
     mp->rx_rssi = lround(lora.getRSSI());
     mp->has_rx_rssi = true; // rx_rssi has explicit presence - a genuine reading must be marked present to survive encoding
-    LOG_DEBUG_RADIO("Corrected frequency offset: %f", lora.getFrequencyError());
+    LOG_DEBUG_RADIO("Corrected frequency offset: %d Hz", (int)lora.getFrequencyError());
 }
 
 /** We override to turn on transmitter power as needed.
@@ -819,7 +788,8 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
                                        // PARAM_DEFAULT lands on 10 in RadioLib, which is SWSD003's CAD_DETECT_MIN
                                        .detMin = RADIOLIB_LR11X0_CAD_PARAM_DEFAULT,
                                        .exitMode = RADIOLIB_LR11X0_CAD_EXIT_MODE_RX,
-                                       .timeout = cadRxTimeoutUsec,
+                                       .rxTimeout = cadRxTimeoutUsec,
+                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
                                        .irqFlags = cadIrqFlags,
                                        .irqMask = cadIrqFlags}}; // ignored: startChannelScan() sends irqFlags twice
     int16_t result = trySetStandby();
@@ -873,7 +843,7 @@ template <typename T> bool LR11x0Interface<T>::resetAGC()
 
     // 4. Re-calibrate image rejection for actual operating frequency
     //    Calibrate(0x3F) defaults to 902-928 MHz which is wrong for other regions.
-    lora.calibrateImageRejection(getFreq() - 4.0f, getFreq() + 4.0f);
+    lora.calibrateImageRejection(radioLibFreqHz(getFreq() - 4.0f), radioLibFreqHz(getFreq() + 4.0f));
 
     // 5. Re-apply RX boosted gain mode
     lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
@@ -895,7 +865,7 @@ template <typename T> bool LR11x0Interface<T>::sleep()
     (void)trySetStandby(); // Stop any pending operations - the chip is being put to sleep, a failure must not crash
 
     // turn off TCXO if it was powered
-    lora.setTCXO(0);
+    lora.setTCXO(RadioLibTCXOVoltage_t::VoltageNone);
 
     // put chipset into sleep mode. Interrupts are not necessarily detached here - disable() and NodeDB's
     // config-reload park both reach this with the ISR still attached - so the lock above is what keeps
