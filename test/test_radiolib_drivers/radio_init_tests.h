@@ -156,7 +156,8 @@ static void test_lr11x0_tcxo_optional_falls_back_when_the_version_read_fails()
     assertLr11x0BeginCompleted(hal);
 }
 
-// A crystal board configured for a TCXO: calibration fails with the TCXO on. Either init() fails, as on the pinned
+// A crystal board configured for a TCXO, which the chip refuses to turn on. Not modelled as a failed calibration: without
+// paranoid SPI, as we build it, RadioLib sees that one too late to fall back. Either init() fails, as on the pinned
 // RadioLib, or the radio is up on its crystal and the TCXO stays off.
 static void test_lr11x0_init_leaves_the_tcxo_off_after_a_crystal_fallback()
 {
@@ -165,8 +166,8 @@ static void test_lr11x0_init_leaves_the_tcxo_off_after_a_crystal_fallback()
     hal.reply(op16(RADIOLIB_LR11X0_CMD_GET_ERRORS), 0x04,
               {0x04, RADIOLIB_LR11X0_ERROR_STAT_HF_XOSC_START_ERR >> 8, RADIOLIB_LR11X0_ERROR_STAT_HF_XOSC_START_ERR & 0xFF}, 1);
     hal.rejectUnless(
-        op16(RADIOLIB_LR11X0_CMD_CALIBRATE),
-        [&hal](const std::vector<uint8_t> &) { return hal.lastSinceReset(op16(RADIOLIB_LR11X0_CMD_SET_TCXO_MODE)) == nullptr; },
+        op16(RADIOLIB_LR11X0_CMD_SET_TCXO_MODE),
+        [](const std::vector<uint8_t> &t) { return t.size() > 2 && t[2] == 0 && t.back() == 0; }, // (0, 0) turns it off
         RADIOLIB_LRXXXX_STAT_1_CMD_FAIL);
     auto &iface = newInterface<LR1121Interface>(hal);
     const bool up = iface.init();
