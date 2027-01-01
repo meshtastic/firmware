@@ -188,6 +188,42 @@ void test_localReplay_keeps_pki_encrypted_from_receipt(void)
     nodeDB = savedNodeDB;
 }
 
+void test_replay_transport_mechanism_preserved_only_for_local(void)
+{
+    NodeDB *savedNodeDB = nodeDB;
+    Router *savedRouter = router;
+    nodeDB = new NodeDB();
+    router = new Router();
+    const NodeNum us = nodeDB->getNodeNum();
+    configureServer();
+
+    StoreForwardModule module;
+    TEST_ASSERT_TRUE(module.isServer());
+
+    auto toLocal = makeText(PEER, us, 0x2003);
+    toLocal.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
+    auto toPeer = makeText(OTHER, PEER, 0x2004);
+    toPeer.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
+    module.historyAdd(toLocal);
+    module.historyAdd(toPeer);
+
+    meshtastic_MeshPacket *localReplay = module.preparePayload(us, 0, true);
+    TEST_ASSERT_NOT_NULL(localReplay);
+    TEST_ASSERT_EQUAL_HEX32(0x2003, localReplay->id);
+    TEST_ASSERT_EQUAL_INT(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP, localReplay->transport_mechanism);
+    packetPool.release(localReplay);
+
+    meshtastic_MeshPacket *netReplay = module.preparePayload(PEER, 0, false);
+    TEST_ASSERT_NOT_NULL(netReplay);
+    TEST_ASSERT_EQUAL_INT(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL, netReplay->transport_mechanism);
+    packetPool.release(netReplay);
+
+    delete router;
+    router = savedRouter;
+    delete nodeDB;
+    nodeDB = savedNodeDB;
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -197,6 +233,7 @@ void setup()
     RUN_TEST(test_replay_sends_broadcasts_only_from_the_proven_channel);
     RUN_TEST(test_replay_channel_is_the_one_the_request_proved);
     RUN_TEST(test_localReplay_keeps_pki_encrypted_from_receipt);
+    RUN_TEST(test_replay_transport_mechanism_preserved_only_for_local);
     exit(UNITY_END());
 }
 
