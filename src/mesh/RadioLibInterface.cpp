@@ -1278,7 +1278,9 @@ void RadioLibInterface::checkStaleRxFlags()
     const uint32_t irq = iface->getIrqFlags();
     if (irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_RX_DONE))
         return;
-    const bool validSeen = irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_VALID);
+    // GFSK has no header: its sync word is what says a frame is arriving
+    const uint32_t validFlag = isFastModem() ? RADIOLIB_IRQ_SYNC_WORD_VALID : RADIOLIB_IRQ_HEADER_VALID;
+    const bool validSeen = irq & iface->getIrqMapped(1UL << validFlag);
     // HEADER_ERR counts on its own: on SX1280 it leaves RX wedged with no RX_DONE or TIMEOUT to follow.
     const bool errSeen = irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_ERR);
     const bool headerSeen = validSeen || errSeen;
@@ -1400,7 +1402,8 @@ void RadioLibInterface::clearReadIrqs()
     // Everything readData() would have cleared: a HEADER_VALID left latched times the next frame's stale-flag
     // window from this dead frame, so checkStaleRxFlags() re-arms over the next frame instead of behind it.
     iface->clearIrq((1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_CRC_ERR) | (1UL << RADIOLIB_IRQ_HEADER_VALID) |
-                    (1UL << RADIOLIB_IRQ_HEADER_ERR) | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED));
+                    (1UL << RADIOLIB_IRQ_HEADER_ERR) | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED) |
+                    (isFastModem() ? 1UL << RADIOLIB_IRQ_SYNC_WORD_VALID : 0));
     discardUnreadRxFrame();
 }
 

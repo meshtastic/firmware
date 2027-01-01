@@ -2075,6 +2075,38 @@ static void test_checkStaleRxFlags_headerAfterPreambleRestartsTheWindow()
     delete radioIf;
 }
 
+// In GFSK a latched sync word is what makes isActivelyReceiving() hold TX, as HEADER_VALID does in LoRa. Regression
+// guarded: the stale-flag poll looking only for LoRa's header, so that a sync match no packet follows stays latched and
+// each pre-TX look starts its window again, holding TX until some other frame is read.
+static void test_checkStaleRxFlags_gfskSyncWordIsRearmed()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 100;
+    radioIf->setGfsk();
+
+    Time::setTestMillis(1000);
+    phy.irqFlags = phy.getIrqMapped(1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1000, radioIf->rxFlagsSeenMs, "a sync word starts the window");
+    TEST_ASSERT_TRUE(radioIf->rxFlagsSeenValidHeader);
+
+    Time::setTestMillis(1099);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1000, radioIf->rxFlagsSeenMs, "a frame still arriving is left alone");
+
+    Time::setTestMillis(1100);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf->rxFlagsSeenMs, "a stale sync word re-arms RX");
+
+    phy.irqFlags = phy.getIrqMapped(1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    radioIf->clearReadIrqsPublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, phy.irqFlags, "a frame dropped unread takes its sync word with it");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
 // The regression, end to end through the poll. A header fails on noise or a collision, HEADER_ERR latches and
 // nothing clears it. A good frame then arrives and raises HEADER_VALID beside it. Timing a header from the
 // error's stamp re-arms RX one max packet later, and startReceive()'s standby aborts the frame being received.
@@ -2270,6 +2302,7 @@ void setup()
     RUN_TEST(test_staleRxFlagAction_staleHeaderErrBesideValidHeaderIsRetired);
     RUN_TEST(test_staleRxFlagAction_loneStaleHeaderErrRearmsOnlyWhereItWedgesRx);
     RUN_TEST(test_checkStaleRxFlags_headerAfterPreambleRestartsTheWindow);
+    RUN_TEST(test_checkStaleRxFlags_gfskSyncWordIsRearmed);
     RUN_TEST(test_checkStaleRxFlags_validHeaderAfterHeaderErrRestartsTheWindow);
     RUN_TEST(test_checkStaleRxFlags_loneStaleHeaderErrRetiresItsPreambleToo);
     RUN_TEST(test_cadHandoffRxEnded_everyFramelessEndCounts);
