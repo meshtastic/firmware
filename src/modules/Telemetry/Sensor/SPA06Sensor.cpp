@@ -50,9 +50,12 @@ bool SPA06Sensor::getMetrics(meshtastic_Telemetry *measurement)
         return false;
     }
 
-    measurement->variant.environment_metrics.has_temperature = true;
+    // keep the reading of a dedicated temperature sensor, e.g. an SHT30
+    if (!measurement->variant.environment_metrics.has_temperature) {
+        measurement->variant.environment_metrics.has_temperature = true;
+        measurement->variant.environment_metrics.temperature = temp.temperature;
+    }
     measurement->variant.environment_metrics.has_barometric_pressure = true;
-    measurement->variant.environment_metrics.temperature = temp.temperature;
     measurement->variant.environment_metrics.barometric_pressure = press.pressure;
 
     return true;
