@@ -46,6 +46,8 @@ def infer_architecture(board_cfg):
         return "nrf54l15"
     if "stm32" in mcu_l:
         return "stm32"
+    if "apollo3" in mcu_l:
+        return "apollo3"
     print(f"mtjson: could not infer architecture from MCU '{mcu_l}'")
     return None
 

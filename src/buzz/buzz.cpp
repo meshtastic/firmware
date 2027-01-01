@@ -2,7 +2,7 @@
 #include "NodeDB.h"
 #include "configuration.h"
 
-#if !defined(ARCH_ESP32) && !defined(ARCH_RP2040) && !defined(ARCH_PORTDUINO)
+#if !defined(ARCH_ESP32) && !defined(ARCH_RP2040) && !defined(ARCH_PORTDUINO) && !defined(ARCH_AMBIQ)
 #include "Tone.h"
 #endif
 

@@ -20,6 +20,10 @@ extern NimbleBluetooth *nimbleBluetooth;
 #include "NRF52Bluetooth.h"
 extern NRF52Bluetooth *nrf52Bluetooth;
 #endif
+#if defined(ARCH_AMBIQ) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+#include "AmbiqBluetooth.h"
+extern AmbiqBluetooth *ambiqBluetooth;
+#endif
 #ifdef ARCH_PORTDUINO
 #include "platform/portduino/LinuxBluetooth.h" // self-guards; defines MESHTASTIC_LINUX_BLE when BLE is compiled in
 #ifdef MESHTASTIC_LINUX_BLE
@@ -120,7 +124,7 @@ extern bool runASAP;
 extern bool pauseBluetoothLogging;
 
 void nrf52Setup(), esp32Setup(), nrf52Loop(), esp32Loop(), rp2040Setup(), rp2040Loop(), clearBonds(), enterDfuMode(),
-    nrf52FlashQuiesce(), stm32wlSetup();
+    nrf52FlashQuiesce(), stm32wlSetup(), ambiqSetup();
 #ifdef ARCH_ESP32
 void esp32ReleaseBluetoothMemoryIfUnused();
 #endif

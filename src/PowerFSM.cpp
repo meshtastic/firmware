@@ -294,8 +294,8 @@ static void darkEnter()
 static void serialEnter()
 {
     LOG_POWERFSM("State: serialEnter");
-#ifndef ARCH_NRF52
-    // nRF52 runs BLE on SoftDevice independently of USB serial - no need to disable it.
+#if !defined(ARCH_NRF52) && !defined(ARCH_AMBIQ)
+    // nRF52 runs BLE on SoftDevice independently of USB serial - no need to disable it. So does the Ambiq controller.
     // (Same rationale as nbEnter() which already guards this with #ifdef ARCH_ESP32)
     setBluetoothEnable(false);
 #endif

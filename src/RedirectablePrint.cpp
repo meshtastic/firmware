@@ -247,6 +247,8 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
         isBleConnected = nimbleBluetooth && nimbleBluetooth->isActive() && nimbleBluetooth->isConnected();
 #elif defined(ARCH_NRF52)
         isBleConnected = nrf52Bluetooth != nullptr && nrf52Bluetooth->isConnected();
+#elif defined(ARCH_AMBIQ) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+        isBleConnected = ambiqBluetooth != nullptr && ambiqBluetooth->isConnected();
 #elif defined(MESHTASTIC_LINUX_BLE)
         isBleConnected = linuxBluetooth != nullptr && linuxBluetooth->isEnabled() && linuxBluetooth->isConnected();
 #endif
@@ -266,6 +268,8 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
             nimbleBluetooth->sendLog(buffer.get(), size);
 #elif defined(ARCH_NRF52)
             nrf52Bluetooth->sendLog(buffer.get(), size);
+#elif defined(ARCH_AMBIQ) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+            ambiqBluetooth->sendLog(buffer.get(), size);
 #elif defined(MESHTASTIC_LINUX_BLE)
             linuxBluetooth->sendLog(buffer.get(), size);
 #endif
