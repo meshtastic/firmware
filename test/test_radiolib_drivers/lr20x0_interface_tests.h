@@ -17,6 +17,7 @@
 
 #include "RecordingHal.h"
 #include "TestUtil.h"
+#include "airtime.h"
 #include "lr2021_tests.h"
 #include "mesh/LR2021Interface.h"
 #include "mesh/MeshRadio.h"
@@ -208,6 +209,8 @@ static void test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo()
 {
     RecordingHal &hal = freshHal();
     auto &iface = lr20x0Interface(hal);
+    if (!airTime)
+        airTime = new AirTime(); // the HAL's filler reads as a damaged frame, whose airtime is logged
     iface.startReceive();
     hal.transactions.clear();
     iface.startReceive();
