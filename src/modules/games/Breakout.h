@@ -10,7 +10,7 @@
  * No Arduino/display dependencies - designed to be unit-tested natively (see test/test_breakout)
  * and reused by the Breakout adapter below without pulling in the display stack.
  *
- * The board is a fixed BOARD_W x BOARD_H pixel field. A grid of bricks sits near the top, a paddle
+ * The board is a pixel field BOARD_W wide and boardH() tall. A grid of bricks sits near the top, a paddle
  * slides along the bottom, and a ball bounces between them. Ball position/velocity are tracked in
  * fixed-point sub-pixels (SUBPX per pixel) so movement is smooth and deterministic; everything is
  * integer math and statically sized (no heap).
@@ -18,7 +18,7 @@
 class BreakoutGame
 {
   public:
-    // Playfield, in pixels (a standard 128x64 OLED in landscape).
+    // Playfield, in pixels. BOARD_H is the default and minimum height (a 128x64 OLED).
     static constexpr int16_t BOARD_W = 128;
     static constexpr int16_t BOARD_H = 64;
 
@@ -26,14 +26,12 @@ class BreakoutGame
     static constexpr uint8_t BRICK_COLS = 8;
     static constexpr uint8_t BRICK_ROWS = 5;
     static constexpr int16_t BRICK_W = BOARD_W / BRICK_COLS; // 16
-    static constexpr int16_t BRICK_H = 4;
-    static constexpr int16_t BRICK_TOP = 12; // top of the first course; leaves room for the score row
+    static constexpr int16_t BRICK_TOP = 12;                 // top of the first course; leaves room for the score row
 
     // Paddle.
     static constexpr int16_t PADDLE_W = 24;
     static constexpr int16_t PADDLE_H = 2;
-    static constexpr int16_t PADDLE_Y = BOARD_H - 3; // top edge of the paddle
-    static constexpr int16_t PADDLE_STEP = 6;        // pixels moved per input event
+    static constexpr int16_t PADDLE_STEP = 6; // pixels moved per input event
 
     static constexpr uint8_t START_LIVES = 3;
     static constexpr uint8_t POINTS_PER_BRICK = 10;
@@ -41,6 +39,13 @@ class BreakoutGame
     /** (Re)start a full game: rebuild bricks, reset lives/score, serve the ball. `seed` drives the
      * xorshift32 RNG used for the initial serve direction. */
     void reset(uint32_t seed);
+
+    /// Board height in pixels for the next reset(), at least BOARD_H. Call only before reset().
+    void setHeight(int16_t h) { height = h < BOARD_H ? BOARD_H : h; }
+    int16_t boardH() const { return height; }
+    int16_t paddleY() const { return height - 3; } // top edge of the paddle
+    /// Bricks thicken with the board: 4 px at 64 tall, up to 8 px from 128.
+    int16_t brickH() const { return height < 128 ? height / 16 : 8; }
 
     /** Advance the simulation by one tick (move the ball, resolve collisions). Returns true if the
      * game is still in progress, false once the last life is lost. No-op returning false once dead. */
@@ -79,6 +84,8 @@ class BreakoutGame
     void nextLevel();
     uint32_t nextRandom();
 
+    int16_t height = BOARD_H;
+
     uint8_t bricks[BRICK_ROWS][BRICK_COLS] = {0}; // 0 == cleared, 1 == present
     uint16_t bricksLeft = 0;
 
@@ -115,7 +122,7 @@ class Breakout : public Game
 
     const char *name() const override { return "Breakout"; }
 
-    void start(uint32_t seed) override { game.reset(seed); }
+    void start(uint32_t seed) override;
     bool tick() override; // polls a held joystick for the paddle, then advances the ball
     bool isPlaying() const override { return game.isPlaying(); }
     uint32_t score() const override { return game.score(); }

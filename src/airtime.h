@@ -20,6 +20,9 @@
                                 to us, and every duplicate relay copy.
     logAirtime(RX_ALL_LOG, ms)  one per reception that could NOT be parsed -
                                 failed CRC, truncated, region unset, collision
+    reportRadioUtilization()    a remote radio's own two percentages (a
+                                transparent-mode device); while fresh they
+                                replace this node's readings, see below
     elapsed time                Time::getUptimeSecs(), read by syncNow() on
                                 every public entry point. The only input that
                                 removes airtime.
@@ -155,6 +158,13 @@ class AirTime : private concurrency::OSThread
     bool isTxAllowedChannelUtil(bool polite = false);
     bool isTxAllowedAirUtil();
 
+    /// A radio that measures its own airtime (a transparent-mode device) reports it here. For
+    /// RADIO_REPORT_MAX_AGE_SECS after each report it replaces both percentages computed from this node's own log.
+    void reportRadioUtilization(float channelUtilPercent, float txUtilPercent);
+    /// Forget the last report, e.g. when that radio goes away; this node's own log applies again at once.
+    void clearRadioUtilization();
+    static constexpr uint32_t RADIO_REPORT_MAX_AGE_SECS = 180;
+
   private:
     concurrency::Lock lock;
 
@@ -197,6 +207,14 @@ class AirTime : private concurrency::OSThread
         bool hasChannelUtilSample = false;
         uint32_t utilizationTX[MINUTES_IN_HOUR] = {0}; // 60 x 60s, our TX only
 
+        // The last reportRadioUtilization(): the radio saw failed receptions and refused frames this log cannot.
+        bool hasRadioReport = false;
+        uint32_t radioReportSecs = 0; // secSinceBoot when it arrived
+        float radioChannelUtil = 0.0f;
+        float radioTxUtil = 0.0f;
+        bool radioReportFresh(const Held &) const;
+        bool radioReportFreshAt(uint32_t secs, const Held &) const;
+
         // Hour crossings rotated but not yet traced. The core cannot log its own rotations: it
         // only ever runs under the lock, and DEBUG_PORT.log() blocks on a UART write. runOnce()
         // drains this and logs after releasing, so the trace costs the lock nothing.
@@ -211,9 +229,11 @@ class AirTime : private concurrency::OSThread
 
         void logAirtime(reportTypes reportType, uint32_t airtime_ms, const Held &);
         float channelUtilizationPercent(const Held &);
-        /// The bucket sum alone. syncNow() folds the EMA and cannot reach it through
-        /// channelUtilizationPercent(), which would re-enter syncNow().
+        /// The bucket sum, or a fresh radio report in its place, so the EMA syncNow() folds follows the
+        /// radio too. syncNow() cannot reach it through channelUtilizationPercent(), which would re-enter it.
         float channelUtilizationPercentRaw(const Held &);
+        /// This node's own bucket sum, ignoring any radio report.
+        float localChannelUtilizationPercent(const Held &);
         float smoothedChannelUtilizationPercent(const Held &);
         /// Fold `steps` readings of `sample` into channelUtilAvg. Power by squaring, so a
         /// multi-day sleep decays by the time elapsed in at most 32 multiplications.

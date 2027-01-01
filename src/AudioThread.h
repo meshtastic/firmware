@@ -98,7 +98,12 @@ class AudioThread : public concurrency::OSThread
         // if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
         //     i2sRtttl->loop();
         // }
+#ifdef BOARD_AUDIO_SERVICE
+        // Let the board advance short feedback tones on the existing audio scheduler.
+        return BOARD_AUDIO_SERVICE(*audioOut);
+#else
         return AUDIO_THREAD_INTERVAL_MS;
+#endif
     }
 
   private:

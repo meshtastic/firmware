@@ -3,7 +3,9 @@
 // Why: pure game logic with no other coverage; a step/collision regression is otherwise
 // only visible on the device.
 // Regression guarded: a reversal accepted, food on the body, or a collision not ending the
-// game.
+// game. The turn queue in setDirection()/step() is pinned because a single pending slot drops the
+// second press of a quick U-turn, and the snake then runs straight on into a wall. setRows() is
+// pinned because a board shorter than the screen leaves an invisible wall partway up the display.
 
 #include "TestUtil.h"
 #include "modules/games/Snake.h"
@@ -63,12 +65,75 @@ static void test_setDirection_rejectsReversal()
 
     TEST_ASSERT_FALSE(game.setDirection(SnakeGame::DIR_LEFT)); // 180 reversal -> rejected
     TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_UP));    // perpendicular -> ok
-    TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_RIGHT)); // same as committed dir -> ok (no-op)
+}
 
-    // A double-input within one tick can't chain into a reversal: after latching UP, LEFT is
-    // still checked against the committed RIGHT and rejected, so the neck stays safe.
+// UP then LEFT inside one tick is a U-turn: one turn per step, never a 180 in a single step.
+static void test_setDirection_quickUTurnTakesBothTurns()
+{
+    SnakeGame game;
+    game.reset(kSeed); // heading right, head (15,5)
+    game.placeFoodAt(0, 0);
+
+    TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_UP));
+    TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_LEFT));
+
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_UP, game.direction());
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_LEFT, game.direction());
+    TEST_ASSERT_EQUAL_UINT8(14, game.head().x);
+    TEST_ASSERT_EQUAL_UINT8(4, game.head().y);
+
+    // Queue drained: the heading holds.
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_LEFT, game.direction());
+}
+
+// Reversing a turn that hasn't been taken yet corrects it rather than being refused.
+static void test_setDirection_oppositePressReplacesPendingTurn()
+{
+    SnakeGame game;
+    game.reset(kSeed); // heading right
+    game.placeFoodAt(0, 0);
+
+    TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_UP));
+    TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_DOWN));
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_DOWN, game.direction());
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_DOWN, game.direction());
+}
+
+// A held key repeats its direction; the repeats must not fill the queue and block the next turn.
+static void test_setDirection_repeatsDoNotFillQueue()
+{
+    SnakeGame game;
+    game.reset(kSeed);
+    game.placeFoodAt(0, 0);
+
+    for (int i = 0; i < 5; i++)
+        TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_UP));
+    TEST_ASSERT_TRUE(game.setDirection(SnakeGame::DIR_LEFT));
+    TEST_ASSERT_FALSE(game.setDirection(SnakeGame::DIR_DOWN)); // third distinct turn: queue full
+
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_UP, game.direction());
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_LEFT, game.direction());
+}
+
+// Turns queued when a game ends must not steer the next one.
+static void test_reset_clearsQueuedTurns()
+{
+    SnakeGame game;
+    game.reset(kSeed);
     game.setDirection(SnakeGame::DIR_UP);
-    TEST_ASSERT_FALSE(game.setDirection(SnakeGame::DIR_LEFT));
+    game.setDirection(SnakeGame::DIR_LEFT);
+
+    game.reset(kSeed);
+    game.placeFoodAt(0, 0);
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_RIGHT, game.direction());
 }
 
 // turn() is the shoulder-button steering: a quarter turn relative to the current heading rather
@@ -97,7 +162,7 @@ static void test_turn_cyclesThroughHeadings()
 }
 
 // Two turns inside one tick must not chain into a 180 that runs the head into its own neck --
-// the second turn is taken from the committed heading, not the pending one.
+// they are taken one per step, which makes a U-turn.
 static void test_turn_twiceInOneTickIsNotAReversal()
 {
     SnakeGame game;
@@ -105,9 +170,11 @@ static void test_turn_twiceInOneTickIsNotAReversal()
     game.placeFoodAt(0, 0);
 
     game.turn(true);
-    game.turn(true); // would be RIGHT -> DOWN -> LEFT if it chained
+    game.turn(true); // RIGHT -> DOWN -> LEFT
     TEST_ASSERT_TRUE(game.step());
     TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_DOWN, game.direction());
+    TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_INT(SnakeGame::DIR_LEFT, game.direction());
     TEST_ASSERT_TRUE(game.isPlaying());
 }
 
@@ -161,17 +228,54 @@ static void test_wallCollision_endsGame()
     TEST_ASSERT_FALSE(game.isPlaying());
 }
 
+// On a 128x128 panel the board is MAX_GRID_H rows: the top wall is a full half-board from the spawn,
+// and food can land in the added rows.
+static void test_setRows_tallBoardIsFullyPlayable()
+{
+    SnakeGame game;
+    game.setRows(SnakeGame::MAX_GRID_H);
+    game.reset(kSeed);
+    TEST_ASSERT_EQUAL_UINT8(SnakeGame::MAX_GRID_H, game.rows());
+    TEST_ASSERT_EQUAL_UINT8(SnakeGame::MAX_GRID_H / 2, game.head().y);
+
+    game.placeFoodAt(0, 0);
+    game.setDirection(SnakeGame::DIR_UP);
+    for (int i = 0; i < SnakeGame::MAX_GRID_H / 2; i++)
+        TEST_ASSERT_TRUE(game.step());
+    TEST_ASSERT_EQUAL_UINT8(0, game.head().y);
+    TEST_ASSERT_FALSE(game.step()); // the wall is the top row, not GRID_H rows from the bottom
+
+    bool foodBelowDefaultBoard = false;
+    for (uint32_t seed = 1; seed <= 50; seed++) {
+        game.reset(seed * kSeed);
+        TEST_ASSERT_TRUE(game.food().y < SnakeGame::MAX_GRID_H);
+        TEST_ASSERT_FALSE(game.occupied(game.food().x, game.food().y));
+        foodBelowDefaultBoard |= game.food().y >= SnakeGame::GRID_H;
+    }
+    TEST_ASSERT_TRUE(foodBelowDefaultBoard);
+}
+
+// Out-of-range heights must clamp: more rows than MAX_GRID_H would overrun the body and bitmap.
+static void test_setRows_clampsToSupportedRange()
+{
+    SnakeGame game;
+    game.setRows(-4);
+    TEST_ASSERT_EQUAL_UINT8(SnakeGame::GRID_H, game.rows());
+    game.setRows(300);
+    TEST_ASSERT_EQUAL_UINT8(SnakeGame::MAX_GRID_H, game.rows());
+}
+
 static void test_selfCollision_endsGame()
 {
     SnakeGame game;
     game.reset(kSeed);
-    TEST_ASSERT_EQUAL_UINT8(16, game.head().x); // anchor the deterministic path below
-    TEST_ASSERT_EQUAL_UINT8(6, game.head().y);
+    TEST_ASSERT_EQUAL_UINT8(15, game.head().x); // anchor the deterministic path below
+    TEST_ASSERT_EQUAL_UINT8(5, game.head().y);
 
-    // Grow to length 5 along a straight horizontal line (cells (14..18, 6)).
-    game.placeFoodAt(17, 6);
+    // Grow to length 5 along a straight horizontal line (cells (13..17, 5)).
+    game.placeFoodAt(16, 5);
     TEST_ASSERT_TRUE(game.step());
-    game.placeFoodAt(18, 6);
+    game.placeFoodAt(17, 5);
     TEST_ASSERT_TRUE(game.step());
     TEST_ASSERT_EQUAL_UINT16(5, game.length());
 
@@ -215,11 +319,17 @@ void setup()
     RUN_TEST(test_reset_initialState);
     RUN_TEST(test_food_isValidAndOffBody);
     RUN_TEST(test_setDirection_rejectsReversal);
+    RUN_TEST(test_setDirection_quickUTurnTakesBothTurns);
+    RUN_TEST(test_setDirection_oppositePressReplacesPendingTurn);
+    RUN_TEST(test_setDirection_repeatsDoNotFillQueue);
+    RUN_TEST(test_reset_clearsQueuedTurns);
     RUN_TEST(test_turn_cyclesThroughHeadings);
     RUN_TEST(test_turn_twiceInOneTickIsNotAReversal);
     RUN_TEST(test_step_movesAndTailFollows);
     RUN_TEST(test_eat_growsAndScores);
     RUN_TEST(test_wallCollision_endsGame);
+    RUN_TEST(test_setRows_tallBoardIsFullyPlayable);
+    RUN_TEST(test_setRows_clampsToSupportedRange);
     RUN_TEST(test_selfCollision_endsGame);
     RUN_TEST(test_deadGame_stepIsNoOp);
     exit(UNITY_END());

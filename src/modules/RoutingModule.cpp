@@ -5,6 +5,9 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#if !MESHTASTIC_EXCLUDE_ADMIN
+#include "modules/AdminModule.h"
+#endif
 
 RoutingModule *routingModule;
 
@@ -19,8 +22,7 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
             return false;
         if (!nodeInfoLiteHasUser(nodeDB->getMeshNode(mp.from)) && !nodeInfoLiteHasUser(nodeDB->getMeshNode(mp.to)))
             return false;
-    } else if (owner.is_licensed && ((nodeDB->getLicenseStatus(mp.from) == UserLicenseStatus::NotLicensed) ||
-                                     (nodeDB->getLicenseStatus(mp.to) == UserLicenseStatus::NotLicensed))) {
+    } else if (isUnlicensedTraffic(mp)) {
         // Don't let licensed users to rebroadcast packets to or from unlicensed users
         // If we know they are in-fact unlicensed
         LOG_DEBUG("Packet to or from unlicensed user, ignoring packet");
@@ -30,14 +32,28 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
     printPacket("Routing sniffing", &mp);
     router->sniffReceived(&mp, r);
 
+#if !MESHTASTIC_EXCLUDE_ADMIN
+    // AdminModule passes remote admin to the client itself, holding back a response it did not ask for
+    const bool adminDelivers = adminModule && mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+                               mp.decoded.portnum == meshtastic_PortNum_ADMIN_APP;
+#else
+    const bool adminDelivers = false;
+#endif
+
     // FIXME - move this to a non promsicious PhoneAPI module?
     // Note: we are careful not to send back packets that started with the phone back to the phone
-    if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0)) {
+    if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0) && !adminDelivers) {
         printPacket("Delivering rx packet", &mp);
         service->handleFromRadio(&mp);
     }
 
     return false; // Let others look at this message also if they want
+}
+
+bool RoutingModule::isUnlicensedTraffic(const meshtastic_MeshPacket &mp)
+{
+    return owner.is_licensed && (nodeDB->getLicenseStatus(mp.from) == UserLicenseStatus::NotLicensed ||
+                                 nodeDB->getLicenseStatus(mp.to) == UserLicenseStatus::NotLicensed);
 }
 
 meshtastic_MeshPacket *RoutingModule::allocReply()

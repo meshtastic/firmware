@@ -1142,10 +1142,16 @@ void menuHandler::messageViewModeMenu()
     labels.push_back("View All Chats");
     ids.push_back(-2);
 
+    const auto &liveMessages = messageStore.getLiveMessages();
+    const auto hasChannelMessages = [&](int channel) {
+        return std::any_of(liveMessages.begin(), liveMessages.end(), [&](const StoredMessage &m) {
+            return messageStore.isMessageVisible(m) && m.type == MessageType::BROADCAST && m.channelIndex == channel;
+        });
+    };
+
     // Channels with messages
     for (int ch = 0; ch < 8; ++ch) {
-        auto msgs = messageStore.getChannelMessages((uint8_t)ch);
-        if (!msgs.empty()) {
+        if (hasChannelMessages(ch)) {
             char buf[40];
             const char *cname = channels.getName(ch);
             snprintf(buf, sizeof(buf), cname && cname[0] ? "#%s" : "#Ch%d", cname ? cname : "", ch);
@@ -1159,8 +1165,7 @@ void menuHandler::messageViewModeMenu()
     for (int ch : graphics::MessageRenderer::getSeenChannels()) {
         if (ch < 0 || ch >= 8)
             continue;
-        auto msgs = messageStore.getChannelMessages((uint8_t)ch);
-        if (msgs.empty())
+        if (!hasChannelMessages(ch))
             continue;
         int enc = encodeChannelId(ch);
         if (std::find(ids.begin(), ids.end(), enc) == ids.end()) {
@@ -1174,9 +1179,10 @@ void menuHandler::messageViewModeMenu()
     }
 
     // Gather unique peers
-    auto dms = messageStore.getDirectMessages();
     std::vector<uint32_t> uniquePeers;
-    for (const auto &m : dms) {
+    for (const auto &m : liveMessages) {
+        if (!messageStore.isMessageVisible(m) || m.type != MessageType::DM_TO_US)
+            continue;
         uint32_t peer = (m.sender == nodeDB->getNodeNum()) ? m.dest : m.sender;
         if (peer != nodeDB->getNodeNum() && std::find(uniquePeers.begin(), uniquePeers.end(), peer) == uniquePeers.end())
             uniquePeers.push_back(peer);
@@ -1478,7 +1484,7 @@ void menuHandler::systemBaseMenu()
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == Notifications) {
-            menuHandler::menuQueue = menuHandler::BuzzerModeMenuPicker;
+            menuHandler::menuQueue = menuHandler::NotificationsMenu;
             screen->runNow();
         } else if (selected == ScreenOptions) {
             menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
@@ -2482,6 +2488,110 @@ void menuHandler::bluetoothToggleMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
+static bool hasVibrationMotor()
+{
+#if defined(PIN_VIBRATION) || defined(HAS_DRV2605) || defined(UNPHONE)
+    return true;
+#else
+    return moduleConfig.external_notification.output_vibra != 0;
+#endif
+}
+
+void menuHandler::notificationsMenu()
+{
+    enum optionsNumbers { Back, Sounds, Vibration, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back"};
+    static int optionsEnumArray[enumEnd] = {Back};
+    int options = 1;
+
+    optionsArray[options] = "Sounds";
+    optionsEnumArray[options++] = Sounds;
+
+    if (hasVibrationMotor()) {
+        optionsArray[options] = "Vibration";
+        optionsEnumArray[options++] = Vibration;
+    }
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Notifications";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    bannerOptions.optionsCount = options;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Sounds) {
+            menuQueue = BuzzerModeMenuPicker;
+            screen->runNow();
+        } else if (selected == Vibration) {
+            menuQueue = VibrationMenu;
+            screen->runNow();
+        } else if (selected == Back) {
+            menuQueue = SystemBaseMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::vibrationMenu()
+{
+    enum optionsNumbers { Back, AlertMessage, AlertBell, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back"};
+    static int optionsEnumArray[enumEnd] = {Back};
+    const auto &extNotify = moduleConfig.external_notification;
+    int options = 1;
+
+    optionsArray[options] = extNotify.alert_message_vibra ? "Message: On" : "Message: Off";
+    optionsEnumArray[options++] = AlertMessage;
+
+    optionsArray[options] = extNotify.alert_bell_vibra ? "Bell: On" : "Bell: Off";
+    optionsEnumArray[options++] = AlertBell;
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Vibration";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    bannerOptions.optionsCount = options;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Back) {
+            menuQueue = NotificationsMenu;
+            screen->runNow();
+            return;
+        }
+        auto &extNotify = moduleConfig.external_notification;
+        if (selected == AlertMessage)
+            extNotify.alert_message_vibra = !extNotify.alert_message_vibra;
+        else if (selected == AlertBell)
+            extNotify.alert_bell_vibra = !extNotify.alert_bell_vibra;
+        else
+            return;
+
+        const bool vibraOn = extNotify.alert_message_vibra || extNotify.alert_bell_vibra;
+        if (!vibraOn && externalNotificationModule && externalNotificationModule->getExternal(1))
+            externalNotificationModule->setExternalState(1, false);
+
+        bool needsReboot = false;
+        if (vibraOn && !extNotify.enabled) {
+            extNotify.enabled = true;
+            needsReboot = true;
+        }
+#ifdef PIN_VIBRATION
+        if (vibraOn && !extNotify.output_vibra) {
+            extNotify.output_vibra = PIN_VIBRATION;
+            needsReboot = true;
+        }
+#endif
+        service->reloadConfig(SEGMENT_MODULECONFIG);
+        if (needsReboot) {
+            rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
+            return;
+        }
+        menuQueue = VibrationMenu; // reopen so the new state is shown
+        screen->runNow();
+    };
+    bannerOptions.InitialSelected = 0;
+    screen->showOverlayBanner(bannerOptions);
+}
+
 void menuHandler::BuzzerModeMenu()
 {
     static const char *optionsArray[] = {"All Enabled", "All Disabled", "Notifications", "System Only", "DMs Only"};
@@ -2498,14 +2608,14 @@ void menuHandler::BuzzerModeMenu()
 }
 
 // Variants may override these in variant.h.
+#ifndef SCREEN_BRIGHTNESS_LEVEL_LOW
+#define SCREEN_BRIGHTNESS_LEVEL_LOW 64
+#endif
 #ifndef SCREEN_BRIGHTNESS_LEVEL_MEDIUM
-#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 64
+#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 128
 #endif
 #ifndef SCREEN_BRIGHTNESS_LEVEL_HIGH
-#define SCREEN_BRIGHTNESS_LEVEL_HIGH 128
-#endif
-#ifndef SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH
-#define SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH 255
+#define SCREEN_BRIGHTNESS_LEVEL_HIGH 255
 #endif
 
 void menuHandler::BrightnessPickerMenu()
@@ -2513,13 +2623,13 @@ void menuHandler::BrightnessPickerMenu()
     static const char *optionsArray[] = {"Back", "Low", "Medium", "High"};
 
     // Get current brightness level to set initial selection
-    int currentSelection = 1; // Default to Medium
-    if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH) {
-        currentSelection = 3; // Very High
-    } else if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_HIGH) {
-        currentSelection = 2; // High
+    int currentSelection = 1; // Default to Low
+    if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_HIGH) {
+        currentSelection = 3; // High
+    } else if (uiconfig.screen_brightness >= SCREEN_BRIGHTNESS_LEVEL_MEDIUM) {
+        currentSelection = 2; // Medium
     } else {
-        currentSelection = 1; // Medium
+        currentSelection = 1; // Low
     }
 
     BannerOverlayOptions bannerOptions;
@@ -2527,12 +2637,12 @@ void menuHandler::BrightnessPickerMenu()
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsCount = 4;
     bannerOptions.bannerCallback = [](int selected) -> void {
-        if (selected == 1) { // Medium
+        if (selected == 1) { // Low
+            uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_LOW;
+        } else if (selected == 2) { // Medium
             uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_MEDIUM;
-        } else if (selected == 2) { // High
+        } else if (selected == 3) { // High
             uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_HIGH;
-        } else if (selected == 3) { // Very High
-            uiconfig.screen_brightness = SCREEN_BRIGHTNESS_LEVEL_VERY_HIGH;
         }
 
         if (selected != 0) { // Not "Back"
@@ -3135,6 +3245,42 @@ void menuHandler::keyVerificationFinalPrompt()
     }
 }
 
+// Mirror the guards in Modules.cpp: a module compiled out can never be loaded, so don't reboot for it.
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+#define ENV_TELEMETRY_BUILT true
+#else
+#define ENV_TELEMETRY_BUILT false
+#endif
+#if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && !MESHTASTIC_EXCLUDE_AIR_QUALITY_SENSOR
+#define AQ_TELEMETRY_BUILT true
+#else
+#define AQ_TELEMETRY_BUILT false
+#endif
+#if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_POWER_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
+#define POWER_TELEMETRY_BUILT true
+#else
+#define POWER_TELEMETRY_BUILT false
+#endif
+
+// Flips a telemetry *_screen_enabled flag and saves module config. Telemetry modules are only
+// constructed at boot, so turning on a frame whose module isn't loaded reboots to load it.
+// Returns true when a reboot was scheduled.
+static bool toggleTelemetryScreen(bool &screenEnabled, const char *moduleName, bool moduleBuilt)
+{
+    screenEnabled = !screenEnabled;
+    if (screenEnabled)
+        moduleConfig.has_telemetry = true;
+    service->reloadConfig(SEGMENT_MODULECONFIG);
+
+    if (screenEnabled && moduleBuilt && !MeshModule::isLoaded(moduleName)) {
+        LOG_INFO("%s not loaded, rebooting to show its frame", moduleName);
+        messageStore.saveToFlash(); // Power::reboot() doesn't save messages, same as rebootMenu()
+        rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
+        return true;
+    }
+    return false;
+}
+
 void menuHandler::frameTogglesMenu()
 {
     enum optionsNumbers {
@@ -3162,7 +3308,7 @@ void menuHandler::frameTogglesMenu()
     static int lastSelectedIndex = 0;
     static int optionCount = 0;
 
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     optionsArray[options] = screen->isFrameHidden("nodelist_nodes") ? "Show Node Lists" : "Hide Node Lists";
     optionsEnumArray[options++] = nodelist_nodes;
 #else
@@ -3173,7 +3319,7 @@ void menuHandler::frameTogglesMenu()
 #endif
 
 #if HAS_GPS
-#ifndef USE_EINK
+#if !BASEUI_EINK_LAYOUT
     optionsArray[options] = screen->isFrameHidden("nodelist_location") ? "Show Position Lists" : "Hide Position Lists";
     optionsEnumArray[options++] = nodelist_location;
 #else
@@ -3265,15 +3411,20 @@ void menuHandler::frameTogglesMenu()
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_env_telemetry) {
-            moduleConfig.telemetry.environment_screen_enabled = !moduleConfig.telemetry.environment_screen_enabled;
+            if (toggleTelemetryScreen(moduleConfig.telemetry.environment_screen_enabled, "EnvironmentTelemetry",
+                                      ENV_TELEMETRY_BUILT))
+                return;
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_aq_telemetry) {
-            moduleConfig.telemetry.air_quality_screen_enabled = !moduleConfig.telemetry.air_quality_screen_enabled;
+            if (toggleTelemetryScreen(moduleConfig.telemetry.air_quality_screen_enabled, "AirQualityTelemetry",
+                                      AQ_TELEMETRY_BUILT))
+                return;
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         } else if (selected == show_power) {
-            moduleConfig.telemetry.power_screen_enabled = !moduleConfig.telemetry.power_screen_enabled;
+            if (toggleTelemetryScreen(moduleConfig.telemetry.power_screen_enabled, "PowerTelemetry", POWER_TELEMETRY_BUILT))
+                return;
             menuHandler::menuQueue = menuHandler::FrameToggles;
             screen->runNow();
         }
@@ -3510,6 +3661,12 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case BuzzerModeMenuPicker:
         BuzzerModeMenu();
+        break;
+    case NotificationsMenu:
+        notificationsMenu();
+        break;
+    case VibrationMenu:
+        vibrationMenu();
         break;
     case MuiPicker:
         switchToMUIMenu();

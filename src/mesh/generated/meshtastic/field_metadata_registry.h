@@ -21,11 +21,14 @@ static const meshtastic_field_metadata_t MESHTASTIC_FIELD_METADATA[] = {
     { .message_type = "meshtastic.Config.SecurityConfig", .field_tag = 2, .sensitive = true },
     { .message_type = "meshtastic.DeviceProfile", .field_tag = 3, .sensitive = true },
     { .message_type = "meshtastic.DeviceUIConfig", .field_tag = 6, .sensitive = true },
+    { .message_type = "meshtastic.FactoryProfile.ConfigDefaults.Bluetooth", .field_tag = 3, .sensitive = true },
+    { .message_type = "meshtastic.FactoryProfile.ConfigDefaults.Network", .field_tag = 4, .sensitive = true },
+    { .message_type = "meshtastic.FactoryProfile.ModuleConfigDefaults.Mqtt", .field_tag = 4, .sensitive = true },
     { .message_type = "meshtastic.LockdownAuth", .field_tag = 1, .sensitive = true },
     { .message_type = "meshtastic.ModuleConfig.MQTTConfig", .field_tag = 4, .sensitive = true },
 };
 
-#define MESHTASTIC_FIELD_METADATA_COUNT 9
+#define MESHTASTIC_FIELD_METADATA_COUNT 12
 
 static inline const meshtastic_field_metadata_t *
 meshtastic_field_metadata_get(const char *message_type, int field_tag) {

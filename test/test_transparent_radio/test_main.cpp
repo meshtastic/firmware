@@ -8,7 +8,8 @@
 //   - TX: a frame waits out its local delay in this node's queue, then goes to the device as an encrypted
 //     MeshPacket carrying only the radio header fields and ciphertext;
 //   - RX: encrypted frames from the device reach this node's router, everything else does not;
-//   - flow control, cancellation, link loss and live reconfiguration.
+//   - flow control, cancellation, link loss and live reconfiguration;
+//   - the device's own airtime figures: polled once a minute and, while fresh, used in place of this node's.
 //
 // Why: the device puts frames on the air exactly as given and leaves routing, retries and airtime to this
 // node. So the frequency slot must be this node's (the device would otherwise hash its own channel name),
@@ -21,10 +22,13 @@
 //   - Treating a missing transparent_mode in the read-back as success hands frames to old firmware,
 //     which would decrypt, relay and re-originate them as a normal node.
 //   - Forwarding a frame as soon as it is queued makes cancelSending() useless and every relay go first.
+//   - Leaving cancelSendingTo() to the RadioInterface default, so an overheard reply never cancels our relay.
 //   - Forwarding rx metadata or tx_after lets the device apply relay delays a second time.
 //   - Delivering decoded packets (the device's admin replies) or frames heard before Ready into the router.
 //   - Ignoring a full device queue, or not re-handshaking after the link drops or the device reboots.
 //   - Not re-pushing when this node's LoRa config changes, which leaves the device on the old settings.
+//   - Gating on this node's own airtime log alone: it never sees the device's failed receptions, so it reads a
+//     busy channel as quieter than a local radio would, and it charges frames the device refused.
 
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -144,7 +148,19 @@ static AirTime *testAirTime = nullptr;
 // Wire helpers
 // ---------------------------------------------------------------------------
 
-/// Every ToRadio the radio wrote since the last call, in order. Wake bytes and other non-frame bytes are skipped.
+/// The device-stats polls takeToRadio() set aside, in order, so the tests that count frames see only the rest.
+static std::vector<meshtastic_ToRadio> statsPolls;
+
+static bool isStatsPoll(const meshtastic_ToRadio &tr)
+{
+    return tr.which_payload_variant == meshtastic_ToRadio_packet_tag &&
+           tr.packet.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+           tr.packet.decoded.portnum == meshtastic_PortNum_TELEMETRY_APP && tr.packet.to == DEVICE_NODE &&
+           tr.packet.decoded.want_response;
+}
+
+/// Every ToRadio the radio wrote since the last call, in order, except stats polls (see statsPolls). Wake bytes and
+/// other non-frame bytes are skipped.
 static std::vector<meshtastic_ToRadio> takeToRadio()
 {
     std::vector<meshtastic_ToRadio> out;
@@ -159,7 +175,7 @@ static std::vector<meshtastic_ToRadio> takeToRadio()
         TEST_ASSERT_TRUE_MESSAGE(i + 4 + len <= w.size(), "truncated frame on the link");
         meshtastic_ToRadio tr = meshtastic_ToRadio_init_zero;
         TEST_ASSERT_TRUE(pb_decode_from_bytes(w.data() + i + 4, len, &meshtastic_ToRadio_msg, &tr));
-        out.push_back(tr);
+        (isStatsPoll(tr) ? statsPolls : out).push_back(tr);
         i += 4 + len;
     }
     fakeLink->written.clear();
@@ -311,6 +327,7 @@ static meshtastic_MeshPacket *makeOutgoing(PacketId id, uint32_t dueInMs)
 void setUp(void)
 {
     Time::setTestMillis(CLOCK_BASE_MS);
+    statsPolls.clear();
     config = meshtastic_LocalConfig_init_zero;
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
     config.lora.use_preset = true;
@@ -728,6 +745,24 @@ void test_cancelled_frame_never_reaches_the_device(void)
     TEST_ASSERT_EQUAL(0, takeToRadio().size());
 }
 
+// An overheard reply from the original's recipient cancels our queued relay through cancelSendingTo().
+// Without its own override the RadioInterface default returns false and the relay still goes out; a reply
+// naming a different recipient must leave the frame queued.
+void test_cancel_sending_to_cancels_only_a_frame_addressed_to_that_node(void)
+{
+    bringReady();
+    TEST_ASSERT_EQUAL(ERRNO_OK, radio->send(makeOutgoing(0x5002, 3000)));
+    TEST_ASSERT_FALSE_MESSAGE(radio->cancelSendingTo(LOCAL_NODE, 0x5002, DEVICE_NODE),
+                              "a frame addressed to another node stays queued");
+    TEST_ASSERT_TRUE(radio->findInTxQueue(LOCAL_NODE, 0x5002));
+    TEST_ASSERT_TRUE(radio->cancelSendingTo(LOCAL_NODE, 0x5002, REMOTE_NODE));
+    TEST_ASSERT_FALSE(radio->findInTxQueue(LOCAL_NODE, 0x5002));
+
+    Time::advanceTestMillis(10000);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL(0, takeToRadio().size());
+}
+
 // The device answers each frame with its queue's free slots. At zero the radio holds its frames until a
 // QueueStatus says there is room, instead of having the device drop them.
 void test_full_device_queue_holds_frames_until_space_is_reported(void)
@@ -807,6 +842,150 @@ void test_only_encrypted_frames_after_ready_reach_the_router(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, memcmp(heard.packet.encrypted.bytes, in.encrypted.bytes, heard.packet.encrypted.size),
                               "ciphertext unchanged");
     TEST_ASSERT_EQUAL_UINT32(1, radio->rxGood);
+}
+
+// ---------------------------------------------------------------------------
+// Device airtime figures
+// ---------------------------------------------------------------------------
+
+/// The device's telemetry as it reaches this node: a decoded TELEMETRY_APP packet from `from`.
+static void deviceSendsTelemetry(const meshtastic_Telemetry &t, NodeNum from = DEVICE_NODE)
+{
+    meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+    fr.which_payload_variant = meshtastic_FromRadio_packet_tag;
+    fr.packet.from = from;
+    fr.packet.to = DEVICE_NODE;
+    fr.packet.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    fr.packet.decoded.portnum = meshtastic_PortNum_TELEMETRY_APP;
+    fr.packet.decoded.payload.size = pb_encode_to_bytes(fr.packet.decoded.payload.bytes, sizeof(fr.packet.decoded.payload.bytes),
+                                                        &meshtastic_Telemetry_msg, &t);
+    deviceSends(fr);
+}
+
+static meshtastic_Telemetry localStats(float channelUtil, float txUtil)
+{
+    meshtastic_Telemetry t = meshtastic_Telemetry_init_zero;
+    t.which_variant = meshtastic_Telemetry_local_stats_tag;
+    t.variant.local_stats.channel_utilization = channelUtil;
+    t.variant.local_stats.air_util_tx = txUtil;
+    t.variant.local_stats.num_packets_rx = 120;
+    t.variant.local_stats.num_packets_rx_bad = 17;
+    return t;
+}
+
+// Once Ready, the radio asks the device for its local stats every minute: a decoded TELEMETRY_APP request to the
+// device's own node number, wanting a reply. DeviceTelemetryModule answers a local_stats request with its LocalStats.
+// Why: the device's unsolicited figures stop whenever its queue to us is busy, which is when they matter most.
+void test_device_stats_are_polled_once_a_minute_once_ready(void)
+{
+    bringReady();
+    Time::advanceTestMillis(60 * 1000 - 1);
+    radio->runOnce();
+    takeToRadio();
+    TEST_ASSERT_EQUAL_MESSAGE(0, statsPolls.size(), "the first poll waits a full interval after Ready");
+
+    Time::advanceTestMillis(1);
+    radio->runOnce();
+    takeToRadio();
+    TEST_ASSERT_EQUAL(1, statsPolls.size());
+    const meshtastic_ToRadio &poll = statsPolls[0];
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(DEVICE_NODE, poll.packet.to, "the request goes to the device itself");
+    TEST_ASSERT_TRUE(poll.packet.decoded.want_response);
+    meshtastic_Telemetry request = meshtastic_Telemetry_init_zero;
+    TEST_ASSERT_TRUE(pb_decode_from_bytes(poll.packet.decoded.payload.bytes, poll.packet.decoded.payload.size,
+                                          &meshtastic_Telemetry_msg, &request));
+    TEST_ASSERT_EQUAL(meshtastic_Telemetry_local_stats_tag, request.which_variant);
+
+    // The config check that went out at the same minute is answered, or the radio leaves Ready and stops polling.
+    deviceSendsConfigDump(expectedDeviceLora());
+    radio->runOnce();
+    takeToRadio();
+    Time::advanceTestMillis(60 * 1000);
+    radio->runOnce();
+    takeToRadio();
+    TEST_ASSERT_EQUAL(2, statsPolls.size());
+}
+
+// The device's LocalStats replace this node's channel and TX utilisation, so the gates see failed receptions and
+// only frames that went on air. The telemetry never reaches the router, and stops counting once it is stale.
+void test_device_local_stats_replace_our_airtime_readings(void)
+{
+    bringReady();
+    deviceSendsTelemetry(localStats(37.5f, 4.25f));
+    radio->runOnce();
+
+    TEST_ASSERT_EQUAL_FLOAT(37.5f, testAirTime->channelUtilizationPercent());
+    TEST_ASSERT_EQUAL_FLOAT(4.25f, testAirTime->utilizationTXPercent());
+    TEST_ASSERT_FALSE_MESSAGE(testAirTime->isTxAllowedChannelUtil(true), "37.5% is over the polite limit");
+    TEST_ASSERT_EQUAL_MESSAGE(0, captureRouter->received.size(), "the device's telemetry is not mesh traffic");
+
+    Time::advanceTestMillis(AirTime::RADIO_REPORT_MAX_AGE_SECS * 1000);
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(37.5f, testAirTime->channelUtilizationPercent(), "still fresh at the limit");
+    Time::advanceTestMillis(1000);
+    TEST_ASSERT_EQUAL_FLOAT_MESSAGE(0.0f, testAirTime->channelUtilizationPercent(), "stale: back to our own log");
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->utilizationTXPercent());
+}
+
+// The unsolicited DeviceMetrics count too, but only with both percentages present.
+void test_device_metrics_count_only_with_both_percentages(void)
+{
+    bringReady();
+    meshtastic_Telemetry t = meshtastic_Telemetry_init_zero;
+    t.which_variant = meshtastic_Telemetry_device_metrics_tag;
+    t.variant.device_metrics.has_channel_utilization = true;
+    t.variant.device_metrics.channel_utilization = 12.0f;
+    deviceSendsTelemetry(t);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->channelUtilizationPercent());
+
+    t.variant.device_metrics.has_air_util_tx = true;
+    t.variant.device_metrics.air_util_tx = 1.5f;
+    deviceSendsTelemetry(t);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_FLOAT(12.0f, testAirTime->channelUtilizationPercent());
+    TEST_ASSERT_EQUAL_FLOAT(1.5f, testAirTime->utilizationTXPercent());
+}
+
+// The device's figures go when it does: a link loss (also a reboot or a swap, which restart the handshake)
+// puts this node back on its own log at once rather than for the rest of the report's lifetime.
+void test_leaving_ready_drops_the_device_figures(void)
+{
+    bringReady();
+    deviceSendsTelemetry(localStats(37.5f, 4.25f));
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_FLOAT(37.5f, testAirTime->channelUtilizationPercent());
+
+    fakeLink->readFails = true;
+    radio->runOnce();
+    TEST_ASSERT_EQUAL((int)TransparentRadio::State::Disconnected, (int)radio->getState());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->channelUtilizationPercent());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->utilizationTXPercent());
+}
+
+// Before Ready the device may still be a normal node, and transparent mode is unconfirmed: its telemetry
+// is not yet a measurement of the air this node uses.
+void test_telemetry_before_ready_is_ignored(void)
+{
+    radio->runOnce();
+    takeToRadio();
+    meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+    fr.which_payload_variant = meshtastic_FromRadio_my_info_tag;
+    fr.my_info.my_node_num = DEVICE_NODE; // the device's number is known, the handshake is not done
+    deviceSends(fr);
+    deviceSendsTelemetry(localStats(50.0f, 9.0f));
+    radio->runOnce();
+    TEST_ASSERT_EQUAL((int)TransparentRadio::State::Configuring, (int)radio->getState());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->channelUtilizationPercent());
+}
+
+// Telemetry from any node but the device is not the device's measurement and changes nothing.
+void test_telemetry_from_another_node_is_ignored(void)
+{
+    bringReady();
+    deviceSendsTelemetry(localStats(50.0f, 9.0f), REMOTE_NODE);
+    radio->runOnce();
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->channelUtilizationPercent());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, testAirTime->utilizationTXPercent());
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,6 +1406,7 @@ void setup()
     RUN_TEST(test_no_lora_config_from_the_device_means_no_push);
     RUN_TEST(test_frame_goes_out_at_its_due_time_with_header_and_ciphertext_only);
     RUN_TEST(test_cancelled_frame_never_reaches_the_device);
+    RUN_TEST(test_cancel_sending_to_cancels_only_a_frame_addressed_to_that_node);
     RUN_TEST(test_full_device_queue_holds_frames_until_space_is_reported);
     RUN_TEST(test_only_encrypted_frames_after_ready_reach_the_router);
     RUN_TEST(test_link_loss_drops_due_frames_then_reconnects_and_handshakes_again);
@@ -1249,6 +1429,12 @@ void setup()
     RUN_TEST(test_reverting_a_config_while_it_is_being_pushed_writes_it_again);
     RUN_TEST(test_airtime_rounds_payload_blocks_before_the_coding_rate);
     RUN_TEST(test_endpoint_parsing);
+    RUN_TEST(test_device_stats_are_polled_once_a_minute_once_ready);
+    RUN_TEST(test_device_local_stats_replace_our_airtime_readings);
+    RUN_TEST(test_device_metrics_count_only_with_both_percentages);
+    RUN_TEST(test_telemetry_from_another_node_is_ignored);
+    RUN_TEST(test_leaving_ready_drops_the_device_figures);
+    RUN_TEST(test_telemetry_before_ready_is_ignored);
     exit(UNITY_END());
 }
 

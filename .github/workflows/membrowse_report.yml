@@ -43,11 +43,15 @@ jobs:
 
       - name: Locate ELF, linker scripts and map
         id: files
+        env:
+          PLATFORM: ${{ inputs.platform }}
         run: |
           shopt -s nullglob
           elf=(membrowse/firmware-*.elf)
           ld=(membrowse/*.ld)
           map=(membrowse/*.map)
+          factory=(membrowse/firmware-*.factory.bin)
+          manifest=(membrowse/firmware-*.mt.json)
           if [[ ${#elf[@]} -ne 1 ]]; then
             echo "::error::Expected one ELF in the artifact, found ${#elf[@]}"
             exit 1
@@ -58,24 +62,40 @@ jobs:
           if [[ ${#map[@]} -eq 0 ]]; then
             echo "::warning::No map file in the artifact; MemBrowse cannot attribute symbols to libraries"
           fi
+          # ESP32: the compiled partition table sits at 0x8000 in the factory image. The app runs from
+          # ota_0, named "app" or "app0"; the other slot may be the much smaller OTA loader.
+          partitions=""
+          app_partition=""
+          if [[ $PLATFORM == esp32* ]]; then
+            app_partition=$(jq -r 'first(.part[]? | select(.type == "app" and .subtype == "ota_0") | .name) // empty' "${manifest[0]:-/dev/null}")
+            if [[ ${#factory[@]} -eq 1 && -n $app_partition ]]; then
+              partitions=membrowse/partitions.bin
+              dd if="${factory[0]}" of="$partitions" bs=1024 skip=32 count=3 status=none
+            else
+              app_partition=""
+              echo "::warning::No partition table in the artifact; MemBrowse measures flash against the MMU windows"
+            fi
+          fi
           {
             echo "elf=${elf[0]}"
             echo "ld=${ld[*]}"
             echo "map=${map[0]:-}"
+            echo "partitions=$partitions"
+            echo "app_partition=$app_partition"
           } >> "$GITHUB_OUTPUT"
 
       - name: Run MemBrowse analysis
-        # Pinned to a SHA rather than @v1: on 2026-10-20 a push to their v1 tag shipped an
-        # action.yml with ${{ github.workspace }} in an input's `description:`, where the github
-        # context does not exist. The runner refuses to load the manifest, so every membrowse job
-        # failed at job setup - and because build_firmware.yml's membrowse job feeds ci-gate, that
-        # took every PR in the repo red. This SHA is the last one that ran green (membrowse 1.2.15).
-        uses: membrowse/membrowse-action@34719bdb04722be5cbe9c1d6df4a1567ae98238d
+        # v1.5.1. Pinned to a SHA rather than @v1: a bad push to their v1 tag broke every membrowse
+        # job on 2026-10-20. Keep the pin in membrowse-comment.yml the same.
+        uses: membrowse/membrowse-action@eaa0844881e1b4ae2ebce0568bbb1810e43eebcc # v1.5.1
         with:
           target_name: ${{ inputs.pio_env }}
           elf: ${{ steps.files.outputs.elf }}
           ld: ${{ steps.files.outputs.ld }}
           map_file: ${{ steps.files.outputs.map }}
+          # ESP32 only, empty elsewhere: report flash as the app image against its partition.
+          partition_table: ${{ steps.files.outputs.partitions }}
+          partition_name: ${{ steps.files.outputs.app_partition }}
           # nRF52 and RP2xx0 size .heap to fill the RAM left after .bss, which pins RAM at ~100%
           # and hides static RAM growth (what bin/ram_budgets.json gates).
           skip_sections: .heap

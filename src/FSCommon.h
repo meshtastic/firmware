@@ -57,6 +57,17 @@ size_t fsUsedBytes();
 void fsInit();
 bool renameFile(const char *pathFrom, const char *pathTo);
 bool fsFormat();
+bool isValidFilename(const char *name);
+// Damage the filesystem cannot repair itself, such as a corrupt LittleFS directory pair on nRF52. It is reported
+// from inside the filesystem, which holds its own lock there, so the repair runs later. fsFormat() clears it.
+void fsReportCorruption();
+bool fsCorruptionReported();
+
+// Minimum time between two formats in one boot: flash that breaks again this soon is not worth the wear.
+#define FS_FORMAT_BACKOFF_MS (20 * 60 * 1000)
+void fsNoteFormat(); // for a format that bypasses fsFormat(), such as the nRF52 boot-time one
+bool fsFormattedRecently();
+uint32_t fsLastFormatMs();
 std::vector<meshtastic_FileInfo> getFiles(const char *dirname, uint8_t levels, size_t maxCount = 64, bool *wasLimited = nullptr);
 void listDir(const char *dirname, uint8_t levels, bool del = false);
 void rmDir(const char *dirname);
