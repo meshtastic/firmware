@@ -71,12 +71,14 @@ class menuHandler
         HamModeConfirm,
         LicensedToNormalConfirm,
         NodeInfoChannelMenu,
+        ContactQRScreen,
 #if HAS_LORA_FEM
         LoraFemLnaToggleMenu
 #endif
     };
     static screenMenus menuQueue;
     static uint32_t pickedNodeNum; // node selected by NodePicker for ManageNodeMenu
+    static uint32_t contactQrNodeNum;
     static meshtastic_Config_LoRaConfig_RegionCode pendingRegion;
 
     static void OnboardMessage();

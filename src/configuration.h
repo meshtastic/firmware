@@ -716,6 +716,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define HAS_SCREEN_MIRROR 0
 #endif
 
+// On-device Contact QR overlay (Home, Favorites, and Manage Node menus).
+// Excluded on headless, non-PKI, and tiny (<48 px tall) display builds.
+#if HAS_SCREEN && !MESHTASTIC_EXCLUDE_PKI && !defined(OLED_TINY) && !MESHTASTIC_EXCLUDE_CONTACT_QR
+#define HAS_CONTACT_QR 1
+#else
+#define HAS_CONTACT_QR 0
+#endif
+
 // MUI streams RGB565 dirty rects and needs a device-ui carrying DisplayMirror, so it is opt-in.
 #if HAS_SCREEN_MIRROR && HAS_TFT && defined(MESHTASTIC_MUI_MIRROR)
 #define HAS_MUI_MIRROR 1

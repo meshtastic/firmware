@@ -5,6 +5,7 @@
 #include "NodeDB.h"
 #include "NotificationRenderer.h"
 #include "UIRenderer.h"
+#include "graphics/ContactQR.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
 #include "graphics/TFTColorRegions.h"
@@ -58,6 +59,13 @@ uint32_t NotificationRenderer::currentNumber = 0;
 char NotificationRenderer::alphanumericValue[16] = {0};
 VirtualKeyboard *NotificationRenderer::virtualKeyboard = nullptr;
 std::function<void(const std::string &)> NotificationRenderer::textInputCallback = nullptr;
+#if HAS_CONTACT_QR
+std::unique_ptr<uint8_t[]> NotificationRenderer::contactQrModules;
+int16_t NotificationRenderer::contactQrSize = 0;
+char NotificationRenderer::contactQrShortName[8] = {0};
+char NotificationRenderer::contactQrLongName[40] = {0};
+char NotificationRenderer::contactQrNodeId[12] = {0};
+#endif
 
 char graphics::NotificationRenderer::alertBannerLines[MAX_LINES + 1][64] = {};
 uint8_t graphics::NotificationRenderer::alertBannerLineCount = 0;
@@ -220,6 +228,13 @@ void NotificationRenderer::resetBanner()
     pauseBanner = false;
     numDigits = 0;
     currentNumber = 0;
+#if HAS_CONTACT_QR
+    contactQrModules.reset();
+    contactQrSize = 0;
+    contactQrShortName[0] = '\0';
+    contactQrLongName[0] = '\0';
+    contactQrNodeId[0] = '\0';
+#endif
 
     nodeDB->pause_sort(false);
 
@@ -304,6 +319,9 @@ void NotificationRenderer::drawBannercallback(OLEDDisplay *display, OLEDDisplayU
     case notificationTypeEnum::hex_picker:
     case notificationTypeEnum::alphanumeric_picker:
         drawCharPicker(display, state);
+        break;
+    case notificationTypeEnum::contact_qr:
+        drawContactQR(display, state);
         break;
     }
 }
@@ -1034,6 +1052,166 @@ void NotificationRenderer::drawTextInput(OLEDDisplay *display, OLEDDisplayUiStat
         LOG_INFO("Virtual keyboard is null - resetting banner");
         resetBanner();
     }
+}
+
+void NotificationRenderer::drawContactQR(OLEDDisplay *display, OLEDDisplayUiState *state)
+{
+    (void)state;
+#if !HAS_CONTACT_QR
+    (void)display;
+    resetBanner();
+    return;
+#else
+    const input_broker_event event = inEvent.inputEvent;
+    inEvent.inputEvent = INPUT_BROKER_NONE;
+    if (event == INPUT_BROKER_SELECT || event == INPUT_BROKER_SELECT_LONG || event == INPUT_BROKER_CANCEL ||
+        event == INPUT_BROKER_BACK || event == INPUT_BROKER_ALT_PRESS || event == INPUT_BROKER_ALT_LONG ||
+        event == INPUT_BROKER_USER_PRESS || event == INPUT_BROKER_ANYKEY) {
+        resetBanner();
+        return;
+    }
+
+    if (!contactQrModules || contactQrSize <= 0) {
+        resetBanner();
+        return;
+    }
+
+    const ContactQR::Layout layout =
+        ContactQR::computeLayout(display->getWidth(), display->getHeight(), contactQrSize, FONT_HEIGHT_SMALL);
+    if (!layout.fits) {
+        resetBanner();
+        return;
+    }
+
+    // OLED/TFT clear to dark; on E-Ink BLACK maps to white paper.
+    display->setColor(BLACK);
+    display->fillRect(0, 0, display->getWidth(), display->getHeight());
+#if GRAPHICS_TFT_COLORING_ENABLED
+    resetTFTColorRegions(display->getWidth(), display->getHeight());
+#endif
+
+#ifdef USE_EINK
+    display->setColor(WHITE);
+    for (int my = 0; my < contactQrSize; my++) {
+        for (int mx = 0; mx < contactQrSize; mx++) {
+            if (qrcodegen_getModule(contactQrModules.get(), mx, my)) {
+                if (layout.scale == 1) {
+                    display->setPixel(layout.qrX + mx, layout.qrY + my);
+                } else {
+                    display->fillRect(layout.qrX + mx * layout.scale, layout.qrY + my * layout.scale, layout.scale, layout.scale);
+                }
+            }
+        }
+    }
+#else
+    display->setColor(WHITE);
+    display->fillRect(layout.boxX, layout.boxY, layout.boxSize, layout.boxSize);
+    display->setColor(BLACK);
+    for (int my = 0; my < contactQrSize; my++) {
+        for (int mx = 0; mx < contactQrSize; mx++) {
+            if (qrcodegen_getModule(contactQrModules.get(), mx, my)) {
+                if (layout.scale == 1) {
+                    display->setPixel(layout.qrX + mx, layout.qrY + my);
+                } else {
+                    display->fillRect(layout.qrX + mx * layout.scale, layout.qrY + my * layout.scale, layout.scale, layout.scale);
+                }
+            }
+        }
+    }
+#if GRAPHICS_TFT_COLORING_ENABLED
+    registerTFTColorRegionDirect(layout.boxX, layout.boxY, layout.boxSize, layout.boxSize, TFTPalette::White, TFTPalette::Black);
+#endif
+#endif
+
+    display->setColor(WHITE);
+    if (layout.textMode == ContactQR::TextLayout::Side) {
+        display->setTextAlignment(TEXT_ALIGN_LEFT);
+        display->setFont(FONT_SMALL);
+        const int16_t lineStep = FONT_HEIGHT_SMALL;
+        const int16_t hintY = static_cast<int16_t>(display->getHeight() - FONT_HEIGHT_SMALL - 1);
+        int16_t curY = std::max<int16_t>(2, static_cast<int16_t>(layout.boxY - 2));
+
+        if (contactQrLongName[0] != '\0') {
+            char fittedLong[sizeof(contactQrLongName)];
+            UIRenderer::truncateStringWithEmotes(display, contactQrLongName, fittedLong, sizeof(fittedLong), layout.textW, "...");
+            UIRenderer::drawStringWithEmotes(display, layout.textX, curY, fittedLong, FONT_HEIGHT_SMALL, 1, false);
+            curY += lineStep;
+        }
+
+        if (contactQrShortName[0] != '\0' && curY + lineStep <= hintY + 2) {
+            char fittedShort[sizeof(contactQrShortName)];
+            UIRenderer::truncateStringWithEmotes(display, contactQrShortName, fittedShort, sizeof(fittedShort), layout.textW, "");
+            UIRenderer::drawStringWithEmotes(display, layout.textX, curY, fittedShort, FONT_HEIGHT_SMALL, 1, false);
+            curY += lineStep;
+        }
+
+        display->drawString(layout.textX, curY, contactQrNodeId);
+        curY += lineStep;
+
+        if (hintY >= curY - 2) {
+            const char *hint = (display->getStringWidth("Press: exit") <= layout.textW) ? "Press: exit" : "OK/Back";
+            display->drawString(layout.textX, hintY, hint);
+        }
+    } else if (layout.textMode == ContactQR::TextLayout::Bottom) {
+        display->setTextAlignment(TEXT_ALIGN_LEFT);
+        display->setFont(FONT_SMALL);
+        const int maxTextW = std::max<int>(0, layout.textW - 4);
+        const int16_t centerX = static_cast<int16_t>(display->getWidth() / 2);
+
+        if (layout.textH >= FONT_HEIGHT_SMALL * 3) {
+            const int16_t lineStep = FONT_HEIGHT_SMALL;
+            const int16_t hintY = static_cast<int16_t>(display->getHeight() - FONT_HEIGHT_SMALL - 1);
+            int16_t curY = layout.textY;
+
+            if (contactQrLongName[0] != '\0') {
+                char fittedLong[sizeof(contactQrLongName)];
+                UIRenderer::truncateStringWithEmotes(display, contactQrLongName, fittedLong, sizeof(fittedLong), maxTextW, "...");
+                const int16_t lineW = UIRenderer::measureStringWithEmotes(display, fittedLong);
+                const int16_t lineX = std::max<int16_t>(0, static_cast<int16_t>((display->getWidth() - lineW) / 2));
+                UIRenderer::drawStringWithEmotes(display, lineX, curY, fittedLong, FONT_HEIGHT_SMALL, 1, false);
+                curY += lineStep;
+            }
+
+            if (contactQrShortName[0] != '\0' && curY + lineStep <= hintY + 2) {
+                char fittedShort[sizeof(contactQrShortName)];
+                UIRenderer::truncateStringWithEmotes(display, contactQrShortName, fittedShort, sizeof(fittedShort), maxTextW, "");
+                const int16_t lineW = UIRenderer::measureStringWithEmotes(display, fittedShort);
+                const int16_t lineX = std::max<int16_t>(0, static_cast<int16_t>((display->getWidth() - lineW) / 2));
+                UIRenderer::drawStringWithEmotes(display, lineX, curY, fittedShort, FONT_HEIGHT_SMALL, 1, false);
+                curY += lineStep;
+            }
+
+            display->setTextAlignment(TEXT_ALIGN_CENTER);
+            display->drawString(centerX, curY, contactQrNodeId);
+            curY += lineStep;
+
+            if (hintY >= curY - 2) {
+                const char *hint = (display->getStringWidth("Press: exit") <= maxTextW) ? "Press: exit" : "OK/Back";
+                display->drawString(centerX, hintY, hint);
+            }
+        } else {
+            char combined[56];
+            if (contactQrLongName[0] != '\0' && contactQrShortName[0] != '\0') {
+                snprintf(combined, sizeof(combined), "%s (%s)", contactQrLongName, contactQrShortName);
+            } else if (contactQrLongName[0] != '\0') {
+                strncpy(combined, contactQrLongName, sizeof(combined) - 1);
+                combined[sizeof(combined) - 1] = '\0';
+            } else {
+                strncpy(combined, contactQrShortName, sizeof(combined) - 1);
+                combined[sizeof(combined) - 1] = '\0';
+            }
+            char fitted[sizeof(combined)];
+            UIRenderer::truncateStringWithEmotes(display, combined, fitted, sizeof(fitted), maxTextW, "...");
+            const int16_t lineW = UIRenderer::measureStringWithEmotes(display, fitted);
+            const int16_t lineX = std::max<int16_t>(0, static_cast<int16_t>((display->getWidth() - lineW) / 2));
+            UIRenderer::drawStringWithEmotes(display, lineX, layout.textY, fitted, FONT_HEIGHT_SMALL, 1, false);
+            if (layout.textH >= FONT_HEIGHT_SMALL * 2) {
+                display->setTextAlignment(TEXT_ALIGN_CENTER);
+                display->drawString(centerX, static_cast<int16_t>(layout.textY + FONT_HEIGHT_SMALL), contactQrNodeId);
+            }
+        }
+    }
+#endif
 }
 
 bool NotificationRenderer::isOverlayBannerShowing()
