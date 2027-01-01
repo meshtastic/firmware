@@ -17,7 +17,6 @@
 
 #include "RecordingHal.h"
 #include "TestUtil.h"
-#include "airtime.h"
 #include "lr2021_tests.h"
 #include "mesh/LR2021Interface.h"
 #include "mesh/MeshRadio.h"
@@ -95,7 +94,8 @@ static TestLr2021Interface &lr20x0Interface(RecordingHal &hal)
         initRegion();
         return new TestLr2021Interface(&lockingHal);
     }();
-    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
+    // LoRa is 0, so this reads the same after a one-byte status and a two-byte one
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, 0x00, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
     lr2021ModelCadExitCheck(hal);
     hal.irqPin = LR20X0_TEST_IRQ_PIN;
     iface->tune(hal);
@@ -209,8 +209,8 @@ static void test_lr20x0_startReceive_clears_a_cut_off_frame_from_the_rx_fifo()
 {
     RecordingHal &hal = freshHal();
     auto &iface = lr20x0Interface(hal);
-    if (!airTime)
-        airTime = new AirTime(); // the HAL's filler reads as a damaged frame, whose airtime is logged
+    // No IRQ flags, as their filler reads as a frame waiting. They come with a six-byte status read that has no opcode.
+    hal.reply({0, 0, 0, 0, 0, 0}, 0x04, {0x04, 0x04, 0, 0, 0, 0});
     iface.startReceive();
     hal.transactions.clear();
     iface.startReceive();
