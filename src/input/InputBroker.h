@@ -43,6 +43,7 @@ enum input_broker_event {
 #define INPUT_BROKER_MSG_BLUETOOTH_TOGGLE 0xAA
 #define INPUT_BROKER_MSG_TAB 0x09
 #define INPUT_BROKER_MSG_EMOTE_LIST 0x8F
+#define INPUT_BROKER_MSG_DELETE_WORD 0x17 // Ctrl+W: delete the word before the cursor
 
 // Which physical joystick/gamepad button produced an event, carried in InputEvent::kbchar
 // beside the action it is mapped to. Several buttons may share one action, so this is what
@@ -143,11 +144,15 @@ class InputBroker : public Observable<const InputEvent *>
     void processInputEventQueue();
 #endif
     void Init();
+    /// True if an input event arrived within the last ms
+    bool hadInputWithinMs(uint32_t ms) const;
 
   protected:
     int handleInputEvent(const InputEvent *event);
 
   private:
+    bool hasInput = false;
+    uint32_t lastInputMs = 0;
 #if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
     QueueHandle_t inputEventQueue;
     QueueHandle_t pollSoonQueue;

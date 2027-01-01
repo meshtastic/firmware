@@ -1,4 +1,4 @@
-// Unit tests for updateLowVoltageCounter() in src/Power.cpp - the gate on the low-battery deep sleep.
+// Unit tests for updateLowVoltageCounter() and batteryAbsentMv() in src/Power.cpp - the gate on the low-battery deep sleep.
 //
 // Power::readPowerStatus() calls this once per Power thread cycle (20s) with the freshly probed
 // battery state. When it returns true the device takes EVENT_LOW_BATTERY -> stateLowBattSDS ->
@@ -17,6 +17,12 @@
 // Also pins the cutoff as a pack voltage. readPowerStatus() passes OCV[NUM_OCV_POINTS-1] * NUM_CELLS;
 // it previously passed the bare single-cell OCV point, which no multi-cell pack can fall below, so
 // those boards would have discharged to destruction instead of shutting down.
+//
+// batteryAbsentMv() decides which readings reach that counter at all: anything below it counts as "no
+// battery" and clears the run. It used to be the cutoff minus 500 mV, so a board that raised its cutoff to
+// protect the cell also raised this floor. With a 3300 mV cutoff, a cell at 2700 mV read as absent and the
+// board ran on until the cell's own protection opened. The limit must not drop below the 2600 mV of the
+// default curve either: that is what keeps most floating dividers (#11796) out of the window.
 #include "Arduino.h"
 #include "TestUtil.h"
 #include <cstdint>
@@ -25,6 +31,7 @@
 // Declared here rather than via Power.h, which pulls in the ADC and telemetry sensor headers.
 // A signature change breaks the link rather than silently diverging from the definition.
 bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uint16_t battMv, uint16_t cutoffMv);
+uint16_t batteryAbsentMv(uint16_t cutoffMv, uint16_t maxMv);
 
 // LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN, spelled out so a change to it has to be a deliberate edit here.
 static constexpr uint8_t kReadingsBeforeShutdown = 10;
@@ -33,6 +40,9 @@ static constexpr uint8_t kReadingsBeforeShutdown = 10;
 static constexpr uint16_t kCutoffMv = 3100;
 static constexpr uint16_t kLowMv = 2900;
 static constexpr uint16_t kHealthyMv = 3900;
+
+// BATTERY_ABSENT_MAX_MV, spelled out for the same reason as above.
+static constexpr uint16_t kAbsentMaxMv = 2600;
 
 // One reading of a battery-backed node running off its battery - the only case that may ever count.
 static bool lowReading(uint8_t &counter, uint16_t battMv = kLowMv, uint16_t cutoffMv = kCutoffMv)
@@ -129,6 +139,41 @@ void test_the_counter_saturates_rather_than_wrapping(void)
     TEST_ASSERT_EQUAL_UINT8(UINT8_MAX, counter);
 }
 
+void test_a_raised_cutoff_does_not_raise_the_absent_limit(void)
+{
+    TEST_ASSERT_EQUAL_UINT16(kAbsentMaxMv, batteryAbsentMv(3300, kAbsentMaxMv));
+    TEST_ASSERT_EQUAL_UINT16(kAbsentMaxMv, batteryAbsentMv(3500, kAbsentMaxMv));
+}
+
+void test_the_default_and_lower_cutoffs_keep_their_absent_limit(void)
+{
+    TEST_ASSERT_EQUAL_UINT16(2600, batteryAbsentMv(kCutoffMv, kAbsentMaxMv));
+    TEST_ASSERT_EQUAL_UINT16(2490, batteryAbsentMv(2990, kAbsentMaxMv));
+    TEST_ASSERT_EQUAL_UINT16(2000, batteryAbsentMv(2500, kAbsentMaxMv));
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, batteryAbsentMv(400, kAbsentMaxMv), "must not wrap around");
+}
+
+// T-Beam 1W: NUM_CELLS is 1, but its table holds the voltages of a 2S pack.
+void test_a_pack_voltage_table_scales_the_absent_limit(void)
+{
+    TEST_ASSERT_EQUAL_UINT16(2 * kAbsentMaxMv, batteryAbsentMv(6000, 2 * kAbsentMaxMv));
+}
+
+// The two functions together, as readPowerStatus() combines them: a cell at 2700 mV on a 3300 mV cutoff.
+void test_a_deeply_discharged_cell_shuts_down_with_a_raised_cutoff(void)
+{
+    constexpr uint16_t raisedCutoffMv = 3300;
+    constexpr uint16_t flatCellMv = 2700;
+
+    uint8_t counter = 0;
+    bool shutdown = false;
+    for (uint8_t i = 0; i <= kReadingsBeforeShutdown; i++) {
+        const bool hasBattery = flatCellMv >= batteryAbsentMv(raisedCutoffMv, kAbsentMaxMv);
+        shutdown = updateLowVoltageCounter(counter, hasBattery, false, flatCellMv, raisedCutoffMv);
+    }
+    TEST_ASSERT_TRUE(shutdown);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -140,6 +185,10 @@ void setup()
     RUN_TEST(test_the_cutoff_is_exclusive);
     RUN_TEST(test_the_cutoff_is_a_pack_voltage);
     RUN_TEST(test_the_counter_saturates_rather_than_wrapping);
+    RUN_TEST(test_a_raised_cutoff_does_not_raise_the_absent_limit);
+    RUN_TEST(test_the_default_and_lower_cutoffs_keep_their_absent_limit);
+    RUN_TEST(test_a_pack_voltage_table_scales_the_absent_limit);
+    RUN_TEST(test_a_deeply_discharged_cell_shuts_down_with_a_raised_cutoff);
     exit(UNITY_END());
 }
 

@@ -73,7 +73,7 @@ bool TetrisGame::canPlace(const Piece &p) const
             const int16_t bc = static_cast<int16_t>(p.col) + pc;
             if (br < 0)
                 continue; // above the board - allowed during spawn
-            if (br >= BOARD_ROWS || bc < 0 || bc >= BOARD_COLS)
+            if (br >= boardRows || bc < 0 || bc >= BOARD_COLS)
                 return false;
             if (board[br][bc] != 0)
                 return false;
@@ -90,7 +90,7 @@ void TetrisGame::lockPiece()
                 continue;
             const int16_t br = static_cast<int16_t>(cur.row) + pr;
             const int16_t bc = static_cast<int16_t>(cur.col) + pc;
-            if (br >= 0 && br < BOARD_ROWS && bc >= 0 && bc < BOARD_COLS)
+            if (br >= 0 && br < boardRows && bc >= 0 && bc < BOARD_COLS)
                 board[br][bc] = static_cast<uint8_t>(cur.type + 1); // colour 1..7
         }
     }
@@ -99,7 +99,7 @@ void TetrisGame::lockPiece()
 int TetrisGame::clearLines()
 {
     int cleared = 0;
-    for (int r = BOARD_ROWS - 1; r >= 0;) {
+    for (int r = boardRows - 1; r >= 0;) {
         bool full = true;
         for (int c = 0; c < BOARD_COLS && full; c++) {
             if (board[r][c] == 0)
@@ -146,6 +146,11 @@ void TetrisGame::advanceNext()
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+void TetrisGame::setRows(int16_t rows)
+{
+    boardRows = rows < BOARD_ROWS ? BOARD_ROWS : (rows > MAX_BOARD_ROWS ? MAX_BOARD_ROWS : static_cast<uint8_t>(rows));
+}
 
 void TetrisGame::reset(uint32_t seed)
 {
@@ -259,23 +264,53 @@ bool TetrisGame::step()
 #include <cstddef>
 #include <cstring>
 
-// ---------------------------------------------------------------------------
-// Vertical pixel layout on a 128×64 OLED
-//
-//  Board occupies the left side of the screen:
-//    x = col × CELL_PX   (col 0 at left edge)
-//    y = row × CELL_PX   (row 0 at top edge)
-//    10 cols × 4 px = 40 px wide
-//    16 rows × 4 px = 64 px tall  (fills the full display height)
-//
-//  Score panel: x = SCORE_OX .. 127  (86 px wide)
-//    Labels (SCR / LVL / NXT) + values + next-piece preview.
-// ---------------------------------------------------------------------------
-static constexpr int16_t CELL_PX = 4;
+// Text-driven panel widths, each with a 2 px margin to the well: a 7-digit score on the right, the
+// "NXT" label on the left.
+static int16_t scorePanelW(OLEDDisplay *display)
+{
+    display->setFont(FONT_SMALL);
+    return display->getStringWidth("0000000") + 2;
+}
+
+static int16_t nextPanelW(OLEDDisplay *display)
+{
+    display->setFont(FONT_SMALL);
+    return display->getStringWidth("NXT") + 2;
+}
+
+// Square cell size in pixels: as large as shows MAX_BOARD_ROWS and leaves room for both panels, never
+// below MIN_CELL_PX. 128x64 gives 4 px x 16 rows, 128x128 6 px x 20.
+static constexpr int16_t MIN_CELL_PX = 4;
+
+static int16_t cellPx(OLEDDisplay *display)
+{
+    const int16_t byHeight = display->getHeight() / TetrisGame::MAX_BOARD_ROWS;
+    const int16_t byWidth = (display->getWidth() - scorePanelW(display) - nextPanelW(display)) / TetrisGame::BOARD_COLS;
+    const int16_t px = byHeight < byWidth ? byHeight : byWidth;
+    return px < MIN_CELL_PX ? MIN_CELL_PX : px;
+}
+
+// Left edge of the well: centred, or moved left as far as the score needs and the next panel allows.
+static int16_t wellX(OLEDDisplay *display, int16_t boardW)
+{
+    const int16_t centred = (display->getWidth() - boardW) / 2;
+    const int16_t forScore = display->getWidth() - boardW - scorePanelW(display);
+    const int16_t forNext = nextPanelW(display);
+    const int16_t wanted = forScore > forNext ? forScore : forNext;
+    return wanted < centred ? wanted : centred;
+}
 
 Tetris::Tetris()
 {
     scores_.load();
+}
+
+void Tetris::start(uint32_t seed)
+{
+    OLEDDisplay *display = screen ? screen->getDisplayDevice() : nullptr;
+    if (display)
+        game.setRows(display->getHeight() / cellPx(display));
+    game.reset(seed);
 }
 
 int32_t Tetris::tickIntervalMs() const
@@ -365,36 +400,39 @@ void Tetris::drawAttract(OLEDDisplay *display, int16_t x, int16_t y)
 
 void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
 {
-    // Centered vertical layout:
-    //   board: 10 cols × CELL_PX wide, fills display height (BOARD_ROWS × CELL_PX)
+    // Vertical layout, centred unless the score needs the room:
+    //   board: 10 cols × cell wide, game.rows() × cell tall, standing on the bottom of the display
     //   left panel  (NXT preview) : x = 0 .. ox-2
     //   right panel (SCR / LVL)   : x = ox+boardW+1 .. display.width-1
-    const int16_t boardW = TetrisGame::BOARD_COLS * CELL_PX;   // 40
-    const int16_t ox = x + (display->getWidth() - boardW) / 2; // horizontal centre
-    const int16_t oy = y;
+    const int16_t cell = cellPx(display);
+    const int16_t boardW = TetrisGame::BOARD_COLS * cell;
+    const int16_t boardH = game.rows() * cell;
+    const int16_t ox = x + wellX(display, boardW);
+    const int16_t oy = y + (display->getHeight() > boardH ? display->getHeight() - boardH : 0);
 
     display->setColor(WHITE);
 
     // Separator lines either side of the board, plus bottom wall.
-    display->drawLine(ox - 1, oy, ox - 1, oy + display->getHeight() - 1);
-    display->drawLine(ox + boardW, oy, ox + boardW, oy + display->getHeight() - 1);
-    display->drawLine(ox - 1, oy + display->getHeight() - 1, ox + boardW, oy + display->getHeight() - 1);
+    display->drawLine(ox - 1, oy, ox - 1, oy + boardH - 1);
+    display->drawLine(ox + boardW, oy, ox + boardW, oy + boardH - 1);
+    display->drawLine(ox - 1, oy + boardH - 1, ox + boardW, oy + boardH - 1);
 
     // Cell helper.
     auto drawCell = [&](int8_t col, int8_t row) {
-        if (col < 0 || row < 0 || col >= TetrisGame::BOARD_COLS || row >= TetrisGame::BOARD_ROWS)
+        if (col < 0 || row < 0 || col >= TetrisGame::BOARD_COLS || row >= game.rows())
             return;
-        display->fillRect(ox + static_cast<int16_t>(col) * CELL_PX, oy + static_cast<int16_t>(row) * CELL_PX, CELL_PX - 1,
-                          CELL_PX - 1);
+        display->fillRect(ox + static_cast<int16_t>(col) * cell, oy + static_cast<int16_t>(row) * cell, cell - 1, cell - 1);
     };
 
     // Locked cells.
-    for (uint8_t r = 0; r < TetrisGame::BOARD_ROWS; r++)
+    for (uint8_t r = 0; r < game.rows(); r++)
         for (uint8_t c = 0; c < TetrisGame::BOARD_COLS; c++)
             if (game.board[r][c])
                 drawCell(static_cast<int8_t>(c), static_cast<int8_t>(r));
 
-    // Ghost piece - hollow outline.
+    // Ghost piece - a dot in the middle of each cell.
+    const int16_t dot = cell / 4;
+    const int16_t dotInset = (cell - 1 - dot) / 2;
     const TetrisGame::Piece &cur = game.current();
     const int8_t ghostR = game.ghostRow();
     if (ghostR != cur.row) {
@@ -404,9 +442,10 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
                     continue;
                 const int8_t gc = static_cast<int8_t>(cur.col + pc);
                 const int8_t gr = static_cast<int8_t>(ghostR + pr);
-                if (gc < 0 || gr < 0 || gc >= TetrisGame::BOARD_COLS || gr >= TetrisGame::BOARD_ROWS)
+                if (gc < 0 || gr < 0 || gc >= TetrisGame::BOARD_COLS || gr >= game.rows())
                     continue;
-                display->setPixel(ox + static_cast<int16_t>(gc) * CELL_PX + 1, oy + static_cast<int16_t>(gr) * CELL_PX + 1);
+                display->fillRect(ox + static_cast<int16_t>(gc) * cell + dotInset,
+                                  oy + static_cast<int16_t>(gr) * cell + dotInset, dot, dot);
             }
         }
     }
@@ -433,9 +472,10 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     display->drawString(rpx, y + 2 + FONT_HEIGHT_SMALL * 3 + 2, buf);
 
     // --- Left panel: NXT (next piece preview) centred in the panel ---
-    const int16_t lpanelW = ox - 2;       // pixels available left of board separator
-    static constexpr int16_t PREV_PX = 3; // px per preview cell
-    const int16_t previewW = 4 * PREV_PX; // 12 px
+    const int16_t lpanelW = ox - x - 2; // pixels available left of board separator
+    // px per preview cell: near board size, but the 4-cell box must fit the panel
+    const int16_t prevPx = cell - 1 < lpanelW / 4 ? cell - 1 : lpanelW / 4;
+    const int16_t previewW = 4 * prevPx;
     const int16_t lpx = x + (lpanelW - previewW) / 2;
     const int16_t nxtLabelY = y + 2;
     const int16_t nxtPreviewY = nxtLabelY + FONT_HEIGHT_SMALL + 2;
@@ -445,8 +485,8 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     for (uint8_t pr = 0; pr < 4; pr++)
         for (uint8_t pc = 0; pc < 4; pc++)
             if (TetrisGame::pieceCell(nxt.type, nxt.rot, pr, pc))
-                display->fillRect(lpx + static_cast<int16_t>(pc) * PREV_PX, nxtPreviewY + static_cast<int16_t>(pr) * PREV_PX,
-                                  PREV_PX - 1, PREV_PX - 1);
+                display->fillRect(lpx + static_cast<int16_t>(pc) * prevPx, nxtPreviewY + static_cast<int16_t>(pr) * prevPx,
+                                  prevPx - 1, prevPx - 1);
 
 #if GRAPHICS_TFT_COLORING_ENABLED
     // On a colour display (e.g. HUB75), tint every block with its tetromino colour. The mono buffer
@@ -457,8 +497,8 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     const uint16_t bg = graphics::getThemeBodyBg();
 
     // Combined colour grid: locked cells plus the falling piece (same colour source == type + 1).
-    uint8_t cg[TetrisGame::BOARD_ROWS][TetrisGame::BOARD_COLS];
-    for (uint8_t r = 0; r < TetrisGame::BOARD_ROWS; r++)
+    uint8_t cg[TetrisGame::MAX_BOARD_ROWS][TetrisGame::BOARD_COLS];
+    for (uint8_t r = 0; r < game.rows(); r++)
         for (uint8_t c = 0; c < TetrisGame::BOARD_COLS; c++)
             cg[r][c] = game.board[r][c];
     for (uint8_t pr = 0; pr < 4; pr++)
@@ -466,10 +506,10 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
             if (!TetrisGame::pieceCell(cur.type, cur.rot, pr, pc))
                 continue;
             const int br = cur.row + pr, bc = cur.col + pc;
-            if (br >= 0 && br < TetrisGame::BOARD_ROWS && bc >= 0 && bc < TetrisGame::BOARD_COLS)
+            if (br >= 0 && br < game.rows() && bc >= 0 && bc < TetrisGame::BOARD_COLS)
                 cg[br][bc] = static_cast<uint8_t>(cur.type + 1);
         }
-    for (uint8_t r = 0; r < TetrisGame::BOARD_ROWS; r++) {
+    for (uint8_t r = 0; r < game.rows(); r++) {
         uint8_t c = 0;
         while (c < TetrisGame::BOARD_COLS) {
             const uint8_t v = cg[r][c];
@@ -480,14 +520,14 @@ void Tetris::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
             const uint8_t c0 = c;
             while (c < TetrisGame::BOARD_COLS && cg[r][c] == v)
                 c++;
-            const int16_t rx = ox + static_cast<int16_t>(c0) * CELL_PX;
-            const int16_t ry = oy + static_cast<int16_t>(r) * CELL_PX;
-            const int16_t rw = static_cast<int16_t>(c - c0) * CELL_PX - 1; // span the run, drop the trailing gap
-            graphics::registerTFTColorRegionDirect(rx, ry, rw, CELL_PX - 1, tetrominoColor(static_cast<uint8_t>(v - 1)), bg);
+            const int16_t rx = ox + static_cast<int16_t>(c0) * cell;
+            const int16_t ry = oy + static_cast<int16_t>(r) * cell;
+            const int16_t rw = static_cast<int16_t>(c - c0) * cell - 1; // span the run, drop the trailing gap
+            graphics::registerTFTColorRegionDirect(rx, ry, rw, cell - 1, tetrominoColor(static_cast<uint8_t>(v - 1)), bg);
         }
     }
     // Next-piece preview: one region over the 4x4 grid tinted with its colour.
-    graphics::registerTFTColorRegionDirect(lpx, nxtPreviewY, 4 * PREV_PX, 4 * PREV_PX, tetrominoColor(nxt.type), bg);
+    graphics::registerTFTColorRegionDirect(lpx, nxtPreviewY, 4 * prevPx, 4 * prevPx, tetrominoColor(nxt.type), bg);
 #endif
 }
 

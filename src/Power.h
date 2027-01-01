@@ -30,11 +30,22 @@
 #define NUM_CELLS 1
 #endif
 
+/// Upper limit for batteryAbsentMv(), per OCV table entry. A variant whose table holds pack voltages scales it.
+#ifndef BATTERY_ABSENT_MAX_MV
+#define BATTERY_ABSENT_MAX_MV 2600
+#endif
+
 /// Consecutive below-cutoff readings needed before the low-battery deep sleep fires.
-static constexpr uint8_t LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN = 10;
+#ifndef LOW_VOLTAGE_SHUTDOWN_READINGS
+#define LOW_VOLTAGE_SHUTDOWN_READINGS 10
+#endif
+static constexpr uint8_t LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN = LOW_VOLTAGE_SHUTDOWN_READINGS;
 
 /// Advance the low-battery shutdown counter by one reading; true once the device should deep sleep.
 bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uint16_t battMv, uint16_t cutoffMv);
+
+/// Voltage below which no battery is assumed: 500 mV under the cutoff, but never above maxMv.
+uint16_t batteryAbsentMv(uint16_t cutoffMv, uint16_t maxMv);
 
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/Sensor/nullSensor.h"
@@ -69,7 +80,7 @@ extern NullSensor ina3221Sensor;
 #endif
 
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
-#if __has_include(<Adafruit_MAX1704X.h>)
+#if !MESHTASTIC_EXCLUDE_I2C && __has_include(<Adafruit_MAX1704X.h>)
 #include "modules/Telemetry/Sensor/MAX17048Sensor.h"
 extern MAX17048Sensor max17048Sensor;
 #else
@@ -133,6 +144,8 @@ class Power : public concurrency::OSThread
     bool meshSolarInit();
     /// Setup a serial battery sensor
     bool serialBatteryInit();
+    /// Setup a power-bank controller as the battery source
+    bool powerBankInit();
 #ifdef HAS_ADS1115
     /// Setup ADS1115 I2C battery level sensor
     bool ads1115Init();

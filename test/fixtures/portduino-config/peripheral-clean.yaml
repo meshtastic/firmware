@@ -1,0 +1,14 @@
+# CLEAN. A MAX31865 on spidev0.1 with DRDY on GPIO26 and a LIS3DH with INT1 on GPIO23, next to a
+# radio on spidev0.0. Expect both sections echoed back, and no findings.
+Lora:
+  Module: sx1262
+  spidev: spidev0.0
+  IRQ: 16
+  Busy: 20
+  Reset: 18
+MAX31865:
+  spidev: spidev0.1
+  Wires: 3
+  DRDY: 26
+LIS3DH:
+  INT1: 23

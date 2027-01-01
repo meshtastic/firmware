@@ -131,12 +131,12 @@ bool PacketAPI::notifyProgrammingMode(void)
 }
 
 /**
- * return true if we got (once!) contact from our client and the server send queue is not full
+ * return true if we got (once!) contact from our client
  */
 bool PacketAPI::checkIsConnected()
 {
     isConnected |= server->hasData();
-    return isConnected && server->available();
+    return isConnected;
 }
 
 #endif

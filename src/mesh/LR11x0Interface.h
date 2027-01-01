@@ -8,6 +8,38 @@
 // Restarting RX after a frame is a standby and the whole RX setup again, deaf throughout, where a continuous RX is still
 // listening. We pick that RX back up instead, once the chip reports it is still in RX.
 
+/// RadioLib's LR11x0::readData() without its ClearRxBuffer, which zeroes the next frame as continuous RX writes it (#12228).
+/// RadioLib moved that clear to finishReceive() in its PR #1958: delete this once the pin includes it.
+template <class T> class LR11x0NoRxClear : public T
+{
+  public:
+    using T::T;
+
+    int16_t readData(uint8_t *data, size_t len) override
+    {
+        uint8_t modem = RADIOLIB_LR11X0_PACKET_TYPE_NONE;
+        int16_t state = this->getPacketType(&modem);
+        RADIOLIB_ASSERT(state);
+        if (modem != RADIOLIB_LR11X0_PACKET_TYPE_LORA && modem != RADIOLIB_LR11X0_PACKET_TYPE_GFSK)
+            return RADIOLIB_ERR_WRONG_MODEM;
+
+        // As RadioLib: a header error counts only without a valid header, which may be left over from the previous frame
+        const uint32_t flags = this->getIrqStatus();
+        const bool crcBad = (flags & RADIOLIB_LR11X0_IRQ_CRC_ERR) ||
+                            ((flags & RADIOLIB_LR11X0_IRQ_HEADER_ERR) && !(flags & RADIOLIB_LR11X0_IRQ_SYNC_WORD_HEADER_VALID));
+
+        uint8_t offset = 0; // the chip moves the buffer base on every frame
+        size_t length = this->getPacketLength(true, &offset);
+        if (len != 0 && len < length)
+            length = len;
+        state = this->readBuffer8(data, length, offset);
+        RADIOLIB_ASSERT(state);
+
+        state = this->clearIrqState(RADIOLIB_LR11X0_IRQ_ALL);
+        return crcBad ? RADIOLIB_ERR_CRC_MISMATCH : state;
+    }
+};
+
 /**
  * \brief Adapter for LR11x0 radio family. Implements common logic for child classes.
  * \tparam T RadioLib module type for LR11x0: SX1262, SX1268.
@@ -41,7 +73,7 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     /**
      * Specific module instance
      */
-    T lora;
+    LR11x0NoRxClear<T> lora;
 
     int16_t getCurrentRSSI() override;
 
@@ -124,7 +156,26 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     bool resumeRunningReceive() override;
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
-    bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+    bool recoverChipStateLoss() override
+    {
+        chipSetupIncomplete = !(reinitChip() && programModemParams() == RADIOLIB_ERR_NONE);
+        return !chipSetupIncomplete;
+    }
+
+    /// A recovery reset the chip but failed part of its setup (CRC, regulator, RF switch table, modem params). Every RX
+    /// start retries the recovery until one succeeds, so no RX entry point arms a chip that may hear nothing.
+    volatile bool chipSetupIncomplete = false; // also read by the TX_DONE interrupt
+
+    /** Reset the chip after a frame that can have slipped its RX buffer pointer (Lora-net/SWDR001#9); at most once a
+     *  minute, so a chip that keeps slipping still spends nearly all its time listening */
+    bool resyncRxBuffer() override;
+    uint32_t lastRxResyncMs = 0; // 0: never
+
+    /** The RX buffer pointer cannot be trusted after such a frame (Lora-net/SWDR001#9); restarting RX, about 1 ms, puts it
+     *  right. The flag can also be left over from an earlier damaged header, when the restart was not needed. */
+    bool rxBufferCanSlip() override { return true; }
+    bool rxDoneWithHeaderError() override { return lora.getIrqFlags() & RADIOLIB_LR11X0_IRQ_HEADER_ERR; }
+    bool restartReceiveFromTask() override;
 
     /// The TCXO Vref that init() settled on, so reinitChip() can begin() with the same oscillator setup
     float resolvedTcxoVoltage = 0;

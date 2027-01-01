@@ -5,7 +5,9 @@
 #include "Channels.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "SafeFile.h"
 #include "Throttle.h"
+#include "concurrency/LockGuard.h"
 #include "configuration.h"
 #include "mesh/AdminKeys.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
@@ -127,6 +129,7 @@ DMShellModule::DMShellModule()
     : SinglePortModule("DMShellModule", meshtastic_PortNum_REMOTE_SHELL_APP), concurrency::OSThread("DMShell", 100)
 {
     LOG_WARN("DMShell enabled: holders of an authorized admin key can open a shell on this host");
+    loadSessionLedger();
     legacyRecovery = legacyRecoveryRequested();
     if (legacyRecovery) {
         LOG_WARN("DMShell: DMSHELL_LEGACY_RECOVERY set, replay-request damping and eviction reporting are OFF");
@@ -213,6 +216,10 @@ ProcessMessage DMShellModule::handleReceived(const meshtastic_MeshPacket &mp)
             resendFramesFrom(1);
         } else if (action == DMShellOpenAction::Ignore) {
             LOG_INFO("DMShell: late copy of OPEN for session=0x%x, peer already has OPEN_OK", session.sessionId);
+        } else if (isReplayedOpen(sessionLedger, session.active, session.sessionId, session.peer, frame.session_id,
+                                  getFrom(&mp))) {
+            LOG_WARN("DMShell: refusing OPEN that reuses session=0x%x from 0x%x", frame.session_id, getFrom(&mp));
+            sendSessionlessError("open_failed", getFrom(&mp), frame.session_id);
         } else if (!openSession(mp, frame)) {
             sendSessionlessError("open_failed", getFrom(&mp), frame.session_id);
         }
@@ -492,6 +499,16 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
         closeSession("preempted", false);
     }
 
+    // Recorded on disk before the shell exists: a session the ledger loses on a restart can be replayed.
+    const uint32_t sessionId = (frame.session_id != 0) ? frame.session_id : static_cast<uint32_t>(random(1, 0x7fffffff));
+    const NodeNum peer = getFrom(&mp);
+    const DMShellSessionLedger::Undo undo = sessionLedger.record(peer, sessionId);
+    if (!saveSessionLedger()) {
+        sessionLedger.unrecord(undo); // a retry of this OPEN is not a replay, and the oldest entry stays
+        LOG_ERROR("DMShell: session ledger save failed, refusing session=0x%x from 0x%x", sessionId, peer);
+        return false;
+    }
+
     int masterFd = -1;
     struct winsize ws = {};
     if (frame.rows > 0) {
@@ -550,8 +567,8 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
     }
 
     session.active = true;
-    session.sessionId = (frame.session_id != 0) ? frame.session_id : static_cast<uint32_t>(random(1, 0x7fffffff));
-    session.peer = getFrom(&mp);
+    session.sessionId = sessionId;
+    session.peer = peer;
     session.channel = mp.channel;
     session.masterFd = masterFd;
     session.childPid = childPid;
@@ -589,6 +606,38 @@ bool DMShellModule::openSession(const meshtastic_MeshPacket &mp, const meshtasti
 
     LOG_INFO("DMShell: opened session=0x%x peer=0x%x pid=%d", session.sessionId, session.peer, session.childPid);
     return true;
+}
+
+static constexpr const char *SESSION_LEDGER_FILE = "/prefs/dmshellSessions.bin";
+
+void DMShellModule::loadSessionLedger()
+{
+#ifdef FSCom
+    concurrency::LockGuard g(spiLock);
+    auto file = FSCom.open(SESSION_LEDGER_FILE, FILE_O_READ);
+    if (!file)
+        return;
+    static DMShellSessionLedger::State state; // 8 KB: off the stack
+    const bool readOk = file.read(reinterpret_cast<uint8_t *>(&state), sizeof(state)) == sizeof(state);
+    file.close();
+    if (!readOk || !sessionLedger.restore(state))
+        LOG_WARN("DMShell: session ledger unreadable, starting empty");
+#endif
+}
+
+bool DMShellModule::saveSessionLedger() const
+{
+#ifdef FSCom
+    FSCom.mkdir("/prefs");
+    auto file = SafeFile(SESSION_LEDGER_FILE, true);
+    const auto &state = sessionLedger.snapshot();
+    // Checked before close(): close() renames the .tmp over the ledger, and an unclosed one is never renamed.
+    if (file.write(reinterpret_cast<const uint8_t *>(&state), sizeof(state)) != sizeof(state))
+        return false;
+    return file.close();
+#else
+    return false;
+#endif
 }
 
 /// Discard output the peer has already given up on, when its input carries an interrupt.

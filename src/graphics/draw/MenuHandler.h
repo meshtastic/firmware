@@ -20,6 +20,7 @@ class menuHandler
         TwelveHourPicker,
         ClockFacePicker,
         ClockMenu,
+        TrackingViewPicker,
         PositionBaseMenu,
         NodeBaseMenu,
         GpsToggleMenu,
@@ -30,6 +31,8 @@ class menuHandler
         CompassPointNorthMenu,
         ResetNodeDbMenu,
         BuzzerModeMenuPicker,
+        NotificationsMenu,
+        VibrationMenu,
         MuiPicker,
         BrightnessPicker,
         RebootMenu,
@@ -64,8 +67,10 @@ class menuHandler
         DisplayUnits,
         MessageBubblesMenu,
         ThemeMenu,
+        KeyboardBacklightMenu,
         HamModeConfirm,
         LicensedToNormalConfirm,
+        NodeInfoChannelMenu,
 #if HAS_LORA_FEM
         LoraFemLnaToggleMenu
 #endif
@@ -87,11 +92,17 @@ class menuHandler
     static void TZPicker();
     static void twelveHourPicker();
     static void clockFacePicker();
+    static void trackingViewPicker();
+    // Set the menu to re-open when the user picks "Back" from trackingViewPicker.
+    // Caller invokes this immediately before queueing TrackingViewPicker so the
+    // picker can return to its actual parent menu (or MenuNone to dismiss).
+    static void setTrackingViewPickerReturn(screenMenus target);
     static void messageResponseMenu();
     static void messageViewModeMenu();
     static void replyMenu();
     static void deleteMessagesMenu();
     static void homeBaseMenu();
+    static void nodeInfoChannelMenu();
     static void textMessageBaseMenu();
     static void systemBaseMenu();
     static void favoriteBaseMenu();
@@ -103,8 +114,11 @@ class menuHandler
     static void GPSUpdateIntervalMenu();
     static void GPSPositionBroadcastMenu();
     static void BuzzerModeMenu();
+    static void notificationsMenu();
+    static void vibrationMenu();
     static void switchToMUIMenu();
     static void nodeListMenu();
+    static void radarBearingsMenu();
     static void resetNodeDBMenu();
     static void BrightnessPickerMenu();
     static void rebootMenu();
@@ -132,6 +146,7 @@ class menuHandler
     static void displayUnitsMenu();
     static void messageBubblesMenu();
     static void themeMenu();
+    static void keyboardBacklightMenu();
     static void textMessageMenu();
     static void hamModeConfirmMenu();
     static void licensedToNormalConfirmMenu();

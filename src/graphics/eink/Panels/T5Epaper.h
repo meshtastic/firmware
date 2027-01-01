@@ -24,9 +24,9 @@ class T5EpaperPanel : public PanelProfile
   public:
     NicheGraphics::Drivers::EInk *create() override
     {
-        auto *drv = makeDriver();
-        drv->begin(nullptr, 0, 0, 0); // SPI args ignored
-        return drv;
+        auto *driver = makeDriver();
+        driver->begin(nullptr, 0, 0, 0); // SPI args ignored
+        return driver;
     }
 
   protected:

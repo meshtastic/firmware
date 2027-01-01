@@ -142,6 +142,15 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     float currentLimit = 100; // 100mA OCP - Should be acceptable for RFM95/SX127x chipset.
 
+    // RadioLib has no CS getter, and keeps the RF switch pins private, so usesPin() reads these copies
+    RADIOLIB_PIN_TYPE csPin, rfSwitchRxPin = RADIOLIB_NC, rfSwitchTxPin = RADIOLIB_NC;
+
+    void noteRfSwitchPins(RADIOLIB_PIN_TYPE rx, RADIOLIB_PIN_TYPE tx)
+    {
+        rfSwitchRxPin = rx;
+        rfSwitchTxPin = tx;
+    }
+
 #if !defined(USE_STM32WLx)
     Module module; // The HW interface to the radio
 #else
@@ -320,6 +329,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
                       RADIOLIB_PIN_TYPE busy, PhysicalLayer *iface = NULL);
 
+    bool usesPin(uint32_t pin) const override;
+
     virtual ErrorCode send(meshtastic_MeshPacket *p) override;
 
     /**
@@ -360,7 +371,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Write the next packet's payload while RX runs, ahead of its scan */
     virtual void stageTxEarly(meshtastic_MeshPacket *p) {}
     /** notifyLater(delay, TRANSMIT_DELAY_COMPLETED), brought forward where the payload can be staged early */
-    void scheduleTransmitDelayCompleted(uint32_t delay);
+    void scheduleTransmitDelayCompleted(uint32_t delay, bool allowShorten = false);
 
     /** can we detect a LoRa preamble on the current channel?
      *  A true return means the chip may have been handed to RX in place, so the caller MUST follow it
@@ -379,6 +390,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
     virtual bool cancelSending(NodeNum from, PacketId id) override;
+
+    /** Like cancelSending(), but only if the queued packet is addressed to `to` */
+    virtual bool cancelSendingTo(NodeNum from, PacketId id, NodeNum to) override;
 
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     virtual bool findInTxQueue(NodeNum from, PacketId id) override;
@@ -414,28 +428,32 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     bool randomBytes(uint8_t *buffer, size_t length);
 
   private:
+    /** Release a packet taken out of txQueue by a cancel; returns whether one was taken */
+    bool releaseCancelled(meshtastic_MeshPacket *p, PacketId id);
+
     uint8_t getNoiseFloorSampleCountInternal() const;
     int32_t getAverageNoiseFloorInternal() const;
 
     /** if we have something waiting to send, start a short (random) timer so we can come check for collision before actually
      * doing the transmit */
-    void setTransmitDelay();
+    void setTransmitDelay(bool allowShorten = false);
 
     /**
      * random timer with certain min. and max. settings
      * @return Timestamp after which the packet may be sent
      */
-    void startTransmitTimer(bool withDelay = true);
+    void startTransmitTimer(bool withDelay = true, bool allowShorten = false);
 
     /**
      * timer scaled to SNR of to be flooded packet
      * @return Timestamp after which the packet may be sent
      */
-    void startTransmitTimerRebroadcast(meshtastic_MeshPacket *p);
+    void startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten = false);
 
     /** Detach the sent packet and undo its pre-TX switch; the caller re-arms RX, then finishSentPacket(). */
     meshtastic_MeshPacket *handleTransmitInterrupt();
 
+  protected:
     /** A frame the readout task took out of the radio, and what addReceiveMetadata() would have read with it */
     struct CapturedRxInfo {
         int32_t rssi;
@@ -450,6 +468,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Read out and deliver the frame behind RX_DONE; with captured, deliver one the readout task already took */
     void handleReceiveInterrupt(const CapturedRxInfo *captured = nullptr);
 
+  private:
     /** Set across the getPacketTime() of a captured frame, so computePacketTime() takes that frame's header info
      *  instead of reading the chip. Only ever set and cleared on the radio thread, inside handleReceiveInterrupt(). */
     const CapturedRxInfo *rxCapturedHeader = nullptr;
@@ -544,6 +563,39 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Drop what the chip still holds of a frame nobody will read out. Only a chip that receives into a FIFO keeps it:
      *  there the next readout would start with the dropped frame's bytes. */
     virtual void discardUnreadRxFrame() {}
+
+    /** Reset a chip whose RX buffer pointer may have slipped, so the next frame is read from where the chip wrote it.
+     *  Asked by rearmReceive() after two frames in a row addressed to node 0. True when the chip was
+     *  reset, which the re-arm then follows with a full startReceive() - unless the driver set rxOffline because the
+     *  reset left setup undone, for periodicRadioMaintenance() to retry. A chip without the fault answers false. */
+    virtual bool resyncRxBuffer() { return false; }
+
+    /// Set by handleReceiveInterrupt() for a frame that suggests a slipped RX buffer; rearmReceive() acts on it
+    bool rxBufferSuspect = false;
+
+    /// The last frame that passed its checks was addressed to node 0; a second in a row asks for the chip reset
+    bool lastFrameToNodeZero = false;
+
+    /** Whether this chip's RX buffer pointer can slip, so that a frame addressed to node 0 calls for restarting RX */
+    virtual bool rxBufferCanSlip() { return false; }
+
+    /** Whether this RX_DONE came with a header error, after which the LR11x0's RX buffer pointer cannot be trusted. Asked
+     *  before readData(), which clears the flags. A chip without the fault answers false. */
+    virtual bool rxDoneWithHeaderError() { return false; }
+
+    /** Stop and restart a running continuous RX, from the readout task and inside its radio sequence */
+    virtual bool restartReceiveFromTask() { return false; }
+
+    /// RX must go through standby at the next re-arm, not be resumed: the readout task could not restart it itself
+    volatile bool rxRestartPending = false;
+
+    /** False when the chip's RX FIFO holds fewer than len bytes, which readData() would pad out with filler and pass as a
+     *  clean frame. Asked just before readData(); a chip without a FIFO, or one that cannot tell, answers true. */
+    virtual bool rxFifoHoldsFrame(size_t len)
+    {
+        (void)len;
+        return true;
+    }
 
     /// RadioLib returns its negative RADIOLIB_ERR_* codes through the same unsigned microsecond count it
     /// returns durations in, so an error reads as 4294967ms of airtime for one packet and takes the node
@@ -734,6 +786,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     static void rxReadoutTaskMain(void *arg);
     /** One readout, from the task, with the RadioLib calls handleReceiveInterrupt() makes */
     void readOutFromTask();
+    void restartReceiveAfterHeaderError();
     /** Move the oldest captured frame into radioBuffer; false if there is none */
     bool takeCapturedFrame(CapturedRxInfo &info);
 
