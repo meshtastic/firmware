@@ -118,7 +118,10 @@ int32_t ExternalNotificationModule::runOnce()
             if (Throttle::hasElapsed(externalTurnedOn[0], delay)) {
                 setExternalState(0, !getExternal(0));
             }
-            if (Throttle::hasElapsed(externalTurnedOn[1], delay)) {
+            // A buzzer or generic alert also arms the nag; only pulse the motor when vibration alerts are on
+            const bool vibraEnabled =
+                moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra;
+            if (vibraEnabled && Throttle::hasElapsed(externalTurnedOn[1], delay)) {
                 setExternalState(1, !getExternal(1));
             }
             // Only toggle buzzer output if not using PWM mode (to avoid conflict with RTTTL)

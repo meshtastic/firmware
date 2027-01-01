@@ -135,7 +135,16 @@ bool SimRadio::isChannelActive()
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
 bool SimRadio::cancelSending(NodeNum from, PacketId id)
 {
-    auto p = txQueue.remove(from, id);
+    return releaseCancelled(txQueue.remove(from, id), id);
+}
+
+bool SimRadio::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
+}
+
+bool SimRadio::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
+{
     if (p)
         packetPool.release(p); // free the packet we just removed
 
@@ -219,7 +228,10 @@ void SimRadio::startSend(meshtastic_MeshPacket *txp)
     // decrypt them as if they had arrived over the air (see unpackAndReceive()).
     bool carryEncrypted = p->pki_encrypted;
     if (!carryEncrypted) {
-        perhapsDecode(p);
+        // Decode a copy: a packet that decrypts but fails its signature check goes on as the original ciphertext.
+        meshtastic_MeshPacket decoded = *p;
+        if (perhapsDecode(&decoded) == DecodeState::DECODE_SUCCESS)
+            *p = decoded;
         // Channel packets we couldn't decrypt (e.g. relaying an unknown channel) are carried too.
         carryEncrypted = (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag);
     }

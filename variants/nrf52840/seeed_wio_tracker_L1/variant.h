@@ -84,6 +84,11 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 #define HAS_SCREEN 1
 #define USE_SSD1306 1
 
+// SH1106 panel reads dim at the generic menu levels (128 = contrast 106); use brighter steps.
+#define SCREEN_BRIGHTNESS_LEVEL_LOW 160
+#define SCREEN_BRIGHTNESS_LEVEL_MEDIUM 220
+#define SCREEN_BRIGHTNESS_LEVEL_HIGH 255
+
 // SPI Configuration (SX1262)
 
 #define SPI_INTERFACES_COUNT 1

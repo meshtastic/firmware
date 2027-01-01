@@ -1,0 +1,10 @@
+# CLEAN. A RAK13302 in IO extension slot 1 and a RAK1901 in sensor slot B. Expect spidev0.0, IRQ 22,
+# Busy 24, Reset 16 and /dev/i2c-1 in the resolved config, with no findings.
+General:
+  AvailableDirectory: ../../../../bin/config.d/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot1: RAK13302
+    SensorSlotB: RAK1901

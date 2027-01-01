@@ -1,10 +1,14 @@
 #include "InputBroker.h"
 #include "ButtonHelper.h"
 #include "PowerFSM.h" // needed for event trigger
+#include "Throttle.h"
 #include "configuration.h"
 #include "graphics/Screen.h"
 #include "input/HapticFeedback.h"
 #include "modules/ExternalNotificationModule.h"
+#if BASEUI_HAS_GAMES
+#include "modules/games/GamesModule.h"
+#endif
 #ifdef MESHTASTIC_LOCKDOWN
 #include "security/LockdownDisplay.h"
 #endif
@@ -119,6 +123,11 @@ void InputBroker::processInputEventQueue()
 }
 #endif
 
+bool InputBroker::hadInputWithinMs(uint32_t ms) const
+{
+    return hasInput && Throttle::isWithinTimespanMs(lastInputMs, ms);
+}
+
 int InputBroker::handleInputEvent(const InputEvent *event)
 {
 #if HAS_SCREEN
@@ -127,13 +136,19 @@ int InputBroker::handleInputEvent(const InputEvent *event)
         screenWasOff = !screen->isScreenOn();
     }
 #endif
+    hasInput = true;
+    lastInputMs = millis();
     powerFSM.trigger(EVENT_INPUT);
 
     if (event && event->inputEvent != INPUT_BROKER_NONE && externalNotificationModule &&
         moduleConfig.external_notification.enabled && externalNotificationModule->nagging()) {
         externalNotificationModule->stopNow();
-        // If this turns off a notification, don't further process the event
-        return 0;
+        // If this turns off a notification, don't further process the event - except in a running
+        // game, where a swallowed turn ends it
+#if HAS_SCREEN && BASEUI_HAS_GAMES
+        if (!gamesModule || !gamesModule->isPlayingOnScreen())
+#endif
+            return 0;
     }
 
 #if HAS_SCREEN

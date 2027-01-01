@@ -1,0 +1,75 @@
+# RAK6421 Rev VD, factory solder bridge fit. Pins are Raspberry Pi 40-pin header positions.
+Carrier:
+  Header: raspberry-pi-40pin
+  SolderBridges:
+    SB7: closed
+    SB8: open
+    SB13: closed
+    SB14: open
+    SB17: closed
+    SB18: open
+    SB21: closed
+    SB22: open
+    SB25: closed
+    SB26: open
+    SB31: closed
+    SB32: open
+    SB33: closed
+    SB34: open
+
+  Slots:
+    IOExtSlot1:
+      Type: io
+      SPI_CS: { SB31: CE0, SB34: CE1 }
+      I2C: I2C1
+      UART: UART0
+      IO1: 11
+      IO2: 32
+      IO3: 33
+      IO4: { SB7: 36, SB8: AIN3 }
+      IO5: { SB17: 18, SB18: 35 }
+      IO6: { SB25: 15, SB26: 12 }
+      RESET: 13
+
+    IOExtSlot2:
+      Type: io
+      SPI_CS: { SB33: CE1, SB32: CE0 }
+      I2C: I2C1
+      UART: UART0
+      IO1: 22
+      IO2: 37
+      IO3: 16
+      IO4: { SB21: 18, SB22: AIN1 }
+      IO5: 35
+      IO6: 12
+      RESET: { SB13: 13, SB14: 31 }
+
+    SensorSlotA:
+      Type: sensor
+      SPI_CS: { SB31: CE0, SB34: CE1 }
+      I2C: I2C1
+      UART: UART0
+      GPIO1: 32
+      GPIO2: 31
+
+    SensorSlotB:
+      Type: sensor
+      SPI_CS: { SB31: CE0, SB34: CE1 }
+      I2C: I2C1
+      GPIO1: 36
+      GPIO2: 33
+
+    SensorSlotC:
+      Type: sensor
+      SPI_CS: { SB33: CE1, SB32: CE0 }
+      I2C: I2C1
+      GPIO1: 15
+      GPIO2: 40
+
+    SensorSlotD:
+      Type: sensor
+      SPI_CS: { SB33: CE1, SB32: CE0 }
+      I2C: I2C1
+      UART: UART0
+      GPIO1: 18
+      GPIO2: 16

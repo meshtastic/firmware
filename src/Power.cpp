@@ -50,6 +50,7 @@
 #if HAS_HOST_POWEROFF
 #include "platform/portduino/LinuxPower.h"
 #endif
+#include "platform/portduino/PortduinoGlue.h"
 #endif
 
 #ifdef HAS_ADS1115
@@ -679,7 +680,7 @@ class AnalogBatteryLevel : public HasBatteryLevel
     // need to be higher than that, in this case is 2500mV (3000-500)
     const uint16_t OCV[NUM_OCV_POINTS] = {OCV_ARRAY};
     const float chargingVolt = (OCV[0] + 10) * NUM_CELLS;
-    const float noBatVolt = (OCV[NUM_OCV_POINTS - 1] - 500) * NUM_CELLS;
+    const float noBatVolt = batteryAbsentMv(OCV[NUM_OCV_POINTS - 1], BATTERY_ABSENT_MAX_MV) * NUM_CELLS;
     // Start value from minimum voltage for the filter to not start from 0
     // that could trigger some events.
     // This value is over-written by the first ADC reading, it the voltage seems
@@ -1033,6 +1034,14 @@ bool Power::setup()
 
 void Power::powerCommandsCheck()
 {
+#if defined(ARCH_PORTDUINO) && !defined(_WIN32) && !defined(ARCH_PORTDUINO_WASM)
+    // SIGTERM leaves like an admin shutdown, so NodeDB is saved and atexit hooks run on the way out.
+    if (takeTerminationRequest()) {
+        LOG_INFO("SIGTERM received, shutting down");
+        rebootAtMsec = 0; // reboot() execs in place, so a reboot due in this pass would swallow the stop
+        shutdownAtMsec = Time::skipZero(Time::getMillis());
+    }
+#endif
     // 0 means "not scheduled" for both, and reads as long expired - test it first.
     if (rebootAtMsec && Throttle::deadlinePassed(rebootAtMsec)) {
         LOG_INFO("Rebooting");
@@ -1106,8 +1115,8 @@ void Power::shutdown()
 #if HAS_SCREEN
     if (screen) {
 #ifdef T_DECK_PRO
-        screen->showSimpleBanner("Device is powered off.\nConnect USB to start!",
-                                 0); // T-Deck Pro has no power button
+        screen->showSimpleBanner("Device is powered off.\nPress BOOT to power on!",
+                                 0); // T-Deck Pro has no power button; BOOT wakes it from deep sleep
 #elif defined(USE_EINK)
         screen->showSimpleBanner("Shutting Down...",
                                  2250); // dismiss after 3 seconds to avoid the
@@ -1155,6 +1164,13 @@ void Power::shutdown()
 #else
     LOG_WARN("FIXME implement shutdown for this platform");
 #endif
+}
+
+uint16_t batteryAbsentMv(uint16_t cutoffMv, uint16_t maxMv)
+{
+    // A raised cutoff must not raise this too, or a deeply discharged cell reads as absent and never shuts down.
+    const uint16_t belowCutoffMv = cutoffMv > 500 ? cutoffMv - 500 : 0;
+    return belowCutoffMv < maxMv ? belowCutoffMv : maxMv;
 }
 
 // Consecutive readings only: a battery-less board's floating divider drifts in and out of the

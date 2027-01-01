@@ -3,6 +3,7 @@
 #include "configuration.h"
 #include <Arduino.h>
 #include <map>
+#include <set>
 
 /**
  * TransmitHistory persists the last broadcast transmit time (epoch seconds) per portnum
@@ -89,6 +90,12 @@ class TransmitHistory
      */
     void clear();
 
+    /**
+     * Drop the stored time for one key, so the next send is not held back by one made before.
+     * Also holds when called before loadFromDisk(): NodeDB sets the node number before main() loads the file.
+     */
+    void forget(uint16_t key);
+
   private:
     TransmitHistory() = default;
 
@@ -133,11 +140,14 @@ class TransmitHistory
     static uint32_t getLastSentAgeAtBootMillis(uint32_t ageAtBoot);
     static StoredTimestamp makeStoredTimestamp(uint32_t seconds, uint8_t flags = ENTRY_FLAG_NONE);
     static StoredTimestamp decodeLegacyTimestamp(uint32_t seconds);
+    bool skipForgotten(uint16_t key);
 
     std::map<uint16_t, StoredTimestamp> history; // key -> persisted transmit time
     std::map<uint16_t, uint32_t> lastMillis;     // key -> millis() value (for runtime throttle)
     bool dirty = false;
     uint32_t lastDiskSave = 0; // millis() of last disk flush
+    bool loaded = false;
+    std::set<uint16_t> forgottenBeforeLoad; // keys loadFromDisk() must not bring back
 };
 
 extern TransmitHistory *transmitHistory;

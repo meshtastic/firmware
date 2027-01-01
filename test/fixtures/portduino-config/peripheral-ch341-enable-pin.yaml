@@ -1,0 +1,14 @@
+# CLEAN. A CH341 radio drives its Enable_Pins over USB, so GPIO4 on the host stays free for LIS3DH
+# INT1. Expect no conflict between Lora.Enable_Pins and LIS3DH.INT1.
+Lora:
+  Module: sx1262
+  spidev: ch341
+  IRQ: 6
+  Reset: 2
+  Busy: 5
+  Enable_Pins:
+    - 4
+  USB_PID: 0x5512
+  USB_VID: 0x1A86
+LIS3DH:
+  INT1: 4

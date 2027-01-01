@@ -53,7 +53,7 @@ int32_t KeypadInput::runOnce()
             if (stableKeys & keyMask) {
                 emitEvent(keyIndex);
                 if (keyIndex < 4)
-                    repeatAtMs[keyIndex] = nowMs;
+                    repeatAtMs[keyIndex] = Time::getMillis(); // not nowMs: an observer may have blocked meanwhile
             }
         }
 
@@ -62,7 +62,7 @@ int32_t KeypadInput::runOnce()
             if (Throttle::hasElapsed(repeatAtMs[keyIndex], intervalMs)) {
                 emitEvent(keyIndex);
                 repeatingKeys |= keyMask;
-                repeatAtMs[keyIndex] = nowMs;
+                repeatAtMs[keyIndex] = Time::getMillis();
             }
         }
     }

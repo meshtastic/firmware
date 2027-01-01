@@ -30,6 +30,11 @@
 #define NUM_CELLS 1
 #endif
 
+/// Upper limit for batteryAbsentMv(), per OCV table entry. A variant whose table holds pack voltages scales it.
+#ifndef BATTERY_ABSENT_MAX_MV
+#define BATTERY_ABSENT_MAX_MV 2600
+#endif
+
 /// Consecutive below-cutoff readings needed before the low-battery deep sleep fires.
 #ifndef LOW_VOLTAGE_SHUTDOWN_READINGS
 #define LOW_VOLTAGE_SHUTDOWN_READINGS 10
@@ -58,6 +63,9 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
 uint32_t batteryReadDeferralMs(bool isTxActive, bool hasCompletedTx, uint32_t lastTxEndMs, bool &isDeferring,
                                uint32_t &deferredSinceMs, uint32_t settleMs = BATTERY_TX_SETTLE_MS,
                                uint32_t txRetryMs = POWER_TX_DEFER_RETRY_MS, uint32_t maxDeferMs = POWER_TX_MAX_DEFER_MS);
+
+/// Voltage below which no battery is assumed: 500 mV under the cutoff, but never above maxMv.
+uint16_t batteryAbsentMv(uint16_t cutoffMv, uint16_t maxMv);
 
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/Sensor/nullSensor.h"

@@ -1369,12 +1369,74 @@ class PanelInit_ST7701 : public lgfx::Panel_ST7701
     }
 };
 
+#ifdef SENSECAP_INDICATOR
+#include "lgfx/v1/Touch.hpp"
+#include <Wire.h>
+namespace lgfx
+{
+inline namespace v1
+{
+// FT6336U over Wire: Touch_FT5x06 brings its own I2C code onto the bus the core's IO expander task uses, and lost
+// expander writes (the panel and radio chip selects) leave the panel dark behind a lit backlight
+class Touch_FT6336_Wire : public ITouch
+{
+  public:
+    bool init(void) override
+    {
+        // Arduino's calls, not lgfx's: the core routes expander pins (SCREEN_TOUCH_RST is one)
+        if (!_resetDone && _cfg.pin_rst >= 0) {
+            ::pinMode(_cfg.pin_rst, OUTPUT);
+            ::digitalWrite(_cfg.pin_rst, LOW);
+            ::delay(10);
+            ::digitalWrite(_cfg.pin_rst, HIGH);
+            ::delay(300); // FT6336U start-up time before it answers on I2C
+        }
+        _resetDone = true;
+        return true;
+    }
+
+    uint_fast8_t getTouchRaw(touch_point_t *tp, uint_fast8_t count) override
+    {
+        if (count == 0)
+            return 0;
+        // TD_STATUS, then P1_XH, P1_XL, P1_YH, P1_YL
+        uint8_t buf[5];
+        Wire.beginTransmission(_cfg.i2c_addr);
+        Wire.write(0x02);
+        if (Wire.endTransmission(false) != 0 || Wire.requestFrom((uint8_t)_cfg.i2c_addr, (uint8_t)sizeof(buf)) != sizeof(buf))
+            return 0;
+        for (auto &b : buf)
+            b = Wire.read();
+        const uint8_t touches = buf[0] & 0x0F;
+        if (touches == 0 || touches > 2) // 0x0F until the controller has a reading
+            return 0;
+        tp[0].x = ((buf[1] & 0x0F) << 8) | buf[2];
+        tp[0].y = ((buf[3] & 0x0F) << 8) | buf[4];
+        tp[0].size = 1;
+        tp[0].id = buf[3] >> 4;
+        return 1;
+    }
+
+    void wakeup(void) override {}
+    void sleep(void) override {}
+
+  private:
+    bool _resetDone = false;
+};
+} // namespace v1
+} // namespace lgfx
+#endif
+
 class LGFX : public lgfx::LGFX_Device
 {
     PanelInit_ST7701 _panel_instance;
     lgfx::Bus_RGB _bus_instance;
     lgfx::Light_PWM _light_instance;
+#ifdef SENSECAP_INDICATOR
+    lgfx::Touch_FT6336_Wire _touch_instance;
+#else
     lgfx::Touch_FT5x06 _touch_instance;
+#endif
 
   public:
     LGFX(void)
@@ -1463,13 +1525,19 @@ class LGFX : public lgfx::LGFX_Device
             cfg.pin_int = -1; // don't use SCREEN_TOUCH_INT;
             cfg.pin_rst = SCREEN_TOUCH_RST;
             cfg.bus_shared = true;
+#ifdef SENSECAP_INDICATOR
+            cfg.offset_rotation = 2; // the touch panel sits 180 degrees from the picture
+#else
             cfg.offset_rotation = TFT_OFFSET_ROTATION;
+#endif
 
-            cfg.i2c_port = TOUCH_I2C_PORT;
             cfg.i2c_addr = TOUCH_SLAVE_ADDRESS;
+#ifndef SENSECAP_INDICATOR // Touch_FT6336_Wire uses Wire as it is already set up
+            cfg.i2c_port = TOUCH_I2C_PORT;
             cfg.pin_sda = I2C_SDA;
             cfg.pin_scl = I2C_SCL;
             cfg.freq = 400000;
+#endif
             _touch_instance.config(cfg);
             _panel_instance.setTouch(&_touch_instance);
         }
@@ -2002,8 +2070,14 @@ void TFTDisplay::sendCommand(uint8_t com)
             tft->endWrite();
         }
 #else
-        tft->wakeup();
-        tft->powerSaveOff();
+        {
+#ifdef ST7701_CS
+            // The panel's command lines are the radio's SPI pins
+            concurrency::LockGuard g(spiLock);
+#endif
+            tft->wakeup();
+            tft->powerSaveOff();
+        }
 #endif
 #elif defined(TFT_SLEEP_WHEN_OFF)
         // Screen::handleSetOn() calls displayOn() twice per wake; only the first one has work to do.
@@ -2075,8 +2149,13 @@ void TFTDisplay::sendCommand(uint8_t com)
         // Deliberately no powerSaveOn() here: that is idle mode (reduced colour depth), which does
         // not blank anything, and it would land inside the settling window sleep in just opened.
 #else
-        tft->sleep();
-        tft->powerSaveOn();
+        {
+#ifdef ST7701_CS
+            concurrency::LockGuard g(spiLock); // see DISPLAYON
+#endif
+            tft->sleep();
+            tft->powerSaveOn();
+        }
 #endif
 #elif defined(TFT_SLEEP_WHEN_OFF)
         // Without this the LCD keeps driving the last frame unlit, which is what builds image retention.

@@ -3,6 +3,11 @@
 // Why: every module rides this framework; a dispatch regression disables a whole portnum.
 // Regression guarded: a module not being consulted, or a STOP result not stopping later
 // modules.
+//
+// MeshModule::currentRequest must also be null again once callModules() returns, however the
+// dispatch ended. The packet it points at goes back to the pool right after, and allocReply() also
+// runs outside a dispatch: NodeInfoModule::sendOurNodeInfo() calls it from the periodic broadcast and
+// reads currentRequest. If a STOP leaves it set, that broadcast reads freed memory.
 
 #include "MeshModule.h"
 #include "MeshTypes.h"
@@ -638,6 +643,31 @@ static void test_dispatch_continueReachesLaterModules()
 
     TEST_ASSERT_EQUAL_UINT32(1, first->handleReceivedCalls);
     TEST_ASSERT_EQUAL_UINT32(1, recorder->handleReceivedCalls);
+}
+
+// The packet dispatched here dies with this function, as a pooled one does after callModules().
+static void test_dispatch_stopClearsCurrentRequest()
+{
+    auto *stopper = registerDispatchModule(new OutcomeModule("stopper", ProcessMessage::STOP));
+
+    meshtastic_MeshPacket request = makeRequest(meshtastic_PortNum_PRIVATE_APP);
+    request.decoded.want_response = false;
+    MeshModule::callModules(request);
+
+    TEST_ASSERT_EQUAL_UINT32(1, stopper->handleReceivedCalls);
+    TEST_ASSERT_NULL_MESSAGE(TestModule::currentRequest, "currentRequest must not outlive the dispatch");
+}
+
+static void test_dispatch_continueClearsCurrentRequest()
+{
+    auto *continuer = registerDispatchModule(new OutcomeModule("continuer", ProcessMessage::CONTINUE));
+
+    meshtastic_MeshPacket request = makeRequest(meshtastic_PortNum_PRIVATE_APP);
+    request.decoded.want_response = false;
+    MeshModule::callModules(request);
+
+    TEST_ASSERT_EQUAL_UINT32(1, continuer->handleReceivedCalls);
+    TEST_ASSERT_NULL(TestModule::currentRequest);
 }
 
 static void test_dispatch_noResponderSendsNak()
@@ -1286,6 +1316,8 @@ void setup()
     RUN_TEST(test_dispatch_foreignPortObserverCanSuppressNak);
     RUN_TEST(test_dispatch_stopSkipsLaterModules);
     RUN_TEST(test_dispatch_continueReachesLaterModules);
+    RUN_TEST(test_dispatch_stopClearsCurrentRequest);
+    RUN_TEST(test_dispatch_continueClearsCurrentRequest);
     RUN_TEST(test_dispatch_noResponderSendsNak);
     RUN_TEST(test_dispatch_refusalWithoutWantResponse_sendsNak);
     RUN_TEST(test_dispatch_refusalWithoutWantAck_isDiscarded);
