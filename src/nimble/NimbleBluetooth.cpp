@@ -102,6 +102,7 @@ BLECharacteristic *logRadioCharacteristic;
 BLEServer *bleServer;
 
 static bool passkeyShowing;
+static bool passkeyConfigured;
 static std::atomic<uint16_t> nimbleBluetoothConnHandle{BLE_HS_CONN_HANDLE_NONE}; // BLE_HS_CONN_HANDLE_NONE means "no connection"
 
 // Set by onDisconnect to defer (re)starting advertising to the main task. A stale-bond reconnect
@@ -895,6 +896,15 @@ bool NimbleBluetooth::isActive()
     return bleServer != nullptr;
 }
 
+bool NimbleBluetooth::getPasskey(uint32_t *pin)
+{
+    if (!passkeyConfigured)
+        return false;
+    // The stack's current passkey: in RANDOM_PIN mode, onPassKeyNotify() replaces it as each pairing starts
+    *pin = BLESecurity::getPassKey();
+    return true;
+}
+
 bool NimbleBluetooth::isConnected()
 {
     return nimbleBluetoothConnHandle.load() != BLE_HS_CONN_HANDLE_NONE;
@@ -964,12 +974,14 @@ void NimbleBluetooth::setup()
             LOG_INFO("Use fixed passkey");
             security.setPassKey(true, config.bluetooth.fixed_pin);
         }
+        passkeyConfigured = true;
         // Enable authorization requirements:
         // - bonding: true (for persistent storage of the keys)
         // - MITM: true (enables Man-In-The-Middle protection for password prompts)
         // - secure connection: true (enables secure connection for encryption)
         security.setAuthenticationMode(true, true, true);
     } else {
+        passkeyConfigured = false;
         // No IO capability for no PIN mode
         security.setCapability(ESP_IO_CAP_NONE);
         // No PIN mode: no MITM protection
