@@ -289,6 +289,8 @@ int16_t SX126xInterface::setGfskFrame()
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setDataShaping(RADIOLIB_SHAPING_0_5); // beginFSK() leaves shaping off
     if (err == RADIOLIB_ERR_NONE)
+        err = lora.setEncoding(RADIOLIB_ENCODING_WHITENING); // and whitening: a broadcast address is 32 ones in a row
+    if (err == RADIOLIB_ERR_NONE)
         err = lora.variablePacketLengthMode(RADIOLIB_SX126X_MAX_PACKET_LENGTH);
     if (err != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX126X GFSK frame setup %s%d", radioLibErr, err);
