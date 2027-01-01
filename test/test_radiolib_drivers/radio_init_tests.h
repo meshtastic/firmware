@@ -169,11 +169,25 @@ static void test_lr11x0_init_leaves_the_tcxo_off_after_a_crystal_fallback()
         [&hal](const std::vector<uint8_t> &) { return hal.lastSinceReset(op16(RADIOLIB_LR11X0_CMD_SET_TCXO_MODE)) == nullptr; },
         RADIOLIB_LRXXXX_STAT_1_CMD_FAIL);
     auto &iface = newInterface<LR1121Interface>(hal);
-    if (!iface.init())
+    const bool up = iface.init();
+#if RADIOLIB_VERSION_MAJOR >= 8
+    TEST_ASSERT_TRUE_MESSAGE(up, "begin() did not fall back to the crystal");
+#else
+    if (!up)
         return;
+#endif
     assertLr11x0BeginCompleted(hal);
     TEST_ASSERT_NULL_MESSAGE(hal.lastSinceReset(op16(RADIOLIB_LR11X0_CMD_SET_TCXO_MODE)),
                              "begin() fell back to the crystal, then the interface turned the TCXO on again");
+}
+
+// Another LR11x0 part than the driver's: begin() stops before the modem settings, so the radio must not come up.
+static void test_lr11x0_init_refuses_another_part()
+{
+    RecordingHal &hal = initTestHal();
+    hal.reply(op16(RADIOLIB_LR11X0_CMD_GET_VERSION), 0x04, {0x04, 0x22, RADIOLIB_LR11X0_DEVICE_LR1120, 0x01, 0x03}, 1);
+    auto &iface = newInterface<LR1121Interface>(hal);
+    TEST_ASSERT_FALSE_MESSAGE(iface.init(), "begin() failed and init() reported a working radio");
 }
 
 // --- LR20x0 ---
@@ -296,6 +310,7 @@ static void runRadioInitTests()
     RUN_TEST(test_lr11x0_recovery_leaves_the_rf_switch_programmed);
     RUN_TEST(test_lr11x0_tcxo_optional_falls_back_when_the_version_read_fails);
     RUN_TEST(test_lr11x0_init_leaves_the_tcxo_off_after_a_crystal_fallback);
+    RUN_TEST(test_lr11x0_init_refuses_another_part);
     RUN_TEST(test_lr20x0_init_leaves_the_rf_switch_programmed);
     RUN_TEST(test_lr20x0_recovery_leaves_the_rf_switch_programmed);
     RUN_TEST(test_lr20x0_tcxo_optional_falls_back_when_the_version_read_fails);
