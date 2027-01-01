@@ -172,6 +172,9 @@ class RadioInterface
     virtual void setRadioIndex(uint8_t index) { radioIndex = index; }
     uint8_t getRadioIndex() const { return radioIndex; }
 
+    /// Paths it can hear at once, all on one frequency and bandwidth.
+    virtual uint8_t receiveDetectors() const { return 1; }
+
     /// True if this radio's driver drives pin (CS, IRQ, reset, busy, RF switch).
     virtual bool usesPin(uint32_t pin) const { return false; }
 
@@ -213,6 +216,7 @@ class RadioInterface
         disabled = true;
         sleep();
     }
+    bool isDisabled() const { return disabled; }
 
     /**
      * Send a packet (possibly by enquing in a private fifo).  This routine will
@@ -266,7 +270,7 @@ class RadioInterface
     bool refreshAppliedPath();
 
     /** The delay to use for retransmitting dropped packets */
-    [[nodiscard]] uint32_t getRetransmissionMsec(const meshtastic_MeshPacket *p);
+    [[nodiscard]] virtual uint32_t getRetransmissionMsec(const meshtastic_MeshPacket *p);
 
     /** The delay to use when we want to send something. A null packet keeps the member slotTimeMsec. */
     [[nodiscard]] uint32_t getTxDelayMsec(const meshtastic_MeshPacket *p = nullptr);
@@ -487,6 +491,9 @@ class RadioInterface
      * These parameters will be pull from the channelSettings global
      */
     bool applyModemConfig();
+
+    /// Take on the settings this radio listens with: the configured ones for radio 0, its home path for any other.
+    bool applyHomePath();
 
     /// Return 0 if sleep is okay. A non-NULL argument means the radio is about to be powered
     /// down (deep sleep / shutdown), see doPreflightSleep()

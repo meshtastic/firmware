@@ -56,7 +56,7 @@ bool LR2021Interface::init()
         desiredValid = appliedValid = ref.valid() && radioPathService.isLive(ref);
         appliedGeneration = radioPathService.generation();
         if (appliedValid)
-            radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount);
+            radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount, radioIndex);
 #if RADIO_DEBUG
         LOG_INFO("LR2021 listen set: %u listening, main detector SF%u", (unsigned)appliedCount,
                  (unsigned)getResolvedPath().spreadFactor);
@@ -149,7 +149,10 @@ void LR2021Interface::buildPublishedListenSet(ListenSetPlan &plan, PathRef *refs
     }
     ListenCandidate candidates[MAX_RADIO_PATHS];
     uint8_t candidateCount = 0;
+    const PathRef home = radioPathService.homePath(radioIndex);
     for (uint8_t i = 0; i < publishedCount; i++) {
+        if (radioPathService.radioForPath(refs[i]) != radioIndex)
+            continue;
         if (i != 0 && radioPathService.pathTransmitOnly(refs[i]))
             continue;
 #if MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
@@ -158,7 +161,7 @@ void LR2021Interface::buildPublishedListenSet(ListenSetPlan &plan, PathRef *refs
 #endif
         candidates[candidateCount].path = paths[i];
         candidates[candidateCount].pathId = i;
-        candidates[candidateCount].kind = i == 0 ? ListenCandidateKind::Lead : ListenCandidateKind::Explicit;
+        candidates[candidateCount].kind = refs[i] == home ? ListenCandidateKind::Lead : ListenCandidateKind::Explicit;
         candidates[candidateCount].order = i;
         candidateCount++;
     }
@@ -176,7 +179,7 @@ void LR2021Interface::clearAppliedMap(bool updateReceiveMask)
     appliedValid = false;
     appliedGeneration = radioPathService.generation();
     if (updateReceiveMask)
-        radioPathService.noteReceivePlacedPaths(nullptr, 0);
+        radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex);
 }
 
 void LR2021Interface::setAppliedSingle(const PathRef &ref, bool armed, bool updateReceiveMask)
@@ -195,9 +198,9 @@ void LR2021Interface::setAppliedSingle(const PathRef &ref, bool armed, bool upda
     if (!updateReceiveMask)
         return;
     if (appliedValid)
-        radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount);
+        radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount, radioIndex);
     else
-        radioPathService.noteReceivePlacedPaths(nullptr, 0);
+        radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex);
 }
 
 void LR2021Interface::setAppliedPlan(const ListenSetPlan &plan, const PathRef *refs, bool armed, bool updateDesired)
@@ -227,9 +230,9 @@ void LR2021Interface::setAppliedPlan(const ListenSetPlan &plan, const PathRef *r
     appliedValid = armed && allKnown;
     appliedGeneration = radioPathService.generation();
     if (appliedValid)
-        radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount);
+        radioPathService.noteReceivePlacedPaths(appliedPaths, appliedCount, radioIndex);
     else
-        radioPathService.noteReceivePlacedPaths(nullptr, 0);
+        radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex);
 }
 
 bool LR2021Interface::reconfigure()
@@ -305,7 +308,7 @@ bool LR2021Interface::reconfigure()
         if (clearState != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR2021 side detector clear failed: %s%d", radioLibErr, clearState);
             appliedValid = false;
-            radioPathService.noteReceivePlacedPaths(nullptr, 0);
+            radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex);
             return false;
         }
     }

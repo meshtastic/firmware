@@ -1339,6 +1339,25 @@ bool RadioInterface::reconfigure()
         return true;
     }
 #endif
+    return applyHomePath();
+}
+
+bool RadioInterface::applyHomePath()
+{
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex != 0) {
+        const PathRef home = radioPathService.homePath(radioIndex);
+        RadioPath path;
+        if (!radioPathService.resolve(home, path)) {
+            LOG_ERROR("Radio %u has no path to listen on", (unsigned)radioIndex);
+            return false;
+        }
+        applyPathSnapshot(path, home);
+        LOG_INFO("Radio %u: path %u, %.3f MHz, %.1f kHz, SF%u, pwr %d", (unsigned)radioIndex, (unsigned)home.id,
+                 (double)path.frequencyMHz, (double)path.bandwidthKHz, (unsigned)path.spreadFactor, (int)path.power);
+        return true;
+    }
+#endif
     return applyModemConfig();
 }
 
@@ -1400,7 +1419,7 @@ bool RadioInterface::init()
     // radioIf.setThisAddress(nodeDB->getNodeNum()); // Note: we must do this here, because the nodenum isn't inited at
     // constructor time.
 
-    return applyModemConfig();
+    return applyHomePath();
 }
 
 int RadioInterface::notifyDeepSleepCb(void *unused)

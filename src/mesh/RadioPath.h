@@ -63,8 +63,8 @@ constexpr uint8_t RADIO_PATH_LISTENS = 4; // main detector and three side detect
 constexpr uint8_t RADIO_PATH_LISTENS = 1;
 #endif
 constexpr uint8_t MAX_RADIO_PATHS = RADIO_PATH_LISTENS + RADIO_PATH_VISITS;
-// Path ids a peer can be heard on. With one detector only row 0 listens, so the per-peer records stay small.
-constexpr uint8_t RADIO_PATH_HEARD_IDS = RADIO_PATH_LISTENS > 1 ? MAX_RADIO_PATHS : 1;
+// Path ids a peer can be heard on. With one detector in all only row 0 listens, so the per-peer records stay small.
+constexpr uint8_t RADIO_PATH_HEARD_IDS = RADIO_PATH_LISTENS > 1 || MESHTASTIC_MAX_RADIOS > 1 ? MAX_RADIO_PATHS : 1;
 
 constexpr uint8_t RADIO_PATH_INVALID_ID = 0xff;
 constexpr uint32_t RADIO_PATH_SLOT_OVERRIDE = UINT32_MAX;

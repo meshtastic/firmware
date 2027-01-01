@@ -2,6 +2,7 @@
 
 #include "RadioPath.h"
 #include "RadioPathHook.h"
+#include "RadioPlacement.h"
 #include "concurrency/Lock.h"
 #include <atomic>
 #include <memory>
@@ -29,7 +30,7 @@ class RadioPathService
     bool resolve(PathRef, RadioPath &) const { return false; }
     bool isLive(PathRef ref) const { return ref.valid(); }
     bool singlePath() const { return true; }
-    void noteReceivePlacedPaths(const PathRef *, uint8_t) {}
+    void noteReceivePlacedPaths(const PathRef *, uint8_t, uint8_t = 0) {}
     uint8_t ownChannelForPath(PathRef) const { return channels.getPrimaryIndex(); }
     uint8_t leadPathChannel() const { return channels.getPrimaryIndex(); }
     PathRef leadPath() const { return PathRef{1, 0}; }
@@ -115,8 +116,16 @@ class RadioPathService : public RadioPathHook
     bool isLive(PathRef ref) const;
     /// Single-path fast path: hooks are inert with zero or one published path.
     bool singlePath() const;
-    /// Report which paths the radio placed as receive detectors (affects effective single-path mode).
-    void noteReceivePlacedPaths(const PathRef *refs, uint8_t count);
+    /// Report which paths this radio placed as receive detectors (affects effective single-path mode).
+    void noteReceivePlacedPaths(const PathRef *refs, uint8_t count, uint8_t radio = 0);
+    /// Record which radio serves each published path. Until the next rebuild; without one, radio 0 serves them all.
+    void setPlacement(const RadioPlacement &placement);
+    /// The radio that sends and receives on this path; radio 0 for an unknown or stale one.
+    uint8_t radioForPath(PathRef ref) const;
+    /// Where a radio listens between transmissions, or an invalid reference if it has no path.
+    PathRef homePath(uint8_t radio) const;
+    /// False for a path that must never have a detector.
+    bool pathMayListen(PathRef ref) const;
     /// True when this path was joined by a sideband channel on a non-default frequency slot.
     bool pathSidebandOffDefaultSlot(PathRef ref) const;
     /// Automatic sideband presets with names, nearest to the lead SF first.
@@ -129,7 +138,7 @@ class RadioPathService : public RadioPathHook
     /// Strictest duty-cycle limit across the paths routine traffic can use: all but the beacon-only ones.
     float activeDutyCycleLimit() const;
     RadioPathRole pathRole(PathRef ref) const;
-    /// True when the path is receive-placed (lead path always receives; side paths need receivePlacedMask).
+    /// True when the path is receive-placed (lead path always receives; side paths need a detector on some radio).
     bool pathReceives(PathRef ref) const;
     /// Snapshot published path entries and refs in id order; returns count copied.
     uint8_t copyPublishedPaths(RadioPath *paths, PathRef *refs, uint8_t maxCount) const;
@@ -144,6 +153,8 @@ class RadioPathService : public RadioPathHook
     void finishTx(RadioInterface &iface, meshtastic_MeshPacket &p, TxOutcome outcome) override;
     /// True between a successful prepareTx() and its finishTx() for this interface.
     bool txAttemptActive(const RadioInterface &iface) const;
+    /// The same for whichever radio serves this path, for callers that don't know the radios apart.
+    bool txAttemptActiveOn(PathRef path) const;
     /// True when that attempt moved the radio off its listen paths.
     bool txAttemptSwitched(const RadioInterface &iface) const;
     /// End the attempt: put the listen paths back if it moved the radio. A failure disables the radio.
@@ -204,12 +215,14 @@ class RadioPathService : public RadioPathHook
         bool valid = false;
         bool sidebandOffDefaultSlot = false;
         RadioPathRole role = RadioPathRole::Lead;
+        uint8_t radio = 0;
     };
 
     mutable concurrency::Lock lock;
     Entry entries[MAX_RADIO_PATHS];
     uint32_t commitSerial = 0;
-    uint8_t receivePlacedMask = 0;
+    uint8_t receivePlacedMasks[MESHTASTIC_MAX_RADIOS] = {}; // each radio reports its own
+    uint8_t homePaths[MESHTASTIC_MAX_RADIOS] = {};
     std::atomic<bool> singlePathCache{true};
     uint8_t pathCount = 0;
     PathRef beaconTargets[4];
@@ -230,9 +243,12 @@ class RadioPathService : public RadioPathHook
     };
     BeaconSnapshot appliedBeacon;
     bool appliedBeaconValid = false;
-    const RadioInterface *txActiveIface = nullptr;
-    bool txSwitched = false;
-    bool txListenSetLost = false;
+    struct TxAttempt {
+        const RadioInterface *iface = nullptr;
+        bool switched = false;
+        bool listenSetLost = false;
+    };
+    TxAttempt txAttempts[MESHTASTIC_MAX_RADIOS]; // one each, as radios on different bands send at the same time
 
     struct ClientPaths {
         RadioPath paths[MAX_RADIO_PATHS];
@@ -250,6 +266,10 @@ class RadioPathService : public RadioPathHook
     bool releaseLocked(PathRef ref);
     bool isPinnedLocked() const;
     bool publishLocked(const RadioPath *paths, uint8_t count);
+    void resetPlacementLocked();
+    uint8_t receivePlacedLocked() const;
+    TxAttempt *attemptOf(const RadioInterface &iface);
+    const TxAttempt *attemptOf(const RadioInterface &iface) const;
     void updateSinglePathCacheLocked();
     void captureBeaconSnapshot();
 };

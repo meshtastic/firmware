@@ -386,7 +386,7 @@ void TransparentPaths::loop()
             RadioInterface *iface = router->getRadioIface();
             for (auto &a : s.attempts)
                 if (a.token && a.queued && !iface->findInTxQueueOnPath(a.from, a.id, a.path) &&
-                    !radioPathService.txAttemptActive(*iface)) {
+                    !radioPathService.txAttemptActiveOn(a.path)) {
                     report(s.generation, a.token, meshtastic_TransparentTransmitResult_Status_NOT_SENT, 0);
                     a.token = 0;
                 }

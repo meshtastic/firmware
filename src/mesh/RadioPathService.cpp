@@ -34,7 +34,7 @@ void RadioPathService::reset()
             channel = RADIO_PATH_CHANNEL_INVALID;
         appliedBeacon = BeaconSnapshot{};
         appliedBeaconValid = false;
-        receivePlacedMask = 0;
+        resetPlacementLocked();
         clientPaths.reset();
         clientPathsPublished = false;
         appliedTransmitOnly = 0;
@@ -91,13 +91,29 @@ bool RadioPathService::isPinnedLocked() const
     return false;
 }
 
+void RadioPathService::resetPlacementLocked()
+{
+    for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++) {
+        receivePlacedMasks[i] = 0;
+        homePaths[i] = i == 0 ? 0 : RADIO_PATH_INVALID_ID;
+    }
+}
+
+uint8_t RadioPathService::receivePlacedLocked() const
+{
+    uint8_t mask = 0;
+    for (uint8_t placed : receivePlacedMasks)
+        mask |= placed;
+    return mask;
+}
+
 void RadioPathService::updateSinglePathCacheLocked()
 {
     uint8_t selectable = 0;
     for (uint8_t i = 0; i < pathCount; i++) {
         bool canReceive = entries[i].role != RadioPathRole::BeaconTarget;
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX)
-        canReceive = canReceive || (receivePlacedMask & (uint8_t)(1u << i));
+        canReceive = canReceive || (receivePlacedLocked() & (uint8_t)(1u << i));
 #endif
         if (entries[i].valid && canReceive)
             selectable++;
@@ -127,7 +143,7 @@ bool RadioPathService::publishLocked(const RadioPath *paths, uint8_t count)
         entries[i].role = i == 0 ? RadioPathRole::Lead : RadioPathRole::Derived;
     }
     pathCount = count;
-    receivePlacedMask = 0;
+    resetPlacementLocked();
     updateSinglePathCacheLocked();
     return true;
 }
@@ -582,9 +598,12 @@ uint8_t RadioPathService::automaticSidebandPresets(AutoSidebandPreset *out, uint
 #endif
 }
 
-void RadioPathService::noteReceivePlacedPaths(const PathRef *refs, uint8_t count)
+void RadioPathService::noteReceivePlacedPaths(const PathRef *refs, uint8_t count, uint8_t radio)
 {
+    if (radio >= MESHTASTIC_MAX_RADIOS)
+        return;
     concurrency::LockGuard guard(&lock);
+    uint8_t &receivePlacedMask = receivePlacedMasks[radio];
     receivePlacedMask = 0;
     if (refs)
         for (uint8_t i = 0; i < count && i < MAX_RADIO_PATHS; i++) {
@@ -597,6 +616,47 @@ void RadioPathService::noteReceivePlacedPaths(const PathRef *refs, uint8_t count
                 receivePlacedMask |= (uint8_t)(1u << refs[i].id);
         }
     updateSinglePathCacheLocked();
+}
+
+void RadioPathService::setPlacement(const RadioPlacement &placement)
+{
+    concurrency::LockGuard guard(&lock);
+    for (uint8_t i = 0; i < pathCount; i++)
+        entries[i].radio = placement.radioOf[i] < MESHTASTIC_MAX_RADIOS ? placement.radioOf[i] : 0;
+    for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++)
+        homePaths[i] = placement.home[i];
+}
+
+uint8_t RadioPathService::radioForPath(PathRef ref) const
+{
+    concurrency::LockGuard guard(&lock);
+    const Entry *entry = findLocked(ref);
+    return entry ? entry->radio : 0;
+}
+
+PathRef RadioPathService::homePath(uint8_t radio) const
+{
+    return radio < MESHTASTIC_MAX_RADIOS ? refFor(homePaths[radio]) : PathRef{};
+}
+
+bool RadioPathService::pathMayListen(PathRef ref) const
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
+    if (pathRole(ref) == RadioPathRole::BeaconTarget)
+        return false;
+#endif
+    return !pathTransmitOnly(ref);
+}
+
+RadioPathService::TxAttempt *RadioPathService::attemptOf(const RadioInterface &iface)
+{
+    const uint8_t radio = iface.getRadioIndex();
+    return radio < MESHTASTIC_MAX_RADIOS && txAttempts[radio].iface == &iface ? &txAttempts[radio] : nullptr;
+}
+
+const RadioPathService::TxAttempt *RadioPathService::attemptOf(const RadioInterface &iface) const
+{
+    return const_cast<RadioPathService *>(this)->attemptOf(iface);
 }
 
 PathRef RadioPathService::beaconPathForTarget(uint8_t targetIndex) const
@@ -680,9 +740,8 @@ static bool sameTxPath(const RadioPath &a, const RadioPath &b)
 bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p)
 {
     auto beginAttempt = [&]() {
-        txActiveIface = &iface;
-        txSwitched = false;
-        txListenSetLost = false;
+        if (iface.getRadioIndex() < MESHTASTIC_MAX_RADIOS)
+            txAttempts[iface.getRadioIndex()] = TxAttempt{&iface, false, false};
     };
     PacketContext ctx;
     const PacketContextLookup lookup = packetPool.lookupPacketContext(&p, ctx);
@@ -713,7 +772,8 @@ bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p
     beginAttempt();
     if (!sameTxPath(target, iface.getResolvedPath())) {
         // Arm restoration before programming: a partial driver failure may have moved the PHY.
-        txSwitched = true;
+        if (TxAttempt *attempt = attemptOf(iface))
+            attempt->switched = true;
         if (!iface.reconfigureWithPath(target, ctx.path)) {
             if (single)
                 LOG_WARN("Beacon TX target program failed, drop 0x%08x", p.id);
@@ -727,33 +787,38 @@ bool RadioPathService::prepareTx(RadioInterface &iface, meshtastic_MeshPacket &p
 
 bool RadioPathService::txAttemptActive(const RadioInterface &iface) const
 {
-    return txActiveIface == &iface;
+    return attemptOf(iface) != nullptr;
+}
+
+bool RadioPathService::txAttemptActiveOn(PathRef path) const
+{
+    return txAttempts[radioForPath(path)].iface != nullptr;
 }
 
 void RadioPathService::noteTxListenSetLost(const RadioInterface &iface)
 {
-    if (txActiveIface == &iface)
-        txListenSetLost = true;
+    if (TxAttempt *attempt = attemptOf(iface))
+        attempt->listenSetLost = true;
 }
 
 bool RadioPathService::txAttemptSwitched(const RadioInterface &iface) const
 {
-    return txActiveIface == &iface && txSwitched;
+    const TxAttempt *attempt = attemptOf(iface);
+    return attempt && attempt->switched;
 }
 
 void RadioPathService::restoreListen(RadioInterface &iface)
 {
-    if (txActiveIface == &iface) {
-        txActiveIface = nullptr;
-        const bool restore = txSwitched || txListenSetLost;
-        txSwitched = false;
-        txListenSetLost = false;
-        if (restore) {
-            if (!iface.reconfigure()) {
-                LOG_ERROR("Restore listen path failed; radio offline");
-                iface.disable();
-            }
-        }
+    TxAttempt *attempt = attemptOf(iface);
+    if (!attempt)
+        return;
+    const bool restore = attempt->switched || attempt->listenSetLost;
+    *attempt = TxAttempt{};
+    if (restore && !iface.reconfigure()) {
+        LOG_ERROR("Restore listen path failed; radio offline");
+        iface.disable();
+        if (iface.getRadioIndex() != 0)
+            noteReceivePlacedPaths(nullptr, 0, iface.getRadioIndex()); // nobody hears its paths now
     }
 }
 
@@ -891,7 +956,7 @@ bool RadioPathService::selectTx(meshtastic_MeshPacket &p, const TxIntent &intent
     if (p.which_payload_variant != meshtastic_MeshPacket_decoded_tag)
         return false;
 
-    // Choose by receive placement, not role: the lead path always receives; side paths need receivePlacedMask.
+    // Choose by receive placement, not role: the lead path always receives; side paths need a detector on some radio.
     auto selectForChannel = [&](ChannelIndex channel) -> PathRef {
         const uint8_t pathCount = publishedPathCount();
         for (uint8_t id = 0; id < pathCount; id++) {
@@ -1074,7 +1139,7 @@ RxContext RadioPathService::captureRx(const RadioInterface &iface, const RxStatu
         return RxContext{};
     RxContext rx;
     rx.airtimeMs = status.airtimeMs;
-    rx.radio = 0;
+    rx.radio = iface.getRadioIndex();
     rx.detector = status.detectorValid ? status.detector : 0xff;
     rx.flags = RX_CONTEXT_PHYSICAL;
     if (status.detectorValid) {
@@ -1139,7 +1204,7 @@ bool RadioPathService::pathReceives(PathRef ref) const
     if (ref.id == 0)
         return true; // the lead path is always the node's receive anchor
     concurrency::LockGuard guard(&lock);
-    return findLocked(ref) && (receivePlacedMask & (uint8_t)(1u << ref.id));
+    return findLocked(ref) && (receivePlacedLocked() & (uint8_t)(1u << ref.id));
 }
 
 uint32_t RadioPathService::txPacketTimeMsec(RadioInterface &iface, const meshtastic_MeshPacket &p) const
