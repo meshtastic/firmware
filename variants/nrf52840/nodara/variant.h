@@ -362,31 +362,13 @@ static const uint8_t A0 = PIN_BATTERY_ADC;
 // #define GPS_BAUDRATE  9600
 
 // ---------------------------------------------------------------------------
-// Panel model
-// GxEPD2_213_B74: driver specifically for GDEM0213B74 (SSD1680).
-// Uses the OTP built-in LUT for partial updates - correct for this panel.
-// Physical: WIDTH=128 gate lines, HEIGHT=250 source lines.
-// After setRotation(3): display coordinate width=250, height=128.
+// Panel: GDEM0213B74, driven by the shared GDEY0213B74 driver (nicheGraphics.h)
+// Landscape after rotation 3
 // ---------------------------------------------------------------------------
-#define EINK_DISPLAY_MODEL GxEPD2_213_B74
-#define EINK_WIDTH 250  // display width  after rotation-3 (source lines)
-#define EINK_HEIGHT 122 // display height after rotation-3 (visible gate lines)
+#define EINK_WIDTH 250
+#define EINK_HEIGHT 122
 
-// ---------------------------------------------------------------------------
-// Screen rotation
-//   0 → 250w × 122h  landscape, FPC at bottom
-//   1 → 122w × 250h  portrait
-//   2 → 250w × 122h  landscape, FPC at top (180°)
-//   3 → 122w × 250h  portrait, rotated 180°
-// ---------------------------------------------------------------------------
-#define EINK_ROTATION 3
-
-// ---------------------------------------------------------------------------
-// Dynamic refresh control
-// ---------------------------------------------------------------------------
-#define EINK_LIMIT_FASTREFRESH (20)
-#define EINK_LIMIT_GHOSTING_PX (EINK_WIDTH * EINK_HEIGHT / 2)
-#define EINK_BACKGROUND_USES_FAST
+// Wake from the screensaver with a FULL refresh
 #define EINK_HASQUIRK_GHOSTING
 
 // ---------------------------------------------------------------------------
