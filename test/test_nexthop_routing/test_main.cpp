@@ -1401,6 +1401,21 @@ void test_eventPolicy_floodingDuplicateSuppressesCoordinateButRelaysText(void)
     TEST_ASSERT_EQUAL_UINT32(1, nextHopRadio->sentPackets.size());
 }
 
+// A node's second radio delivers as TRANSPORT_LORA_ALT1. Its duplicates end a pending relay like the first radio's do.
+void test_nextHop_duplicateOnTheSecondRadioStopsTheRetry(void)
+{
+    mockNodeDB->addNode(kRemoteNode, 0, true, 0);
+    meshtastic_MeshPacket *p = allocBehaviorPacketFrom(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, kRemoteNode + 1, 0);
+    p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT1;
+    TEST_ASSERT_FALSE(shim->filterViaNextHop(p));
+    shim->trackForTest(*p, 3);
+    const uint32_t before = shim->rxDupe;
+    TEST_ASSERT_TRUE(shim->filterViaNextHop(p));
+    TEST_ASSERT_EQUAL_UINT32(before + 1, shim->rxDupe);
+    TEST_ASSERT_NULL(shim->pendingPacketForTest(p->from, p->id));
+    packetPool.release(p);
+}
+
 void test_eventPolicy_nextHopDuplicateSuppressesEventButRelaysPrivateCoordinate(void)
 {
     mockNodeDB->addNode(kRemoteNode, 0, true, 0);
@@ -2267,6 +2282,7 @@ void setup()
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
+    RUN_TEST(test_nextHop_duplicateOnTheSecondRadioStopsTheRetry);
 
     int result = UNITY_END();
     airTimeFixture.reset();
