@@ -447,7 +447,7 @@ ErrorCode MeshService::sendToMesh(meshtastic_MeshPacket *p, RxSource src, bool c
         }
     }
 
-    if ((res == ERRNO_OK || res == ERRNO_SHOULD_RELEASE) && ccToPhone) { // Check if p is not released in case it couldn't be sent
+    if ((res == ERRNO_OK || res == ERRNO_SHOULD_RELEASE || res == ERRNO_LOCAL_DROPPED) && ccToPhone) { // p still valid
         DEBUG_HEAP_BEFORE;
         auto a = packetPool.allocCopy(*p);
         DEBUG_HEAP_AFTER("MeshService::sendToMesh", a);
@@ -457,7 +457,7 @@ ErrorCode MeshService::sendToMesh(meshtastic_MeshPacket *p, RxSource src, bool c
     }
 
     // Router may ask us to release the packet if it wasn't sent
-    if (res == ERRNO_SHOULD_RELEASE) {
+    if (res == ERRNO_SHOULD_RELEASE || res == ERRNO_LOCAL_DROPPED) {
         releaseToPool(p);
     }
 

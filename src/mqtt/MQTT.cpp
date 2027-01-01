@@ -128,7 +128,8 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
             if (!pAck)
                 return;
             pAck->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
-            if (router->sendLocal(pAck) == ERRNO_SHOULD_RELEASE)
+            const ErrorCode ackRes = router->sendLocal(pAck);
+            if (ackRes == ERRNO_SHOULD_RELEASE || ackRes == ERRNO_LOCAL_DROPPED)
                 packetPool.release(pAck);
         } else {
             LOG_INFO("Ignore downlink msg we sent");

@@ -63,18 +63,22 @@ meshtastic_MeshPacket *RoutingModule::allocReply()
     return NULL;
 }
 
-void RoutingModule::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
-                               bool ackWantsAck, const meshtastic_MeshPacket *relaySource)
+bool RoutingModule::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
+                               bool ackWantsAck, const meshtastic_MeshPacket *relaySource, bool preserveChannel)
 {
     auto p = allocAckNak(err, to, idFrom, chIndex, hopLimit, relaySource);
     if (!p)
-        return;
+        return false; // pool exhausted: nothing was queued
 
     // Allow the caller to set want_ack on this ACK packet if it's important that the ACK be delivered reliably
     p->want_ack = ackWantsAck;
 
-    if (router->sendLocal(p) == ERRNO_SHOULD_RELEASE) // we sometimes send directly to the local node
+    const ErrorCode result = router->sendLocal(p, RX_SRC_RADIO, preserveChannel);
+    if (result == ERRNO_SHOULD_RELEASE || result == ERRNO_LOCAL_DROPPED) { // local node: caller releases
         packetPool.release(p);
+        return result == ERRNO_SHOULD_RELEASE; // dropped loopback is not delivered
+    }
+    return result == ERRNO_OK; // queued; duty-cycle / queue-full / disabled drops report false
 }
 
 uint8_t RoutingModule::getHopLimitForResponse(const meshtastic_MeshPacket &mp)

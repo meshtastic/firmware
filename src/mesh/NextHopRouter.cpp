@@ -125,13 +125,29 @@ ErrorCode NextHopRouter::sendWithNextHop(meshtastic_MeshPacket *p, bool trackRet
 
     // If it's from us, ReliableRouter already handles retransmissions if want_ack is set. If a next hop is set and hop limit is
     // not 0 or want_ack is set, start retransmissions
+    bool tracked = false;
     if (trackRetransmission && (!isFromUs(p) || !p->want_ack) && p->next_hop != NO_NEXT_HOP_PREFERENCE &&
         (p->hop_limit > 0 || p->want_ack)) {
-        if (auto *copy = packetPool.allocCopy(*p))
+        if (auto *copy = packetPool.allocCopy(*p)) {
             startRetransmission(copy); // start retransmission for relayed packet
+            tracked = true;
+        }
     }
 
-    return Router::send(p);
+    const bool originatedHere = isFromUs(p);
+    const NodeNum from = getFrom(p);
+    const PacketId id = p->id;
+    ErrorCode result = Router::send(p);
+    // A packet we originated (an ack/nak answer; want_ack is clear here or ReliableRouter would
+    // own the retries) reports an admission failure to its caller, who may regenerate it - the
+    // undecodable-answer dedup deliberately stays unrecorded on failure so the sender's
+    // retransmission gets a fresh answer. Leaving the directed-retry copy pending would still
+    // send this instance later and stack another copy per retransmitted frame, so drop the copy
+    // just tracked. Relayed packets keep theirs: nobody here gets a failure report for them, so
+    // the pending retry is their second chance.
+    if (tracked && originatedHere && result != ERRNO_OK)
+        stopRetransmission(from, id);
+    return result;
 }
 
 bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
