@@ -21,8 +21,7 @@
 #include "meshUtils.h"
 #endif
 
-// The chip's RSSI includes any FEM LNA gain ahead of it; refer it to the antenna so it does not step when the LNA switches
-static int32_t rssiAtAntenna(int32_t chipRssi)
+int32_t RadioLibInterface::rssiAtAntenna(int32_t chipRssi)
 {
 #if HAS_LORA_FEM
     return chipRssi - loraFEMInterface.getRxLnaGainDb();
@@ -755,21 +754,41 @@ uint32_t RadioLibInterface::minTxGapRemainingMsec(uint32_t now) const
 
 bool RadioLibInterface::isFastChannelActive()
 {
-    // A fixed level would sit inside the noise of the wide GFSK filters, so nodes would keep backing off on an
-    // idle channel; hence the margin over the larger of the preset's sensitivity and the measured noise floor.
+    if (fastModemConfigLost()) {
+        if (!maybeRecoverChipStateLoss())
+            return false; // as after a failed LoRa scan: a dead chip fails startSend() safely
+        startReceive();
+        return true; // listen on the restored settings before sending
+    }
     if (!isReceiving) {
         startReceive();
         delayMicroseconds(100);
     }
     if (isActivelyReceiving())
         return true;
+    // A fixed level would sit inside the noise of the wide GFSK filters, so nodes would keep backing off on an
+    // idle channel; hence the margin over the larger of the preset's sensitivity and the measured noise floor.
     int32_t threshold = max((int32_t)fastModem.sensitivityDbm, (int32_t)getNoiseFloor()) + 10;
-    int16_t rssi = getCurrentRSSI();
-    if (rssi > threshold) {
-        LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
-        return true;
+    int32_t rssi = rssiAtAntenna(getCurrentRSSI()); // the noise floor is kept at the antenna too
+    if (rssi <= threshold) {
+        fastBusyLastMsec = 0;
+        return false;
     }
-    return false;
+    if (fastBusyLimitReached(Time::getMillis())) {
+        LOG_INFO("Channel still busy after %u ms, RSSI %d > %d dBm, sending anyway", FAST_BUSY_LIMIT_MSEC, rssi, threshold);
+        return false;
+    }
+    LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
+    return true;
+}
+
+bool RadioLibInterface::fastBusyLimitReached(uint32_t now)
+{
+    // A reading from long ago belongs to an earlier packet; only an unbroken run of them counts
+    if (!fastBusyLastMsec || now - fastBusyLastMsec >= FAST_BUSY_LIMIT_MSEC)
+        fastBusySinceMsec = now;
+    fastBusyLastMsec = Time::skipZero(now);
+    return now - fastBusySinceMsec >= FAST_BUSY_LIMIT_MSEC;
 }
 
 void RadioLibInterface::setTransmitDelay(bool allowShorten)

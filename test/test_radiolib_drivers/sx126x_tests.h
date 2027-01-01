@@ -4,6 +4,8 @@
 
 #include "RecordingHal.h"
 #include "TestUtil.h"
+#include "lr20x0_interface_tests.h" // RecordingLockingHal
+#include "mesh/SX1262Interface.h"
 
 // The LoRa setters ask the chip for its packet type first. 0x01 is LoRa, and as a status byte it
 // matches no SX126x error code, so the whole reply can be 0x01.
@@ -97,6 +99,49 @@ static void test_sx126x_mode_commands_reach_the_chip()
     TEST_ASSERT_EQUAL_UINT32(1, hal.count({RADIOLIB_SX126X_CMD_SET_SLEEP}));
 }
 
+class TestSx1262Interface : public SX1262Interface
+{
+  public:
+    explicit TestSx1262Interface(RecordingLockingHal *hal) : SX1262Interface(hal, 1, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC)
+    {
+        sx126xFraming(module);
+    }
+    using SX1262Interface::fastModemConfigLost;
+};
+
+// Never destroyed, for the reasons given at lr20x0Interface().
+static TestSx1262Interface &sx1262Interface(RecordingHal &hal)
+{
+    static RecordingLockingHal lockingHal(hal);
+    static TestSx1262Interface *iface = [] {
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+        initRegion();
+        return new TestSx1262Interface(&lockingHal);
+    }();
+    return *iface;
+}
+
+// What the check reads back from the chip's sync word registers: ours, the datasheet's reset value, or a dead data line.
+static void test_sx126x_fastModemConfigLost_reads_the_sync_word_back()
+{
+    const struct {
+        std::vector<uint8_t> sync;
+        bool lost;
+    } cases[] = {{{0x2D, 0x4B, 0xD4, 0x93}, false},
+                 {{0x97, 0x23, 0x52, 0x25}, true},
+                 {{0x00, 0x00, 0x00, 0x00}, true},
+                 {{0xFF, 0xFF, 0xFF, 0xFF}, true}};
+    for (const auto &c : cases) {
+        RecordingHal &hal = freshHal();
+        auto &iface = sx1262Interface(hal);
+        std::vector<uint8_t> answer = {0x04, 0x04, 0x04, 0x04}; // opcode, address, status
+        answer.insert(answer.end(), c.sync.begin(), c.sync.end());
+        hal.reply({RADIOLIB_SX126X_CMD_READ_REGISTER, 0x06, 0xC0}, 0x04, answer);
+        TEST_ASSERT_EQUAL(c.lost, iface.fastModemConfigLost());
+        TEST_ASSERT_EQUAL_UINT32(1, hal.transactions.size());
+    }
+}
+
 // Grows here - each needs replies scripted per opcode, not just a status byte:
 //   begin(): version string check (SX126X_REG_VERSION_STRING)
 //   readData() / getPacketLength(): a chip-reported length longer than the caller's buffer
@@ -107,6 +152,7 @@ static void test_sx126x_mode_commands_reach_the_chip()
 static void runSx126xTests()
 {
     RUN_TEST(test_sx126x_setFrequency_sends_the_frf_word);
+    RUN_TEST(test_sx126x_fastModemConfigLost_reads_the_sync_word_back);
     RUN_TEST(test_sx126x_lora_modulation_setters_send_modulation_params);
     RUN_TEST(test_sx126x_packet_setters_send_packet_params);
     RUN_TEST(test_sx126x_setSyncWord_writes_a_register);

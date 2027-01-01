@@ -108,6 +108,8 @@ class SX126xInterface : public RadioLibInterface
 
 #if !MESHTASTIC_EXCLUDE_FAST_MODEM
     bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || m == MODULATION_GFSK; }
+
+    bool fastModemConfigLost() override;
 #endif
 
     bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
@@ -213,6 +215,10 @@ class SX126xInterface : public RadioLibInterface
 #endif
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
-    bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+    bool recoverChipStateLoss() override
+    {
+        // In GFSK reinitChip() programs everything, and programModemParams() would only reset the chip again
+        return reinitChip() && (isFastModem() || programModemParams() == RADIOLIB_ERR_NONE);
+    }
 };
 #endif

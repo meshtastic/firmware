@@ -525,9 +525,27 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      *  a measured SNR does; their relay weighting uses getRelaySnr() instead. */
     float getRxSNR() { return isFastModem() ? 0 : iface->getSNR(); }
 
-    /** GFSK channel sense (there is no CAD outside LoRa): busy while a frame is being received, or while
-     *  the RSSI is 10 dB over the larger of the preset's sensitivity and the noise floor. */
+    /** GFSK channel sense (there is no CAD outside LoRa): busy while a frame is being received, or while the RSSI is
+     *  10 dB over the larger of the preset's sensitivity and the noise floor, for FAST_BUSY_LIMIT_MSEC at most. */
     bool isFastChannelActive();
+
+    /** Whether RSSI alone has now held TX for FAST_BUSY_LIMIT_MSEC without a clear reading in between */
+    bool fastBusyLimitReached(uint32_t now);
+    uint32_t fastBusySinceMsec = 0; // first and latest busy reading of the current run (0 = none)
+    uint32_t fastBusyLastMsec = 0;
+    // LoRa's scan never waits for energy it cannot decode, so bound the wait here too: well over any frame of ours
+    static constexpr uint32_t FAST_BUSY_LIMIT_MSEC = 5000;
+
+    // rssiAtAntenna(): the chip's RSSI less any FEM LNA gain ahead of it, so it does not step when the LNA switches.
+    // fastModemConfigLost(): whether the chip no longer holds the GFSK settings we gave it. Its reset default is GFSK
+    // too, so unlike in LoRa no command is refused after a silent reset.
+#if MESHTASTIC_EXCLUDE_FAST_MODEM
+    int32_t rssiAtAntenna(int32_t chipRssi);
+    bool fastModemConfigLost() { return false; }
+#else
+    virtual int32_t rssiAtAntenna(int32_t chipRssi); // virtual for the tests, whose build has no FEM
+    virtual bool fastModemConfigLost() { return false; }
+#endif
 
     /** End of our last transmission (0 = none yet), for the radio's minimum gap between transmissions */
     uint32_t lastTxEndMsec = 0;

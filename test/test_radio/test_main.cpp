@@ -773,6 +773,29 @@ class TestableRadioLibInterface : public RadioLibInterface
 
     void setGfsk() { fastModem.modulation = MODULATION_GFSK; }
 
+    // GFSK channel sense: what the chip reads, the LNA gain ahead of it, and whether it still holds our settings
+    int16_t chipRssi = 0;
+    int32_t lnaGainDb = 0;
+    bool configLost = false;
+    bool recoveryWorks = true;
+    uint32_t recoveries = 0;
+    int32_t rssiAtAntenna(int32_t rssi) override { return rssi - lnaGainDb; }
+    bool fastModemConfigLost() override { return configLost; }
+    bool recoverChipStateLoss() override
+    {
+        recoveries++;
+        configLost = !recoveryWorks;
+        return recoveryWorks;
+    }
+    void listenInGfsk(int8_t sensitivityDbm, int32_t noiseFloor)
+    {
+        setGfsk();
+        fastModem.sensitivityDbm = sensitivityDbm;
+        currentNoiseFloor = noiseFloor;
+        isReceiving = true;
+    }
+    bool isFastChannelActivePublic() { return isFastChannelActive(); }
+
     // What getPacketTime() answers, so checkStaleRxFlags() has a max-packet window to time against
     uint32_t packetTimeMs = 0;
 
@@ -881,7 +904,7 @@ class TestableRadioLibInterface : public RadioLibInterface
 
     // Chip-specific hooks this test never reaches
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
-    int16_t getCurrentRSSI() override { return 0; }
+    int16_t getCurrentRSSI() override { return chipRssi; }
     bool isChannelActive() override { return false; }
     bool isActivelyReceiving() override { return false; }
     void addReceiveMetadata(meshtastic_MeshPacket *) override {}
@@ -2075,6 +2098,81 @@ static void test_checkStaleRxFlags_headerAfterPreambleRestartsTheWindow()
     delete radioIf;
 }
 
+// The noise floor is kept at the antenna, so the reading it is compared with must be too. Regression guarded: behind a
+// 23 dB LNA an idle channel read 23 dB over its own noise floor, and the node never sent.
+static void test_fastChannel_lnaGainIsNotTraffic()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    radioIf->lnaGainDb = 23;
+
+    radioIf->chipRssi = -90; // the noise floor, amplified
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->isFastChannelActivePublic(), "amplified noise is not traffic");
+    radioIf->chipRssi = -57; // -80 dBm at the antenna
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->isFastChannelActivePublic(), "a real signal still is");
+
+    delete radioIf;
+}
+
+// Energy we cannot decode holds TX for a while, not for ever.
+static void test_fastChannel_steadyInterferenceHoldsTxOnlyForTheLimit()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    radioIf->chipRssi = -60;
+
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+    Time::setTestMillis(5999);
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+    Time::setTestMillis(6000);
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->isFastChannelActivePublic(), "the wait must end");
+
+    // A clear reading ends the run, so the next signal is waited for afresh
+    radioIf->chipRssi = -110;
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+    radioIf->chipRssi = -60;
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+
+    // So does a long silence: the last busy reading was for some earlier packet
+    Time::setTestMillis(60000);
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+// A chip that reset itself is in GFSK again, so no command is refused as in LoRa: only the check finds it.
+static void test_fastChannel_aResetChipIsSetUpAgainBeforeSending()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    radioIf->chipRssi = -110;
+    Time::setTestMillis(100000);
+
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf->recoveries, "a chip that kept its settings is left alone");
+
+    radioIf->configLost = true;
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->isFastChannelActivePublic(), "listen on the restored settings before sending");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf->recoveries);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->rxStarts, "the re-init left the chip in standby");
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+
+    // A chip that stays dead must not hold the queue: startSend() fails, as in LoRa
+    Time::setTestMillis(200000);
+    radioIf->configLost = true;
+    radioIf->recoveryWorks = false;
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+    TEST_ASSERT_EQUAL_UINT32(2, radioIf->recoveries);
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
 // In GFSK a latched sync word is what makes isActivelyReceiving() hold TX, as HEADER_VALID does in LoRa. Regression
 // guarded: the stale-flag poll looking only for LoRa's header, so that a sync match no packet follows stays latched and
 // each pre-TX look starts its window again, holding TX until some other frame is read.
@@ -2314,6 +2412,9 @@ void setup()
     RUN_TEST(test_preambleHold_clearsTheFlagAndSurvivesIt);
     RUN_TEST(test_preambleHeaderGrace_wideLoraIsNeverZero);
     RUN_TEST(test_preambleHeaderGrace_roundsUp);
+    RUN_TEST(test_fastChannel_lnaGainIsNotTraffic);
+    RUN_TEST(test_fastChannel_steadyInterferenceHoldsTxOnlyForTheLimit);
+    RUN_TEST(test_fastChannel_aResetChipIsSetUpAgainBeforeSending);
     RUN_TEST(test_preambleHeaderGrace_subGhzPresets);
     RUN_TEST(test_preambleHoldPeekable_onlyOnceTheHeaderWasDue);
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);

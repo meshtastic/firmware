@@ -281,7 +281,8 @@ int16_t SX126xInterface::beginModem(bool useRegulatorLDO)
 int16_t SX126xInterface::setGfskFrame()
 {
     // Not const: setSyncWord() takes a mutable buffer.
-    uint8_t gfskSyncWord[4] = {0x2D, 0x4B, 0xD4, 0x93};
+    uint8_t gfskSyncWord[sizeof(FAST_SYNC_WORD)];
+    memcpy(gfskSyncWord, FAST_SYNC_WORD, sizeof(gfskSyncWord));
     int16_t err = lora.setSyncWord(gfskSyncWord, sizeof(gfskSyncWord));
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setCRC(2);
@@ -293,6 +294,15 @@ int16_t SX126xInterface::setGfskFrame()
         LOG_ERROR("SX126X GFSK frame setup %s%d", radioLibErr, err);
     return err;
 }
+
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+bool SX126xInterface::fastModemConfigLost()
+{
+    uint8_t sync[sizeof(FAST_SYNC_WORD)] = {}; // stays zero, so reads as lost, if the chip does not answer
+    (void)module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_SYNC_WORD_0, sizeof(sync), sync);
+    return memcmp(sync, FAST_SYNC_WORD, sizeof(sync)) != 0;
+}
+#endif
 
 int16_t SX126xInterface::programGfsk()
 {

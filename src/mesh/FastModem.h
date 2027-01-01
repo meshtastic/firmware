@@ -12,6 +12,9 @@ static constexpr bool HAS_FAST_MODEM = true;
 
 enum RadioModulation : uint8_t { MODULATION_LORA = 0, MODULATION_GFSK };
 
+/// Sync word of every non-LoRa preset. No chip resets to it, so reading it back shows whether the chip kept its settings
+static constexpr uint8_t FAST_SYNC_WORD[4] = {0x2D, 0x4B, 0xD4, 0x93};
+
 /// Physical parameters of a non-LoRa preset
 struct FastModemParams {
     RadioModulation modulation = MODULATION_LORA;
