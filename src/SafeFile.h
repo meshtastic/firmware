@@ -35,7 +35,8 @@ class SafeFile : public Print
      *
      * @return false for failure
      */
-    bool close();
+    // Pass false if the producer failed, even when the bytes written so far are intact.
+    bool close(bool commit = true);
 
   private:
     /// Read our (closed) tempfile back in and compare the hash
@@ -45,6 +46,7 @@ class SafeFile : public Print
     File f;
     bool fullAtomic;
     uint8_t hash = 0;
+    size_t expectedBytes = 0;
 };
 
 #endif
