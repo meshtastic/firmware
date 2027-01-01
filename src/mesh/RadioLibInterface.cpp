@@ -604,6 +604,21 @@ bool RadioLibInterface::isSending()
     return sendingPacket != NULL;
 }
 
+void RadioLibInterface::undoStart()
+{
+    RadioSequence seq(this); // so the task is waiting, not part way through a readout
+    disableInterrupt();
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    if (rxReadoutTask)
+        vTaskDelete(rxReadoutTask);
+    rxReadoutTask = nullptr;
+    rxReadoutTaskTried = false;
+#endif
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    abandonWork(); // a captured frame holds its path, and the path table can't change until it lets go
+#endif
+}
+
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
 void RadioLibInterface::abandonWork()
 {
@@ -625,18 +640,6 @@ void RadioLibInterface::abandonWork()
         tail = (uint8_t)((tail + 1) % rxRingSize);
     }
     rxRingHead = rxRingTail = 0;
-#endif
-}
-
-void RadioLibInterface::undoStart()
-{
-    disableInterrupt();
-#ifdef MESHTASTIC_RX_READOUT_TASK
-    RadioSequence seq(this); // so the task is waiting, not part way through a readout
-    if (rxReadoutTask)
-        vTaskDelete(rxReadoutTask);
-    rxReadoutTask = nullptr;
-    rxReadoutTaskTried = false;
 #endif
 }
 

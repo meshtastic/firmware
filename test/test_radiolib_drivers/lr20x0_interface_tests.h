@@ -603,14 +603,17 @@ static void test_lr20x0_failedStartLeavesNoInterrupt()
     {
       public:
         bool *attachedBefore;
+        size_t *standbysBefore;
         const RecordingHal &rec;
-        CannotListen(LockingArduinoHal *hal, const RecordingHal &rec, bool *attachedBefore)
-            : LR2021Interface(hal, 1, LR20X0_TEST_IRQ_PIN, RADIOLIB_NC, RADIOLIB_NC), attachedBefore(attachedBefore), rec(rec)
+        CannotListen(LockingArduinoHal *hal, const RecordingHal &rec, bool *attachedBefore, size_t *standbysBefore)
+            : LR2021Interface(hal, 1, LR20X0_TEST_IRQ_PIN, RADIOLIB_NC, RADIOLIB_NC), attachedBefore(attachedBefore),
+              standbysBefore(standbysBefore), rec(rec)
         {
         }
         bool reconfigure() override
         {
             *attachedBefore = rec.interruptAttached;
+            *standbysBefore = rec.count(op16(RADIOLIB_LR2021_CMD_SET_STANDBY));
             return false;
         }
     };
@@ -623,15 +626,18 @@ static void test_lr20x0_failedStartLeavesNoInterrupt()
     lr2021ScriptNoPendingIrq(hal);
     RecordingLockingHal lockingHal(hal);
     bool attachedBefore = false;
+    size_t standbysBefore = 0;
     bool ok;
     {
-        CannotListen radio(&lockingHal, hal, &attachedBefore);
+        CannotListen radio(&lockingHal, hal, &attachedBefore, &standbysBefore);
         ok = radio.init();
     }
     RadioLibInterface::instance = savedInstance;
     TEST_ASSERT_FALSE(ok);
     TEST_ASSERT_TRUE_MESSAGE(attachedBefore, "the base init() must have started receiving");
     TEST_ASSERT_FALSE(hal.interruptAttached);
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(standbysBefore, hal.count(op16(RADIOLIB_LR2021_CMD_SET_STANDBY)),
+                                            "the chip must stop receiving");
 }
 #endif
 

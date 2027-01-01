@@ -65,7 +65,8 @@ bool LR2021Interface::init()
     }
     if (reconfigure())
         return true;
-    undoStart(); // the base init() has started receiving, and a radio whose init() fails is destroyed
+    undoStart();    // the base init() has started receiving, and a radio whose init() fails is destroyed
+    lora.standby(); // or the chip would go on receiving with nobody to read it
     return false;
 }
 
