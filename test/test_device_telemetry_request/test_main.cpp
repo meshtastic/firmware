@@ -64,13 +64,10 @@ class AirQualityProbe : public AirQualityTelemetryModule
 {
   public:
     using AirQualityTelemetryModule::handleReceivedProtobuf;
-    const meshtastic_MeshPacket *storedPacket() const { return lastMeasurementPacket; }
-    void clearStoredPacket()
+    const meshtastic_MeshPacket *storedPacket() const
     {
-        if (lastMeasurementPacket != nullptr) {
-            packetPool.release(lastMeasurementPacket);
-            lastMeasurementPacket = nullptr;
-        }
+        uint32_t atMs;
+        return readings.shown(DisplaySource::Mesh, atMs);
     }
 };
 
@@ -165,13 +162,10 @@ void setUp(void)
     environmentProbe = new EnvironmentProbe();
     powerProbe = new PowerProbe();
     airQualityProbe = new AirQualityProbe();
-    // The requester is no favorite, so the sensor screen keeps no copy of its packet: the module never frees one.
-    EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
 }
 
 void tearDown(void)
 {
-    airQualityProbe->clearStoredPacket();
     delete airQualityProbe;
     airQualityProbe = nullptr;
     powerProbe->clearStoredPacket();

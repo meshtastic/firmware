@@ -4,7 +4,9 @@
 
 #pragma once
 #include "BaseTelemetryModule.h"
+#include "TelemetryScreen.h"
 #include <map>
+#include <vector>
 
 #ifndef AIR_QUALITY_TELEMETRY_MODULE_ENABLE
 #define AIR_QUALITY_TELEMETRY_MODULE_ENABLE 0
@@ -18,6 +20,9 @@
 #include <OLEDDisplay.h>
 #include <OLEDDisplayUi.h>
 
+class AirQualityTelemetryModule;
+extern AirQualityTelemetryModule *airQualityTelemetryModule;
+
 class AirQualityTelemetryModule : private concurrency::OSThread,
                                   public ScanI2CConsumer,
                                   public BaseTelemetryModule,
@@ -28,14 +33,25 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
                                                                                 &AirQualityTelemetryModule::handleStatusUpdate);
 
   public:
+    using DisplaySource = telemetryscreen::Source;
+    // The reading drawn large on the screen; Auto picks PM2.5 (with its WHO band) when present, else CO2
+    enum class DisplayMetric : uint8_t { Auto = 0, PM25, PM10, PM1, CO2, VOC, NOx, HCHO, Temperature, Humidity };
+
     AirQualityTelemetryModule()
         : concurrency::OSThread("AirQualityTelemetry"), ScanI2CConsumer(),
           ProtobufModule("AirQualityTelemetry", meshtastic_PortNum_TELEMETRY_APP, &meshtastic_Telemetry_msg)
     {
-        lastMeasurementPacket = nullptr;
+        airQualityTelemetryModule = this;
         nodeStatusObserver.observe(&nodeStatus->onNewStatus);
         setIntervalFromNow(10 * 1000);
     }
+    static DisplaySource getDisplaySource();
+    static void setDisplaySource(DisplaySource source);
+    static DisplayMetric getDisplayMetric();
+    static void setDisplayMetric(DisplayMetric metric);
+    bool ownsFrame(const MeshModule *module) const { return module == this; }
+    // Metrics present in the reading the frame shows now, in list order
+    std::vector<DisplayMetric> availableMetrics() const;
     virtual bool wantUIFrame() override;
 #if !HAS_SCREEN
     void drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
@@ -66,7 +82,7 @@ class AirQualityTelemetryModule : private concurrency::OSThread,
     void i2cScanFinished(ScanI2C *i2cScanner);
 
   protected:
-    meshtastic_MeshPacket *lastMeasurementPacket;
+    telemetryscreen::Readings readings;
 
   private:
     bool firstTime = true;
