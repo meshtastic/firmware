@@ -759,6 +759,7 @@ Unit tests in `test/` directory. The canonical suite count is detected on the fl
 - `test_position_module/` - Position module behaviour
 - `test_position_precision/` - Position precision helpers
 - `test_radio/` - Radio interface
+- `test_remote_hardware/` - Remote hardware pin allowlist, watch channel and pin list reply
 - `test_rtc/` - RTC / time handling
 - `test_serial/` - Serial communication
 - `test_tak_config/` - TAK (ATAK) team/role value fidelity through set/save/load/get

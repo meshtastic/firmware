@@ -24,6 +24,7 @@
 #include "Router.h"
 #include "configuration.h"
 #include "main.h"
+#include "modules/RemoteHardwareModule.h"
 #include "modules/RoutingModule.h"
 #ifdef ARCH_NRF52
 #include "main.h"
@@ -467,6 +468,13 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         handleGetDeviceMetadata(mp);
         break;
     }
+#ifndef ARCH_STM32WL // never has the module, and has no flash to spare
+    case meshtastic_AdminMessage_get_node_remote_hardware_pins_request_tag: {
+        LOG_DEBUG("Client got remote hardware pins");
+        handleGetNodeRemoteHardwarePins(mp);
+        break;
+    }
+#endif
     case meshtastic_AdminMessage_factory_reset_config_tag: {
         LOG_INFO("Initiate factory config reset");
         // Keep BLE active while reset cleanup performs nRF flash operations.
@@ -1723,22 +1731,27 @@ void AdminModule::handleGetModuleConfig(const meshtastic_MeshPacket &req, const 
 
 void AdminModule::handleGetNodeRemoteHardwarePins(const meshtastic_MeshPacket &req)
 {
+    if (!req.decoded.want_response) {
+        return;
+    }
     meshtastic_AdminMessage r = meshtastic_AdminMessage_init_default;
     r.which_payload_variant = meshtastic_AdminMessage_get_node_remote_hardware_pins_response_tag;
+    meshtastic_NodeRemoteHardwarePinsResponse &pins = r.get_node_remote_hardware_pins_response;
     for (uint8_t i = 0; i < devicestate.node_remote_hardware_pins_count; i++) {
         if (devicestate.node_remote_hardware_pins[i].node_num == 0 || !devicestate.node_remote_hardware_pins[i].has_pin) {
             continue;
         }
-        r.get_node_remote_hardware_pins_response.node_remote_hardware_pins[i] = devicestate.node_remote_hardware_pins[i];
+        pins.node_remote_hardware_pins[pins.node_remote_hardware_pins_count++] = devicestate.node_remote_hardware_pins[i];
     }
-    for (uint8_t i = 0; i < moduleConfig.remote_hardware.available_pins_count; i++) {
-        if (!moduleConfig.remote_hardware.available_pins[i].gpio_pin) {
+    for (uint8_t i = 0; moduleConfig.remote_hardware.enabled && i < moduleConfig.remote_hardware.available_pins_count; i++) {
+        if (!isRemoteHardwarePin(moduleConfig.remote_hardware.available_pins[i].gpio_pin)) {
             continue;
         }
         meshtastic_NodeRemoteHardwarePin nodePin = meshtastic_NodeRemoteHardwarePin_init_default;
         nodePin.node_num = nodeDB->getNodeNum();
+        nodePin.has_pin = true;
         nodePin.pin = moduleConfig.remote_hardware.available_pins[i];
-        r.get_node_remote_hardware_pins_response.node_remote_hardware_pins[i + 12] = nodePin;
+        pins.node_remote_hardware_pins[pins.node_remote_hardware_pins_count++] = nodePin;
     }
     setPassKey(&r);
     myReply = allocDataProtobuf(r);
