@@ -119,7 +119,40 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /**
      * Raw ISR handler that just calls our polymorphic method
      */
-    static void isrTxLevel0(), isrLevel0Common(PendingISR code);
+    static void isrTxLevel0(), isrLevel0Common(RadioLibInterface *radio, PendingISR code);
+#if MESHTASTIC_MAX_RADIOS > 1
+    static void isrTxLevel1(), isrRxLevel1();
+    static RadioLibInterface *secondInstance; // the radio with index 1, for its own interrupt handlers
+
+    RadioLibInterface *transmitPeer = nullptr; // the other radio, if the two must not be on the air together
+    bool peerSharesPa = false;                 // one PA or antenna feed between them, so never both, whatever the bands
+    bool holdsAir = false;                     // we stopped the peer's RX for our transmission
+    bool receiveHeld = false;                  // RX is owed once the peer's transmission ends
+    uint32_t peerBusySince = 0;                // first time in a row that its reception kept us waiting; 0: none
+
+    /** A reception nobody has read out yet: in progress, or complete with its RX_DONE still latched */
+    bool receptionPending();
+    /** Claim the air before keying up. False if the peer is sending or receiving, and then nothing has changed. */
+    bool beginCoordinatedTransmit();
+    void endCoordinatedTransmit();
+    void suspendForPeerTransmit();
+    void resumeAfterPeerTransmit();
+    bool mustIdlePeer() const;
+    bool peerHoldsAir() const { return transmitPeer && transmitPeer->holdsAir; }
+    /** At the top of every RX start: true if it must wait for the peer's transmission to end */
+    bool holdReceiveForPeer()
+    {
+        if (!peerHoldsAir())
+            return false;
+        receiveHeld = true;
+        return true;
+    }
+#else
+    static constexpr bool peerHoldsAir() { return false; }
+    static constexpr bool holdReceiveForPeer() { return false; }
+    static constexpr bool beginCoordinatedTransmit() { return true; }
+    static void endCoordinatedTransmit() {}
+#endif
 
     ModemType_t modemType = RADIOLIB_MODEM_LORA;
     DataRate_t getDataRate() const { return {.lora = {.spreadingFactor = sf, .bandwidth = bw, .codingRate = cr}}; }
@@ -198,11 +231,36 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     static RadioLibInterface *instance;
 
+    /** The radio with this index, or null */
+    static RadioLibInterface *getInstance(uint8_t index)
+    {
+#if MESHTASTIC_MAX_RADIOS > 1
+        if (index == 1)
+            return secondInstance;
+#endif
+        return index == 0 ? instance : nullptr;
+    }
+#if MESHTASTIC_MAX_RADIOS > 1
+    /** The constructor claims index 0, so build every radio and give each its index before the first init() arms one */
+    void setRadioIndex(uint8_t index) override;
+    /** Never transmit while the peer receives, or the reverse, when both are on one band or share a PA */
+    void setTransmitPeer(RadioLibInterface *peer, bool sharedPa);
+#endif
+
     /** Clear instance on destruction so stale pointer checks in loop() are safe */
     virtual ~RadioLibInterface()
     {
         if (instance == this)
             instance = nullptr;
+#if MESHTASTIC_MAX_RADIOS > 1
+        if (secondInstance == this)
+            secondInstance = nullptr;
+        if (transmitPeer) {
+            transmitPeer->transmitPeer = nullptr; // it may still be waiting for us
+            if (holdsAir)
+                transmitPeer->resumeAfterPeerTransmit();
+        }
+#endif
 #ifdef MESHTASTIC_RX_READOUT_TASK
         // initLoRa() destroys an interface whose init() failed, and the mutex is made in the constructor
         if (radioSeqMutex) {
@@ -401,6 +459,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     void dropPathWork() override;
+    void dropQueue() override;
     void resumePathWork() override;
 #endif
 
@@ -577,6 +636,11 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * Raw ISR handler that just calls our polymorphic method
      */
     static void isrRxLevel0();
+
+    /** This radio's own handlers: a radio interrupt carries no argument, so each index has its own pair */
+    using InterruptCallback = void (*)();
+    InterruptCallback isrRxCallback() const;
+    InterruptCallback isrTxCallback() const;
 
     /**
      * If a send was in progress finish it and return the buffer to the pool */

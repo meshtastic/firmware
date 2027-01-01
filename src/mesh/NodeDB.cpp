@@ -1427,7 +1427,7 @@ void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPac
 {
     // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
     // has_rx_rssi-gated, as SimRadio omits it.
-    if (!info || mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || mp.via_mqtt)
+    if (!info || !isLoraTransport(mp.transport_mechanism) || mp.via_mqtt)
         return;
     if (radioPathService.hasUnknownRxCapture(&mp) || (rxIn && (rxIn->flags & RX_CONTEXT_PHYSICAL) && !rxContextIsValid(*rxIn)))
         return;
@@ -4730,7 +4730,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp, const RxContext *rx)
         // too (so the client treats restored history as if heard over the air) but never has_rx_rssi.
         // Replay packets don't reach updateFrom() today; this check guards against a future change that
         // routes them back through this path silently recording a replayed rx_snr as a fresh measurement.
-        if (mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && mp.has_rx_rssi) {
+        if (isLoraTransport(mp.transport_mechanism) && mp.has_rx_rssi) {
             info->snr = mp.rx_snr; // keep the most recent SNR we received for this node.
             nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_HAS_SNR_MASK, true);
         }
@@ -4752,7 +4752,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp, const RxContext *rx)
         // conservative direction. This intentionally does not agree with the `hopsAway >= 0`
         // gate below, which rejects the same -1 rather than storing it as a fabricated 0 -
         // the histogram and the stored hops_away serve different purposes.
-        if (mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && !mp.via_mqtt &&
+        if (isLoraTransport(mp.transport_mechanism) && !mp.via_mqtt &&
             hopScalingModule) {
             uint8_t hopCount = std::max(int8_t(0), getHopsAway(mp));
             hopScalingModule->samplePacketForHistogram(mp.from, hopCount);

@@ -16,14 +16,6 @@
 
 // ReliableRouter::ReliableRouter() {}
 
-static bool isLoRaTransport(meshtastic_MeshPacket_TransportMechanism t)
-{
-    return t == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA ||
-           t == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT1 ||
-           t == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT2 ||
-           t == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT3;
-}
-
 /**
  * If the message is want_ack, then add it to a list of packets to retransmit.
  * If we run out of retransmissions, send a nak packet towards the original client to indicate failure.
@@ -181,7 +173,7 @@ bool ReliableRouter::shouldFilterReceived(const meshtastic_MeshPacket *p, const 
        because while receiving this packet, we could not have received an (implicit) ACK for it.
        If we don't add this, we will likely retransmit too early. A copy heard on MQTT or UDP never held the radio.
     */
-    if (isLoRaTransport(p->transport_mechanism)) {
+    if (isLoraTransport(p->transport_mechanism)) {
         const PathRef heardPath = radioPathOfPacket(p);
         const RxContext rx = radioPathService.rxContextFor(p);
         const uint32_t capturedAirtime = rxContextIsValid(rx) ? rx.airtimeMs : 0;
@@ -271,7 +263,7 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
             // An implicit ack for our own packet heard back off LoRa stops the LoRa retries; one heard on
             // any other bearer only reports delivery. Our own NAKs are minted INTERNAL and always stop.
             !(isFromUs(p) && p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL &&
-              !isLoRaTransport(p->transport_mechanism))) {
+              !isLoraTransport(p->transport_mechanism))) {
             const PacketId pendingId = ackId ? ackId : nakId;
             PendingPacket *pending = findPendingPacket(p->to, pendingId);
             const PathRef arrival = pending ? radioPathOfPacket(p) : PathRef{};
@@ -293,7 +285,7 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                         noteRouteSuccess(getFrom(p), Time::stampMillis());
                     // Only a copy our radio heard proves the path: an MQTT one is bound to a path for sending
                     const RxContext heard = radioPathService.rxContextFor(p);
-                    if (peer && p->from == peer && !p->via_mqtt && isLoRaTransport(p->transport_mechanism) &&
+                    if (peer && p->from == peer && !p->via_mqtt && isLoraTransport(p->transport_mechanism) &&
                         rxContextIsValid(heard) && (heard.flags & RX_CONTEXT_AUTHENTICATED) && attempt.valid() &&
                         heard.path == attempt)
                         nodeDB->notePathAck(peer, heard.path);

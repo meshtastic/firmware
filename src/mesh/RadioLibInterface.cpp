@@ -109,12 +109,12 @@ uint32_t RadioLibInterface::tcxoStartupDelayUs()
 #define YIELD_FROM_ISR(x) portYIELD_FROM_ISR(x)
 #endif
 
-void INTERRUPT_ATTR RadioLibInterface::isrLevel0Common(PendingISR cause)
+void INTERRUPT_ATTR RadioLibInterface::isrLevel0Common(RadioLibInterface *radio, PendingISR cause)
 {
-    instance->disableInterrupt();
+    radio->disableInterrupt();
 
     BaseType_t xHigherPriorityTaskWoken;
-    instance->notifyFromISR(&xHigherPriorityTaskWoken, cause, true);
+    radio->notifyFromISR(&xHigherPriorityTaskWoken, cause, true);
 
     /* Force a context switch if xHigherPriorityTaskWoken is now set to pdTRUE.
     The macro used to do this is dependent on the port and may be called
@@ -127,14 +127,60 @@ void INTERRUPT_ATTR RadioLibInterface::isrRxLevel0()
     // With a readout task, it takes the frame out of the radio, and the interrupt stays enabled for the next one
     if (instance->rxDoneFromIsr())
         return;
-    isrLevel0Common(ISR_RX);
+    isrLevel0Common(instance, ISR_RX);
 }
 
 void INTERRUPT_ATTR RadioLibInterface::isrTxLevel0()
 {
     // Before the notify: the handler that would otherwise re-arm RX can wait behind a main-loop hold.
     instance->rearmReceiveFromIsr();
-    isrLevel0Common(ISR_TX);
+    isrLevel0Common(instance, ISR_TX);
+}
+
+#if MESHTASTIC_MAX_RADIOS > 1
+void INTERRUPT_ATTR RadioLibInterface::isrRxLevel1()
+{
+    if (secondInstance->rxDoneFromIsr())
+        return;
+    isrLevel0Common(secondInstance, ISR_RX);
+}
+
+void INTERRUPT_ATTR RadioLibInterface::isrTxLevel1()
+{
+    secondInstance->rearmReceiveFromIsr();
+    isrLevel0Common(secondInstance, ISR_TX);
+}
+
+RadioLibInterface *RadioLibInterface::secondInstance;
+
+void RadioLibInterface::setRadioIndex(uint8_t index)
+{
+    assert(!isrEverArmed && index < MESHTASTIC_MAX_RADIOS);
+    RadioInterface::setRadioIndex(index);
+    if (instance == this)
+        instance = nullptr;
+    if (secondInstance == this)
+        secondInstance = nullptr;
+    (index == 0 ? instance : secondInstance) = this;
+}
+#endif
+
+RadioLibInterface::InterruptCallback RadioLibInterface::isrRxCallback() const
+{
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex == 1)
+        return isrRxLevel1;
+#endif
+    return isrRxLevel0;
+}
+
+RadioLibInterface::InterruptCallback RadioLibInterface::isrTxCallback() const
+{
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex == 1)
+        return isrTxLevel1;
+#endif
+    return isrTxLevel0;
 }
 
 /** Our ISR code currently needs this to find our active instance
@@ -151,12 +197,99 @@ bool RadioLibInterface::usesPin(uint32_t pin) const
     return false;
 }
 
+#if MESHTASTIC_MAX_RADIOS > 1
+void RadioLibInterface::setTransmitPeer(RadioLibInterface *peer, bool sharedPa)
+{
+    transmitPeer = peer;
+    peerSharesPa = sharedPa;
+}
+
+bool RadioLibInterface::mustIdlePeer() const
+{
+    // By band, not by frequency: a transmitter a few MHz away can overload, or damage, a receiver next to it
+    return peerSharesPa || getRegion(resolvedPath.region)->wideLora == getRegion(transmitPeer->resolvedPath.region)->wideLora;
+}
+
+bool RadioLibInterface::receptionPending()
+{
+    RadioSequence seq(this);
+    // After a CAD handoff the chip is already receiving what the scan detected, before any flag says so
+    return isReceiving && (cadHandoffRxStart || iface->checkIrq(RADIOLIB_IRQ_RX_DONE) == 1 || isActivelyReceiving());
+}
+
+/** Busy looks further apart than this are separate receptions, not one that never ends. */
+static constexpr uint32_t PEER_BUSY_STALE_MS = 60000;
+
+bool RadioLibInterface::beginCoordinatedTransmit()
+{
+    if (!transmitPeer || transmitPeer->disabled || !mustIdlePeer())
+        return true;
+    RadioSequence peerSeq(transmitPeer); // one step: its readout task must not take a frame between the check and the standby
+    if (transmitPeer->isSending())
+        return false;
+    if (transmitPeer->receptionPending()) {
+        // A chip that has died can answer "receiving" for ever, and must not silence this radio with it
+        const uint32_t now = Time::stampMillis();
+        if (!peerBusySince || Throttle::hasElapsed(peerBusySince, PEER_BUSY_STALE_MS))
+            peerBusySince = now;
+        if (!Throttle::hasElapsed(peerBusySince, 4 * transmitPeer->maxRxFrameMsec()))
+            return false;
+        LOG_WARN("Radio %u has been receiving for %us, transmit anyway", (unsigned)transmitPeer->radioIndex,
+                 (unsigned)((now - peerBusySince) / 1000));
+    }
+    peerBusySince = 0;
+    holdsAir = true;
+    transmitPeer->suspendForPeerTransmit();
+    return true;
+}
+
+void RadioLibInterface::endCoordinatedTransmit()
+{
+    if (!holdsAir)
+        return;
+    holdsAir = false;
+    if (transmitPeer)
+        transmitPeer->resumeAfterPeerTransmit();
+}
+
+void RadioLibInterface::suspendForPeerTransmit()
+{
+    RadioSequence seq(this);
+    // Not the driver's setStandby(): that runs pending notifications, and one could start a transmission here
+    disableInterrupt();
+    const int16_t err = iface->standby();
+    if (err != RADIOLIB_ERR_NONE) // it has stopped answering, so waiting for it would only stop this radio too
+        LOG_WARN("Radio %u standby for the other radio's TX failed, error=%d", (unsigned)radioIndex, err);
+    isReceiving = false;
+    receiveHeld = true;
+    activeReceiveStart = 0;
+    preambleHoldStart = 0;
+    preambleHoldHeaderSeen = false;
+    discardUnreadRxFrame();
+    RadioLibInterface::setStandby();
+}
+
+void RadioLibInterface::resumeAfterPeerTransmit()
+{
+    if (!receiveHeld)
+        return;
+    receiveHeld = false;
+    if (disabled || rxPaused || isSending())
+        return; // resumePathWork() restarts a paused radio
+    RadioSequence seq(this);
+    startReceive();
+}
+#endif
+
 /** At most one busyRx deferral line per this interval; the line carries the count it stands for. */
 #define BUSY_RX_LOG_INTERVAL_MS 30000
 
 /** Could we send right now (i.e. either not actively receiving or transmitting)? */
 bool RadioLibInterface::canSendImmediately()
 {
+    if (peerHoldsAir())
+        return false; // our receiver is off until it ends, so a scan would hear nothing either
+
     // We wait _if_ we are partially though receiving a packet (rather than just merely waiting for one).
     // To do otherwise would be doubly bad because not only would we drop the packet that was on the way in,
     // we almost certainly guarantee no one outside will like the packet we are sending.
@@ -461,6 +594,14 @@ bool RadioLibInterface::isSending()
 }
 
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+void RadioLibInterface::dropQueue()
+{
+    RadioSequence seq(this);
+    meshtastic_MeshPacket *p;
+    while ((p = txQueue.dequeue()) != nullptr)
+        packetPool.release(p);
+}
+
 void RadioLibInterface::dropPathWork()
 {
     RadioSequence seq(this);
@@ -478,9 +619,7 @@ void RadioLibInterface::dropPathWork()
     restorePendingPath();
     setStandby();
     isReceiving = false;
-    meshtastic_MeshPacket *p;
-    while ((p = txQueue.dequeue()) != nullptr)
-        packetPool.release(p);
+    dropQueue();
 #ifdef MESHTASTIC_RX_READOUT_TASK
     // Only entries the consumer has not taken own a path reference; taken slots were cleared on dequeue.
     uint8_t tail = rxRingTail;
@@ -706,6 +845,10 @@ static constexpr bool txTimerOverwrite = false;
 // cppcheck-suppress constParameterPointer ; a function pointer can't meaningfully point to const
 bool RadioLibInterface::isIsrTxCallback(void (*callback)())
 {
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (callback == isrTxLevel1)
+        return true;
+#endif
     return callback == isrTxLevel0;
 }
 
@@ -1074,8 +1217,10 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket(TxOutcome outcome)
     digitalWrite(LED_LORA, LED_STATE_OFF);
 #endif
     // Behind `if (p)`: completeSending() also runs on every setStandby(), which this restore can call
-    if (p)
+    if (p) {
+        endCoordinatedTransmit(); // first: the other radio is deaf until then, and the restore below takes a while
         RadioPathHooks::finishTx(*this, *p, outcome, false);
+    }
     return p;
 }
 
@@ -1496,7 +1641,7 @@ void RadioLibInterface::rearmReceive()
     // Same order the drivers' own startReceive() uses: mark receiving BEFORE arming, or an ISR that
     // fires in between reaches handleReceiveInterrupt() while isReceiving is still false and is dropped.
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     // The line is not known-low here, and the ISR is rising-edge: catch an RX_DONE that beat the arm.
     checkRxDoneIrqFlag();
 }
@@ -1590,6 +1735,8 @@ void RadioLibInterface::checkStaleRxFlags()
 
 void RadioLibInterface::periodicRadioMaintenance()
 {
+    if (peerHoldsAir())
+        return; // in standby on purpose, for the length of one packet
     // Every startReceive() call site is event-driven (RX/TX ISR, the CAD-busy branch, reconfigure), and a
     // radio left with RX off can no longer raise an RX interrupt - on a node with nothing to transmit
     // nothing would ever re-arm it. This periodic tick is that retry; maybeRecoverChipStateLoss() throttles.
@@ -1999,6 +2146,15 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
             }
         }
 #endif
+        if (!beginCoordinatedTransmit()) {
+            // The other radio is in the middle of a frame. Same exit as a busy scan.
+            RadioPathHooks::finishTx(*this, *txp, TxOutcome::Deferred);
+            txQueue.requeueReserved(txp);
+            if (!disabled)
+                startReceive();
+            setTransmitDelay();
+            return false;
+        }
         configHardwareForSend(); // must be after setStandby
 
         if (hasCtx) {
@@ -2023,7 +2179,7 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         } else {
             // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register
             // bits
-            enableInterrupt(isrTxLevel0);
+            enableInterrupt(isrTxCallback());
             // unset-sentinel-ok: busyTx/sendingPacket is the armed flag, so 0 is a legal stamp
             lastTxStart = Time::getMillis();
             printPacket("Started Tx", txp);

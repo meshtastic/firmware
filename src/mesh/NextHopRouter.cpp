@@ -165,7 +165,7 @@ bool NextHopRouter::shouldFilterReceived(const meshtastic_MeshPacket *p, const R
     if (seenRecently) {
         printPacket("Ignore dupe incoming msg", p);
 
-        if (p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA) {
+        if (isLoraTransport(p->transport_mechanism)) {
             rxDupe++;
             // Our own copy stops retries only via the implicit ACK path; a forged dupe header must not.
             // A duplicate heard on another RF path (or an unknown physical capture) must not cancel the attempt.

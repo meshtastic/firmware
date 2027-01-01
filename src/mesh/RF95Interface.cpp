@@ -367,6 +367,8 @@ void RF95Interface::configHardwareForSend()
 
 void RF95Interface::startReceive()
 {
+    if (holdReceiveForPeer())
+        return; // the other radio is transmitting beside us; its end starts RX
     setTransmitEnable(false);
     int16_t err = trySetStandby();
     if (err == RADIOLIB_ERR_NONE)
@@ -388,7 +390,7 @@ void RF95Interface::startReceive()
     RadioLibInterface::startReceive();
 
     // Must be done AFTER, starting receive, because startReceive clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 }
 

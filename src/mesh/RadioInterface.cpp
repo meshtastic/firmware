@@ -2093,7 +2093,7 @@ void RadioInterface::limitPower(int8_t loraMaxPower, int8_t loraMinPower)
 void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p, const RxContext &rx)
 {
     if (router) {
-        p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        p->transport_mechanism = loraTransportFor(radioIndex);
         if (rxContextIsValid(rx)) {
             if (!radioPathService.bindRxContext(p, rx)) {
                 LOG_WARN("Drop RX 0x%08x: stale path", p->id);

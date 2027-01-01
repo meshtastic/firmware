@@ -508,6 +508,8 @@ void SX126xInterface::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    if (holdReceiveForPeer())
+        return; // the other radio is transmitting beside us; its end starts RX
 
     setTransmitEnable(false);
 
@@ -542,7 +544,7 @@ void SX126xInterface::startReceive()
 #endif
 
     // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 #endif
 }
@@ -563,7 +565,7 @@ bool SX126xInterface::resumeRunningReceive()
     lora.clearIrqFlags(RADIOLIB_SX126X_IRQ_HEADER_ERR | RADIOLIB_SX126X_IRQ_TIMEOUT);
     activeReceiveStart = 0; // as the standby this replaces would
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 #ifdef ARCH_PORTDUINO
     // Name this look's own catch: "caught missed RX_DONE" alone cannot say which found it, as pollMissedIrqs(),
     // rearmReceive() and startReceive() all log it too, and the first fires on a timer.
@@ -623,7 +625,7 @@ void SX126xInterface::rearmReceiveFromTask()
     // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
     // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
     rxArmedBeforeTxDone = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 }
 
 bool SX126xInterface::adoptReceiveArmedFromIsr()
@@ -639,7 +641,7 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
         return false;
     RadioLibInterface::startReceive();
     rxArmedContinuous = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
     return true;
 }

@@ -594,6 +594,8 @@ template <typename T> void LR11x0Interface<T>::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    if (holdReceiveForPeer())
+        return; // the other radio is transmitting beside us; its end starts RX
     // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
     // clear the rxOffline that retries the recovery
     if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {
@@ -632,7 +634,7 @@ template <typename T> void LR11x0Interface<T>::startReceive()
     rxArmedContinuous = true; // RADIOLIB_LR11X0_RX_TIMEOUT_INF: continuous
 
     // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 #endif
 }
@@ -676,7 +678,7 @@ template <typename T> bool LR11x0Interface<T>::resumeRunningReceive()
     // drops them for a frame it read, so a latched RX_DONE now is the next frame's.
     activeReceiveStart = 0; // the frame it timed is done; a preamble now is the next one
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that beat the resume
     return true;
 }
@@ -733,7 +735,7 @@ template <typename T> void LR11x0Interface<T>::rearmReceiveFromTask()
     // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
     // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
     rxArmedBeforeTxDone = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 }
 
 template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
@@ -753,7 +755,7 @@ template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
     }
     RadioLibInterface::startReceive();
     rxArmedContinuous = true; // the task armed a continuous RX
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
     return true;
 }

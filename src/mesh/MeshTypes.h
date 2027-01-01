@@ -77,3 +77,20 @@ bool isToUs(const meshtastic_MeshPacket *p);
 void fixPriority(meshtastic_MeshPacket *p);
 
 bool isBroadcast(uint32_t dest);
+
+/// Heard by one of the node's own LoRa radios, whichever it was
+inline bool isLoraTransport(meshtastic_MeshPacket_TransportMechanism transport)
+{
+    return transport >= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA &&
+           transport <= meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT3;
+}
+
+/// The transport clients see for a packet heard by the node's radio with this index
+inline meshtastic_MeshPacket_TransportMechanism loraTransportFor(uint8_t radioIndex)
+{
+    static_assert(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA_ALT3 ==
+                      meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA + 3,
+                  "the LoRa transports follow each other");
+    return (meshtastic_MeshPacket_TransportMechanism)(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA +
+                                                      (radioIndex < 3 ? radioIndex : 3));
+}

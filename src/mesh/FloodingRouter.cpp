@@ -167,7 +167,7 @@ bool FloodingRouter::roleAllowsCancelingDupe(const meshtastic_MeshPacket *p)
 void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
 {
     // Only LoRa duplicates mean another node has already rebroadcast this packet over RF.
-    if (p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA)
+    if (!isLoraTransport(p->transport_mechanism))
         return;
     // An unknown physical capture cannot prove which path was relaid; never cancel or clamp on it.
     if (radioPathService.hasUnknownRxCapture(p))

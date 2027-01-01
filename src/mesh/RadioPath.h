@@ -42,6 +42,19 @@
 #define RADIO_PATHS_AUTO_SIDEBANDS 0
 #endif
 
+// Radios one node can run at once. meshtasticd picks its radios at run time; a board with two radios sets this to 2.
+#ifndef MESHTASTIC_MAX_RADIOS
+#if defined(ARCH_PORTDUINO) && !MESHTASTIC_EXCLUDE_RADIO_PATHS
+#define MESHTASTIC_MAX_RADIOS 2
+#else
+#define MESHTASTIC_MAX_RADIOS 1
+#endif
+#endif
+static_assert(MESHTASTIC_MAX_RADIOS >= 1 && MESHTASTIC_MAX_RADIOS <= 2, "interrupts are wired for two radios");
+#if MESHTASTIC_MAX_RADIOS > 1 && MESHTASTIC_EXCLUDE_RADIO_PATHS
+#error "Two radios need radio paths to tell their traffic apart"
+#endif
+
 // Rows in the path table, as explained at the top of this file. The radio is chosen at run time on Portduino.
 constexpr uint8_t RADIO_PATH_VISITS = 4; // beacon targets in the settings
 #if defined(USE_LR2021) || defined(ARCH_PORTDUINO)

@@ -657,6 +657,8 @@ template <typename T> bool LR20x0Interface<T>::armReceive()
     sleep();
     return true;
 #else
+    if (holdReceiveForPeer())
+        return true; // counts as armed: the end of the other radio's transmission starts RX
 
     int16_t err = trySetStandby();
 
@@ -690,7 +692,7 @@ template <typename T> bool LR20x0Interface<T>::armReceive()
     rxArmedContinuous = true; // RADIOLIB_LR2021_RX_TIMEOUT_INF: continuous
 
     // Must be done AFTER starting receive, because startReceive clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
     return true;
 #endif
@@ -743,7 +745,7 @@ template <typename T> bool LR20x0Interface<T>::resumeRunningReceive()
     // No flag clearing, as in SX126xInterface::resumeRunningReceive(): a latched RX_DONE here is a next frame
     activeReceiveStart = 0; // the frame it timed is done; a preamble now is the next one
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that beat the resume
     return true;
 }
@@ -780,7 +782,7 @@ template <typename T> void LR20x0Interface<T>::rearmReceiveFromTask()
     // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
     // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
     rxArmedBeforeTxDone = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 }
 
 template <typename T> bool LR20x0Interface<T>::adoptReceiveArmedFromIsr()
@@ -796,7 +798,7 @@ template <typename T> bool LR20x0Interface<T>::adoptReceiveArmedFromIsr()
         return false;
     RadioLibInterface::startReceive();
     rxArmedContinuous = true; // the task armed a continuous RX
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
     return true;
 }

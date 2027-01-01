@@ -93,6 +93,7 @@ class RadioInterface
 
   protected:
     bool disabled = false;
+    uint8_t radioIndex = 0; // which of the node's radios this is; 0 carries the lead path
 
     float bw = 125;
     uint8_t sf = 9;
@@ -167,6 +168,10 @@ class RadioInterface
     /// The radio constructed last and not yet destroyed: the one initLoRa() kept, or null.
     static RadioInterface *active;
 
+    /// Which of the node's radios this is. Set on every radio before any of them runs init().
+    virtual void setRadioIndex(uint8_t index) { radioIndex = index; }
+    uint8_t getRadioIndex() const { return radioIndex; }
+
     /// True if this radio's driver drives pin (CS, IRQ, reset, busy, RF switch).
     virtual bool usesPin(uint32_t pin) const { return false; }
 
@@ -226,6 +231,8 @@ class RadioInterface
 
     /** Drop queued/captured path work before a registry rebuild invalidates generations. */
     virtual void dropPathWork() {}
+    /** Release every queued packet without touching the chip, for a radio that has failed. */
+    virtual void dropQueue() {}
     /** Resume ingress after a path-table refresh that did not reprogram the PHY. */
     virtual void resumePathWork() {}
 
