@@ -286,6 +286,16 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     void perhapsUplinkOpaquePki(meshtastic_MeshPacket *p);
 
+#if !MESHTASTIC_EXCLUDE_MQTT
+    /** Publish a decoded channel/PKI packet to MQTT, re-encrypting traceroutes when encryption is enabled. */
+    void publishDecodedToMqtt(const meshtastic_MeshPacket *decoded, const meshtastic_MeshPacket *pEncrypted,
+                              bool reencryptTraceroute, bool disallowDefaultServer = false);
+#if USERPREFS_MQTT_UPLINK_ALL_SEEN || defined(PIO_UNIT_TESTING)
+    /** Uplink a filtered duplicate or own-number echo to MQTT when uplink-all-seen is active on a non-default broker. */
+    void publishFilteredToMqtt(meshtastic_MeshPacket *p);
+#endif
+#endif
+
     /// (from, id) of recent opaque PKI uplinks, so the copy heard from each relay is published once.
     /// Separate from PacketHistory: opaque frames must not touch routing state.
     struct OpaqueUplink {
@@ -389,6 +399,10 @@ uint32_t routingAuthEvaluationCount();
 void resetRoutingAuthEvaluationCount();
 /** Refill the admin-key fallback budget and re-stamp it against the clock in use right now. */
 void resetAdminKeyFallbackBudget();
+#if !MESHTASTIC_EXCLUDE_MQTT
+void setMqttUplinkAllSeenForTest(bool enabled);
+bool getMqttUplinkAllSeenForTest();
+#endif
 #endif
 
 /** Return 0 for success or a Routing_Error code for failure
