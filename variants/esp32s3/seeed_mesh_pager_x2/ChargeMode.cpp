@@ -149,9 +149,10 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
                 uint8_t status = 0;
                 if (readPort(0, status)) {
                     const int level = (status >> EXP_PIN_CHARGER_STAT) & 1;
-                    if (statLevel >= 0 && level != statLevel) {
-                        ++statEdges;
-                        lastEdgeMs = lastStatMs;
+                    if (level != statLevel) {
+                        if (statLevel >= 0)
+                            ++statEdges;
+                        lastEdgeMs = lastStatMs; // the first reading starts the steady time too
                     }
                     statLevel = level;
                     const bool steady = Throttle::hasElapsed(lastEdgeMs, STAT_STEADY_MS);

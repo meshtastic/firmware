@@ -386,8 +386,8 @@ bool x2IsUsbIn()
     // Reassert the input first, in case releasing the pin failed last time.
     if (!expanderInitialized || !configureInput(EXP_PIN_USB_IN) || !readsHigh())
         return false;
-    configureOutput(EXP_PIN_USB_IN, false);
-    return configureInput(EXP_PIN_USB_IN) && readsHigh();
+    const bool discharged = configureOutput(EXP_PIN_USB_IN, false);
+    return configureInput(EXP_PIN_USB_IN) && discharged && readsHigh();
 }
 
 // STAT is open-drain with a pull-up: LOW while charging, HIGH when full or without USB.
