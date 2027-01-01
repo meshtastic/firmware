@@ -20,9 +20,20 @@
 #define MESSAGE_AUTOSAVE_INTERVAL_SEC (2 * 60 * 60)
 #endif
 
+static_assert(MESSAGE_TEXT_POOL_SIZE >= MAX_MESSAGE_SIZE, "MESSAGE_TEXT_POOL_SIZE must hold at least one message");
+static_assert(MESSAGE_TEXT_POOL_SIZE <= UINT16_MAX, "MESSAGE_TEXT_POOL_SIZE must fit in uint16_t textOffset");
+
 // Global message text pool and state
 static char *g_messagePool = nullptr;
 static size_t g_poolWritePos = 0;
+static uint32_t g_nextMessageSeq = 0;
+static MessageStore *g_liveStoreInstance = nullptr;
+
+static inline uint32_t nextMessageSeq()
+{
+    uint32_t seq = ++g_nextMessageSeq;
+    return seq ? seq : ++g_nextMessageSeq;
+}
 
 // Reset pool (called on boot or clear)
 static inline void resetMessagePool()
@@ -40,27 +51,10 @@ static inline void resetMessagePool()
     memset(g_messagePool, 0, MESSAGE_TEXT_POOL_SIZE);
 }
 
-// Allocate text in pool and return offset
-// If not enough space remains, wrap around (ring buffer style)
+// Allocate text in pool and invalidate any live records whose bytes overlap the wrapped write.
 static inline uint16_t storeTextInPool(const char *src, size_t len)
 {
-    // Pool allocation can fail at boot; getTextFromPool() already maps offset 0 to "" in that case
-    if (!g_messagePool)
-        return 0;
-
-    if (len >= MAX_MESSAGE_SIZE)
-        len = MAX_MESSAGE_SIZE - 1;
-
-    // Wrap pool if out of space
-    if (g_poolWritePos + len + 1 >= MESSAGE_TEXT_POOL_SIZE) {
-        g_poolWritePos = 0;
-    }
-
-    uint16_t offset = g_poolWritePos;
-    memcpy(&g_messagePool[g_poolWritePos], src, len);
-    g_messagePool[g_poolWritePos + len] = '\0';
-    g_poolWritePos += (len + 1);
-    return offset;
+    return MessageStore::storeText(src, len);
 }
 
 // Retrieve a const pointer to message text by offset
@@ -113,17 +107,30 @@ template <typename T> static inline void pushWithLimit(std::deque<T> &queue, T &
 MessageStore::MessageStore(const std::string &label)
 {
     filename = "/Messages_" + label + ".msgs";
+    if (!g_liveStoreInstance) {
+        g_liveStoreInstance = this;
+    }
     resetMessagePool(); // initialize text pool on boot
+}
+
+MessageStore::~MessageStore()
+{
+    if (g_liveStoreInstance == this) {
+        g_liveStoreInstance = nullptr;
+    }
 }
 
 // Live message handling (RAM only)
 void MessageStore::addLiveMessage(StoredMessage &&msg)
 {
+    msg.seq = nextMessageSeq();
     pushWithLimit(liveMessages, std::move(msg));
 }
 void MessageStore::addLiveMessage(const StoredMessage &msg)
 {
-    pushWithLimit(liveMessages, msg);
+    StoredMessage copy = msg;
+    copy.seq = nextMessageSeq();
+    pushWithLimit(liveMessages, std::move(copy));
 }
 
 #if ENABLE_MESSAGE_PERSISTENCE
@@ -367,6 +374,7 @@ void MessageStore::loadFromFlash()
             StoredMessage m;
             if (!readMessageRecord(f, m))
                 break;
+            m.seq = nextMessageSeq();
             liveMessages.push_back(m);
         }
 
@@ -525,6 +533,88 @@ bool MessageStore::hasVisibleMessages() const
     return false;
 }
 
+const StoredMessage *MessageStore::findBySeq(uint32_t seq) const
+{
+    if (seq == 0)
+        return nullptr;
+
+    for (auto it = liveMessages.rbegin(); it != liveMessages.rend(); ++it) {
+        if (it->seq == seq)
+            return &(*it);
+    }
+    return nullptr;
+}
+
+const StoredMessage *MessageStore::findTrackedByRequestId(uint32_t requestId) const
+{
+    if (requestId == 0)
+        return nullptr;
+
+    const uint32_t localNode = nodeDB ? nodeDB->getNodeNum() : 0;
+    for (auto it = liveMessages.rbegin(); it != liveMessages.rend(); ++it) {
+        if (it->requestId == requestId && it->ackStatus != AckStatus::ACKED && (localNode == 0 || it->sender == localNode)) {
+            return &(*it);
+        }
+    }
+    return nullptr;
+}
+
+bool MessageStore::hasTrackedAckInterest() const
+{
+    const uint32_t localNode = nodeDB ? nodeDB->getNodeNum() : 0;
+    for (const auto &m : liveMessages) {
+        if (m.requestId != 0 && m.ackStatus != AckStatus::ACKED && (localNode == 0 || m.sender == localNode)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MessageStore::hasAwaitingAck() const
+{
+    const uint32_t localNode = nodeDB ? nodeDB->getNodeNum() : 0;
+    for (const auto &m : liveMessages) {
+        if (m.requestId != 0 && (m.ackStatus == AckStatus::NONE || m.ackStatus == AckStatus::RELAYED) &&
+            (localNode == 0 || m.sender == localNode)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MessageStore::hasUnsavedChanges() const
+{
+#if ENABLE_MESSAGE_PERSISTENCE
+    return g_messageStoreHasUnsavedChanges;
+#else
+    return false;
+#endif
+}
+
+bool MessageStore::updateAckStatusBySeq(uint32_t seq, AckStatus status)
+{
+    if (seq == 0)
+        return false;
+
+    const uint32_t localNode = nodeDB ? nodeDB->getNodeNum() : 0;
+    for (auto it = liveMessages.rbegin(); it != liveMessages.rend(); ++it) {
+        if (it->seq == seq) {
+            if (localNode != 0 && it->sender != localNode)
+                return false;
+            if (status == AckStatus::ACKED)
+                it->requestId = 0;
+            if (it->ackStatus != status) {
+                it->ackStatus = status;
+#if ENABLE_MESSAGE_PERSISTENCE
+                markMessageStoreUnsaved();
+#endif
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 // Upgrade boot-relative timestamps once RTC is valid
 // Only same-boot boot-relative messages are healed.
 // Persisted boot-relative messages from old boots stay ??? forever.
@@ -556,8 +646,44 @@ const char *MessageStore::getText(const StoredMessage &msg)
 
 uint16_t MessageStore::storeText(const char *src, size_t len)
 {
-    // Wrapper around the internal helper
-    return storeTextInPool(src, len);
+    // Pool allocation can fail at boot; getTextFromPool() already maps offset 0 to "" in that case
+    if (!g_messagePool)
+        return 0;
+
+    if (!src)
+        len = 0;
+    if (len >= MAX_MESSAGE_SIZE)
+        len = MAX_MESSAGE_SIZE - 1;
+
+    // Wrap only when the write would exceed the pool (> not >=) so MAX_MESSAGES_SAVED max-length
+    // messages fit without overwriting offset 0 before the oldest deque entry is evicted.
+    if (g_poolWritePos + len + 1 > MESSAGE_TEXT_POOL_SIZE) {
+        g_poolWritePos = 0;
+    }
+
+    const size_t start = g_poolWritePos;
+    const size_t endExclusive = start + len + 1;
+    if (g_liveStoreInstance) {
+        // Invalidate any live message whose pool bytes overlap [start, endExclusive) so wrap-around
+        // or unpushed writes can never expose replacement text through an older history record.
+        for (auto &m : g_liveStoreInstance->liveMessages) {
+            if (m.textOffset < MESSAGE_TEXT_POOL_SIZE) {
+                const size_t mStart = m.textOffset;
+                const size_t mEndExclusive = mStart + m.textLength + 1;
+                if (mStart < endExclusive && start < mEndExclusive) {
+                    m.textOffset = MESSAGE_TEXT_POOL_SIZE;
+                    m.textLength = 0;
+                }
+            }
+        }
+    }
+
+    if (len > 0) {
+        memmove(&g_messagePool[start], src, len);
+    }
+    g_messagePool[start + len] = '\0';
+    g_poolWritePos = endExclusive;
+    return static_cast<uint16_t>(start);
 }
 
 #if ENABLE_MESSAGE_PERSISTENCE

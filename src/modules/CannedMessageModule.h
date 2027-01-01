@@ -2,6 +2,7 @@
 #if HAS_SCREEN
 #include "ProtobufModule.h"
 #include "input/InputBroker.h"
+#include <string>
 
 // ============================
 //        Enums & Defines
@@ -56,6 +57,13 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
 
     void LaunchWithDestination(NodeNum, uint8_t newChannel = 0);
     void LaunchFreetextWithDestination(NodeNum, uint8_t newChannel = 0);
+    bool isSendingOrDisabled() const
+    {
+        return pendingResend || runState == CANNED_MESSAGE_RUN_STATE_SENDING_ACTIVE ||
+               runState == CANNED_MESSAGE_RUN_STATE_DISABLED;
+    }
+    bool canResendTo(NodeNum targetDest, ChannelIndex targetChannel = 0) const;
+    void resendText(NodeNum targetDest, ChannelIndex targetChannel, const char *message, uint32_t sourceSeq = 0);
 
     // === Emote Picker navigation ===
     int emotePickerIndex = 0; // Tracks currently selected emote in the picker
@@ -96,7 +104,7 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
             lastRxRssi = p->rx_rssi;
         if (p->rx_snr > 0)
             lastRxSnr = p->rx_snr;
-        return (p->decoded.portnum == meshtastic_PortNum_ROUTING_APP) ? waitingForAck : false;
+        return (p->decoded.portnum == meshtastic_PortNum_ROUTING_APP) ? hasTrackedAckInterest() : false;
     }
 
   protected:
@@ -104,7 +112,7 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     virtual int32_t runOnce() override;
 
     // === Transmission ===
-    void sendText(NodeNum dest, ChannelIndex channel, const char *message, bool wantReplies);
+    bool sendText(NodeNum dest, ChannelIndex channel, const char *message, bool wantReplies);
     void drawHeader(OLEDDisplay *display, int16_t x, int16_t y, char *buffer);
     int splitConfiguredMessages();
     int getNextIndex();
@@ -166,6 +174,7 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     float lastRxSnr = 0;        // SNR from last received ACK (used for diagnostics/UI)
     int32_t lastRxRssi = 0;     // RSSI from last received ACK (used for diagnostics/UI)
     uint32_t lastRequestId = 0; // tracks the request_id of our last sent packet
+    bool hasTrackedAckInterest() const;
 
     // === State Tracking ===
     cannedMessageModuleRunState runState = CANNED_MESSAGE_RUN_STATE_INACTIVE;
@@ -202,6 +211,13 @@ class CannedMessageModule : public SinglePortModule, public Observable<const UIF
     // Set when a menu requested on-screen-keyboard compose; serviced by runOnce().
     bool pendingOskLaunch = false;
     bool pendingDmRefusal = false;
+    bool pendingResend = false;
+    bool resendCompletionPending = false;
+    bool destPickerFromFreetext = false;
+    NodeNum pendingResendDest = NODENUM_BROADCAST;
+    ChannelIndex pendingResendChannel = 0;
+    uint32_t pendingResendSourceSeq = 0;
+    std::string pendingResendText;
 
 #if defined(USE_VIRTUAL_KEYBOARD)
     Letter keyboard[2][4][10] = {{{{"Q", 20, 0, 0, 0, 0},

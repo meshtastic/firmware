@@ -98,6 +98,108 @@ BannerOverlayOptions createStaticBannerOptions(const char *message, const MenuOp
     return bannerOptions;
 }
 
+struct ResendCandidate {
+    NodeNum dest = NODENUM_BROADCAST;
+    ChannelIndex channel = 0;
+    uint32_t seq = 0;
+    const char *text = nullptr;
+};
+
+struct OpenedResendContext {
+    bool valid = false;
+    graphics::MessageRenderer::ThreadMode mode = graphics::MessageRenderer::ThreadMode::ALL;
+    int threadChannel = -1;
+    uint32_t threadPeer = 0;
+    uint32_t candidateSeq = 0;
+};
+
+static OpenedResendContext openedResendContext;
+
+bool findLatestFailedOutgoingForActiveThread(ResendCandidate *out = nullptr)
+{
+    if (out) {
+        *out = ResendCandidate{};
+    }
+    if (!nodeDB || !cannedMessageModule || cannedMessageModule->isSendingOrDisabled()) {
+        return false;
+    }
+
+    const auto &messages = messageStore.getMessages();
+    if (messages.empty()) {
+        return false;
+    }
+
+    const auto mode = graphics::MessageRenderer::getThreadMode();
+    const int threadChannel = graphics::MessageRenderer::getThreadChannel();
+    const uint32_t peer = graphics::MessageRenderer::getThreadPeer();
+    const uint32_t localNode = nodeDB->getNodeNum();
+
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        const StoredMessage &m = *it;
+        if (!messageStore.isMessageVisible(m)) {
+            continue;
+        }
+
+        if (mode == graphics::MessageRenderer::ThreadMode::CHANNEL) {
+            if (m.type != MessageType::BROADCAST || static_cast<int>(m.channelIndex) != threadChannel) {
+                continue;
+            }
+        } else if (mode == graphics::MessageRenderer::ThreadMode::DIRECT) {
+            if (m.type != MessageType::DM_TO_US) {
+                continue;
+            }
+            const uint32_t other = (m.sender == localNode) ? m.dest : m.sender;
+            if (other != peer) {
+                continue;
+            }
+        }
+
+        // Only inspect the most recent outgoing message in the active thread so newer sends retire older failures.
+        if (m.sender != localNode) {
+            continue;
+        }
+
+        if (m.ackStatus != AckStatus::NACKED && m.ackStatus != AckStatus::TIMEOUT) {
+            return false;
+        }
+
+        NodeNum dest = NODENUM_BROADCAST;
+        ChannelIndex ch = 0;
+        if (m.type == MessageType::BROADCAST) {
+            if (m.channelIndex >= MAX_NUM_CHANNELS) {
+                return false;
+            }
+            dest = NODENUM_BROADCAST;
+            ch = m.channelIndex;
+        } else {
+            if (m.dest == 0 || isBroadcast(m.dest) || m.dest == localNode) {
+                return false;
+            }
+            dest = m.dest;
+            ch = m.channelIndex;
+        }
+
+        if (!cannedMessageModule->canResendTo(dest, ch)) {
+            return false;
+        }
+
+        const char *msgText = MessageStore::getText(m);
+        if (!msgText || msgText[0] == '\0') {
+            return false;
+        }
+
+        if (out) {
+            out->dest = dest;
+            out->channel = ch;
+            out->seq = m.seq;
+            out->text = msgText;
+        }
+        return true;
+    }
+
+    return false;
+}
+
 const StoredMessage *getNewestMessageForActiveThread()
 {
     const auto &messages = messageStore.getMessages();
@@ -875,7 +977,7 @@ void menuHandler::clockMenu()
 }
 void menuHandler::messageResponseMenu()
 {
-    enum optionsNumbers { Back = 0, ViewMode, DeleteMenu, ReplyMenu, MuteChannel, Aloud, enumEnd };
+    enum optionsNumbers { Back = 0, ViewMode, DeleteMenu, ReplyMenu, ResendFailed, MuteChannel, Aloud, enumEnd };
 
     static const char *optionsArray[enumEnd];
     static int optionsEnumArray[enumEnd];
@@ -883,6 +985,7 @@ void menuHandler::messageResponseMenu()
 
     auto mode = graphics::MessageRenderer::getThreadMode();
     int threadChannel = graphics::MessageRenderer::getThreadChannel();
+    uint32_t threadPeer = graphics::MessageRenderer::getThreadPeer();
 
     optionsArray[options] = "Back";
     optionsEnumArray[options++] = Back;
@@ -890,6 +993,23 @@ void menuHandler::messageResponseMenu()
     // New Reply submenu (replaces Preset and Freetext directly in this menu)
     optionsArray[options] = "Reply";
     optionsEnumArray[options++] = ReplyMenu;
+
+    openedResendContext = OpenedResendContext{};
+    ResendCandidate initialCandidate;
+    if (findLatestFailedOutgoingForActiveThread(&initialCandidate)) {
+        openedResendContext.valid = true;
+        openedResendContext.mode = mode;
+        openedResendContext.threadChannel = threadChannel;
+        openedResendContext.threadPeer = threadPeer;
+        openedResendContext.candidateSeq = initialCandidate.seq;
+#if defined(OLED_TINY)
+        optionsArray[options] = "Resend";
+#else
+        const bool narrowDisplay = screen && screen->getDisplayDevice() && screen->getDisplayDevice()->getWidth() < 96;
+        optionsArray[options] = narrowDisplay ? "Resend" : "Resend Failed";
+#endif
+        optionsEnumArray[options++] = ResendFailed;
+    }
 
     optionsArray[options] = "View Chats";
     optionsEnumArray[options++] = ViewMode;
@@ -937,6 +1057,15 @@ void menuHandler::messageResponseMenu()
         } else if (selected == ReplyMenu) {
             menuHandler::menuQueue = menuHandler::ReplyMenu;
             screen->runNow();
+
+        } else if (selected == ResendFailed) {
+            const OpenedResendContext expected = openedResendContext;
+            openedResendContext = OpenedResendContext{};
+            ResendCandidate target;
+            if (expected.valid && mode == expected.mode && ch == expected.threadChannel && peer == expected.threadPeer &&
+                findLatestFailedOutgoingForActiveThread(&target) && target.seq == expected.candidateSeq && cannedMessageModule) {
+                cannedMessageModule->resendText(target.dest, target.channel, target.text, target.seq);
+            }
 
         } else if (selected == MuteChannel) {
             const uint8_t chIndex = (ch != 0) ? (uint8_t)ch : channels.getPrimaryIndex();

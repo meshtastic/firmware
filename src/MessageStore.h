@@ -74,12 +74,14 @@ struct StoredMessage {
     uint16_t textOffset; // Offset into global text pool (valid only after loadFromFlash())
     uint16_t textLength; // Length of text in bytes
 
-    bool xeddsaSigned; // true if packet carried a verified XEdDSA signature
+    bool xeddsaSigned;  // true if packet carried a verified XEdDSA signature
+    uint32_t seq;       // Monotonic RAM-only record ID (not persisted to flash)
+    uint32_t requestId; // Originating MeshPacket ID for RAM-only ACK/NACK tracking (not persisted)
 
     // Default constructor initializes all fields safely
     StoredMessage()
         : timestamp(0), sender(0), channelIndex(0), dest(0xffffffff), type(MessageType::BROADCAST), isBootRelative(false),
-          ackStatus(AckStatus::NONE), textOffset(0), textLength(0), xeddsaSigned(false)
+          ackStatus(AckStatus::NONE), textOffset(0), textLength(0), xeddsaSigned(false), seq(0), requestId(0)
     {
     }
 };
@@ -88,6 +90,7 @@ class MessageStore
 {
   public:
     explicit MessageStore(const std::string &label);
+    ~MessageStore();
 
     // Live RAM methods (always current, used by UI and runtime)
     void addLiveMessage(StoredMessage &&msg);
@@ -119,6 +122,16 @@ class MessageStore
     std::deque<StoredMessage> getDirectMessages() const;                 // Only direct messages
     bool shouldStorePacket(const meshtastic_MeshPacket &mp) const;
     bool isMessageVisible(const StoredMessage &msg) const;
+
+    // Lookup and RAM-only ACK tracking helpers keyed by seq / originating MeshPacket requestId.
+    const StoredMessage *findBySeq(uint32_t seq) const;
+    const StoredMessage *findTrackedByRequestId(uint32_t requestId) const;
+    bool hasTrackedAckInterest() const;
+    bool hasAwaitingAck() const;
+
+    // Update delivery status on the exact live message matching seq (no-op if evicted).
+    bool updateAckStatusBySeq(uint32_t seq, AckStatus status);
+    bool hasUnsavedChanges() const;
 
     // Upgrade boot-relative timestamps once RTC is valid
     void upgradeBootRelativeTimestamps();
