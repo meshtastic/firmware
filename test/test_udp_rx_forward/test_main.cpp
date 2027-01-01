@@ -61,6 +61,7 @@ static constexpr PacketId UDP_ZERO_HOP_ID = 0x2F000008;
 static constexpr PacketId UDP_OPAQUE_ID = 0x2F000009;
 static constexpr PacketId OPAQUE_RETRY_ID = 0x2F00000A;
 static constexpr PacketId OPAQUE_ZERO_THEN_RELAY_ID = 0x2F00000B;
+static constexpr PacketId OPAQUE_ZERO_THEN_ONE_HOP_ID = 0x2F00000C;
 
 void setUp(void)
 {
@@ -214,7 +215,7 @@ void test_opaque_udp_failed_send_retries_after_reconnect(void)
     TEST_ASSERT_EQUAL_UINT32(1, udpRouter->udpSent.size());
 }
 
-void test_opaque_zero_hop_then_relayed_copy_emits_udp_once_but_relays_lora(void)
+void test_opaque_zero_hop_then_relayed_copy_upgrades_udp_once(void)
 {
     const RelayIdentity alice = makeIdentity(ADMIN_NODE);
     const RelayIdentity bob = makeIdentity(TARGET_NODE);
@@ -228,6 +229,7 @@ void test_opaque_zero_hop_then_relayed_copy_emits_udp_once_but_relays_lora(void)
 
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
     TEST_ASSERT_EQUAL_UINT32(1, udpRouter->udpSent.size());
+    TEST_ASSERT_EQUAL_UINT8(0, udpRouter->udpSent[0].hop_limit);
 
     meshtastic_MeshPacket pRelay =
         makePkiUnicastBetween(alice, bob, meshtastic_PortNum_TEXT_MESSAGE_APP, OPAQUE_ZERO_THEN_RELAY_ID);
@@ -237,8 +239,40 @@ void test_opaque_zero_hop_then_relayed_copy_emits_udp_once_but_relays_lora(void)
     runPipelineIngress(pRelay);
 
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRadio->sendCalls);
+    TEST_ASSERT_EQUAL_UINT32(2, udpRouter->udpSent.size());
+    TEST_ASSERT_EQUAL_UINT32(OPAQUE_ZERO_THEN_RELAY_ID, udpRouter->udpSent[1].id);
+    TEST_ASSERT_EQUAL_UINT8(1, udpRouter->udpSent[1].hop_limit);
+
+    // Further originator retries are suppressed once a relayable copy has been sent to UDP.
+    runPipelineIngress(pRelay);
+    TEST_ASSERT_EQUAL_UINT32(2, udpRouter->udpSent.size());
+}
+
+void test_opaque_zero_hop_then_one_hop_relay_does_not_reemit_zero_hop_udp(void)
+{
+    const RelayIdentity alice = makeIdentity(ADMIN_NODE);
+    const RelayIdentity bob = makeIdentity(TARGET_NODE);
+
+    meshtastic_MeshPacket pZero =
+        makePkiUnicastBetween(alice, bob, meshtastic_PortNum_TEXT_MESSAGE_APP, OPAQUE_ZERO_THEN_ONE_HOP_ID);
+    pZero.hop_limit = 0;
+    pZero.hop_start = 2;
+    pZero.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    runPipelineIngress(pZero);
+
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
     TEST_ASSERT_EQUAL_UINT32(1, udpRouter->udpSent.size());
-    TEST_ASSERT_EQUAL_UINT32(OPAQUE_ZERO_THEN_RELAY_ID, udpRouter->udpSent[0].id);
+
+    // Decremented to hop_limit=0 before Router::send(), so it still cannot be relayed by UDP peers.
+    meshtastic_MeshPacket pOne =
+        makePkiUnicastBetween(alice, bob, meshtastic_PortNum_TEXT_MESSAGE_APP, OPAQUE_ZERO_THEN_ONE_HOP_ID);
+    pOne.hop_limit = 1;
+    pOne.hop_start = 2;
+    pOne.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    runPipelineIngress(pOne);
+
+    TEST_ASSERT_EQUAL_UINT32(1, pipelineRadio->sendCalls);
+    TEST_ASSERT_EQUAL_UINT32(1, udpRouter->udpSent.size());
 }
 
 void test_udp_sourced_zero_hop_and_opaque_not_forwarded_by_rx_tap(void)
@@ -278,7 +312,8 @@ void setup()
     RUN_TEST(test_opaque_lora_duplicate_forwarded_to_udp_only_once);
     RUN_TEST(test_lora_packet_to_us_with_ack_still_forwards_original_to_udp);
     RUN_TEST(test_opaque_udp_failed_send_retries_after_reconnect);
-    RUN_TEST(test_opaque_zero_hop_then_relayed_copy_emits_udp_once_but_relays_lora);
+    RUN_TEST(test_opaque_zero_hop_then_relayed_copy_upgrades_udp_once);
+    RUN_TEST(test_opaque_zero_hop_then_one_hop_relay_does_not_reemit_zero_hop_udp);
     RUN_TEST(test_udp_sourced_zero_hop_and_opaque_not_forwarded_by_rx_tap);
     const int result = UNITY_END();
     pipelineHarnessDestroy();

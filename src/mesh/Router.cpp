@@ -306,9 +306,11 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
     return true;
 }
 
-Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy, bool suppressUdp)
+Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy,
+                                               UdpForwardPolicy udpPolicy)
     : scopedRouter(r), previous(r.receivedFrame), previousUdpEmitted(r.receivedFrameEmittedToUdp),
-      previousUdpSuppressed(r.receivedFrameUdpSuppressed)
+      previousUdpHadHops(r.receivedFrameEmittedUdpHadHops), previousUdpSuppressed(r.receivedFrameUdpSuppressed),
+      previousUdpPolicy(r.receivedFrameUdpPolicy)
 {
     if (frame && frame->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
         frame = nullptr; // Arrived decoded (phone, MQTT downlink): there is no ciphertext to forward
@@ -318,14 +320,18 @@ Router::ReceivedFrameScope::ReceivedFrameScope(Router &r, const meshtastic_MeshP
     }
     scopedRouter.receivedFrame = frame;
     scopedRouter.receivedFrameEmittedToUdp = false;
-    scopedRouter.receivedFrameUdpSuppressed = suppressUdp;
+    scopedRouter.receivedFrameEmittedUdpHadHops = false;
+    scopedRouter.receivedFrameUdpSuppressed = false;
+    scopedRouter.receivedFrameUdpPolicy = udpPolicy;
 }
 
 Router::ReceivedFrameScope::~ReceivedFrameScope()
 {
     scopedRouter.receivedFrame = previous;
     scopedRouter.receivedFrameEmittedToUdp = previousUdpEmitted;
+    scopedRouter.receivedFrameEmittedUdpHadHops = previousUdpHadHops;
     scopedRouter.receivedFrameUdpSuppressed = previousUdpSuppressed;
+    scopedRouter.receivedFrameUdpPolicy = previousUdpPolicy;
     packetPool.release(owned); // release() handles nullptr
 }
 
@@ -710,8 +716,15 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     }
 
     const bool matchesReceivedFrame = receivedFrame && p->from == receivedFrame->from && p->id == receivedFrame->id;
-    if (!(matchesReceivedFrame && receivedFrameUdpSuppressed) && sendToUdp(p) && matchesReceivedFrame)
+    const bool suppressUdp =
+        matchesReceivedFrame && (receivedFrameUdpPolicy == UdpForwardPolicy::SUPPRESS_ALL ||
+                                 (receivedFrameUdpPolicy == UdpForwardPolicy::ALLOW_RELAYABLE_ONLY && p->hop_limit == 0));
+    if (suppressUdp) {
+        receivedFrameUdpSuppressed = true;
+    } else if (sendToUdp(p) && matchesReceivedFrame) {
         receivedFrameEmittedToUdp = true;
+        receivedFrameEmittedUdpHadHops = p->hop_limit > 0;
+    }
 
     // Only already-encrypted frames (relayed, phone-sourced) reach here oversized; perhapsEncode()
     // bounds everything it encodes. No NAK: p->channel is a wire hash by now, not an index.
@@ -1901,22 +1914,28 @@ bool Router::sendToUdp(const meshtastic_MeshPacket *p)
 }
 
 #if HAS_UDP_MULTICAST
-bool Router::wasOpaqueUdpForwarded(NodeNum from, PacketId id) const
+Router::UdpForwardPolicy Router::opaqueUdpForwardPolicy(NodeNum from, PacketId id) const
 {
     if (id == 0)
-        return false;
+        return UdpForwardPolicy::ALLOW_ALL;
     for (const auto &seen : opaqueUdpSeen) {
         if (seen.from == from && seen.id == id)
-            return true;
+            return seen.hadHops ? UdpForwardPolicy::SUPPRESS_ALL : UdpForwardPolicy::ALLOW_RELAYABLE_ONLY;
     }
-    return false;
+    return UdpForwardPolicy::ALLOW_ALL;
 }
 
-void Router::noteOpaqueUdpForwarded(NodeNum from, PacketId id)
+void Router::noteOpaqueUdpForwarded(NodeNum from, PacketId id, bool hadHops)
 {
-    if (id == 0 || wasOpaqueUdpForwarded(from, id))
+    if (id == 0)
         return;
-    opaqueUdpSeen[opaqueUdpNext] = {from, id};
+    for (auto &seen : opaqueUdpSeen) {
+        if (seen.from == from && seen.id == id) {
+            seen.hadHops = seen.hadHops || hadHops;
+            return;
+        }
+    }
+    opaqueUdpSeen[opaqueUdpNext] = {from, id, hadHops};
     opaqueUdpNext = (opaqueUdpNext + 1) % opaqueUdpCapacity;
 }
 
@@ -1926,10 +1945,11 @@ void Router::perhapsForwardOpaqueToUdp(const meshtastic_MeshPacket *p)
         p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag)
         return;
 
-    if (wasOpaqueUdpForwarded(p->from, p->id))
+    const UdpForwardPolicy policy = opaqueUdpForwardPolicy(p->from, p->id);
+    if (policy == UdpForwardPolicy::SUPPRESS_ALL || (policy == UdpForwardPolicy::ALLOW_RELAYABLE_ONLY && p->hop_limit == 0))
         return;
     if (sendToUdp(p))
-        noteOpaqueUdpForwarded(p->from, p->id);
+        noteOpaqueUdpForwarded(p->from, p->id, p->hop_limit > 0);
 }
 #endif
 
@@ -2055,24 +2075,31 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         if (isFromUs(p))
             perhapsGenerateImplicitAckForOwnOverheard(p);
 #if HAS_UDP_MULTICAST
-        const bool alreadyForwardedToUdp = wasOpaqueUdpForwarded(p->from, p->id);
+        const UdpForwardPolicy udpPolicy = opaqueUdpForwardPolicy(p->from, p->id);
 #else
-        constexpr bool alreadyForwardedToUdp = false;
+        constexpr UdpForwardPolicy udpPolicy = UdpForwardPolicy::ALLOW_ALL;
 #endif
         bool relayedToUdp = false;
+        bool relayedUdpHadHops = false;
+        bool udpSuppressed = false;
         {
-            ReceivedFrameScope frame(*this, p, false, alreadyForwardedToUdp);
+            ReceivedFrameScope frame(*this, p, false, udpPolicy);
             relayOpaquePacket(p);
             relayedToUdp = frame.wasEmittedToUdp();
+            relayedUdpHadHops = frame.emittedUdpHadHops();
+            udpSuppressed = frame.wasUdpSuppressed();
         }
 #if HAS_UDP_MULTICAST
         if (relayedToUdp) {
-            noteOpaqueUdpForwarded(p->from, p->id);
-        } else if (!alreadyForwardedToUdp) {
+            noteOpaqueUdpForwarded(p->from, p->id, relayedUdpHadHops);
+        } else if (!udpSuppressed && (udpPolicy == UdpForwardPolicy::ALLOW_ALL ||
+                                      (udpPolicy == UdpForwardPolicy::ALLOW_RELAYABLE_ONLY && p->hop_limit > 0))) {
             perhapsForwardOpaqueToUdp(p);
         }
 #else
         (void)relayedToUdp;
+        (void)relayedUdpHadHops;
+        (void)udpSuppressed;
 #endif
         if (authVerdict == RoutingAuthVerdict::OPAQUE_RELAY_ONLY)
             perhapsUplinkOpaquePki(p);

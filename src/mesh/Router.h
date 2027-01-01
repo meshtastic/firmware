@@ -213,6 +213,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     bool shouldDecrementHopLimit(const meshtastic_MeshPacket *p);
 
+    enum class UdpForwardPolicy : uint8_t { ALLOW_ALL, ALLOW_RELAYABLE_ONLY, SUPPRESS_ALL };
+
     /**
      * Makes a packet as it arrived over the air (still encrypted) the frame a relay forwards from, for this
      * object's lifetime. Pass copy when the caller is about to decode that packet in place.
@@ -220,18 +222,23 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     class ReceivedFrameScope
     {
       public:
-        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false, bool suppressUdp = false);
+        ReceivedFrameScope(Router &r, const meshtastic_MeshPacket *frame, bool copy = false,
+                           UdpForwardPolicy udpPolicy = UdpForwardPolicy::ALLOW_ALL);
         ~ReceivedFrameScope();
         ReceivedFrameScope(const ReceivedFrameScope &) = delete;
         ReceivedFrameScope &operator=(const ReceivedFrameScope &) = delete;
 
         bool wasEmittedToUdp() const { return scopedRouter.receivedFrameEmittedToUdp; }
+        bool emittedUdpHadHops() const { return scopedRouter.receivedFrameEmittedUdpHadHops; }
+        bool wasUdpSuppressed() const { return scopedRouter.receivedFrameUdpSuppressed; }
 
       private:
         Router &scopedRouter;
         const meshtastic_MeshPacket *previous;
         bool previousUdpEmitted;
+        bool previousUdpHadHops;
         bool previousUdpSuppressed;
+        UdpForwardPolicy previousUdpPolicy;
         meshtastic_MeshPacket *owned = nullptr;
     };
 
@@ -252,8 +259,12 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     const meshtastic_MeshPacket *receivedFrame = nullptr;
     /// Set by Router::send() when the active receivedFrame was already emitted via sendToUdp().
     bool receivedFrameEmittedToUdp = false;
-    /// Set by ReceivedFrameScope when an opaque copy was already forwarded to UDP and RF relay must skip UDP.
+    /// True when the emitted copy of receivedFrame still had hop_limit > 0 (relayable by UDP peers).
+    bool receivedFrameEmittedUdpHadHops = false;
+    /// Set by Router::send() when the active receivedFrame was suppressed by receivedFrameUdpPolicy.
     bool receivedFrameUdpSuppressed = false;
+    /// Dedup policy applied by Router::send() for the active receivedFrame.
+    UdpForwardPolicy receivedFrameUdpPolicy = UdpForwardPolicy::ALLOW_ALL;
 
     /**
      * Every (non duplicate) packet this node receives will be passed through this method.  This allows subclasses to
@@ -311,19 +322,24 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     uint8_t opaqueUplinkNext = 0;
 
 #if HAS_UDP_MULTICAST
-    /// Returns true when an opaque LoRa (from, id) is already in the UDP dedup ring.
-    bool wasOpaqueUdpForwarded(NodeNum from, PacketId id) const;
+    struct OpaqueUdpSeen {
+        NodeNum from;
+        PacketId id;
+        bool hadHops;
+    };
 
-    /// Record an opaque LoRa (from, id) already emitted to UDP via Router::send() so a later
-    /// duplicate copy that skips LoRa relay does not re-emit onto UDP.
-    void noteOpaqueUdpForwarded(NodeNum from, PacketId id);
+    /// Return the UDP egress policy for an opaque LoRa (from, id), allowing one upgrade from a 0-hop emit.
+    UdpForwardPolicy opaqueUdpForwardPolicy(NodeNum from, PacketId id) const;
+
+    /// Record an opaque LoRa (from, id) emitted to UDP and whether it still had hops remaining.
+    void noteOpaqueUdpForwarded(NodeNum from, PacketId id, bool hadHops);
 
     /// Forward an un-relayed opaque LoRa packet (e.g., hop_limit == 0, CLIENT_MUTE, or
-    /// next_hop mismatch) to UDP once per unique (from, id).
+    /// next_hop mismatch) to UDP according to opaqueUdpForwardPolicy().
     void perhapsForwardOpaqueToUdp(const meshtastic_MeshPacket *p);
 
     static constexpr uint8_t opaqueUdpCapacity = 16;
-    OpaqueUplink opaqueUdpSeen[opaqueUdpCapacity] = {};
+    OpaqueUdpSeen opaqueUdpSeen[opaqueUdpCapacity] = {};
     uint8_t opaqueUdpNext = 0;
 #endif
 
@@ -398,6 +414,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
         for (auto &slot : opaqueUdpSeen) {
             slot.from = 0;
             slot.id = 0;
+            slot.hadHops = false;
         }
         opaqueUdpNext = 0;
     }
