@@ -730,11 +730,11 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         cfg.spreadingFactor = sf;
         cfg.codingRate = cr;
         cfg.syncWord = syncWord;
-        // check_skip_packages hides ConfigLoRa_t from cppcheck, which then takes these two for addresses. As
-        // RadioInterface.cpp does for loraConfig.tx_power.
-        // cppcheck-suppress assignmentAddressToInteger
+        // check_skip_packages hides ConfigLoRa_t from cppcheck, which then takes these two for addresses. The id is
+        // capitalised: the lowercase spelling in RadioInterface.cpp matches nothing.
+        // cppcheck-suppress AssignmentAddressToInteger
         cfg.power = power;
-        // cppcheck-suppress assignmentAddressToInteger
+        // cppcheck-suppress AssignmentAddressToInteger
         cfg.preambleLength = preambleLength;
         return cfg;
     }
