@@ -29,9 +29,10 @@ static constexpr uint32_t INIT_TEST_RESET_PIN = 8;
 // findChip() gives up after this many version reads, so refusing this many loses exactly one begin().
 static constexpr int VERSION_READS_PER_BEGIN = 10;
 
-// recoverChipStateLoss() is private in the interfaces but protected, and virtual, in their base.
+// recoverChipStateLoss() is private in the interfaces but protected, and virtual, in their base. So is the driver.
 struct RecoveryAccess : RadioLibInterface {
     static bool recover(RadioLibInterface &iface) { return (iface.*(&RecoveryAccess::recoverChipStateLoss))(); }
+    static PhysicalLayer &driver(RadioLibInterface &iface) { return *(iface.*(&RecoveryAccess::iface)); }
 };
 
 // tearDown() calls this, so a failed assertion cannot leave its board config to the next test.
@@ -258,6 +259,37 @@ static void test_lr20x0_recovery_falls_back_when_the_version_read_fails()
     TEST_ASSERT_NULL(hal.lastSinceReset(op16(RADIOLIB_LR2021_CMD_SET_TCXO_MODE)));
 }
 
+// readData() on an interface of its own, after init(): reading the IRQ flags leaves the driver on two-byte statuses, which
+// lr20x0Interface()'s replies are not. The flags come with a six-byte status read that has no opcode.
+static int16_t lr2021ReadFrame(RecordingHal &hal, uint32_t irq)
+{
+    auto &iface = newInterface<LR2021Interface>(hal);
+    TEST_ASSERT_TRUE(iface.init());
+    hal.transactions.clear();
+    hal.reply({0, 0, 0, 0, 0, 0}, 0x04,
+              {0x04, 0x04, (uint8_t)(irq >> 24), (uint8_t)(irq >> 16), (uint8_t)(irq >> 8), (uint8_t)irq});
+    uint8_t data[4] = {};
+    return RecoveryAccess::driver(iface).readData(data, sizeof(data));
+}
+
+// RadioLib from 8.0.0 leaves the FIFO clear out of readData(). The FIFO appends, so the next frame would be read from the
+// remains of this one.
+static void test_lr20x0_readData_empties_the_rx_fifo()
+{
+    RecordingHal &hal = lr2021InitHal();
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE,
+                            lr2021ReadFrame(hal, RADIOLIB_LR2021_IRQ_RX_DONE | RADIOLIB_LR2021_IRQ_LORA_HEADER_VALID));
+    TEST_ASSERT_EQUAL_UINT32(1, hal.count(op16(RADIOLIB_LR2021_CMD_READ_RX_FIFO)));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(op16(RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO)), "frame read, RX FIFO not emptied");
+}
+
+// RadioLib from 8.0.0 has this check commented out (jgromes/RadioLib@24f23855), and takes such a frame for a good one.
+static void test_lr20x0_readData_refuses_a_frame_without_a_valid_header()
+{
+    RecordingHal &hal = lr2021InitHal();
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_LORA_HEADER_DAMAGED, lr2021ReadFrame(hal, RADIOLIB_LR2021_IRQ_RX_DONE));
+}
+
 static void runRadioInitTests()
 {
     RUN_TEST(test_lr11x0_init_leaves_the_rf_switch_programmed);
@@ -268,4 +300,6 @@ static void runRadioInitTests()
     RUN_TEST(test_lr20x0_recovery_leaves_the_rf_switch_programmed);
     RUN_TEST(test_lr20x0_tcxo_optional_falls_back_when_the_version_read_fails);
     RUN_TEST(test_lr20x0_recovery_falls_back_when_the_version_read_fails);
+    RUN_TEST(test_lr20x0_readData_empties_the_rx_fifo);
+    RUN_TEST(test_lr20x0_readData_refuses_a_frame_without_a_valid_header);
 }
