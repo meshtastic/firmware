@@ -1926,6 +1926,10 @@ void RadioLibInterface::periodicRadioMaintenance()
         const uint32_t now = millis();
         lastAgcResetMs = now ? now : 1;
     }
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (rxOffline && radioIndex != 0)
+        loseSetup(); // it died in the reset, and its path must not count as heard until the next tick
+#endif
 }
 
 bool RadioLibInterface::maybeRecoverChipStateLoss()

@@ -93,6 +93,7 @@ class ModelChip : public LockingArduinoHal
     int unscannedTransmissions = 0;                    // sent while the scan before it was still running
     int transmissions = 0, blindTransmissions = 0;     // blind: without a frequency, modulation or sync word set
     std::map<uint32_t, std::vector<uint8_t>> settings; // those three, as last accepted
+    std::map<uint32_t, std::vector<uint8_t>> settingsAfterStart;
     void (*handler)() = nullptr;
 
     uint8_t stage = 0;
@@ -586,7 +587,8 @@ static std::string checkLife(LifeRun &run, bool wide, unsigned stage, const Mode
         return "a dead radio 1 was not given up";
     if (!faultIsForGood(run.chip1.fault) && givenUp && stage > 1)
         return "radio 1 stumbled once and was given up";
-    if (!givenUp && healthy && run.chip1.settings != healthy->settings)
+    // The drivers turn long interleaving on with the first settings change, not at the start, so either is right
+    if (!givenUp && healthy && run.chip1.settings != healthy->settings && run.chip1.settings != healthy->settingsAfterStart)
         return "radio 1 is on the wrong settings";
     // A chip can still reset between the last check and the command to send
     const bool sending = stage == 4 || stage == 5; // "send" and "visit", counted from 1
@@ -651,6 +653,8 @@ template <class Driver> struct Lifecycle {
         for (size_t s = 0; s < STAGE_COUNT; s++) {
             run->chip1.stage = (uint8_t)s;
             kStages[s].run(*run);
+            if (s == 0)
+                run->chip1.settingsAfterStart = run->chip1.settings;
             if (stopEarly && at && run->chip1.transactionCount >= at)
                 break; // so that a later settings change can't put right what the fault left wrong
         }

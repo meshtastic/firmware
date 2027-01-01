@@ -746,6 +746,7 @@ class AirRadio : public RadioLibInterface
     bool inFlight() const { return sendingPacket != nullptr; }
     uint32_t patienceMs() { return 4 * maxRxFrameMsec(); } // what a peer waits for us, by the driver's own frame time
     bool idlesPeer() const { return mustIdlePeer(); }
+    bool waitsForReinit() const { return setupLost; }
     void noteGoodFrame() { lastRxGoodMs++; }
     void raiseRxDone()
     {
@@ -1181,7 +1182,8 @@ void test_airShare_sharedPaTakesTurnsOnAnyBand(void)
  * Two radios, random events in random order, and three rules that must hold after every one of them:
  * - neither radio is on the air beside the other, or listens beside the other's transmitter, on one band;
  * - a radio that is off, or has no path, neither listens nor sends;
- * - once the events stop and every packet has ended, each radio that is on and has a path is listening.
+ * - once the events stop and every packet has ended, each radio that is on and has a path is listening. Only a radio 1 that
+ *   waits for its re-init gets the upkeep for that: one that is deaf for any other reason must not need it.
  *
  * The faults it guards against need two things in an order nobody thought of: a retune into the other's band in the middle
  * of its packet, a settings change that cuts a packet short, a radio given up while the other waits for it.
@@ -1213,6 +1215,7 @@ class RandomAir
   private:
     uint64_t seed;
     Air air;
+    const bool neverEnds = seed % 4 == 0; // radio 1's packets, so that it is given up
     bool paused[2] = {};
     PacketId nextId = 1;
     std::vector<std::string> events;
@@ -1263,7 +1266,7 @@ class RandomAir
             break;
         case 5:
         case 6:
-            if (radio.inFlight()) {
+            if (radio.inFlight() && !(neverEnds && &radio == &air.b)) {
                 note(radio, "ends its packet");
                 radio.raiseTxDone();
             }
@@ -1340,6 +1343,8 @@ class RandomAir
                 radio->runThread();
                 if (radio->inFlight())
                     radio->raiseTxDone();
+                if (i % 10 == 9 && radio->waitsForReinit())
+                    radio->periodicRadioMaintenance();
             }
     }
 };
@@ -1359,7 +1364,7 @@ void test_airShare_rulesHoldInAnyOrderOfEvents(void)
     for (int i = 1; i <= ORDERS && wrong.empty(); i++) {
         Time::setTestMillis(100000);
         RandomAir order((uint64_t)i);
-        wrong = order.run(200);
+        wrong = order.run(400);
         launches += order.launches();
         lasted += order.radio1Lasted();
     }
