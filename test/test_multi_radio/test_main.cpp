@@ -13,6 +13,7 @@
 // - Radio 1 failing, or having nothing to do, and taking radio 0 down with it or still feeding in frames.
 // - Two radios on one band transmitting into each other's receiver, or one of them staying deaf afterwards.
 // - A radio on another band needlessly idled, which halves what radio 1 was bought for.
+// - Any of the last three through an order of events no single test sets up: see RandomAir, which prints its seed.
 
 #include "MeshTypes.h"
 #include "TestUtil.h"
@@ -30,8 +31,10 @@
 #include "RadioPlacement.h"
 #include "UptimeClock.h"
 #include "airtime.h"
+#include "support/DeterministicRng.h"
 #include "support/MockMeshService.h"
 #include <cstring>
+#include <string>
 #include <vector>
 
 static MockMeshService *mockService;
@@ -750,6 +753,17 @@ class AirRadio : public RadioLibInterface
         run();
     }
     void giveUp() { RadioInterface::disable(); } // the thread base class has a disable() too
+    void raiseTxDone()
+    {
+        notify(ISR_TX, true);
+        run();
+    }
+    void standBy() // what every driver does before it starts to receive, scan or sleep
+    {
+        isReceiving = false;
+        completeSending();
+        RadioLibInterface::setStandby();
+    }
     bool resetAGC() override
     {
         agcResets++;
@@ -762,7 +776,7 @@ class AirRadio : public RadioLibInterface
     }
     bool sleep() override
     {
-        completeSending(); // as every driver's does
+        standBy();
         return true;
     }
 
@@ -770,6 +784,7 @@ class AirRadio : public RadioLibInterface
     {
         if (holdReceiveForPeer())
             return;
+        standBy();
         rxStarts++;
         lastRxStart = ++FakeChip::clock;
         if (deaf)
@@ -783,7 +798,11 @@ class AirRadio : public RadioLibInterface
         return RADIOLIB_ERR_NONE;
     }
     bool isActivelyReceiving() override { return midFrame; }
-    bool isChannelActive() override { return false; }
+    bool isChannelActive() override
+    {
+        standBy();
+        return false;
+    }
     uint32_t getPacketTime(uint32_t, bool) override { return frameMs; }
     int16_t getCurrentRSSI() override { return 0; }
     void addReceiveMetadata(meshtastic_MeshPacket *) override {}
@@ -928,6 +947,7 @@ void test_airShare_waitStartsAgainAfterThePeerHasSent(void)
     Time::advanceTestMillis(patience * 2 / 3);
     air.a.runThread();
     air.b.finishSend();
+    air.b.listen();
     air.b.midFrame = true;
     Time::advanceTestMillis(patience * 2 / 3);
     air.a.runThread();
@@ -981,12 +1001,39 @@ void test_airShare_radio1ThatNeverFinishesSendingIsGivenUp(void)
     TEST_ASSERT_TRUE_MESSAGE(air.b.inFlight(), "still within a slow packet's time");
     Time::advanceTestMillis(5000);
     air.b.pollMissedIrqs();
-    TEST_ASSERT_TRUE(air.b.isDisabled());
+    TEST_ASSERT_FALSE_MESSAGE(air.b.isDisabled(), "once may be a chip that has reset itself");
+    TEST_ASSERT_EQUAL_INT(1, air.b.reinits);
     TEST_ASSERT_TRUE(air.a.listening());
     TEST_ASSERT_GREATER_THAN_INT_MESSAGE(air.chipB.lastStandby, air.a.lastRxStart, "the transmitter must be off first");
+    for (PacketId id : {0x48, 0x49}) {
+        Time::advanceTestMillis(31000);
+        sendAndRun(air.b, id);
+        TEST_ASSERT_TRUE(air.b.inFlight());
+        Time::advanceTestMillis(6000);
+        air.b.pollMissedIrqs();
+    }
+    TEST_ASSERT_TRUE(air.b.isDisabled());
     sendAndRun(air.a, 0x41);
     TEST_ASSERT_EQUAL_INT(1, air.a.launches);
     air.a.finishSend();
+}
+
+// Two bad packets long ago must not count towards giving up today.
+void test_airShare_aPacketThatEndsClearsTheStuckCount(void)
+{
+    Time::setTestMillis(100000);
+    Air air(leadPath(), mediumPath());
+    for (PacketId id = 0x50; id < 0x58; id++) {
+        sendAndRun(air.b, id);
+        TEST_ASSERT_TRUE(air.b.inFlight());
+        if (id % 3) {
+            Time::advanceTestMillis(37000);
+            air.b.pollMissedIrqs();
+        } else {
+            air.b.raiseTxDone();
+        }
+    }
+    TEST_ASSERT_FALSE(air.b.isDisabled());
 }
 
 // Radio 0 is re-initialised instead: without it there is no node.
@@ -1041,7 +1088,7 @@ void test_radioLib_deafRadio1IsGivenUpWithoutAReboot(void)
     Air air(leadPath(), mediumPath());
     air.b.deaf = true;
     air.b.listen();
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         air.b.periodicRadioMaintenance();
         TEST_ASSERT_FALSE(air.b.isDisabled());
         Time::advanceTestMillis(31000);
@@ -1129,6 +1176,200 @@ void test_airShare_sharedPaTakesTurnsOnAnyBand(void)
     TEST_ASSERT_TRUE(air.b.listening());
 }
 
+/**
+ * Two radios, random events in random order, and three rules that must hold after every one of them:
+ * - neither radio is on the air beside the other, or listens beside the other's transmitter, on one band;
+ * - a radio that is off, or has no path, neither listens nor sends;
+ * - once the events stop and every packet has ended, each radio that is on and has a path is listening.
+ *
+ * The faults it guards against need two things in an order nobody thought of: a retune into the other's band in the middle
+ * of its packet, a settings change that cuts a packet short, a radio given up while the other waits for it.
+ */
+class RandomAir
+{
+  public:
+    explicit RandomAir(uint64_t seed) : seed(seed), air(leadPath(), mediumPath()) { rngSeed(seed); }
+
+    /// Why the rules were broken, or an empty string
+    std::string run(int events)
+    {
+        for (int i = 0; i < events; i++) {
+            one();
+            dropWhatFailed();
+            const std::string wrong = rules();
+            if (!wrong.empty())
+                return wrong + trail();
+        }
+        settle();
+        for (AirRadio *radio : {&air.a, &air.b})
+            if (on(*radio) && !radio->listening())
+                return std::string(name(*radio)) + " is deaf after everything ended" + trail();
+        return rebootAtMsec ? "a reboot was asked for" + trail() : "";
+    }
+    int launches() const { return air.a.launches + air.b.launches; }
+    bool radio1Lasted() const { return !air.b.isDisabled(); }
+
+  private:
+    uint64_t seed;
+    Air air;
+    bool paused[2] = {};
+    PacketId nextId = 1;
+    std::vector<std::string> events;
+
+    int indexOf(const AirRadio &radio) const { return &radio == &air.b; }
+    const char *name(const AirRadio &radio) const { return indexOf(radio) ? "radio 1" : "radio 0"; }
+    bool on(const AirRadio &radio) const { return !radio.isDisabled() && !paused[indexOf(radio)]; }
+    void note(const AirRadio &radio, const char *what) { events.push_back(std::string(name(radio)) + " " + what); }
+    std::string trail() const
+    {
+        std::string text = " (seed " + std::to_string(seed) + "), after:";
+        for (size_t i = events.size() > 12 ? events.size() - 12 : 0; i < events.size(); i++)
+            text += "\n  " + events[i];
+        return text;
+    }
+    static RadioPath anyPath()
+    {
+        switch (rngRange(3)) {
+        case 0:
+            return leadPath();
+        case 1:
+            return mediumPath();
+        default:
+            return widePath();
+        }
+    }
+
+    void one()
+    {
+        AirRadio &radio = rngRange(2) ? air.b : air.a;
+        Time::advanceTestMillis(rngRange(400));
+        switch (rngRange(11)) {
+        case 0:
+        case 1:
+            if (on(radio) && radio.packetsInTxQueue() < 3) {
+                note(radio, "gets a packet to send");
+                meshtastic_MeshPacket *p = packetOn(PathRef{}, nextId++);
+                p->from = 0x1234;
+                p->to = NODENUM_BROADCAST;
+                (void)radio.send(p);
+            }
+            break;
+        case 2:
+        case 3:
+        case 4:
+            note(radio, "runs its thread");
+            radio.runThread();
+            break;
+        case 5:
+        case 6:
+            if (radio.inFlight()) {
+                note(radio, "ends its packet");
+                radio.raiseTxDone();
+            }
+            break;
+        case 7:
+            if (radio.listening()) {
+                note(radio, radio.midFrame ? "has its frame in" : "starts to receive a frame");
+                radio.midFrame = !radio.midFrame;
+                if (!radio.midFrame)
+                    radio.noteGoodFrame();
+            }
+            break;
+        case 8: // as a visit does, and the way back from one
+            if (on(radio) && !radio.inFlight()) {
+                note(radio, "retunes");
+                radio.standBy();
+                radio.midFrame = false;
+                radio.tuneTo(anyPath());
+                radio.listen();
+            }
+            break;
+        case 9:
+            if (radio.isDisabled())
+                break;
+            note(radio, paused[indexOf(radio)] ? "gets a path" : "is stopped for a settings change");
+            if (paused[indexOf(radio)]) {
+                radio.tuneTo(anyPath());
+                paused[indexOf(radio)] = false;
+                radio.resumePathWork();
+            } else {
+                radio.dropPathWork();
+                radio.midFrame = false;
+                paused[indexOf(radio)] = true;
+            }
+            break;
+        default: {
+            const bool late = !rngRange(8); // long enough for a packet to count as stuck
+            note(radio, late ? "gets its upkeep, late" : "gets its upkeep");
+            if (late)
+                Time::advanceTestMillis(7000);
+            radio.pollMissedIrqs();
+            radio.periodicRadioMaintenance();
+            break;
+        }
+        }
+    }
+    void dropWhatFailed() // as MultiRadioInterface does
+    {
+        if (air.b.isDisabled()) {
+            air.b.giveUp();
+            air.b.abandonWork();
+        }
+    }
+    std::string rules()
+    {
+        const bool oneBand = air.a.idlesPeer();
+        if (oneBand && air.a.inFlight() && air.b.inFlight())
+            return "both radios are sending on one band";
+        for (AirRadio *radio : {&air.a, &air.b}) {
+            const AirRadio &other = radio == &air.a ? air.b : air.a;
+            if (oneBand && radio->inFlight() && other.listening())
+                return std::string(name(other)) + " listens beside the other's transmitter";
+            if (!on(*radio) && (radio->listening() || radio->inFlight()))
+                return std::string(name(*radio)) + " is off or has no path, and is still working";
+        }
+        return "";
+    }
+    void settle()
+    {
+        air.a.midFrame = air.b.midFrame = false;
+        for (int i = 0; i < 40; i++)
+            for (AirRadio *radio : {&air.a, &air.b}) {
+                Time::advanceTestMillis(500);
+                radio->runThread();
+                if (radio->inFlight())
+                    radio->raiseTxDone();
+            }
+    }
+};
+
+void test_airShare_rulesHoldInAnyOrderOfEvents(void)
+{
+    class NoLog : public Print
+    {
+        size_t write(uint8_t) override { return 1; }
+        size_t write(const uint8_t *, size_t size) override { return size; }
+    } noLog;
+    console->setDestination(&noLog);
+    rebootAtMsec = 0;
+    std::string wrong;
+    int launches = 0, lasted = 0;
+    static constexpr int ORDERS = 300;
+    for (int i = 1; i <= ORDERS && wrong.empty(); i++) {
+        Time::setTestMillis(100000);
+        RandomAir order((uint64_t)i);
+        wrong = order.run(200);
+        launches += order.launches();
+        lasted += order.radio1Lasted();
+    }
+    console->setDestination(&Serial);
+    rebootAtMsec = 0;
+    TEST_ASSERT_TRUE_MESSAGE(wrong.empty(), wrong.c_str());
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(ORDERS * 5, launches, "too few packets went out to test anything");
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(ORDERS / 4, lasted, "radio 1 must last through enough of them");
+    TEST_ASSERT_LESS_THAN_INT_MESSAGE(ORDERS, lasted, "and be given up in some");
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1172,6 +1413,7 @@ void setup()
     RUN_TEST(test_radioLib_upkeepLeavesAFailedRadio1Off);
     RUN_TEST(test_radioLib_abandonedRadioNeitherSendsNorReceives);
     RUN_TEST(test_airShare_radio1ThatNeverFinishesSendingIsGivenUp);
+    RUN_TEST(test_airShare_aPacketThatEndsClearsTheStuckCount);
     RUN_TEST(test_airShare_radio0ThatNeverFinishesSendingStartsAgain);
     RUN_TEST(test_airShare_radioMovingIntoThePeersBandWaitsForItsPacket);
     RUN_TEST(test_airShare_cutOffPacketIsOffTheAirBeforeThePeerListens);
@@ -1183,6 +1425,7 @@ void setup()
     RUN_TEST(test_airShare_sameBandRadiosTakeTurns);
     RUN_TEST(test_airShare_otherBandRadiosSendAtOnce);
     RUN_TEST(test_airShare_sharedPaTakesTurnsOnAnyBand);
+    RUN_TEST(test_airShare_rulesHoldInAnyOrderOfEvents);
     exit(UNITY_END());
 }
 #else

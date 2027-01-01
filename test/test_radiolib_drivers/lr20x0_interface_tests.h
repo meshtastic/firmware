@@ -76,6 +76,10 @@ class LogTextSink : public Print
     }
 };
 
+struct Lr2021Status : public LR2021Patched { // the parser is protected
+    static int16_t parse(uint8_t in) { return SPIparseStatus(in); }
+};
+
 class TestLr2021Interface : public LR2021Interface
 {
   public:
@@ -114,6 +118,7 @@ class TestLr2021Interface : public LR2021Interface
         module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS] = Module::BITS_8;
         module.spiConfig.timeout = 1000;
     }
+    void decodeStatus() { module.spiConfig.parseStatusCb = Lr2021Status::parse; } // as begin() would
     bool receiving() const { return isReceiving; }
     bool rxOfflineNow() const { return rxOffline; }
     bool disabledNow() const { return disabled; }
@@ -206,23 +211,24 @@ static void test_lr20x0_scanEndsWithoutAnInterrupt()
 }
 
 #if MESHTASTIC_MAX_RADIOS > 1
-// A chip that refuses standby asserts on radio 0. Radio 1 is only given up, as the node can go on without it.
-static void test_lr20x0_radio1ThatRefusesStandbyIsGivenUp()
+// A chip that no longer answers standby asserts on radio 0. Radio 1 is only given up, as the node can go on without it.
+static void test_lr20x0_radio1WithoutStandbyIsOffline()
 {
     RecordingHal &hal = freshHal();
     (void)lr20x0Interface(hal); // sets myRegion
     RadioLibInterface *const savedInstance = RadioLibInterface::instance;
-    bool givenUp;
+    bool offline;
     {
         RecordingLockingHal lockingHal(hal);
         TestLr2021Interface radio(&lockingHal);
         radio.setRadioIndex(1);
         RadioLibInterface::instance = savedInstance;
-        hal.reply(op16(RADIOLIB_LR2021_CMD_SET_STANDBY), 0x04, {RADIOLIB_LRXXXX_STAT_1_CMD_PERR}, 1);
+        radio.decodeStatus();
+        hal.reply(op16(RADIOLIB_LR2021_CMD_SET_STANDBY), 0xFF);
         radio.standbyForTest();
-        givenUp = radio.disabledNow();
+        offline = radio.rxOfflineNow() && !radio.receiving();
     }
-    TEST_ASSERT_TRUE(givenUp);
+    TEST_ASSERT_TRUE_MESSAGE(offline, "periodicRadioMaintenance() must find it to recover, or to give up");
 }
 #endif
 
@@ -1407,7 +1413,7 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_isChannelActive_reports_cad_done_free);
     RUN_TEST(test_lr20x0_scanEndsWithoutAnInterrupt);
 #if MESHTASTIC_MAX_RADIOS > 1
-    RUN_TEST(test_lr20x0_radio1ThatRefusesStandbyIsGivenUp);
+    RUN_TEST(test_lr20x0_radio1WithoutStandbyIsOffline);
 #endif
     RUN_TEST(test_lr20x0_launchTransmit_reports_a_refused_settx);
     RUN_TEST(test_lr20x0_isChannelActive_reports_a_refused_cad_free);
