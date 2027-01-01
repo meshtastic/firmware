@@ -209,6 +209,9 @@ class RadioInterface
 #if !MESHTASTIC_EXCLUDE_FAST_MODEM
     /// Whether the chip can run the presets of this modulation
     virtual bool supportsModulation(RadioModulation m) { return m == MODULATION_LORA; }
+
+    /// Whether the chip has the modulation preset needs in region (UNSET: the running one). Always true for LoRa presets.
+    bool canRunPreset(meshtastic_Config_LoRaConfig_RegionCode region, meshtastic_Config_LoRaConfig_ModemPreset preset);
 #endif
 
     /// Prepare hardware for sleep.  Call this _only_ for deep sleep, not needed for light sleep.

@@ -38,6 +38,7 @@ class RecordingHal : public RadioLibHal
         pending.clear();
         checks.clear();
         irqPin = RADIOLIB_NC;
+        chip = nullptr;
         nowUs = 0;
     }
 
@@ -62,6 +63,9 @@ class RecordingHal : public RadioLibHal
     {
         checks.push_back({std::move(prefix), std::move(accepts), status});
     }
+
+    // A chip that remembers (Sx12xxModel.h): when set, it answers every transaction and the replies above are not used.
+    std::function<void(const uint8_t *out, size_t len, uint8_t *in)> chip;
 
     // Reads high, so RadioLib's blocking scanChannel() sees its IRQ and returns; every other pin is low.
     uint32_t irqPin = RADIOLIB_NC;
@@ -110,6 +114,10 @@ class RecordingHal : public RadioLibHal
     void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override
     {
         transactions.emplace_back(out, out + len);
+        if (chip) {
+            chip(out, len, in);
+            return;
+        }
         if (registerEcho) {
             echoRegisters(out, len, in);
             return;

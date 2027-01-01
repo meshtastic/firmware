@@ -1412,6 +1412,9 @@ class ReentrantRadioInterface : public RadioInterface
     // Non-zero stand in for applyModemConfig() writing region-clamped values back into config.lora.
     int8_t txPowerOnReconfigure = 0;
     uint32_t bandwidthOnReconfigure = 0;
+    bool gfsk = false;
+
+    bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || (gfsk && m == MODULATION_GFSK); }
 
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
@@ -2180,6 +2183,29 @@ static void test_txHook_rewritesChannelHashForTarget(void)
     RadioTxHooks::packetReleased(&radio, &pkt);
 }
 
+/** A GFSK target is dropped on a chip without GFSK, which would otherwise send it on the region's default preset. */
+static void test_txHook_presetTheChipLacks_isDrop(void)
+{
+    resetConfig();
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+
+    MeshBeaconTxHook hook;
+    ReentrantRadioInterface radio;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0x7A000012;
+    for (bool gfsk : {false, true}) {
+        radio.gfsk = gfsk;
+        MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST, 0, false,
+                                                 meshtastic_Config_LoRaConfig_RegionCode_UNSET);
+        TEST_ASSERT_FALSE_MESSAGE(MeshBeaconModule::beaconTxConfigInvalid(&pkt), "the region itself allows the preset");
+        TEST_ASSERT_EQUAL_INT(gfsk ? RadioTxHook::PRETX_DEFER : RadioTxHook::PRETX_DROP,
+                              RadioTxHooks::beforeTransmit(&radio, &pkt));
+        TEST_ASSERT_EQUAL_INT(gfsk ? 1 : 0, radio.reconfigureCalls);
+        RadioTxHooks::packetReleased(&radio, &pkt);
+        TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+    }
+}
+
 /** A beacon still queued a whole broadcast interval after it was armed is dropped, not sent on a stale config. */
 static void test_txHook_staleBeacon_isDrop(void)
 {
@@ -2520,6 +2546,7 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_txHook_unregistered_isNoOp);
     RUN_TEST(test_txHook_untaggedPacketAheadOfQueuedBeacon_restoresHome);
     RUN_TEST(test_txHook_rewritesChannelHashForTarget);
+    RUN_TEST(test_txHook_presetTheChipLacks_isDrop);
     RUN_TEST(test_txHook_staleBeacon_isDrop);
     RUN_TEST(test_txHook_evictedBeacon_isDrop);
 

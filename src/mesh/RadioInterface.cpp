@@ -1488,6 +1488,17 @@ uint32_t RadioInterface::resolveFrequencySlot(const meshtastic_Config_LoRaConfig
     return (hash(hashOf) % numFreqSlots) + 1; // hash slots are 0-based, channel_num is 1-based
 }
 
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+bool RadioInterface::canRunPreset(meshtastic_Config_LoRaConfig_RegionCode region, meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    if (!isFastModemPreset(preset))
+        return true;
+    const RegionInfo *r = getRegion(region != meshtastic_Config_LoRaConfig_RegionCode_UNSET ? region : config.lora.region);
+    FastModemParams params;
+    return fastModemParams(preset, r->wideLora, params) && supportsModulation(params.modulation);
+}
+#endif
+
 /**
  * Pull our channel settings etc... from protobufs to the dumb interface settings
  * Note: this must be given only settings which have been validated or clamped!
@@ -1508,9 +1519,7 @@ void RadioInterface::applyModemConfig()
         }
 #if !MESHTASTIC_EXCLUDE_FAST_MODEM
         // Without these presets no region lists them, so the clamp above has already replaced one
-        if (isFastModemPreset(loraConfig.modem_preset) &&
-            (!fastModemParams(loraConfig.modem_preset, newRegion->wideLora, fastModem) ||
-             !supportsModulation(fastModem.modulation))) {
+        if (isFastModemPreset(loraConfig.modem_preset) && !canRunPreset(newRegion->code, loraConfig.modem_preset)) {
             LOG_ERROR("This radio cannot run preset %s in %s, using %s",
                       DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, true), newRegion->name,
                       DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true));
