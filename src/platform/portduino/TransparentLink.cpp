@@ -217,7 +217,7 @@ class TcpLink : public FdLink
     }
 
   private:
-    static struct addrinfo *resolve(std::string host, std::string port)
+    static struct addrinfo *resolve(const std::string &host, const std::string &port)
     {
         struct addrinfo hints = {}, *res = nullptr;
         hints.ai_family = AF_UNSPEC;

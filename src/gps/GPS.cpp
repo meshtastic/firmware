@@ -432,7 +432,7 @@ static void CASChecksum(uint8_t *message, size_t length)
     message[length - 4] = (cksum & 0xFF);
     message[length - 3] = (cksum & (0xFF << 8)) >> 8;
     message[length - 2] = (cksum & (0xFF << 16)) >> 16;
-    message[length - 1] = (cksum & (0xFF << 24)) >> 24;
+    message[length - 1] = cksum >> 24;
 }
 
 // Function to create a ublox packet for editing in memory

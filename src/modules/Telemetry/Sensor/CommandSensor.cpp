@@ -91,8 +91,10 @@ CommandSensor::Reading CommandSensor::read(const commandSensorConfig &sensor)
     if (!CommandSensorFields::parseValue(output, value)) {
         while (!output.empty() && (output.back() == '\n' || output.back() == '\r'))
             output.pop_back();
-        if (output.size() > COMMAND_SENSOR_MAX_QUOTED_OUTPUT)
-            output = output.substr(0, COMMAND_SENSOR_MAX_QUOTED_OUTPUT) + "...";
+        if (output.size() > COMMAND_SENSOR_MAX_QUOTED_OUTPUT) {
+            output.resize(COMMAND_SENSOR_MAX_QUOTED_OUTPUT);
+            output += "...";
+        }
         reading.problem = "printed '" + output + "', which is not a number";
         return reading;
     }

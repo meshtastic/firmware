@@ -53,7 +53,9 @@ ScanI2C::FoundDevice ScanI2CTwoWire::find(ScanI2C::DeviceType type) const
 {
     concurrency::LockGuard guard((concurrency::Lock *)&lock);
 
-    return exists(type) ? ScanI2C::FoundDevice(type, deviceAddresses.at(type)) : DEVICE_NONE;
+    if (!exists(type))
+        return DEVICE_NONE;
+    return ScanI2C::FoundDevice(type, deviceAddresses.at(type));
 }
 
 bool ScanI2CTwoWire::exists(ScanI2C::DeviceType type) const
@@ -149,10 +151,10 @@ uint16_t ScanI2CTwoWire::getRegisterValue(const ScanI2CTwoWire::RegisterLocation
 // not checked, the SE050 probe below overwrites it on a missed ADS1X15
 bool ScanI2CTwoWire::isAds1x15(DeviceAddress addr) const
 {
-    const uint16_t config = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
-    if (config == 0x8583 || config == 0x8580 || config == 0xf700 || config == 0xc580)
+    const uint16_t configRegister = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x01), 2);
+    if (configRegister == 0x8583 || configRegister == 0x8580 || configRegister == 0xf700 || configRegister == 0xc580)
         return true;
-    if ((config & 0x8100) != 0x8100)
+    if ((configRegister & 0x8100) != 0x8100)
         return false;
     return getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x03), 2) == 0x8000;
 }
@@ -654,7 +656,7 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                     break;
                 }
 #endif
-                uint16_t registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x00), 2);
+                registerValue = getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x00), 2);
                 if (matchesIna219ConfigurationSignature(registerValue)) {
                     logFoundDevice("INA219", (uint8_t)addr.address);
                     type = INA219;

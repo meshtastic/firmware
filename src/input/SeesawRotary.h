@@ -16,12 +16,12 @@ class SeesawRotary : public Observable<const InputEvent *>, public concurrency::
   public:
     const char *_originName;
     bool init();
-    SeesawRotary(const char *name);
+    explicit SeesawRotary(const char *name);
     int32_t runOnce() override;
 
   private:
     Adafruit_seesaw ss;
-    int32_t encoder_position;
+    int32_t encoder_position = 0;
     bool wasPressed = false;
 };
 
