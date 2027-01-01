@@ -230,6 +230,7 @@ class FakeRadio : public RadioInterface
         return !failReconfigure && RadioInterface::reconfigure();
     }
     bool applyForTest() { return RadioInterface::reconfigure(); }
+    void loseChip() { disabled = true; } // as a driver does, without the sleep() of disable()
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
         sent.push_back(p->id);
@@ -502,9 +503,9 @@ void test_multiRadio_radio1NothingAnswersLeavesRadio0Visiting(void)
     TEST_ASSERT_FALSE(radioPathService.pathReceives(side));
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(side, 0x18)));
     TEST_ASSERT_EQUAL_UINT32(1, node.radio0->sent.size());
-    const size_t before = made.size();
+    const int before = chipsStarted;
     TEST_ASSERT_TRUE(node.radio.reconfigure());
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before, made.size(), "looked for once, not on every settings change");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(before, chipsStarted, "tried once, not on every settings change");
 }
 
 // Nothing can be started without a path, so the search waits for one.
@@ -526,6 +527,36 @@ void test_multiRadio_radio1IsLookedForWhenAPathAppears(void)
     node.radio.resumePathWork();
     TEST_ASSERT_NOT_NULL(node.radio.getRadio(1));
     TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(1)));
+}
+
+// The fitted chip is 2.4 GHz only and the first path is not. The others are tried and fail; this one must still get its turn.
+void test_multiRadio_chipWithoutAPathIsTriedWhenItGetsOne(void)
+{
+    configureNode(EU868, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    ProbedNode node(1);
+    node.radio.startOthers();
+    TEST_ASSERT_NULL(node.radio.getRadio(1));
+    TEST_ASSERT_EQUAL_INT(3, chipsStarted);
+
+    node.radio.dropPathWork();
+    configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    TEST_ASSERT_TRUE(node.radio.reconfigure());
+    node.radio.resumePathWork();
+    TEST_ASSERT_NOT_NULL(node.radio.getRadio(1));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(4, chipsStarted, "those that did not answer are not tried again");
+    TEST_ASSERT_TRUE(radioPathService.pathReceives(radioPathService.refFor(1)));
+}
+
+// A driver that gives up on its own has not stopped its packet, and radio 0 may be waiting for the end of it.
+void test_multiRadio_radio1GivenUpMidPacketIsStopped(void)
+{
+    configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    Node node;
+    TEST_ASSERT_TRUE(node.radio.init());
+    node.radio1->loseChip();
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(radioPathService.refFor(0), 0x47)));
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->sleeps);
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->abandons);
 }
 
 // A settings change may be the first to notice. Standby on a chip that is asleep or dead can assert.
@@ -675,6 +706,8 @@ class FakeChip : public PhysicalLayer
   public:
     uint32_t irqFlags = 0;
     int standbys = 0;
+    static int clock;    // counts events on both chips, to tell which came first
+    int lastStandby = 0; // on that clock
     FakeChip()
     {
         for (uint8_t i = 0; i < sizeof(irqMap) / sizeof(irqMap[0]); i++)
@@ -685,16 +718,20 @@ class FakeChip : public PhysicalLayer
     int16_t standby() override
     {
         standbys++;
+        lastStandby = ++clock;
         return RADIOLIB_ERR_NONE;
     }
     Module *getMod() override { return nullptr; }
 };
+int FakeChip::clock;
 
 class AirRadio : public RadioLibInterface
 {
   public:
     bool midFrame = false;
-    int launches = 0, rxStarts = 0, agcResets = 0;
+    int launches = 0, rxStarts = 0, agcResets = 0, reinits = 0;
+    int lastRxStart = 0; // on FakeChip's clock
+    bool deaf = false;   // it takes commands, but never starts to receive
     uint32_t frameMs = 10;
     explicit AirRadio(FakeChip *chip) : RadioLibInterface(nullptr, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, chip) {}
 
@@ -718,13 +755,27 @@ class AirRadio : public RadioLibInterface
         agcResets++;
         return true;
     }
+    bool recoverChipStateLoss() override
+    {
+        reinits++;
+        return true;
+    }
+    bool sleep() override
+    {
+        completeSending(); // as every driver's does
+        return true;
+    }
 
     void startReceive() override
     {
         if (holdReceiveForPeer())
             return;
         rxStarts++;
-        RadioLibInterface::startReceive();
+        lastRxStart = ++FakeChip::clock;
+        if (deaf)
+            rxOffline = true;
+        else
+            RadioLibInterface::startReceive();
     }
     int16_t launchTransmit(size_t) override
     {
@@ -918,6 +969,101 @@ void test_radioLib_upkeepLeavesAFailedRadio1Off(void)
     TEST_ASSERT_EQUAL_INT(1, air.a.agcResets);
 }
 
+// No TX_DONE ever comes. The radio that stopped for this packet must not stay stopped with it.
+void test_airShare_radio1ThatNeverFinishesSendingIsGivenUp(void)
+{
+    Time::setTestMillis(100000);
+    Air air(leadPath(), mediumPath());
+    sendAndRun(air.b, 0x40);
+    TEST_ASSERT_FALSE(air.a.listening());
+    Time::advanceTestMillis(1000);
+    air.b.pollMissedIrqs();
+    TEST_ASSERT_TRUE_MESSAGE(air.b.inFlight(), "still within a slow packet's time");
+    Time::advanceTestMillis(5000);
+    air.b.pollMissedIrqs();
+    TEST_ASSERT_TRUE(air.b.isDisabled());
+    TEST_ASSERT_TRUE(air.a.listening());
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(air.chipB.lastStandby, air.a.lastRxStart, "the transmitter must be off first");
+    sendAndRun(air.a, 0x41);
+    TEST_ASSERT_EQUAL_INT(1, air.a.launches);
+    air.a.finishSend();
+}
+
+// Radio 0 is re-initialised instead: without it there is no node.
+void test_airShare_radio0ThatNeverFinishesSendingStartsAgain(void)
+{
+    Time::setTestMillis(100000);
+    Air air(leadPath(), mediumPath());
+    sendAndRun(air.a, 0x42);
+    Time::advanceTestMillis(6000);
+    air.a.pollMissedIrqs();
+    TEST_ASSERT_FALSE(air.a.isDisabled());
+    TEST_ASSERT_FALSE(air.a.inFlight());
+    TEST_ASSERT_EQUAL_INT(1, air.a.reinits);
+    TEST_ASSERT_TRUE(air.a.listening());
+    TEST_ASSERT_TRUE(air.b.listening());
+}
+
+// Both sent at once, on different bands. Back in the other's band, this one must wait for that packet to end.
+void test_airShare_radioMovingIntoThePeersBandWaitsForItsPacket(void)
+{
+    Air air(leadPath(), widePath());
+    sendAndRun(air.a, 0x43);
+    sendAndRun(air.b, 0x44);
+    TEST_ASSERT_TRUE(air.a.inFlight());
+    TEST_ASSERT_TRUE(air.b.inFlight());
+    air.b.tuneTo(mediumPath());
+    air.b.finishSend();
+    air.b.listen();
+    TEST_ASSERT_FALSE(air.b.listening());
+    sendAndRun(air.b, 0x45);
+    TEST_ASSERT_EQUAL_INT(1, air.b.launches);
+    air.a.finishSend();
+    TEST_ASSERT_TRUE(air.b.listening());
+    TEST_ASSERT_TRUE(air.b.cancelSending(0x1234, 0x45));
+}
+
+// A settings change cuts a packet short. Its transmitter must be off before the other radio listens again.
+void test_airShare_cutOffPacketIsOffTheAirBeforeThePeerListens(void)
+{
+    Air air(leadPath(), mediumPath());
+    sendAndRun(air.a, 0x46);
+    air.a.dropPathWork();
+    TEST_ASSERT_TRUE(air.b.listening());
+    TEST_ASSERT_GREATER_THAN_INT(air.chipA.lastStandby, air.b.lastRxStart);
+}
+
+// It takes every command and never receives. Rebooting would take radio 0 down with it, again and again.
+void test_radioLib_deafRadio1IsGivenUpWithoutAReboot(void)
+{
+    Time::setTestMillis(100000);
+    rebootAtMsec = 0;
+    Air air(leadPath(), mediumPath());
+    air.b.deaf = true;
+    air.b.listen();
+    for (int i = 0; i < 5; i++) {
+        air.b.periodicRadioMaintenance();
+        TEST_ASSERT_FALSE(air.b.isDisabled());
+        Time::advanceTestMillis(31000);
+    }
+    air.b.periodicRadioMaintenance();
+    TEST_ASSERT_TRUE(air.b.isDisabled());
+    TEST_ASSERT_EQUAL_UINT32(0, rebootAtMsec);
+}
+
+// Its last path was removed, so it is in standby on settings nobody uses. The upkeep would start it listening.
+void test_radioLib_upkeepLeavesARadio1WithoutAPathInStandby(void)
+{
+    Air air(leadPath(), mediumPath());
+    air.b.dropPathWork();
+    const int starts = air.b.rxStarts;
+    air.b.pollMissedIrqs();
+    air.b.periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_INT(0, air.b.agcResets);
+    TEST_ASSERT_EQUAL_INT(starts, air.b.rxStarts);
+    TEST_ASSERT_FALSE(air.b.listening());
+}
+
 // What a failed radio still holds would pin the path table, and what it still delivers would come from no path.
 void test_radioLib_abandonedRadioNeitherSendsNorReceives(void)
 {
@@ -1025,6 +1171,14 @@ void setup()
     RUN_TEST(test_airShare_waitStartsAgainAfterThePeerDeliversAFrame);
     RUN_TEST(test_radioLib_upkeepLeavesAFailedRadio1Off);
     RUN_TEST(test_radioLib_abandonedRadioNeitherSendsNorReceives);
+    RUN_TEST(test_airShare_radio1ThatNeverFinishesSendingIsGivenUp);
+    RUN_TEST(test_airShare_radio0ThatNeverFinishesSendingStartsAgain);
+    RUN_TEST(test_airShare_radioMovingIntoThePeersBandWaitsForItsPacket);
+    RUN_TEST(test_airShare_cutOffPacketIsOffTheAirBeforeThePeerListens);
+    RUN_TEST(test_radioLib_deafRadio1IsGivenUpWithoutAReboot);
+    RUN_TEST(test_radioLib_upkeepLeavesARadio1WithoutAPathInStandby);
+    RUN_TEST(test_multiRadio_chipWithoutAPathIsTriedWhenItGetsOne);
+    RUN_TEST(test_multiRadio_radio1GivenUpMidPacketIsStopped);
     RUN_TEST(test_airShare_endOfTransmissionLeavesAPausedPeerStopped);
     RUN_TEST(test_airShare_sameBandRadiosTakeTurns);
     RUN_TEST(test_airShare_otherBandRadiosSendAtOnce);

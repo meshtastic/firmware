@@ -469,7 +469,8 @@ void SX126xInterface::setStandby()
 #ifdef ARCH_PORTDUINO
     (void)err;
 #else
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 #endif
 }
 
@@ -716,7 +717,7 @@ bool SX126xInterface::isChannelActive()
 int16_t SX126xInterface::scanChannelForTx(const ChannelScanConfig_t &cfg)
 {
     if (!irqPolledOverUsb())
-        return lora.scanChannel(cfg);
+        return scanChannelBounded(cfg);
     // lora.scanChannel(cfg) less its two packet-type reads and its standby, which trySetStandby() has just done, and
     // with the CAD parameters sent only when they change: three commands instead of six before the CAD starts.
     module.setRfSwitchState(Module::MODE_RX);
@@ -748,8 +749,7 @@ int16_t SX126xInterface::scanChannelForTx(const ChannelScanConfig_t &cfg)
     if (res != RADIOLIB_ERR_NONE)
         return res;
     // As scanChannel(): wait for DIO1 to report the CAD finished, then read the verdict from the IRQ flags alone
-    while (!module.hal->digitalRead(module.getIrq()))
-        module.hal->yield();
+    (void)waitForScanIrq();
     const uint32_t irq = lora.getIrqFlags();
     if (irq & RADIOLIB_SX126X_IRQ_CAD_DETECTED)
         return RADIOLIB_LORA_DETECTED;

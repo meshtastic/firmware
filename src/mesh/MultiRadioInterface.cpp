@@ -24,27 +24,33 @@ MultiRadioInterface::MultiRadioInterface(std::unique_ptr<RadioInterface> running
 
 void MultiRadioInterface::findRadio1()
 {
-    bool tried = false;
+    bool triedNow = false, allTried = true;
     for (uint8_t attempt = 0; (radios[1] = makeRadio1(attempt)); attempt++) {
-        radios[1]->setRadioIndex(1);
-        place(); // what it may listen on depends on what it is
-        const PathRef home = radioPathService.homePath(1);
-        if (home.valid()) {
-            tried = true;
-            radioPathService.noteReceivePlacedPaths(&home, 1, 1);
-            if (startOrProgram(1)) {
-                makeRadio1 = nullptr;
-                break;
+        if (!(triedRadio1 & (1u << attempt))) {
+            radios[1]->setRadioIndex(1);
+            place(); // what it may listen on depends on what it is
+            const PathRef home = radioPathService.homePath(1);
+            if (home.valid()) {
+                triedNow = true;
+                triedRadio1 |= (uint16_t)(1u << attempt);
+                radioPathService.noteReceivePlacedPaths(&home, 1, 1);
+                if (startOrProgram(1)) {
+                    makeRadio1 = nullptr;
+                    break;
+                }
+                radioPathService.noteReceivePlacedPaths(nullptr, 0, 1);
+            } else {
+                allTried = false; // it may be this chip, once there is a path for it
             }
-            radioPathService.noteReceivePlacedPaths(nullptr, 0, 1);
         }
         radios[1].reset();
     }
     active = this; // each driver tried took it
     if (radios[1])
         return;
-    if (tried) {
+    if (triedNow)
         LOG_ERROR("Radio 1 not found, its paths move to radio 0");
+    if (allTried) {
         states[1] = State::Failed;
         makeRadio1 = nullptr;
     }
@@ -60,6 +66,7 @@ void MultiRadioInterface::dropFailedRadios()
         if (isUp(i) && radios[i]->isDisabled()) {
             LOG_ERROR("Radio %u is off, its paths move to radio 0", (unsigned)i);
             states[i] = State::Failed;
+            radios[i]->disable();     // it may have failed in the middle of a packet, with radio 0 waiting for the end of it
             radios[i]->abandonWork(); // or its packets would block every later settings change
             radioPathService.noteReceivePlacedPaths(nullptr, 0, i);
             any = true;

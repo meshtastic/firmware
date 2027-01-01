@@ -117,6 +117,7 @@ class TestLr2021Interface : public LR2021Interface
     bool receiving() const { return isReceiving; }
     bool rxOfflineNow() const { return rxOffline; }
     bool disabledNow() const { return disabled; }
+    void standbyForTest() { setStandby(); }
     void setDisabledForTest(bool d) { disabled = d; }
     using RadioLibInterface::rearmReceive;
 #if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
@@ -193,6 +194,37 @@ static void test_lr20x0_isChannelActive_reports_a_detected_preamble_busy()
     lr2021AnswerIrq(hal, RADIOLIB_LR2021_IRQ_CAD_DETECTED | RADIOLIB_LR2021_IRQ_CAD_DONE);
     TEST_ASSERT_TRUE_MESSAGE(iface.isChannelActive(), "CAD detected a preamble, interface reported the channel free");
 }
+
+// The chip answers over SPI, but its IRQ pin is not connected. The scan must end, and its verdict still counts.
+static void test_lr20x0_scanEndsWithoutAnInterrupt()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    hal.irqPin = RADIOLIB_NC;
+    lr2021AnswerIrq(hal, RADIOLIB_LR2021_IRQ_CAD_DETECTED | RADIOLIB_LR2021_IRQ_CAD_DONE);
+    TEST_ASSERT_TRUE(iface.isChannelActive());
+}
+
+#if MESHTASTIC_MAX_RADIOS > 1
+// A chip that refuses standby asserts on radio 0. Radio 1 is only given up, as the node can go on without it.
+static void test_lr20x0_radio1ThatRefusesStandbyIsGivenUp()
+{
+    RecordingHal &hal = freshHal();
+    (void)lr20x0Interface(hal); // sets myRegion
+    RadioLibInterface *const savedInstance = RadioLibInterface::instance;
+    bool givenUp;
+    {
+        RecordingLockingHal lockingHal(hal);
+        TestLr2021Interface radio(&lockingHal);
+        radio.setRadioIndex(1);
+        RadioLibInterface::instance = savedInstance;
+        hal.reply(op16(RADIOLIB_LR2021_CMD_SET_STANDBY), 0x04, {RADIOLIB_LRXXXX_STAT_1_CMD_PERR}, 1);
+        radio.standbyForTest();
+        givenUp = radio.disabledNow();
+    }
+    TEST_ASSERT_TRUE(givenUp);
+}
+#endif
 
 static void test_lr20x0_isChannelActive_reports_cad_done_free()
 {
@@ -1373,6 +1405,10 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr20x0_isChannelActive_starts_a_cad_the_chip_accepts);
     RUN_TEST(test_lr20x0_isChannelActive_reports_a_detected_preamble_busy);
     RUN_TEST(test_lr20x0_isChannelActive_reports_cad_done_free);
+    RUN_TEST(test_lr20x0_scanEndsWithoutAnInterrupt);
+#if MESHTASTIC_MAX_RADIOS > 1
+    RUN_TEST(test_lr20x0_radio1ThatRefusesStandbyIsGivenUp);
+#endif
     RUN_TEST(test_lr20x0_launchTransmit_reports_a_refused_settx);
     RUN_TEST(test_lr20x0_isChannelActive_reports_a_refused_cad_free);
     RUN_TEST(test_lr20x0_applyRegulator_sends_SetRegMode_from_standby_rc);

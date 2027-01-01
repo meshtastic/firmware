@@ -255,11 +255,25 @@ bool RadioLibInterface::beginCoordinatedTransmit()
 
 void RadioLibInterface::endCoordinatedTransmit()
 {
-    if (!holdsAir)
-        return;
     holdsAir = false;
     if (transmitPeer)
-        transmitPeer->resumeAfterPeerTransmit();
+        transmitPeer->resumeAfterPeerTransmit(); // also one that moved into our band and waits, which we never stopped
+}
+
+void RadioLibInterface::endStuckTransmit()
+{
+    if (!transmitPeer || !sendingPacket || Throttle::isWithinTimespanMs(lastTxStart, 2 * txCapturedAirtimeMsec + 5000))
+        return;
+    LOG_ERROR("Radio %u never finished sending", (unsigned)radioIndex);
+    RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_TRANSMIT_FAILED);
+    (void)iface->standby(); // before the peer starts to listen again
+    if (radioIndex != 0) {
+        RadioInterface::disable();
+    } else {
+        completeSending();
+        rxOffline = true;
+        periodicRadioMaintenance(); // re-inits it, and ends in a reboot if it stays deaf
+    }
 }
 
 void RadioLibInterface::suspendForPeerTransmit()
@@ -653,7 +667,8 @@ void RadioLibInterface::dropPathWork()
 #endif
     disableInterrupt();
     if (sendingPacket != nullptr) {
-        completeSending(); // releases the active packet and restores any target path through the hook
+        (void)iface->standby(); // off the air before completeSending() lets the other radio listen again
+        completeSending();      // releases the active packet and restores any target path through the hook
         rxPaused = true;
         disableInterrupt();
     }
@@ -1586,13 +1601,17 @@ void RadioLibInterface::pollMissedIrqs()
     // The main loop's flag reads are a sequence too: an LR11x0/LR20x0 status read zeroes RadioLib's per-Module SPI widths
     // for its transfer, so a readout landing inside one would take the chip's status bytes for the frame length.
     RadioSequence seq(this);
+    if (rxPaused && radioIndex != 0)
+        return; // no path needs it
     if (isReceiving) {
         checkRxDoneIrqFlag();
         checkCadHandoffTimeout();
         checkStaleRxFlags();
     }
-    if (sendingPacket) {
-        checkTxDoneIrqFlag();
+    if (sendingPacket && !checkTxDoneIrqFlag()) {
+#if MESHTASTIC_MAX_RADIOS > 1
+        endStuckTransmit();
+#endif
     }
 }
 
@@ -1766,8 +1785,8 @@ void RadioLibInterface::periodicRadioMaintenance()
 {
     if (peerHoldsAir())
         return; // in standby on purpose, for the length of one packet
-    if (disabled && radioIndex != 0)
-        return; // given up, and upkeep would start it again. Radio 0 goes on: this is what reboots a deaf node.
+    if ((disabled || rxPaused) && radioIndex != 0)
+        return; // given up or not needed, and upkeep would start it again. Radio 0 goes on: this is what reboots a deaf node.
     // Every startReceive() call site is event-driven (RX/TX ISR, the CAD-busy branch, reconfigure), and a
     // radio left with RX off can no longer raise an RX interrupt - on a node with nothing to transmit
     // nothing would ever re-arm it. This periodic tick is that retry; maybeRecoverChipStateLoss() throttles.
@@ -1817,6 +1836,11 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     if (chipRecoveryFailures >= MAX_CHIP_RECOVERY_FAILURES && rebootAtMsec == 0) {
         // Attempts are a throttle window apart, so this is minutes of a provably deaf chip. begin() alone
         // clearly isn't reviving it; reboot to re-run init(), which redoes the power-on sequence it skips.
+        if (radioIndex != 0) {
+            LOG_ERROR("Radio %u still deaf after %u re-inits, giving up on it", (unsigned)radioIndex, chipRecoveryFailures);
+            disabled = true; // the node still has radio 0
+            return false;
+        }
         LOG_ERROR("Radio still deaf after %u re-inits, rebooting", chipRecoveryFailures);
         rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
     }
@@ -2090,12 +2114,43 @@ unsigned RadioLibInterface::deliverCapturedFrames()
 }
 #endif
 
-void RadioLibInterface::checkTxDoneIrqFlag()
+bool RadioLibInterface::checkTxDoneIrqFlag()
 {
-    if (iface->checkIrq(RADIOLIB_IRQ_TX_DONE)) {
-        LOG_WARN("caught missed TX_DONE");
-        notify(ISR_TX, true);
+    if (!iface->checkIrq(RADIOLIB_IRQ_TX_DONE))
+        return false;
+    LOG_WARN("caught missed TX_DONE");
+    notify(ISR_TX, true);
+    return true;
+}
+
+bool RadioLibInterface::waitForScanIrq()
+{
+    const uint32_t limitMs = 50 + (uint32_t)(40.0f * (float)(1UL << sf) / bw); // no scan is longer than 16 symbols
+    const uint32_t start = Time::getMillis();
+    while (!module.hal->digitalRead(module.getIrq())) {
+        if (Throttle::hasElapsed(start, limitMs)) {
+            LOG_ERROR("Radio %u: no interrupt from the channel scan, check its IRQ pin", (unsigned)radioIndex);
+            return false;
+        }
+        module.hal->yield();
     }
+    return true;
+}
+
+int16_t RadioLibInterface::scanChannelBounded(const ChannelScanConfig_t &cfg)
+{
+    const int16_t state = iface->startChannelScan(cfg);
+    if (state != RADIOLIB_ERR_NONE)
+        return state;
+    (void)waitForScanIrq();
+    return iface->getChannelScanResult();
+}
+
+void RadioLibInterface::standbyFailed()
+{
+    assert(radioIndex != 0);
+    LOG_ERROR("Radio %u does not answer", (unsigned)radioIndex);
+    disabled = true; // MultiRadioInterface moves its paths
 }
 
 void RadioLibInterface::configHardwareForSend()

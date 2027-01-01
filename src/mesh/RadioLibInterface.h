@@ -148,7 +148,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     void suspendForPeerTransmit();
     void resumeAfterPeerTransmit();
     bool mustIdlePeer() const;
-    bool peerHoldsAir() const { return transmitPeer && transmitPeer->holdsAir; }
+    /** True while the peer's transmission must keep us off the air: it stopped us for it, or we have since moved into its band */
+    bool peerHoldsAir() const
+    {
+        return transmitPeer && (transmitPeer->holdsAir || (transmitPeer->sendingPacket && mustIdlePeer()));
+    }
+    /** A TX_DONE that never comes would keep the peer silent too. Ends the packet, and gives up on a radio 1. */
+    void endStuckTransmit();
     /** At the top of every RX start: true if it must wait for the peer's transmission to end */
     bool holdReceiveForPeer()
     {
@@ -191,6 +197,14 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         (void)radio1Pin;
         return radio0Pin;
     }
+
+    /** RadioLib's scanChannel(), which waits for the IRQ pin for ever. Here a pin that stays quiet is read over SPI instead. */
+    int16_t scanChannelBounded(const ChannelScanConfig_t &cfg);
+    /** Wait for the scan just started to raise the IRQ pin; false if it has not within several times a scan's length */
+    bool waitForScanIrq();
+
+    /** From a driver's setStandby(). Without radio 0 there is no node, but radio 1 can be given up. */
+    void standbyFailed();
 
     /** For an init() that fails once the radio is receiving: nothing may reach this object after it is destroyed */
     void undoStart();
@@ -329,7 +343,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     {
         // Latch before arming: the ISR can fire the moment the handler is installed.
         isrEverArmed = true;
+#if defined(ARCH_NRF52) && MESHTASTIC_MAX_RADIOS > 1
+        vTaskSuspendAll(); // the core's attachInterrupt() lets two tasks claim the same interrupt channel
         setRadioIsr(callback);
+        xTaskResumeAll();
+#else
+        setRadioIsr(callback);
+#endif
     }
 
     /**
@@ -847,7 +867,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** @return whether a latched RX_DONE was found and notified, so a caller can say which look caught it */
     bool checkRxDoneIrqFlag();
-    void checkTxDoneIrqFlag();
+    bool checkTxDoneIrqFlag(); // true if it was set
 
     /** From the TX_DONE interrupt, put the chip straight back into RX; false if it did not */
     virtual bool rearmReceiveFromIsr() { return false; }

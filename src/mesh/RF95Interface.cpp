@@ -353,7 +353,8 @@ int16_t RF95Interface::trySetStandby()
 void RF95Interface::setStandby()
 {
     int16_t err = trySetStandby();
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /** We override to turn on transmitter power as needed.

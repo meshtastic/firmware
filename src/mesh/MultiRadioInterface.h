@@ -87,10 +87,12 @@ class MultiRadioInterface final : public RadioInterface
     State states[MESHTASTIC_MAX_RADIOS] = {};
     bool pathWorkPaused = false;
     Radio1Maker makeRadio1 = nullptr; // set while radio 1's chip is unknown
+    uint16_t triedRadio1 = 0;         // bit n: driver n was started and nothing answered
 
     void place();
     bool startOrProgram(uint8_t index);
-    /// Try each driver on radio 1's pins. Only those with a path they can listen on are started, as a radio needs one to start.
+    /// Try each driver on radio 1's pins, once. Only those with a path they can listen on are started, as a radio needs one to
+    /// start; the rest wait for a settings change that gives them one.
     void findRadio1();
     /// Put every radio but radio 0 on its home path, placing the paths again each time one fails.
     void programOthers();

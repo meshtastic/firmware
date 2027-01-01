@@ -266,6 +266,9 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || lr11x0SpiFailed(res))
         return false;
+    // Any other error is a setting it refused. Radio 1 would pass for listening on a path it was never given.
+    if (res != RADIOLIB_ERR_NONE && radioIndex != 0)
+        return false;
 
     LR11x0VersionInfo_t version;
     res = lora.getVersionInfo(&version);
@@ -559,7 +562,8 @@ template <typename T> int16_t LR11x0Interface<T>::trySetStandby()
 template <typename T> void LR11x0Interface<T>::setStandby()
 {
     int16_t err = trySetStandby();
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /**
@@ -825,7 +829,7 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
                                        .irqMask = cadIrqFlags}}; // ignored: startChannelScan() sends irqFlags twice
     int16_t result = trySetStandby();
     if (result == RADIOLIB_ERR_NONE) {
-        result = lora.scanChannel(cfg);
+        result = scanChannelBounded(cfg);
         if (result == RADIOLIB_LORA_DETECTED) {
             // The chip auto-entered RX. Drop the latched CAD verdict so the pin releases and the coming
             // RX_DONE is a clean edge.

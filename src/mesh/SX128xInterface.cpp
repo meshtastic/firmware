@@ -115,7 +115,10 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
         noteRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
     }
 #elif defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
-    noteRfSwitchPins(rxenPin(SX128X_RXEN), RADIOLIB_NC); // this driver sets it, RadioLib doesn't
+    if (res == RADIOLIB_ERR_NONE) {
+        lora.setRfSwitchPins(rxenPin(SX128X_RXEN), RADIOLIB_NC); // RXEN alone: RadioLib must raise it to listen
+        noteRfSwitchPins(rxenPin(SX128X_RXEN), RADIOLIB_NC);
+    }
 #elif ARCH_PORTDUINO
     if (res == RADIOLIB_ERR_NONE && portduino_config.lora_rxen_pin.pin != RADIOLIB_NC &&
         portduino_config.lora_txen_pin.pin != RADIOLIB_NC) {
@@ -295,7 +298,8 @@ template <typename T> int16_t SX128xInterface<T>::trySetStandby()
 template <typename T> void SX128xInterface<T>::setStandby()
 {
     int16_t err = trySetStandby();
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /**
@@ -408,7 +412,7 @@ template <typename T> bool SX128xInterface<T>::isChannelActive()
                                        .irqMask = RADIOLIB_IRQ_CAD_DEFAULT_MASK}};
     int16_t result = trySetStandby();
     if (result == RADIOLIB_ERR_NONE) {
-        result = lora.scanChannel(cfg);
+        result = scanChannelBounded(cfg);
         if (result == RADIOLIB_LORA_DETECTED)
             return true;
         if (result != RADIOLIB_CHANNEL_FREE)
