@@ -33,6 +33,19 @@ constexpr uint8_t EXP_PIN_GNSS_RST = 23;
 bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
 uint32_t x2TakeCodecLeadInMs();
+
+void x2SetPlaybackPower(bool on);
+bool x2AudioBusy();
+bool x2FeedbackActive();
+uint32_t x2CancelFeedback();
+struct _InputEvent;
+bool x2HandleFeedback(const _InputEvent *event);
+class AudioOutputI2S;
+int32_t x2ServiceFeedback(AudioOutputI2S &out);
+
+#define BOARD_KEY_FEEDBACK(event) x2HandleFeedback(event)
+#define BOARD_AUDIO_SERVICE(out) x2ServiceFeedback(out)
+
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
@@ -74,6 +87,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define ADC_CHANNEL ADC_CHANNEL_0  // ADC1_GPIO1_CHANNEL
 #define ADC_MULTIPLIER 2.0 * 1.045 // 2.0 divider + 4.5% correction
 #define USB_HOST_PWR_DETECT
+
+// The last point sets the low-battery threshold.
+#define OCV_ARRAY 4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300
 
 #define USE_POWERSAVE
 #define SLEEP_TIME 120
@@ -178,8 +194,11 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
-#define HAS_SHT4X   // Temperature/Humidity on I2C
+#define HAS_SPA06 1 // SPA06-003 barometer on Wire1
 #define HAS_LSM6DSO // IMU (Accel/Gyro) on I2C
+
+// The BMM350 positive Y axis points toward the bottom edge of the display.
+#define BMM350_HEADING_INVERT_Y
 
 // RTC
 #define YSN8900E_RTC 0x32

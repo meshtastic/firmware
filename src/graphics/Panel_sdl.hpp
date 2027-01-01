@@ -22,10 +22,10 @@ Porting for SDL:
 
 #define SDL_MAIN_HANDLED
 // cppcheck-suppress preprocessorErrorDirective
-#if __has_include(<SDL2/SDL.h>)
+#if defined(MESHTASTIC_USE_SDL) && __has_include(<SDL2/SDL.h>)
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_main.h>
-#elif __has_include(<SDL.h>)
+#elif defined(MESHTASTIC_USE_SDL) && __has_include(<SDL.h>)
 #include <SDL.h>
 #include <SDL_main.h>
 #endif

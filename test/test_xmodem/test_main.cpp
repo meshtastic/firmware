@@ -1,22 +1,24 @@
 // Tests for the XModem file-transfer adapter (src/xmodem.cpp).
 //
-// Group 1: XModemAdapter::isValidFilename - the path-traversal guard on the XModem file-transfer
-// handler. The filename in a SOH/STX control frame is attacker-controlled and drives FSCom
-// open/remove; on the Portduino daemon FSCom is the host filesystem, so a ".." component could
-// escape the mountpoint. Absolute/subdirectory paths must still be accepted.
+// Group 1: isValidFilename() in src/FSCommon.cpp - the path-traversal guard on the XModem
+// file-transfer handler, shared with the Portduino autoconf config lookup. The filename in a SOH/STX
+// control frame is attacker-controlled and drives FSCom open/remove; on the Portduino daemon FSCom is
+// the host filesystem, so a ".." component could escape the mountpoint. Absolute/subdirectory paths
+// must still be accepted.
 //
 // Group 2 onward: the handlePacket() state machine itself - session start, per-packet seq + CRC
 // validation, NAK/retransmit, CAN cleanup, EOT close, and the getForPhone()/resetForPhone()
 // contract PhoneAPI uses to drain replies. PhoneAPI feeds handlePacket attacker-controllable
 // ToRadio protobufs, and none of this had pinning coverage. These tests assert what the code does
-// today; the two tests marked "documents current behaviour" pin known state-confusion edges so a
-// deliberate fix has to update them consciously.
+// today; the test marked "documents current behaviour" pins a known state-confusion edge so a
+// deliberate fix has to update it consciously. CAN while idle was the other; it now removes nothing.
 #include "TestUtil.h"
 #include "xmodem.h"
 #include <unity.h>
 
 #ifdef FSCom
 
+#include "NodeDB.h"
 #include "SPILock.h"
 #include <algorithm>
 #include <cstdio>
@@ -24,48 +26,48 @@
 
 void test_xmodem_rejects_dotdot_traversal(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(".."));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("../secret"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/prefs/../../etc/passwd"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("a/../b"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir/.."));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/.."));
+    TEST_ASSERT_FALSE(isValidFilename(".."));
+    TEST_ASSERT_FALSE(isValidFilename("../secret"));
+    TEST_ASSERT_FALSE(isValidFilename("/prefs/../../etc/passwd"));
+    TEST_ASSERT_FALSE(isValidFilename("a/../b"));
+    TEST_ASSERT_FALSE(isValidFilename("dir/.."));
+    TEST_ASSERT_FALSE(isValidFilename("/.."));
 }
 
 void test_xmodem_rejects_backslash_traversal(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("..\\secret"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("..\\..\\Windows\\System32\\drivers\\etc\\hosts"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir\\..\\..\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir/..\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir\\.."));
+    TEST_ASSERT_FALSE(isValidFilename("..\\secret"));
+    TEST_ASSERT_FALSE(isValidFilename("..\\..\\Windows\\System32\\drivers\\etc\\hosts"));
+    TEST_ASSERT_FALSE(isValidFilename("dir\\..\\..\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("dir/..\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("dir\\.."));
 }
 
 void test_xmodem_rejects_drive_qualified(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("C:\\Windows\\System32\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("C:/Windows/System32/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("c:relative.txt"));
+    TEST_ASSERT_FALSE(isValidFilename("C:\\Windows\\System32\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("C:/Windows/System32/x"));
+    TEST_ASSERT_FALSE(isValidFilename("c:relative.txt"));
 }
 
 void test_xmodem_rejects_empty(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(""));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(nullptr));
+    TEST_ASSERT_FALSE(isValidFilename(""));
+    TEST_ASSERT_FALSE(isValidFilename(nullptr));
 }
 
 void test_xmodem_allows_legit_paths(void)
 {
     // The file manager transfers absolute, subdirectoried paths from the manifest.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/config.proto"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("firmware.bin"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("dir/sub/file.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/config.proto"));
+    TEST_ASSERT_TRUE(isValidFilename("firmware.bin"));
+    TEST_ASSERT_TRUE(isValidFilename("dir/sub/file.txt"));
     // ".." only inside a name (not a whole component) is a valid filename, not traversal.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("my..file"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("..."));
+    TEST_ASSERT_TRUE(isValidFilename("my..file"));
+    TEST_ASSERT_TRUE(isValidFilename("..."));
     // A colon that cannot form a drive qualifier is a legal filename on the POSIX daemon.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("1:30pm.txt"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("dir/1:30pm.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("1:30pm.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("dir/1:30pm.txt"));
 }
 
 // --- handlePacket state-machine fixture ---
@@ -309,11 +311,11 @@ void test_xmodem_can_mid_receive_removes_the_file(void)
     TEST_ASSERT_FALSE(FSCom.exists(kRxPath));
 }
 
-void test_xmodem_can_after_eot_removes_completed_file(void)
+void test_xmodem_can_while_idle_keeps_the_completed_file(void)
 {
-    // Documents current behaviour: the CAN handler acts on the stale filename from the previous
-    // session even when no transfer is in flight, deleting a file that completed successfully.
-    // A deliberate fix (ignoring CAN while idle) should update this test.
+    // CAN cancels a receive in progress. Idle, the filename left over names a file that completed, or
+    // (before the start-filename check moved ahead of the copy) a name that was refused for leaving the
+    // filesystem root, which a CAN then removed on the host. Removing nothing while idle closes both.
     uint8_t payload[8];
     fillPattern(payload, sizeof(payload), 5);
 
@@ -325,7 +327,34 @@ void test_xmodem_can_after_eot_removes_completed_file(void)
 
     xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
     TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(kRxPath), "a CAN with nothing in flight must not remove the finished file");
+}
+
+void test_xmodem_can_mid_transmit_keeps_the_source_file(void)
+{
+    // The client cancelling a download must not delete the file it was downloading.
+    uint8_t payload[300];
+    fillPattern(payload, sizeof(payload), 9);
+    startTransmit(payload, sizeof(payload));
+
+    xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    TEST_ASSERT_TRUE(FSCom.exists(kTxPath));
+}
+
+void test_xmodem_managed_refuses_writes_but_not_reads(void)
+{
+    // Managed mode refuses local config changes, and an XModem write could replace /prefs/config.proto outright.
+    config.security.is_managed = true;
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, kRxPath));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    TEST_ASSERT_FALSE(xm->isBusy());
     TEST_ASSERT_FALSE(FSCom.exists(kRxPath));
+
+    xm->resetForPhone();
+    uint8_t payload[16];
+    fillPattern(payload, sizeof(payload), 3);
+    startTransmit(payload, sizeof(payload)); // asserts the download starts
 }
 
 void test_xmodem_new_start_abandons_interrupted_receive(void)
@@ -610,6 +639,7 @@ void setUp(void)
     FSCom.remove(kRxPath);
     FSCom.remove(kRxPath2);
     FSCom.remove(kTxPath);
+    config.security.is_managed = false;
     xm = new XModemTestShim();
 }
 
@@ -617,6 +647,7 @@ void tearDown(void)
 {
     delete xm; // File member closes any handle still held
     xm = nullptr;
+    config.security.is_managed = false;
     FSCom.remove(kRxPath);
     FSCom.remove(kRxPath2);
     FSCom.remove(kTxPath);
@@ -657,7 +688,9 @@ void setup()
     RUN_TEST(test_xmodem_receive_rejects_bad_crc);
     RUN_TEST(test_xmodem_receive_naks_traversal_filename);
     RUN_TEST(test_xmodem_can_mid_receive_removes_the_file);
-    RUN_TEST(test_xmodem_can_after_eot_removes_completed_file);
+    RUN_TEST(test_xmodem_can_while_idle_keeps_the_completed_file);
+    RUN_TEST(test_xmodem_can_mid_transmit_keeps_the_source_file);
+    RUN_TEST(test_xmodem_managed_refuses_writes_but_not_reads);
     RUN_TEST(test_xmodem_new_start_abandons_interrupted_receive);
     RUN_TEST(test_xmodem_new_start_restarts_same_file);
     RUN_TEST(test_xmodem_seq0_after_wrap_is_data);

@@ -114,8 +114,7 @@ void test_lora_relayed_packet_forwarded_to_udp_exactly_once(void)
     runPipelineIngress(makeLoraBroadcast(REMOTE_NODE, RELAYED_ID, 3, 3, 0x42));
 
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "relayed LoRa broadcast must queue once on LoRa");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, udpRouter->udpSent.size(),
-                                     "relayed LoRa broadcast must emit once to UDP, not twice");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, udpRouter->udpSent.size(), "relayed LoRa broadcast must emit once to UDP, not twice");
     TEST_ASSERT_EQUAL_UINT32(RELAYED_ID, udpRouter->udpSent[0].id);
     TEST_ASSERT_EQUAL_UINT8(2, udpRouter->udpSent[0].hop_limit);
 }

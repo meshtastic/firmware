@@ -19,12 +19,19 @@ int16_t ChirpyRunnerGame::pickGapSteps()
     return static_cast<int16_t>(GAP_STEPS_MIN + static_cast<int16_t>(nextRandom() % (GAP_STEPS_MAX - GAP_STEPS_MIN + 1)));
 }
 
+int16_t ChirpyRunnerGame::pickCloudY()
+{
+    // Below the score row; the band deepens with the sky on taller displays.
+    const uint32_t band = 10u + static_cast<uint32_t>(height - BOARD_H) / 2;
+    return static_cast<int16_t>(10 + nextRandom() % band);
+}
+
 void ChirpyRunnerGame::resetClouds()
 {
     // Spread the clouds across the sky at staggered x, at varied heights near the top.
     for (uint8_t i = 0; i < CLOUD_COUNT; i++) {
         cloud[i].xSub = static_cast<int32_t>(i * (BOARD_W / CLOUD_COUNT) + 6) * SUBPX;
-        cloud[i].y = static_cast<int16_t>(10 + nextRandom() % 10u); // 10..19 (below the score row)
+        cloud[i].y = pickCloudY();
     }
 }
 
@@ -35,7 +42,7 @@ void ChirpyRunnerGame::scrollClouds()
         cloud[i].xSub -= CLOUD_SPEED_SUB;
         if (cloud[i].xSub / SUBPX + CLOUD_W < 0) {
             cloud[i].xSub = static_cast<int32_t>(BOARD_W + nextRandom() % 24u) * SUBPX;
-            cloud[i].y = static_cast<int16_t>(10 + nextRandom() % 10u);
+            cloud[i].y = pickCloudY();
         }
     }
 }
@@ -153,8 +160,8 @@ bool ChirpyRunnerGame::step()
             continue;
         const int16_t ox = obstacleX(i);
         const int16_t oxr = ox + obst[i].w;
-        const int16_t oTop = GROUND_Y - obst[i].h;
-        if (hx < oxr && hxr > ox && hTop < GROUND_Y && hBottom > oTop) {
+        const int16_t oTop = groundY() - obst[i].h;
+        if (hx < oxr && hxr > ox && hTop < groundY() && hBottom > oTop) {
             alive = false;
             return false;
         }
@@ -179,6 +186,13 @@ bool ChirpyRunnerGame::step()
 ChirpyRunner::ChirpyRunner()
 {
     scores_.load();
+}
+
+void ChirpyRunner::start(uint32_t seed)
+{
+    if (screen && screen->getDisplayDevice())
+        game.setHeight(screen->getDisplayDevice()->getHeight());
+    game.reset(seed);
 }
 
 void ChirpyRunner::handleInput(const InputEvent *event)
@@ -261,7 +275,7 @@ void ChirpyRunner::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
     display->drawString(x + 2, y, buf);
 
     // Ground line.
-    display->drawLine(x, y + ChirpyRunnerGame::GROUND_Y, x + display->getWidth() - 1, y + ChirpyRunnerGame::GROUND_Y);
+    display->drawLine(x, y + game.groundY(), x + display->getWidth() - 1, y + game.groundY());
 
     // Obstacles drawn as little buildings: a solid tower with two columns of punched-out windows
     // (dark holes). On colour displays the walls cycle colour every 10 spawns and the windows glow
@@ -272,7 +286,7 @@ void ChirpyRunner::drawPlaying(OLEDDisplay *display, int16_t x, int16_t y)
         const int16_t oh = game.obstacleH(i);
         const int16_t ow = game.obstacleW(i);
         const int16_t oxp = x + game.obstacleX(i);
-        const int16_t oyp = y + ChirpyRunnerGame::GROUND_Y - oh;
+        const int16_t oyp = y + game.groundY() - oh;
 
         display->setColor(WHITE);
         display->fillRect(oxp, oyp, ow, oh);
