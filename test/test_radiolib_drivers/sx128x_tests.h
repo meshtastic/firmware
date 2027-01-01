@@ -97,7 +97,15 @@ static void test_sx128x_other_setters_and_modes_succeed()
 
 static int16_t sx128xBegin(SX1280 &radio)
 {
-    return radio.begin(2440.0, 812.5, 9, 7, 0x12, 10, 16);
+    ConfigLoRa_t cfg;
+    cfg.frequency = RADIOLIB_UNIT_MEGA(2440);
+    cfg.bandwidth = 812500;
+    cfg.spreadingFactor = 9;
+    cfg.codingRate = 7;
+    cfg.syncWord = 0x12;
+    cfg.power = 10;
+    cfg.preambleLength = 16;
+    return radio.begin(cfg);
 }
 
 // The framing begin() leaves is the one the setter tests above assume.
