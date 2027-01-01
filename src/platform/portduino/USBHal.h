@@ -91,8 +91,9 @@ class Ch341Hal : public RadioLibHal
         memcpy(_product_string, pinedio.product_string, len);
     }
 
-    void init() override {}
-    void term() override {}
+    // int16_t since RadioLib 8.0; nothing to do here, so nothing can fail
+    int16_t init() override { return RADIOLIB_ERR_NONE; }
+    int16_t term() override { return RADIOLIB_ERR_NONE; }
 
     // GPIO-related methods (pinMode, digitalWrite etc.) should check
     // RADIOLIB_NC as an alias for non-connected pins
@@ -224,13 +225,16 @@ class Ch341Hal : public RadioLibHal
         return 0;
     }
 
-    void spiBegin() {}
+    int16_t spiBegin() { return RADIOLIB_ERR_NONE; }
     void spiBeginTransaction() {}
 
-    void spiTransfer(uint8_t *out, size_t len, uint8_t *in)
+    // Reports failure since RadioLib 8.0, which propagates it up from the HAL. A ch341 left in its error
+    // state, or a transfer the adapter refused, used to read back as a clean transfer of whatever was in
+    // the buffer, so the driver took the reply apart as if the chip had answered.
+    int16_t spiTransfer(uint8_t *out, size_t len, uint8_t *in)
     {
         if (checkError()) {
-            return;
+            return RADIOLIB_ERR_SPI_CMD_FAILED;
         }
         busyLowAtUs.reset();
         afterSpi = true;
@@ -244,11 +248,13 @@ class Ch341Hal : public RadioLibHal
 #endif
         if (ret < 0) {
             std::cerr << "Could not perform SPI transfer: " << ret << std::endl;
+            return RADIOLIB_ERR_SPI_CMD_FAILED;
         }
+        return RADIOLIB_ERR_NONE;
     }
 
     void spiEndTransaction() {}
-    void spiEnd() {}
+    int16_t spiEnd() { return RADIOLIB_ERR_NONE; }
     bool checkError()
     {
         if (pinedio.in_error) {

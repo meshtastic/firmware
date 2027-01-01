@@ -102,17 +102,19 @@ class RecordingHal : public RadioLibHal
     RadioLibTime_t millis() override { return (nowUs += 1000) / 1000; }
     RadioLibTime_t micros() override { return nowUs += 1000; }
     long pulseIn(uint32_t, uint32_t, RadioLibTime_t) override { return 0; }
-    void spiBegin() override {}
+    int16_t spiBegin() override { return RADIOLIB_ERR_NONE; }
     void spiBeginTransaction() override {}
     void spiEndTransaction() override {}
-    void spiEnd() override {}
+    int16_t spiEnd() override { return RADIOLIB_ERR_NONE; }
 
-    void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override
+    // int16_t since RadioLib 8.0. The modelled bus never fails: a chip that refuses a command answers
+    // with a status byte, which is what the Check/Reply machinery below is for.
+    int16_t spiTransfer(uint8_t *out, size_t len, uint8_t *in) override
     {
         transactions.emplace_back(out, out + len);
         if (registerEcho) {
             echoRegisters(out, len, in);
-            return;
+            return RADIOLIB_ERR_NONE;
         }
         // A due deferred reply wins over a direct match, and the first due one wins over any other: each
         // targets one transaction, so two due together is a test bug. Copies, so reply() cannot invalidate one.
@@ -140,6 +142,7 @@ class RecordingHal : public RadioLibHal
                 pending.emplace_back(Reply{{}, 1, {c.status}, defaultFill}, 1);
         for (size_t i = 0; i < len; i++)
             in[i] = !r ? defaultFill : (i < r->head.size() ? r->head[i] : r->fill);
+        return RADIOLIB_ERR_NONE;
     }
 
   private:

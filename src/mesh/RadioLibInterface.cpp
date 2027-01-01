@@ -46,13 +46,15 @@ void LockingArduinoHal::spiEndTransaction()
 }
 
 #if RADIO_SPI_BULK
-void LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
+int16_t LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
 {
 #if defined(ARDUINO_ARCH_ESP32)
     spi->transferBytes(out, in, len);
 #else
     spi->transfer(out, in, len); // on nRF52 one EasyDMA transfer, not one per byte
 #endif
+    // As ArduinoHal: the Arduino SPI API cannot report a transfer failure
+    return RADIOLIB_ERR_NONE;
 }
 #endif
 
