@@ -209,6 +209,8 @@ No longer populated on PCB
 #define VBAT_AR_INTERNAL AR_INTERNAL_3_0
 #define ADC_MULTIPLIER (4.916F)
 
+#define NRF_APM // USB VBUS detection via nrfx_power_usbstatus_get()
+
 // rf52840 AIN2 = Pin 4
 // commented out due to power leakage of 2.9mA in shutdown state see reported issue #8801
 // #define BATTERY_LPCOMP_INPUT NRF_LPCOMP_INPUT_2 //UNSAFE
