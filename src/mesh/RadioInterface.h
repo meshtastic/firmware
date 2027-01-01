@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FastModem.h"
 #include "MemoryPool.h"
 #include "MeshTypes.h"
 #include "Observer.h"
@@ -99,6 +100,10 @@ class RadioInterface
     uint8_t sf = 9;
     uint8_t cr = 5;
 
+    // GFSK presets (SX126x). Their scheduling timing comes from RadioLibInterface::getRadioTiming().
+    FastModemParams fastModem;
+    bool isFastModem() const { return fastModem.modulation != MODULATION_LORA; }
+
     // Fallback per-band counts for a driver that states nothing of its own. Every driver in the tree
     // states its own, and they do NOT all agree: the slot has to match the scan each part really runs,
     // so a mesh mixing RF95 (2.25 symbols, fixed in hardware) with SX126x/LR (4) runs two slot lengths.
@@ -197,6 +202,9 @@ class RadioInterface
     /// multiband chips like the LR1121 keep the default.
     virtual bool supportsSubGhz() { return true; }
 
+    /// Whether the chip can run the presets of this modulation
+    virtual bool supportsModulation(RadioModulation m) { return m == MODULATION_LORA; }
+
     /// Prepare hardware for sleep.  Call this _only_ for deep sleep, not needed for light sleep.
     virtual bool sleep() { return true; }
 
@@ -254,6 +262,9 @@ class RadioInterface
 
     /** The worst-case SNR_based packet delay */
     [[nodiscard]] uint32_t getTxDelayMsecWeightedWorst(float snr);
+
+    /** SNR that weights a rebroadcast of p: its rx_snr, or an estimate where the modem measures none */
+    [[nodiscard]] virtual float getRelaySnr(const meshtastic_MeshPacket *p) const { return p->rx_snr; }
 
     /** Returns true if we should rebroadcast early like a ROUTER */
     [[nodiscard]] bool shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p);

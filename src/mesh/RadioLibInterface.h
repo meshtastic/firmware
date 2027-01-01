@@ -517,6 +517,41 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Put radioBuffer's first numbytes on air; a subclass may launch a payload it staged during the scan */
     virtual int16_t launchTransmit(size_t numbytes);
 
+    /** SNR to report for the frame just read. GFSK measures none, so their packets carry 0, as any packet without
+     *  a measured SNR does; their relay weighting uses getRelaySnr() instead. */
+    float getRxSNR() { return isFastModem() ? 0 : iface->getSNR(); }
+
+    /** GFSK channel sense (there is no CAD outside LoRa): busy while a frame is being received, or while
+     *  the RSSI is 10 dB over the larger of the preset's sensitivity and the noise floor. */
+    bool isFastChannelActive();
+
+    /** End of our last transmission (0 = none yet), for the radio's minimum gap between transmissions */
+    uint32_t lastTxEndMsec = 0;
+    void noteTxEnd();
+    /** How much of getRadioTiming().minDelayMsec is still to run since our last transmission ended */
+    uint32_t minTxGapRemainingMsec(uint32_t now) const;
+
+    // GFSK frames are short, so slots are bounded by MCU latency, not by a LoRa CAD
+    static constexpr uint32_t FAST_SLOT_TIME_MSEC = 1;
+    // A receiver must read each frame out before the next one overwrites the chip buffer
+    static constexpr uint32_t FAST_MIN_TX_GAP_MSEC = 10;
+    static constexpr uint32_t FAST_PROCESSING_TIME_MSEC = 1000;
+
+    RadioTiming getRadioTiming() const override
+    {
+        return isFastModem() ? RadioTiming{FAST_SLOT_TIME_MSEC, FAST_PROCESSING_TIME_MSEC, FAST_MIN_TX_GAP_MSEC}
+                             : RadioInterface::getRadioTiming();
+    }
+
+    /** GFSK: the margin of the packet's RSSI over the preset's sensitivity, mapped onto the LoRa SNR range, so
+     *  far nodes (small margin) still relay first. Only weights the relay delay; never reported as rx_snr. */
+    float getRelaySnr(const meshtastic_MeshPacket *p) const override
+    {
+        if (!isFastModem())
+            return RadioInterface::getRelaySnr(p);
+        return constrain((float)p->rx_rssi - fastModem.sensitivityDbm - 20.0f, -20.0f, 10.0f);
+    }
+
     /** The packet the running channel scan is clearing the way for, so the scan can stage it; null otherwise */
     meshtastic_MeshPacket *scanForTx = nullptr;
 

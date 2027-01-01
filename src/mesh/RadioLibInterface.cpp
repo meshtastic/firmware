@@ -605,6 +605,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
             if (!adoptReceiveArmedFromIsr())
                 startReceive();
         }
+        noteTxEnd();
         setTransmitDelay();
         finishSentPacket(sent); // outside the lock: it only logs airtime and prints
         break;
@@ -680,6 +681,10 @@ void RadioLibInterface::onNotify(uint32_t notification)
                 if (txp->tx_after && !Throttle::deadlinePassedAt(now, txp->tx_after)) {
                     // There's still some delay pending on this packet, so resume waiting for it to elapse
                     notifyLater(txp->tx_after - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+                } else if (const uint32_t gap = minTxGapRemainingMsec(now)) {
+                    // The backoff already holds the radio's minimum delay, but a packet whose tx_after was set long
+                    // ago would otherwise leave right behind our last frame: keep the gap a receiver needs
+                    notifyLater(gap, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
                 } else if (const RadioTxHook::PreTxAction action = RadioTxHooks::beforeTransmit(this, txp);
                            action == RadioTxHook::PRETX_DROP) {
                     // A module refuses this packet on the radio config we are holding: drop it rather
@@ -727,6 +732,40 @@ void RadioLibInterface::onNotify(uint32_t notification)
     default:
         assert(0); // We expected to receive a valid notification from the ISR
     }
+}
+
+void RadioLibInterface::noteTxEnd()
+{
+    const uint32_t now = Time::getMillis();
+    lastTxEndMsec = now ? now : 1;
+}
+
+uint32_t RadioLibInterface::minTxGapRemainingMsec(uint32_t now) const
+{
+    const uint32_t minGap = getRadioTiming().minDelayMsec;
+    if (!minGap || !lastTxEndMsec)
+        return 0;
+    const uint32_t since = now - lastTxEndMsec;
+    return since < minGap ? minGap - since : 0;
+}
+
+bool RadioLibInterface::isFastChannelActive()
+{
+    // A fixed level would sit inside the noise of the wide GFSK filters, so nodes would keep backing off on an
+    // idle channel; hence the margin over the larger of the preset's sensitivity and the measured noise floor.
+    if (!isReceiving) {
+        startReceive();
+        delayMicroseconds(100);
+    }
+    if (isActivelyReceiving())
+        return true;
+    int32_t threshold = max((int32_t)fastModem.sensitivityDbm, (int32_t)getNoiseFloor()) + 10;
+    int16_t rssi = getCurrentRSSI();
+    if (rssi > threshold) {
+        LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
+        return true;
+    }
+    return false;
 }
 
 void RadioLibInterface::setTransmitDelay(bool allowShorten)
@@ -809,7 +848,7 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
                 packetPool.release(p);
             return;
         }
-        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(getRelaySnr(p)));
         bool dropped = false;
         if (txQueue.enqueue(p, &dropped)) {
             LOG_TRACE("Move queued packet to late rebroadcast window %ums from now", (uint32_t)(p->tx_after - millis()));
@@ -1543,7 +1582,7 @@ void RadioLibInterface::readOutFromTask()
     }
     if (f.info.state == RADIOLIB_ERR_NONE && fifoShort)
         f.info.state = RADIOLIB_ERR_PACKET_TOO_SHORT; // after the flag check: readData() cleared them as for a good frame
-    f.info.snr = iface->getSNR();
+    f.info.snr = getRxSNR();
     f.info.rssi = rssiAtAntenna(lround(iface->getRSSI()));
     f.info.len = (uint16_t)len;
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a

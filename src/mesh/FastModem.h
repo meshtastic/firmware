@@ -1,0 +1,22 @@
+#pragma once
+
+#include <stdint.h>
+
+enum RadioModulation : uint8_t { MODULATION_LORA = 0, MODULATION_GFSK };
+
+/// Physical parameters of a non-LoRa preset
+struct FastModemParams {
+    RadioModulation modulation = MODULATION_LORA;
+    uint16_t bitrateKbps = 0;  // raw on-air bit rate
+    float bwKHz = 0;           // channel width, used for channel planning
+    int8_t sensitivityDbm = 0; // SX1262 datasheet, BER 0.1 %, interpolated between its rows
+    float freqDevKHz = 0;
+    float rxBwKHz = 0; // receiver filter, DSB
+};
+
+/// GFSK time on air in microseconds: preamble, 4-byte sync word, length field, payload, 2-byte CRC
+inline uint32_t gfskPacketTimeUs(uint32_t pl, uint32_t bitrateKbps, uint32_t preambleBits, uint32_t lengthFieldBits)
+{
+    uint32_t bits = preambleBits + 32 + lengthFieldBits + 8 * pl + 16;
+    return (bits * 1000 + bitrateKbps - 1) / bitrateKbps;
+}

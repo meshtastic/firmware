@@ -46,9 +46,10 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_STD[] = {
     PRESET(LONG_FAST),     PRESET(LONG_SLOW),   PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST),  PRESET(SHORT_SLOW), PRESET(SHORT_FAST),
     PRESET(LONG_MODERATE), PRESET(SHORT_TURBO), PRESET(LONG_TURBO),  PRESET(MEDIUM_TURBO), MODEM_PRESET_END};
 
+// The GFSK presets need an SX126x (applyModemConfig() refuses them on other chips)
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_EU_868[] = {
-    PRESET(LONG_FAST),  PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW),   PRESET(MEDIUM_FAST),
-    PRESET(SHORT_SLOW), PRESET(SHORT_FAST), PRESET(LONG_MODERATE), MODEM_PRESET_END};
+    PRESET(LONG_FAST),     PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST), PRESET(SHORT_SLOW), PRESET(SHORT_FAST),
+    PRESET(LONG_MODERATE), PRESET(GFSK_TURBO), PRESET(GFSK_FAST),   PRESET(GFSK_MEDIUM), PRESET(GFSK_LONG),  MODEM_PRESET_END};
 
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_UNDEF[] = {PRESET(LONG_FAST), MODEM_PRESET_END};
 
@@ -769,8 +770,12 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
             // advertises exactly its own enforced profile list.
             const meshtastic_Config_LoRaConfig_ModemPreset *advertised =
                 isSwappableEuRegion(r->code) ? PRESETS_EU_SUPERSET : r->profile->presets;
-            for (size_t i = 0; advertised[i] != MODEM_PRESET_END && grp.presets_count < maxPresets; i++)
+            for (size_t i = 0; advertised[i] != MODEM_PRESET_END && grp.presets_count < maxPresets; i++) {
+                // Not in meshtastic/protobufs, so clients would not know them; they are set by number
+                if (isFastModemPreset(advertised[i]))
+                    continue;
                 grp.presets[grp.presets_count++] = advertised[i];
+            }
         }
 
         // Map this region to its group (capacity checked at the top of the loop).
@@ -932,7 +937,7 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
     //  high SNR = large CW size (Long Delay)
     //  low SNR = small CW size (Short Delay)
-    float snr = p->rx_snr;
+    float snr = getRelaySnr(p);
     const auto timing = getRadioTiming();
     uint32_t delay = timing.minDelayMsec;
     uint8_t CWsize = getCWsize(snr);
@@ -1497,6 +1502,17 @@ void RadioInterface::applyModemConfig()
             clampConfigLora(loraConfig);
             newRegion = myRegion = getRegion(loraConfig.region);
         }
+        if (isFastModemPreset(loraConfig.modem_preset) &&
+            (!fastModemParams(loraConfig.modem_preset, newRegion->wideLora, fastModem) ||
+             !supportsModulation(fastModem.modulation))) {
+            LOG_ERROR("This radio cannot run preset %s in %s, using %s",
+                      DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, true), newRegion->name,
+                      DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true));
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            loraConfig.modem_preset = newRegion->getDefaultPreset();
+            channels.onConfigChanged(); // the default channel is named after the preset, so rehash it
+        }
+        fastModemParams(loraConfig.modem_preset, newRegion->wideLora, fastModem);
         uint8_t newcr;
         modemPresetToParams(loraConfig.modem_preset, newRegion->wideLora, bw, sf, newcr);
         // If custom CR is being used already, check if the new preset is higher
@@ -1513,6 +1529,7 @@ void RadioInterface::applyModemConfig()
         }
 
     } else { // if not using preset, then just use the custom settings
+        fastModem = FastModemParams();
         if (validateConfigLora(loraConfig)) {
         } else {
             LOG_WARN("Invalid LoRa config, can't apply modem config - fall back to %s defaults", newRegion->name);
@@ -1572,7 +1589,7 @@ void RadioInterface::applyModemConfig()
     }
 
     slotTimeMsec = computeSlotTimeMsec();
-    preambleTimeMsec = preambleLength * (pow_of_2(sf) / bw);
+    preambleTimeMsec = isFastModem() ? 1 : preambleLength * (pow_of_2(sf) / bw);
 
     LOG_INFO("Radio freq=%.3f, config.lora.frequency_offset=%.3f", freq, loraConfig.frequency_offset);
     LOG_INFO("Set radio: region=%s, name=%s, config=%u, ch=%d, power=%d", newRegion->name, channelName, loraConfig.modem_preset,
@@ -1587,7 +1604,7 @@ void RadioInterface::applyModemConfig()
     }
     LOG_INFO("channel_num: %d", channel_num + 1);
     LOG_INFO("frequency: %f", getFreq());
-    LOG_INFO("Slot time: %u msec, preamble time: %u msec", slotTimeMsec, preambleTimeMsec);
+    LOG_INFO("Slot time: %u msec, preamble time: %u msec", getRadioTiming().slotMsec, preambleTimeMsec);
 } // end of applyModemConfig
 
 /** Slottime is the time to detect a transmission has started, consisting of:

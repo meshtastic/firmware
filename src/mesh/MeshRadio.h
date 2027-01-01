@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FastModem.h"
 #include "MemoryPool.h"
 #include "MeshTypes.h"
 #include "PointerQueue.h"
@@ -213,9 +214,50 @@ static inline uint16_t clampBandwidthCode(uint16_t bwCode)
     return bwCode;
 }
 
+/// GFSK presets: a local extension (72..75), not part of meshtastic/protobufs
+static inline bool isFastModemPreset(meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    return preset >= PRESET(GFSK_TURBO) && preset <= PRESET(GFSK_LONG);
+}
+
+static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, FastModemParams &p)
+{
+    p = FastModemParams();
+    if (wideLora)
+        return false; // sub-GHz presets only
+    // Each fits one 250 kHz channel (EU_868's 869.4-869.65 MHz band), with the smallest receiver filter that holds
+    // Carson's bandwidth (br + 2 * deviation) plus crystal offset.
+    switch (preset) {
+    case PRESET(GFSK_TURBO): // modulation index 0.5: 225 kHz occupied
+        p = {MODULATION_GFSK, 150, 250.0f, -105, 37.5f, 234.3f};
+        break;
+    case PRESET(GFSK_FAST): // index 1 from here down
+        p = {MODULATION_GFSK, 100, 250.0f, -106, 50.0f, 234.3f};
+        break;
+    case PRESET(GFSK_MEDIUM):
+        p = {MODULATION_GFSK, 50, 250.0f, -108, 25.0f, 117.3f};
+        break;
+    case PRESET(GFSK_LONG):
+        p = {MODULATION_GFSK, 25, 250.0f, -111, 12.5f, 58.6f};
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
 static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, float &bwKHz, uint8_t &sf,
                                        uint8_t &cr)
 {
+    FastModemParams fast;
+    if (fastModemParams(preset, wideLora, fast)) {
+        // sf/cr are unused by these modems; keep LoRa-valid values for code that still reads them
+        bwKHz = fast.bwKHz;
+        sf = 7;
+        cr = 5;
+        return;
+    }
+
     switch (preset) {
     case PRESET(SHORT_TURBO):
         bwKHz = wideLora ? 1625.0f : 500.0f;
