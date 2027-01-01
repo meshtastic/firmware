@@ -397,12 +397,9 @@ int x2GetVolume()
 bool x2SetVolume(int volume)
 {
     volume = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
-    if (volume == audioVolume)
-        return true;
     audioVolume = volume;
-    if (codecActive && !codecSuspended)
-        codecWriteVolume(volume);
-    return x2SaveVolume(volume);
+    const bool applied = !codecActive || codecSuspended || codecWriteVolume(volume);
+    return x2SaveVolume(volume) && applied;
 }
 
 // Called by AudioThread once I2S is running, before any sample is played.

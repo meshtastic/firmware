@@ -2563,7 +2563,7 @@ void menuHandler::volumeMenu()
             menuQueue = NotificationsMenu;
             screen->runNow();
         } else if (!AUDIO_SET_VOLUME(levels[selected])) {
-            LOG_WARN("Volume not saved");
+            LOG_WARN("Volume not set or not saved");
         }
     };
     bannerOptions.InitialSelected = current;
