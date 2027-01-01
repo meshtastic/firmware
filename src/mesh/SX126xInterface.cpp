@@ -298,9 +298,14 @@ int16_t SX126xInterface::setGfskFrame()
 #if !MESHTASTIC_EXCLUDE_FAST_MODEM
 bool SX126xInterface::fastModemConfigLost()
 {
-    uint8_t sync[sizeof(FAST_SYNC_WORD)] = {}; // stays zero, so reads as lost, if the chip does not answer
-    (void)module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_SYNC_WORD_0, sizeof(sync), sync);
-    return memcmp(sync, FAST_SYNC_WORD, sizeof(sync)) != 0;
+    // Twice before it counts: one bad transfer must not reset a healthy radio
+    for (int i = 0; i < 2; i++) {
+        uint8_t sync[sizeof(FAST_SYNC_WORD)] = {}; // stays zero, so reads as lost, if the chip does not answer
+        (void)module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_SYNC_WORD_0, sizeof(sync), sync);
+        if (memcmp(sync, FAST_SYNC_WORD, sizeof(sync)) == 0)
+            return false;
+    }
+    return true;
 }
 #endif
 

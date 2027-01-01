@@ -138,7 +138,7 @@ static void test_sx126x_fastModemConfigLost_reads_the_sync_word_back()
         answer.insert(answer.end(), c.sync.begin(), c.sync.end());
         hal.reply({RADIOLIB_SX126X_CMD_READ_REGISTER, 0x06, 0xC0}, 0x04, answer);
         TEST_ASSERT_EQUAL(c.lost, iface.fastModemConfigLost());
-        TEST_ASSERT_EQUAL_UINT32(1, hal.transactions.size());
+        TEST_ASSERT_EQUAL_UINT32(c.lost ? 2 : 1, hal.transactions.size()); // a bad read is repeated before it counts
     }
 }
 

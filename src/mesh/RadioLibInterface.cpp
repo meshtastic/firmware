@@ -755,8 +755,10 @@ uint32_t RadioLibInterface::minTxGapRemainingMsec(uint32_t now) const
 bool RadioLibInterface::isFastChannelActive()
 {
     if (fastModemConfigLost()) {
-        if (!maybeRecoverChipStateLoss())
-            return false; // as after a failed LoRa scan: a dead chip fails startSend() safely
+        // A chip that answers but is not restored would send on its reset defaults, so hold TX until the recovery throttle
+        // lets us set it up. One that does not answer reads as clear, as after a failed LoRa scan: startSend() fails safely.
+        if (!maybeRecoverChipStateLoss() && iface->standby() != RADIOLIB_ERR_NONE)
+            return false;
         startReceive();
         return true; // listen on the restored settings before sending
     }
@@ -784,7 +786,8 @@ bool RadioLibInterface::isFastChannelActive()
 
 bool RadioLibInterface::fastBusyLimitReached(uint32_t now)
 {
-    // A reading from long ago belongs to an earlier packet; only an unbroken run of them counts
+    // A reading from long ago belongs to an earlier packet; only an unbroken run of them counts. The run outlives the
+    // packet it releases, so steady interference costs a queue one wait, not one for each packet.
     if (!fastBusyLastMsec || now - fastBusyLastMsec >= FAST_BUSY_LIMIT_MSEC)
         fastBusySinceMsec = now;
     fastBusyLastMsec = Time::skipZero(now);
@@ -1076,7 +1079,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         LOG_ERROR("Ignore rx packet, error=%d (maybe id=0x%08x fr=0x%08x to=0x%08x flags=0x%02x rxSNR=%g rxRSSI=%i "
                   "nextHop=0x%x relay=0x%x)",
                   state, radioBuffer.header.id, radioBuffer.header.from, radioBuffer.header.to, radioBuffer.header.flags,
-                  captured ? captured->snr : iface->getSNR(), captured ? (long)captured->rssi : lround(iface->getRSSI()),
+                  captured ? captured->snr : getRxSNR(), captured ? (long)captured->rssi : lround(iface->getRSSI()),
                   radioBuffer.header.next_hop, radioBuffer.header.relay_node);
         rxBad++;
 
@@ -1365,6 +1368,15 @@ void RadioLibInterface::periodicRadioMaintenance()
         if (maybeRecoverChipStateLoss())
             startReceive();
         return; // a chip just re-inited (or still dead) has no use for an AGC reset this tick
+    }
+    // A node that only listens never gets to the check before a send, and would stay deaf after a silent reset
+    if (isFastModem()) {
+        RadioSequence seq(this);
+        if (!sendingPacket && fastModemConfigLost()) {
+            if (maybeRecoverChipStateLoss())
+                startReceive();
+            return;
+        }
     }
     // resetAGC() ends in startReceive(), whose standby would run a queued packet's TX delay, start it and cut it off.
     if (hasQueuedTx())

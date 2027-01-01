@@ -736,6 +736,8 @@ class FakeIrqRadio : public PhysicalLayer
     uint32_t clearedIrqFlags = 0;
 
     uint32_t getIrqFlags() override { return irqFlags; }
+    int16_t standbyResult = RADIOLIB_ERR_NONE;
+    int16_t standby(uint8_t) override { return standbyResult; }
     int16_t clearIrqFlags(uint32_t irq) override
     {
         clearedIrqFlags |= irq;
@@ -2162,12 +2164,37 @@ static void test_fastChannel_aResetChipIsSetUpAgainBeforeSending()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->rxStarts, "the re-init left the chip in standby");
     TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
 
+    // Another reset inside the recovery throttle: the chip answers, and would send on its defaults
+    Time::setTestMillis(110000);
+    radioIf->configLost = true;
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->isFastChannelActivePublic(), "not on reset defaults");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->recoveries, "throttled");
+
     // A chip that stays dead must not hold the queue: startSend() fails, as in LoRa
     Time::setTestMillis(200000);
-    radioIf->configLost = true;
+    phy.standbyResult = RADIOLIB_ERR_CHIP_NOT_FOUND;
     radioIf->recoveryWorks = false;
     TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
     TEST_ASSERT_EQUAL_UINT32(2, radioIf->recoveries);
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+// The check before a send never runs on a node that only listens: upkeep has to find the reset.
+static void test_fastChannel_aResetChipIsFoundWithNothingToSend()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    Time::setTestMillis(100000);
+
+    radioIf->periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf->recoveries);
+    radioIf->configLost = true;
+    radioIf->periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf->recoveries);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->rxStarts, "the re-init left the chip in standby");
 
     Time::useRealClock();
     delete radioIf;
@@ -2415,6 +2442,7 @@ void setup()
     RUN_TEST(test_fastChannel_lnaGainIsNotTraffic);
     RUN_TEST(test_fastChannel_steadyInterferenceHoldsTxOnlyForTheLimit);
     RUN_TEST(test_fastChannel_aResetChipIsSetUpAgainBeforeSending);
+    RUN_TEST(test_fastChannel_aResetChipIsFoundWithNothingToSend);
     RUN_TEST(test_preambleHeaderGrace_subGhzPresets);
     RUN_TEST(test_preambleHoldPeekable_onlyOnceTheHeaderWasDue);
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);
