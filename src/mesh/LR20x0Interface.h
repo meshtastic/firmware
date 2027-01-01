@@ -2,6 +2,29 @@
 #if RADIOLIB_EXCLUDE_LR2021 != 1
 #include "RadioLibInterface.h"
 
+/// readData() with the two steps RadioLib 8.0 left out of LR2021's: emptying the RX FIFO, which appends, so the next frame
+/// would be read from the remains of this one; and refusing a frame without a valid header (jgromes/RadioLib@24f23855).
+template <class T> class LR20x0FrameRead : public T
+{
+  public:
+    explicit LR20x0FrameRead(Module *mod) : T(mod), module(mod) {}
+
+    int16_t readData(uint8_t *data, size_t len) override
+    {
+        const bool headerValid = this->getIrqStatus() & RADIOLIB_LR2021_IRQ_LORA_HEADER_VALID; // T::readData() clears it
+        const int16_t state = T::readData(data, len);
+        if (state != RADIOLIB_ERR_NONE && state != RADIOLIB_ERR_CRC_MISMATCH && state != RADIOLIB_ERR_LORA_HEADER_DAMAGED)
+            return state; // nothing was read
+        // clearRxFifo() is private in RadioLib
+        const int16_t cleared = module->SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO, NULL, 0, true, true);
+        RADIOLIB_ASSERT(cleared);
+        return headerValid ? state : RADIOLIB_ERR_LORA_HEADER_DAMAGED; // we only ever use explicit headers
+    }
+
+  private:
+    Module *module;
+};
+
 // After TX_DONE the LR2021 waits in standby for the radio thread to restart RX, which a main-loop hold can stretch. With the
 // readout task, the TX_DONE interrupt has the task restart it instead.
 //
@@ -41,7 +64,7 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     /**
      * Specific module instance
      */
-    T lora;
+    LR20x0FrameRead<T> lora;
 
     int16_t getCurrentRSSI() override;
 
@@ -91,7 +114,7 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     /** Empty the TX FIFO of anything an earlier TX left behind, then hand the packet to RadioLib */
     int16_t launchTransmit(size_t numbytes) override;
 
-    /** Empty the RX FIFO of a frame nothing read out: RadioLib empties it only at the end of readData() */
+    /** Empty the RX FIFO of a frame nothing read out: only readData() empties it otherwise */
     void discardUnreadRxFrame() override;
 
     /** The RX FIFO's fill level against the frame length the chip reports; true where the level cannot be read */
