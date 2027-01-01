@@ -215,7 +215,7 @@ bool RF95Interface::reinitChip()
     LOG_INFO("Power output set to %d", power);
 
     if (res == RADIOLIB_ERR_NONE)
-        res = lora->setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+        res = lora->setCRC(true);
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("RF95 re-init failed %s%d", radioLibErr, res);
@@ -401,7 +401,7 @@ bool RF95Interface::isChannelActive()
     if (result == RADIOLIB_ERR_NONE) {
         result = lora->scanChannel();
 
-        if (result == RADIOLIB_PREAMBLE_DETECTED) {
+        if (result == RADIOLIB_LORA_DETECTED) {
             // LOG_DEBUG("Channel is busy");
             return true;
         }
