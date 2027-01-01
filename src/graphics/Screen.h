@@ -31,6 +31,7 @@ enum notificationTypeEnum {
     // Arcade-style initials entry: like number_picker/hex_picker, but each position cycles
     // through A-Z and 0-9. The assembled string is returned via a text (std::string) callback.
     alphanumeric_picker,
+    contact_qr,
 };
 
 struct BannerOverlayOptions {
@@ -86,6 +87,7 @@ class Screen
     bool isShowingModuleFrame(const MeshModule *) const { return false; }
     void showSimpleBanner(const char *message, uint32_t durationMs = 0) {}
     void showOverlayBanner(const BannerOverlayOptions &) {}
+    void showContactQR(uint32_t = 0) {}
     void setFrames(FrameFocus focus) {}
     void endAlert() {}
     bool getIsI2cScreen() const { return false; }
@@ -293,6 +295,7 @@ class Screen : public concurrency::OSThread
     OLEDDISPLAY_GEOMETRY geometry;
 
     bool isOverlayBannerShowing();
+    void flushDeferredFrameRebuild();
 
     // Thread-safe snapshot of whether the text-message frame is currently shown.
     bool isTextMessageFrameShown() const;
@@ -396,6 +399,7 @@ class Screen : public concurrency::OSThread
                                 std::function<void(const std::string &)> bannerCallback);
     void showTextInput(const char *header, const char *initialText, uint32_t durationMs,
                        std::function<void(const std::string &)> textCallback);
+    void showContactQR(uint32_t targetNodeNum = 0);
 
     void requestMenu(graphics::menuHandler::screenMenus menuToShow)
     {
@@ -449,6 +453,12 @@ class Screen : public concurrency::OSThread
             LASTCHAR = 0;
             SKIPREST = false;
             return ch;
+        }
+
+        // A new UTF-8 lead byte starts a fresh character (OLEDDisplay::drawString runs
+        // getStringWidth before drawStringInternal, leaving SKIPREST set on emoji-only strings).
+        if ((ch & 0xC0) == 0xC0) {
+            SKIPREST = false;
         }
 
         uint8_t last = LASTCHAR; // get last char
@@ -907,6 +917,9 @@ class Screen : public concurrency::OSThread
     // True if any module frame -- or the games frame, which is not a moduleFrame -- is currently
     // holding the D-pad. Shared by the input router and isInteractionBusy().
     bool anyModuleInterceptingInput();
+
+    bool pendingFrameRebuild = false;
+    FrameFocus pendingFrameFocus = FOCUS_PRESERVE;
 
     OLEDDisplayUi *ui;
 };

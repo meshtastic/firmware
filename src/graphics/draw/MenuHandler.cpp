@@ -15,6 +15,7 @@
 #include "UptimeClock.h"
 #include "buzz.h"
 #include "graphics/Backlight.h"
+#include "graphics/ContactQR.h"
 #include "graphics/Screen.h"
 #include "graphics/SharedUIDisplay.h"
 #include "graphics/TFTColorRegions.h"
@@ -181,6 +182,7 @@ void launchReplyForMessage(const StoredMessage &message, bool freetext)
 
 menuHandler::screenMenus menuHandler::menuQueue = MenuNone;
 uint32_t menuHandler::pickedNodeNum = 0;
+uint32_t menuHandler::contactQrNodeNum = 0;
 meshtastic_Config_LoRaConfig_RegionCode menuHandler::pendingRegion = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
 bool test_enabled = false;
 uint8_t test_count = 0;
@@ -1288,7 +1290,7 @@ static int countSendableChannels()
 
 void menuHandler::homeBaseMenu()
 {
-    enum optionsNumbers { Back, Mute, Backlight, Position, NodeInfoChannel, Preset, Freetext, Sleep, enumEnd };
+    enum optionsNumbers { Back, Mute, Backlight, Position, NodeInfoChannel, ContactQR, Preset, Freetext, Sleep, enumEnd };
 
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
@@ -1320,6 +1322,12 @@ void menuHandler::homeBaseMenu()
         optionsArray[options] = "Node Info on Ch";
         optionsEnumArray[options++] = NodeInfoChannel;
     }
+#if HAS_CONTACT_QR
+    if (ContactQR::isAvailable(nodeDB ? nodeDB->getNodeNum() : 0, owner, screen ? screen->getHeight() : 0)) {
+        optionsArray[options] = "Contact QR";
+        optionsEnumArray[options++] = ContactQR;
+    }
+#endif
 
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Home Action";
@@ -1349,6 +1357,12 @@ void menuHandler::homeBaseMenu()
         } else if (selected == NodeInfoChannel) {
             menuHandler::menuQueue = menuHandler::NodeInfoChannelMenu;
             screen->runNow();
+#if HAS_CONTACT_QR
+        } else if (selected == ContactQR) {
+            menuHandler::contactQrNodeNum = 0;
+            menuHandler::menuQueue = menuHandler::ContactQRScreen;
+            screen->runNow();
+#endif
         } else if (selected == Preset) {
             cannedMessageModule->LaunchWithDestination(NODENUM_BROADCAST);
         } else if (selected == Freetext) {
@@ -1515,7 +1529,7 @@ void menuHandler::systemBaseMenu()
 
 void menuHandler::favoriteBaseMenu()
 {
-    enum optionsNumbers { Back, Preset, Freetext, GoToChat, Remove, TraceRoute, enumEnd };
+    enum optionsNumbers { Back, Preset, Freetext, GoToChat, Remove, TraceRoute, ContactQR, enumEnd };
 
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
@@ -1550,6 +1564,16 @@ void menuHandler::favoriteBaseMenu()
         optionsArray[options] = "Trace Route";
         optionsEnumArray[options++] = TraceRoute;
     }
+#if HAS_CONTACT_QR
+    static uint32_t contactQrTargetPeer = 0;
+    contactQrTargetPeer = peer;
+    const auto *peerNode = nodeDB ? nodeDB->getMeshNode(peer) : nullptr;
+    if (peerNode && ContactQR::isKeyAvailable(peerNode->num, peerNode->public_key.bytes, peerNode->public_key.size,
+                                              nodeInfoLiteIsLicensed(peerNode), screen ? screen->getHeight() : 0)) {
+        optionsArray[options] = "Contact QR";
+        optionsEnumArray[options++] = ContactQR;
+    }
+#endif
     optionsArray[options] = "Remove Favorite";
     optionsEnumArray[options++] = Remove;
 
@@ -1584,6 +1608,12 @@ void menuHandler::favoriteBaseMenu()
             if (traceRouteModule) {
                 traceRouteModule->launch(graphics::UIRenderer::currentFavoriteNodeNum);
             }
+#if HAS_CONTACT_QR
+        } else if (selected == ContactQR) {
+            menuHandler::contactQrNodeNum = contactQrTargetPeer;
+            menuHandler::menuQueue = menuHandler::ContactQRScreen;
+            screen->runNow();
+#endif
         }
     };
     screen->showOverlayBanner(bannerOptions);
@@ -1890,7 +1920,7 @@ void menuHandler::manageNodeMenu()
     if (!node) {
         return;
     }
-    enum optionsNumbers { Back, Favorite, Mute, TraceRoute, KeyVerification, Ignore, enumEnd };
+    enum optionsNumbers { Back, Favorite, Mute, TraceRoute, KeyVerification, ContactQR, Ignore, enumEnd };
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
@@ -1918,6 +1948,14 @@ void menuHandler::manageNodeMenu()
         optionsArray[options] = "Key Verification";
         optionsEnumArray[options++] = KeyVerification;
     }
+
+#if HAS_CONTACT_QR
+    if (ContactQR::isKeyAvailable(node->num, node->public_key.bytes, node->public_key.size, nodeInfoLiteIsLicensed(node),
+                                  screen ? screen->getHeight() : 0)) {
+        optionsArray[options] = "Contact QR";
+        optionsEnumArray[options++] = ContactQR;
+    }
+#endif
 
     if (nodeInfoLiteIsIgnored(node)) {
         optionsArray[options] = "Unignore Node";
@@ -1987,6 +2025,15 @@ void menuHandler::manageNodeMenu()
             }
             return;
         }
+
+#if HAS_CONTACT_QR
+        if (selected == ContactQR) {
+            menuHandler::contactQrNodeNum = menuHandler::pickedNodeNum;
+            menuHandler::menuQueue = menuHandler::ContactQRScreen;
+            screen->runNow();
+            return;
+        }
+#endif
 
         if (selected == Ignore) {
             auto n = nodeDB->getMeshNode(menuHandler::pickedNodeNum);
@@ -3783,6 +3830,14 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case NodeInfoChannelMenu:
         nodeInfoChannelMenu();
+        break;
+    case ContactQRScreen:
+#if HAS_CONTACT_QR
+        if (screen) {
+            screen->showContactQR(contactQrNodeNum);
+        }
+#endif
+        contactQrNodeNum = 0;
         break;
 #if HAS_LORA_FEM
     case LoraFemLnaToggleMenu:

@@ -73,6 +73,7 @@ extern NicheGraphics::BaseUIEInkDisplay *setupNicheGraphicsBaseUI();
 #include "gps/GeoCoord.h"
 #include "gps/RTC.h"
 #include "graphics/Backlight.h"
+#include "graphics/ContactQR.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
 #include "graphics/TFTPalette.h"
@@ -461,6 +462,108 @@ void Screen::showTextInput(const char *header, const char *initialText, uint32_t
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
     updateUiFrame(ui);
+}
+
+void Screen::showContactQR(uint32_t targetNodeNum)
+{
+#if !HAS_CONTACT_QR
+    (void)targetNodeNum;
+    showSimpleBanner("Contact QR unavailable", 3000);
+    return;
+#else
+    const uint32_t selfNodeNum = nodeDB ? nodeDB->getNodeNum() : 0;
+    uint32_t nodeNum = selfNodeNum;
+    meshtastic_User user = owner;
+    bool manuallyVerified = true;
+
+    if (targetNodeNum != 0 && targetNodeNum != selfNodeNum) {
+        const meshtastic_NodeInfoLite *node = nodeDB ? nodeDB->getMeshNode(targetNodeNum) : nullptr;
+        if (!node) {
+            showSimpleBanner("Contact QR unavailable", 3000);
+            return;
+        }
+        nodeNum = node->num;
+        user = meshtastic_User_init_zero;
+        strncpy(user.short_name, node->short_name, sizeof(user.short_name) - 1);
+        strncpy(user.long_name, node->long_name, sizeof(user.long_name) - 1);
+        const size_t keyLen = std::min<size_t>(node->public_key.size, sizeof(user.public_key.bytes));
+        user.public_key.size = static_cast<pb_size_t>(keyLen);
+        memcpy(user.public_key.bytes, node->public_key.bytes, keyLen);
+        user.is_licensed = nodeInfoLiteIsLicensed(node);
+        manuallyVerified = nodeInfoLiteIsKeyManuallyVerified(node);
+    }
+
+    if (!ContactQR::isAvailable(nodeNum, user, dispdev ? dispdev->getHeight() : 0)) {
+        showSimpleBanner("Contact QR unavailable", 3000);
+        return;
+    }
+
+    std::unique_ptr<uint8_t[]> buf(new uint8_t[ContactQR::kQrBufferLen]);
+    int qrSize = 0;
+    if (!ContactQR::encodeContactQr(nodeNum, user, buf.get(), ContactQR::kQrBufferLen, &qrSize, manuallyVerified)) {
+        showSimpleBanner("Contact QR unavailable", 3000);
+        return;
+    }
+
+    const ContactQR::Layout layout = ContactQR::computeLayout(
+        dispdev ? dispdev->getWidth() : 0, dispdev ? dispdev->getHeight() : 0, static_cast<int16_t>(qrSize), FONT_HEIGHT_SMALL);
+    if (!layout.fits) {
+        showSimpleBanner("Contact QR unavailable", 3000);
+        return;
+    }
+
+#ifdef USE_EINK
+    EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST);
+#endif
+    NotificationRenderer::contactQrModules = std::move(buf);
+    NotificationRenderer::contactQrSize = static_cast<int16_t>(qrSize);
+    if (user.short_name[0] != '\0') {
+        strncpy(NotificationRenderer::contactQrShortName, user.short_name, sizeof(NotificationRenderer::contactQrShortName) - 1);
+        NotificationRenderer::contactQrShortName[sizeof(NotificationRenderer::contactQrShortName) - 1] = '\0';
+    } else {
+        snprintf(NotificationRenderer::contactQrShortName, sizeof(NotificationRenderer::contactQrShortName), "%04X",
+                 static_cast<unsigned int>(nodeNum & 0xFFFF));
+    }
+    strncpy(NotificationRenderer::contactQrLongName, user.long_name, sizeof(NotificationRenderer::contactQrLongName) - 1);
+    NotificationRenderer::contactQrLongName[sizeof(NotificationRenderer::contactQrLongName) - 1] = '\0';
+    snprintf(NotificationRenderer::contactQrNodeId, sizeof(NotificationRenderer::contactQrNodeId), "!%08x", nodeNum);
+
+    strncpy(NotificationRenderer::alertBannerMessage, "Contact QR", sizeof(NotificationRenderer::alertBannerMessage) - 1);
+    NotificationRenderer::alertBannerMessage[sizeof(NotificationRenderer::alertBannerMessage) - 1] = '\0';
+    static constexpr uint32_t kContactQrTimeoutMs = 60000;
+    // Auto-dismiss after 60 s to prevent OLED burn-in and indefinite battery drain while keeping it awake to scan.
+    NotificationRenderer::alertBannerUntil = Time::timerEndsAtMillis(kContactQrTimeoutMs);
+    NotificationRenderer::alertBannerOptions = 0;
+    NotificationRenderer::optionsArrayPtr = nullptr;
+    NotificationRenderer::optionsEnumPtr = nullptr;
+    NotificationRenderer::alertBannerCallback = nullptr;
+    NotificationRenderer::pauseBanner = false;
+    NotificationRenderer::inEvent.inputEvent = INPUT_BROKER_NONE;
+    NotificationRenderer::current_notification_type = notificationTypeEnum::contact_qr;
+
+    static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
+    ui->setOverlays(overlays, 2);
+    ui->setTargetFPS(60);
+    updateUiFrame(ui);
+    powerFSM.trigger(EVENT_INPUT);
+    runNow();
+#endif
+}
+
+static inline bool isModalOverlayActive()
+{
+    const notificationTypeEnum nt = NotificationRenderer::current_notification_type;
+    return nt == notificationTypeEnum::text_input || nt == notificationTypeEnum::contact_qr;
+}
+
+void Screen::flushDeferredFrameRebuild()
+{
+    if (pendingFrameRebuild && !isModalOverlayActive()) {
+        const FrameFocus focus = pendingFrameFocus;
+        pendingFrameRebuild = false;
+        pendingFrameFocus = FOCUS_PRESERVE;
+        setFrames(focus);
+    }
 }
 
 static void drawModuleFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
@@ -1228,17 +1331,17 @@ int32_t Screen::runOnce()
             handleSetOn(false);
             break;
         case Cmd::ON_PRESS:
-            if (NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
+            if (!isModalOverlayActive()) {
                 showFrame(FrameDirection::NEXT);
             }
             break;
         case Cmd::SHOW_PREV_FRAME:
-            if (NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
+            if (!isModalOverlayActive()) {
                 showFrame(FrameDirection::PREVIOUS);
             }
             break;
         case Cmd::SHOW_NEXT_FRAME:
-            if (NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
+            if (!isModalOverlayActive()) {
                 showFrame(FrameDirection::NEXT);
             }
             break;
@@ -1265,15 +1368,13 @@ int32_t Screen::runOnce()
             if (hasModalModule())
                 break; // only the owning module may take the screen back off its own frame
             // Return from one-off alert mode back to regular frames.
-            if (!showingNormalScreen && NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
+            if (!showingNormalScreen) {
                 setFrames();
             }
             break;
         case Cmd::STOP_BOOT_SCREEN:
             EINK_ADD_FRAMEFLAG(dispdev, COSMETIC); // E-Ink: Explicitly use full-refresh for next frame
-            if (NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
-                setFrames();
-            }
+            setFrames();
             break;
         case Cmd::NOOP:
             break;
@@ -1293,6 +1394,14 @@ int32_t Screen::runOnce()
         enabled = false;
         return 0;
     }
+
+#if HAS_CONTACT_QR
+    if (NotificationRenderer::current_notification_type != notificationTypeEnum::contact_qr &&
+        NotificationRenderer::contactQrModules) {
+        NotificationRenderer::clearContactQR();
+    }
+#endif
+    flushDeferredFrameRebuild();
 
     // this must be before the frameState == FIXED check, because we always
     // want to draw at least one FIXED frame before doing forceDisplay
@@ -1323,12 +1432,25 @@ int32_t Screen::runOnce()
         forceDisplay();
     }
 
+#if HAS_CONTACT_QR
+    uint32_t contactQrKeepAwakeMs = 0;
+    if (NotificationRenderer::current_notification_type == notificationTypeEnum::contact_qr &&
+        NotificationRenderer::isOverlayBannerShowing()) {
+        const uint32_t screenOnMs = Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs);
+        contactQrKeepAwakeMs = std::min<uint32_t>(2000, std::max<uint32_t>(200, screenOnMs / 3));
+        static uint32_t lastContactQrKeepAwakeMs = 0;
+        if (Throttle::hasElapsed(lastContactQrKeepAwakeMs, contactQrKeepAwakeMs)) {
+            lastContactQrKeepAwakeMs = Time::getMillis();
+            powerFSM.trigger(EVENT_INPUT);
+        }
+    }
+#endif
+
     // While showing the bootscreen or Bluetooth pair screen all of our
     // standard screen switching is stopped.
     if (showingNormalScreen) {
         // standard screen loop handling here
-        if (config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
-            NotificationRenderer::current_notification_type != notificationTypeEnum::text_input &&
+        if (config.display.auto_screen_carousel_secs > 0 && !hasModalModule() && !isModalOverlayActive() &&
             !Throttle::isWithinTimespanMs(lastScreenTransition, config.display.auto_screen_carousel_secs * 1000)) {
 
             // If an E-Ink display struggles with fast refresh, force carousel to use full refresh instead
@@ -1351,7 +1473,13 @@ int32_t Screen::runOnce()
     // soon, otherwise just 1 fps (to save CPU) We also ask to be called twice
     // as fast as we really need so that any rounding errors still result with
     // the correct framerate
-    return (1000 / targetFramerate);
+    uint32_t nextDelayMs = 1000 / targetFramerate;
+#if HAS_CONTACT_QR
+    if (contactQrKeepAwakeMs > 0 && contactQrKeepAwakeMs < nextDelayMs) {
+        nextDelayMs = contactQrKeepAwakeMs;
+    }
+#endif
+    return nextDelayMs;
 }
 
 /* show a message that the SSL cert is being built
@@ -1441,10 +1569,16 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
 
 void Screen::setFrames(FrameFocus focus)
 {
-    // Block setFrames calls when virtual keyboard is active to prevent overlay interference
-    if (NotificationRenderer::current_notification_type == notificationTypeEnum::text_input) {
+    // Defer setFrames calls while a modal overlay is active so changes replay on dismissal.
+    if (isModalOverlayActive()) {
+        if (!pendingFrameRebuild || focus != FOCUS_PRESERVE) {
+            pendingFrameFocus = focus;
+        }
+        pendingFrameRebuild = true;
         return;
     }
+    pendingFrameRebuild = false;
+    pendingFrameFocus = FOCUS_PRESERVE;
 
     const FramesetInfo previousFramesetInfo = framesetInfo;
     uint8_t originalPosition = ui->getUiState()->currentFrame;
@@ -2186,8 +2320,15 @@ int Screen::handleStatusUpdate(const meshtastic::Status *arg)
 // Triggered by MeshModules
 int Screen::handleUIFrameEvent(const UIFrameEvent *event)
 {
-    // Block UI frame events when virtual keyboard is active
-    if (NotificationRenderer::current_notification_type == notificationTypeEnum::text_input) {
+    // Defer frame rebuilds while a modal overlay is active; drop other UI frame events.
+    if (isModalOverlayActive()) {
+        if (showingNormalScreen) {
+            if (event->action == UIFrameEvent::Action::REGENERATE_FRAMESET) {
+                setFrames(FOCUS_MODULE);
+            } else if (event->action == UIFrameEvent::Action::REGENERATE_FRAMESET_BACKGROUND) {
+                setFrames(FOCUS_PRESERVE);
+            }
+        }
         return 0;
     }
 
