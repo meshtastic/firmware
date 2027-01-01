@@ -248,6 +248,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 #else
     static constexpr bool worthStarting() { return true; }
     static constexpr bool readyToListen() { return true; }
+    static constexpr bool setupLost = false;
 #endif
 
     /** For an init() that fails once the radio is receiving: nothing may reach this object after it is destroyed */

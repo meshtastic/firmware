@@ -1006,7 +1006,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
             if (rxPaused)
                 break;
             sent = handleTransmitInterrupt(); // already back on the listen path
-            if (!disabled && !adoptReceiveArmedFromIsr())
+            if (!disabled && (setupLost || !adoptReceiveArmedFromIsr()))
                 startReceive();
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
             finishSentPacket(sent); // still in the sequence: until it is freed, sent pins the path table
@@ -1900,6 +1900,10 @@ void RadioLibInterface::periodicRadioMaintenance()
         RadioSequence seq(this); // a re-init and the arm that follows it are one sequence
         if (maybeRecoverChipStateLoss() && !recoveryArmedReceive())
             startReceive();
+#if MESHTASTIC_MAX_RADIOS > 1
+        if (rxOffline && radioIndex != 0)
+            loseSetup(); // still not listening, so its path must not count as heard
+#endif
         return; // a chip just re-inited (or still dead) has no use for an AGC reset this tick
     }
     // resetAGC() ends in startReceive(), whose standby would run a queued packet's TX delay, start it and cut it off.
@@ -2094,7 +2098,7 @@ void RadioLibInterface::rxReadoutTaskMain(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (self->rxRearmFromTaskPending) {
             self->rxRearmFromTaskPending = false;
-            if (!self->rxPaused)
+            if (!self->rxPaused && !self->setupLost)
                 self->rearmReceiveFromTask();
         }
         self->readOutFromTask();
@@ -2121,7 +2125,7 @@ void RadioLibInterface::readOutFromTask()
     // Never between the RadioLib calls of a sequence on the radio thread: readData() below clears the chip's IRQ
     // flags, and on SX128x drops it to standby, either of which would break a scan, arm or transmit in flight.
     RadioSequence seq(this);
-    if (rxPaused)
+    if (rxPaused || setupLost)
         return;
     if (iface->checkIrq(RADIOLIB_IRQ_RX_DONE) != 1) {
         // A CAD handoff's RX that ends without a frame (TIMEOUT, or CRC_ERR / HEADER_ERR on a damaged header) can leave the
@@ -2336,13 +2340,13 @@ bool RadioLibInterface::retriesListening()
 {
     if (radioIndex == 0)
         return false;
-    isReceiving = false;
     loseSetup();
     return true;
 }
 
 void RadioLibInterface::loseSetup()
 {
+    isReceiving = false;
     rxOffline = setupLost = true;
     radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex); // nobody hears its paths now
 }

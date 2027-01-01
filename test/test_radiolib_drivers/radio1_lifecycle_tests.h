@@ -380,6 +380,7 @@ struct LifeRun {
     LifeRadio *life0, *life1;
     std::unique_ptr<MultiRadioInterface> node;
     uint32_t longestStall = 0, allStalls = 0;
+    bool falselyHeard = false; // after upkeep, radio 1's path counted as heard with its receiver off
     PacketId nextId = 1;
 
     template <class Driver> static LifeRun *make(Family family)
@@ -456,6 +457,9 @@ struct LifeRun {
                 threads();
             }
             upkeep();
+            if (has1() && !radio1->isDisabled() && !life1->believesReceiving() &&
+                radioPathService.pathReceives(radioPathService.refFor(1)))
+                falselyHeard = true;
             threads();
         }
     }
@@ -598,6 +602,8 @@ static std::string checkLife(LifeRun &run, bool wide, unsigned stage, const Mode
             if (chip->holdsFrame())
                 return chip == &run.chip0 ? "radio 0 did not read a frame" : "radio 1 works, but did not read a frame";
         }
+    if (run.falselyHeard)
+        return "radio 1's path counted as heard while it was not listening";
     if (!givenUp && !(run.chip1.mode == ModelChip::Mode::Rx && run.chip1.lora))
         return "radio 1 counts as working, but its chip is not receiving";
     if (!givenUp && !radioPathService.pathReceives(radioPathService.refFor(1)))
