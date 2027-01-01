@@ -91,6 +91,9 @@ class MeshService
         STATE_ETH
     };
 
+    /// What a user-initiated ping put on the air.
+    enum class PingResult { Position, NodeInfo, NotSent };
+
     APIState api_state = STATE_DISCONNECTED;
 
     static bool isTextPayload(const meshtastic_MeshPacket *p)
@@ -194,9 +197,6 @@ class MeshService
     /// The owner User record just got updated, update our node DB and broadcast the info into the mesh
     void reloadOwner(bool shouldSave = true);
 
-    /// What a user-initiated ping put on the air.
-    enum class PingResult { Position, NodeInfo, NotSent };
-
     /// Two-line banner text reporting a PingResult.
     static const char *pingResultBanner(PingResult r)
     {
@@ -209,6 +209,9 @@ class MeshService
             return "Node Info\nNot Sent";
         }
     }
+
+    /// Broadcast our NodeInfo on the interactive 60 s throttle - an admin just changed the owner
+    virtual void announceOwnerChange();
 
     /// User-initiated ping: sends our latest location to the mesh (if we have it), otherwise our nodeinfo.
     /// NodeInfo is held off only by the 60s interactive floor, not the 30 min periodic one.
