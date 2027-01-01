@@ -299,7 +299,6 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
                 p->hop_start = this->packetHistory[i].hop_start;
                 p->hop_limit = this->packetHistory[i].hop_limit;
                 p->via_mqtt = this->packetHistory[i].via_mqtt;
-                p->transport_mechanism = (meshtastic_MeshPacket_TransportMechanism)this->packetHistory[i].transport_mechanism;
 
                 // Let's assume that if the server received the S&F request that the client is in range.
                 //   TODO: Make this configurable.
@@ -319,6 +318,8 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
                     p->xeddsa_signed = this->packetHistory[i].xeddsa_signed;
                     // Without it the phone files a PKI DM as a channel DM. The key is not kept: clients read only the flag.
                     p->pki_encrypted = this->packetHistory[i].pki_encrypted;
+                    // Network replays are newly originated by this node (keep TRANSPORT_INTERNAL so UDP egress sends them).
+                    p->transport_mechanism = (meshtastic_MeshPacket_TransportMechanism)this->packetHistory[i].transport_mechanism;
                 } else {
                     meshtastic_StoreAndForward sf = meshtastic_StoreAndForward_init_zero;
                     sf.which_variant = meshtastic_StoreAndForward_text_tag;
