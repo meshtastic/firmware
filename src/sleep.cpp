@@ -520,7 +520,11 @@ static uint8_t loraIrqSkippedSleeps = 0;
  */
 esp_sleep_wakeup_cause_t doLightSleep(uint64_t sleepMsec) // FIXME, use a more reasonable default
 {
-    // LOG_DEBUG("Enter light sleep");
+#if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    // An unsynchronized controller may still dispatch HCI callbacks while flash is off in light sleep.
+    if (NimbleBluetooth::hasUnresolvedInit())
+        return ESP_SLEEP_WAKEUP_UNDEFINED;
+#endif
 
     // LORA_DIO1 is an extended IO pin (on an I/O expander). Setting it as a wake-up pin will cause problems,
     // such as the device not entering light sleep. Boards opt in with LORA_DIO1_EXTENDED_IO in their variant.

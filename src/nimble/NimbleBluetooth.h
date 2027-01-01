@@ -7,6 +7,9 @@ class NimbleBluetooth : BluetoothApi
     void setup();
     void shutdown();
     void deinit();
+#ifdef ARCH_ESP32
+    static bool hasUnresolvedInit();
+#endif
     void clearBonds();
     bool isActive();
     bool isConnected();

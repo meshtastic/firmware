@@ -142,8 +142,9 @@ void setBluetoothEnable(bool enable)
             nimbleBluetooth = new NimbleBluetooth();
         }
         if (enable && !nimbleBluetooth->isActive()) {
-            powerMon->setState(meshtastic_PowerMon_State_BT_On);
             nimbleBluetooth->setup();
+            if (nimbleBluetooth->isActive())
+                powerMon->setState(meshtastic_PowerMon_State_BT_On);
         }
         // For ESP32, no way to recover from bluetooth shutdown without reboot
         // BLE advertising automatically stops when MCU enters light-sleep(?)
@@ -158,7 +159,7 @@ void updateBatteryLevel(uint8_t level) {}
 void esp32ReleaseBluetoothMemoryIfUnused()
 {
 #ifdef CAN_RELEASE_BT_MEMORY
-    if (bluetoothMemoryReleased || !shouldReleaseBluetoothMemory()) {
+    if (bluetoothMemoryReleased || !shouldReleaseBluetoothMemory() || NimbleBluetooth::hasUnresolvedInit()) {
         return;
     }
 
