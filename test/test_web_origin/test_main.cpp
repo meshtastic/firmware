@@ -22,8 +22,24 @@
 //   - host: webHostAllowed() is what stops DNS rebinding, where a page on a name the attacker controls is
 //     pointed at the node's address and then counts as the node's own origin. Without it any web page could
 //     drive the API that way; too strict, and browsing to the node by IP or by its own name breaks.
+//   - configured host: a node reached by the name its router's DNS gives it (http://meshtastic-ab12.lan) answers 403
+//     with no setting to allow it, or a setting that is not an http(s) origin, or a look-alike name, lets a host in.
 //   - length: a full IPv6 origin with a port (the longest a user is likely to set) cut short by the field's
 //     max_size and never matching again.
+//
+// Tests for webStaticNameAllowed(), webStaticDeleteAllowed() and htmlEscape(), also in WebOrigin.cpp: the
+// ESP32 web server's file handlers (ContentHandler.cpp) serve, accept uploads into and delete from /static.
+// The request names the file, and the handler prefixes "/static/" (or "/" for a delete), so a ".." in the
+// name reached /prefs: any client on the LAN could read the channel keys, overwrite config.proto (managed
+// mode included) or delete it. The node list's HTML view and the upload reply put text in an HTML page, and a
+// node's long name comes off the mesh, so it could carry a script that runs in the node's own origin.
+//   - static names: deleting or relaxing these lets a ".." name (a GET path is URL-decoded first, so %2F
+//     arrives as '/') out of /static again; too strict, and the web client's own files stop loading.
+//   - delete: the file listing names files "static/<name>", and the client sends that back. Without the
+//     prefix check a delete reaches any file on the filesystem, /prefs included.
+//   - web root: meshtasticd resolves the requested file with realpath() and serves it only inside its web
+//     root. A bare prefix match let "../web-old/x" out to a sibling directory named like the root.
+//   - escape: a node named "<script>" runs in the page again if any of the five characters is dropped.
 #include "TestUtil.h"
 #include "mesh/NodeDB.h"
 #include "mesh/WebOrigin.h"
@@ -201,6 +217,101 @@ void test_host_other_names_are_refused()
         TEST_ASSERT_FALSE_MESSAGE(hostOk(host), host);
 }
 
+void test_host_of_the_configured_origin_is_allowed()
+{
+    TEST_ASSERT_FALSE_MESSAGE(webHostAllowed("meshtastic-ab12.lan"), "refused until it is configured");
+
+    setAllowedOrigin("http://Meshtastic-ab12.lan/");
+    TEST_ASSERT_TRUE(webHostAllowed("meshtastic-ab12.lan"));
+    TEST_ASSERT_TRUE(webHostAllowed("meshtastic-ab12.lan:80"));
+    TEST_ASSERT_TRUE(webOriginAllowed("http://meshtastic-ab12.lan", "meshtastic-ab12.lan"));
+
+    setAllowedOrigin("https://node.example.org:8443");
+    TEST_ASSERT_TRUE_MESSAGE(webHostAllowed("node.example.org:8443"), "the port is not part of the name");
+}
+
+void test_only_the_configured_host_name_is_added()
+{
+    setAllowedOrigin("http://meshtastic-ab12.lan");
+    const char *const refused[] = {
+        "evil.example",
+        "meshtastic-ab12.lan.evil.example", // configured name as a prefix
+        "evilmeshtastic-ab12.lan",          // configured name as a suffix
+        "meshtastic-ab12.la",               // minus its last character
+    };
+    for (const char *host : refused)
+        TEST_ASSERT_FALSE_MESSAGE(webHostAllowed(host), host);
+
+    const char *const notOrigins[] = {"node.lan", "ftp://node.lan", "http://", "null"};
+    for (const char *setting : notOrigins) {
+        setAllowedOrigin(setting);
+        TEST_ASSERT_FALSE_MESSAGE(webHostAllowed("node.lan"), setting);
+    }
+}
+
+void test_static_names_stay_inside_static()
+{
+    static const char *const allowed[] = {"index.html", "assets/app.js", "/index.html", "a..b.js", "..hidden", "x/y"};
+    for (const char *name : allowed)
+        TEST_ASSERT_TRUE_MESSAGE(webStaticNameAllowed(name), name);
+
+    static const char *const refused[] = {
+        "",
+        "..",
+        "../prefs/config.proto",
+        "assets/../../prefs/channels.proto",
+        "..\\prefs\\config.proto", // a backslash counts as a separator too
+        "assets/..",
+    };
+    for (const char *name : refused)
+        TEST_ASSERT_FALSE_MESSAGE(webStaticNameAllowed(name), name);
+    TEST_ASSERT_FALSE(webStaticNameAllowed(nullptr));
+}
+
+void test_static_delete_only_under_static()
+{
+    TEST_ASSERT_TRUE(webStaticDeleteAllowed("static/index.html"));
+    TEST_ASSERT_TRUE(webStaticDeleteAllowed("static/assets/app.js.gz"));
+
+    static const char *const refused[] = {
+        "prefs/config.proto",           // outside /static
+        "static/../prefs/config.proto", // in by its prefix, out by its path
+        "static/",                      // the directory itself
+        "static",
+        "staticfiles/x.js", // a sibling that only starts with "static"
+        "/static/index.html",
+        "",
+    };
+    for (const char *name : refused)
+        TEST_ASSERT_FALSE_MESSAGE(webStaticDeleteAllowed(name), name);
+    TEST_ASSERT_FALSE(webStaticDeleteAllowed(nullptr));
+}
+
+void test_resolved_path_must_be_inside_web_root()
+{
+    const char *root = "/usr/share/meshtasticd/web";
+    TEST_ASSERT_TRUE(webPathInsideRoot(root, "/usr/share/meshtasticd/web/index.html"));
+    TEST_ASSERT_TRUE(webPathInsideRoot(root, "/usr/share/meshtasticd/web/assets/app.js"));
+    TEST_ASSERT_TRUE(webPathInsideRoot(root, "/usr/share/meshtasticd/web"));
+    TEST_ASSERT_TRUE(webPathInsideRoot("/usr/share/meshtasticd/web/", "/usr/share/meshtasticd/web/index.html"));
+    TEST_ASSERT_TRUE(webPathInsideRoot("/", "/index.html"));
+
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, "/usr/share/meshtasticd/web-old/secret")); // a sibling, not inside
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, "/usr/share/meshtasticd/webx"));
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, "/etc/meshtasticd/config.yaml"));
+    TEST_ASSERT_FALSE(webPathInsideRoot(root, nullptr)); // realpath() fails for a file that does not exist
+    TEST_ASSERT_FALSE(webPathInsideRoot(nullptr, "/index.html"));
+    TEST_ASSERT_FALSE(webPathInsideRoot("", "/index.html"));
+}
+
+void test_html_escape_neutralises_markup()
+{
+    TEST_ASSERT_EQUAL_STRING("&lt;svg onload=&quot;x()&quot;&gt;", htmlEscape("<svg onload=\"x()\">").c_str());
+    TEST_ASSERT_EQUAL_STRING("a &amp; b &#39;c&#39;", htmlEscape("a & b 'c'").c_str());
+    TEST_ASSERT_EQUAL_STRING("Node \xc3\xa9 1", htmlEscape("Node \xc3\xa9 1").c_str()); // UTF-8 unchanged
+    TEST_ASSERT_EQUAL_STRING("", htmlEscape("").c_str());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -219,6 +330,12 @@ void setup()
     RUN_TEST(test_host_addresses_and_localhost_are_allowed);
     RUN_TEST(test_host_own_names_are_allowed);
     RUN_TEST(test_host_other_names_are_refused);
+    RUN_TEST(test_host_of_the_configured_origin_is_allowed);
+    RUN_TEST(test_only_the_configured_host_name_is_added);
+    RUN_TEST(test_static_names_stay_inside_static);
+    RUN_TEST(test_static_delete_only_under_static);
+    RUN_TEST(test_resolved_path_must_be_inside_web_root);
+    RUN_TEST(test_html_escape_neutralises_markup);
     exit(UNITY_END());
 }
 

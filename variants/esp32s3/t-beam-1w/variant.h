@@ -118,6 +118,7 @@
 #define ADC_MULTIPLIER 2.9333
 
 #define OCV_ARRAY 7950, 7850, 7750, 7580, 7440, 7310, 7150, 7005, 6860, 6685, 6000
+#define BATTERY_ABSENT_MAX_MV (2 * 2600) // the table above holds 2S pack voltages
 
 // NTC temperature sensor
 #define NTC_PIN 14

@@ -1,4 +1,5 @@
 #include "WebOrigin.h"
+#include "FSCommon.h"
 #include "NodeDB.h"
 #include <cctype>
 #include <cstdio>
@@ -145,15 +146,35 @@ bool webHostAllowed(const char *host, const char *const *ownNames, size_t ownNam
     return false;
 }
 
+// The host name in an http(s)://<name>[:port] setting; empty when it has none.
+static void configuredHostName(const char *configured, char *name, size_t size)
+{
+    name[0] = '\0';
+    const char *start;
+    if (strncasecmp(configured, "https://", 8) == 0)
+        start = configured + 8;
+    else if (strncasecmp(configured, "http://", 7) == 0)
+        start = configured + 7;
+    else
+        return;
+    const size_t len = strcspn(start, ":/");
+    if (len < size) {
+        memcpy(name, start, len);
+        name[len] = '\0';
+    }
+}
+
 bool webHostAllowed(const char *host)
 {
+    char configuredName[sizeof(config.network.web_allowed_origin)];
+    configuredHostName(config.network.web_allowed_origin, configuredName, sizeof(configuredName));
 #ifdef ARCH_PORTDUINO
     char hostname[256] = {0};
 #ifndef _WIN32 // Windows builds have no web server (PiWebServer needs ulfius)
     if (gethostname(hostname, sizeof(hostname) - 1) != 0)
         hostname[0] = '\0';
 #endif
-    const char *names[] = {hostname, portduino_config.webserver_hostname.c_str()};
+    const char *names[] = {hostname, portduino_config.webserver_hostname.c_str(), configuredName};
     return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #elif defined(ARCH_ESP32) && HAS_WIFI
     // The mDNS name (WiFiAPClient) and the DHCP hostname it registers, "Meshtastic-" and the last two MAC bytes.
@@ -161,9 +182,60 @@ bool webHostAllowed(const char *host)
     getMacAddr(dmac);
     char dhcpName[16];
     snprintf(dhcpName, sizeof(dhcpName), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
-    const char *names[] = {"Meshtastic", dhcpName};
+    const char *names[] = {"Meshtastic", dhcpName, configuredName};
     return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #else
-    return webHostAllowed(host, nullptr, 0);
+    const char *names[] = {configuredName};
+    return webHostAllowed(host, names, sizeof(names) / sizeof(names[0]));
 #endif
+}
+
+bool webStaticNameAllowed(const char *name)
+{
+    return isValidFilename(name);
+}
+
+bool webPathInsideRoot(const char *root, const char *path)
+{
+    if (!root || !path)
+        return false;
+    size_t len = strlen(root);
+    while (len > 1 && root[len - 1] == '/')
+        len--;
+    if (len == 0 || strncmp(root, path, len) != 0)
+        return false;
+    return path[len] == '\0' || path[len] == '/' || (len == 1 && root[0] == '/');
+}
+
+bool webStaticDeleteAllowed(const char *name)
+{
+    return name && strncmp(name, "static/", 7) == 0 && webStaticNameAllowed(name + 7);
+}
+
+std::string htmlEscape(const std::string &text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        switch (c) {
+        case '&':
+            out += "&amp;";
+            break;
+        case '<':
+            out += "&lt;";
+            break;
+        case '>':
+            out += "&gt;";
+            break;
+        case '"':
+            out += "&quot;";
+            break;
+        case '\'':
+            out += "&#39;";
+            break;
+        default:
+            out += c;
+        }
+    }
+    return out;
 }
