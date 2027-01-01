@@ -103,6 +103,8 @@ class ScanI2C
         SFA30,
         CW2015,
         SCD30,
+        ADS1115,
+        SY6970
         ADS1X15,
         ADS1X15_ALT,
         IIS2MDCTR,
