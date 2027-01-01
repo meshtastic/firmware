@@ -20,6 +20,7 @@
 #include "modules/RoutingModule.h"
 #include "mqtt/MQTT.h"
 #include "mqtt/ServiceEnvelope.h"
+#include "support/PoolPacketTest.h"
 
 #include "support/DeterministicRng.h" // rngSeed/rngNext/rngByte/rngRange - shared seeded LCG (fuzz group)
 
@@ -1688,9 +1689,9 @@ void test_routingGateRejectsPkiTopicPacketDecodingOnDownlinkDisabledChannel(void
 
     TEST_ASSERT_EQUAL(2, mockRouter->packets_.size());
     meshtastic_MeshPacket got = mockRouter->packets_.front();
-    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, passesRoutingAuthGate(&got));
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, testPassesRoutingAuthGate(&got));
     got = mockRouter->packets_.back();
-    TEST_ASSERT_EQUAL(RoutingAuthVerdict::ACCEPT, passesRoutingAuthGate(&got));
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::ACCEPT, testPassesRoutingAuthGate(&got));
 }
 
 // A bad signature from a sender whose key we hold normally makes the gate relay the packet as opaque
@@ -1711,7 +1712,7 @@ void test_routingGateRejectsBadlySignedPkiTopicPacketOnDownlinkDisabledChannel(v
 
     TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
     meshtastic_MeshPacket got = mockRouter->packets_.front();
-    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, passesRoutingAuthGate(&got));
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, testPassesRoutingAuthGate(&got));
 }
 
 // A validly-decoding envelope missing channel_id is rejected before any gate runs.

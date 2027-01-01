@@ -433,9 +433,11 @@ class LoopbackRoutingModule : public RoutingModule
     meshtastic_Routing_Error lastError = meshtastic_Routing_Error_NONE;
 
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr) override
     {
         (void)relaySource;
+        (void)arrival;
         if (!enabled || target == nullptr)
             return;
 
