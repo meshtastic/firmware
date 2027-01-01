@@ -27,6 +27,28 @@
 #include <RAK13800_W5100S.h>
 #endif
 #include <SPI.h>
+#ifdef ARCH_ESP32
+#include <esp_mac.h>
+#endif
+
+// MAC address for the Ethernet interface. On ESP32 boards the default MAC is the WiFi station MAC,
+// so with WiFi and Ethernet enabled at the same time both interfaces would share one MAC and the
+// Ethernet side becomes unreachable. Use the chip's dedicated Ethernet MAC there instead.
+static void getEthMacAddr(uint8_t *mac)
+{
+#ifdef ARCH_ESP32
+    if (esp_read_mac(mac, ESP_MAC_ETH) == ESP_OK)
+        return;
+#endif
+    getMacAddr(mac); // FIXME use the BLE MAC for now...
+    mac[0] &= 0xfe;  // Make sure this is not a multicast MAC
+}
+
+#ifdef RAK3312_ETH_GW
+// Dedicated second SPI peripheral for the RAK13800: the shared global `SPI` object is
+// already begin()'d for the LoRa radio and a re-begin() with different pins is a no-op.
+SPIClass EthSPI(HSPI);
+#endif
 
 #if HAS_NETWORKING && !defined(USE_WS5500) && !defined(USE_CH390D)
 
@@ -34,19 +56,31 @@
 #include <NTPClient.h>
 
 // NTP
-EthernetUDP ntpUDP;
-NTPClient timeClient(ntpUDP, config.network.ntp_server);
+EthernetUDP ethNtpUDP;
+NTPClient ethTimeClient(ethNtpUDP, config.network.ntp_server);
 uint32_t ntp_renew = 0;
 #endif
 
-EthernetUDP syslogClient;
-meshtastic::Syslog syslog(syslogClient);
+EthernetUDP ethSyslogClient;
+meshtastic::Syslog ethSyslog(ethSyslogClient);
 
 bool ethStartupComplete = 0;
 
 using namespace concurrency;
 
 static Periodic *ethEvent;
+
+#ifdef ARCH_ESP32
+// The library's static begin() reads IPAddress internals that differ on arduino-esp32 3.x and sets 0.0.0.0
+static void ethApplyStaticIp()
+{
+    Ethernet.setLocalIP(IPAddress(config.network.ipv4_config.ip));
+    Ethernet.setGatewayIP(IPAddress(config.network.ipv4_config.gateway));
+    Ethernet.setSubnetMask(IPAddress(config.network.ipv4_config.subnet));
+}
+#else
+static void ethApplyStaticIp() {}
+#endif
 
 static int32_t reconnectETH()
 {
@@ -59,15 +93,14 @@ static int32_t reconnectETH()
         Ethernet.MACAddress(currentMac);
 
         uint8_t expectedMac[6];
-        getMacAddr(expectedMac);
-        expectedMac[0] &= 0xfe;
+        getEthMacAddr(expectedMac);
 
         if (memcmp(currentMac, expectedMac, 6) != 0) {
             LOG_WARN("W5100S MAC mismatch (chip reset detected), reinitializing Ethernet");
 
-            syslog.disable();
+            ethSyslog.disable();
 #if !MESHTASTIC_EXCLUDE_SOCKETAPI
-            deInitApiServer();
+            deInitEthSocketApiServer();
 #endif
 #if HAS_ETHERNET && defined(HAS_ETHERNET_API)
             // Drop the HTTP/80 listener; the restart path below rebinds it. Without
@@ -79,7 +112,7 @@ static int32_t reconnectETH()
             // Same for HTTPS/443 + its mbedTLS context.
             deInitEthTlsApiServer();
 #endif
-#if HAS_UDP_MULTICAST
+#if HAS_UDP_MULTICAST && !defined(RAK3312_ETH_GW) // ESP32 UDP runs on the Wi-Fi stack, not on this W5100S
             if (udpHandler) {
                 udpHandler->stop();
             }
@@ -110,6 +143,8 @@ static int32_t reconnectETH()
             ETH_SPI_PORT.setTX(PIN_SPI0_MOSI);
             ETH_SPI_PORT.setRX(PIN_SPI0_MISO);
             ETH_SPI_PORT.begin();
+#elif defined(RAK3312_ETH_GW)
+            ETH_SPI_PORT.begin(ETH_SCLK_PIN, ETH_MISO_PIN, ETH_MOSI_PIN, PIN_ETHERNET_SS);
 #endif
             Ethernet.init(ETH_SPI_PORT, PIN_ETHERNET_SS);
 #endif
@@ -124,6 +159,7 @@ static int32_t reconnectETH()
             } else if (config.network.address_mode == meshtastic_Config_NetworkConfig_AddressMode_STATIC) {
                 Ethernet.begin(expectedMac, config.network.ipv4_config.ip, config.network.ipv4_config.dns,
                                config.network.ipv4_config.gateway, config.network.ipv4_config.subnet);
+                ethApplyStaticIp();
                 status = 1;
             }
 
@@ -144,7 +180,7 @@ static int32_t reconnectETH()
 
 #ifndef DISABLE_NTP
             LOG_INFO("Start NTP time client");
-            timeClient.setUpdateInterval(60 * 60); // Update once an hour
+            ethTimeClient.setUpdateInterval(60 * 60); // Update once an hour
 #endif
 
             if (config.network.rsyslog_server[0]) {
@@ -152,7 +188,8 @@ static int32_t reconnectETH()
                 // Defaults
                 int serverPort = 514;
                 const char *serverAddr = config.network.rsyslog_server;
-                String server = String(serverAddr);
+                static String server; // Syslog keeps the pointer, so it must outlive this block
+                server = serverAddr;
                 int delimIndex = server.indexOf(':');
                 if (delimIndex > 0) {
                     String port = server.substring(delimIndex + 1, server.length());
@@ -160,19 +197,19 @@ static int32_t reconnectETH()
                     serverPort = port.toInt();
                     serverAddr = server.c_str();
                 }
-                syslog.server(serverAddr, serverPort);
-                syslog.deviceHostname(getDeviceName());
-                syslog.appName("Meshtastic");
-                syslog.defaultPriority(LOGLEVEL_USER);
-                syslog.enable();
+                ethSyslog.server(serverAddr, serverPort);
+                ethSyslog.deviceHostname(getDeviceName());
+                ethSyslog.appName("Meshtastic");
+                ethSyslog.defaultPriority(LOGLEVEL_USER);
+                ethSyslog.enable();
             }
 
 #if !MESHTASTIC_EXCLUDE_SOCKETAPI
             if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
-                initApiServer();
+                initEthSocketApiServer(SERVER_API_DEFAULT_PORT);
             }
 #endif
-#if HAS_UDP_MULTICAST
+#if HAS_UDP_MULTICAST && !defined(RAK3312_ETH_GW)
             if (udpHandler && config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST) {
                 udpHandler->start();
             }
@@ -205,11 +242,11 @@ static int32_t reconnectETH()
     if (isEthernetAvailable() && (ntp_renew == 0 || Throttle::deadlinePassed(ntp_renew))) {
 
         LOG_INFO("Update NTP time from %s", config.network.ntp_server);
-        if (timeClient.update()) {
+        if (ethTimeClient.update()) {
             LOG_DEBUG("NTP Request Success - Set RTCQualityNTP if needed");
 
             struct timeval tv;
-            tv.tv_sec = timeClient.getEpochTime();
+            tv.tv_sec = ethTimeClient.getEpochTime();
             tv.tv_usec = 0;
 
             perhapsSetRTC(RTCQualityNTP, &tv);
@@ -219,7 +256,7 @@ static int32_t reconnectETH()
             LOG_ERROR("NTP Update failed");
             ntp_renew = Time::timerEndsAtMillis(300 * 1000); // failure, retry every 5 minutes
         }
-        timeClient.end(); // W5100S: release UDP socket for other services
+        ethTimeClient.end(); // W5100S: release UDP socket for other services
     }
 #endif
 
@@ -260,6 +297,8 @@ bool initEthernet()
         ETH_SPI_PORT.setTX(PIN_SPI0_MOSI);
         ETH_SPI_PORT.setRX(PIN_SPI0_MISO);
         ETH_SPI_PORT.begin();
+#elif defined(RAK3312_ETH_GW)
+        ETH_SPI_PORT.begin(ETH_SCLK_PIN, ETH_MISO_PIN, ETH_MOSI_PIN, PIN_ETHERNET_SS);
 #endif
         Ethernet.init(ETH_SPI_PORT, PIN_ETHERNET_SS);
 #endif
@@ -270,8 +309,7 @@ bool initEthernet()
 
         //        createSSLCert();
 
-        getMacAddr(mac); // FIXME use the BLE MAC for now...
-        mac[0] &= 0xfe;  // Make sure this is not a multicast MAC
+        getEthMacAddr(mac);
 
         if (config.network.address_mode == meshtastic_Config_NetworkConfig_AddressMode_DHCP) {
             LOG_INFO("Start Ethernet DHCP");
@@ -284,6 +322,7 @@ bool initEthernet()
             LOG_INFO("Start Ethernet Static");
             Ethernet.begin(mac, config.network.ipv4_config.ip, config.network.ipv4_config.dns, config.network.ipv4_config.gateway,
                            config.network.ipv4_config.subnet);
+            ethApplyStaticIp();
             status = 1;
         } else {
             LOG_INFO("Ethernet Disabled");
@@ -326,13 +365,13 @@ bool isEthernetAvailable()
 {
 
     if (!config.network.eth_enabled) {
-        syslog.disable();
+        ethSyslog.disable();
         return false;
     } else if (Ethernet.hardwareStatus() == EthernetNoHardware) {
-        syslog.disable();
+        ethSyslog.disable();
         return false;
     } else if (Ethernet.linkStatus() == LinkOFF) {
-        syslog.disable();
+        ethSyslog.disable();
         return false;
     } else {
         return true;
