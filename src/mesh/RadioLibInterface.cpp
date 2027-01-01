@@ -338,6 +338,7 @@ void RadioLibInterface::endStuckTransmit()
     completeSending();
     rxOffline = true;
     periodicRadioMaintenance(); // re-inits it, and ends in a reboot, or in giving up on a radio 1, if it stays deaf
+    setTransmitDelay();         // for the packets behind it, as no TX_DONE will do it
 }
 
 void RadioLibInterface::suspendForPeerTransmit()

@@ -1199,14 +1199,20 @@ class RandomAir
         for (int i = 0; i < events; i++) {
             one();
             dropWhatFailed();
+            if (air.b.waitsForReinit() && !gotStuck)
+                return "radio 1 lost its settings though nothing was wrong with it" + trail();
+            gotStuck = gotStuck && !air.b.listening();
             const std::string wrong = rules();
             if (!wrong.empty())
                 return wrong + trail();
         }
         settle();
-        for (AirRadio *radio : {&air.a, &air.b})
+        for (AirRadio *radio : {&air.a, &air.b}) {
             if (on(*radio) && !radio->listening())
                 return std::string(name(*radio)) + " is deaf after everything ended" + trail();
+            if (radio->inFlight() || radio->packetsInTxQueue())
+                return std::string(name(*radio)) + " still holds a packet after everything ended" + trail();
+        }
         return rebootAtMsec ? "a reboot was asked for" + trail() : "";
     }
     int launches() const { return air.a.launches + air.b.launches; }
@@ -1217,6 +1223,7 @@ class RandomAir
     Air air;
     const bool neverEnds = seed % 4 == 0; // radio 1's packets, so that it is given up
     bool paused[2] = {};
+    bool gotStuck = false; // radio 1 had a packet that never ended, and has not listened since
     PacketId nextId = 1;
     std::vector<std::string> events;
 
@@ -1307,7 +1314,10 @@ class RandomAir
             note(radio, late ? "gets its upkeep, late" : "gets its upkeep");
             if (late)
                 Time::advanceTestMillis(7000);
+            const bool sending = radio.inFlight();
             radio.pollMissedIrqs();
+            if (&radio == &air.b && sending && !radio.inFlight())
+                gotStuck = true;
             radio.periodicRadioMaintenance();
             break;
         }
@@ -1337,7 +1347,7 @@ class RandomAir
     void settle()
     {
         air.a.midFrame = air.b.midFrame = false;
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < 80; i++) // a re-init can take 40 of these, and then there may be three packets to send
             for (AirRadio *radio : {&air.a, &air.b}) {
                 Time::advanceTestMillis(500);
                 radio->runThread();
