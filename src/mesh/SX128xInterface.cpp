@@ -341,7 +341,7 @@ template <typename T> void SX128xInterface<T>::startReceive()
     sleep();
 #else
     if (holdReceiveForPeer())
-        return; // the other radio is transmitting beside us; its end starts RX
+        return; // the peer is transmitting; the end of that starts RX
 
 #if ARCH_PORTDUINO
     if (portduino_config.lora_rxen_pin.pin != RADIOLIB_NC) {

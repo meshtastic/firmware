@@ -10,7 +10,8 @@
  * A row is there for one of two reasons, or both:
  *   Listen  A detector receives on it. The LR2021 has four, a main and three side detectors, so it hears up to four SFs
  *           at once on one frequency and bandwidth. Every other radio has one.
- *   Visit   A beacon target. The radio retunes, sends, and goes back to listening. The settings hold up to four.
+ *   Visit   A beacon target. The radio retunes, runs CAD there, sends, and goes back to listening. The settings hold up to
+ *           four.
  * Row 0 is the lead path: the settings the user configured, and always a listen row. A target that matches an
  * existing row shares it.
  *
@@ -29,6 +30,10 @@
  *   LR2021, Portduino         4      4     8
  *   Other radios              1      4     5
  *   STM32WL                   -      -     none: too little flash, so MESHTASTIC_EXCLUDE_RADIO_PATHS=1
+ *
+ * With two radios, each path is served by one of them: RadioPlacement.h says which, MultiRadioInterface.h how to build the
+ * pair. The table does not grow. Radio 0 always listens on the lead path. Radio 1 listens on a target if it can, so that
+ * target stops being a visit.
  *
  * With one listen row, routing behaves as it does without the feature.
  */

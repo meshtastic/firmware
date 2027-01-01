@@ -235,8 +235,8 @@ class RadioInterface
 
     /** Drop queued/captured path work before a registry rebuild invalidates generations. */
     virtual void dropPathWork() {}
-    /** Release every queued packet without touching the chip, for a radio that has failed. */
-    virtual void dropQueue() {}
+    /** Drop everything queued or captured and stop taking in frames, without touching the chip: for a radio that has failed. */
+    virtual void abandonWork() {}
     /** Resume ingress after a path-table refresh that did not reprogram the PHY. */
     virtual void resumePathWork() {}
 

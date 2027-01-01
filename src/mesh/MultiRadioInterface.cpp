@@ -4,10 +4,10 @@
 #include "NodeDB.h"
 #include "RadioPathService.h"
 
-MultiRadioInterface::MultiRadioInterface(std::unique_ptr<RadioInterface> lead, std::unique_ptr<RadioInterface> second)
+MultiRadioInterface::MultiRadioInterface(std::unique_ptr<RadioInterface> radio0, std::unique_ptr<RadioInterface> radio1)
 {
-    radios[0] = std::move(lead);
-    radios[1] = std::move(second);
+    radios[0] = std::move(radio0);
+    radios[1] = std::move(radio1);
     for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++)
         if (radios[i])
             radios[i]->setRadioIndex(i);
@@ -17,12 +17,14 @@ MultiRadioInterface::MultiRadioInterface(std::unique_ptr<RadioInterface> lead, s
 
 void MultiRadioInterface::dropFailedRadios()
 {
+    if (disabled)
+        return; // all of them are off, and none failed
     bool any = false;
     for (uint8_t i = 1; i < MESHTASTIC_MAX_RADIOS; i++)
         if (isUp(i) && radios[i]->isDisabled()) {
-            LOG_ERROR("Radio %u is off, its paths move to the lead radio", (unsigned)i);
+            LOG_ERROR("Radio %u is off, its paths move to radio 0", (unsigned)i);
             states[i] = State::Failed;
-            radios[i]->dropQueue(); // or its packets would block every later settings change
+            radios[i]->abandonWork(); // or its packets would block every later settings change
             radioPathService.noteReceivePlacedPaths(nullptr, 0, i);
             any = true;
         }
@@ -47,8 +49,7 @@ void MultiRadioInterface::place()
 #ifdef REGULATORY_LORA_REGIONCODE
     pin = REGULATORY_LORA_REGIONCODE;
 #endif
-    radioPathService.setPlacement(
-        planRadioPlacement(paths, count, transmitOnly, capability, devicestate.owner.is_licensed, pin));
+    radioPathService.setPlacement(planRadioPlacement(paths, count, transmitOnly, capability, devicestate.owner.is_licensed, pin));
 }
 
 bool MultiRadioInterface::startOrProgram(uint8_t index)
@@ -84,10 +85,10 @@ void MultiRadioInterface::programOthers()
         radioPathService.noteReceivePlacedPaths(&home, 1, i);
         if (startOrProgram(i))
             continue;
-        LOG_ERROR("Radio %u failed, its paths move to the lead radio", (unsigned)i);
+        LOG_ERROR("Radio %u failed, its paths move to radio 0", (unsigned)i);
         if (isUp(i)) {
             radios[i]->disable();
-            radios[i]->dropQueue();
+            radios[i]->abandonWork();
         } else {
             radios[i].reset(); // as initLoRa() does: sleeping a chip that never started can hang or assert
         }
@@ -119,6 +120,7 @@ bool MultiRadioInterface::reconfigure()
 
 bool MultiRadioInterface::sleep()
 {
+    dropFailedRadios();
     bool ok = true;
     for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++) {
         if (!isUp(i))
@@ -157,6 +159,7 @@ bool MultiRadioInterface::isIRQPending()
 
 void MultiRadioInterface::dropPathWork()
 {
+    dropFailedRadios(); // standby on a chip that is asleep or dead can assert
     pathWorkPaused = true;
     for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++)
         if (isUp(i))

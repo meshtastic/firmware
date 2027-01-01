@@ -7,10 +7,10 @@
  *
  *   Home path   Where a radio sits and listens between transmissions. Radio 0's is always path 0, the lead path.
  *   Listening   A path one of the radio's detectors receives on: its home, and on an LR2021 whatever fits beside it.
- *   Visit       A path no detector receives on. Its radio retunes, sends and goes home.
+ *   Visit       A path no detector receives on. Its radio retunes, runs CAD there, sends and goes home.
  *
- * In id order, a path goes to radio 0 if radio 0 can hear it beside the lead path, or becomes the home of the other radio if
- * that has none and can carry it. What is left is a visit, made by the other radio where it can, so the lead path stays heard.
+ * In id order, a path goes to radio 0 if radio 0 can hear it beside the lead path, or becomes radio 1's home if radio 1 has
+ * none and can carry it. What is left is a visit, made by radio 1 where it can, so the lead path stays heard.
  */
 
 struct RadioCapability {

@@ -595,7 +595,7 @@ template <typename T> void LR11x0Interface<T>::startReceive()
     sleep();
 #else
     if (holdReceiveForPeer())
-        return; // the other radio is transmitting beside us; its end starts RX
+        return; // the peer is transmitting; the end of that starts RX
     // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
     // clear the rxOffline that retries the recovery
     if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {

@@ -124,11 +124,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     static void isrTxLevel1(), isrRxLevel1();
     static RadioLibInterface *secondInstance; // the radio with index 1, for its own interrupt handlers
 
-    RadioLibInterface *transmitPeer = nullptr; // the other radio, if the two must not be on the air together
+    RadioLibInterface *transmitPeer = nullptr; // the radio we take turns with, if the two must not be on the air together
     bool peerSharesPa = false;                 // one PA or antenna feed between them, so never both, whatever the bands
     bool holdsAir = false;                     // we stopped the peer's RX for our transmission
     bool receiveHeld = false;                  // RX is owed once the peer's transmission ends
-    uint32_t peerBusySince = 0;                // first time in a row that its reception kept us waiting; 0: none
+    uint32_t peerBusySince = 0;                // when we began waiting for the reception it is in; 0: not waiting
+    uint32_t peerBusyLookMs = 0;               // when we last looked at that reception
+    uint32_t peerBusyRxGoodMs = 0;             // its lastRxGoodMs then: a change means that reception ended
 
     /** A reception nobody has read out yet: in progress, or complete with its RX_DONE still latched */
     bool receptionPending();
@@ -459,7 +461,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
     void dropPathWork() override;
-    void dropQueue() override;
+    void abandonWork() override;
     void resumePathWork() override;
 #endif
 

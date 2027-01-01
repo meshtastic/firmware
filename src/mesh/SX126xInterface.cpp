@@ -509,7 +509,7 @@ void SX126xInterface::startReceive()
     sleep();
 #else
     if (holdReceiveForPeer())
-        return; // the other radio is transmitting beside us; its end starts RX
+        return; // the peer is transmitting; the end of that starts RX
 
     setTransmitEnable(false);
 

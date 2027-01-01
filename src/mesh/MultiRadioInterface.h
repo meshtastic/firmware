@@ -6,20 +6,27 @@
 
 #if MESHTASTIC_MAX_RADIOS > 1
 /**
- * Several radios behind the one interface the Router knows.
+ * Two radios behind the one interface the Router knows.
  *
- * A packet goes to the radio that serves its path, and to radio 0 if it has none. Radio 0 carries the lead path and answers
- * for the node: the settings are its own, and reconfigure() fails only when it does. Another radio that fails is turned off,
- * and its paths become visits by radio 0 where radio 0 can carry them. Nothing tries it again until a restart.
+ * Radio 0 and radio 1 are hardware: the first and second in the Lora: list, or as the variant says. The numbers never move.
  *
- * Radios in range of each other on one band need RadioLibInterface::setTransmitPeer() as well; whoever builds them does it.
+ * To build a pair:
+ *   1. Construct both radios. Don't call init() on either.
+ *   2. Hand them to MultiRadioInterface, radio 0 first. This numbers them, which picks their interrupt handlers.
+ *   3. If they can ever share a band, or share a PA, call setTransmitPeer() on each.
+ *   4. Call init() on the MultiRadioInterface. It starts radio 1 only if a path needs it.
+ *
+ * A packet goes to the radio that serves its path, and to radio 0 if it has no path. Radio 0 carries the lead path and answers
+ * for the node: reconfigure() fails only when radio 0 does. If radio 1 fails it is turned off until a restart, and its paths
+ * become visits by radio 0, where radio 0 can carry them.
+ *
+ * A path no radio listens to is a visit: its radio retunes, runs CAD there, sends, and goes back.
  */
 class MultiRadioInterface final : public RadioInterface
 {
   public:
-    /// Takes both before either has run init(), as that is when a radio's index picks its interrupt handlers. The second may
-    /// be null.
-    MultiRadioInterface(std::unique_ptr<RadioInterface> lead, std::unique_ptr<RadioInterface> second);
+    /// Radio 1 may be null. One that isn't a RadioLibInterface must implement abandonWork(), or its queue outlives a failure.
+    MultiRadioInterface(std::unique_ptr<RadioInterface> radio0, std::unique_ptr<RadioInterface> radio1);
 
     RadioInterface *getRadio(uint8_t index) const { return index < MESHTASTIC_MAX_RADIOS ? radios[index].get() : nullptr; }
 
@@ -46,7 +53,7 @@ class MultiRadioInterface final : public RadioInterface
     void clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path) override;
     bool removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path) override;
 
-    // The lead radio's answers, for what asks about the configured settings
+    // Radio 0's answers, for what asks about the configured settings
     bool wideLora() override { return radios[0]->wideLora(); }
     bool supportsSubGhz() override { return radios[0]->supportsSubGhz(); }
     bool regionCorrectionRequired() const override { return radios[0]->regionCorrectionRequired(); }
@@ -70,7 +77,7 @@ class MultiRadioInterface final : public RadioInterface
 
     void place();
     bool startOrProgram(uint8_t index);
-    /// Put every radio but the lead one on its home path, placing the paths again each time one fails.
+    /// Put every radio but radio 0 on its home path, placing the paths again each time one fails.
     void programOthers();
     /// Notice a radio that disabled itself, as the path service does to one that can't get back to its home path.
     void dropFailedRadios();

@@ -7,12 +7,12 @@
 // attempt or receive map must leave the other's alone.
 //
 // Regressions guarded:
-// - One shared transmit attempt: the second radio's attempt overwrites the first's, whose radio then never returns
+// - One shared transmit attempt: radio 1's attempt overwrites the first's, whose radio then never returns
 //   to its listen path and goes deaf on the lead path until the next settings change.
 // - One shared receive map: each radio's report erases the other's, so routing stops using paths that are heard.
-// - A second radio that fails, or has nothing to do, taking the lead radio down with it or still feeding in frames.
+// - Radio 1 failing, or having nothing to do, and taking radio 0 down with it or still feeding in frames.
 // - Two radios on one band transmitting into each other's receiver, or one of them staying deaf afterwards.
-// - A radio on another band needlessly idled, which halves what the second radio was bought for.
+// - A radio on another band needlessly idled, which halves what radio 1 was bought for.
 
 #include "MeshTypes.h"
 #include "TestUtil.h"
@@ -101,15 +101,15 @@ static constexpr RadioCapability SUB_GHZ_SIDE_DETECTORS{true, true, 4, true};
 static constexpr RadioCapability WIDE_ONLY{true, false, 1, true};
 static constexpr RadioCapability MISSING{true, true, 1, false};
 
-static RadioPlacement place(const std::vector<RadioPath> &paths, RadioCapability lead, RadioCapability second,
+static RadioPlacement place(const std::vector<RadioPath> &paths, RadioCapability radio0, RadioCapability radio1,
                             uint8_t transmitOnly = 0)
 {
-    const RadioCapability radios[2] = {lead, second};
+    const RadioCapability radios[2] = {radio0, radio1};
     return planRadioPlacement(paths.data(), (uint8_t)paths.size(), transmitOnly, radios, false,
                               meshtastic_Config_LoRaConfig_RegionCode_UNSET);
 }
 
-void test_placement_secondRadioListensOnTheOtherBand(void)
+void test_placement_radio1ListensOnTheOtherBand(void)
 {
     const RadioPlacement p = place({leadPath(), widePath()}, SUB_GHZ, WIDE_ONLY);
     TEST_ASSERT_EQUAL_UINT8(0, p.home[0]);
@@ -119,15 +119,15 @@ void test_placement_secondRadioListensOnTheOtherBand(void)
     TEST_ASSERT_EQUAL_HEX8(0x03, p.listening);
 }
 
-void test_placement_secondRadioTakesAnSfTheLeadRadioCannotHear(void)
+void test_placement_radio1TakesAnSfTheRadio0CannotHear(void)
 {
     const RadioPlacement p = place({leadPath(), mediumPath()}, SUB_GHZ, SUB_GHZ);
     TEST_ASSERT_EQUAL_UINT8(1, p.home[1]);
     TEST_ASSERT_EQUAL_UINT8(1, p.radioOf[1]);
 }
 
-// An LR2021 hears the SF beside the lead path itself, which leaves the second radio free for the other band.
-void test_placement_sideDetectorLeavesTheSecondRadioFree(void)
+// An LR2021 hears the SF beside the lead path itself, which leaves radio 1 free for the other band.
+void test_placement_sideDetectorLeavesTheRadio1Free(void)
 {
     const RadioPlacement p = place({leadPath(), mediumPath(), widePath()}, SUB_GHZ_SIDE_DETECTORS, WIDE_ONLY);
     TEST_ASSERT_EQUAL_UINT8(0, p.radioOf[1]);
@@ -136,17 +136,17 @@ void test_placement_sideDetectorLeavesTheSecondRadioFree(void)
     TEST_ASSERT_EQUAL_HEX8(0x07, p.listening);
 }
 
-void test_placement_secondRadioUsesItsOwnSideDetectors(void)
+void test_placement_radio1UsesItsOwnSideDetectors(void)
 {
-    const RadioPlacement p = place({leadPath(), widePath(), pathOf(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST,
-                                                                    widePath().slot + 1)},
-                                   SUB_GHZ, {true, true, 4, true});
+    const RadioPlacement p =
+        place({leadPath(), widePath(), pathOf(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, widePath().slot + 1)},
+              SUB_GHZ, {true, true, 4, true});
     TEST_ASSERT_EQUAL_UINT8(1, p.home[1]);
     TEST_ASSERT_EQUAL_UINT8(1, p.radioOf[2]);
     TEST_ASSERT_EQUAL_HEX8(0x07, p.listening);
 }
 
-void test_placement_withoutASecondRadioEverythingIsTheLeadRadios(void)
+void test_placement_withoutARadio1EverythingIsTheRadio0s(void)
 {
     const RadioPlacement p = place({leadPath(), mediumPath(), widePath()}, SUB_GHZ, MISSING);
     TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_INVALID_ID, p.home[1]);
@@ -155,14 +155,14 @@ void test_placement_withoutASecondRadioEverythingIsTheLeadRadios(void)
     TEST_ASSERT_EQUAL_HEX8(0x01, p.listening);
 }
 
-void test_placement_secondRadioStaysOffWhenItCanCarryNothing(void)
+void test_placement_radio1StaysOffWhenItCanCarryNothing(void)
 {
     const RadioPlacement p = place({leadPath(), mediumPath()}, SUB_GHZ, WIDE_ONLY);
     TEST_ASSERT_EQUAL_UINT8(RADIO_PATH_INVALID_ID, p.home[1]);
     TEST_ASSERT_EQUAL_UINT8(0, p.radioOf[1]);
 }
 
-// A visit makes its radio deaf to its home path for as long as it lasts, so it is not the lead radio that leaves.
+// A visit makes its radio deaf to its home path for as long as it lasts, so it is not radio 0 that leaves.
 void test_placement_visitsGoToTheRadioWithoutTheLeadPath(void)
 {
     const RadioPath other = pathOf(EU868, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
@@ -192,7 +192,7 @@ void test_placement_homeIsNeverAPathTheListenSetRefuses(void)
 }
 
 // The same settings at another power: two radios on it would hear every packet twice and nothing more.
-void test_placement_pathTheLeadRadioAlreadyHearsNeedsNoSecondRadio(void)
+void test_placement_pathTheRadio0AlreadyHearsNeedsNoRadio1(void)
 {
     RadioPath quieter = leadPath();
     quieter.power = 5;
@@ -209,7 +209,7 @@ class FakeRadio : public RadioInterface
     bool wide, sub;
     bool failInit = false, failReconfigure = false;
     int inits = 0, reconfigures = 0, drops = 0, resumes = 0, sleeps = 0, cancels = 0, pathCancels = 0;
-    int queueDrops = 0;
+    int abandons = 0;
     uint8_t queueFree = 16;
     std::vector<PacketId> sent;
 
@@ -243,7 +243,7 @@ class FakeRadio : public RadioInterface
     bool cancelSending(NodeNum, PacketId) override { return ++cancels > 0; }
     bool cancelSendingOnPath(NodeNum, PacketId, const PathRef &) override { return ++pathCancels > 0; }
     void dropPathWork() override { drops++; }
-    void dropQueue() override { queueDrops++; }
+    void abandonWork() override { abandons++; }
     void resumePathWork() override { resumes++; }
     bool sleep() override
     {
@@ -280,11 +280,11 @@ static void configureNode(meshtastic_Config_LoRaConfig_RegionCode targetRegion, 
 }
 
 struct Node {
-    FakeRadio *lead, *second;
+    FakeRadio *radio0, *radio1;
     MultiRadioInterface radio;
     explicit Node(bool wideOnly = true) : Node(new FakeRadio(false, true), new FakeRadio(wideOnly, !wideOnly)) {}
     Node(FakeRadio *a, FakeRadio *b)
-        : lead(a), second(b), radio(std::unique_ptr<RadioInterface>(a), std::unique_ptr<RadioInterface>(b))
+        : radio0(a), radio1(b), radio(std::unique_ptr<RadioInterface>(a), std::unique_ptr<RadioInterface>(b))
     {
     }
 };
@@ -303,8 +303,8 @@ static meshtastic_MeshPacket *packetOn(PathRef path, PacketId id)
 
 // ---------------------------------------------------------------- the interface the Router sees
 
-// A beacon target is all it takes: the second radio listens there, and routing treats it as a path that is heard.
-void test_multiRadio_beaconTargetBecomesTheSecondRadiosHome(void)
+// A beacon target is all it takes: radio 1 listens there, and routing treats it as a path that is heard.
+void test_multiRadio_beaconTargetBecomesTheRadio1sHome(void)
 {
     configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
     TEST_ASSERT_TRUE(radioPathService.singlePath());
@@ -314,10 +314,10 @@ void test_multiRadio_beaconTargetBecomesTheSecondRadiosHome(void)
     TEST_ASSERT_FALSE(radioPathService.singlePath());
     TEST_ASSERT_TRUE(radioPathService.pathReceives(side));
     TEST_ASSERT_EQUAL_UINT8(1, radioPathService.radioForPath(side));
-    TEST_ASSERT_TRUE(node.second->appliedRef() == side);
-    TEST_ASSERT_TRUE(node.lead->appliedRef() == radioPathService.leadPath());
-    TEST_ASSERT_TRUE(node.second->getFreq() > 2000.0f);
-    TEST_ASSERT_TRUE_MESSAGE(node.radio.getFreq() < 1000.0f, "the node answers with the lead radio's frequency");
+    TEST_ASSERT_TRUE(node.radio1->appliedRef() == side);
+    TEST_ASSERT_TRUE(node.radio0->appliedRef() == radioPathService.leadPath());
+    TEST_ASSERT_TRUE(node.radio1->getFreq() > 2000.0f);
+    TEST_ASSERT_TRUE_MESSAGE(node.radio.getFreq() < 1000.0f, "the node answers with radio 0's frequency");
 }
 
 void test_multiRadio_sendsOnTheRadioThatServesThePath(void)
@@ -328,9 +328,9 @@ void test_multiRadio_sendsOnTheRadioThatServesThePath(void)
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(radioPathService.refFor(1), 0x11)));
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(radioPathService.refFor(0), 0x10)));
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(PathRef{}, 0x12)));
-    TEST_ASSERT_EQUAL_UINT32(1, node.second->sent.size());
-    TEST_ASSERT_EQUAL_UINT32(0x11, node.second->sent[0]);
-    TEST_ASSERT_EQUAL_UINT32(2, node.lead->sent.size());
+    TEST_ASSERT_EQUAL_UINT32(1, node.radio1->sent.size());
+    TEST_ASSERT_EQUAL_UINT32(0x11, node.radio1->sent[0]);
+    TEST_ASSERT_EQUAL_UINT32(2, node.radio0->sent.size());
 }
 
 void test_multiRadio_cancelReachesOneRadioByPathAndBothWithout(void)
@@ -339,11 +339,11 @@ void test_multiRadio_cancelReachesOneRadioByPathAndBothWithout(void)
     Node node;
     TEST_ASSERT_TRUE(node.radio.init());
     node.radio.cancelSendingOnPath(1, 2, radioPathService.refFor(1));
-    TEST_ASSERT_EQUAL_INT(0, node.lead->pathCancels);
-    TEST_ASSERT_EQUAL_INT(1, node.second->pathCancels);
+    TEST_ASSERT_EQUAL_INT(0, node.radio0->pathCancels);
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->pathCancels);
     node.radio.cancelSending(1, 2);
-    TEST_ASSERT_EQUAL_INT(1, node.lead->cancels);
-    TEST_ASSERT_EQUAL_INT(1, node.second->cancels);
+    TEST_ASSERT_EQUAL_INT(1, node.radio0->cancels);
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->cancels);
 }
 
 void test_multiRadio_queueStatusIsTheFullerRadios(void)
@@ -351,59 +351,59 @@ void test_multiRadio_queueStatusIsTheFullerRadios(void)
     configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
     Node node;
     TEST_ASSERT_TRUE(node.radio.init());
-    node.second->queueFree = 3;
+    node.radio1->queueFree = 3;
     TEST_ASSERT_EQUAL_UINT8(3, node.radio.getQueueStatus().free);
-    node.lead->queueFree = 1;
+    node.radio0->queueFree = 1;
     TEST_ASSERT_EQUAL_UINT8(1, node.radio.getQueueStatus().free);
 }
 
-void test_multiRadio_failedSecondRadioLeavesTheLeadRadioRunning(void)
+void test_multiRadio_failedRadio1LeavesTheRadio0Running(void)
 {
     configureNode(EU868, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
     Node node(false);
-    node.second->failInit = true;
+    node.radio1->failInit = true;
     TEST_ASSERT_TRUE(node.radio.init());
     const PathRef side = radioPathService.refFor(1);
     TEST_ASSERT_FALSE(radioPathService.pathReceives(side));
     TEST_ASSERT_TRUE(radioPathService.singlePath());
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, radioPathService.radioForPath(side), "the lead radio visits it instead");
-    TEST_ASSERT_FALSE(node.lead->isDisabled());
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, radioPathService.radioForPath(side), "radio 0 visits it instead");
+    TEST_ASSERT_FALSE(node.radio0->isDisabled());
     TEST_ASSERT_NULL_MESSAGE(node.radio.getRadio(1), "nothing may talk to a chip that never started, at sleep above all");
 
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(side, 0x15)));
-    TEST_ASSERT_EQUAL_UINT32(1, node.lead->sent.size());
+    TEST_ASSERT_EQUAL_UINT32(1, node.radio0->sent.size());
     TEST_ASSERT_TRUE(node.radio.reconfigure());
     TEST_ASSERT_TRUE(node.radio.canSleep(true));
     TEST_ASSERT_FALSE(node.radio.cancelSendingTo(1, 2, 3));
     node.radio.disable();
-    TEST_ASSERT_TRUE(node.lead->isDisabled());
+    TEST_ASSERT_TRUE(node.radio0->isDisabled());
 }
 
 // One radio in a two-radio build: it must behave as if it were the only kind.
-void test_multiRadio_worksWithoutASecondRadio(void)
+void test_multiRadio_worksWithoutARadio1(void)
 {
     configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
-    auto *lead = new FakeRadio(false, true);
-    MultiRadioInterface radio(std::unique_ptr<RadioInterface>(lead), nullptr);
+    auto *radio0 = new FakeRadio(false, true);
+    MultiRadioInterface radio(std::unique_ptr<RadioInterface>(radio0), nullptr);
     TEST_ASSERT_TRUE(radio.init());
     TEST_ASSERT_TRUE(radio.reconfigure());
     TEST_ASSERT_TRUE(radioPathService.singlePath());
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, radio.send(packetOn(PathRef{}, 0x16)));
-    TEST_ASSERT_EQUAL_UINT32(1, lead->sent.size());
+    TEST_ASSERT_EQUAL_UINT32(1, radio0->sent.size());
     radio.dropPathWork();
     radio.resumePathWork();
-    TEST_ASSERT_EQUAL_INT(1, lead->resumes);
+    TEST_ASSERT_EQUAL_INT(1, radio0->resumes);
 }
 
-void test_multiRadio_secondRadioFailingLaterIsDisabled(void)
+void test_multiRadio_radio1FailingLaterIsDisabled(void)
 {
     configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
     Node node;
     TEST_ASSERT_TRUE(node.radio.init());
-    node.second->failReconfigure = true;
+    node.radio1->failReconfigure = true;
     TEST_ASSERT_TRUE(node.radio.reconfigure());
-    TEST_ASSERT_TRUE(node.second->isDisabled());
-    TEST_ASSERT_FALSE(node.lead->isDisabled());
+    TEST_ASSERT_TRUE(node.radio1->isDisabled());
+    TEST_ASSERT_FALSE(node.radio0->isDisabled());
     TEST_ASSERT_FALSE(radioPathService.pathReceives(radioPathService.refFor(1)));
 }
 
@@ -414,70 +414,83 @@ void test_multiRadio_radioThatGaveUpLosesItsPaths(void)
     Node node(false);
     TEST_ASSERT_TRUE(node.radio.init());
     TEST_ASSERT_EQUAL_UINT8(1, radioPathService.radioForPath(radioPathService.refFor(1)));
-    node.second->failReconfigure = true;
-    radioPathService.noteTxListenSetLost(*node.second); // no attempt yet: must be ignored
+    node.radio1->failReconfigure = true;
+    radioPathService.noteTxListenSetLost(*node.radio1); // no attempt yet: must be ignored
     meshtastic_MeshPacket *p = packetOn(radioPathService.refFor(1), 0x14);
-    TEST_ASSERT_TRUE(radioPathService.prepareTx(*node.second, *p));
-    radioPathService.noteTxListenSetLost(*node.second);
-    radioPathService.restoreListen(*node.second);
+    TEST_ASSERT_TRUE(radioPathService.prepareTx(*node.radio1, *p));
+    radioPathService.noteTxListenSetLost(*node.radio1);
+    radioPathService.restoreListen(*node.radio1);
     packetPool.release(p);
-    TEST_ASSERT_TRUE(node.second->isDisabled());
+    TEST_ASSERT_TRUE(node.radio1->isDisabled());
     TEST_ASSERT_FALSE(radioPathService.pathReceives(radioPathService.refFor(1)));
 
     // At once, not at the next settings change: a reply may already be on its way
     TEST_ASSERT_EQUAL_INT(ERRNO_OK, node.radio.send(packetOn(radioPathService.refFor(1), 0x17)));
-    TEST_ASSERT_EQUAL_UINT32(1, node.lead->sent.size());
-    TEST_ASSERT_EQUAL_UINT32(0, node.second->sent.size());
+    TEST_ASSERT_EQUAL_UINT32(1, node.radio0->sent.size());
+    TEST_ASSERT_EQUAL_UINT32(0, node.radio1->sent.size());
     TEST_ASSERT_EQUAL_UINT8(0, radioPathService.radioForPath(radioPathService.refFor(1)));
-    TEST_ASSERT_EQUAL_INT_MESSAGE(1, node.second->queueDrops, "its queued packets would pin the path table");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, node.radio1->abandons, "its queued packets would pin the path table");
 
-    node.second->failReconfigure = false;
-    const int before = node.second->reconfigures;
+    node.radio1->failReconfigure = false;
+    const int before = node.radio1->reconfigures;
     TEST_ASSERT_TRUE(node.radio.reconfigure());
-    TEST_ASSERT_EQUAL_INT(before, node.second->reconfigures);
+    TEST_ASSERT_EQUAL_INT(before, node.radio1->reconfigures);
     TEST_ASSERT_FALSE(radioPathService.pathReceives(radioPathService.refFor(1)));
 }
 
-void test_multiRadio_leadRadioFailureFailsTheWhole(void)
+// A settings change may be the first to notice. Standby on a chip that is asleep or dead can assert.
+void test_multiRadio_settingsChangeLeavesAFailedRadio1Alone(void)
 {
     configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
     Node node;
     TEST_ASSERT_TRUE(node.radio.init());
-    node.lead->failReconfigure = true;
-    const int before = node.second->reconfigures;
+    node.radio1->disable();
+    node.radio.dropPathWork();
+    TEST_ASSERT_EQUAL_INT(0, node.radio1->drops);
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->abandons);
+    TEST_ASSERT_EQUAL_INT(1, node.radio0->drops);
+}
+
+void test_multiRadio_radio0FailureFailsTheWhole(void)
+{
+    configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    Node node;
+    TEST_ASSERT_TRUE(node.radio.init());
+    node.radio0->failReconfigure = true;
+    const int before = node.radio1->reconfigures;
     TEST_ASSERT_FALSE(node.radio.reconfigure());
-    TEST_ASSERT_EQUAL_INT_MESSAGE(before, node.second->reconfigures, "the settings did not take, so neither radio moves");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(before, node.radio1->reconfigures, "the settings did not take, so neither radio moves");
     node.radio.disable();
-    TEST_ASSERT_TRUE(node.lead->isDisabled());
-    TEST_ASSERT_TRUE(node.second->isDisabled());
+    TEST_ASSERT_TRUE(node.radio0->isDisabled());
+    TEST_ASSERT_TRUE(node.radio1->isDisabled());
     TEST_ASSERT_EQUAL_INT(ERRNO_DISABLED, node.radio.send(packetOn(PathRef{}, 0x13)));
 }
 
-// The second radio needs no path at boot. It starts when one appears, and goes quiet, not stale, when it is removed.
-void test_multiRadio_secondRadioFollowsTheSettings(void)
+// Radio 1 needs no path at boot. It starts when one appears, and goes quiet, not stale, when it is removed.
+void test_multiRadio_radio1FollowsTheSettings(void)
 {
     configureNode(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
     moduleConfig.mesh_beacon.broadcast_targets_count = 0;
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     Node node;
     TEST_ASSERT_TRUE(node.radio.init());
-    TEST_ASSERT_EQUAL_INT(0, node.second->inits);
+    TEST_ASSERT_EQUAL_INT(0, node.radio1->inits);
 
     moduleConfig.mesh_beacon.broadcast_targets_count = 1;
     node.radio.dropPathWork();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     TEST_ASSERT_TRUE(node.radio.reconfigure());
-    TEST_ASSERT_EQUAL_INT(1, node.second->inits);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, node.second->resumes, "held until the settings change is complete");
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->inits);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, node.radio1->resumes, "held until the settings change is complete");
     node.radio.resumePathWork();
-    TEST_ASSERT_EQUAL_INT(1, node.second->resumes);
+    TEST_ASSERT_EQUAL_INT(1, node.radio1->resumes);
 
     moduleConfig.mesh_beacon.broadcast_targets_count = 0;
     node.radio.dropPathWork();
     TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
     TEST_ASSERT_TRUE(node.radio.reconfigure());
     node.radio.resumePathWork();
-    TEST_ASSERT_EQUAL_INT_MESSAGE(1, node.second->resumes, "a radio without a path must not listen");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, node.radio1->resumes, "a radio without a path must not listen");
     TEST_ASSERT_TRUE(radioPathService.singlePath());
 }
 
@@ -496,31 +509,31 @@ static void publishThree()
 void test_pathService_oneRadiosAttemptDoesNotStrandTheOther(void)
 {
     publishThree();
-    FakeRadio lead(false, true), second(true, false);
-    second.setRadioIndex(1);
-    TEST_ASSERT_TRUE(lead.applyForTest());
-    TEST_ASSERT_TRUE(second.applyForTest());
+    FakeRadio radio0(false, true), radio1(true, false);
+    radio1.setRadioIndex(1);
+    TEST_ASSERT_TRUE(radio0.applyForTest());
+    TEST_ASSERT_TRUE(radio1.applyForTest());
 
     meshtastic_MeshPacket *visit = packetOn(radioPathService.refFor(2), 0x21);
     meshtastic_MeshPacket *side = packetOn(radioPathService.refFor(1), 0x22);
-    TEST_ASSERT_TRUE(radioPathService.prepareTx(lead, *visit));
-    TEST_ASSERT_TRUE(lead.appliedRef() == radioPathService.refFor(2));
-    TEST_ASSERT_TRUE(radioPathService.prepareTx(second, *side));
-    TEST_ASSERT_FALSE(radioPathService.txAttemptSwitched(second));
-    TEST_ASSERT_TRUE(radioPathService.txAttemptSwitched(lead));
+    TEST_ASSERT_TRUE(radioPathService.prepareTx(radio0, *visit));
+    TEST_ASSERT_TRUE(radio0.appliedRef() == radioPathService.refFor(2));
+    TEST_ASSERT_TRUE(radioPathService.prepareTx(radio1, *side));
+    TEST_ASSERT_FALSE(radioPathService.txAttemptSwitched(radio1));
+    TEST_ASSERT_TRUE(radioPathService.txAttemptSwitched(radio0));
     TEST_ASSERT_TRUE(radioPathService.txAttemptActiveOn(radioPathService.refFor(1)));
 
-    radioPathService.restoreListen(second);
+    radioPathService.restoreListen(radio1);
     TEST_ASSERT_FALSE(radioPathService.txAttemptActiveOn(radioPathService.refFor(1)));
-    TEST_ASSERT_TRUE_MESSAGE(radioPathService.txAttemptActiveOn(radioPathService.refFor(2)), "the lead radio is still sending");
-    radioPathService.restoreListen(lead);
-    TEST_ASSERT_TRUE_MESSAGE(lead.appliedRef() == radioPathService.leadPath(), "the lead radio must come back to its path");
-    TEST_ASSERT_TRUE(second.appliedRef() == radioPathService.refFor(1));
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.txAttemptActiveOn(radioPathService.refFor(2)), "radio 0 is still sending");
+    radioPathService.restoreListen(radio0);
+    TEST_ASSERT_TRUE_MESSAGE(radio0.appliedRef() == radioPathService.leadPath(), "radio 0 must come back to its path");
+    TEST_ASSERT_TRUE(radio1.appliedRef() == radioPathService.refFor(1));
     packetPool.release(visit);
     packetPool.release(side);
 }
 
-void test_pathService_secondRadioReturnsToItsOwnHome(void)
+void test_pathService_radio1ReturnsToItsOwnHome(void)
 {
     const RadioPath paths[3] = {leadPath(), widePath(), pathOf(LORA24, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST)};
     TEST_ASSERT_TRUE(radioPathService.publish(paths, 3));
@@ -528,24 +541,24 @@ void test_pathService_secondRadioReturnsToItsOwnHome(void)
     placement.home[1] = 1;
     placement.radioOf[1] = placement.radioOf[2] = 1;
     radioPathService.setPlacement(placement);
-    FakeRadio second(true, false);
-    second.setRadioIndex(1);
-    TEST_ASSERT_TRUE(second.applyForTest());
+    FakeRadio radio1(true, false);
+    radio1.setRadioIndex(1);
+    TEST_ASSERT_TRUE(radio1.applyForTest());
     meshtastic_MeshPacket *visit = packetOn(radioPathService.refFor(2), 0x23);
-    TEST_ASSERT_TRUE(radioPathService.prepareTx(second, *visit));
-    TEST_ASSERT_TRUE(second.appliedRef() == radioPathService.refFor(2));
-    radioPathService.restoreListen(second);
-    TEST_ASSERT_TRUE(second.appliedRef() == radioPathService.refFor(1));
+    TEST_ASSERT_TRUE(radioPathService.prepareTx(radio1, *visit));
+    TEST_ASSERT_TRUE(radio1.appliedRef() == radioPathService.refFor(2));
+    radioPathService.restoreListen(radio1);
+    TEST_ASSERT_TRUE(radio1.appliedRef() == radioPathService.refFor(1));
     packetPool.release(visit);
 }
 
 void test_pathService_receiveMapsAreKeptPerRadio(void)
 {
     publishThree();
-    const PathRef lead = radioPathService.refFor(0), side = radioPathService.refFor(1);
+    const PathRef leadRef = radioPathService.refFor(0), side = radioPathService.refFor(1);
     radioPathService.noteReceivePlacedPaths(&side, 1, 1);
-    radioPathService.noteReceivePlacedPaths(&lead, 1, 0);
-    TEST_ASSERT_TRUE_MESSAGE(radioPathService.pathReceives(side), "the lead radio's report erased the second radio's");
+    radioPathService.noteReceivePlacedPaths(&leadRef, 1, 0);
+    TEST_ASSERT_TRUE_MESSAGE(radioPathService.pathReceives(side), "radio 0's report erased radio 1's");
     radioPathService.noteReceivePlacedPaths(nullptr, 0, 1);
     TEST_ASSERT_FALSE(radioPathService.pathReceives(side));
 }
@@ -553,13 +566,13 @@ void test_pathService_receiveMapsAreKeptPerRadio(void)
 void test_pathService_receptionNamesItsRadio(void)
 {
     publishThree();
-    FakeRadio second(true, false);
-    second.setRadioIndex(1);
-    TEST_ASSERT_TRUE(second.applyForTest());
+    FakeRadio radio1(true, false);
+    radio1.setRadioIndex(1);
+    TEST_ASSERT_TRUE(radio1.applyForTest());
     RxStatus status;
     status.detectorValid = true;
     status.detector = 0;
-    const RxContext rx = RadioPathHooks::captureRx(second, status);
+    const RxContext rx = RadioPathHooks::captureRx(radio1, status);
     TEST_ASSERT_TRUE(rxContextIsValid(rx));
     TEST_ASSERT_EQUAL_UINT8(1, rx.radio);
     TEST_ASSERT_TRUE(rx.path == radioPathService.refFor(1));
@@ -591,7 +604,8 @@ class AirRadio : public RadioLibInterface
 {
   public:
     bool midFrame = false;
-    int launches = 0, rxStarts = 0;
+    int launches = 0, rxStarts = 0, agcResets = 0;
+    uint32_t frameMs = 10;
     explicit AirRadio(FakeChip *chip) : RadioLibInterface(nullptr, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, chip) {}
 
     void tuneTo(const RadioPath &path) { applyPathSnapshot(path, PathRef{}); }
@@ -600,7 +614,20 @@ class AirRadio : public RadioLibInterface
     void runThread() { run(); }
     void finishSend() { completeSending(); }
     bool inFlight() const { return sendingPacket != nullptr; }
+    uint32_t patienceMs() { return 4 * maxRxFrameMsec(); } // what a peer waits for us, by the driver's own frame time
     bool idlesPeer() const { return mustIdlePeer(); }
+    void noteGoodFrame() { lastRxGoodMs++; }
+    void raiseRxDone()
+    {
+        notify(ISR_RX, true);
+        run();
+    }
+    void giveUp() { RadioInterface::disable(); } // the thread base class has a disable() too
+    bool resetAGC() override
+    {
+        agcResets++;
+        return true;
+    }
 
     void startReceive() override
     {
@@ -616,7 +643,7 @@ class AirRadio : public RadioLibInterface
     }
     bool isActivelyReceiving() override { return midFrame; }
     bool isChannelActive() override { return false; }
-    uint32_t getPacketTime(uint32_t, bool) override { return 10; }
+    uint32_t getPacketTime(uint32_t, bool) override { return frameMs; }
     int16_t getCurrentRSSI() override { return 0; }
     void addReceiveMetadata(meshtastic_MeshPacket *) override {}
     void setRadioIsr(void (*)()) override {}
@@ -710,6 +737,100 @@ void test_airShare_peerThatNeverStopsReceivingIsNotWaitedForForever(void)
     air.a.finishSend();
 }
 
+// At a slow SF four frames outlast any fixed limit, so the wait must add up over looks that each find it still receiving.
+void test_airShare_slowPeerThatNeverStopsReceivingIsGivenUpOnToo(void)
+{
+    Time::setTestMillis(100000);
+    Air air(leadPath(), mediumPath());
+    air.b.frameMs = 20000;
+    air.b.midFrame = true;
+    sendAndRun(air.a, 0x3b);
+    const uint32_t patience = air.b.patienceMs();
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(60000, patience, "a shorter wait would not test this");
+    for (int i = 0; i < 9; i++) {
+        Time::advanceTestMillis(patience / 10);
+        air.a.runThread();
+    }
+    TEST_ASSERT_EQUAL_INT(0, air.a.launches);
+    Time::advanceTestMillis(patience / 10 + 10);
+    air.a.runThread();
+    TEST_ASSERT_EQUAL_INT(1, air.a.launches);
+    air.a.finishSend();
+}
+
+// The peer received, then sent, and is receiving again. Time spent on the first frame must not count against the second.
+void test_airShare_waitStartsAgainAfterThePeerHasSent(void)
+{
+    Time::setTestMillis(100000);
+    Air air(leadPath(), mediumPath());
+    air.b.frameMs = 5000; // short enough that the wait ends well inside PEER_BUSY_STALE_MS
+    air.b.midFrame = true;
+    sendAndRun(air.a, 0x3c);
+    air.b.midFrame = false;
+    sendAndRun(air.b, 0x3d);
+    TEST_ASSERT_EQUAL_INT(1, air.b.launches);
+    const uint32_t patience = air.b.patienceMs();
+    Time::advanceTestMillis(patience * 2 / 3);
+    air.a.runThread();
+    air.b.finishSend();
+    air.b.midFrame = true;
+    Time::advanceTestMillis(patience * 2 / 3);
+    air.a.runThread();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, air.a.launches, "this frame has only just begun");
+    TEST_ASSERT_TRUE(air.a.cancelSending(0x1234, 0x3c));
+}
+
+// Frames arriving back to back look like one long reception, but a peer that delivers them has not died.
+void test_airShare_waitStartsAgainAfterThePeerDeliversAFrame(void)
+{
+    Time::setTestMillis(100000);
+    Air air(leadPath(), mediumPath());
+    air.b.frameMs = 5000; // short enough that the wait ends well inside PEER_BUSY_STALE_MS
+    air.b.midFrame = true;
+    sendAndRun(air.a, 0x3e);
+    const uint32_t patience = air.b.patienceMs();
+    Time::advanceTestMillis(patience * 2 / 3);
+    air.b.noteGoodFrame();
+    air.a.runThread();
+    Time::advanceTestMillis(patience * 2 / 3);
+    air.a.runThread();
+    TEST_ASSERT_EQUAL_INT(0, air.a.launches);
+    TEST_ASSERT_TRUE(air.a.cancelSending(0x1234, 0x3e));
+}
+
+// Nothing tries a failed radio 1 again until a restart, and the periodic upkeep is what would.
+void test_radioLib_upkeepLeavesAFailedRadio1Off(void)
+{
+    Air air(leadPath(), mediumPath());
+    air.b.periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_INT(1, air.b.agcResets);
+    air.b.giveUp();
+    air.b.periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_INT(1, air.b.agcResets);
+
+    // Radio 0 is all a node may have, and this upkeep is what ends in a reboot if it stays deaf
+    air.a.giveUp();
+    air.a.periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_INT(1, air.a.agcResets);
+}
+
+// What a failed radio still holds would pin the path table, and what it still delivers would come from no path.
+void test_radioLib_abandonedRadioNeitherSendsNorReceives(void)
+{
+    Air air(leadPath(), mediumPath());
+    meshtastic_MeshPacket *p = packetOn(PathRef{}, 0x3f);
+    p->from = 0x1234;
+    p->to = NODENUM_BROADCAST;
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, air.b.send(p));
+    air.b.abandonWork();
+    TEST_ASSERT_FALSE(air.b.findInTxQueue(0x1234, 0x3f));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, air.chipB.standbys, "the chip may no longer answer");
+    const int starts = air.b.rxStarts;
+    air.b.raiseRxDone();
+    TEST_ASSERT_EQUAL_INT(0, air.b.launches);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(starts, air.b.rxStarts, "a late interrupt must not start it again");
+}
+
 // A settings change stops both radios, the listening one first. Ending the other's packet must not start it again.
 void test_airShare_endOfTransmissionLeavesAPausedPeerStopped(void)
 {
@@ -762,34 +883,40 @@ void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
-    RUN_TEST(test_placement_secondRadioListensOnTheOtherBand);
-    RUN_TEST(test_placement_secondRadioTakesAnSfTheLeadRadioCannotHear);
-    RUN_TEST(test_placement_sideDetectorLeavesTheSecondRadioFree);
-    RUN_TEST(test_placement_secondRadioUsesItsOwnSideDetectors);
-    RUN_TEST(test_placement_withoutASecondRadioEverythingIsTheLeadRadios);
-    RUN_TEST(test_placement_secondRadioStaysOffWhenItCanCarryNothing);
+    RUN_TEST(test_placement_radio1ListensOnTheOtherBand);
+    RUN_TEST(test_placement_radio1TakesAnSfTheRadio0CannotHear);
+    RUN_TEST(test_placement_sideDetectorLeavesTheRadio1Free);
+    RUN_TEST(test_placement_radio1UsesItsOwnSideDetectors);
+    RUN_TEST(test_placement_withoutARadio1EverythingIsTheRadio0s);
+    RUN_TEST(test_placement_radio1StaysOffWhenItCanCarryNothing);
     RUN_TEST(test_placement_visitsGoToTheRadioWithoutTheLeadPath);
     RUN_TEST(test_placement_transmitOnlyPathIsNeverAHome);
     RUN_TEST(test_placement_homeIsNeverAPathTheListenSetRefuses);
-    RUN_TEST(test_placement_pathTheLeadRadioAlreadyHearsNeedsNoSecondRadio);
-    RUN_TEST(test_multiRadio_beaconTargetBecomesTheSecondRadiosHome);
+    RUN_TEST(test_placement_pathTheRadio0AlreadyHearsNeedsNoRadio1);
+    RUN_TEST(test_multiRadio_beaconTargetBecomesTheRadio1sHome);
     RUN_TEST(test_multiRadio_sendsOnTheRadioThatServesThePath);
     RUN_TEST(test_multiRadio_cancelReachesOneRadioByPathAndBothWithout);
     RUN_TEST(test_multiRadio_queueStatusIsTheFullerRadios);
-    RUN_TEST(test_multiRadio_failedSecondRadioLeavesTheLeadRadioRunning);
-    RUN_TEST(test_multiRadio_worksWithoutASecondRadio);
-    RUN_TEST(test_multiRadio_secondRadioFailingLaterIsDisabled);
+    RUN_TEST(test_multiRadio_failedRadio1LeavesTheRadio0Running);
+    RUN_TEST(test_multiRadio_worksWithoutARadio1);
+    RUN_TEST(test_multiRadio_radio1FailingLaterIsDisabled);
     RUN_TEST(test_multiRadio_radioThatGaveUpLosesItsPaths);
-    RUN_TEST(test_multiRadio_leadRadioFailureFailsTheWhole);
-    RUN_TEST(test_multiRadio_secondRadioFollowsTheSettings);
+    RUN_TEST(test_multiRadio_settingsChangeLeavesAFailedRadio1Alone);
+    RUN_TEST(test_multiRadio_radio0FailureFailsTheWhole);
+    RUN_TEST(test_multiRadio_radio1FollowsTheSettings);
     RUN_TEST(test_pathService_oneRadiosAttemptDoesNotStrandTheOther);
-    RUN_TEST(test_pathService_secondRadioReturnsToItsOwnHome);
+    RUN_TEST(test_pathService_radio1ReturnsToItsOwnHome);
     RUN_TEST(test_pathService_receiveMapsAreKeptPerRadio);
     RUN_TEST(test_pathService_receptionNamesItsRadio);
     RUN_TEST(test_airShare_sameBandPeerIsDeafOnlyWhileWeTransmit);
     RUN_TEST(test_airShare_waitsForAFrameThePeerIsReceiving);
     RUN_TEST(test_airShare_waitsForAFrameThePeerHasNotReadOut);
     RUN_TEST(test_airShare_peerThatNeverStopsReceivingIsNotWaitedForForever);
+    RUN_TEST(test_airShare_slowPeerThatNeverStopsReceivingIsGivenUpOnToo);
+    RUN_TEST(test_airShare_waitStartsAgainAfterThePeerHasSent);
+    RUN_TEST(test_airShare_waitStartsAgainAfterThePeerDeliversAFrame);
+    RUN_TEST(test_radioLib_upkeepLeavesAFailedRadio1Off);
+    RUN_TEST(test_radioLib_abandonedRadioNeitherSendsNorReceives);
     RUN_TEST(test_airShare_endOfTransmissionLeavesAPausedPeerStopped);
     RUN_TEST(test_airShare_sameBandRadiosTakeTurns);
     RUN_TEST(test_airShare_otherBandRadiosSendAtOnce);

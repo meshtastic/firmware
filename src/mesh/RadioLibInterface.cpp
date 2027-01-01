@@ -217,21 +217,26 @@ bool RadioLibInterface::receptionPending()
     return isReceiving && (cadHandoffRxStart || iface->checkIrq(RADIOLIB_IRQ_RX_DONE) == 1 || isActivelyReceiving());
 }
 
-/** Busy looks further apart than this are separate receptions, not one that never ends. */
+/** Two looks further apart than this saw separate receptions, not one that never ends. */
 static constexpr uint32_t PEER_BUSY_STALE_MS = 60000;
 
 bool RadioLibInterface::beginCoordinatedTransmit()
 {
-    if (!transmitPeer || transmitPeer->disabled || !mustIdlePeer())
+    if (!transmitPeer || transmitPeer->disabled || !mustIdlePeer()) {
+        peerBusySince = 0;
         return true;
+    }
     RadioSequence peerSeq(transmitPeer); // one step: its readout task must not take a frame between the check and the standby
     if (transmitPeer->isSending())
         return false;
     if (transmitPeer->receptionPending()) {
         // A chip that has died can answer "receiving" for ever, and must not silence this radio with it
         const uint32_t now = Time::stampMillis();
-        if (!peerBusySince || Throttle::hasElapsed(peerBusySince, PEER_BUSY_STALE_MS))
-            peerBusySince = now;
+        if (!peerBusySince || Throttle::hasElapsed(peerBusyLookMs, PEER_BUSY_STALE_MS) ||
+            peerBusyRxGoodMs != transmitPeer->lastRxGoodMs)
+            peerBusySince = now; // a new reception
+        peerBusyLookMs = now;
+        peerBusyRxGoodMs = transmitPeer->lastRxGoodMs;
         if (!Throttle::hasElapsed(peerBusySince, 4 * transmitPeer->maxRxFrameMsec()))
             return false;
         LOG_WARN("Radio %u has been receiving for %us, transmit anyway", (unsigned)transmitPeer->radioIndex,
@@ -259,8 +264,9 @@ void RadioLibInterface::suspendForPeerTransmit()
     disableInterrupt();
     const int16_t err = iface->standby();
     if (err != RADIOLIB_ERR_NONE) // it has stopped answering, so waiting for it would only stop this radio too
-        LOG_WARN("Radio %u standby for the other radio's TX failed, error=%d", (unsigned)radioIndex, err);
+        LOG_WARN("Radio %u standby for its peer's TX failed, error=%d", (unsigned)radioIndex, err);
     isReceiving = false;
+    peerBusySince = 0; // the reception we may have been waiting for is over
     receiveHeld = true;
     activeReceiveStart = 0;
     preambleHoldStart = 0;
@@ -594,12 +600,27 @@ bool RadioLibInterface::isSending()
 }
 
 #if !MESHTASTIC_EXCLUDE_RADIO_PATHS
-void RadioLibInterface::dropQueue()
+void RadioLibInterface::abandonWork()
 {
     RadioSequence seq(this);
+    rxPaused = true; // until resumePathWork(), which a failed radio never gets
+    disableInterrupt();
     meshtastic_MeshPacket *p;
     while ((p = txQueue.dequeue()) != nullptr)
         packetPool.release(p);
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rxRearmFromTaskPending = false;
+    // Only entries the consumer has not taken own a path reference; taken slots were cleared on dequeue.
+    uint8_t tail = rxRingTail;
+    const uint8_t head = rxRingHead;
+    while (tail != head) {
+        if (rxContextIsValid(rxRing[tail].info.rx))
+            RadioPathHooks::releasePath(rxRing[tail].info.rx.path);
+        rxRing[tail].info = CapturedRxInfo{};
+        tail = (uint8_t)((tail + 1) % rxRingSize);
+    }
+    rxRingHead = rxRingTail = 0;
+#endif
 }
 
 void RadioLibInterface::dropPathWork()
@@ -619,19 +640,7 @@ void RadioLibInterface::dropPathWork()
     restorePendingPath();
     setStandby();
     isReceiving = false;
-    dropQueue();
-#ifdef MESHTASTIC_RX_READOUT_TASK
-    // Only entries the consumer has not taken own a path reference; taken slots were cleared on dequeue.
-    uint8_t tail = rxRingTail;
-    const uint8_t head = rxRingHead;
-    while (tail != head) {
-        if (rxContextIsValid(rxRing[tail].info.rx))
-            RadioPathHooks::releasePath(rxRing[tail].info.rx.path);
-        rxRing[tail].info = CapturedRxInfo{};
-        tail = (uint8_t)((tail + 1) % rxRingSize);
-    }
-    rxRingHead = rxRingTail = 0;
-#endif
+    abandonWork();
 }
 #endif
 
@@ -1218,7 +1227,7 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket(TxOutcome outcome)
 #endif
     // Behind `if (p)`: completeSending() also runs on every setStandby(), which this restore can call
     if (p) {
-        endCoordinatedTransmit(); // first: the other radio is deaf until then, and the restore below takes a while
+        endCoordinatedTransmit(); // first: the peer is deaf until then, and the restore below takes a while
         RadioPathHooks::finishTx(*this, *p, outcome, false);
     }
     return p;
@@ -1737,6 +1746,8 @@ void RadioLibInterface::periodicRadioMaintenance()
 {
     if (peerHoldsAir())
         return; // in standby on purpose, for the length of one packet
+    if (disabled && radioIndex != 0)
+        return; // given up, and upkeep would start it again. Radio 0 goes on: this is what reboots a deaf node.
     // Every startReceive() call site is event-driven (RX/TX ISR, the CAD-busy branch, reconfigure), and a
     // radio left with RX off can no longer raise an RX interrupt - on a node with nothing to transmit
     // nothing would ever re-arm it. This periodic tick is that retry; maybeRecoverChipStateLoss() throttles.
@@ -2147,7 +2158,7 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         }
 #endif
         if (!beginCoordinatedTransmit()) {
-            // The other radio is in the middle of a frame. Same exit as a busy scan.
+            // The peer is in the middle of a frame. Same exit as a busy scan.
             RadioPathHooks::finishTx(*this, *txp, TxOutcome::Deferred);
             txQueue.requeueReserved(txp);
             if (!disabled)

@@ -658,7 +658,7 @@ template <typename T> bool LR20x0Interface<T>::armReceive()
     return true;
 #else
     if (holdReceiveForPeer())
-        return true; // counts as armed: the end of the other radio's transmission starts RX
+        return true; // counts as armed: the end of the peer's transmission starts RX
 
     int16_t err = trySetStandby();
 
