@@ -1350,6 +1350,86 @@ static meshtastic_Config makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCo
     return c;
 }
 
+// Config.transport admin writes (AdminModule::handleSetConfig) and the switches getDeviceMetadata() offers.
+//
+// No radio code reads the list, so a client must neither be offered a LoRa switch nor be able to store LoRa as off:
+// the node would report a radio that is off while it keeps transmitting. UDP has two switches, the list and the
+// deprecated enabled_protocols bit, and a write of either must move both, whatever a client left in the list.
+//
+// Regressions guarded: the list stored as the client sent it; UDP refused because duplicates filled the list; the
+// deprecated bit left behind by a transport write; LoRa advertised in supported_transports.
+static void writeTransports(const std::vector<meshtastic_Config_TransportConfig_Transport> &transports)
+{
+    meshtastic_Config c = meshtastic_Config_init_zero;
+    c.which_payload_variant = meshtastic_Config_transport_tag;
+    for (auto t : transports)
+        c.payload_variant.transport.enabled[c.payload_variant.transport.enabled_count++] = t;
+    testAdmin->deferSaves();
+    testAdmin->handleSetConfig(c, false);
+}
+
+static void writeUdpBit(bool on)
+{
+    meshtastic_Config c = meshtastic_Config_init_zero;
+    c.which_payload_variant = meshtastic_Config_network_tag;
+    c.payload_variant.network.enabled_protocols = on ? meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST : 0;
+    testAdmin->deferSaves();
+    testAdmin->handleSetConfig(c, false);
+}
+
+static void assertTransports(const std::vector<meshtastic_Config_TransportConfig_Transport> &expected)
+{
+    TEST_ASSERT_EQUAL_UINT(expected.size(), config.transport.enabled_count);
+    for (size_t i = 0; i < expected.size(); i++)
+        TEST_ASSERT_EQUAL_INT(expected[i], config.transport.enabled[i]);
+}
+
+static void test_handleSetConfig_transportWrite_keepsLoraAndDropsUnsupported()
+{
+    writeTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_BLE_ADV,
+                     meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP});
+    assertTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA,
+                      meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP});
+
+    writeTransports({});
+    assertTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA});
+}
+
+static void test_handleSetConfig_transportWrite_movesDeprecatedUdpBit()
+{
+    config.network.enabled_protocols = 0;
+    writeTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA,
+                     meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP});
+    TEST_ASSERT_BITS_HIGH(meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST, config.network.enabled_protocols);
+
+    writeTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA});
+    TEST_ASSERT_BITS_LOW(meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST, config.network.enabled_protocols);
+}
+
+static void test_handleSetConfig_networkWrite_switchesUdpAfterAListFullOfDuplicates()
+{
+    const size_t capacity = sizeof(config.transport.enabled) / sizeof(config.transport.enabled[0]);
+    writeTransports(std::vector<meshtastic_Config_TransportConfig_Transport>(
+        capacity, meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA));
+
+    writeUdpBit(true);
+    assertTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA,
+                      meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP});
+
+    writeUdpBit(false);
+    assertTransports({meshtastic_Config_TransportConfig_Transport_TRANSPORT_LORA});
+}
+
+// Declared here rather than via main.h, which pulls in the whole firmware for one prototype.
+meshtastic_DeviceMetadata getDeviceMetadata();
+
+static void test_getDeviceMetadata_offersUdpButNoLoraSwitch()
+{
+    const meshtastic_DeviceMetadata md = getDeviceMetadata();
+    TEST_ASSERT_EQUAL_UINT(1, md.supported_transports_count);
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP, md.supported_transports[0]);
+}
+
 static void test_handleSetConfig_persistsLicensedFirstRegionIdentity()
 {
     owner = meshtastic_User_init_zero;
@@ -2986,6 +3066,10 @@ void setup()
     RUN_TEST(test_adminChannelName_stillAuthorizesChannelTraffic);
     RUN_TEST(test_handleSetConfig_persistsLicensedFirstRegionIdentity);
     RUN_TEST(test_handleSetConfig_persistsUnlicensedFirstRegionIdentity);
+    RUN_TEST(test_handleSetConfig_transportWrite_keepsLoraAndDropsUnsupported);
+    RUN_TEST(test_handleSetConfig_transportWrite_movesDeprecatedUdpBit);
+    RUN_TEST(test_handleSetConfig_networkWrite_switchesUdpAfterAListFullOfDuplicates);
+    RUN_TEST(test_getDeviceMetadata_offersUdpButNoLoraSwitch);
 #if !MESHTASTIC_EXCLUDE_GPS && defined(ARCH_PORTDUINO)
     RUN_TEST(test_handleSetConfig_firstRegionBringsBackTheGps);
     RUN_TEST(test_handleSetConfig_presetChangeLeavesADisabledGpsOff);

@@ -12,6 +12,7 @@
 #include "gps/RTC.h"
 #include "graphics/ScreenMirror.h"
 #include "input/InputBroker.h"
+#include "mesh/TransportConfig.h"
 #include "meshUtils.h"
 #include "xmodem.h"
 #include <ErriezCRC32.h>
@@ -1025,8 +1026,31 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         memcpy(prevPsk, config.network.wifi_psk, sizeof(prevPsk));
         config.network = c.payload_variant.network;
         writeSecret(config.network.wifi_psk, sizeof(config.network.wifi_psk), prevPsk);
+#if HAS_UDP_MULTICAST
+        // A client still switching UDP through the deprecated bit keeps its switch.
+        TransportConfig::rebuild(config.transport,
+                                 config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST);
+#endif
         break;
     }
+    case meshtastic_Config_transport_tag:
+        LOG_INFO("Set config: Transport");
+        config.has_transport = true;
+#if HAS_UDP_MULTICAST
+        {
+            const bool udp = TransportConfig::enables(c.payload_variant.transport,
+                                                      meshtastic_Config_TransportConfig_Transport_TRANSPORT_MULTICAST_UDP);
+            TransportConfig::rebuild(config.transport, udp);
+            // The deprecated bit keeps telling an older client the truth about UDP.
+            if (udp)
+                config.network.enabled_protocols |= meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+            else
+                config.network.enabled_protocols &= ~meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+        }
+#else
+        TransportConfig::rebuild(config.transport, false);
+#endif
+        break;
     case meshtastic_Config_display_tag:
         LOG_INFO("Set config: Display");
         config.has_display = true;
@@ -1579,6 +1603,15 @@ void AdminModule::handleGetConfig(const meshtastic_MeshPacket &req, const uint32
         case meshtastic_AdminMessage_ConfigType_DEVICEUI_CONFIG:
             // NOOP! This is handled by handleGetDeviceUIConfig
             res.get_config_response.which_payload_variant = meshtastic_Config_device_ui_tag;
+            break;
+        case meshtastic_AdminMessage_ConfigType_TRANSPORT_CONFIG:
+            LOG_INFO("Get config: Transport");
+            res.get_config_response.which_payload_variant = meshtastic_Config_transport_tag;
+            res.get_config_response.payload_variant.transport = config.transport;
+            break;
+        case meshtastic_AdminMessage_ConfigType_AX25_CONFIG:
+            // Not implemented: always the empty, inactive section
+            res.get_config_response.which_payload_variant = meshtastic_Config_ax25_tag;
             break;
         }
         // NOTE: The phone app needs to know the ls_secs value so it can properly expect sleep behavior.
@@ -2162,7 +2195,7 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
 // responseIsSolicited() pairs a requested ConfigType / ModuleConfigType with its response payload tag as type + 1.
 static_assert(meshtastic_Config_device_tag == meshtastic_AdminMessage_ConfigType_DEVICE_CONFIG + 1 &&
                   meshtastic_Config_device_ui_tag == meshtastic_AdminMessage_ConfigType_DEVICEUI_CONFIG + 1 &&
-                  _meshtastic_AdminMessage_ConfigType_MAX + 1 == meshtastic_Config_device_ui_tag,
+                  _meshtastic_AdminMessage_ConfigType_MAX + 1 == meshtastic_Config_ax25_tag,
               "Config payload tags are no longer ConfigType + 1");
 static_assert(meshtastic_ModuleConfig_mqtt_tag == meshtastic_AdminMessage_ModuleConfigType_MQTT_CONFIG + 1 &&
                   meshtastic_ModuleConfig_remote_hardware_tag ==

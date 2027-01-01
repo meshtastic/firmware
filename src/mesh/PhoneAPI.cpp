@@ -900,6 +900,14 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
         case meshtastic_Config_device_ui_tag: // NOOP!
             fromRadioScratch.config.which_payload_variant = meshtastic_Config_device_ui_tag;
             break;
+        case meshtastic_Config_transport_tag:
+            LOG_DEBUG("Send config: transport");
+            fromRadioScratch.config.which_payload_variant = meshtastic_Config_transport_tag;
+            fromRadioScratch.config.payload_variant.transport = config.transport;
+            break;
+        case meshtastic_Config_ax25_tag: // Not implemented: always the empty, inactive section
+            fromRadioScratch.config.which_payload_variant = meshtastic_Config_ax25_tag;
+            break;
         default:
             LOG_ERROR("Unknown config type %d", config_state);
         }
@@ -1126,6 +1134,7 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             fromRadioScratch.which_payload_variant = meshtastic_FromRadio_queueStatus_tag;
             fromRadioScratch.queueStatus = *queueStatusPacketForPhone;
             releaseQueueStatusPhonePacket();
+#if !MESHTASTIC_EXCLUDE_MQTT
         } else if (mqttClientProxyMessageForPhone) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
@@ -1137,6 +1146,7 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
                 fromRadioScratch.mqttClientProxyMessage = *mqttClientProxyMessageForPhone;
                 releaseMqttClientProxyPhonePacket();
             }
+#endif
         } else if (xmodemPacketForPhone.control != meshtastic_XModem_Control_NUL) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
@@ -1811,8 +1821,10 @@ bool PhoneAPI::available()
     case STATE_SEND_PACKETS: {
         if (!queueStatusPacketForPhone)
             queueStatusPacketForPhone = service->getQueueStatusForPhone();
+#if !MESHTASTIC_EXCLUDE_MQTT
         if (!mqttClientProxyMessageForPhone)
             mqttClientProxyMessageForPhone = service->getMqttClientProxyMessageForPhone();
+#endif
         if (!clientNotification)
             clientNotification = service->getClientNotificationForPhone();
         bool hasPacket = !!queueStatusPacketForPhone || !!mqttClientProxyMessageForPhone || !!clientNotification;

@@ -21,6 +21,7 @@
 #include "TransmitHistory.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
+#include "mesh/TransportConfig.h"
 #if HAS_SCREEN && !MESHTASTIC_EXCLUDE_WAYPOINT
 #include "WaypointStore.h"
 #endif
@@ -1184,6 +1185,14 @@ void NodeDB::installDefaultNodeDatabase()
 #endif
 }
 
+/** Fill config.transport from the switches it replaces: LoRa always, UDP when its deprecated bit is set. */
+static void deriveTransportConfig()
+{
+    config.has_transport = true;
+    TransportConfig::rebuild(config.transport,
+                             config.network.enabled_protocols & meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST);
+}
+
 void NodeDB::installDefaultConfig(bool preserveKey = false)
 {
     uint8_t private_key_temp[32];
@@ -1439,6 +1448,9 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
     config.network.enabled_protocols = 0;
 #endif // Network enabled protocols
 #endif // UDP Multicast
+
+    // Every radio runs LoRa; UDP follows the userprefs bit above.
+    deriveTransportConfig();
 
 #ifdef USERPREFS_NETWORK_WIFI_ENABLED
     config.network.wifi_enabled = USERPREFS_NETWORK_WIFI_ENABLED;
@@ -3245,6 +3257,12 @@ void NodeDB::loadFromDisk()
         LOG_WARN("Licensed operation removed persisted channel encryption/admin access");
         saveToDisk(SEGMENT_CHANNELS);
     }
+    if (!config.has_transport) {
+        // A config saved before the transport list existed: derive it from the switches it replaces.
+        deriveTransportConfig();
+        LOG_INFO("Derived transport config from enabled_protocols: %u transports", config.transport.enabled_count);
+        saveToDisk(SEGMENT_CONFIG);
+    }
 #if ARCH_PORTDUINO
     // The host's config.yaml is authoritative for admin keys: it is root-owned and cannot be
     // rewritten by an authorized remote, so it decides who may administer this node.
@@ -3267,6 +3285,7 @@ void NodeDB::loadFromDisk()
     }
     if (portduino_config.enable_UDP) {
         config.network.enabled_protocols = meshtastic_Config_NetworkConfig_ProtocolFlags_UDP_BROADCAST;
+        TransportConfig::rebuild(config.transport, true);
     }
 
 #endif
