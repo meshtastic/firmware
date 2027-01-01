@@ -27,6 +27,9 @@
 // The regression guarded: a dirty node database that is never saved.
 // NodeDB::updateFrom() in src/mesh/NodeDB.cpp must also schedule a save when a known peer's RF slot
 // changes. Otherwise a restart can restore stale LoRa evidence even though the radio heard that peer.
+// The reboot observer must also save when nothing is marked dirty, because updateFrom() refreshes
+// last_heard on every packet without scheduling a write. The regression guarded: a reboot restoring
+// every peer's last_heard from the last unrelated save (#12891).
 #include "MeshTypes.h" // Include BEFORE TestUtil.h
 #include "TestUtil.h"
 #include <unity.h>
@@ -397,6 +400,44 @@ static void test_updateFrom_rfSlotChanges_arePersisted(void)
     TEST_ASSERT_TRUE(nodeInfoLiteHeardOnSlot(&*saved, otherSlot));
 }
 
+// A graceful reboot must write the last_heard that updateFrom() keeps in RAM, even with no other change
+// pending. updateFrom() never marks the database dirty for last_heard, and onReboot() used to save only
+// when dirty, so after a reboot every peer showed the time of the last unrelated save instead (#12891).
+static void test_rebootObserver_savesLastHeardWithNoPendingChange(void)
+{
+    TEST_MESSAGE("=== reboot: last_heard from updateFrom() is written even when nothing else changed ===");
+    constexpr NodeNum kPeer = 0xE1000105;
+    constexpr uint32_t kEarlier = 1798761600; // 2027-01-01T00:00:00Z
+    constexpr uint32_t kLater = kEarlier + 28 * 60;
+    Time::setTestMillis(70 * 60 * 1000);
+    meshtastic_User user = makePeer("Erin");
+    TEST_ASSERT_TRUE(nodeDB->updateUser(kPeer, user));
+
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    packet.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    packet.from = kPeer;
+    packet.has_rx_time = true;
+    packet.rx_time = kEarlier;
+    nodeDB->updateFrom(packet); // first hear on this slot: dirty, so the reboot below writes it either way
+    notifyReboot.notifyObservers(nullptr);
+    auto saved = persistedNode(kPeer);
+    TEST_ASSERT_TRUE(saved.has_value());
+    TEST_ASSERT_EQUAL_UINT32(kEarlier, saved->last_heard);
+
+    // Heard again 28 minutes later on the same slot: RAM moves on, nothing is scheduled to save it.
+    packet.rx_time = kLater;
+    nodeDB->updateFrom(packet);
+    TEST_ASSERT_EQUAL_UINT32(kLater, nodeDB->getMeshNode(kPeer)->last_heard);
+    TEST_ASSERT_FALSE(NodeDBTestShim::dirty(nodeDB));
+
+    notifyReboot.notifyObservers(nullptr);
+
+    saved = persistedNode(kPeer);
+    TEST_ASSERT_TRUE(saved.has_value());
+    TEST_ASSERT_EQUAL_UINT32(kLater, saved->last_heard);
+}
+
 void setUp(void)
 {
     scriptRail({});
@@ -431,6 +472,7 @@ NSR_TEST_ENTRY void setup()
     RUN_TEST(test_updateUser_deferredPeer_isPersistedAfterThrottle);
     RUN_TEST(test_updateUser_deferredPeer_isPersistedOnReboot);
     RUN_TEST(test_updateFrom_rfSlotChanges_arePersisted);
+    RUN_TEST(test_rebootObserver_savesLastHeardWithNoPendingChange);
 
     exit(UNITY_END());
 }
