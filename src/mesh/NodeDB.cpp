@@ -94,6 +94,14 @@ NodeDB *nodeDB = nullptr;
 // Node numbers 0-9 are reserved (0 is no sender, 1 NODENUM_BROADCAST_NO_LORA, the rest for future use)
 #define NUM_RESERVED 10
 
+// Every save rewrites all of nodes.proto. On nRF52 that is about 11 erases of 10k-cycle internal flash pages.
+#ifdef ARCH_NRF52
+static constexpr uint32_t NODEDB_SAVE_INTERVAL_MS = 60 * ONE_MINUTE_MS;
+static constexpr uint32_t NODEDB_FIRST_SAVE_MS = 10 * ONE_MINUTE_MS; // so a node reset more than hourly still keeps its peers
+#else
+static constexpr uint32_t NODEDB_SAVE_INTERVAL_MS = ONE_MINUTE_MS;
+#endif
+
 static bool isReservedNodeNum(NodeNum num)
 {
     return num < NUM_RESERVED || num == NODENUM_BROADCAST;
@@ -874,6 +882,9 @@ NodeDB::NodeDB()
     // resetRadioConfig() above loaded config and channels, so this records the slot we booted on.
     refreshCommittedLoraSlot();
     saveToDisk(saveWhat);
+#ifdef ARCH_NRF52
+    lastNodeDbSave = Time::getMillis() - (NODEDB_SAVE_INTERVAL_MS - NODEDB_FIRST_SAVE_MS);
+#endif
     bootInitializationInProgress = false;
 }
 
@@ -4120,7 +4131,7 @@ void NodeDB::addFromContact(meshtastic_SharedContact contact)
         sortMeshDB();
         notifyObservers(true); // Force an update whether or not our node counts have changed
     }
-    saveNodeDatabaseToDisk();
+    saveToDisk(SEGMENT_NODEDATABASE);
 }
 
 // Locked encrypted storage rejects every write; saveToDiskNoRetry() skips it the same way.
@@ -4135,18 +4146,18 @@ static bool isStorageLocked()
 
 void NodeDB::saveNodeDatabaseIfDirty()
 {
-    // Single attempt; shares updateUser()'s once-a-minute budget, so the write rate is unchanged.
-    if (!nodeDatabaseDirty || isStorageLocked() || Throttle::isWithinTimespanMs(lastNodeDbSave, ONE_MINUTE_MS))
+    if (!nodeDatabaseDirty || isStorageLocked() || Throttle::isWithinTimespanMs(lastNodeDbSave, NODEDB_SAVE_INTERVAL_MS))
         return;
-    lastNodeDbSave = Time::getMillis();
-    saveNodeDatabaseToDisk();
+    const uint32_t now = Time::getMillis();
+    saveToDisk(SEGMENT_NODEDATABASE); // retries: a failed save has already deleted the old file
+    lastNodeDbSave = nodeDbSaveStamp(now, NODEDB_SAVE_INTERVAL_MS, !nodeDatabaseDirty);
 }
 
 int NodeDB::onReboot(void *)
 {
     // A graceful reboot has no other save point.
     if (nodeDatabaseDirty && !isStorageLocked())
-        saveNodeDatabaseToDisk();
+        saveToDisk(SEGMENT_NODEDATABASE);
     return 0;
 }
 
@@ -4236,15 +4247,10 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
         updateGUIforNode = info;
         notifyObservers(true); // Force an update whether or not our node counts have changed
 
-        // We just changed something about a User. Store our DB unless we just did so less than a minute
-        // ago; a deferred save stays pending and saveNodeDatabaseIfDirty() retries it.
+        // We just changed something about a User. Store our DB unless we did so within the save interval;
+        // a deferred save stays pending for a later saveNodeDatabaseIfDirty().
         nodeDatabaseDirty = true;
-        if (!Throttle::isWithinTimespanMs(lastNodeDbSave, ONE_MINUTE_MS)) {
-            saveToDisk(SEGMENT_NODEDATABASE);
-            lastNodeDbSave = millis();
-        } else {
-            LOG_DEBUG("Defer NodeDB saveToDisk");
-        }
+        saveNodeDatabaseIfDirty();
     }
 
 #if HAS_TRAFFIC_MANAGEMENT
@@ -4386,7 +4392,7 @@ bool NodeDB::set_favorite(bool is_favorite, uint32_t nodeId)
         return true; // already in the requested state
     if (setProtectedFlag(lite, NODEINFO_BITFIELD_IS_FAVORITE_MASK, is_favorite)) {
         sortMeshDB();
-        saveNodeDatabaseToDisk();
+        saveToDisk(SEGMENT_NODEDATABASE);
         return true;
     }
     LOG_WARN(PROTECTED_CAP_WARN_FMT, "favorite", nodeId, MAX_NUM_NODES - 2);
