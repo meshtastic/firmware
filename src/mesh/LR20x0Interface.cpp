@@ -387,6 +387,8 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
 // late rather than run without it.
 template <typename T> int16_t LR20x0Interface<T>::beginChip(float freq, float tcxoVoltage)
 {
+    if (!worthStarting())
+        return RADIOLIB_ERR_CHIP_NOT_FOUND;
     lora.armPatchLoad();
     const int16_t res = lora.begin(freq, bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
     if (res == RADIOLIB_ERR_NONE) {
@@ -657,6 +659,8 @@ template <typename T> bool LR20x0Interface<T>::armReceive()
 #else
     if (holdReceiveForPeer())
         return true; // counts as armed: the end of the peer's transmission starts RX
+    if (!readyToListen())
+        return false;
 
     int16_t err = trySetStandby();
 

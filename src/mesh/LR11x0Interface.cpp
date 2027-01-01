@@ -197,6 +197,8 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     // Timestamped brackets so a hang inside RadioLib leaves a dangling "attempt" line in the boot log
     auto tryBegin = [&](int attempt, float vref) {
+        if (!worthStarting())
+            return (int)RADIOLIB_ERR_CHIP_NOT_FOUND;
         uint32_t attemptStart = millis();
         LOG_INFO("LR11x0 begin() attempt %d: tcxoVoltage=%.3fV at t=%ums", attempt, vref, attemptStart);
         int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, vref);
@@ -447,6 +449,8 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
     }
 
     rxArmedContinuous = false; // begin() resets the chip
+    if (!worthStarting())
+        return false;
     int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, resolvedTcxoVoltage);
     if (res == RADIOLIB_ERR_NONE) {
         // begin() reset the delay to RadioLib's default
@@ -600,6 +604,8 @@ template <typename T> void LR11x0Interface<T>::startReceive()
 #else
     if (holdReceiveForPeer())
         return; // the peer is transmitting; the end of that starts RX
+    if (!readyToListen())
+        return;
     // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
     // clear the rxOffline that retries the recovery
     if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {

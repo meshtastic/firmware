@@ -401,7 +401,7 @@ bool RF95Interface::isChannelActive()
     setTransmitEnable(false);
     int16_t result = trySetStandby(); // needed for smooth transition
     if (result == RADIOLIB_ERR_NONE) {
-        result = lora->scanChannel();
+        result = scanChannelBounded(ChannelScanConfig_t{}); // the SX127x has nothing to configure
 
         if (result == RADIOLIB_PREAMBLE_DETECTED) {
             // LOG_DEBUG("Channel is busy");

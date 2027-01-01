@@ -76,6 +76,25 @@ class LockingArduinoHal : public ArduinoHal
     void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override;
 
 #endif
+
+    /**
+     * After SetTx and after a calibration, RadioLib waits for BUSY to drop with no time limit, so a chip that dies with BUSY
+     * high would stop the node. Here such a wait ends after BUSY_WAIT_LIMIT_MS: BUSY reads low once, and the next command
+     * fails on its own limit. RadioLib's other waits read millis() each time round, which is how the two are told apart.
+     */
+    uint32_t digitalRead(uint32_t pin) override { return limitBusyWait(pin, ArduinoHal::digitalRead(pin)); }
+    RadioLibTime_t millis() override
+    {
+        noteTimedWait();
+        return ArduinoHal::millis();
+    }
+    static constexpr uint32_t BUSY_WAIT_LIMIT_MS = 1000; // RadioLib's own limit for a command
+    /// Static, as a CH341 adapter's HAL is passed around as one of these without being one
+    static void watchBusyPin(uint32_t pin);
+
+  protected:
+    static uint32_t limitBusyWait(uint32_t pin, uint32_t level);
+    static void noteTimedWait();
 };
 
 // TCXO_OPTIONAL (variant define) or Lora.TCXO_OPTIONAL (Portduino YAML): probe for a TCXO and
@@ -153,8 +172,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     {
         return transmitPeer && (transmitPeer->holdsAir || (transmitPeer->sendingPacket && mustIdlePeer()));
     }
-    /** A TX_DONE that never comes would keep the peer silent too. Ends the packet, and gives up on a radio 1. */
+    /** A TX_DONE that never comes would keep the peer silent too. Ends the packet; a radio 1 that does it again and again is
+     * given up. */
     void endStuckTransmit();
+    uint8_t stuckTransmits = 0; // in a row
     /** At the top of every RX start: true if it must wait for the peer's transmission to end */
     bool holdReceiveForPeer()
     {
@@ -203,8 +224,26 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Wait for the scan just started to raise the IRQ pin; false if it has not within several times a scan's length */
     bool waitForScanIrq();
 
-    /** From a driver's setStandby(). Without radio 0 there is no node, but radio 1 can be given up. */
+    /** From a driver's setStandby(). Without radio 0 there is no node, but radio 1 is left to periodicRadioMaintenance(). */
     void standbyFailed();
+
+#if MESHTASTIC_MAX_RADIOS > 1
+    /** Is there a chip that takes commands? RadioLib's begin() can need 30 s to find that there isn't, and the whole node waits.
+     */
+    bool chipAnswers();
+    /** Before a begin(): false on a radio 1 that doesn't answer. Without radio 0 there is no node, so it gets the full wait. */
+    bool worthStarting() { return radioIndex == 0 || chipAnswers(); }
+    bool retriesListening() override; // a radio 1, through periodicRadioMaintenance()
+    /** Has a chip that is listening, or about to send, reset itself? RadioLib would use it as the FSK radio it now is. */
+    bool chipLostItsModem();
+    /** Settings failed part-way, so the chip may accept a start and listen or send on the wrong ones. Only a re-init ends it. */
+    bool setupLost = false;
+    /** At the top of every RX start: false, with rxOffline set, while setupLost lasts */
+    bool readyToListen();
+#else
+    static constexpr bool worthStarting() { return true; }
+    static constexpr bool readyToListen() { return true; }
+#endif
 
     /** For an init() that fails once the radio is receiving: nothing may reach this object after it is destroyed */
     void undoStart();
@@ -424,6 +463,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /// Consecutive recovery attempts that never got RX armed again, before rebooting to re-run init()
     static constexpr uint8_t MAX_CHIP_RECOVERY_FAILURES = 5;
+    /// The same for a radio 1, after which it is given up. Lower, as its paths have radio 0 to fall back on.
+    static constexpr uint8_t MAX_RADIO1_RECOVERY_FAILURES = 3;
     uint8_t chipRecoveryFailures = 0;
 
     /// Set by a driver's startReceive() when it gives up and leaves RX off; cleared once RX is armed again.
@@ -965,6 +1006,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     CapturedFrame rxRing[rxRingSize] = {};
     volatile uint8_t rxRingHead = 0, rxRingTail = 0;
     volatile uint32_t rxReadoutFrames = 0, rxReadoutDropped = 0, rxReadoutBadLength = 0;
+    uint32_t rxLoggedDropped = 0, rxLoggedBadLength = 0; // what takeCapturedFrame() has logged of the last two
     /** Set by requestRearmFromIsr(), taken by the task */
     volatile bool rxRearmFromTaskPending = false;
 

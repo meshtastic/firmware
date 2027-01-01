@@ -127,7 +127,7 @@ bool SX126xInterface::reinitChip()
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
 
-    int res = beginChip(useRegulatorLDO);
+    int res = worthStarting() ? beginChip(useRegulatorLDO) : RADIOLIB_ERR_CHIP_NOT_FOUND;
     // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
     // follow it so logs and later begin() calls reflect the oscillator actually in use.
     if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage == 0)
@@ -165,6 +165,9 @@ bool SX126xInterface::reinitChip()
     // \todo Display actual typename of the adapter, not just `SX126x`
     LOG_INFO("SX126x init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
+        return false;
+    // Any other error is a setting it refused, which the steps below would hide. Radio 1 would pass for listening.
+    if (res != RADIOLIB_ERR_NONE && radioIndex != 0)
         return false;
 
     LOG_INFO("Frequency set to %f", getFreq());
@@ -434,6 +437,15 @@ void SX126xInterface::handleSoftwareLoraIrqPoll()
 }
 #endif
 
+#ifdef ARCH_PORTDUINO
+void SX126xInterface::reportToMainLoop()
+{
+    // It answers by building every radio again, so radio 1 is left to its own recovery
+    if (radioIndex == 0)
+        portduino_status.LoRa_in_error = true;
+}
+#endif
+
 int16_t SX126xInterface::trySetStandby()
 {
     // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
@@ -452,7 +464,7 @@ int16_t SX126xInterface::trySetStandby()
         LOG_DEBUG_RADIO("SX126x standby %s%d", radioLibErr, err);
 #ifdef ARCH_PORTDUINO
     if (err != RADIOLIB_ERR_NONE)
-        portduino_status.LoRa_in_error = true;
+        reportToMainLoop();
 #endif
     isReceiving = false; // If we were receiving, not any more
     activeReceiveStart = 0;
@@ -467,11 +479,11 @@ void SX126xInterface::setStandby()
 {
     int16_t err = trySetStandby();
 #ifdef ARCH_PORTDUINO
-    (void)err;
-#else
+    if (radioIndex == 0)
+        return; // the main loop starts it again
+#endif
     if (err != RADIOLIB_ERR_NONE)
         standbyFailed();
-#endif
 }
 
 /**
@@ -511,6 +523,8 @@ void SX126xInterface::startReceive()
 #else
     if (holdReceiveForPeer())
         return; // the peer is transmitting; the end of that starts RX
+    if (!readyToListen())
+        return;
 
     setTransmitEnable(false);
 
@@ -528,13 +542,15 @@ void SX126xInterface::startReceive()
 
     if (err != RADIOLIB_ERR_NONE) {
 #ifdef ARCH_PORTDUINO
-        portduino_status.LoRa_in_error = true;
-#else
-        // No assert: leave RX off rather than reboot; periodicRadioMaintenance() re-arms it, throttled
-        LOG_ERROR("SX126X RX offline %s%d", radioLibErr, err);
-        rxOffline = true;
-        return;
+        reportToMainLoop();
+        if (radioIndex != 0)
 #endif
+        {
+            // No assert: leave RX off rather than reboot; periodicRadioMaintenance() re-arms it, throttled
+            LOG_ERROR("SX126X RX offline %s%d", radioLibErr, err);
+            rxOffline = true;
+            return;
+        }
     }
 
     RadioLibInterface::startReceive();
@@ -707,7 +723,7 @@ bool SX126xInterface::isChannelActive()
             return false;
     }
 #ifdef ARCH_PORTDUINO
-    portduino_status.LoRa_in_error = true;
+    reportToMainLoop();
 #endif
     // standby failed or the LoRa modem type is gone - the chip lost its runtime state
     maybeRecoverChipStateLoss();

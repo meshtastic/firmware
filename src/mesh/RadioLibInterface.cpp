@@ -59,6 +59,46 @@ void LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
 }
 #endif
 
+static constexpr uint8_t MAX_BUSY_PINS = 2;
+static uint32_t busyPins[MAX_BUSY_PINS] = {RADIOLIB_NC, RADIOLIB_NC};
+static uint32_t waitingOnBusy = RADIOLIB_NC; // the pin an untimed wait has found high since busyWaitStart
+static uint32_t busyWaitStart;
+
+void LockingArduinoHal::watchBusyPin(uint32_t pin)
+{
+    if (pin == RADIOLIB_NC)
+        return;
+    for (uint32_t &slot : busyPins) {
+        if (slot == RADIOLIB_NC || slot == pin) {
+            slot = pin;
+            return;
+        }
+    }
+}
+
+uint32_t LockingArduinoHal::limitBusyWait(uint32_t pin, uint32_t level)
+{
+    if (pin != busyPins[0] && pin != busyPins[1])
+        return level;
+    if (!level) {
+        if (waitingOnBusy == pin)
+            waitingOnBusy = RADIOLIB_NC;
+    } else if (waitingOnBusy != pin) {
+        busyWaitStart = Time::getMillis();
+        waitingOnBusy = pin;
+    } else if (Throttle::hasElapsed(busyWaitStart, BUSY_WAIT_LIMIT_MS)) {
+        LOG_ERROR("Radio BUSY (pin %u) stuck high", (unsigned)pin);
+        waitingOnBusy = RADIOLIB_NC;
+        return 0;
+    }
+    return level;
+}
+
+void LockingArduinoHal::noteTimedWait()
+{
+    waitingOnBusy = RADIOLIB_NC;
+}
+
 RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
                                      RADIOLIB_PIN_TYPE busy, PhysicalLayer *_iface)
     : NotifiedWorkerThread("RadioIf"), csPin(cs), module(hal, cs, irq, rst, busy), iface(_iface)
@@ -68,6 +108,7 @@ RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE c
 #else
     instance = this;
 #endif
+    LockingArduinoHal::watchBusyPin(busy);
 
 #if RADIO_SPI_BULK && !ARCH_PORTDUINO
     LOG_INFO("RADIO_SPI_BULK: one SPI transfer per radio command");
@@ -267,13 +308,13 @@ void RadioLibInterface::endStuckTransmit()
     LOG_ERROR("Radio %u never finished sending", (unsigned)radioIndex);
     RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_TRANSMIT_FAILED);
     (void)iface->standby(); // before the peer starts to listen again
-    if (radioIndex != 0) {
+    if (radioIndex != 0 && ++stuckTransmits >= MAX_RADIO1_RECOVERY_FAILURES) {
         RadioInterface::disable();
-    } else {
-        completeSending();
-        rxOffline = true;
-        periodicRadioMaintenance(); // re-inits it, and ends in a reboot if it stays deaf
+        return;
     }
+    completeSending();
+    rxOffline = true;
+    periodicRadioMaintenance(); // re-inits it, and ends in a reboot, or in giving up on a radio 1, if it stays deaf
 }
 
 void RadioLibInterface::suspendForPeerTransmit()
@@ -314,6 +355,12 @@ bool RadioLibInterface::canSendImmediately()
 {
     if (peerHoldsAir())
         return false; // our receiver is off until it ends, so a scan would hear nothing either
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (setupLost) {
+        preambleHoldStart = 0;
+        return false;
+    }
+#endif
 
     // We wait _if_ we are partially though receiving a packet (rather than just merely waiting for one).
     // To do otherwise would be doubly bad because not only would we drop the packet that was on the way in,
@@ -1243,6 +1290,9 @@ meshtastic_MeshPacket *RadioLibInterface::handleTransmitInterrupt()
 {
     // Null if we forced the device into standby, which already completed the send.
     meshtastic_MeshPacket *sent = detachSentPacket(TxOutcome::Sent);
+#if MESHTASTIC_MAX_RADIOS > 1
+    stuckTransmits = 0;
+#endif
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // But our transmitter is definitely off now
     return sent;
 }
@@ -1294,6 +1344,14 @@ void RadioLibInterface::finishSentPacket(meshtastic_MeshPacket *p)
 static bool readDataLeftIrqFlags(int16_t state)
 {
     return state != RADIOLIB_ERR_NONE && state != RADIOLIB_ERR_CRC_MISMATCH && state != RADIOLIB_ERR_LORA_HEADER_DAMAGED;
+}
+
+/// Whether the chip refused the read or was not there. A data line that floats high reads as RX_DONE for ever, with a full-length
+/// frame behind it each time.
+static bool chipDidNotAnswer(int16_t state)
+{
+    return state == RADIOLIB_ERR_CHIP_NOT_FOUND || state == RADIOLIB_ERR_SPI_CMD_TIMEOUT ||
+           state == RADIOLIB_ERR_SPI_CMD_INVALID || state == RADIOLIB_ERR_SPI_CMD_FAILED;
 }
 
 // Release a captured path reference unless ownership was moved into a packet.
@@ -1456,6 +1514,12 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     // readState is readData()'s own verdict, which alone says whether it left the IRQ flags latched
     const int readState = captured ? captured->state : iface->readData((uint8_t *)&radioBuffer, length);
     int state = readState;
+    if (chipDidNotAnswer(readState)) {
+        LOG_ERROR("Radio %u did not answer a read, error=%d", (unsigned)radioIndex, readState);
+        rxBad++;          // no airtime: nothing says there was a frame
+        rxOffline = true; // so that rearmReceive() starts RX afresh, which finds out whether the chip is there
+        return;
+    }
     if (state == RADIOLIB_ERR_NONE && headerOmitsCrc)
         state = RADIOLIB_ERR_LORA_HEADER_DAMAGED; // RadioLib's own verdict for this on SX127x
     if (state == RADIOLIB_ERR_NONE && fifoShort)
@@ -1656,6 +1720,13 @@ void RadioLibInterface::rearmReceive()
 {
     if (disabled)
         return; // a listen path that could not be restored put the radio to sleep
+    if (rxOffline) {
+        rxRestartPending = false;
+        cadHandedToRx = false;
+        if (!restorePendingPath())
+            startReceive();
+        return;
+    }
     if (rxBufferSuspect) {
         rxBufferSuspect = false;
         lastFrameToNodeZero = false; // the next reset takes two frames again
@@ -1790,6 +1861,10 @@ void RadioLibInterface::periodicRadioMaintenance()
     // Every startReceive() call site is event-driven (RX/TX ISR, the CAD-busy branch, reconfigure), and a
     // radio left with RX off can no longer raise an RX interrupt - on a node with nothing to transmit
     // nothing would ever re-arm it. This periodic tick is that retry; maybeRecoverChipStateLoss() throttles.
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex != 0 && isReceiving && !cadHandoffRxStart)
+        (void)chipLostItsModem();
+#endif
     if (rxOffline) {
         LOG_WARN("Radio RX offline, retrying");
         RadioSequence seq(this); // a re-init and the arm that follows it are one sequence
@@ -1833,14 +1908,14 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     // The ladder counts re-arms, not re-inits: only RadioLibInterface::startReceive() clears the count, and
     // only once the chip really accepted RX. Judging the previous attempt here - a throttle window later,
     // after its retry - is what stops a begin() that succeeded while leaving RX dead from crediting itself.
+    if (radioIndex != 0 && chipRecoveryFailures >= MAX_RADIO1_RECOVERY_FAILURES) {
+        LOG_ERROR("Radio %u still deaf after %u re-inits, giving up on it", (unsigned)radioIndex, chipRecoveryFailures);
+        disabled = true; // the node still has radio 0
+        return false;
+    }
     if (chipRecoveryFailures >= MAX_CHIP_RECOVERY_FAILURES && rebootAtMsec == 0) {
         // Attempts are a throttle window apart, so this is minutes of a provably deaf chip. begin() alone
         // clearly isn't reviving it; reboot to re-run init(), which redoes the power-on sequence it skips.
-        if (radioIndex != 0) {
-            LOG_ERROR("Radio %u still deaf after %u re-inits, giving up on it", (unsigned)radioIndex, chipRecoveryFailures);
-            disabled = true; // the node still has radio 0
-            return false;
-        }
         LOG_ERROR("Radio still deaf after %u re-inits, rebooting", chipRecoveryFailures);
         rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
     }
@@ -1853,6 +1928,9 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     chipRecoveryActive = true;
     bool recovered = recoverChipStateLoss();
     chipRecoveryActive = false;
+#if MESHTASTIC_MAX_RADIOS > 1
+    setupLost = setupLost && !recovered;
+#endif
     LOG_INFO("Radio re-init %s", recovered ? "succeeded" : "failed");
     return recovered;
 }
@@ -2080,12 +2158,11 @@ bool RadioLibInterface::takeCapturedFrame(CapturedRxInfo &info)
     // Serialise consumption with readOutFromTask() and dropPathWork() through the recursive radio sequence.
     RadioSequence seq(this);
     // The task's counters, logged from this thread whenever a frame was lost
-    static uint32_t loggedDropped = 0, loggedBadLength = 0;
-    if (rxReadoutDropped != loggedDropped || rxReadoutBadLength != loggedBadLength) {
-        loggedDropped = rxReadoutDropped;
-        loggedBadLength = rxReadoutBadLength;
+    if (rxReadoutDropped != rxLoggedDropped || rxReadoutBadLength != rxLoggedBadLength) {
+        rxLoggedDropped = rxReadoutDropped;
+        rxLoggedBadLength = rxReadoutBadLength;
         LOG_WARN("RX readout task: %u frames read, %u dropped (ring full), %u bad length", (unsigned)rxReadoutFrames,
-                 (unsigned)loggedDropped, (unsigned)loggedBadLength);
+                 (unsigned)rxLoggedDropped, (unsigned)rxLoggedBadLength);
     }
     if (rxRingTail == rxRingHead)
         return false;
@@ -2150,8 +2227,90 @@ void RadioLibInterface::standbyFailed()
 {
     assert(radioIndex != 0);
     LOG_ERROR("Radio %u does not answer", (unsigned)radioIndex);
-    disabled = true; // MultiRadioInterface moves its paths
+    rxOffline = true;
 }
+
+#if MESHTASTIC_MAX_RADIOS > 1
+bool RadioLibInterface::chipAnswers()
+{
+    RadioSequence seq(this);
+    const bool started = module.spiConfig.parseStatusCb; // begin() has run, so RadioLib can talk to it
+    if (started && iface->standby() == RADIOLIB_ERR_NONE)
+        return true;
+
+    // The start of RadioLib's begin(), without its patience: reset, wait for BUSY, and see whether anything is there
+    RadioLibHal *const hal = module.hal;
+    module.init();
+    if (module.getRst() != RADIOLIB_NC) {
+        hal->pinMode(module.getRst(), hal->GpioModeOutput);
+        hal->digitalWrite(module.getRst(), hal->GpioLevelLow);
+        hal->delay(10);
+        hal->digitalWrite(module.getRst(), hal->GpioLevelHigh);
+        hal->delay(10);
+    }
+    if (module.getGpio() != RADIOLIB_NC) {
+        hal->pinMode(module.getGpio(), hal->GpioModeInput);
+        const uint32_t start = Time::getMillis();
+        while (hal->digitalRead(module.getGpio())) { // an LR11x0 takes about 300 ms to start
+            if (Throttle::hasElapsed(start, 900)) {
+                LOG_WARN("Radio %u: BUSY stays high after a reset", (unsigned)radioIndex);
+                return false;
+            }
+            hal->yield();
+        }
+    }
+    if (started) {
+        for (int i = 0; i < 5; i++) { // an SX126x can refuse its first commands
+            if (iface->standby() == RADIOLIB_ERR_NONE)
+                return true;
+            hal->delay(10);
+        }
+        return false;
+    }
+    // GetStatus on an SX12xx, and nothing any of the others knows. Each answers with its status, and a bus with nothing on it
+    // reads all zeros or all ones.
+    uint8_t out[4] = {RADIOLIB_SX126X_CMD_GET_STATUS}, in[4] = {};
+    hal->spiBeginTransaction();
+    hal->digitalWrite(csPin, hal->GpioLevelLow);
+    hal->spiTransfer(out, sizeof(out), in);
+    hal->digitalWrite(csPin, hal->GpioLevelHigh);
+    hal->spiEndTransaction();
+    for (uint8_t b : in)
+        if (b != 0x00 && b != 0xFF)
+            return true;
+    return false;
+}
+
+bool RadioLibInterface::retriesListening()
+{
+    if (radioIndex == 0)
+        return false;
+    isReceiving = false;
+    rxOffline = true;
+    setupLost = true;
+    return true;
+}
+
+bool RadioLibInterface::readyToListen()
+{
+    if (!setupLost || chipRecoveryActive || maybeRecoverChipStateLoss())
+        return true;
+    rxOffline = true;
+    return false;
+}
+
+bool RadioLibInterface::chipLostItsModem()
+{
+    RadioSequence seq(this);
+    ModemType_t modem = RADIOLIB_MODEM_NONE;
+    const int16_t res = iface->getModem(&modem);
+    if (res == RADIOLIB_ERR_UNSUPPORTED || (res == RADIOLIB_ERR_NONE && modem == RADIOLIB_MODEM_LORA))
+        return false;
+    LOG_WARN("Radio %u lost its settings", (unsigned)radioIndex);
+    rxOffline = setupLost = true;
+    return true;
+}
+#endif
 
 void RadioLibInterface::configHardwareForSend()
 {
@@ -2232,8 +2391,13 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
             }
         }
 #endif
-        if (!beginCoordinatedTransmit()) {
-            // The peer is in the middle of a frame. Same exit as a busy scan.
+#if MESHTASTIC_MAX_RADIOS > 1
+        const bool canLaunch = (radioIndex == 0 || !chipLostItsModem()) && beginCoordinatedTransmit();
+#else
+        const bool canLaunch = beginCoordinatedTransmit();
+#endif
+        if (!canLaunch) {
+            // The peer is in the middle of a frame, or this chip needs a re-init first. Same exit as a busy scan.
             RadioPathHooks::finishTx(*this, *txp, TxOutcome::Deferred);
             txQueue.requeueReserved(txp);
             if (!disabled)

@@ -86,7 +86,7 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
     preambleLength = 12; // 12 is the default for this chip, 32 does not RX at all
 
-    int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
+    int res = worthStarting() ? lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength) : RADIOLIB_ERR_CHIP_NOT_FOUND;
     // \todo Display actual typename of the adapter, not just `SX128x`
     LOG_INFO("SX128x init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
@@ -348,6 +348,8 @@ template <typename T> void SX128xInterface<T>::startReceive()
 #else
     if (holdReceiveForPeer())
         return; // the peer is transmitting; the end of that starts RX
+    if (!readyToListen())
+        return;
 
 #if ARCH_PORTDUINO
     if (portduino_config.lora_rxen_pin.pin != RADIOLIB_NC) {

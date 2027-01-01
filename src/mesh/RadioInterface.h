@@ -210,6 +210,9 @@ class RadioInterface
     /// Prepare hardware for sleep.  Call this _only_ for deep sleep, not needed for light sleep.
     virtual bool sleep() { return true; }
 
+    /// It could not go back to its home path. True if it will keep trying by itself; otherwise it is turned off.
+    virtual bool retriesListening() { return false; }
+
     /// Disable this interface (while disabled, no packets can be sent or received)
     void disable()
     {

@@ -170,6 +170,9 @@ class SX126xInterface : public RadioLibInterface
 
     /** setStandby()'s body, returning the standby error instead of asserting - for callers that can recover */
     int16_t trySetStandby();
+#ifdef ARCH_PORTDUINO
+    void reportToMainLoop();
+#endif
 
     /** RX was armed continuous and nothing has put the chip into standby since, so it is still listening */
     bool rxArmedContinuous = false;

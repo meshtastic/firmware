@@ -98,7 +98,8 @@ void MultiRadioInterface::place()
 bool MultiRadioInterface::startOrProgram(uint8_t index)
 {
     const bool wasRunning = states[index] == State::Running;
-    const bool ok = states[index] == State::Off ? radios[index]->init() : radios[index]->reconfigure();
+    const bool ok =
+        states[index] == State::Off ? radios[index]->init() : radios[index]->reconfigure() || radios[index]->retriesListening();
     if (!ok)
         return false;
     states[index] = State::Running;
