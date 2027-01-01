@@ -2,6 +2,13 @@
 
 #include <stdint.h>
 
+// Build flag for images with no room for GFSK (STM32WL): with this false the compiler drops the code behind it
+#if MESHTASTIC_EXCLUDE_FAST_MODEM
+static constexpr bool HAS_FAST_MODEM = false;
+#else
+static constexpr bool HAS_FAST_MODEM = true;
+#endif
+
 enum RadioModulation : uint8_t { MODULATION_LORA = 0, MODULATION_GFSK };
 
 /// Physical parameters of a non-LoRa preset

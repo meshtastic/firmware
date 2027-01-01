@@ -223,7 +223,7 @@ static inline bool isFastModemPreset(meshtastic_Config_LoRaConfig_ModemPreset pr
 static inline bool fastModemParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, FastModemParams &p)
 {
     p = FastModemParams();
-    if (wideLora)
+    if (!HAS_FAST_MODEM || wideLora)
         return false; // sub-GHz presets only
     // Each fits one 250 kHz channel (EU_868's 869.4-869.65 MHz band), with the smallest receiver filter that holds
     // Carson's bandwidth (br + 2 * deviation) plus crystal offset.

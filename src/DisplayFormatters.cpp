@@ -60,6 +60,7 @@ const char *DisplayFormatters::getModemPresetDisplayName(meshtastic_Config_LoRaC
     case PRESET(TINY_SLOW):
         return useShortName ? "TinyS" : "TinySlow";
         break;
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
     case PRESET(GFSK_TURBO):
         return useShortName ? "GfskT" : "GfskTurbo";
     case PRESET(GFSK_FAST):
@@ -68,6 +69,7 @@ const char *DisplayFormatters::getModemPresetDisplayName(meshtastic_Config_LoRaC
         return useShortName ? "GfskM" : "GfskMedium";
     case PRESET(GFSK_LONG):
         return useShortName ? "GfskL" : "GfskLong";
+#endif
     default:
         return useShortName ? "Custom" : "Invalid";
         break;

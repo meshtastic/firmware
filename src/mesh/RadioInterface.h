@@ -102,7 +102,7 @@ class RadioInterface
 
     // GFSK presets (SX126x). Their scheduling timing comes from RadioLibInterface::getRadioTiming().
     FastModemParams fastModem;
-    bool isFastModem() const { return fastModem.modulation != MODULATION_LORA; }
+    bool isFastModem() const { return HAS_FAST_MODEM && fastModem.modulation != MODULATION_LORA; }
 
     // Fallback per-band counts for a driver that states nothing of its own. Every driver in the tree
     // states its own, and they do NOT all agree: the slot has to match the scan each part really runs,
