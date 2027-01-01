@@ -152,14 +152,16 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
                     if (level != statLevel) {
                         if (statLevel >= 0)
                             ++statEdges;
-                        lastEdgeMs = lastStatMs; // the first reading starts the steady time too
+                        lastEdgeMs = lastStatMs; // also for the first reading and the one after a failed read
                     }
                     statLevel = level;
                     const bool steady = Throttle::hasElapsed(lastEdgeMs, STAT_STEADY_MS);
                     if (steady)
                         statEdges = 0;
-                    full = steady && level;
+                    full = level && (steady || full); // a failed read alone doesn't take "full" off the screen
                     fault = !steady && statEdges >= 2;
+                } else {
+                    statLevel = -1; // edges may have been missed
                 }
             }
             if (fault != (frameColor == FRAME_FAULT)) {
