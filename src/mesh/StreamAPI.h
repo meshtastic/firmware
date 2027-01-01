@@ -50,6 +50,9 @@ class StreamAPI : public PhoneAPI
   public:
     StreamAPI(Stream *_stream) : stream(_stream) {}
 
+    /// True if a client's first byte can be this: a frame's START1, or the START2 run python sends to wake a radio.
+    static bool isClientOpening(uint8_t firstByte);
+
     /**
      * Currently we require frequent invocation from loop() to check for arrived serial packets and to send new packets to the
      * phone.

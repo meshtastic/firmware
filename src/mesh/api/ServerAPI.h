@@ -18,6 +18,8 @@ template <class T> class ServerAPI : public StreamAPI, private concurrency::OSTh
     StreamFrameWriter frameWriter;
 
   public:
+    using ClientType = T;
+
     explicit ServerAPI(T &_client);
 
     virtual ~ServerAPI();
@@ -70,6 +72,14 @@ template <class T, class U> class APIServerPort : public U, private concurrency:
         }
     };
     std::unique_ptr<T, MallocDeleter> openAPI;
+
+    /// Accepted but not yet served: it replaces openAPI only once its first byte is one a client sends.
+    typename T::ClientType pending;
+    bool hasPending = false;
+    uint32_t pendingSinceMs = 0;
+
+    void dropPending();
+    void servePending();
 #if defined(RAK_4631) || defined(RAK11310)
     // Track wait time for RAK13800 Ethernet requests
     int32_t waitTime = 100;
@@ -77,6 +87,7 @@ template <class T, class U> class APIServerPort : public U, private concurrency:
 
   public:
     explicit APIServerPort(int port);
+    virtual ~APIServerPort();
 
     void init();
 
