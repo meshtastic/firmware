@@ -93,22 +93,31 @@ ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
     return chIndex;
 }
 
-#if !MESHTASTIC_EXCLUDE_WAYPOINT
-bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
+// Decoded here, with or without a waypoint store: the flag decides what may leave, not what is kept.
+enum class WaypointScope { NotWaypoint, Shareable, LocalOnly, Undecodable };
+
+static WaypointScope waypointScope(const meshtastic_MeshPacket *p)
 {
     if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag || p->decoded.portnum != meshtastic_PortNum_WAYPOINT_APP)
-        return false;
+        return WaypointScope::NotWaypoint;
     meshtastic_Waypoint wp = meshtastic_Waypoint_init_default;
     if (!pb_decode_from_bytes(p->decoded.payload.bytes, p->decoded.payload.size, &meshtastic_Waypoint_msg, &wp))
-        return false;
-    return wp.local_only;
+        return WaypointScope::Undecodable;
+    return wp.local_only ? WaypointScope::LocalOnly : WaypointScope::Shareable;
 }
-#else
-bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *)
+
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
 {
-    return false;
+    return waypointScope(p) == WaypointScope::LocalOnly;
 }
-#endif
+
+bool isHeldWaypoint(const meshtastic_MeshPacket *p)
+{
+    if (!isFromUs(p))
+        return false;
+    const WaypointScope scope = waypointScope(p);
+    return scope == WaypointScope::LocalOnly || scope == WaypointScope::Undecodable;
+}
 
 bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
 {
@@ -534,8 +543,15 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
     // A local-only waypoint never leaves this device, whoever it was addressed to. Deliver it here as if sent to us, so it
     // is stored even when aimed at another node or with no radio or in transparent mode, and never reaches send().
-    if (isFromUs(p) && isLocalOnlyWaypoint(p))
+    if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
         p->to = nodeDB->getNodeNum();
+#else
+        // No waypoint store in this build: refuse it, rather than send it or report a zone that was never kept.
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+#endif
+    }
 
     if (p->to == 0) {
         LOG_ERROR("Packet received with to=0");
@@ -706,8 +722,8 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
 
     // Backstop: sendLocal() keeps local-only waypoints on this device, so one reaching here came another way and must not
     // go out. Not ERRNO_OK: the packet is released here, and a caller told it was sent would copy freed memory.
-    if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
-        LOG_DEBUG("Hold local-only waypoint 0x%08x on this device", p->id);
+    if (isHeldWaypoint(p)) {
+        LOG_DEBUG("Hold waypoint 0x%08x on this device", p->id);
         packetPool.release(p);
         return ERRNO_DISABLED;
     }
