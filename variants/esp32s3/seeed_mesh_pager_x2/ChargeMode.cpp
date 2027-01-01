@@ -26,7 +26,7 @@ int batterySegments()
     for (int sample = 0; sample < 8; ++sample)
         totalMv += analogReadMilliVolts(BATTERY_PIN);
     const uint32_t batteryMv = (totalMv / 8) * ADC_MULTIPLIER;
-    constexpr uint16_t levels[] = {4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300};
+    constexpr uint16_t levels[] = {OCV_ARRAY};
     if (batteryMv < 2500 || batteryMv > 4600)
         return 2;
     for (int index = 0; index < 11; ++index) {

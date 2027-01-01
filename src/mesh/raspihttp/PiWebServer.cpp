@@ -192,7 +192,7 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
 
         file_path = msprintf("%s/%s", configWeb.files_path, file_requested);
         real_path = realpath(file_path, NULL);
-        if (0 == o_strncmp(configWeb.files_path, real_path, o_strlen(configWeb.files_path))) {
+        if (webPathInsideRoot(configWeb.files_path, real_path)) {
             if (access(file_path, F_OK) != -1) {
                 f = fopen(file_path, "rb");
                 if (f) {
@@ -584,7 +584,15 @@ PiWebServerThread::PiWebServerThread()
         u_map_put(&configWeb.mime_types, ".ico", "image/x-icon");
         u_map_put(&configWeb.mime_types, ".svg", "image/svg+xml");
 
-        webrootpath = portduino_config.webserver_root_path;
+        // Resolved once, so a root that is a symlink still contains the realpath() of each file it serves.
+        char *resolvedRoot = realpath(portduino_config.webserver_root_path.c_str(), NULL);
+        if (resolvedRoot) {
+            webrootpath = resolvedRoot;
+            free(resolvedRoot);
+        } else {
+            webrootpath = portduino_config.webserver_root_path;
+            LOG_WARN("Web Server root %s could not be resolved", webrootpath.c_str());
+        }
 
         configWeb.files_path = (char *)webrootpath.c_str();
         configWeb.url_prefix = "";

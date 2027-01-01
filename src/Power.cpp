@@ -679,7 +679,7 @@ class AnalogBatteryLevel : public HasBatteryLevel
     // need to be higher than that, in this case is 2500mV (3000-500)
     const uint16_t OCV[NUM_OCV_POINTS] = {OCV_ARRAY};
     const float chargingVolt = (OCV[0] + 10) * NUM_CELLS;
-    const float noBatVolt = (OCV[NUM_OCV_POINTS - 1] - 500) * NUM_CELLS;
+    const float noBatVolt = batteryAbsentMv(OCV[NUM_OCV_POINTS - 1], BATTERY_ABSENT_MAX_MV) * NUM_CELLS;
     // Start value from minimum voltage for the filter to not start from 0
     // that could trigger some events.
     // This value is over-written by the first ADC reading, it the voltage seems
@@ -1163,6 +1163,13 @@ void Power::shutdown()
 #else
     LOG_WARN("FIXME implement shutdown for this platform");
 #endif
+}
+
+uint16_t batteryAbsentMv(uint16_t cutoffMv, uint16_t maxMv)
+{
+    // A raised cutoff must not raise this too, or a deeply discharged cell reads as absent and never shuts down.
+    const uint16_t belowCutoffMv = cutoffMv > 500 ? cutoffMv - 500 : 0;
+    return belowCutoffMv < maxMv ? belowCutoffMv : maxMv;
 }
 
 // Consecutive readings only: a battery-less board's floating divider drifts in and out of the
