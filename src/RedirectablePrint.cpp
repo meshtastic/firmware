@@ -306,6 +306,14 @@ meshtastic_LogRecord_Level RedirectablePrint::getLogLevel(const char *logLevel)
 
 void RedirectablePrint::log(const char *logLevel, const char *format, ...)
 {
+    va_list arg;
+    va_start(arg, format);
+    vlog(logLevel, format, arg);
+    va_end(arg);
+}
+
+void RedirectablePrint::vlog(const char *logLevel, const char *format, va_list arg)
+{
 
 #if ARCH_PORTDUINO
     // level trace is special, two possible ways to handle it.
@@ -315,10 +323,10 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
             // LOG_TRACE call passes one, and reading a char* that isn't there segfaults. Sized for
             // the worst-case packet JSON (233-byte payload escaped 6x, plus metadata ~= 1.7 KB).
             char traceBuf[2048];
-            va_list arg;
-            va_start(arg, format);
-            vsnprintf(traceBuf, sizeof(traceBuf), format, arg);
-            va_end(arg);
+            va_list traceArg;
+            va_copy(traceArg, arg);
+            vsnprintf(traceBuf, sizeof(traceBuf), format, traceArg);
+            va_end(traceArg);
             try {
                 traceFile << traceBuf << std::endl;
             } catch (const std::ios_base::failure &e) {
@@ -368,10 +376,7 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
         inDebugPrint = true;
 #endif
 
-        va_list arg;
         va_list arg_copy;
-
-        va_start(arg, format);
 
         va_copy(arg_copy, arg);
         log_to_serial(logLevel, newFormat, arg_copy);
@@ -383,7 +388,6 @@ void RedirectablePrint::log(const char *logLevel, const char *format, ...)
 
         log_to_ble(logLevel, newFormat, arg);
 
-        va_end(arg);
 #ifdef HAS_FREE_RTOS
         debugPrintOwner = nullptr;
         xSemaphoreGive(inDebugPrint);

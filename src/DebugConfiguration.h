@@ -82,14 +82,17 @@ extern MemGet memGet;
 // dereferences garbage and HardFaults (e.g. PacketHistory's
 // "Reusing slot aged %.3fs TRACE %s"). RedirectablePrint::write() already
 // mirrors every log character to RTT when USE_SEGGER is set.
+
+// One SerialConsole method per level: static, so a call site loads neither the console pointer nor a level string.
+// Still looked up on DEBUG_PORT, so anything that replaces DEBUG_PORT has to provide these methods.
 #if defined(DEBUG_PORT) && !defined(DEBUG_MUTE)
-#define LOG_DEBUG(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_DEBUG, __VA_ARGS__)
-#define LOG_INFO(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_INFO, __VA_ARGS__)
-#define LOG_WARN(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_WARN, __VA_ARGS__)
-#define LOG_ERROR(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_ERROR, __VA_ARGS__)
-#define LOG_CRIT(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_CRIT, __VA_ARGS__)
+#define LOG_DEBUG(...) DEBUG_PORT.logDebug(__VA_ARGS__)
+#define LOG_INFO(...) DEBUG_PORT.logInfo(__VA_ARGS__)
+#define LOG_WARN(...) DEBUG_PORT.logWarn(__VA_ARGS__)
+#define LOG_ERROR(...) DEBUG_PORT.logError(__VA_ARGS__)
+#define LOG_CRIT(...) DEBUG_PORT.logCrit(__VA_ARGS__)
 #if MESHTASTIC_TRACE_LOGGING
-#define LOG_TRACE(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_TRACE, __VA_ARGS__)
+#define LOG_TRACE(...) DEBUG_PORT.logTrace(__VA_ARGS__)
 #else
 #define LOG_TRACE(...)
 #endif
@@ -128,7 +131,7 @@ extern MemGet memGet;
 #endif
 
 #if defined(DEBUG_HEAP)
-#define LOG_HEAP(...) DEBUG_PORT.log(MESHTASTIC_LOG_LEVEL_HEAP, __VA_ARGS__)
+#define LOG_HEAP(...) DEBUG_PORT.logHeap(__VA_ARGS__)
 
 // Macro-based heap debugging
 #define DEBUG_HEAP_BEFORE auto heapBefore = memGet.getFreeHeap();
