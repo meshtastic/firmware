@@ -248,7 +248,9 @@ template <typename T> bool LR11x0Interface<T>::init()
     }
 #endif
 
-    if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || lr11x0SpiFailed(res))
+    // UNSUPPORTED_FIRMWARE is RadioLib 8.0's answer to another LR11x0 part than T, which was CHIP_NOT_FOUND before: begin()
+    // stopped there, and the version read below would hide it
+    if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_UNSUPPORTED_FIRMWARE || lr11x0SpiFailed(res))
         return false;
 
     LR11x0VersionInfo_t version;
