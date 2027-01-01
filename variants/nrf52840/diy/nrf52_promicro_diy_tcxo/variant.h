@@ -45,6 +45,24 @@ NRF52 PRO MICRO PIN ASSIGNMENT
 */
 
 /*
+Two radios, with -D PROMICRO_DUAL_RADIO (env nrf52_promicro_diy-dual-radio). Radio 0 is wired as above. Radio 1 shares its SCK,
+MOSI and MISO, and takes the pins of Serial2, the GPS enable and e-ink:
+
+| Pin   | Edge pin | Radio 1                                               |
+| ----- | -------- | ----------------------------------------------------- |
+| P0.06 | 2        | CS                                                    |
+| P0.08 | 3        | IRQ: DIO1, or DIO9 on LR1121 and LR2021               |
+| P0.24 | 9        | BUSY                                                  |
+| P1.06 | 13       | RESET, across from radio 0's                          |
+| P1.07 | mid pad  | RXEN, only for modules with an external RF switch     |
+
+P1.01 and P1.02 (mid pads) stay free. Connect a GPS straight to 3.3 V, as it has no enable pin.
+
+There is no TXEN. SX126x modules link it to their own DIO2, and LR1121 and LR2021 switch themselves. An SX1280 can do neither, so
+only SX1280 modules without a TXEN pin will work.
+*/
+
+/*
 Alternative pin assignement for Easy E22 Promicro build
 https://github.com/brad112358/easy_E22
 
@@ -127,7 +145,9 @@ https://github.com/brad112358/easy_E22
 #ifndef EASYPROMICRO
 #define GPS_TX_PIN (0 + 20) // P0.20 - This is data from the MCU
 #define GPS_RX_PIN (0 + 22) // P0.22 - This is data from the GNSS
+#ifndef PROMICRO_DUAL_RADIO
 #define PIN_GPS_EN (0 + 24) // P0.24
+#endif
 #else                       // Easy E22 Promicro arrangement
 #define GPS_TX_PIN (32 + 2) // P1.02 - This is data from the MCU
 #define GPS_RX_PIN (32 + 7) // P1.07 - This is data from the GNSS
@@ -141,7 +161,9 @@ https://github.com/brad112358/easy_E22
 #define PIN_SERIAL1_TX GPS_TX_PIN
 #define PIN_SERIAL1_RX GPS_RX_PIN
 
-#ifndef EASYPROMICRO
+#if defined(PROMICRO_DUAL_RADIO)
+// No Serial2: radio 1 has its pins
+#elif !defined(EASYPROMICRO)
 #define PIN_SERIAL2_RX (0 + 6)  // P0.06
 #define PIN_SERIAL2_TX (0 + 8)  // P0.08
 #else                           // Easy E22 Promicro arrangement
@@ -180,6 +202,17 @@ https://github.com/brad112358/easy_E22
 // RX/TX for RFM95/SX127x
 #define RF95_RXEN (0 + 17)    // P0.17
 #define RF95_TXEN RADIOLIB_NC // Assuming that DIO2 is connected to TXEN pin. If not, TXEN must be connected.
+
+#ifdef PROMICRO_DUAL_RADIO
+#if defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS) || defined(USE_EINK) || defined(PROMICRO_SX126X_TXEN)
+#error "PROMICRO_DUAL_RADIO uses the e-ink panel's pins, and P1.06"
+#endif
+#define LORA1_CS (0 + 6)     // P0.06
+#define LORA1_IRQ (0 + 8)    // P0.08
+#define LORA1_BUSY (0 + 24)  // P0.24
+#define LORA1_RESET (32 + 6) // P1.06
+#define LORA1_RXEN (32 + 7)  // P1.07
+#endif
 
 // P1.06 is the only free pin left for a TXEN line, but it is also the e-ink panel's BUSY line.
 // EasyProMicro, where it is SCL, takes the #else branch below and has its own TXEN on P1.00.
@@ -243,7 +276,11 @@ https://github.com/brad112358/easy_E22
 #define SX128X_BUSY (0 + 29) // P0.29
 #define SX128X_RESET (0 + 9) // P0.09
 #define SX128X_RXEN (0 + 17) // P0.17
+#ifdef PROMICRO_DUAL_RADIO
+#define SX128X_TXEN RADIOLIB_NC
+#else
 #define SX128X_TXEN (32 + 6) // P1.06
+#endif
 // #define SX128X_MAX_POWER 3 // set this if the module has an external PA, e.g. E28-2G4M20S
 #endif
 
