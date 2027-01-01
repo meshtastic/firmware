@@ -1,0 +1,71 @@
+// Pins resetAndSearchOneWire() in src/modules/Telemetry/Sensor/DS248XSensor.h. Adafruit_DS248x keeps one
+// search-state triple (ROM_NO, LastDiscrepancy, LastDeviceFlag) for the whole DS2482-800 rather than one per mux channel,
+// and version 1.2.0's constructor does not initialise it. A successful search of a single-probe channel ends with
+// LastDeviceFlag set. If a scan does not clear that state before switching channels, the next channel's OneWireSearch()
+// returns false immediately instead of searching the bus. With probes on channels 0-4 that makes the scan discover only
+// channels 0, 2 and 4, which is the missing-probe pattern reported after a software reboot. The fake below models that
+// library contract for one device per channel; deleting the reset call, or resetting only once per retry pass rather than
+// before every channel search, brings the alternating-channel loss back.
+#include "MeshTypes.h"
+#include "TestUtil.h"
+#include "modules/Telemetry/Sensor/DS248XSensor.h"
+#include <unity.h>
+
+void setUp(void) {}
+void tearDown(void) {}
+
+class StatefulOneWireSearch
+{
+  public:
+    bool OneWireSearchReset()
+    {
+        lastDeviceFlag = false;
+        return true;
+    }
+
+    bool OneWireSearch(uint8_t *rom)
+    {
+        if (lastDeviceFlag) {
+            lastDeviceFlag = false;
+            return false;
+        }
+        if (!devicePresent) {
+            return false;
+        }
+        rom[0] = 0x28;
+        lastDeviceFlag = true;
+        return true;
+    }
+
+    bool devicePresent = false;
+
+  private:
+    bool lastDeviceFlag = false;
+};
+
+void test_shared_search_state_does_not_skip_odd_channels()
+{
+    StatefulOneWireSearch driver;
+    const bool devicePresent[8] = {true, true, true, true, true, false, false, false};
+    uint8_t foundCount = 0;
+
+    for (uint8_t channel = 0; channel < 8; channel++) {
+        uint8_t rom[8] = {};
+        driver.devicePresent = devicePresent[channel];
+        if (resetAndSearchOneWire(driver, rom)) {
+            foundCount++;
+        }
+    }
+
+    TEST_ASSERT_EQUAL_UINT8(5, foundCount);
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_shared_search_state_does_not_skip_odd_channels);
+    exit(UNITY_END());
+}
+
+void loop() {}

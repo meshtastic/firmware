@@ -7,6 +7,7 @@
 #include "modules/RoutingModule.h"
 #include <algorithm>
 #include <assert.h>
+#include <cstring>
 
 std::vector<MeshModule *> *MeshModule::modules;
 
@@ -214,9 +215,8 @@ void MeshModule::callModules(const meshtastic_MeshPacket &mp, RxSource src)
                 }
             }
         }
-
-        pi.currentRequest = NULL;
     }
+    currentRequest = NULL; // Not inside the loop: STOP breaks out of it, and mp may be freed once we return
 
     // callModules never sees a filtered duplicate, so this is a fresh processing: the cache keeps its latest answer
     if (isDecoded && mp.want_ack && isToUs(&mp))
@@ -295,6 +295,17 @@ void setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to)
     if (p->priority == meshtastic_MeshPacket_Priority_UNSET)
         p->priority = meshtastic_MeshPacket_Priority_RELIABLE;
     p->decoded.request_id = to.id;
+}
+
+bool MeshModule::isLoaded(const char *moduleName)
+{
+    if (!modules)
+        return false;
+    for (auto *m : *modules) {
+        if (m->name && strcmp(m->name, moduleName) == 0)
+            return true;
+    }
+    return false;
 }
 
 std::vector<MeshModule *> MeshModule::GetMeshModulesWithUIFrames(int startIndex)

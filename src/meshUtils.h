@@ -88,9 +88,8 @@ bool sanitizeUtf8(char *buf, size_t bufSize);
 #define MAX_LONG_NAME_BYTES 24
 
 // Clamp a long_name buffer (at least MAX_LONG_NAME_BYTES + 1 bytes) in-place
-// to MAX_LONG_NAME_BYTES bytes of content, fixing any partial UTF-8 sequence
-// left at the cut.
-void clampLongName(char *longName);
+// to MAX_LONG_NAME_BYTES bytes, dropping any valid partial UTF-8 character at the cut.
+void clampLongName(char *longName, size_t bufSize);
 
 // Is a received Waypoint still live? The clients send expire == 0 for "never expires" and expire == 1
 // to delete; now == 0 means we have no trustworthy clock, which must not expire anything.

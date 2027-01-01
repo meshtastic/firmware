@@ -24,6 +24,10 @@ bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p);
 bool coerceCoordinatePacketToPositionChannel(meshtastic_MeshPacket *p);
 bool willUsePki(const meshtastic_MeshPacket *p);
 
+/// The channel index an outgoing packet is encrypted with: a DM from us with channel 0 that is not marked
+/// pki_encrypted goes out on the channel its destination was last heard on.
+ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p);
+
 /// rx_time/has_rx_time for "now": a real epoch when the clock is trustworthy, else a
 /// Time::getUptimeSecs() placeholder with valid=false. Uptime seconds are monotonic, so
 /// reconciliation against a later epoch is exact at any age.
@@ -249,6 +253,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
                     bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
 
+    /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id). */
+    void nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err);
+
   private:
     /**
      * Called from loop()
@@ -288,6 +295,16 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     static constexpr uint8_t opaqueUplinkCapacity = 8;
     OpaqueUplink opaqueUplinkSeen[opaqueUplinkCapacity] = {};
     uint8_t opaqueUplinkNext = 0;
+
+    /// (from, id) of the undecodable frames the gate answered, so that a later copy of one is not answered again.
+    /// The gate answers before shouldFilterReceived() files a frame, so PacketHistory never gets to drop that copy.
+    struct UndecodableAnswer {
+        NodeNum from;
+        PacketId id;
+    };
+    static constexpr uint8_t undecodableAnswerCapacity = 8;
+    UndecodableAnswer undecodableAnswered[undecodableAnswerCapacity] = {};
+    uint8_t undecodableAnswerNext = 0;
 
     /**
      * Route a packet addressed to us (or a local broadcast we loop back) into handleReceived().
@@ -346,8 +363,17 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 #endif
 };
 
-enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT };
-enum class RoutingAuthVerdict { ACCEPT, OPAQUE_RELAY_ONLY, REJECT };
+// DECODE_SIGNATURE_MISMATCH: a signature failed against the key we hold for the sender, or the one its NodeInfo claims.
+enum DecodeState { DECODE_SUCCESS, DECODE_FAILURE, DECODE_OPAQUE, DECODE_FATAL, DECODE_POLICY_REJECT, DECODE_SIGNATURE_MISMATCH };
+// SIGNATURE_MISMATCH_RELAY_ONLY: relay as OPAQUE_RELAY_ONLY, but it decrypted on a channel, so it is never uplinked as PKI.
+enum class RoutingAuthVerdict {
+    ACCEPT,
+    OPAQUE_RELAY_ONLY,
+    REJECT,
+    NAK_UNKNOWN_PUBKEY,
+    NAK_NO_CHANNEL,
+    SIGNATURE_MISMATCH_RELAY_ONLY
+};
 
 /** FIXME - move this into a mesh packet class
  * Remove any encryption and decode the protobufs inside this packet (if necessary).
@@ -371,8 +397,8 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p);
 
 #if !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA)
 /** Enforce the configured XEdDSA receive policy. The caller must hold cryptLock.
- * Returns false when the packet must be dropped. */
-bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p);
+ * Returns false when the packet must be dropped; *keyMismatch says whether a signature failed against a key. */
+bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p, bool *keyMismatch = nullptr);
 #endif
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
@@ -386,6 +412,16 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p);
  */
 bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey);
 #endif
+
+/** An encrypted unicast to us on channel 0 whose sender's key we hold in no tier the decryptor reads. */
+bool isPkiFromUnknownKey(const meshtastic_MeshPacket *p);
+
+/** Such a frame that asked for an answer and whose sender we may answer: answered with PKI_UNKNOWN_PUBKEY. */
+bool wantsUnknownPublicKeyAnswer(const meshtastic_MeshPacket *p);
+
+/** The same frame from a sender whose key we do hold, asking for an answer: one side's key is stale. Answered with
+ * NO_CHANNEL. */
+bool wantsStaleKeyAnswer(const meshtastic_MeshPacket *p);
 
 extern Router *router;
 

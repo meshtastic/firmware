@@ -1,13 +1,18 @@
 #include "configuration.h"
 
-#if !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && defined(MAX31865_CS) && __has_include(<Adafruit_MAX31865.h>)
+#if !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR && (defined(MAX31865_CS) || defined(PORTDUINO_LINUX_HARDWARE)) &&                   \
+    __has_include(<Adafruit_MAX31865.h>)
+#define HAS_MAX31865 1
 
 #include "../mesh/generated/meshtastic/telemetry.pb.h"
 #include "TelemetrySensor.h"
 #include <Adafruit_MAX31865.h>
+#ifdef PORTDUINO_LINUX_HARDWARE
+#include "SpidevSPI.h"
+#endif
 
 // SPI RTD converter (e.g. RAK12022 PT100 module). Build-time settings:
-//   MAX31865_CS        chip select pin (required)
+//   MAX31865_CS        chip select pin (required; meshtasticd reads the MAX31865: YAML section instead)
 //   MAX31865_SPI       SPI bus, default SPI
 //   MAX31865_WIRES     2, 3 or 4, must match the probe wiring / board jumpers (default 4)
 //   MAX31865_RNOMINAL  RTD resistance at 0 C in ohms, default 100 (PT100)
@@ -28,8 +33,13 @@
 class MAX31865Sensor : public TelemetrySensor
 {
   private:
+#ifdef PORTDUINO_LINUX_HARDWARE
+    SpidevSPI spi;
+#endif
     Adafruit_MAX31865 max31865;
+    int wires;
     bool probe();
+    bool spiFailed();
 
   public:
     MAX31865Sensor();

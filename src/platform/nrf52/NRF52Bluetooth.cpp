@@ -407,11 +407,15 @@ void NRF52Bluetooth::setup()
 #endif
     if (config.bluetooth.mode != meshtastic_Config_BluetoothConfig_PairingMode_NO_PIN) {
         if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN) {
-            // setPIN() rejects anything but exactly 6 digits, so a PIN like 012345 needs its leading zero.
-            char pinString[12];
+            // The passkey is exactly 6 digits, so a PIN like 012345 needs its leading zero.
+            static char pinString[12];
             snprintf(pinString, sizeof(pinString), "%06lu", (unsigned long)config.bluetooth.fixed_pin);
             LOG_INFO("Bluetooth pin set to '%s'", pinString);
-            Bluefruit.Security.setPIN(pinString);
+            // Set directly rather than with Bluefruit's setPIN(), which also turns off LE Secure Connections
+            ble_opt_t opt = {};
+            opt.gap_opt.passkey.p_passkey = reinterpret_cast<const uint8_t *>(pinString);
+            if (strlen(pinString) != BLE_GAP_PASSKEY_LEN || sd_ble_opt_set(BLE_GAP_OPT_PASSKEY, &opt) != NRF_SUCCESS)
+                LOG_ERROR("Bluetooth pin '%s' not set; each pairing gets a random passkey", pinString);
         } else {
             // No static passkey: the SoftDevice generates a fresh one for each pairing, which also lets it
             // negotiate LE Secure Connections.
@@ -515,8 +519,6 @@ void updateBatteryLevel(uint8_t level)
 void NRF52Bluetooth::clearBonds()
 {
     LOG_INFO("Clear bluetooth bonds");
-    bond_print_list(BLE_GAP_ROLE_PERIPH);
-    bond_print_list(BLE_GAP_ROLE_CENTRAL);
     Bluefruit.Periph.clearBonds();
     Bluefruit.Central.clearBonds();
 }
@@ -603,7 +605,10 @@ void NRF52Bluetooth::disconnect()
 void NRF52Bluetooth::onPairingCompleted(uint16_t conn_handle, uint8_t auth_status)
 {
     if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
-        LOG_INFO("BLE pair success");
+        // Level 4 is LE Secure Connections, level 3 legacy pairing with a passkey; 0 if the SoftDevice can't say
+        ble_gap_conn_sec_t sec = {};
+        sd_ble_gap_conn_sec_get(conn_handle, &sec);
+        LOG_INFO("BLE pair success, security level %u", sec.sec_mode.lv);
         meshtastic::BluetoothStatus newConnectedStatus(meshtastic::BluetoothStatus::ConnectionState::CONNECTED);
         bluetoothStatus->updateStatus(&newConnectedStatus);
     } else {

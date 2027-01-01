@@ -26,14 +26,39 @@
     <!-- A LocalSystem service cannot read a user's Roaming profile, so config and the portduino
          virtual filesystem both live in the machine-wide ProgramData tree. -->
     <StandardDirectory Id="CommonAppDataFolder">
-      <Directory Id="DATAFOLDER" Name="Meshtastic" />
+      <Directory Id="DATAFOLDER" Name="Meshtastic">
+        <Directory Id="CONFIGDFOLDER" Name="config.d" />
+      </Directory>
     </StandardDirectory>
+
+    <!-- Any user can create ProgramData\Meshtastic before this package does, and the service trusts
+         what is in it. This refuses a tree that others could have written, then locks it down. It
+         must run before StartServices; WixQuietExec copies the reason for a refusal to the MSI log.
+         The trailing dot keeps the folder's backslash from escaping the closing quote. -->
+    <SetProperty Id="SecureDataDir"
+                 Value="&quot;[#meshtasticdExe]&quot; --secure-data-dir &quot;[DATAFOLDER].&quot;"
+                 Before="SecureDataDir"
+                 Sequence="execute" />
+    <CustomAction Id="SecureDataDir"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="SecureDataDir" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+    </InstallExecuteSequence>
 
     <Feature Id="Main" Title="meshtasticd" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
     </Feature>
 
     <ComponentGroup Id="ProductComponents">
+      <!-- Presets that "Module: auto" picks from by USB product name. Only the CH341 radios: this
+           build drives no others. -->
+      <Files Directory="DATAFOLDER" Subdirectory="available.d" Include="$(var.PresetDir)\lora-usb-*.yaml" />
+      <Files Directory="DATAFOLDER" Subdirectory="available.d" Include="$(var.PresetDir)\lora-meshstick-1262.yaml" />
+
       <Component Directory="INSTALLFOLDER" Guid="3a7e9c02-6f14-4b58-8d93-2c5f0a1e64b7">
         <File Id="meshtasticdExe" Source="$(var.BinaryPath)" Name="meshtasticd.exe" KeyPath="yes" />
 
@@ -73,6 +98,11 @@
                  NeverOverwrite="yes"
                  Permanent="yes">
         <File Id="configYaml" Source="$(var.ConfigPath)" Name="config.yaml" KeyPath="yes" />
+      </Component>
+
+      <!-- The sample config's ConfigDirectory resolves here, and the daemon exits if it is missing. -->
+      <Component Id="ConfigDirectory" Directory="CONFIGDFOLDER" Guid="5d0c7b1e-2f68-4e93-a4c7-90b3e6f1d825" KeyPath="yes">
+        <CreateFolder />
       </Component>
 
     </ComponentGroup>
