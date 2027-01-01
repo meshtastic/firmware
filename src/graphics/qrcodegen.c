@@ -21,6 +21,11 @@
  *   Software.
  */
 
+// Meshtastic: compile out the library's asserts in this file only. They check caller arguments that ContactQR passes as
+// constants and internal invariants; capacity is still checked at run time. Saves 1.6 KB of flash on nRF52.
+#ifndef NDEBUG
+#define NDEBUG
+#endif
 #include <assert.h>
 #include <limits.h>
 #include <stdlib.h>
