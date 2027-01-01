@@ -22,6 +22,7 @@
 
 #include "FSCommon.h"
 #include "GPSUpdateScheduling.h"
+#include "GpsProfile.h"
 #include "SPILock.h"
 #include "SafeFile.h"
 #include "cas.h"
@@ -1073,8 +1074,7 @@ bool GPS::setup()
             // only ask for RMC and GGA
             _serial_gps->write("$PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0*02\r\n");
             delay(250);
-            // Switch to Vehicle Mode, since SoftRF enables Aviation < 2g
-            _serial_gps->write("$PCAS11,3*1E\r\n");
+            _serial_gps->write(GpsProfile::selected.pcas11);
             delay(250);
         } else if (gnssModel == GNSS_MODEL_MTK_L76B) {
             // Waveshare Pico-GPS hat uses the L76B with 9600 baud
@@ -1093,8 +1093,7 @@ bool GPS::setup()
             // Enable PPS for 2D/3D fix only
             _serial_gps->write("$PMTK285,3,100*3F\r\n");
             delay(250);
-            // Switch to Fitness Mode, for running and walking purpose with low speed (<5 m/s)
-            _serial_gps->write("$PMTK886,1*29\r\n");
+            _serial_gps->write(GpsProfile::selected.pmtk886);
             delay(250);
         } else if (gnssModel == GNSS_MODEL_MTK_PA1010D) {
             // PA1010D is used in the Pimoroni GPS board.
@@ -1189,6 +1188,10 @@ bool GPS::setup()
             _serial_gps->write("$PAIR062,6,0*38\r\n"); // ZDA ON
 
             delay(250);
+            if constexpr (GpsProfile::selected.pair080 != nullptr) {
+                _serial_gps->write(GpsProfile::selected.pair080);
+                delay(250);
+            }
             _serial_gps->write("$PAIR513*3D\r\n"); // save configuration
         } else if (gnssModel == GNSS_MODEL_UBLOX6) {
             clearBuffer();
@@ -1210,6 +1213,9 @@ bool GPS::setup()
             SEND_UBX_PACKET(0x06, 0x3B, _message_CFG_PM2, "enable powersave details for GPS", 500);
             SEND_UBX_PACKET(0x06, 0x01, _message_AID, "disable UBX-AID", 500);
 
+            if constexpr (GpsProfile::selected.ubx != 0) {
+                SEND_UBX_PACKET(0x06, 0x24, GpsProfile::nav5, "set dynamic model", 500);
+            }
             msglen = makeUBXPacket(0x06, 0x09, sizeof(_message_SAVE), _message_SAVE);
             _serial_gps->write(UBXscratch, msglen);
             if (getACK(0x06, 0x09, 2000) != GNSS_RESPONSE_OK) {
@@ -1279,6 +1285,13 @@ bool GPS::setup()
                 SEND_UBX_PACKET(0x06, 0x3B, _message_CFG_PM2, "enable powersave details for GPS", 500);
             }
 
+            if constexpr (GpsProfile::selected.ubx != 0) {
+                if (gnssModel == GNSS_MODEL_UBLOX9) {
+                    SEND_UBX_PACKET(0x06, 0x8A, GpsProfile::valset, "set M9 dynamic model", 500);
+                } else {
+                    SEND_UBX_PACKET(0x06, 0x24, GpsProfile::nav5, "set dynamic model", 500);
+                }
+            }
             msglen = makeUBXPacket(0x06, 0x09, sizeof(_message_SAVE), _message_SAVE);
             _serial_gps->write(UBXscratch, msglen);
             if (getACK(0x06, 0x09, 2000) != GNSS_RESPONSE_OK) {
@@ -1323,6 +1336,11 @@ bool GPS::setup()
             // Next enable wanted NMEA messages in RAM layer
             SEND_UBX_PACKET(0x06, 0x8A, _message_VALSET_ENABLE_NMEA_RAM, "enable messages for M10 GPS RAM", 500);
             delay(750);
+
+            if constexpr (GpsProfile::selected.ubx != 0) {
+                SEND_UBX_PACKET(0x06, 0x8A, GpsProfile::valset, "set M10 dynamic model", 300);
+                delay(750);
+            }
 
             // As the M10 has no flash, the best we can do to preserve the config is to set it in RAM and BBR.
             // BBR will survive a restart, and power off for a while, but modules with small backup
