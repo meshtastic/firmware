@@ -226,9 +226,12 @@ class GPS : private concurrency::OSThread
     bool gotTime = false;
 
     NmeaTimeEstimator nmeaTime;
+    bool nmeaTimeHasFix = false;      // nmeaTime holds samples from sentences with a fix, not from the module's own clock
     uint64_t lastDrainEndMs = 0;      // when whileActive() last saw the UART empty; 0 = unknown
     uint32_t nmeaByteCount = 0;       // bytes read from the GPS UART, wrapping
     uint32_t lastDollarByteCount = 0; // nmeaByteCount at the last '$'
+    uint8_t commasSinceDollar = 0;    // fields seen in the sentence being read, which may span drains
+    char rmcStatus = 0;               // its field 2, which in an RMC is A with a fix and V without
     uint64_t lastNmeaTimeApplyMs = 0; // monotonic ms of the last RTC step from NMEA; 0 = never
 
 #if GPS_PPS_DISCIPLINE
@@ -241,7 +244,6 @@ class GPS : private concurrency::OSThread
     uint64_t lastPpsAcceptMs = 0;  // monotonic ms of the last edge the RTC was pinned to; 0 = never
     uint64_t lastPpsFullSetMs = 0; // last PPS set that also wrote the hardware RTC and system time
     uint64_t lastGgaFixMs = 0;     // monotonic ms of the last GGA reporting a fix; 0 = none since the wake
-    uint8_t commasSinceDollar = 0; // fields seen in the sentence being read, which may span drains
 #endif
 
 #ifndef TINYGPS_OPTION_NO_CUSTOM_FIELDS

@@ -144,6 +144,7 @@ constexpr const char *GPS_PROBE_CACHE_FILE = "/prefs/gps_probe_cache.dat";
 constexpr int MIN_PLAUSIBLE_GPS_YEAR = 2020;
 constexpr int MAX_PLAUSIBLE_GPS_YEAR = 2100;
 constexpr uint32_t NMEA_MAX_SENTENCE_BYTES = 120; // NMEA allows 82; longer means its '$' was lost
+constexpr uint8_t RMC_STATUS_FIELD = 2;           // commas before it, counted from the sentence's '$'
 #if GPS_PPS_DISCIPLINE
 constexpr uint64_t PPS_HOLDS_CLOCK_MS = 3000;              // NMEA stands aside this long after a PPS edge pins the clock
 constexpr uint64_t PPS_RECENT_MS = 30 * 60 * 1000;         // after that, NMEA may still step forward but not back
@@ -1377,7 +1378,8 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
         if (oldState == GPS_ACTIVE)
             break;
         gotTime = false;
-        nmeaTime.reset();         // the module may have re-acquired, and our clock drifted while it slept
+        nmeaTime.reset(); // the module may have re-acquired, and our clock drifted while it slept
+        nmeaTimeHasFix = false;
         if (oldState == GPS_IDLE) // If hardware already awake, no changes needed
             break;
         if (oldState != GPS_ACTIVE && oldState != GPS_IDLE) // If hardware just waking now, clear buffer
@@ -2405,6 +2407,12 @@ bool GPS::lookForTime()
     if (!nmeaTime.hasEstimate())
         return false;
 
+    // Without a fix the time can come from the module's own clock, which may be months off. It still dates packets when we
+    // have nothing better, but it must rank below the phone and NTP so that they can correct it.
+    const RTCQuality quality = nmeaTimeHasFix ? RTCQualityGPS : RTCQualityFromNet;
+    if (getRTCQuality() > quality)
+        return true;
+
     const uint64_t nowMs = Time::getMillisMonotonic();
 #if GPS_PPS_DISCIPLINE
     // PPS pinned the clock in the last few seconds: NMEA, which lags it, has nothing to add
@@ -2417,14 +2425,15 @@ bool GPS::lookForTime()
     const uint64_t utcMs = nmeaTime.utcMillisAt(nowMs);
     const int64_t clockAheadMs = (int64_t)(getUtcMillis() - utcMs);
     const uint64_t msSinceApplied = lastNmeaTimeApplyMs ? nowMs - lastNmeaTimeApplyMs : UINT64_MAX;
-    if (!shouldApplyNmeaTime(getRTCQuality() == RTCQualityGPS, clockAheadMs, msSinceApplied, nmeaTime.sampleCount(), ppsRecent))
+    if (!shouldApplyNmeaTime(getRTCQuality() == quality, clockAheadMs, msSinceApplied, nmeaTime.sampleCount(), ppsRecent))
         return true;
 
     const RTCQuality prevQuality = getRTCQuality();
     struct timeval tv;
     tv.tv_sec = utcMs / 1000;
     tv.tv_usec = (utcMs % 1000) * 1000;
-    if (perhapsSetRTC(RTCQualityGPS, &tv) != RTCSetResultSuccess)
+    // Only GPS quality may replace a clock of its own rank, so time without a fix has to ask for it
+    if (perhapsSetRTC(quality, &tv, !nmeaTimeHasFix) != RTCSetResultSuccess)
         return false;
 
     lastNmeaTimeApplyMs = nowMs ? nowMs : 1;
@@ -2754,6 +2763,7 @@ bool GPS::whileActive()
         uint32_t lastIndex;
         uint32_t length;
         int64_t utcMs;
+        bool hasFix; // RMC status A
     } pending[2];
     uint8_t pendingCount = 0;
     const uint32_t drainStartCount = nmeaByteCount;
@@ -2767,14 +2777,16 @@ bool GPS::whileActive()
 #if GPS_DEBUG
             debugmsg += vformat("%c", (c >= 32 && c <= 126) ? c : '.');
 #endif
-            if (c == '$')
+            if (c == '$') {
                 lastDollarByteCount = nmeaByteCount;
-#if GPS_PPS_DISCIPLINE
-            if (c == '$')
                 commasSinceDollar = 0;
-            else if (c == ',' && commasSinceDollar < UINT8_MAX)
-                commasSinceDollar++;
-#endif
+                rmcStatus = 0;
+            } else if (c == ',') {
+                if (commasSinceDollar < UINT8_MAX)
+                    commasSinceDollar++;
+            } else if (commasSinceDollar == RMC_STATUS_FIELD) {
+                rmcStatus = c;
+            }
             const bool committed = reader.encode(c);
             isValid |= committed;
 #if GPS_PPS_DISCIPLINE
@@ -2785,8 +2797,11 @@ bool GPS::whileActive()
 #endif
             if (committed && reader.date.isUpdated() && reader.time.isUpdated()) {
                 int64_t utcMs;
+                // Not reader.sentencesWithFix(): once a sentence had a fix, TinyGPS++ counts every later one as having it
+                const bool hasFix = reader.sentenceType() == GPS_SENTENCE_GPRMC && rmcStatus == 'A';
                 if (readNmeaUtcMs(utcMs) && pendingCount < 2)
-                    pending[pendingCount++] = {nmeaByteCount - drainStartCount, nmeaByteCount - lastDollarByteCount + 1, utcMs};
+                    pending[pendingCount++] = {nmeaByteCount - drainStartCount, nmeaByteCount - lastDollarByteCount + 1, utcMs,
+                                               hasFix};
             }
             nmeaByteCount++;
             if (charsInBuf > sizeof(UBXscratch) - 10 || c == '\r') {
@@ -2805,8 +2820,16 @@ bool GPS::whileActive()
     const NmeaDrain drain = {lastDrainEndMs, drainEndMs, nmeaByteCount - drainStartCount, byteTimeUs,
                              gpsUartHoldBackUs(byteTimeUs)};
     for (uint8_t i = 0; i < pendingCount; i++) {
-        if (pending[i].length <= NMEA_MAX_SENTENCE_BYTES)
-            nmeaTime.addSample(pending[i].utcMs, nmeaSentenceArrival(drain, pending[i].lastIndex, pending[i].length));
+        if (pending[i].length > NMEA_MAX_SENTENCE_BYTES)
+            continue;
+        // One window never mixes the two: a fix starts it over, and time without a fix cannot dilute it after that
+        if (pending[i].hasFix != nmeaTimeHasFix) {
+            if (!pending[i].hasFix)
+                continue;
+            nmeaTime.reset();
+            nmeaTimeHasFix = true;
+        }
+        nmeaTime.addSample(pending[i].utcMs, nmeaSentenceArrival(drain, pending[i].lastIndex, pending[i].length));
     }
     lastDrainEndMs = drainEndMs;
 #if GPS_PPS_DISCIPLINE
