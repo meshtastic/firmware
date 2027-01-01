@@ -197,8 +197,9 @@ template <typename T> bool LR20x0Interface<T>::init()
         res = lora.begin(loraBeginConfig());
     }
 
-    // If init failed for any reason other than chip not found, retry without TCXO (XTAL mode)
-    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
+    // If init failed, retry without TCXO (XTAL mode). CHIP_NOT_FOUND counts: from RadioLib 8.0 it is also what a chip that
+    // is there but failed its version reads comes back as (#12655)
+    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
         LOG_WARN("LR20x0 init failed with TCXO Vref %f V (err %d), retry without TCXO", tcxoVoltage, res);
         tcxoVoltage = 0;
         lora.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
@@ -430,7 +431,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             delay(100);
             res = lora.begin(loraBeginConfig(freq));
         }
-        if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
+        if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
             LOG_WARN("LR20x0 band-hop begin TCXO failed (%s%d), retry without TCXO", radioLibErr, res);
             tcxoVoltage = 0;
             lora.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;

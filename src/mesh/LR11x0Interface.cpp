@@ -190,9 +190,9 @@ template <typename T> bool LR11x0Interface<T>::init()
         attemptVoltage = RadioLibTCXOVoltage_t::VoltageNone;
     int res = tryBegin(1, attemptVoltage);
 
-    // 2. XTAL failed with the chip present, so fall back to the TCXO if one was configured
-    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND &&
-        tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
+    // 2. XTAL failed, so fall back to the TCXO if one was configured. CHIP_NOT_FOUND counts: from RadioLib 8.0 it is also
+    // what a chip that is there but failed its version reads comes back as (#12655)
+    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
         LOG_WARN("LR11x0 XTAL init failed (err %d), retry with TCXO Vref %f V", res, tcxoVolts);
         attemptVoltage = tcxoVoltage;
         res = tryBegin(2, attemptVoltage);
