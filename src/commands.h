@@ -7,6 +7,7 @@ enum class Cmd {
     INVALID,
     SET_ON,
     SET_OFF,
+    SET_IDLE,
     ON_PRESS,
     START_ALERT_FRAME,
     STOP_ALERT_FRAME,

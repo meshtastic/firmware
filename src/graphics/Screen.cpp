@@ -188,8 +188,10 @@ static inline void screenMirrorCapture()
 #endif
 }
 
-static inline void updateUiFrame(OLEDDisplayUi *ui)
+void Screen::updateUiFrame()
 {
+    if (idle)
+        updateIdleOverlays();
 #ifdef MESHTASTIC_LOCKDOWN
     if (meshtastic_security::shouldRedactDisplay() && screen != nullptr) {
         OLEDDisplay *display = screen->getDisplayDevice();
@@ -348,7 +350,7 @@ void Screen::showOverlayBanner(const BannerOverlayOptions &banner_overlay_option
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
-    updateUiFrame(ui);
+    updateUiFrame();
 }
 
 // Called to trigger a banner with custom message and duration
@@ -370,7 +372,7 @@ void Screen::showNodePicker(const char *message, uint32_t durationMs, std::funct
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
-    updateUiFrame(ui);
+    updateUiFrame();
 }
 
 // Called to trigger a banner with custom message and duration
@@ -397,7 +399,7 @@ void Screen::showNumberPicker(const char *message, uint32_t durationMs, uint8_t 
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
-    updateUiFrame(ui);
+    updateUiFrame();
 }
 
 // Called to trigger an arcade-style initials picker (see showNumberPicker for the sibling flow).
@@ -434,7 +436,7 @@ void Screen::showAlphanumericPicker(const char *message, const char *initialText
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
-    updateUiFrame(ui);
+    updateUiFrame();
 }
 
 void Screen::showTextInput(const char *header, const char *initialText, uint32_t durationMs,
@@ -460,7 +462,7 @@ void Screen::showTextInput(const char *header, const char *initialText, uint32_t
     static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
     ui->setOverlays(overlays, 2);
     ui->setTargetFPS(60);
-    updateUiFrame(ui);
+    updateUiFrame();
 }
 
 static void drawModuleFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
@@ -696,16 +698,40 @@ void Screen::doDeepSleep()
 #endif
 }
 
+bool Screen::hasBrightness() const
+{
+    return BASEUI_HAS_BRIGHTNESS;
+}
+
+void Screen::setDisplayBrightness(uint8_t level)
+{
+#if BASEUI_HAS_BRIGHTNESS
+#if defined(ST7789_CS)
+    static_cast<TFTDisplay *>(dispdev)->setDisplayBrightness(level);
+#else
+    dispdev->setBrightness(level);
+#endif
+#endif
+}
+
 void Screen::handleSetOn(bool on, FrameCallback einkScreensaver)
 {
     if (!useDisplay)
         return;
+
+    if (on) {
+        setIdle(false);
+    } else if (idle) {
+        idle = false;
+        updateIdleOverlays();
+    }
 
     if (on != screenOn) {
         // Here rather than in setOn(): turning on is queued, and a later off can overtake it
         if (cardKbI2cImpl)
             cardKbI2cImpl->toggleBacklight(on);
         if (on) {
+            setDisplayBrightness(brightness);
             LOG_INFO("Turn on screen");
             powerMon->setState(meshtastic_PowerMon_State_Screen_On);
 #if defined(T_WATCH_S3) || defined(T_WATCH_ULTRA)
@@ -908,11 +934,7 @@ void Screen::setup()
     ui->getUiState()->userData = this;     // Allow static callbacks to access Screen instance
 
     // Apply loaded brightness
-#if defined(ST7789_CS)
-    static_cast<TFTDisplay *>(dispdev)->setDisplayBrightness(brightness);
-#elif defined(USE_OLED) || defined(USE_SSD1306) || defined(USE_SH1106) || defined(USE_SH1107) || defined(USE_SPISSD1306)
-    dispdev->setBrightness(brightness);
-#endif
+    setDisplayBrightness(brightness);
     LOG_INFO("Applied screen brightness: %d", brightness);
 
 #if defined(MESHTASTIC_LOCKDOWN) && defined(USE_EINK)
@@ -999,9 +1021,9 @@ void Screen::setup()
     //  Turn on display and trigger first draw
     handleSetOn(true);
     graphics::currentResolution = graphics::determineScreenResolution(dispdev->height(), dispdev->width());
-    updateUiFrame(ui);
+    updateUiFrame();
 #ifndef USE_EINK
-    updateUiFrame(ui); // Some SSD1306 clones drop the first draw, so run twice
+    updateUiFrame(); // Some SSD1306 clones drop the first draw, so run twice
 #endif
     serialSinceMsec = millis();
 
@@ -1081,7 +1103,7 @@ void Screen::forceDisplay(bool forceUiUpdate)
         do {
             startUpdate = millis(); // Handle impossibly unlikely corner case of a millis() overflow..
             delay(10);
-            updateUiFrame(ui);
+            updateUiFrame();
         } while (ui->getUiState()->lastUpdate < startUpdate);
 
         // Return to normal frame rate
@@ -1106,6 +1128,11 @@ void Screen::forceDisplay(bool forceUiUpdate)
 }
 
 static uint32_t lastScreenTransition;
+
+void Screen::updateLastScreenTransition()
+{
+    lastScreenTransition = millis();
+}
 
 void Screen::applyQuarterTurns()
 {
@@ -1183,9 +1210,9 @@ int32_t Screen::runOnce()
         static FrameCallback bootOEMFrames[] = {graphics::UIRenderer::drawOEMBootScreen};
         static const int bootOEMFrameCount = sizeof(bootOEMFrames) / sizeof(bootOEMFrames[0]);
         ui->setFrames(bootOEMFrames, bootOEMFrameCount);
-        updateUiFrame(ui);
+        updateUiFrame();
 #ifndef USE_EINK
-        updateUiFrame(ui);
+        updateUiFrame();
 #endif
         showingOEMBootScreen = false;
     }
@@ -1226,6 +1253,9 @@ int32_t Screen::runOnce()
             break;
         case Cmd::SET_OFF:
             handleSetOn(false);
+            break;
+        case Cmd::SET_IDLE:
+            handleIdle();
             break;
         case Cmd::ON_PRESS:
             if (NotificationRenderer::current_notification_type != notificationTypeEnum::text_input) {
@@ -1282,6 +1312,9 @@ int32_t Screen::runOnce()
         }
     }
 
+    if (idle)
+        handleIdle();
+
     if (!screenOn) { // If we didn't just wake and the screen is still off, then
                      // stop updating until it is on again
 #ifdef MESHTASTIC_LOCKDOWN
@@ -1296,7 +1329,7 @@ int32_t Screen::runOnce()
 
     // this must be before the frameState == FIXED check, because we always
     // want to draw at least one FIXED frame before doing forceDisplay
-    updateUiFrame(ui);
+    updateUiFrame();
 
     // Switch to a low framerate (to save CPU) when we are not in transition
     // but we should only call setTargetFPS when framestate changes, because
@@ -1327,7 +1360,7 @@ int32_t Screen::runOnce()
     // standard screen switching is stopped.
     if (showingNormalScreen) {
         // standard screen loop handling here
-        if (config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
+        if (!idle && config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
             NotificationRenderer::current_notification_type != notificationTypeEnum::text_input &&
             !Throttle::isWithinTimespanMs(lastScreenTransition, config.display.auto_screen_carousel_secs * 1000)) {
 
@@ -1362,7 +1395,7 @@ void Screen::setSSLFrames()
         // LOG_DEBUG("Show SSL frames");
         static FrameCallback sslFrames[] = {NotificationRenderer::drawSSLScreen};
         ui->setFrames(sslFrames, 1);
-        updateUiFrame(ui);
+        updateUiFrame();
     }
 }
 
@@ -1403,7 +1436,7 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
     do {
         startUpdate = millis(); // Handle impossibly unlikely corner case of a millis() overflow..
         delay(1);
-        updateUiFrame(ui);
+        updateUiFrame();
     } while (ui->getUiState()->lastUpdate < startUpdate);
 
 #if defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS) && !defined(MESHTASTIC_INCLUDE_INKHUD)
@@ -1430,8 +1463,8 @@ void Screen::setScreensaverFrames(FrameCallback einkScreensaver)
 
 // Regenerate the normal set of frames, focusing a specific frame if requested
 // Called when a frame should be added / removed, or custom frames should be cleared
-// No-op on other boards, so this costs them no flash/RAM.
-#if defined(OLED_COMPACT_UI)
+// Titles also populate the idle-screen picker.
+#if defined(OLED_COMPACT_UI) || BASEUI_HAS_IDLE_SCREEN
 #define PUSH_FRAME_TITLE(x) frameTitles.push_back(x)
 #define CLEAR_FRAME_TITLES() frameTitles.clear()
 #else
@@ -1731,6 +1764,7 @@ void Screen::setFrames(FrameFocus focus)
 
     // Store the info about this frameset, for future setFrames calls
     this->framesetInfo = fsi;
+    updateIdleSelection();
 
 #ifdef USERPREFS_UI_TEST_LOG
     logFrameChange("rebuild", ui->getUiState()->currentFrame);
@@ -2051,7 +2085,7 @@ void Screen::handleOnPress()
     // If we are in a transition, the press must have bounced, drop it.
     if (ui->getUiState()->frameState == FIXED) {
         ui->nextFrame();
-        lastScreenTransition = millis();
+        updateLastScreenTransition();
         setFastFramerate();
     }
 }
@@ -2135,7 +2169,7 @@ void Screen::showFrame(FrameDirection direction)
             ui->previousFrame();
         }
 
-        lastScreenTransition = millis();
+        updateLastScreenTransition();
         setFastFramerate();
     }
 }
@@ -2248,7 +2282,7 @@ int Screen::handleInputEvent(const InputEvent *event)
         // typing; the next frame after it takes the full refresh)
         EINK_ADD_FRAMEFLAG(dispdev, DEMAND_FAST);
         setFastFramerate(); // Draw ASAP
-        updateUiFrame(ui);
+        updateUiFrame();
         return 0;
     }
 
@@ -2271,7 +2305,7 @@ int Screen::handleInputEvent(const InputEvent *event)
         static OverlayCallback overlays[] = {graphics::UIRenderer::drawNavigationBar, NotificationRenderer::drawBannercallback};
         ui->setOverlays(overlays, 2);
         setFastFramerate(); // Draw ASAP
-        updateUiFrame(ui);
+        updateUiFrame();
 
         menuHandler::handleMenuSwitch(dispdev);
         return 0;
@@ -2387,35 +2421,35 @@ int Screen::handleInputEvent(const InputEvent *event)
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f1", 0);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F2) {
                 this->ui->switchToFrame(1);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f2", 1);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F3) {
                 this->ui->switchToFrame(2);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f3", 2);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F4) {
                 this->ui->switchToFrame(3);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f4", 3);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_FN_F5) {
                 this->ui->switchToFrame(4);
 #ifdef USERPREFS_UI_TEST_LOG
                 logFrameChange("fn_f5", 4);
 #endif
-                lastScreenTransition = millis();
+                updateLastScreenTransition();
                 setFastFramerate();
             } else if (event->inputEvent == INPUT_BROKER_UP_LONG) {
                 // Long press up button for fast frame switching
@@ -2535,7 +2569,7 @@ int Screen::handlePowerBankAttention(const PowerBank *)
 #ifdef USERPREFS_UI_TEST_LOG
     logFrameChange("powerbank", framesetInfo.positions.powerBank);
 #endif
-    lastScreenTransition = millis();
+    updateLastScreenTransition();
     setFastFramerate();
     return 0;
 }

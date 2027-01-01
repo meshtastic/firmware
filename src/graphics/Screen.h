@@ -73,12 +73,14 @@ class Screen
     void onPress() {}
     void setup() {}
     void setOn(bool) {}
+    bool setIdle(bool idle = true) { return false; }
     void doDeepSleep() {}
     void forceDisplay(bool forceUiUpdate = false) {}
     void requestQuarterTurns(uint8_t) {}
     void startFirmwareUpdateScreen() {}
     void increaseBrightness() {}
     void decreaseBrightness() {}
+    void setNormalBrightness(uint8_t) {}
     void startAlert(const char *) {}
     void setModalModule(const MeshModule *) {}
     void clearModalModule(const MeshModule *) {}
@@ -129,6 +131,8 @@ class Screen
 #include "EInkDisplay2.h"
 #include "EInkDynamicDisplay.h"
 #endif
+#include "DisplayCapabilities.h"
+#include "IdleScreenSelection.h"
 #include "PointStruct.h"
 #include "Power.h"
 #include "TFTDisplay.h"
@@ -266,7 +270,7 @@ class Screen : public concurrency::OSThread
     void setFrames(FrameFocus focus = FOCUS_DEFAULT);
 
     std::vector<const uint8_t *> indicatorIcons; // Per-frame custom icon pointers
-#if defined(OLED_COMPACT_UI)
+#if defined(OLED_COMPACT_UI) || BASEUI_HAS_IDLE_SCREEN
     std::vector<const char *> frameTitles; // Per-frame short labels, parallel to indicatorIcons
 #endif
     Screen(const Screen &) = delete;
@@ -313,6 +317,10 @@ class Screen : public concurrency::OSThread
     bool isInteractionBusy();
 
     bool isScreenOn() { return screenOn; }
+    bool isIdle() const { return idle; }
+    bool supportsIdleScreen() const;
+    bool setIdle(bool idle = true);
+    void showIdleScreenMenu();
 
     // Stores the last 4 of our hardware ID, to make finding the device for pairing easier
     // FIXME: Needs refactoring and getMacAddr needs to be moved to a utility class
@@ -424,6 +432,7 @@ class Screen : public concurrency::OSThread
     // functions for display brightness
     void increaseBrightness();
     void decreaseBrightness();
+    void setNormalBrightness(uint8_t level) { brightness = level; }
 
     /// Stops showing the boot screen.
     void stopBootScreen() { enqueueCmd(ScreenCmd{.cmd = Cmd::STOP_BOOT_SCREEN}); }
@@ -762,6 +771,31 @@ class Screen : public concurrency::OSThread
     void applyQuarterTurns();
     // nullptr for every build with no modal module, which is why the three sites are unchanged.
     const MeshModule *modalModule = nullptr;
+
+    struct IdleFrame {
+        using DrawFunction = void (*)(OLEDDisplay *, OLEDDisplayUiState *, int16_t, int16_t);
+        DrawFunction callback = nullptr;
+        const MeshModule *module = nullptr;
+        uint32_t node = 0;
+        bool operator==(const IdleFrame &) const = default;
+    };
+    IdleScreenSelection<IdleFrame> idleSelection;
+    bool idle = false;
+#if BASEUI_HAS_IDLE_SCREEN
+    OverlayCallback *idleSavedOverlays = nullptr;
+    uint8_t idleSavedOverlayCount = 0;
+    bool idleOverlaysSaved = false;
+    std::vector<OverlayCallback> idleVisibleOverlays;
+#endif
+    IdleFrame getIdleFrame(size_t index) const;
+    void updateIdleSelection();
+    void handleIdle();
+    void updateIdleOverlays();
+    void refreshIdleFrame();
+    void updateUiFrame();
+    void updateLastScreenTransition();
+    bool hasBrightness() const;
+    void setDisplayBrightness(uint8_t level);
 
     FrameCallback alertFrames[1];
     struct ScreenCmd {

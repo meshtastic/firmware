@@ -133,7 +133,7 @@ int InputBroker::handleInputEvent(const InputEvent *event)
 #if HAS_SCREEN
     bool screenWasOff = false;
     if (screen) {
-        screenWasOff = !screen->isScreenOn();
+        screenWasOff = !screen->isScreenOn() || screen->isIdle();
     }
 #endif
     hasInput = true;
