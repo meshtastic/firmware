@@ -545,6 +545,10 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
     // is stored even when aimed at another node or with no radio or in transparent mode, and never reaches send().
     if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
+        // Stamp ourselves as the sender, not just the recipient. The phone hands this packet in with
+        // from=0; under KNOWN_ONLY rebroadcast, perhapsDecode() would look up getMeshNode(0), find no
+        // node and drop the packet before the store ever sees it, while the phone is told it saved.
+        p->from = nodeDB->getNodeNum();
         p->to = nodeDB->getNodeNum();
 #else
         // No waypoint store in this build: refuse it, rather than send it or report a zone that was never kept.
