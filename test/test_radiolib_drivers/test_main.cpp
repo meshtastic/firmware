@@ -36,6 +36,7 @@
 #include <RadioLib.h>
 #include <unity.h>
 
+#include "lr11x0_interface_tests.h"
 #include "lr11x0_tests.h"
 #include "lr2021_tests.h"
 #include "lr20x0_interface_tests.h"
@@ -54,6 +55,7 @@ void setup()
     runSx127xTests();
     runSx128xTests();
     runLr11x0Tests();
+    runLr11x0InterfaceTests();
     runLr2021Tests();          // after the rest: its DC-DC tests abort under ASan on a RadioLib with the #1864 overrun
     runLr20x0InterfaceTests(); // its setSpreadingFactor() runs that same DC-DC workaround
     exit(UNITY_END());
