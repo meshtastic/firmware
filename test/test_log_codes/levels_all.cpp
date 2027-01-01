@@ -1,0 +1,6 @@
+#define CODE_DEBUG 1
+#define CODE_INFO 1
+#define CODE_WARN 1
+#define CODE_ERROR 1
+#define CASE_NAME logWithAllCoded
+#include "levels.inc"

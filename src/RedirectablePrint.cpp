@@ -72,6 +72,9 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
     // If the resulting string is longer than sizeof(printBuf)-1 characters, the remaining characters are still counted for the
     // return value
 
+#ifdef LOG_CODED
+    const bool cut = len > sizeof(printBuf) - 1;
+#endif
     if (len > sizeof(printBuf) - 1) {
         len = sizeof(printBuf) - 1;
         printBuf[sizeof(printBuf) - 2] = '\n';
@@ -80,6 +83,7 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
         if (!std::isprint(static_cast<unsigned char>(printBuf[f])) && printBuf[f] != '\n')
             printBuf[f] = '#';
     }
+    LOG_ONE_LINE(format, printBuf);
     // A message with its own "[Tag] " (the device-ui task has no OSThread)
     // uses it instead of the thread name, printed uncolored like a real one.
     size_t tagLen = 0;
@@ -105,7 +109,19 @@ size_t RedirectablePrint::vprintf(const char *logLevel, const char *format, va_l
         if (strcmp(logLevel, MESHTASTIC_LOG_LEVEL_ERROR) == 0)
             Print::write("\u001b[31m", 5);
     }
+#ifdef LOG_CODED
+    // The version of a coded line is written from outside the buffer, so a line that was cut still has it.
+    const bool versioned = logcode::isCoded(format) && len > tagLen && printBuf[len - 1] == '\n';
+    len -= versioned;
+#endif
     len = tagLen + Print::write(printBuf + tagLen, len - tagLen);
+#ifdef LOG_CODED
+    if (versioned) {
+        Print::write(cut ? " ~V" : " ~v", 3);
+        Print::write(LOG_CODE_VERSION, strlen(LOG_CODE_VERSION));
+        Print::write("\n", 1);
+    }
+#endif
     if (color && logLevel != nullptr) {
         Print::write("\u001b[0m", 4);
     }
@@ -254,7 +270,9 @@ void RedirectablePrint::log_to_ble(const char *logLevel, const char *format, va_
             auto thread = concurrency::OSThread::currentThread;
             meshtastic_LogRecord logRecord = meshtastic_LogRecord_init_zero;
             logRecord.level = getLogLevel(logLevel);
-            vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
+            const int length = vsnprintf(logRecord.message, sizeof(logRecord.message), format, arg);
+            LOG_ONE_LINE(format, logRecord.message);
+            LOG_ADD_VERSION(format, logRecord.message, sizeof(logRecord.message), length);
             sanitizeUtf8(logRecord.message, sizeof(logRecord.message)); // nanopb refuses to encode invalid UTF-8
             if (thread)
                 strlcpy(logRecord.source, thread->ThreadName.c_str(), sizeof(logRecord.source));
