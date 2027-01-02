@@ -392,6 +392,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define ES8311_ADDR 0x18 // same address as MCP9808_ADDR / STK8BXX_ADDR / LIS3DH_ADDR
 #endif
 #define ES7243E_ADDR 0x14
+// AudioBoard::setVolume() level for ES8311 boards; log scale, 50 = -1.5 dB and 75 = +17.5 dB DAC gain
+#ifndef ES8311_VOLUME
+#define ES8311_VOLUME 50
+#endif
 
 // -----------------------------------------------------------------------------
 // Security

@@ -228,7 +228,7 @@ void codecResume()
         LOG_WARN("ES8311 re-init failed");
         return;
     }
-    board.setVolume(75);
+    board.setVolume(ES8311_VOLUME);
     codecSuspended = false;
     codecLeadInMs = CODEC_WAKE_SETTLE_MS;
 }
@@ -553,7 +553,7 @@ void lateInitVariant()
     pinsAudioBoardES8311.addI2S(PinFunction::CODEC, DAC_I2S_MCLK, DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_DIN);
 
     codecActive = board.begin(codecConfig());
-    board.setVolume(75);
+    board.setVolume(ES8311_VOLUME);
     codecLeadInMs = CODEC_BOOT_SETTLE_MS;
     codecIdleAt = Time::timerEndsAtMillis(CODEC_IDLE_MS);
     es7243ePowerDown();
