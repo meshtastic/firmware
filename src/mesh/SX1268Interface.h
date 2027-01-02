@@ -22,6 +22,14 @@ class SX1268Interface : public SX126xInterface
         return chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useRegulatorLDO);
     }
 
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    int16_t beginChipFsk(bool useRegulatorLDO) override
+    {
+        return chip.beginFSK(getFreq(), fastModem.bitrateKbps, fastModem.freqDevKHz, fastModem.rxBwKHz, power, GFSK_PREAMBLE_BITS,
+                             tcxoVoltage, useRegulatorLDO);
+    }
+#endif
+
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     int16_t setOutputPowerFixedPa(int8_t txPower) override { return chip.setOutputPower(txPower, false); }
 #endif

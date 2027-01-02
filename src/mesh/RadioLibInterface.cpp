@@ -21,8 +21,7 @@
 #include "meshUtils.h"
 #endif
 
-// The chip's RSSI includes any FEM LNA gain ahead of it; refer it to the antenna so it does not step when the LNA switches
-static int32_t rssiAtAntenna(int32_t chipRssi)
+int32_t RadioLibInterface::rssiAtAntenna(int32_t chipRssi)
 {
 #if HAS_LORA_FEM
     return chipRssi - loraFEMInterface.getRxLnaGainDb();
@@ -196,6 +195,9 @@ bool RadioLibInterface::canSendImmediately()
 
 uint32_t RadioLibInterface::maxRxFrameMsec()
 {
+    if (isFastModem())
+        return getPacketTime(MAX_LORA_PAYLOAD_LEN); // one fixed rate: none of the LoRa coding rates below apply
+
     // A sender's header can carry any CR up to 4/8, and a hold starts before that header can be read.
     DataRate_t dr = getDataRate();
     const uint8_t ourCR = dr.lora.codingRate;
@@ -605,6 +607,8 @@ void RadioLibInterface::onNotify(uint32_t notification)
             if (!adoptReceiveArmedFromIsr())
                 startReceive();
         }
+        if (HAS_FAST_MODEM)
+            noteTxEnd();
         setTransmitDelay();
         finishSentPacket(sent); // outside the lock: it only logs airtime and prints
         break;
@@ -680,6 +684,10 @@ void RadioLibInterface::onNotify(uint32_t notification)
                 if (txp->tx_after && !Throttle::deadlinePassedAt(now, txp->tx_after)) {
                     // There's still some delay pending on this packet, so resume waiting for it to elapse
                     notifyLater(txp->tx_after - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+                } else if (const uint32_t gap = HAS_FAST_MODEM ? minTxGapRemainingMsec(now) : 0) {
+                    // The backoff already holds the radio's minimum delay, but a packet whose tx_after was set long
+                    // ago would otherwise leave right behind our last frame: keep the gap a receiver needs
+                    notifyLater(gap, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
                 } else if (const RadioTxHook::PreTxAction action = RadioTxHooks::beforeTransmit(this, txp);
                            action == RadioTxHook::PRETX_DROP) {
                     // A module refuses this packet on the radio config we are holding: drop it rather
@@ -727,6 +735,63 @@ void RadioLibInterface::onNotify(uint32_t notification)
     default:
         assert(0); // We expected to receive a valid notification from the ISR
     }
+}
+
+void RadioLibInterface::noteTxEnd()
+{
+    const uint32_t now = Time::getMillis();
+    lastTxEndMsec = now ? now : 1;
+}
+
+uint32_t RadioLibInterface::minTxGapRemainingMsec(uint32_t now) const
+{
+    const uint32_t minGap = getRadioTiming().minDelayMsec;
+    if (!minGap || !lastTxEndMsec)
+        return 0;
+    const uint32_t since = now - lastTxEndMsec;
+    return since < minGap ? minGap - since : 0;
+}
+
+bool RadioLibInterface::isFastChannelActive()
+{
+    if (fastModemConfigLost()) {
+        // A chip that answers but is not restored would send on its reset defaults, so hold TX until the recovery throttle
+        // lets us set it up. One that does not answer reads as clear, as after a failed LoRa scan: startSend() fails safely.
+        if (!maybeRecoverChipStateLoss() && iface->standby() != RADIOLIB_ERR_NONE)
+            return false;
+        startReceive();
+        return true; // listen on the restored settings before sending
+    }
+    if (!isReceiving) {
+        startReceive();
+        delayMicroseconds(250); // the first RSSI reading takes up to 197 us (SX1261/2 datasheet table 13-82, 58.6 kHz)
+    }
+    if (isActivelyReceiving())
+        return true;
+    // A fixed level would sit inside the noise of the wide GFSK filters, so nodes would keep backing off on an
+    // idle channel; hence the margin over the larger of the preset's sensitivity and the measured noise floor.
+    int32_t threshold = max((int32_t)fastModem.sensitivityDbm, (int32_t)getNoiseFloor()) + 10;
+    int32_t rssi = rssiAtAntenna(getCurrentRSSI()); // the noise floor is kept at the antenna too
+    if (rssi <= threshold) {
+        fastBusyLastMsec = 0;
+        return false;
+    }
+    if (fastBusyLimitReached(Time::getMillis())) {
+        LOG_INFO("Channel still busy after %u ms, RSSI %d > %d dBm, sending anyway", FAST_BUSY_LIMIT_MSEC, rssi, threshold);
+        return false;
+    }
+    LOG_DEBUG("Channel busy, RSSI %d > %d dBm", rssi, threshold);
+    return true;
+}
+
+bool RadioLibInterface::fastBusyLimitReached(uint32_t now)
+{
+    // A reading from long ago belongs to an earlier packet; only an unbroken run of them counts. The run outlives the
+    // packet it releases, so steady interference costs a queue one wait, not one for each packet.
+    if (!fastBusyLastMsec || now - fastBusyLastMsec >= FAST_BUSY_LIMIT_MSEC)
+        fastBusySinceMsec = now;
+    fastBusyLastMsec = Time::skipZero(now);
+    return now - fastBusySinceMsec >= FAST_BUSY_LIMIT_MSEC;
 }
 
 void RadioLibInterface::setTransmitDelay(bool allowShorten)
@@ -809,7 +874,7 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
                 packetPool.release(p);
             return;
         }
-        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(getRelaySnr(p)));
         bool dropped = false;
         if (txQueue.enqueue(p, &dropped)) {
             LOG_TRACE("Move queued packet to late rebroadcast window %ums from now", (uint32_t)(p->tx_after - millis()));
@@ -970,7 +1035,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         uint8_t headerCR;
         bool headerHasCRC = true;
         RadioSequence seq(this);
-        headerOmitsCrc = readRxHeaderInfo(headerCR, headerHasCRC) && !headerHasCRC;
+        headerOmitsCrc = readLoRaRxHeader(headerCR, headerHasCRC) && !headerHasCRC;
     }
 
     // Asked before readData(), which empties the FIFO; the readout task asked it for a captured frame
@@ -1014,7 +1079,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         LOG_ERROR("Ignore rx packet, error=%d (maybe id=0x%08x fr=0x%08x to=0x%08x flags=0x%02x rxSNR=%g rxRSSI=%i "
                   "nextHop=0x%x relay=0x%x)",
                   state, radioBuffer.header.id, radioBuffer.header.from, radioBuffer.header.to, radioBuffer.header.flags,
-                  captured ? captured->snr : iface->getSNR(), captured ? (long)captured->rssi : lround(iface->getRSSI()),
+                  captured ? captured->snr : getRxSNR(), captured ? (long)captured->rssi : lround(iface->getRSSI()),
                   radioBuffer.header.next_hop, radioBuffer.header.relay_node);
         rxBad++;
 
@@ -1236,7 +1301,9 @@ void RadioLibInterface::checkStaleRxFlags()
     const uint32_t irq = iface->getIrqFlags();
     if (irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_RX_DONE))
         return;
-    const bool validSeen = irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_VALID);
+    // GFSK has no header: its sync word is what says a frame is arriving
+    const uint32_t validFlag = isFastModem() ? RADIOLIB_IRQ_SYNC_WORD_VALID : RADIOLIB_IRQ_HEADER_VALID;
+    const bool validSeen = irq & iface->getIrqMapped(1UL << validFlag);
     // HEADER_ERR counts on its own: on SX1280 it leaves RX wedged with no RX_DONE or TIMEOUT to follow.
     const bool errSeen = irq & iface->getIrqMapped(1UL << RADIOLIB_IRQ_HEADER_ERR);
     const bool headerSeen = validSeen || errSeen;
@@ -1302,6 +1369,15 @@ void RadioLibInterface::periodicRadioMaintenance()
             startReceive();
         return; // a chip just re-inited (or still dead) has no use for an AGC reset this tick
     }
+    // A node that only listens never gets to the check before a send, and would stay deaf after a silent reset
+    if (isFastModem()) {
+        RadioSequence seq(this);
+        if (!sendingPacket && fastModemConfigLost()) {
+            if (maybeRecoverChipStateLoss())
+                startReceive();
+            return;
+        }
+    }
     // resetAGC() ends in startReceive(), whose standby would run a queued packet's TX delay, start it and cut it off.
     if (hasQueuedTx())
         return;
@@ -1357,8 +1433,12 @@ void RadioLibInterface::clearReadIrqs()
 {
     // Everything readData() would have cleared: a HEADER_VALID left latched times the next frame's stale-flag
     // window from this dead frame, so checkStaleRxFlags() re-arms over the next frame instead of behind it.
-    iface->clearIrq((1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_CRC_ERR) | (1UL << RADIOLIB_IRQ_HEADER_VALID) |
-                    (1UL << RADIOLIB_IRQ_HEADER_ERR) | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED));
+    RadioLibIrqFlags_t flags = (1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_CRC_ERR) |
+                               (1UL << RADIOLIB_IRQ_HEADER_VALID) | (1UL << RADIOLIB_IRQ_HEADER_ERR) |
+                               (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
+    if (isFastModem())
+        flags |= (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    iface->clearIrq(flags);
     discardUnreadRxFrame();
 }
 
@@ -1543,12 +1623,12 @@ void RadioLibInterface::readOutFromTask()
     }
     if (f.info.state == RADIOLIB_ERR_NONE && fifoShort)
         f.info.state = RADIOLIB_ERR_PACKET_TOO_SHORT; // after the flag check: readData() cleared them as for a good frame
-    f.info.snr = iface->getSNR();
+    f.info.snr = getRxSNR();
     f.info.rssi = rssiAtAntenna(lround(iface->getRSSI()));
     f.info.len = (uint16_t)len;
     // Here, not where the radio thread accounts for the frame: by then the chip has been put back in RX - after a
     // resume it never left it - and its packet status describes the frame it is receiving now, not this one.
-    f.info.headerInfoValid = readRxHeaderInfo(f.info.rxCR, f.info.hasCRC);
+    f.info.headerInfoValid = readLoRaRxHeader(f.info.rxCR, f.info.hasCRC);
     if (headerError)
         restartReceiveAfterHeaderError();
     rxReadoutFrames = rxReadoutFrames + 1;

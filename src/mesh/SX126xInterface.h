@@ -50,6 +50,13 @@ class SX126xInterface : public RadioLibInterface
     /** lora.begin() with the current settings. SX126x::begin() is not virtual: each chip type has its own */
     virtual int16_t beginChip(bool useRegulatorLDO) = 0;
 
+    static const uint8_t GFSK_PREAMBLE_BITS = 32;
+
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    /** lora.beginFSK() with the current GFSK preset, the same way: each chip type has its own */
+    virtual int16_t beginChipFsk(bool useRegulatorLDO) = 0;
+#endif
+
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     /** setOutputPower(power, false): the overload that skips the optimization table exists only per chip type */
     virtual int16_t setOutputPowerFixedPa(int8_t txPower) = 0;
@@ -94,7 +101,16 @@ class SX126xInterface : public RadioLibInterface
 
     virtual void setStandby() override;
 
-    uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
+    uint32_t getPacketTime(uint32_t pl, bool received) override
+    {
+        return isFastModem() ? gfskPacketTimeMsec(pl) : computePacketTime(lora, pl, received);
+    }
+
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || m == MODULATION_GFSK; }
+
+    bool fastModemConfigLost() override;
+#endif
 
     bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
     {
@@ -165,6 +181,18 @@ class SX126xInterface : public RadioLibInterface
     /** Program all modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
     int16_t programModemParams();
 
+    /** Packet type currently programmed in the chip */
+    RadioModulation activeModulation = MODULATION_LORA;
+    /** The last reinitChip() set up GFSK, all of it */
+    bool gfskSetupDone = false;
+    /** programModemParams() for the GFSK preset in fastModem: reinitChip() on the GFSK path */
+    int16_t programGfsk();
+    /** beginChip() or beginChipFsk(), for the modulation of the current preset */
+    int16_t beginModem(bool useRegulatorLDO);
+    /** Sync word, CRC and length mode of the GFSK presets, which beginChipFsk() does not set */
+    int16_t setGfskFrame();
+    uint32_t gfskPacketTimeMsec(uint32_t pl);
+
     /** begin() and chip-side setup, shared by init() and by reconfigure()'s recovery of a chip that lost its state */
     bool reinitChip();
 
@@ -178,6 +206,8 @@ class SX126xInterface : public RadioLibInterface
 
     /** The RX command startReceive() sends once the chip is in standby. Always a continuous RX */
     int16_t startRxCommand();
+    /** The same in GFSK, with a 16-bit preamble detector, which RadioLib cannot be asked for */
+    int16_t startGfskRx();
 
 #ifdef MESHTASTIC_RX_READOUT_TASK
     bool rearmReceiveFromIsr() override;
@@ -189,6 +219,10 @@ class SX126xInterface : public RadioLibInterface
 #endif
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
-    bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+    bool recoverChipStateLoss() override
+    {
+        // In GFSK reinitChip() programs everything, and programModemParams() would only reset the chip again
+        return reinitChip() && (isFastModem() || programModemParams() == RADIOLIB_ERR_NONE);
+    }
 };
 #endif

@@ -555,12 +555,15 @@ static void test_regionPresetMap_matchesRegionTable()
             bool selectable =
                 r->supportsPreset(grp.presets[p]) || RadioInterface::regionSwapForPreset(code, grp.presets[p]) != nullptr;
             TEST_ASSERT_TRUE(selectable);
+            TEST_ASSERT_FALSE(isFastModemPreset(grp.presets[p])); // GFSK presets are never advertised to clients
         }
 
         // The region's own enforced presets must all be advertised (advertised is a
         // superset of the enforced list, never a subset).
         const meshtastic_Config_LoRaConfig_ModemPreset *enforced = r->getAvailablePresets();
         for (size_t e = 0; e < r->getNumPresets(); e++) {
+            if (isFastModemPreset(enforced[e]))
+                continue; // GFSK presets are selectable by number only and deliberately not advertised
             bool advertised = false;
             for (pb_size_t p = 0; p < grp.presets_count; p++)
                 if (grp.presets[p] == enforced[e])
@@ -733,6 +736,8 @@ class FakeIrqRadio : public PhysicalLayer
     uint32_t clearedIrqFlags = 0;
 
     uint32_t getIrqFlags() override { return irqFlags; }
+    int16_t standbyResult = RADIOLIB_ERR_NONE;
+    int16_t standby(uint8_t) override { return standbyResult; }
     int16_t clearIrqFlags(uint32_t irq) override
     {
         clearedIrqFlags |= irq;
@@ -767,6 +772,31 @@ class TestableRadioLibInterface : public RadioLibInterface
         : RadioLibInterface(nullptr, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, phy)
     {
     }
+
+    void setGfsk() { fastModem.modulation = MODULATION_GFSK; }
+
+    // GFSK channel sense: what the chip reads, the LNA gain ahead of it, and whether it still holds our settings
+    int16_t chipRssi = 0;
+    int32_t lnaGainDb = 0;
+    bool configLost = false;
+    bool recoveryWorks = true;
+    uint32_t recoveries = 0;
+    int32_t rssiAtAntenna(int32_t rssi) override { return rssi - lnaGainDb; }
+    bool fastModemConfigLost() override { return configLost; }
+    bool recoverChipStateLoss() override
+    {
+        recoveries++;
+        configLost = !recoveryWorks;
+        return recoveryWorks;
+    }
+    void listenInGfsk(int8_t sensitivityDbm, int32_t noiseFloor)
+    {
+        setGfsk();
+        fastModem.sensitivityDbm = sensitivityDbm;
+        currentNoiseFloor = noiseFloor;
+        isReceiving = true;
+    }
+    bool isFastChannelActivePublic() { return isFastChannelActive(); }
 
     // What getPacketTime() answers, so checkStaleRxFlags() has a max-packet window to time against
     uint32_t packetTimeMs = 0;
@@ -876,7 +906,7 @@ class TestableRadioLibInterface : public RadioLibInterface
 
     // Chip-specific hooks this test never reaches
     uint32_t getPacketTime(uint32_t, bool) override { return packetTimeMs; }
-    int16_t getCurrentRSSI() override { return 0; }
+    int16_t getCurrentRSSI() override { return chipRssi; }
     bool isChannelActive() override { return false; }
     bool isActivelyReceiving() override { return false; }
     void addReceiveMetadata(meshtastic_MeshPacket *) override {}
@@ -1154,6 +1184,41 @@ static void test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped()
     radioIf.receiveOnThread();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a frame whose header carries the CRC is delivered");
     TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+}
+
+// A GFSK frame has no LoRa header, but the SX126x still answers getLoRaRxHeaderInfo() from its LoRa registers, and
+// whatever they hold usually reads as "no CRC". GFSK CRC errors come from readData(), so the header must not be asked.
+// Regression guarded: the header-CRC check above applied to GFSK, which drops every frame received and leaves the
+// node transmitting normally but deaf.
+static void test_handleReceiveInterrupt_gfskFrameIgnoresLoRaHeaderCrc()
+{
+    RxDeliveryRig rig;
+    FakeIrqRadio phy;
+    TestableRadioLibInterface radioIf(&phy);
+    memcpy(phy.rxFrame, rig.frame, sizeof(rig.frame));
+    phy.rxFrameLen = sizeof(rig.frame);
+    radioIf.headerInfoValid = true;
+    radioIf.headerHasCrc = false;
+    radioIf.setGfsk();
+
+    phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
+    radioIf.receiveOnThread();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig.counter.received, "a GFSK frame must not be judged by a LoRa header");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf.rxGood);
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf.rxBad);
+}
+
+// maxRxFrameMsec() bounds how long a detected frame may hold TX. Regression guarded: timing it as LoRa while the
+// radio runs GFSK, which holds the channel many times longer than the longest GFSK frame.
+static void test_maxRxFrameMsec_gfskUsesItsOwnAirtime()
+{
+    FakeIrqRadio phy;
+    phy.timeOnAirUsec = 200000; // the LoRa answer
+    TestableRadioLibInterface radioIf(&phy);
+    radioIf.packetTimeMs = 15;
+    TEST_ASSERT_EQUAL_UINT32(200, radioIf.maxRxFrameMsecPublic());
+    radioIf.setGfsk();
+    TEST_ASSERT_EQUAL_UINT32(15, radioIf.maxRxFrameMsecPublic());
 }
 
 // The LR2021 has been caught latching RX_DONE, with a valid header, no CRC error and a 104-byte length in its packet
@@ -1537,6 +1602,51 @@ static void test_earlyRelay_otherRolesUnchanged()
     TEST_ASSERT_TRUE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_ROUTER, EARLY_STRANGER, 7, {5}, 4));
 }
 
+// A radio that runs LoRa, plus GFSK if asked: what applyModemConfig() does with a fast preset the chip cannot run
+class ModulationTestRadio : public TestableRadioInterface
+{
+  public:
+    explicit ModulationTestRadio(bool gfsk) : gfsk(gfsk) {}
+    bool supportsModulation(RadioModulation m) override { return m == MODULATION_LORA || (gfsk && m == MODULATION_GFSK); }
+    bool fast() const { return isFastModem(); }
+    RadioModulation modulation() const { return fastModem.modulation; }
+    bool gfsk;
+};
+
+static void test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    initRegion();
+    const auto regionDefault = getRegion(config.lora.region)->getDefaultPreset();
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    ModulationTestRadio loraOnly(false);
+    TEST_ASSERT_TRUE(loraOnly.reconfigure());
+    TEST_ASSERT_FALSE(loraOnly.fast());
+    TEST_ASSERT_EQUAL(regionDefault, config.lora.modem_preset);
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    ModulationTestRadio sx126x(true);
+    TEST_ASSERT_TRUE(sx126x.reconfigure());
+    TEST_ASSERT_TRUE(sx126x.fast());
+    TEST_ASSERT_EQUAL(MODULATION_GFSK, sx126x.modulation());
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST, config.lora.modem_preset);
+
+    // The GFSK presets are EU_868 only: elsewhere even a capable chip falls back
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    initRegion();
+    ModulationTestRadio us(true);
+    TEST_ASSERT_TRUE(us.reconfigure());
+    TEST_ASSERT_FALSE(us.fast());
+    TEST_ASSERT_FALSE(isFastModemPreset(config.lora.modem_preset));
+
+    config.lora = saved;
+    initRegion();
+}
+
 static void test_earlyRelay_clientBaseDirectFavoriteRouterIsLate()
 {
     TEST_ASSERT_FALSE(earlyRelayFor(meshtastic_Config_DeviceConfig_Role_CLIENT_BASE, EARLY_FAVORITE, 7, {7}, 6, -1,
@@ -1613,6 +1723,59 @@ static void test_limitPower_curveNormalRequestsUnchanged()
     TEST_ASSERT_EQUAL_INT(12, testRadio->getPower());
 }
 
+// Exercise the shared scheduler with the short slots and turnaround gap used by fast modems.
+// Fixed bounds catch a missed gap on one relay path without depending on the random seed.
+class FastTestRadio : public TestableRadioInterface
+{
+  public:
+    RadioTiming getRadioTiming() const override { return {1, 1000, minDelayMsec}; }
+    void applyModemConfig() override { configCalls++; }
+    uint32_t minDelayMsec = 10;
+    unsigned configCalls = 0;
+};
+
+// Unity can jump past local destructors on failure. Release registered observers and threads in tearDown.
+static FastTestRadio *fastRadio;
+static AirTime *idleAirTime;
+static AirTime *previousAirTime;
+
+static void test_radio_backend_timing_and_configuration()
+{
+    fastRadio = new FastTestRadio();
+    RadioInterface &radio = *fastRadio;
+    TEST_ASSERT_TRUE(radio.init());
+    TEST_ASSERT_TRUE(radio.reconfigure());
+    TEST_ASSERT_EQUAL_UINT32(2, fastRadio->configCalls);
+
+    meshtastic_MeshPacket packet = meshtastic_MeshPacket_init_zero;
+    packet.rx_snr = -20;
+    previousAirTime = airTime;
+    airTime = idleAirTime = new AirTime();
+    const auto retry = radio.getRetransmissionMsec(&packet);
+    const auto initial = radio.getTxDelayMsec();
+    const auto legacyRetry = testRadio->getRetransmissionMsec(&packet);
+    fastRadio->minDelayMsec = 10000;
+    const auto slowRetry = radio.getRetransmissionMsec(&packet);
+    fastRadio->minDelayMsec = 10;
+
+    const auto role = config.device.role;
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    const auto early = radio.getTxDelayMsecWeighted(&packet);
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    const auto late = radio.getTxDelayMsecWeighted(&packet);
+    config.device.role = role;
+
+    // Zero fixture airtime, idle CW=3, 8 + 16 + 32 contention slots. Default SF9/BW125 gives 26 ms.
+    TEST_ASSERT_EQUAL_UINT32(4500 + 56 * 26, legacyRetry);
+    TEST_ASSERT_EQUAL_UINT32(24 * 26, testRadio->getTxDelayMsecWeightedWorst(-20));
+    TEST_ASSERT_EQUAL_UINT32(1056 + 2 * 10, retry);
+    TEST_ASSERT_EQUAL_UINT32(1056 + 2 * 10000, slowRetry);
+    TEST_ASSERT_TRUE(initial >= 10 && initial < 18);
+    TEST_ASSERT_TRUE(early >= 10 && early < 16);
+    TEST_ASSERT_TRUE(late >= 26 && late < 34);
+    TEST_ASSERT_EQUAL_UINT32(34, radio.getTxDelayMsecWeightedWorst(-20));
+}
+
 void setUp(void)
 {
     mockMeshService = new MockMeshService();
@@ -1626,6 +1789,13 @@ void setUp(void)
 }
 void tearDown(void)
 {
+    delete fastRadio;
+    fastRadio = nullptr;
+    if (idleAirTime) {
+        airTime = previousAirTime;
+        delete idleAirTime;
+        idleAirTime = nullptr;
+    }
     delete testRadio;
     testRadio = nullptr;
     service = nullptr;
@@ -1930,6 +2100,138 @@ static void test_checkStaleRxFlags_headerAfterPreambleRestartsTheWindow()
     delete radioIf;
 }
 
+// The noise floor is kept at the antenna, so the reading it is compared with must be too. Regression guarded: behind a
+// 23 dB LNA an idle channel read 23 dB over its own noise floor, and the node never sent.
+static void test_fastChannel_lnaGainIsNotTraffic()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    radioIf->lnaGainDb = 23;
+
+    radioIf->chipRssi = -90; // the noise floor, amplified
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->isFastChannelActivePublic(), "amplified noise is not traffic");
+    radioIf->chipRssi = -57; // -80 dBm at the antenna
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->isFastChannelActivePublic(), "a real signal still is");
+
+    delete radioIf;
+}
+
+// Energy we cannot decode holds TX for a while, not for ever.
+static void test_fastChannel_steadyInterferenceHoldsTxOnlyForTheLimit()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    radioIf->chipRssi = -60;
+
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+    Time::setTestMillis(5999);
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+    Time::setTestMillis(6000);
+    TEST_ASSERT_FALSE_MESSAGE(radioIf->isFastChannelActivePublic(), "the wait must end");
+
+    // A clear reading ends the run, so the next signal is waited for afresh
+    radioIf->chipRssi = -110;
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+    radioIf->chipRssi = -60;
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+
+    // So does a long silence: the last busy reading was for some earlier packet
+    Time::setTestMillis(60000);
+    TEST_ASSERT_TRUE(radioIf->isFastChannelActivePublic());
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+// A chip that reset itself is in GFSK again, so no command is refused as in LoRa: only the check finds it.
+static void test_fastChannel_aResetChipIsSetUpAgainBeforeSending()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    radioIf->chipRssi = -110;
+    Time::setTestMillis(100000);
+
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf->recoveries, "a chip that kept its settings is left alone");
+
+    radioIf->configLost = true;
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->isFastChannelActivePublic(), "listen on the restored settings before sending");
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf->recoveries);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->rxStarts, "the re-init left the chip in standby");
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+
+    // Another reset inside the recovery throttle: the chip answers, and would send on its defaults
+    Time::setTestMillis(110000);
+    radioIf->configLost = true;
+    TEST_ASSERT_TRUE_MESSAGE(radioIf->isFastChannelActivePublic(), "not on reset defaults");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->recoveries, "throttled");
+
+    // A chip that stays dead must not hold the queue: startSend() fails, as in LoRa
+    Time::setTestMillis(200000);
+    phy.standbyResult = RADIOLIB_ERR_CHIP_NOT_FOUND;
+    radioIf->recoveryWorks = false;
+    TEST_ASSERT_FALSE(radioIf->isFastChannelActivePublic());
+    TEST_ASSERT_EQUAL_UINT32(2, radioIf->recoveries);
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+// The check before a send never runs on a node that only listens: upkeep has to find the reset.
+static void test_fastChannel_aResetChipIsFoundWithNothingToSend()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->listenInGfsk(-104, -113);
+    Time::setTestMillis(100000);
+
+    radioIf->periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_UINT32(0, radioIf->recoveries);
+    radioIf->configLost = true;
+    radioIf->periodicRadioMaintenance();
+    TEST_ASSERT_EQUAL_UINT32(1, radioIf->recoveries);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radioIf->rxStarts, "the re-init left the chip in standby");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
+// In GFSK a latched sync word is what makes isActivelyReceiving() hold TX, as HEADER_VALID does in LoRa. Regression
+// guarded: the stale-flag poll looking only for LoRa's header, so that a sync match no packet follows stays latched and
+// each pre-TX look starts its window again, holding TX until some other frame is read.
+static void test_checkStaleRxFlags_gfskSyncWordIsRearmed()
+{
+    FakeIrqRadio phy;
+    auto *radioIf = new TestableRadioLibInterface(&phy);
+    radioIf->packetTimeMs = 100;
+    radioIf->setGfsk();
+
+    Time::setTestMillis(1000);
+    phy.irqFlags = phy.getIrqMapped(1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1000, radioIf->rxFlagsSeenMs, "a sync word starts the window");
+    TEST_ASSERT_TRUE(radioIf->rxFlagsSeenValidHeader);
+
+    Time::setTestMillis(1099);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1000, radioIf->rxFlagsSeenMs, "a frame still arriving is left alone");
+
+    Time::setTestMillis(1100);
+    radioIf->checkStaleRxFlags();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, radioIf->rxFlagsSeenMs, "a stale sync word re-arms RX");
+
+    phy.irqFlags = phy.getIrqMapped(1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    radioIf->clearReadIrqsPublic();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, phy.irqFlags, "a frame dropped unread takes its sync word with it");
+
+    Time::useRealClock();
+    delete radioIf;
+}
+
 // The regression, end to end through the poll. A header fails on noise or a collision, HEADER_ERR latches and
 // nothing clears it. A good frame then arrives and raises HEADER_VALID beside it. Timing a header from the
 // error's stamp re-arms RX one max packet later, and startReceive()'s standby aborts the frame being received.
@@ -2054,6 +2356,8 @@ void setup()
     RUN_TEST(test_limitPower_curveVeryLowRequestStaysLow);
     RUN_TEST(test_limitPower_singleGainVeryLowRequestStaysLow);
     RUN_TEST(test_limitPower_curveNormalRequestsUnchanged);
+    RUN_TEST(test_radio_backend_timing_and_configuration);
+    RUN_TEST(test_fastPreset_fallsBackToRegionDefaultWhenChipCannotRunIt);
     RUN_TEST(test_lr20x0BandClassification);
     RUN_TEST(test_earlyRelay_clientBaseDirectFavorite);
     RUN_TEST(test_earlyRelay_clientBaseFavoriteViaRelayIsLate);
@@ -2106,6 +2410,8 @@ void setup()
     RUN_TEST(test_clearReadIrqs_retiresTheDeadFramesHeaderAndPreamble);
     RUN_TEST(test_handleReceiveInterrupt_capturedFrameWithoutHeaderCrcIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithoutHeaderCrcIsDropped);
+    RUN_TEST(test_handleReceiveInterrupt_gfskFrameIgnoresLoRaHeaderCrc);
+    RUN_TEST(test_maxRxFrameMsec_gfskUsesItsOwnAirtime);
     RUN_TEST(test_handleReceiveInterrupt_threadFrameWithShortRxFifoIsDropped);
     RUN_TEST(test_handleReceiveInterrupt_frameToNodeZeroIsDropped);
     RUN_TEST(test_rearmReceive_resyncsAfterTwoNodeZeroFrames);
@@ -2121,6 +2427,7 @@ void setup()
     RUN_TEST(test_staleRxFlagAction_staleHeaderErrBesideValidHeaderIsRetired);
     RUN_TEST(test_staleRxFlagAction_loneStaleHeaderErrRearmsOnlyWhereItWedgesRx);
     RUN_TEST(test_checkStaleRxFlags_headerAfterPreambleRestartsTheWindow);
+    RUN_TEST(test_checkStaleRxFlags_gfskSyncWordIsRearmed);
     RUN_TEST(test_checkStaleRxFlags_validHeaderAfterHeaderErrRestartsTheWindow);
     RUN_TEST(test_checkStaleRxFlags_loneStaleHeaderErrRetiresItsPreambleToo);
     RUN_TEST(test_cadHandoffRxEnded_everyFramelessEndCounts);
@@ -2132,6 +2439,10 @@ void setup()
     RUN_TEST(test_preambleHold_clearsTheFlagAndSurvivesIt);
     RUN_TEST(test_preambleHeaderGrace_wideLoraIsNeverZero);
     RUN_TEST(test_preambleHeaderGrace_roundsUp);
+    RUN_TEST(test_fastChannel_lnaGainIsNotTraffic);
+    RUN_TEST(test_fastChannel_steadyInterferenceHoldsTxOnlyForTheLimit);
+    RUN_TEST(test_fastChannel_aResetChipIsSetUpAgainBeforeSending);
+    RUN_TEST(test_fastChannel_aResetChipIsFoundWithNothingToSend);
     RUN_TEST(test_preambleHeaderGrace_subGhzPresets);
     RUN_TEST(test_preambleHoldPeekable_onlyOnceTheHeaderWasDue);
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);

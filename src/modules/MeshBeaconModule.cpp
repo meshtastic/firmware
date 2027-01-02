@@ -530,6 +530,13 @@ RadioTxHook::PreTxAction MeshBeaconTxHook::beforeTransmit(RadioInterface *iface,
     // perhapsEncode() hashed a blank-named channel under the running preset's name; the header byte is
     // written after this hook, so put the target preset's hash there.
     const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(p);
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    // applyModemConfig() would replace a GFSK or FLRC preset this chip lacks with the region's default, and send there
+    if (s && s->usePreset && !iface->canRunPreset(s->region, s->preset)) {
+        LOG_WARN("Beacon: this radio cannot run target preset %d, drop packet 0x%08x", s->preset, p->id);
+        return PRETX_DROP;
+    }
+#endif
     if (s && s->channelHash >= 0)
         p->channel = (uint8_t)s->channelHash;
     // A switch leaves the radio on a channel we have not scanned yet, so the driver owes us a

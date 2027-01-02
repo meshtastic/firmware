@@ -2064,6 +2064,11 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
             const meshtastic_Config_LoRaConfig_ModemPreset *presets = myRegion->getAvailablePresets();
             size_t numPresets = myRegion->getNumPresets();
             for (size_t i = 0; i < numPresets && regionPresetCount < MAX_REGION_PRESETS; ++i) {
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+                if (isFastModemPreset(presets[i]) &&
+                    !(RadioLibInterface::instance && RadioLibInterface::instance->canRunPreset(config.lora.region, presets[i])))
+                    continue; // GFSK, on a radio without it
+#endif
                 regionPresets[regionPresetCount++] = presets[i];
                 const char *name = DisplayFormatters::getModemPresetDisplayName(presets[i], false, true);
                 nodeConfigLabels.emplace_back(name);

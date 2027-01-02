@@ -94,7 +94,7 @@ bool SX126xInterface::init()
 
     RadioLibInterface::init();
 
-    if (!reinitChip())
+    if (!reinitChip()) // starts the chip on the modulation of the current preset, LoRa or GFSK
         return false;
     boundBusyWait();
 
@@ -119,9 +119,11 @@ bool SX126xInterface::init()
 
 // begin() and the chip-side setup that a reset chip loses: begin() hardware-resets the chip, then
 // PA ramp, OCP limit, DIO2-as-RF-switch, RF switch pins, RX gain, the 0x8B5 RX patch, and CRC are
-// reprogrammed. Shared by init() and by reconfigure()'s recovery path.
+// reprogrammed. Shared by init(), by reconfigure()'s recovery path and by a change of packet type: the chip
+// starts on the current preset's modulation, so the LoRa and GFSK paths share all of this setup.
 bool SX126xInterface::reinitChip()
 {
+    gfskSetupDone = false;
     // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
     // config value, and the recovery path reaches begin() without passing through the params clamp
     limitPower(SX126X_MAX_POWER);
@@ -132,7 +134,7 @@ bool SX126xInterface::reinitChip()
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
 
-    int res = beginChip(useRegulatorLDO);
+    int res = beginModem(useRegulatorLDO);
     // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
     // follow it so logs and later begin() calls reflect the oscillator actually in use.
     if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage == 0)
@@ -150,7 +152,7 @@ bool SX126xInterface::reinitChip()
     if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
         LOG_WARN("SX126x init failed with TCXO Vref %f V (err %d), retrying without TCXO", tcxoVoltage, res);
         tcxoVoltage = 0;
-        res = beginChip(useRegulatorLDO);
+        res = beginModem(useRegulatorLDO);
         if (res == RADIOLIB_ERR_NONE)
             LOG_INFO("SX126x init success without TCXO (XTAL mode)");
     }
@@ -251,7 +253,9 @@ bool SX126xInterface::reinitChip()
     }
 
     if (res == RADIOLIB_ERR_NONE)
-        res = lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+        res = isFastModem() ? setGfskFrame() : lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    if (HAS_FAST_MODEM)
+        activeModulation = isFastModem() ? MODULATION_GFSK : MODULATION_LORA;
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     // begin() applied the optimization table; re-apply the fixed PA config.
@@ -261,11 +265,74 @@ bool SX126xInterface::reinitChip()
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX126x re-init failed %s%d", radioLibErr, res);
+    gfskSetupDone = isFastModem() && res == RADIOLIB_ERR_NONE;
     return res == RADIOLIB_ERR_NONE;
+}
+
+int16_t SX126xInterface::beginModem(bool useRegulatorLDO)
+{
+    // The chip type's own begin()/beginFSK(): each sets the frequency, power and TCXO, and applies the PA clamping fix
+    // (datasheet 15.2) on the chips that need it
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+    if (isFastModem())
+        return beginChipFsk(useRegulatorLDO);
+#endif
+    return beginChip(useRegulatorLDO);
+}
+
+int16_t SX126xInterface::setGfskFrame()
+{
+    // Not const: setSyncWord() takes a mutable buffer.
+    uint8_t gfskSyncWord[sizeof(FAST_SYNC_WORD)];
+    memcpy(gfskSyncWord, FAST_SYNC_WORD, sizeof(gfskSyncWord));
+    int16_t err = lora.setSyncWord(gfskSyncWord, sizeof(gfskSyncWord));
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setCRC(2);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setDataShaping(RADIOLIB_SHAPING_0_5); // beginFSK() leaves shaping off
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setEncoding(RADIOLIB_ENCODING_WHITENING); // and whitening: a broadcast address is 32 ones in a row
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.variablePacketLengthMode(RADIOLIB_SX126X_MAX_PACKET_LENGTH);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_ERROR("SX126X GFSK frame setup %s%d", radioLibErr, err);
+    return err;
+}
+
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+bool SX126xInterface::fastModemConfigLost()
+{
+    if (!gfskSetupDone) // a setup that failed part-way can have written the sync word already
+        return true;
+    // Twice before it counts: one bad transfer must not reset a healthy radio
+    for (int i = 0; i < 2; i++) {
+        uint8_t sync[sizeof(FAST_SYNC_WORD)] = {}; // stays zero, so reads as lost, if the chip does not answer
+        (void)module.SPIreadRegisterBurst(RADIOLIB_SX126X_REG_SYNC_WORD_0, sizeof(sync), sync);
+        if (memcmp(sync, FAST_SYNC_WORD, sizeof(sync)) == 0)
+            return false;
+    }
+    return true;
+}
+#endif
+
+int16_t SX126xInterface::programGfsk()
+{
+    // GFSK parameters are set by beginFSK(), which resets the chip, so this is a full reinitChip() on the GFSK path
+    if (!reinitChip())
+        return RADIOLIB_ERR_CHIP_NOT_FOUND;
+    LOG_INFO("SX126x GFSK %u kb/s, dev %.1f kHz, rx bw %.1f kHz, freq %.3f", fastModem.bitrateKbps, fastModem.freqDevKHz,
+             fastModem.rxBwKHz, getFreq());
+    return RADIOLIB_ERR_NONE;
 }
 
 int16_t SX126xInterface::programModemParams()
 {
+    if (isFastModem())
+        return programGfsk();
+    // Back from GFSK: the packet type takes a full begin()
+    if (HAS_FAST_MODEM && activeModulation != MODULATION_LORA && !reinitChip())
+        return RADIOLIB_ERR_CHIP_NOT_FOUND;
+
     // configure publicly accessible settings
     int16_t err = lora.setSpreadingFactor(sf);
     if (err != RADIOLIB_ERR_NONE) {
@@ -487,7 +554,7 @@ void SX126xInterface::setStandby()
 void SX126xInterface::addReceiveMetadata(meshtastic_MeshPacket *mp)
 {
     // LOG_DEBUG("PacketStatus %x", lora.getPacketStatus());
-    mp->rx_snr = lora.getSNR();
+    mp->rx_snr = getRxSNR();
     mp->rx_rssi = lround(lora.getRSSI());
 #if HAS_LORA_FEM
     mp->rx_rssi -= loraFEMInterface.getRxLnaGainDb();
@@ -599,7 +666,38 @@ int16_t SX126xInterface::startRxCommand()
                       wideLoraPreambleLengthDefault <= 2 * rxDutyCycleMinSymbols,
                   "a preamble longer than the duty cycle's wake window would really sleep, so this arm would no longer "
                   "be the continuous RX rxArmedContinuous claims");
+    if (isFastModem())
+        return startGfskRx();
     return lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
+}
+
+int16_t SX126xInterface::startGfskRx()
+{
+    // lora.startReceive() in its two halves. Staging sends RadioLib's own packet params, whose preamble detector is as
+    // long as the whole preamble, so one bad bit there loses the frame. The datasheet (6.2.2.1) recommends 8 or 16 bits.
+    // The sync word is what isActivelyReceiving() looks for. Not the preamble: a 16-bit one turns up in noise about once a
+    // second, and its flag, latched, would keep updateNoiseFloor() from sampling.
+    const RadioLibIrqFlags_t irqFlags = RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    RadioModeConfig_t cfg = {
+        .receive = {
+            .timeout = RADIOLIB_SX126X_RX_TIMEOUT_INF, .irqFlags = irqFlags, .irqMask = RADIOLIB_IRQ_RX_DEFAULT_MASK, .len = 0}};
+    int16_t err = lora.stageMode(RADIOLIB_RADIO_MODE_RX, &cfg);
+    if (err != RADIOLIB_ERR_NONE)
+        return err;
+    // The rest is what setGfskFrame() gave RadioLib
+    const uint8_t packetParams[] = {0,
+                                    GFSK_PREAMBLE_BITS,
+                                    RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_16,
+                                    sizeof(FAST_SYNC_WORD) * 8,
+                                    RADIOLIB_SX126X_GFSK_ADDRESS_FILT_OFF,
+                                    RADIOLIB_SX126X_GFSK_PACKET_VARIABLE,
+                                    RADIOLIB_SX126X_MAX_PACKET_LENGTH,
+                                    RADIOLIB_SX126X_GFSK_CRC_2_BYTE_INV,
+                                    RADIOLIB_SX126X_GFSK_WHITENING_ON};
+    err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS, packetParams, sizeof(packetParams));
+    if (err != RADIOLIB_ERR_NONE)
+        return err;
+    return lora.launchMode();
 }
 
 #ifdef MESHTASTIC_RX_READOUT_TASK
@@ -656,6 +754,14 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
 /** Is the channel currently active? */
 bool SX126xInterface::isChannelActive()
 {
+    if (isFastModem()) {
+        if (isFastChannelActive())
+            return true;
+        setTransmitEnable(false);
+        (void)trySetStandby(); // the send is set up from standby, as after a LoRa scan: listening left the chip in RX
+        return false;
+    }
+
     // check if we can detect a LoRa preamble on the current channel.
     // NOTE: symNum is the *encoded* SET_CAD_PARAMS value, not a raw count - RADIOLIB_SX126X_CAD_ON_4_SYMB
     // (== raw 2) runs the 4-symbol scan getCadSymbolCountSubGhz() reports; keep the two in step.
@@ -919,7 +1025,8 @@ bool SX126xInterface::rxFrameOverlapsTxStage(size_t length)
 
 bool SX126xInterface::wantsEarlyTxStage() const
 {
-    return txStagedByRadioLib && irqPolledOverUsb();
+    // Staging watches for an arriving frame by its LoRa header, which GFSK does not raise
+    return !isFastModem() && txStagedByRadioLib && irqPolledOverUsb();
 }
 
 void SX126xInterface::stageTxEarly(meshtastic_MeshPacket *p)
@@ -980,6 +1087,8 @@ bool SX126xInterface::isActivelyReceiving()
 {
     // The IRQ status will be cleared when we start our read operation. Check if we've started a header, but haven't yet
     // received and handled the interrupt for reading the packet/handling errors.
+    if (isFastModem()) // GFSK has no LoRa header; a valid sync word means a frame is arriving
+        return receiveDetected(lora.getIrqFlags(), RADIOLIB_SX126X_IRQ_SYNC_WORD_VALID, RADIOLIB_SX126X_IRQ_SYNC_WORD_VALID);
     return receiveDetected(lora.getIrqFlags(), RADIOLIB_SX126X_IRQ_HEADER_VALID, RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
 }
 
@@ -1092,6 +1201,12 @@ bool SX126xInterface::resetAGC()
     // 7. Resume receiving
     startReceive();
     return patched; // without the patch the reset is incomplete: retried on the next maintenance tick
+}
+
+/// GFSK time on air: preamble, 4-byte sync word, 8-bit length field, payload, 2-byte CRC
+uint32_t SX126xInterface::gfskPacketTimeMsec(uint32_t pl)
+{
+    return max((uint32_t)1, (gfskPacketTimeUs(pl, fastModem.bitrateKbps, GFSK_PREAMBLE_BITS, 8) + 999) / 1000);
 }
 
 /** Control PA mode for GC1109 FEM - CPS pin selects full PA (txon=true) or bypass mode (txon=false) */
