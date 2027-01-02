@@ -1,32 +1,21 @@
 #pragma once
-// Portduino webserver is built whenever the ulfius headers are reachable,
-// not only on Linux. macOS users can `brew install ulfius` to enable it;
-// without ulfius the entire body is skipped and main.cpp's matching
+// Portduino webserver is built whenever the libwebsockets headers are reachable,
+// not only on Linux. macOS users can `brew install libwebsockets` to enable it;
+// without libwebsockets the entire body is skipped and main.cpp's matching
 // __has_include guard avoids referencing the type.
 #ifdef ARCH_PORTDUINO
-#if __has_include(<ulfius.h>)
+#if __has_include(<libwebsockets.h>)
 #include "PhoneAPI.h"
-#include "ulfius-cfg.h"
-#include "ulfius.h"
 #include <Arduino.h>
+#include <atomic>
 #include <functional>
-#include <netinet/in.h>
+#include <string>
+#include <thread>
 
-#define STATIC_FILE_CHUNK 256
+struct lws_context;
 
 void initWebServer();
 void createSSLCert();
-int callback_static_file(const struct _u_request *request, struct _u_response *response, void *user_data);
-const char *get_filename_ext(const char *path);
-
-struct _file_config {
-    char *files_path;
-    char *url_prefix;
-    struct _u_map mime_types;
-    struct _u_map map_header;
-    char *redirect_on_404;
-    char *rootPath;
-};
 
 class HttpAPI : public PhoneAPI
 {
@@ -46,26 +35,22 @@ class HttpAPI : public PhoneAPI
 class PiWebServerThread
 {
   private:
-    char *key_pem = NULL;
-    char *cert_pem = NULL;
-    // struct _u_map mime_types;
     std::string webrootpath;
     HttpAPI webAPI;
-    bool plainInstanceReady = false;
+    struct lws_context *context = nullptr;
+    /// Runs every libwebsockets callback; the PhoneAPI behind them stays on the main loop.
+    std::thread serviceThread;
+    std::atomic<bool> stopping{false};
 
-    void addEndpoints(struct _u_instance *instance, const char *scheme);
+    /// Listen on port with the server's endpoints. iface NULL is every interface.
+    bool addListener(int port, const char *iface, bool tls);
 
   public:
     PiWebServerThread();
     ~PiWebServerThread();
     int CreateSSLCertificate();
-    int CheckSSLandLoad();
+    int CheckSSLFiles();
     uint32_t requestRestart = 0;
-    struct _u_instance instanceWeb;
-    /// The same endpoints without TLS, only when Webserver.HTTPPort is set.
-    struct _u_instance instanceWebPlain;
-    /// ulfius keeps this pointer, so it must outlive instanceWebPlain.
-    struct sockaddr_in plainBindAddress;
 };
 
 extern PiWebServerThread *piwebServerThread;

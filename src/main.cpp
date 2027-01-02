@@ -110,7 +110,7 @@ LinuxBluetooth *linuxBluetooth = nullptr;
 
 #ifdef ARCH_PORTDUINO
 #include "linux/LinuxHardwareI2C.h"
-#ifndef ARCH_PORTDUINO_WASM // raspi HTTP server (ulfius/zlib/openssl) excluded in the browser/wasm build
+#ifndef ARCH_PORTDUINO_WASM // raspi HTTP server (libwebsockets/openssl) excluded in the browser/wasm build
 #include "mesh/raspihttp/PiWebServer.h"
 #include "platform/portduino/NativeDiscovery.h"
 #endif
@@ -1230,7 +1230,7 @@ void setup()
 #endif
 
 #ifdef ARCH_PORTDUINO
-#if __has_include(<ulfius.h>)
+#if __has_include(<libwebsockets.h>)
     if (portduino_config.webserverport != -1) {
         piwebServerThread = new PiWebServerThread();
         std::atexit([] { delete piwebServerThread; });

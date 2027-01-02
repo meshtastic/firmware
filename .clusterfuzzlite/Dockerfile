@@ -31,9 +31,7 @@ RUN sed -i -e 's/__MATHCALL_VEC (log,, (_Mdouble_ __x));//' /usr/include/x86_64-
 WORKDIR $SRC
 RUN git config --global advice.detachedHead false && \
     git clone --depth 1 --branch 0.8.0 https://github.com/jbeder/yaml-cpp.git && \
-    git clone --depth 1 --branch v2.3.3 https://github.com/babelouest/orcania.git && \
-    git clone --depth 1 --branch v1.4.20 https://github.com/babelouest/yder.git && \
-    git clone --depth 1 --branch v2.7.15 https://github.com/babelouest/ulfius.git
+    git clone --depth 1 --branch v4.3.5 https://github.com/warmcat/libwebsockets.git
 
 COPY ./.clusterfuzzlite/build.sh $SRC/
 

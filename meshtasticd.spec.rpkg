@@ -46,9 +46,7 @@ BuildRequires: pkgconfig(libcurl)
 BuildRequires: pkgconfig(avahi-client)
 # Web components:
 BuildRequires: pkgconfig(openssl)
-BuildRequires: pkgconfig(liborcania)
-BuildRequires: pkgconfig(libyder)
-BuildRequires: pkgconfig(libulfius)
+BuildRequires: pkgconfig(libwebsockets)
 # TFT components:
 BuildRequires: pkgconfig(x11)
 BuildRequires: pkgconfig(libinput)

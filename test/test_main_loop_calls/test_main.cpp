@@ -1,7 +1,7 @@
-// Tests for MainLoopCalls (src/platform/portduino/MainLoopCalls.cpp), which runs calls made on ulfius's threads on the
+// Tests for MainLoopCalls (src/platform/portduino/MainLoopCalls.cpp), which runs calls made on the web server's thread on the
 // main loop for meshtasticd's REST API.
 //
-// Why: the REST handlers called the PhoneAPI directly from ulfius's connection threads, while the main loop and other
+// Why: the REST handlers called the PhoneAPI directly from the web server's connection threads, while the main loop and other
 // connections used the same PhoneAPI, XModem state and NodeDB. Two concurrent requests could swap XModem's validated
 // filename between its check and its use and write outside the node's storage. MainLoopCalls moves the work onto the
 // main loop, so only one thread ever touches that state.
