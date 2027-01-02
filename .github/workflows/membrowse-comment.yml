@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Post combined PR comment
-        # Same repo, same reason as the pin in membrowse_report.yml - keep the two together.
+        # Same repo, same reason as the pin in build_firmware.yml - keep the two together.
         uses: membrowse/membrowse-action/comment-action@eaa0844881e1b4ae2ebce0568bbb1810e43eebcc # v1.5.1
         # gh posts the comment; without a token it fails and the action only logs a warning.
         env:
