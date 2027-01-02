@@ -1137,6 +1137,7 @@ void setup()
     }
 #endif
     nodeDB->notifyPendingLicensedIdentityMigration();
+    nodeDB->notifyEventStorageFull();
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
     if (inputBroker)
         inputBroker->Init();

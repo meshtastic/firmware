@@ -24,6 +24,7 @@
 #include "graphics/images.h"
 #include "input/SerialKeyboard.h"
 #include "main.h" // for cardkb_found
+#include "mesh/FactoryProfile.h"
 #include "mesh/generated/meshtastic/cannedmessages.pb.h"
 #include "modules/AdminModule.h"
 #include "modules/AtakPluginModule.h"
@@ -2483,6 +2484,7 @@ void CannedMessageModule::installDefaultCannedMessageModuleConfig()
 #else
     strncpy(cannedMessageModuleConfig.messages, "Hi|Bye|Yes|No|Ok", sizeof(cannedMessageModuleConfig.messages));
 #endif
+    factoryProfileCannedMessages(cannedMessageModuleConfig.messages, sizeof(cannedMessageModuleConfig.messages));
 }
 
 /**

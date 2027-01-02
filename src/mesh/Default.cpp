@@ -91,9 +91,6 @@ uint32_t Default::getConfiguredOrMinimumValue(uint32_t configured, uint32_t minV
 
 uint8_t Default::getConfiguredOrDefaultHopLimit(uint8_t configured)
 {
-#if USERPREFS_EVENT_MODE
-    return (configured >= eventModeHopLimit) ? eventModeHopLimit : config.lora.hop_limit;
-#else
-    return (configured >= HOP_MAX) ? HOP_MAX : config.lora.hop_limit;
-#endif
+    const uint8_t limit = eventMode::active() ? eventMode::hopLimit() : HOP_MAX;
+    return (configured >= limit) ? limit : config.lora.hop_limit;
 }
