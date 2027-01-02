@@ -120,6 +120,26 @@ static void test_readFromRTC_initializes_time_when_no_better_source(void)
     TEST_ASSERT_UINT32_WITHIN(kAllowedDriftSeconds, (uint32_t)systemEpoch, getTime());
 }
 
+// A wake from deep sleep: the system clock carried on, and counts as a device clock while its drift is small.
+static void test_readFromRTC_trusts_clock_set_before_deep_sleep(void)
+{
+    struct timeval tv = {makeValidEpoch(), 0};
+    TEST_ASSERT_EQUAL_INT(RTCSetResultSuccess, perhapsSetRTC(RTCQualityNTP, &tv));
+    setReadFromRTCUseSystemTimeForTests(true);
+
+    setBootRelativeTimeForUnitTest(0);
+    tv.tv_sec += 600;
+    setRTCSystemTimeForTests(&tv);
+    readFromRTC();
+    TEST_ASSERT_UINT32_WITHIN(kAllowedDriftSeconds, (uint32_t)tv.tv_sec, getValidTime(RTCQualityDevice));
+
+    setBootRelativeTimeForUnitTest(0);
+    tv.tv_sec += 13 * 60 * 60;
+    setRTCSystemTimeForTests(&tv);
+    readFromRTC();
+    TEST_ASSERT_EQUAL_INT(RTCQualityNone, getRTCQuality());
+}
+
 // --- perhapsSetRTC(timeval) quality arbitration ---
 
 // FromNet/Device sources are always rejected below a higher quality, and the rejection must
@@ -585,6 +605,7 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_readFromRTC_preserves_better_network_time);
     RUN_TEST(test_readFromRTC_initializes_time_when_no_better_source);
+    RUN_TEST(test_readFromRTC_trusts_clock_set_before_deep_sleep);
 
     printf("\n=== perhapsSetRTC(timeval) quality arbitration ===\n");
     RUN_TEST(test_downgrade_rejected_state_untouched);

@@ -21,6 +21,11 @@
 static RTCQuality currentQuality = RTCQualityNone;
 uint32_t lastSetFromPhoneNtpOrGps = 0;
 
+// When the system clock was last set, kept where a deep sleep keeps that clock; zero after any other reset
+RTC_DATA_ATTR static uint32_t systemClockSetAt = 0;
+// The ESP32's sleep clock is about 1% off: some 7 minutes by then
+static constexpr uint32_t SYSTEM_CLOCK_TRUST_SECS = 12 * 60 * 60;
+
 static uint32_t lastTimeValidationWarning = 0;
 static const uint32_t TIME_VALIDATION_WARNING_INTERVAL_MS = 15000; // 15 seconds
 
@@ -90,6 +95,8 @@ static struct timeval mockSystemTime = {};
             LOG_DEBUG("Seed time from system clock: %lu", (unsigned long)printableEpoch);
             timeStartUs = now;
             zeroOffsetUs = (uint64_t)tv.tv_sec * 1000000;
+            if (systemClockSetAt && printableEpoch - systemClockSetAt < SYSTEM_CLOCK_TRUST_SECS)
+                currentQuality = RTCQualityDevice; // set before the deep sleep this boot woke up from
         } else {
             LOG_DEBUG("Ignore system clock fallback (%lu); RTC quality is %s", (unsigned long)printableEpoch,
                       RtcName(currentQuality));
@@ -503,6 +510,7 @@ RTCSetResult perhapsSetRTC(RTCQuality q, const struct timeval *tv, bool forceUpd
 #if defined(ARCH_ESP32) || defined(ARCH_RP2040)
         settimeofday(tv, NULL);
 #endif
+        systemClockSetAt = printableEpoch;
 
         readFromRTC();
         onTimeSourceQualityChanged(oldQuality, currentQuality);
@@ -712,6 +720,7 @@ void setReadFromRTCUseSystemTimeForTests(bool enabled)
 
 void resetRTCStateForTests()
 {
+    systemClockSetAt = 0;
     currentQuality = RTCQualityNone;
     timeStartUs = 0;
     zeroOffsetUs = 0;
