@@ -908,8 +908,8 @@ bool getMetrics(meshtastic_Telemetry *measurement)
         any = true;
     }
     if (powerFieldFresh(power.curMs, now, maxAgeMs)) {
-        measurement->variant.environment_metrics.has_current = true; // Current in A (IPSO 0xB9).
-        measurement->variant.environment_metrics.current = (float)power.curMa / 1000;
+        measurement->variant.environment_metrics.has_current = true; // Current in mA (IPSO 0xB9).
+        measurement->variant.environment_metrics.current = power.curMa;
         any = true;
     }
 

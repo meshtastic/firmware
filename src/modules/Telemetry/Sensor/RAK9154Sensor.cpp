@@ -176,7 +176,7 @@ bool RAK9154Sensor::getMetrics(meshtastic_Telemetry *measurement)
         measurement->variant.environment_metrics.has_current = true;
 
         measurement->variant.environment_metrics.voltage = (float)getBusVoltageMv() / 1000;
-        measurement->variant.environment_metrics.current = (float)getCurrentMa() / 1000;
+        measurement->variant.environment_metrics.current = dc_cur * 10;
         return true;
     } else {
         return false;
@@ -190,7 +190,7 @@ uint16_t RAK9154Sensor::getBusVoltageMv()
 
 int16_t RAK9154Sensor::getCurrentMa()
 {
-    return dc_cur;
+    return dc_cur * 10;
 }
 
 int RAK9154Sensor::getBusBatteryPercent()
