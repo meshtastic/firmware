@@ -611,7 +611,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
     }
     case ISR_RX: {
         // Set false where the radio is to be left as it is. Never an early break: the task's notify(ISR_RX) may have
-        // overwritten a pending TRANSMIT_DELAY_COMPLETED - one notification slot - so skipping the setTransmitDelay()
+        // overwritten a pending TRANSMIT_DELAY_COMPLETED - one notification slot - so skipping the resumeTransmitDelay()
         // below would strand a queued packet until the next send() or radio interrupt happened to re-arm its timer.
         bool rearmWanted = true;
         if (rxReadoutActive()) {
@@ -642,7 +642,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
             RadioSequence seq(this);
             rearmReceive();
         }
-        setTransmitDelay();
+        resumeTransmitDelay();
         break;
     }
     case ISR_POLL_TICK:
@@ -670,7 +670,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
             // Snapshotted: the scan below can age the hold out, and the log would then read the cleared stamp.
             const uint32_t peekHoldStart = peek ? preambleHoldStart : 0;
             if (!clear && !peek) {
-                setTransmitDelay(); // currently Rx/Tx-ing: reset random delay
+                retryTransmitDelay(); // currently Rx/Tx-ing
             } else {
                 meshtastic_MeshPacket *txp = txQueue.getFront();
                 assert(txp);
@@ -705,7 +705,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
                         // Beacon target or not: reconfigureForBeaconTX() already left RX running on that
                         // config, so skipping this only ever left the node deaf in standby.
                         rearmReceive();
-                        setTransmitDelay();
+                        retryTransmitDelay();
                     } else {
                         LOG_DEBUG_RADIO("CAD free");
                         if (peek)
@@ -773,26 +773,52 @@ void RadioLibInterface::startTransmitTimer(bool withDelay, bool allowShorten)
 void RadioLibInterface::startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
-    if (!txQueue.empty()) {
-        uint32_t delay = getTxDelayMsecWeighted(p);
-        scheduleTransmitDelayCompleted(delay, allowShorten); // This will implicitly enable
-    }
+    if (!txQueue.empty())
+        startRelayBackoff(p, getTxDelayMsecWeighted(p), allowShorten); // This will implicitly enable
 }
 
-void RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay, bool allowShorten)
+void RadioLibInterface::startRelayBackoff(const meshtastic_MeshPacket *p, uint32_t delay, bool allowShorten)
+{
+    if (scheduleTransmitDelayCompleted(delay, allowShorten))
+        relayBackoff = {p->from, p->id, Time::getMillis(), delay};
+}
+
+void RadioLibInterface::resumeTransmitDelay()
+{
+    const meshtastic_MeshPacket *p = txQueue.getFront();
+    if (p && !p->tx_after && p->from == relayBackoff.from && p->id == relayBackoff.id) {
+        const uint32_t elapsed = Time::getMillis() - relayBackoff.startMs;
+        const uint32_t waited = elapsed > relayBackoff.rxMs ? elapsed - relayBackoff.rxMs : 0;
+        // With less than a slot left, this frame took our turn. Others can be at the same point, so draw again.
+        if (waited + slotTimeMsec <= relayBackoff.delayMs) {
+            startRelayBackoff(p, relayBackoff.delayMs - waited);
+            return;
+        }
+    }
+    setTransmitDelay();
+}
+
+void RadioLibInterface::retryTransmitDelay()
+{
+    const RelayBackoff held = relayBackoff;
+    setTransmitDelay();
+    relayBackoff = held;
+}
+
+bool RadioLibInterface::scheduleTransmitDelayCompleted(uint32_t delay, bool allowShorten)
 {
     // Where the driver wants it, fire at once so the radio thread writes the payload while RX runs, then wait out the
     // rest of the backoff
-    txStageDueMs = 0;
+    uint32_t stageDueMs = 0;
     if (delay >= TX_STAGE_EARLY_MIN_MS && wantsEarlyTxStage()) {
-        txStageDueMs = Time::timerEndsAtMillis(delay);
+        stageDueMs = Time::timerEndsAtMillis(delay);
         delay = 1;
     }
-    if (allowShorten) {
-        notifyLaterOrShorten(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
-    } else {
-        notifyLater(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
-    }
+    const bool scheduled = allowShorten ? notifyLaterOrShorten(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite)
+                                        : notifyLater(delay, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+    if (scheduled)
+        txStageDueMs = stageDueMs;
+    return scheduled;
 }
 
 /**
@@ -961,6 +987,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     rxCapturedHeader = captured; // null on the thread path, where the chip still holds this frame's status
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
+    relayBackoff.rxMs += rxMsec;
 
     // The chip checks a payload CRC only when the header says there is one, and every Meshtastic sender sets it
     bool headerOmitsCrc;
@@ -1564,6 +1591,7 @@ bool RadioLibInterface::takeCapturedFrame(CapturedRxInfo &info)
     if (rxReadoutDropped != loggedDropped || rxReadoutBadLength != loggedBadLength) {
         loggedDropped = rxReadoutDropped;
         loggedBadLength = rxReadoutBadLength;
+        relayBackoff = {}; // the lost frame's airtime is unknown, so a relay has to draw again
         LOG_WARN("RX readout task: %u frames read, %u dropped (ring full), %u bad length", (unsigned)rxReadoutFrames,
                  (unsigned)loggedDropped, (unsigned)loggedBadLength);
     }
