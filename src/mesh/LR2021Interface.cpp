@@ -70,6 +70,14 @@ bool LR2021Interface::init()
     return false;
 }
 
+int16_t LR2021Interface::launchTransmit(size_t numbytes)
+{
+    // Switching the interleaving turns the side detectors off (LR20xx DS V2.2, SetLoraModulationParams): restore them after
+    if (appliedCount > 1 && needsInterleavingSwitch(numbytes))
+        radioPathService.noteTxListenSetLost(*this);
+    return LR20x0Interface<LR2021Patched>::launchTransmit(numbytes);
+}
+
 int16_t LR2021Interface::clearSideDetectors()
 {
     // RadioLib's setSideDetector(nullptr, 0) is a no-op; send the explicit zero-list clear commands.

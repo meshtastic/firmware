@@ -1301,6 +1301,33 @@ static void test_lr2021_recoveryDuringTxWithoutSwitchRestoresSidesAfterTx()
     radioType = savedType;
 }
 
+// SetLoraModulationParams turns the side detectors off. A frame too long for long interleaving needs one, even on the path the
+// radio is listening on, where nothing else is reprogrammed: the other paths would go unheard after it.
+static void test_lr2021_longFrameRestoresSidesAfterTx()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    const LoRaRadioType savedType = radioType;
+    configureManualSidebandPaths(hal, iface, 2);
+    const auto setModulation = op16(RADIOLIB_LR2021_CMD_SET_LORA_MODULATION_PARAMS);
+    const auto setSides = op16(RADIOLIB_LR2021_CMD_SET_LORA_SIDE_DET_CONFIG);
+
+    for (size_t numbytes : {253, 255, 253}) {
+        const bool switches = numbytes > 253;
+        meshtastic_MeshPacket *p = makeBoundPacket(radioPathService.refFor(2), 0x71002100 + numbytes);
+        hal.transactions.clear();
+        TEST_ASSERT_TRUE(RadioPathHooks::prepareTx(iface, *p));
+        TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(numbytes));
+        TEST_ASSERT_EQUAL_MESSAGE(switches, hal.count(setModulation) > 0, "only the long frame reprograms the modulation");
+        hal.transactions.clear();
+        RadioPathHooks::finishTx(iface, *p, TxOutcome::Dropped);
+        TEST_ASSERT_EQUAL_MESSAGE(switches, hal.count(setSides) > 0, "the side detectors come back after it, and only then");
+        TEST_ASSERT_EQUAL_UINT8(3, iface.appliedDetectorCountForTest());
+        TEST_ASSERT_TRUE(iface.appliedValidForTest());
+    }
+    radioType = savedType;
+}
+
 static void test_lr2021_targetOverrideLeavesReceiveMaskUnchanged()
 {
     RecordingHal &hal = freshHal();
@@ -1451,6 +1478,7 @@ static void runLr20x0InterfaceTests()
     RUN_TEST(test_lr2021_rearmLeavesDisabledRadioAlone);
     RUN_TEST(test_lr2021_recoveryDuringTxScanKeepsTargetSf);
     RUN_TEST(test_lr2021_recoveryDuringTxWithoutSwitchRestoresSidesAfterTx);
+    RUN_TEST(test_lr2021_longFrameRestoresSidesAfterTx);
     RUN_TEST(test_lr2021_targetOverrideLeavesReceiveMaskUnchanged);
     RUN_TEST(test_lr2021_targetOverrideFailureLeavesReceiveMaskUnchanged);
     RUN_TEST(test_lr2021_targetOverrideTxOnlyPathLeavesReceiveMaskUnchanged);

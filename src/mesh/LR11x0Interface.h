@@ -108,6 +108,9 @@ template <class T> class LR11x0Interface : public RadioLibInterface
      */
     virtual void configHardwareForSend() override;
 
+    /** Switch interleaving first if this frame needs it */
+    int16_t launchTransmit(size_t numbytes) override;
+
     /**
      * Add SNR data to received messages
      */

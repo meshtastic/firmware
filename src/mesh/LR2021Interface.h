@@ -27,6 +27,9 @@ class LR2021Interface : public LR20x0Interface<LR2021Patched>
     bool appliedValidForTest() const { return appliedValid; }
 #endif
 
+  protected:
+    int16_t launchTransmit(size_t numbytes) override;
+
   private:
     PathRef desiredPaths[LR2021_MAX_DETECTORS] = {};
     PathRef appliedPaths[LR2021_MAX_DETECTORS] = {};
