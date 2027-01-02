@@ -1,5 +1,5 @@
 #include "configuration.h"
-#if defined(ARCH_ESP32) && defined(USE_SX1280) && !MESHTASTIC_EXCLUDE_AUDIO
+#if defined(ARCH_ESP32) && defined(HAS_CODEC2_RADIO) && !MESHTASTIC_EXCLUDE_AUDIO
 #include "AudioModule.h"
 #include "FSCommon.h"
 #include "MeshService.h"
@@ -41,10 +41,18 @@ AudioModule *audioModule;
 
 #include "graphics/ScreenFonts.h"
 
+// Voice only on a wide (2.4 GHz) region: an LR2021 also runs sub-GHz, where a full codec2 packet takes seconds of airtime.
+static bool audioActive()
+{
+    return moduleConfig.audio.codec2_enabled && myRegion->profile->audioPermitted && myRegion->wideLora;
+}
+
 void run_codec2(void *parameter)
 {
+    // The constructor passes itself: the audioModule global is not set until it returns.
+    AudioModule *self = static_cast<AudioModule *>(parameter);
     // 4 bytes of header in each frame hex c0 de c2 plus the bitrate
-    memcpy(audioModule->tx_encode_frame, &audioModule->tx_header, sizeof(audioModule->tx_header));
+    memcpy(self->tx_encode_frame, &self->tx_header, sizeof(self->tx_header));
 
     LOG_INFO("Start codec2 task");
 
@@ -52,36 +60,34 @@ void run_codec2(void *parameter)
         uint32_t tcount = ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(10000));
 
         if (tcount != 0) {
-            if (audioModule->radio_state == RadioState::tx) {
-                for (int i = 0; i < audioModule->adc_buffer_size; i++)
-                    audioModule->speech[i] = (int16_t)hp_filter.Update((float)audioModule->speech[i]);
+            if (self->radio_state == RadioState::tx) {
+                for (int i = 0; i < self->adc_buffer_size; i++)
+                    self->speech[i] = (int16_t)hp_filter.Update((float)self->speech[i]);
 
-                codec2_encode(audioModule->codec2, audioModule->tx_encode_frame + audioModule->tx_encode_frame_index,
-                              audioModule->speech);
-                audioModule->tx_encode_frame_index += audioModule->encode_codec_size;
+                codec2_encode(self->codec2, self->tx_encode_frame + self->tx_encode_frame_index, self->speech);
+                self->tx_encode_frame_index += self->encode_codec_size;
 
-                if (audioModule->tx_encode_frame_index == (audioModule->encode_frame_size + sizeof(audioModule->tx_header))) {
-                    LOG_INFO("Send %d codec2 bytes", audioModule->encode_frame_size);
-                    audioModule->sendPayload();
-                    audioModule->tx_encode_frame_index = sizeof(audioModule->tx_header);
+                if (self->tx_encode_frame_index == (self->encode_frame_size + sizeof(self->tx_header))) {
+                    LOG_INFO("Send %d codec2 bytes", self->encode_frame_size);
+                    self->sendPayload();
+                    self->tx_encode_frame_index = sizeof(self->tx_header);
                 }
             }
-            if (audioModule->radio_state == RadioState::rx) {
+            if (self->radio_state == RadioState::rx) {
                 size_t bytesOut = 0;
                 // Reject frames not carrying our own header (magic + mode); an invalid mode byte
                 // would else NULL-deref via codec2_create. The bound keeps reads inside the buffer.
-                const int headerLen = sizeof(audioModule->tx_header);
-                const int frameSize = audioModule->encode_codec_size;
-                int limit = audioModule->rx_encode_frame_index;
-                if (limit > (int)sizeof(audioModule->rx_encode_frame))
-                    limit = sizeof(audioModule->rx_encode_frame);
-                if (frameSize > 0 && limit >= headerLen &&
-                    memcmp(audioModule->rx_encode_frame, &audioModule->tx_header, headerLen) == 0) {
+                const int headerLen = sizeof(self->tx_header);
+                const int frameSize = self->encode_codec_size;
+                int limit = self->rx_encode_frame_index;
+                if (limit > (int)sizeof(self->rx_encode_frame))
+                    limit = sizeof(self->rx_encode_frame);
+                if (frameSize > 0 && limit >= headerLen && memcmp(self->rx_encode_frame, &self->tx_header, headerLen) == 0) {
                     for (int i = headerLen; i + frameSize <= limit; i += frameSize) {
-                        codec2_decode(audioModule->codec2, audioModule->output_buffer, audioModule->rx_encode_frame + i);
+                        codec2_decode(self->codec2, self->output_buffer, self->rx_encode_frame + i);
                         // adc_buffer_size is a sample count; i2s_write wants bytes (int16_t samples).
-                        i2s_write(I2S_PORT, &audioModule->output_buffer, audioModule->adc_buffer_size * sizeof(int16_t),
-                                  &bytesOut, pdMS_TO_TICKS(500));
+                        i2s_write(I2S_PORT, &self->output_buffer, self->adc_buffer_size * sizeof(int16_t), &bytesOut,
+                                  pdMS_TO_TICKS(500));
                     }
                 } else {
                     LOG_WARN("Audio: dropping frame with mismatched or short codec2 header");
@@ -100,7 +106,7 @@ AudioModule::AudioModule() : SinglePortModule("Audio", meshtastic_PortNum_AUDIO_
     // moduleConfig.audio.i2s_sck = 14;
     // moduleConfig.audio.ptt_pin = 39;
 
-    if ((moduleConfig.audio.codec2_enabled) && (myRegion->profile->audioPermitted)) {
+    if (audioActive()) {
         LOG_INFO("Set up codec2 in mode %u", (moduleConfig.audio.bitrate ? moduleConfig.audio.bitrate : AUDIO_MODULE_MODE) - 1);
         codec2 = codec2_create((moduleConfig.audio.bitrate ? moduleConfig.audio.bitrate : AUDIO_MODULE_MODE) - 1);
         memcpy(tx_header.magic, c2_magic, sizeof(c2_magic));
@@ -112,7 +118,7 @@ AudioModule::AudioModule() : SinglePortModule("Audio", meshtastic_PortNum_AUDIO_
         adc_buffer_size = codec2_samples_per_frame(codec2);
         LOG_INFO("Use %d frames of %d bytes for a total payload length of %d bytes", encode_frame_num, encode_codec_size,
                  encode_frame_size);
-        xTaskCreate(&run_codec2, "codec2_task", 30000, NULL, 5, &codec2HandlerTask);
+        xTaskCreate(&run_codec2, "codec2_task", 30000, this, 5, &codec2HandlerTask);
     } else {
         disable();
     }
@@ -143,7 +149,7 @@ void AudioModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int
 
 int32_t AudioModule::runOnce()
 {
-    if ((moduleConfig.audio.codec2_enabled) && (myRegion->profile->audioPermitted)) {
+    if (codec2 && audioActive()) { // codec2 is set up only if audio was active at boot
         esp_err_t res;
         if (firstTime) {
             // Set up I2S Processor configuration. This will produce 16bit samples at 8 kHz instead of 12 from the ADC
@@ -236,9 +242,9 @@ int32_t AudioModule::runOnce()
             }
         }
         return 100;
-    } else {
-        return disable();
     }
+    // Once codec2 is set up, keep polling so audio resumes when the region allows it again.
+    return codec2 ? 1000 : disable();
 }
 
 meshtastic_MeshPacket *AudioModule::allocReply()
@@ -274,7 +280,7 @@ void AudioModule::sendPayload(NodeNum dest, bool wantReplies)
 
 ProcessMessage AudioModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
-    if ((moduleConfig.audio.codec2_enabled) && (myRegion->profile->audioPermitted)) {
+    if (codec2 && audioActive()) { // codec2 is set up only if audio was active at boot
         auto &p = mp.decoded;
         if (!isFromUs(&mp)) {
             size_t n = p.payload.size;

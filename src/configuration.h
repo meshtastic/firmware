@@ -46,6 +46,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define PCF_RTC_CHIP PCF8xRTC::PCF85063
 #endif
 
+// Radios the codec2 AudioModule is built for: they reach the 2.4 GHz LORA_24 band.
+#if defined(USE_SX1280) || defined(USE_LR2021)
+#define HAS_CODEC2_RADIO 1
+#endif
+
 // -----------------------------------------------------------------------------
 // Display feature overrides
 // -----------------------------------------------------------------------------
