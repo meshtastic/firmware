@@ -346,6 +346,9 @@ template <typename T> void SX128xInterface<T>::configHardwareForSend()
 template <typename T> int16_t SX128xInterface<T>::launchTransmit(size_t numbytes)
 {
     const int16_t err = matchInterleavingTo(lora, numbytes);
+    // Debugging only: a refused switch shows in the next command's status byte, which RadioLib drops. Uncomment to log it.
+    // uint8_t irq[2];
+    // LOG_DEBUG("SX128x status before TX: %d", module.SPIreadStream(RADIOLIB_SX128X_CMD_GET_IRQ_STATUS, irq, sizeof(irq)));
     return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
 }
 
