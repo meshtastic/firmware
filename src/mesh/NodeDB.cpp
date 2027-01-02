@@ -835,7 +835,14 @@ NodeDB::NodeDB()
         config.position.gps_enabled = 0;
     }
 #ifdef USERPREFS_FIXED_GPS
-    if (myNodeInfo.reboot_count == 1) { // Check if First boot ever or after Factory Reset.
+#ifdef ARCH_ESP32
+    const bool seedFixedPosition = myNodeInfo.reboot_count == 1;
+#else
+    // Only ESP32 tracks reboots. Respect a restored position and an explicit opt-out in the saved config.
+    const bool seedFixedPosition = configLoadComplete && !configDecodeFailed && config.position.fixed_position &&
+                                   !hasLocalPositionSinceBoot() && !MESHTASTIC_EXCLUDE_POSITIONDB;
+#endif
+    if (seedFixedPosition) {
         meshtastic_Position fixedGPS = meshtastic_Position_init_default;
 #ifdef USERPREFS_FIXED_GPS_LAT
         fixedGPS.latitude_i = (int32_t)(USERPREFS_FIXED_GPS_LAT * 1e7);
@@ -1364,6 +1371,12 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
 #else
     config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+#endif
+
+#if !defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_POSITIONDB && defined(USERPREFS_FIXED_GPS) &&                                    \
+    defined(USERPREFS_FIXED_GPS_LAT) && defined(USERPREFS_FIXED_GPS_LON)
+    // A factory reset saves defaults before reboot. Never enable position restore on a damaged config.
+    config.position.fixed_position = !configDecodeFailed;
 #endif
 
 #ifdef USERPREFS_CONFIG_SMART_POSITION_ENABLED
