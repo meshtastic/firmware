@@ -4,6 +4,15 @@
 // policy blocks them; this is the mesh-side half of the contract.
 // Regression guarded: a coordinate packet crossing the event channel after the gate, or a
 // permitted one being dropped.
+//
+// Also under test: isHeldWaypoint() in src/mesh/Router.cpp and the two places that act on it,
+// Router::sendLocal() and Router::send().
+// Why: a waypoint marked local_only is a privacy zone, and transmitting it announces the place it
+// hides. The flag lives inside the payload, so a waypoint of ours whose payload cannot be decoded
+// has an unreadable flag and is held as well; the check runs with or without a waypoint store,
+// and a build without one refuses the waypoint instead of reporting it kept.
+// Regression guarded: a truncated or oversized local_only waypoint from the phone, or any
+// local_only waypoint on a MESHTASTIC_EXCLUDE_WAYPOINT build, going out over the radio.
 
 #include "MeshTypes.h"
 #include "TestUtil.h"
@@ -194,11 +203,51 @@ static meshtastic_MeshPacket makeDecodedPacket(meshtastic_PortNum port, NodeNum 
         position.longitude_i = -1220845678;
         packet.decoded.payload.size = pb_encode_to_bytes(packet.decoded.payload.bytes, sizeof(packet.decoded.payload.bytes),
                                                          &meshtastic_Position_msg, &position);
+    } else if (port == meshtastic_PortNum_WAYPOINT_APP) {
+        // A real waypoint: one of ours that does not decode is held by Router::send().
+        meshtastic_Waypoint waypoint = meshtastic_Waypoint_init_zero;
+        waypoint.id = 0x1234;
+        waypoint.has_latitude_i = true;
+        waypoint.latitude_i = 374221234;
+        waypoint.has_longitude_i = true;
+        waypoint.longitude_i = -1220845678;
+        packet.decoded.payload.size = pb_encode_to_bytes(packet.decoded.payload.bytes, sizeof(packet.decoded.payload.bytes),
+                                                         &meshtastic_Waypoint_msg, &waypoint);
     } else {
         packet.decoded.payload.size = 1;
         packet.decoded.payload.bytes[0] = 0x5a;
     }
     return packet;
+}
+
+static meshtastic_MeshPacket makeLocalOnlyWaypoint(NodeNum from, NodeNum to)
+{
+    meshtastic_MeshPacket packet = makeDecodedPacket(meshtastic_PortNum_WAYPOINT_APP, from, to, kPrivateChannel);
+    meshtastic_Waypoint waypoint = meshtastic_Waypoint_init_zero;
+    waypoint.id = 0x1234;
+    waypoint.local_only = true;
+    packet.decoded.payload.size = pb_encode_to_bytes(packet.decoded.payload.bytes, sizeof(packet.decoded.payload.bytes),
+                                                     &meshtastic_Waypoint_msg, &waypoint);
+    return packet;
+}
+
+// 0x5a opens a length-delimited field and then ends, which is what a truncated payload looks like.
+static meshtastic_MeshPacket makeUndecodableWaypoint(NodeNum from, NodeNum to)
+{
+    meshtastic_MeshPacket packet = makeDecodedPacket(meshtastic_PortNum_WAYPOINT_APP, from, to, kPrivateChannel);
+    packet.decoded.payload.size = 1;
+    packet.decoded.payload.bytes[0] = 0x5a;
+    return packet;
+}
+
+static ErrorCode sendFromUs(const meshtastic_MeshPacket &contents)
+{
+    meshtastic_MeshPacket *packet = testRouter->allocForSending();
+    TEST_ASSERT_NOT_NULL(packet);
+    packet->to = contents.to;
+    packet->channel = contents.channel;
+    packet->decoded = contents.decoded;
+    return testRouter->send(packet);
 }
 
 static ErrorCode sendCoordinate(meshtastic_PortNum port, ChannelIndex channel, NodeNum to = NODENUM_BROADCAST)
@@ -250,6 +299,52 @@ static void test_private_channel_preserves_legacy_tx_and_rx_for_all_coordinate_p
 
     TEST_ASSERT_EQUAL_UINT32(kCoordinatePorts.size(), captureRadio->packets.size());
     TEST_ASSERT_EQUAL_UINT32(kCoordinatePorts.size(), captureModule->packets.size());
+}
+
+static void test_tx_own_waypoint_that_cannot_be_decoded_is_held()
+{
+    const meshtastic_MeshPacket undecodable = makeUndecodableWaypoint(kLocalNode, NODENUM_BROADCAST);
+    TEST_ASSERT_TRUE(isHeldWaypoint(&undecodable));
+    TEST_ASSERT_FALSE(isLocalOnlyWaypoint(&undecodable)); // held, but not given a local-only waypoint's exemptions
+    TEST_ASSERT_EQUAL_INT(ERRNO_DISABLED, sendFromUs(undecodable));
+    TEST_ASSERT_EQUAL_UINT32(0, captureRadio->packets.size());
+
+    // The hold is for what this node originates: another node's packet relays as it always did.
+    const meshtastic_MeshPacket relayed = makeUndecodableWaypoint(kRemoteNode, NODENUM_BROADCAST);
+    TEST_ASSERT_FALSE(isHeldWaypoint(&relayed));
+
+    // And a waypoint that decodes and is not local-only still goes out.
+    const meshtastic_MeshPacket shareable =
+        makeDecodedPacket(meshtastic_PortNum_WAYPOINT_APP, kLocalNode, NODENUM_BROADCAST, kPrivateChannel);
+    TEST_ASSERT_FALSE(isHeldWaypoint(&shareable));
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, sendFromUs(shareable));
+    TEST_ASSERT_EQUAL_UINT32(1, captureRadio->packets.size());
+}
+
+static void test_tx_local_only_waypoint_never_reaches_radio()
+{
+    const meshtastic_MeshPacket zone = makeLocalOnlyWaypoint(kLocalNode, kRemoteNode);
+    TEST_ASSERT_TRUE(isLocalOnlyWaypoint(&zone));
+    TEST_ASSERT_TRUE(isHeldWaypoint(&zone));
+
+    meshtastic_MeshPacket *packet = packetPool.allocCopy(zone);
+    TEST_ASSERT_NOT_NULL(packet);
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+    // Aimed at another node, delivered here instead so the store receives it.
+    TEST_ASSERT_EQUAL_INT(ERRNO_SHOULD_RELEASE, testRouter->sendLocal(packet, RX_SRC_USER));
+    packetPool.release(packet);
+    TEST_ASSERT_EQUAL_UINT32(1, captureModule->packets.size());
+    TEST_ASSERT_EQUAL_UINT32(kLocalNode, captureModule->packets.front().to);
+#else
+    // No store to keep it: refused outright, so the client is not told a zone exists.
+    TEST_ASSERT_EQUAL_INT(ERRNO_DISABLED, testRouter->sendLocal(packet, RX_SRC_USER));
+    TEST_ASSERT_EQUAL_UINT32(0, captureModule->packets.size());
+#endif
+    TEST_ASSERT_EQUAL_UINT32(0, captureRadio->packets.size());
+
+    // The backstop for a caller that reaches send() without going through sendLocal().
+    TEST_ASSERT_EQUAL_INT(ERRNO_DISABLED, sendFromUs(zone));
+    TEST_ASSERT_EQUAL_UINT32(0, captureRadio->packets.size());
 }
 
 #if !(MESHTASTIC_EXCLUDE_PKI)
@@ -577,6 +672,8 @@ EVENT_ROUTER_TEST_ENTRY void setup()
     RUN_TEST(test_tx_event_channel_enforces_compile_time_policy_for_all_coordinate_ports);
     RUN_TEST(test_rx_event_channel_enforces_compile_time_policy_for_all_coordinate_ports);
     RUN_TEST(test_private_channel_preserves_legacy_tx_and_rx_for_all_coordinate_ports);
+    RUN_TEST(test_tx_own_waypoint_that_cannot_be_decoded_is_held);
+    RUN_TEST(test_tx_local_only_waypoint_never_reaches_radio);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     RUN_TEST(test_tx_event_coordinate_that_uses_pki_reaches_radio);
 #endif

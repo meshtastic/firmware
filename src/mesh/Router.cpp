@@ -93,6 +93,32 @@ ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p)
     return chIndex;
 }
 
+// Decoded here, with or without a waypoint store: the flag decides what may leave, not what is kept.
+enum class WaypointScope { NotWaypoint, Shareable, LocalOnly, Undecodable };
+
+static WaypointScope waypointScope(const meshtastic_MeshPacket *p)
+{
+    if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag || p->decoded.portnum != meshtastic_PortNum_WAYPOINT_APP)
+        return WaypointScope::NotWaypoint;
+    meshtastic_Waypoint wp = meshtastic_Waypoint_init_default;
+    if (!pb_decode_from_bytes(p->decoded.payload.bytes, p->decoded.payload.size, &meshtastic_Waypoint_msg, &wp))
+        return WaypointScope::Undecodable;
+    return wp.local_only ? WaypointScope::LocalOnly : WaypointScope::Shareable;
+}
+
+bool isLocalOnlyWaypoint(const meshtastic_MeshPacket *p)
+{
+    return waypointScope(p) == WaypointScope::LocalOnly;
+}
+
+bool isHeldWaypoint(const meshtastic_MeshPacket *p)
+{
+    if (!isFromUs(p))
+        return false;
+    const WaypointScope scope = waypointScope(p);
+    return scope == WaypointScope::LocalOnly || scope == WaypointScope::Undecodable;
+}
+
 bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
 {
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
@@ -100,8 +126,10 @@ bool isBlockedEventCoordinatePacket(const meshtastic_MeshPacket *p)
         return false;
     }
     // From us, to us: never leaves the device (sendLocal delivers it locally). This is how the phone
-    // hands a GPS-less node its fix and time, so it shares nothing and must not be blocked.
-    if (isFromUs(p) && isToUs(p)) {
+    // hands a GPS-less node its fix and time, so it shares nothing and must not be blocked. A local-only
+    // waypoint never leaves either, whatever it is addressed to, and must reach the store even when a
+    // privacy zone leaves no position channel to move it to.
+    if (isFromUs(p) && (isToUs(p) || isLocalOnlyWaypoint(p))) {
         return false;
     }
     if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
@@ -513,6 +541,22 @@ meshtastic_QueueStatus Router::getQueueStatus()
 
 ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
+    // A local-only waypoint never leaves this device, whoever it was addressed to. Deliver it here as if sent to us, so it
+    // is stored even when aimed at another node or with no radio or in transparent mode, and never reaches send().
+    if (isFromUs(p) && isLocalOnlyWaypoint(p)) {
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+        // Stamp ourselves as the sender, not just the recipient. The phone hands this packet in with
+        // from=0; under KNOWN_ONLY rebroadcast, perhapsDecode() would look up getMeshNode(0), find no
+        // node and drop the packet before the store ever sees it, while the phone is told it saved.
+        p->from = nodeDB->getNodeNum();
+        p->to = nodeDB->getNodeNum();
+#else
+        // No waypoint store in this build: refuse it, rather than send it or report a zone that was never kept.
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+#endif
+    }
+
     if (p->to == 0) {
         LOG_ERROR("Packet received with to=0");
     }
@@ -678,6 +722,14 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
             packetPool.release(p);
             return meshtastic_Routing_Error_BAD_REQUEST;
         }
+    }
+
+    // Backstop: sendLocal() keeps local-only waypoints on this device, so one reaching here came another way and must not
+    // go out. Not ERRNO_OK: the packet is released here, and a caller told it was sent would copy freed memory.
+    if (isHeldWaypoint(p)) {
+        LOG_DEBUG("Hold waypoint 0x%08x on this device", p->id);
+        packetPool.release(p);
+        return ERRNO_DISABLED;
     }
 
     // If the packet is not yet encrypted, do so now
