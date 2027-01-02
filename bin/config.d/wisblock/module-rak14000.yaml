@@ -1,0 +1,38 @@
+# RAK14000 2.13" e-paper (SSD1680) with the three-button board, from the RAK14000 schematic. EINK_SDIN
+# is on SPI_MOSI and SPI_MISO, EINK_RESET on the core RESET line. S1, S2 and S3 are active low with
+# 10k pull-ups.
+WisBlock:
+  Type: io
+  Targets: [mcu]
+  Hosts: [rak4631]
+  Provides: [screen]
+  Libraries: [GxEPD2]
+  Sources: [graphics/EInkDisplay2.cpp, graphics/EInkDynamicDisplay.cpp, graphics/fonts/EinkDisplayFonts.cpp]
+  Settings: [EInk.Model, EInk.Width, EInk.Height]
+  Macros:
+    MESHTASTIC_USE_EINK_UI: 1
+    EINK_DISPLAY_MODEL: EInk.Model
+    EINK_WIDTH: EInk.Width
+    EINK_HEIGHT: EInk.Height
+    PIN_EINK_CS: EInk.CS
+    PIN_EINK_DC: EInk.DC
+    PIN_EINK_BUSY: EInk.Busy
+    PIN_EINK_RES: -1
+    PIN_BUTTON2: Buttons.S1
+    PIN_BUTTON1: Buttons.S2
+    DOWN_BUTTON_PIN: Buttons.S3
+    DOWN_BUTTON_ACTIVE_LOW: true
+    DOWN_BUTTON_ACTIVE_PULLUP: true
+
+EInk:
+  CS: SPI_CS
+  DC: IO1
+  Busy: IO4
+  Model: GxEPD2_213_BN
+  Width: 250
+  Height: 122
+
+Buttons:
+  S1: IO3
+  S2: IO5
+  S3: IO6

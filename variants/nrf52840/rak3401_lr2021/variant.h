@@ -117,12 +117,14 @@ static const uint8_t SCK = PIN_SPI_SCK;
  * Note: CS/BUSY/SCLK/MOSI overlap IO-slot LoRa SPI pins; only safe when an
  * e-ink module is present and firmware uses CS gating (same as 1watt).
  */
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_EINK_CS (0 + 26)
 #define PIN_EINK_BUSY (0 + 4)
 #define PIN_EINK_DC (0 + 17)
 #define PIN_EINK_RES (-1)
 #define PIN_EINK_SCLK (0 + 3)
 #define PIN_EINK_MOSI (0 + 30)
+#endif
 
 /*
  * Wire Interfaces
@@ -187,7 +189,9 @@ static const uint8_t SCK = PIN_SPI_SCK;
 #define WB_IO2 PIN_3V3_EN
 
 // RAK1910 GPS on Port A (UART1); power stays on 3V3_S (WB_IO2) - do not use as GPS reset
+#ifndef WISBLOCK_PLACEMENT
 #define PIN_GPS_PPS (17)
+#endif
 #define GPS_RX_PIN PIN_SERIAL1_RX
 #define GPS_TX_PIN PIN_SERIAL1_TX
 

@@ -1,0 +1,3 @@
+WisBlock:
+  Type: sensor
+  Reserves: GPIO1

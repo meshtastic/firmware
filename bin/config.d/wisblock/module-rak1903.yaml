@@ -1,0 +1,9 @@
+# OPT3001 ambient light sensor. Its INT output is wired to both sensor slot GPIO lines.
+WisBlock:
+  Type: sensor
+  Reserves: [GPIO1, GPIO2]
+  Provides: [environment]
+  Libraries: [ClosedCube OPT3001]
+
+I2C:
+  I2CDevice: I2C

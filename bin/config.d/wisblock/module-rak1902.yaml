@@ -1,0 +1,9 @@
+# LPS22HB barometric pressure sensor. Its INT output is wired to both sensor slot GPIO lines.
+WisBlock:
+  Type: sensor
+  Reserves: [GPIO1, GPIO2]
+  Provides: [environment]
+  Libraries: [Adafruit LPS2X]
+
+I2C:
+  I2CDevice: I2C

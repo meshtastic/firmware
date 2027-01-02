@@ -1,0 +1,9 @@
+# WARN: a module naming AIN0, which the RAK6421 IO extension slots do not route. Expect a WARN that
+# IOExtSlot2.AIN0 is not connected and LIS3DH.INT2 left out, not the text "AIN0" as a pin.
+General:
+  AvailableDirectory: ./available/
+WisBlock:
+  Host: raspberry-pi
+  Carrier: rak6421
+  Slots:
+    IOExtSlot2: ain-int

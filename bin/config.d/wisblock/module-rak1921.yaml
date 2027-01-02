@@ -1,0 +1,6 @@
+WisBlock:
+  Type: i2c
+  Provides: [screen]
+
+I2C:
+  I2CDevice: I2C

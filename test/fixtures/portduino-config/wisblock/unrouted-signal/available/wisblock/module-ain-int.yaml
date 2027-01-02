@@ -1,0 +1,5 @@
+WisBlock:
+  Type: io
+LIS3DH:
+  INT1: IO3
+  INT2: AIN0
