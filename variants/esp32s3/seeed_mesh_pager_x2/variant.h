@@ -13,7 +13,7 @@ constexpr uint8_t EXP_PIN_BUTTON_LEFT = 2;
 constexpr uint8_t EXP_PIN_BUTTON_RIGHT = 3;
 constexpr uint8_t EXP_PIN_BUTTON_CONFIRM = 4;
 constexpr uint8_t EXP_PIN_BUTTON_RETURN = 5;
-constexpr uint8_t EXP_PIN_BUTTON_PWR = 6;
+constexpr uint8_t EXP_PIN_CHARGER_STAT = 6;
 constexpr uint8_t EXP_PIN_SD_DETECT = 7;
 constexpr uint8_t EXP_PIN_GNSS_RTC_INT = 8;
 constexpr uint8_t EXP_PIN_GNSS_SLEEP_INT = 9;
@@ -25,6 +25,7 @@ constexpr uint8_t EXP_PIN_GNSS_VRTC_EN = 15;
 constexpr uint8_t EXP_PIN_GNSS_PWR_EN = 16;
 constexpr uint8_t EXP_PIN_BAT_ADC_EN = 17;
 constexpr uint8_t EXP_PIN_PA_PWR_EN = 18;
+constexpr uint8_t EXP_PIN_USB_IN = 19;
 constexpr uint8_t EXP_PIN_PWR_HOLD = 20;
 constexpr uint8_t EXP_PIN_LCD_RST = 21;
 constexpr uint8_t EXP_PIN_LORA_RESET = 22;
@@ -49,6 +50,8 @@ int32_t x2ServiceFeedback(AudioOutputI2S &out);
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
+bool x2IsUsbIn();
+bool x2IsCharging();
 #endif
 #endif
 
@@ -87,7 +90,13 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BATTERY_PIN 1              // GPIO 1, ADC for VBAT with 2:1 divider
 #define ADC_CHANNEL ADC_CHANNEL_0  // ADC1_GPIO1_CHANNEL
 #define ADC_MULTIPLIER 2.0 * 1.045 // 2.0 divider + 4.5% correction
+#ifdef X2_POWER_KEY_UI
+// USB_IN and the charger's STAT output sit on the IO expander.
+#define EXT_PWR_DETECT_FN x2IsUsbIn
+#define EXT_CHRG_DETECT_FN x2IsCharging
+#else
 #define USB_HOST_PWR_DETECT
+#endif
 
 // The last point sets the low-battery threshold.
 #define OCV_ARRAY 4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300
