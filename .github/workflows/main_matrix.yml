@@ -141,7 +141,8 @@ jobs:
       - name: Check ${{ matrix.check.board }}
         uses: meshtastic/gh-action-firmware@main
         with:
-          pio_platform: ${{ matrix.check.platform }}
+          # P4 has no published image; C6 provides the shared ESP32 pioarduino toolchain.
+          pio_platform: ${{ matrix.check.platform == 'esp32p4' && 'esp32c6' || matrix.check.platform }}
           pio_env: ${{ matrix.check.board }}
           pio_target: check
 

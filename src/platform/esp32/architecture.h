@@ -243,6 +243,10 @@
 #define HW_VENDOR meshtastic_HardwareModel_MESHPAGER_X2
 #elif defined(M5STACK_SOLAR_NODE)
 #define HW_VENDOR meshtastic_HardwareModel_M5STACK_SOLAR_NODE
+#elif defined(CROWPANEL_ADV_P4)
+#define HW_VENDOR meshtastic_HardwareModel_CROWPANEL_P4
+#elif defined(ELECROW_MX)
+#define HW_VENDOR meshtastic_HardwareModel_THINKNODE_MX
 #else
 #define HW_VENDOR meshtastic_HardwareModel_PRIVATE_HW
 #endif
