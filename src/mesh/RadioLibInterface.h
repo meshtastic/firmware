@@ -669,7 +669,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     }
 
     /// Long interleaving has no 4/7, and with the CRC on carries at most 253 bytes (LR1110 UM V2.3 SetModulationParams
-    /// note 2, LR20xx DS V2.2 LORA_PL_LR2; on SX1280 only at 4/8, DS V3.3).
+    /// note 2, LR20xx DS V2.2 LORA_PL_LR2). SX1280 has that limit only at 4/8 (DS V3.3), but one rule does for all.
     static constexpr size_t MAX_LONG_INTERLEAVED_LEN = 253;
     static constexpr bool usesLongInterleaving(uint8_t cr, size_t numbytes)
     {
@@ -687,10 +687,17 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         return err;
     }
 
+    /// A frame too long for long interleaving always sets it: the chip can refuse a switch without RadioLib seeing it.
+    bool needsInterleavingSwitch(size_t numbytes) const
+    {
+        const bool tooLong = cr != 7 && numbytes > MAX_LONG_INTERLEAVED_LEN;
+        return tooLong || usesLongInterleaving(cr, numbytes) != longInterleavingOn;
+    }
+
     /// Before a TX. Costs no SPI except on a frame too long for long interleaving, and on the next one that is not.
     template <typename R> int16_t matchInterleavingTo(R &radio, size_t numbytes)
     {
-        return usesLongInterleaving(cr, numbytes) == longInterleavingOn ? RADIOLIB_ERR_NONE : programCodingRate(radio, numbytes);
+        return needsInterleavingSwitch(numbytes) ? programCodingRate(radio, numbytes) : RADIOLIB_ERR_NONE;
     }
     bool longInterleavingOn = false; // as last programmed by programCodingRate()
 

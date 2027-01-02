@@ -10,7 +10,8 @@
 // Long interleaving with the CRC on carries at most 253 bytes, and Meshtastic's frames go up to 255. A longer one must go
 // out without it, and the next one with it again. RadioLib checks that limit in transmit() but not in startTransmit(), the
 // call the interfaces make, so nothing else would notice. Frames that need no switch must not cost any SPI between the
-// channel scan and the TX.
+// channel scan and the TX. A refused switch must not be taken for a done one: without paranoid SPI, RadioLib returns success
+// from the setter and the refusal shows up in the next command.
 //
 // The header tells the receiver which interleaving a frame has, so only what the chip is told before a TX matters here.
 
@@ -152,7 +153,7 @@ static void checkLongFrames(const InterleavingChip &chip, uint8_t codingRate, ui
         bool switches;
         uint8_t code;
     };
-    const Send sends[] = {{253, false, longCode}, {254, true, shortCode}, {255, false, shortCode},
+    const Send sends[] = {{253, false, longCode}, {254, true, shortCode}, {255, true, shortCode},
                           {253, true, longCode},  {16, false, longCode},  {255, true, shortCode}};
     for (const Send &send : sends) {
         hal.transactions.clear();
@@ -178,10 +179,29 @@ static void test_frames_over_253_bytes_go_without_long_interleaving()
     checkLongFrames<SX1280Interface>(kSx1280, 8, CR_4_8_LONG, CR_4_8);
 }
 
+// The chip refuses the switch, so that frame is dropped and the chip still has long interleaving. The next long frame must
+// try again rather than trust that it was done.
+static void test_a_refused_switch_is_tried_again_for_the_next_long_frame()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = startedInterface<LR1121Interface>(kLr1121, hal, 5);
+    static bool refuse;
+    refuse = true;
+    hal.rejectUnless(
+        kLr1121.setModulation, [](const std::vector<uint8_t> &) { return !refuse; }, RADIOLIB_LRXXXX_STAT_1_CMD_PERR);
+    TEST_ASSERT_NOT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(255));
+    refuse = false;
+    hal.transactions.clear();
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(255));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(kLr1121.setModulation), "sent without switching");
+    TEST_ASSERT_EQUAL_UINT8(CR_4_5, lastCodingRate(kLr1121, hal));
+}
+
 static void runLongInterleavingTests()
 {
     RUN_TEST(test_long_interleaving_is_on_after_init);
     RUN_TEST(test_long_interleaving_stays_off_at_4_7);
     RUN_TEST(test_long_interleaving_survives_an_lr2021_band_hop);
     RUN_TEST(test_frames_over_253_bytes_go_without_long_interleaving);
+    RUN_TEST(test_a_refused_switch_is_tried_again_for_the_next_long_frame);
 }

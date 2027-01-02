@@ -455,6 +455,8 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
         res = lora.setCRC(2);
     }
     if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
+    if (res == RADIOLIB_ERR_NONE)
         res = lora.setRegulatorDCDC();
 
 #ifdef LR11X0_DIO_AS_RF_SWITCH
