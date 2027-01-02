@@ -49,6 +49,8 @@ class TelemetrySensor
   public:
     virtual ~TelemetrySensor() {}
 
+    uint8_t failedWakes = 0; // consecutive wakes that left it stopped, see prepareSensorsForRead()
+
     virtual AdminMessageHandleResult handleAdminMessage(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *request,
                                                         meshtastic_AdminMessage *response)
     {
